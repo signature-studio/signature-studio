@@ -1,0 +1,563 @@
+id	parent	kind	name	feature	source	how	nameSource
+root		root	FL main form				index
+menu/file	root	menu	File		TNewMenu lid 81 (bar 4,4 293x33)	label place: bar fraction x 0.051 y 0.45; drop-down lid 162 at 4,36 208x298	index
+menu/file/open	menu/file	action	File	menus/menu/file	TNewMenu lid 81 (bar 4,4 293x33)	label place: bar fraction x 0.051 y 0.45; drop-down lid 162 at 4,36 208x298	index
+menu/edit	root	menu	Edit		TNewMenu lid 81 (bar 4,4 293x33)	label place: bar fraction x 0.147 y 0.45; drop-down lid 163 at 34,36 116x87	index
+menu/edit/open	menu/edit	action	Edit	menus/menu/edit	TNewMenu lid 81 (bar 4,4 293x33)	label place: bar fraction x 0.147 y 0.45; drop-down lid 163 at 34,36 116x87	index
+menu/add	root	menu	Add		TNewMenu lid 81 (bar 4,4 293x33)	label place: bar fraction x 0.235 y 0.45; drop-down lid 164 at 59,36 345x231	index
+menu/add/open	menu/add	action	Add	menus/menu/add	TNewMenu lid 81 (bar 4,4 293x33)	label place: bar fraction x 0.235 y 0.45; drop-down lid 164 at 59,36 345x231	index
+menu/patterns	root	menu	Patterns		TNewMenu lid 81 (bar 4,4 293x33)	label place: bar fraction x 0.375 y 0.45; drop-down lid 165 at 87,36 312x393	index
+menu/patterns/open	menu/patterns	action	Patterns	menus/menu/patterns	TNewMenu lid 81 (bar 4,4 293x33)	label place: bar fraction x 0.375 y 0.45; drop-down lid 165 at 87,36 312x393	index
+menu/view	root	menu	View		TNewMenu lid 81 (bar 4,4 293x33)	label place: bar fraction x 0.525 y 0.45; drop-down lid 166 at 142,36 237x619	index
+menu/view/open	menu/view	action	View	menus/menu/view	TNewMenu lid 81 (bar 4,4 293x33)	label place: bar fraction x 0.525 y 0.45; drop-down lid 166 at 142,36 237x619	index
+menu/options	root	menu	Options		TNewMenu lid 81 (bar 4,4 293x33)	label place: bar fraction x 0.666 y 0.45; drop-down lid 167 at 174,36 209x556	index
+menu/options/open	menu/options	action	Options	menus/menu/options	TNewMenu lid 81 (bar 4,4 293x33)	label place: bar fraction x 0.666 y 0.45; drop-down lid 167 at 174,36 209x556	index
+menu/tools	root	menu	Tools		TNewMenu lid 81 (bar 4,4 293x33)	label place: bar fraction x 0.819 y 0.45; drop-down lid 168 at 226,36 437x464	index
+menu/tools/open	menu/tools	action	Tools	menus/menu/tools	TNewMenu lid 81 (bar 4,4 293x33)	label place: bar fraction x 0.819 y 0.45; drop-down lid 168 at 226,36 437x464	index
+menu/help	root	menu	Help		TNewMenu lid 81 (bar 4,4 293x33)	label place: bar fraction x 0.94 y 0.45; drop-down lid 169 at 262,36 201x341	index
+menu/help/open	menu/help	action	Help	menus/menu/help	TNewMenu lid 81 (bar 4,4 293x33)	label place: bar fraction x 0.94 y 0.45; drop-down lid 169 at 262,36 201x341	index
+menu/file/1	menu/file	action	File > #1	menus/item/file-1	drop-down lid 162	Down x 1 from the label; 11 items	index
+menu/file/2	menu/file	submenu	File > #2		drop-down lid 162	Down x 2 from the label; 11 items	index
+menu/file/2/open	menu/file/2	action	File > #2	menus/item/file-2	drop-down lid 162	Down x 2 from the label; 11 items	index
+menu/file/3	menu/file	action	File > #3	menus/item/file-3	drop-down lid 162	Down x 3 from the label; 11 items	index
+menu/file/4	menu/file	action	File > #4	menus/item/file-4	drop-down lid 162	Down x 4 from the label; 11 items	index
+menu/file/5	menu/file	action	File > #5	menus/item/file-5	drop-down lid 162	Down x 5 from the label; 11 items	index
+menu/file/6	menu/file	action	File > #6	menus/item/file-6	drop-down lid 162	Down x 6 from the label; 11 items	index
+menu/file/7	menu/file	action	File > #7	menus/item/file-7	drop-down lid 162	Down x 7 from the label; 11 items	index
+menu/file/8	menu/file	submenu	File > #8		drop-down lid 162	Down x 8 from the label; 11 items	index
+menu/file/8/open	menu/file/8	action	File > #8	menus/item/file-8	drop-down lid 162	Down x 8 from the label; 11 items	index
+menu/file/9	menu/file	submenu	File > #9		drop-down lid 162	Down x 9 from the label; 11 items	index
+menu/file/9/open	menu/file/9	action	File > #9	menus/item/file-9	drop-down lid 162	Down x 9 from the label; 11 items	index
+menu/file/10	menu/file	action	File > #10	menus/item/file-10	drop-down lid 162	Down x 10 from the label; 11 items	index
+menu/file/11	menu/file	action	File > #11	menus/item/file-11	drop-down lid 162	Down x 11 from the label; 11 items	index
+menu/edit/1	menu/edit	action	Edit > #1	menus/item/edit-1	drop-down lid 163	Down x 1 from the label; 4 items	index
+menu/edit/2	menu/edit	action	Edit > #2	menus/item/edit-2	drop-down lid 163	Down x 2 from the label; 4 items	index
+menu/edit/3	menu/edit	action	Edit > #3	menus/item/edit-3	drop-down lid 163	Down x 3 from the label; 4 items	index
+menu/edit/4	menu/edit	action	Edit > #4	menus/item/edit-4	drop-down lid 163	Down x 4 from the label; 4 items	index
+menu/add/1	menu/add	action	Add > #1	menus/item/add-1	drop-down lid 164	Down x 1 from the label; 14 items	index
+menu/add/2	menu/add	action	Add > #2	menus/item/add-2	drop-down lid 164	Down x 2 from the label; 14 items	index
+menu/add/3	menu/add	action	Add > #3	menus/item/add-3	drop-down lid 164	Down x 3 from the label; 14 items	index
+menu/add/4	menu/add	action	Add > #4	menus/item/add-4	drop-down lid 164	Down x 4 from the label; 14 items	index
+menu/add/5	menu/add	submenu	Add > #5		drop-down lid 164	Down x 5 from the label; 14 items	index
+menu/add/5/open	menu/add/5	action	Add > #5	menus/item/add-5	drop-down lid 164	Down x 5 from the label; 14 items	index
+menu/add/6	menu/add	action	Add > #6	menus/item/add-6	drop-down lid 164	Down x 6 from the label; 14 items	index
+menu/add/7	menu/add	action	Add > #7	menus/item/add-7	drop-down lid 164	Down x 7 from the label; 14 items	index
+menu/add/8	menu/add	action	Add > #8	menus/item/add-8	drop-down lid 164	Down x 8 from the label; 14 items	index
+menu/add/9	menu/add	action	Add > #9	menus/item/add-9	drop-down lid 164	Down x 9 from the label; 14 items	index
+menu/add/10	menu/add	action	Add > #10	menus/item/add-10	drop-down lid 164	Down x 10 from the label; 14 items	index
+menu/add/11	menu/add	action	Add > #11	menus/item/add-11	drop-down lid 164	Down x 11 from the label; 14 items	index
+menu/add/12	menu/add	action	Add > #12	menus/item/add-12	drop-down lid 164	Down x 12 from the label; 14 items	index
+menu/add/13	menu/add	action	Add > #13	menus/item/add-13	drop-down lid 164	Down x 13 from the label; 14 items	index
+menu/add/14	menu/add	action	Add > #14	menus/item/add-14	drop-down lid 164	Down x 14 from the label; 14 items	index
+menu/patterns/1	menu/patterns	action	Patterns > #1	menus/item/patterns-1	drop-down lid 165	Down x 1 from the label; 20 items	index
+menu/patterns/2	menu/patterns	action	Patterns > #2	menus/item/patterns-2	drop-down lid 165	Down x 2 from the label; 20 items	index
+menu/patterns/3	menu/patterns	action	Patterns > #3	menus/item/patterns-3	drop-down lid 165	Down x 3 from the label; 20 items	index
+menu/patterns/4	menu/patterns	action	Patterns > #4	menus/item/patterns-4	drop-down lid 165	Down x 4 from the label; 20 items	index
+menu/patterns/5	menu/patterns	action	Patterns > #5	menus/item/patterns-5	drop-down lid 165	Down x 5 from the label; 20 items	index
+menu/patterns/6	menu/patterns	action	Patterns > #6	menus/item/patterns-6	drop-down lid 165	Down x 6 from the label; 20 items	index
+menu/patterns/7	menu/patterns	action	Patterns > #7	menus/item/patterns-7	drop-down lid 165	Down x 7 from the label; 20 items	index
+menu/patterns/8	menu/patterns	action	Patterns > #8	menus/item/patterns-8	drop-down lid 165	Down x 8 from the label; 20 items	index
+menu/patterns/9	menu/patterns	action	Patterns > #9	menus/item/patterns-9	drop-down lid 165	Down x 9 from the label; 20 items	index
+menu/patterns/10	menu/patterns	action	Patterns > #10	menus/item/patterns-10	drop-down lid 165	Down x 10 from the label; 20 items	index
+menu/patterns/11	menu/patterns	action	Patterns > #11	menus/item/patterns-11	drop-down lid 165	Down x 11 from the label; 20 items	index
+menu/patterns/12	menu/patterns	action	Patterns > #12	menus/item/patterns-12	drop-down lid 165	Down x 12 from the label; 20 items	index
+menu/patterns/13	menu/patterns	action	Patterns > #13	menus/item/patterns-13	drop-down lid 165	Down x 13 from the label; 20 items	index
+menu/patterns/14	menu/patterns	action	Patterns > #14	menus/item/patterns-14	drop-down lid 165	Down x 14 from the label; 20 items	index
+menu/patterns/15	menu/patterns	action	Patterns > #15	menus/item/patterns-15	drop-down lid 165	Down x 15 from the label; 20 items	index
+menu/patterns/16	menu/patterns	action	Patterns > #16	menus/item/patterns-16	drop-down lid 165	Down x 16 from the label; 20 items	index
+menu/patterns/17	menu/patterns	action	Patterns > #17	menus/item/patterns-17	drop-down lid 165	Down x 17 from the label; 20 items	index
+menu/patterns/18	menu/patterns	action	Patterns > #18	menus/item/patterns-18	drop-down lid 165	Down x 18 from the label; 20 items	index
+menu/patterns/19	menu/patterns	action	Patterns > #19	menus/item/patterns-19	drop-down lid 165	Down x 19 from the label; 20 items	index
+menu/patterns/20	menu/patterns	action	Patterns > #20	menus/item/patterns-20	drop-down lid 165	Down x 20 from the label; 20 items	index
+menu/view/1	menu/view	action	View > #1	menus/item/view-1	drop-down lid 166	Down x 1 from the label; 29 items	index
+menu/view/2	menu/view	action	View > #2	menus/item/view-2	drop-down lid 166	Down x 2 from the label; 29 items	index
+menu/view/3	menu/view	action	View > #3	menus/item/view-3	drop-down lid 166	Down x 3 from the label; 29 items	index
+menu/view/4	menu/view	action	View > #4	menus/item/view-4	drop-down lid 166	Down x 4 from the label; 29 items	index
+menu/view/5	menu/view	action	View > #5	menus/item/view-5	drop-down lid 166	Down x 5 from the label; 29 items	index
+menu/view/6	menu/view	action	View > #6	menus/item/view-6	drop-down lid 166	Down x 6 from the label; 29 items	index
+menu/view/7	menu/view	action	View > #7	menus/item/view-7	drop-down lid 166	Down x 7 from the label; 29 items	index
+menu/view/8	menu/view	action	View > #8	menus/item/view-8	drop-down lid 166	Down x 8 from the label; 29 items	index
+menu/view/9	menu/view	action	View > #9	menus/item/view-9	drop-down lid 166	Down x 9 from the label; 29 items	index
+menu/view/10	menu/view	action	View > #10	menus/item/view-10	drop-down lid 166	Down x 10 from the label; 29 items	index
+menu/view/11	menu/view	submenu	View > #11		drop-down lid 166	Down x 11 from the label; 29 items	index
+menu/view/11/open	menu/view/11	action	View > #11	menus/item/view-11	drop-down lid 166	Down x 11 from the label; 29 items	index
+menu/view/12	menu/view	action	View > #12	menus/item/view-12	drop-down lid 166	Down x 12 from the label; 29 items	index
+menu/view/13	menu/view	action	View > #13	menus/item/view-13	drop-down lid 166	Down x 13 from the label; 29 items	index
+menu/view/14	menu/view	action	View > #14	menus/item/view-14	drop-down lid 166	Down x 14 from the label; 29 items	index
+menu/view/15	menu/view	action	View > #15	menus/item/view-15	drop-down lid 166	Down x 15 from the label; 29 items	index
+menu/view/16	menu/view	action	View > #16	menus/item/view-16	drop-down lid 166	Down x 16 from the label; 29 items	index
+menu/view/17	menu/view	action	View > #17	menus/item/view-17	drop-down lid 166	Down x 17 from the label; 29 items	index
+menu/view/18	menu/view	action	View > #18	menus/item/view-18	drop-down lid 166	Down x 18 from the label; 29 items	index
+menu/view/19	menu/view	submenu	View > #19		drop-down lid 166	Down x 19 from the label; 29 items	index
+menu/view/19/open	menu/view/19	action	View > #19	menus/item/view-19	drop-down lid 166	Down x 19 from the label; 29 items	index
+menu/view/20	menu/view	action	View > #20	menus/item/view-20	drop-down lid 166	Down x 20 from the label; 29 items	index
+menu/view/21	menu/view	action	View > #21	menus/item/view-21	drop-down lid 166	Down x 21 from the label; 29 items	index
+menu/view/22	menu/view	action	View > #22	menus/item/view-22	drop-down lid 166	Down x 22 from the label; 29 items	index
+menu/view/23	menu/view	action	View > #23	menus/item/view-23	drop-down lid 166	Down x 23 from the label; 29 items	index
+menu/view/24	menu/view	action	View > #24	menus/item/view-24	drop-down lid 166	Down x 24 from the label; 29 items	index
+menu/view/25	menu/view	action	View > #25	menus/item/view-25	drop-down lid 166	Down x 25 from the label; 29 items	index
+menu/view/26	menu/view	action	View > #26	menus/item/view-26	drop-down lid 166	Down x 26 from the label; 29 items	index
+menu/view/27	menu/view	action	View > #27	menus/item/view-27	drop-down lid 166	Down x 27 from the label; 29 items	index
+menu/view/28	menu/view	action	View > #28	menus/item/view-28	drop-down lid 166	Down x 28 from the label; 29 items	index
+menu/view/29	menu/view	action	View > #29	menus/item/view-29	drop-down lid 166	Down x 29 from the label; 29 items	index
+menu/options/1	menu/options	action	Options > #1	menus/item/options-1	drop-down lid 167	Down x 1 from the label; 24 items	index
+menu/options/2	menu/options	action	Options > #2	menus/item/options-2	drop-down lid 167	Down x 2 from the label; 24 items	index
+menu/options/3	menu/options	action	Options > #3	menus/item/options-3	drop-down lid 167	Down x 3 from the label; 24 items	index
+menu/options/4	menu/options	action	Options > #4	menus/item/options-4	drop-down lid 167	Down x 4 from the label; 24 items	index
+menu/options/5	menu/options	action	Options > #5	menus/item/options-5	drop-down lid 167	Down x 5 from the label; 24 items	index
+menu/options/6	menu/options	action	Options > #6	menus/item/options-6	drop-down lid 167	Down x 6 from the label; 24 items	index
+menu/options/7	menu/options	action	Options > #7	menus/item/options-7	drop-down lid 167	Down x 7 from the label; 24 items	index
+menu/options/8	menu/options	action	Options > #8	menus/item/options-8	drop-down lid 167	Down x 8 from the label; 24 items	index
+menu/options/9	menu/options	action	Options > #9	menus/item/options-9	drop-down lid 167	Down x 9 from the label; 24 items	index
+menu/options/10	menu/options	action	Options > #10	menus/item/options-10	drop-down lid 167	Down x 10 from the label; 24 items	index
+menu/options/11	menu/options	action	Options > #11	menus/item/options-11	drop-down lid 167	Down x 11 from the label; 24 items	index
+menu/options/12	menu/options	action	Options > #12	menus/item/options-12	drop-down lid 167	Down x 12 from the label; 24 items	index
+menu/options/13	menu/options	action	Options > #13	menus/item/options-13	drop-down lid 167	Down x 13 from the label; 24 items	index
+menu/options/14	menu/options	action	Options > #14	menus/item/options-14	drop-down lid 167	Down x 14 from the label; 24 items	index
+menu/options/15	menu/options	action	Options > #15	menus/item/options-15	drop-down lid 167	Down x 15 from the label; 24 items	index
+menu/options/16	menu/options	action	Options > #16	menus/item/options-16	drop-down lid 167	Down x 16 from the label; 24 items	index
+menu/options/17	menu/options	action	Options > #17	menus/item/options-17	drop-down lid 167	Down x 17 from the label; 24 items	index
+menu/options/18	menu/options	action	Options > #18	menus/item/options-18	drop-down lid 167	Down x 18 from the label; 24 items	index
+menu/options/19	menu/options	action	Options > #19	menus/item/options-19	drop-down lid 167	Down x 19 from the label; 24 items	index
+menu/options/20	menu/options	action	Options > #20	menus/item/options-20	drop-down lid 167	Down x 20 from the label; 24 items	index
+menu/options/21	menu/options	action	Options > #21	menus/item/options-21	drop-down lid 167	Down x 21 from the label; 24 items	index
+menu/options/22	menu/options	action	Options > #22	menus/item/options-22	drop-down lid 167	Down x 22 from the label; 24 items	index
+menu/options/23	menu/options	action	Options > #23	menus/item/options-23	drop-down lid 167	Down x 23 from the label; 24 items	index
+menu/options/24	menu/options	action	Options > #24	menus/item/options-24	drop-down lid 167	Down x 24 from the label; 24 items	index
+menu/tools/1	menu/tools	action	Tools > #1	menus/item/tools-1	drop-down lid 168	Down x 1 from the label; 34 items	index
+menu/tools/2	menu/tools	action	Tools > #2	menus/item/tools-2	drop-down lid 168	Down x 2 from the label; 34 items	index
+menu/tools/3	menu/tools	action	Tools > #3	menus/item/tools-3	drop-down lid 168	Down x 3 from the label; 34 items	index
+menu/tools/4	menu/tools	action	Tools > #4	menus/item/tools-4	drop-down lid 168	Down x 4 from the label; 34 items	index
+menu/tools/5	menu/tools	action	Tools > #5	menus/item/tools-5	drop-down lid 168	Down x 5 from the label; 34 items	index
+menu/tools/6	menu/tools	action	Tools > #6	menus/item/tools-6	drop-down lid 168	Down x 6 from the label; 34 items	index
+menu/tools/7	menu/tools	action	Tools > #7	menus/item/tools-7	drop-down lid 168	Down x 7 from the label; 34 items	index
+menu/tools/8	menu/tools	action	Tools > #8	menus/item/tools-8	drop-down lid 168	Down x 8 from the label; 34 items	index
+menu/tools/9	menu/tools	action	Tools > #9	menus/item/tools-9	drop-down lid 168	Down x 9 from the label; 34 items	index
+menu/tools/10	menu/tools	action	Tools > #10	menus/item/tools-10	drop-down lid 168	Down x 10 from the label; 34 items	index
+menu/tools/11	menu/tools	action	Tools > #11	menus/item/tools-11	drop-down lid 168	Down x 11 from the label; 34 items	index
+menu/tools/12	menu/tools	action	Tools > #12	menus/item/tools-12	drop-down lid 168	Down x 12 from the label; 34 items	index
+menu/tools/13	menu/tools	action	Tools > #13	menus/item/tools-13	drop-down lid 168	Down x 13 from the label; 34 items	index
+menu/tools/14	menu/tools	action	Tools > #14	menus/item/tools-14	drop-down lid 168	Down x 14 from the label; 34 items	index
+menu/tools/15	menu/tools	action	Tools > #15	menus/item/tools-15	drop-down lid 168	Down x 15 from the label; 34 items	index
+menu/tools/16	menu/tools	action	Tools > #16	menus/item/tools-16	drop-down lid 168	Down x 16 from the label; 34 items	index
+menu/tools/17	menu/tools	action	Tools > #17	menus/item/tools-17	drop-down lid 168	Down x 17 from the label; 34 items	index
+menu/tools/18	menu/tools	action	Tools > #18	menus/item/tools-18	drop-down lid 168	Down x 18 from the label; 34 items	index
+menu/tools/19	menu/tools	action	Tools > #19	menus/item/tools-19	drop-down lid 168	Down x 19 from the label; 34 items	index
+menu/tools/20	menu/tools	action	Tools > #20	menus/item/tools-20	drop-down lid 168	Down x 20 from the label; 34 items	index
+menu/tools/21	menu/tools	action	Tools > #21	menus/item/tools-21	drop-down lid 168	Down x 21 from the label; 34 items	index
+menu/tools/22	menu/tools	action	Tools > #22	menus/item/tools-22	drop-down lid 168	Down x 22 from the label; 34 items	index
+menu/tools/23	menu/tools	action	Tools > #23	menus/item/tools-23	drop-down lid 168	Down x 23 from the label; 34 items	index
+menu/tools/24	menu/tools	action	Tools > #24	menus/item/tools-24	drop-down lid 168	Down x 24 from the label; 34 items	index
+menu/tools/25	menu/tools	action	Tools > #25	menus/item/tools-25	drop-down lid 168	Down x 25 from the label; 34 items	index
+menu/tools/26	menu/tools	action	Tools > #26	menus/item/tools-26	drop-down lid 168	Down x 26 from the label; 34 items	index
+menu/tools/27	menu/tools	action	Tools > #27	menus/item/tools-27	drop-down lid 168	Down x 27 from the label; 34 items	index
+menu/tools/28	menu/tools	action	Tools > #28	menus/item/tools-28	drop-down lid 168	Down x 28 from the label; 34 items	index
+menu/tools/29	menu/tools	action	Tools > #29	menus/item/tools-29	drop-down lid 168	Down x 29 from the label; 34 items	index
+menu/tools/30	menu/tools	action	Tools > #30	menus/item/tools-30	drop-down lid 168	Down x 30 from the label; 34 items	index
+menu/tools/31	menu/tools	action	Tools > #31	menus/item/tools-31	drop-down lid 168	Down x 31 from the label; 34 items	index
+menu/tools/32	menu/tools	action	Tools > #32	menus/item/tools-32	drop-down lid 168	Down x 32 from the label; 34 items	index
+menu/tools/33	menu/tools	action	Tools > #33	menus/item/tools-33	drop-down lid 168	Down x 33 from the label; 34 items	index
+menu/tools/34	menu/tools	action	Tools > #34	menus/item/tools-34	drop-down lid 168	Down x 34 from the label; 34 items	index
+menu/help/1	menu/help	action	Help > #1	menus/item/help-1	drop-down lid 169	Down x 1 from the label; 14 items	index
+menu/help/2	menu/help	action	Help > #2	menus/item/help-2	drop-down lid 169	Down x 2 from the label; 14 items	index
+menu/help/3	menu/help	action	Help > #3	menus/item/help-3	drop-down lid 169	Down x 3 from the label; 14 items	index
+menu/help/4	menu/help	action	Help > #4	menus/item/help-4	drop-down lid 169	Down x 4 from the label; 14 items	index
+menu/help/5	menu/help	action	Help > #5	menus/item/help-5	drop-down lid 169	Down x 5 from the label; 14 items	index
+menu/help/6	menu/help	action	Help > #6	menus/item/help-6	drop-down lid 169	Down x 6 from the label; 14 items	index
+menu/help/7	menu/help	action	Help > #7	menus/item/help-7	drop-down lid 169	Down x 7 from the label; 14 items	index
+menu/help/8	menu/help	action	Help > #8	menus/item/help-8	drop-down lid 169	Down x 8 from the label; 14 items	index
+menu/help/9	menu/help	action	Help > #9	menus/item/help-9	drop-down lid 169	Down x 9 from the label; 14 items	index
+menu/help/10	menu/help	action	Help > #10	menus/item/help-10	drop-down lid 169	Down x 10 from the label; 14 items	index
+menu/help/11	menu/help	action	Help > #11	menus/item/help-11	drop-down lid 169	Down x 11 from the label; 14 items	index
+menu/help/12	menu/help	action	Help > #12	menus/item/help-12	drop-down lid 169	Down x 12 from the label; 14 items	index
+menu/help/13	menu/help	action	Help > #13	menus/item/help-13	drop-down lid 169	Down x 13 from the label; 14 items	index
+menu/help/14	menu/help	action	Help > #14	menus/item/help-14	drop-down lid 169	Down x 14 from the label; 14 items	index
+menu/file/2/1	menu/file/2	action	File > #2 > #1	menus/item/file-2-1		File (label); Down x 2, Enter; Down x 1, Enter	index
+menu/file/2/2	menu/file/2	action	File > #2 > #2	menus/item/file-2-2		File (label); Down x 2, Enter; Down x 2, Enter	index
+menu/file/2/3	menu/file/2	action	File > #2 > #3	menus/item/file-2-3		File (label); Down x 2, Enter; Down x 3, Enter	index
+menu/file/2/4	menu/file/2	action	File > #2 > #4	menus/item/file-2-4		File (label); Down x 2, Enter; Down x 4, Enter	index
+menu/file/2/5	menu/file/2	action	File > #2 > #5	menus/item/file-2-5		File (label); Down x 2, Enter; Down x 5, Enter	index
+menu/file/8/1	menu/file/8	action	File > #8 > #1	menus/item/file-8-1		File (label); Down x 8, Enter; Down x 1, Enter	index
+menu/file/9/1	menu/file/9	action	File > #9 > #1	menus/item/file-9-1		File (label); Down x 9, Enter; Down x 1, Enter	index
+menu/file/9/2	menu/file/9	action	File > #9 > #2	menus/item/file-9-2		File (label); Down x 9, Enter; Down x 2, Enter	index
+menu/file/9/3	menu/file/9	action	File > #9 > #3	menus/item/file-9-3		File (label); Down x 9, Enter; Down x 3, Enter	index
+menu/file/9/4	menu/file/9	action	File > #9 > #4	menus/item/file-9-4		File (label); Down x 9, Enter; Down x 4, Enter	index
+menu/file/9/5	menu/file/9	action	File > #9 > #5	menus/item/file-9-5		File (label); Down x 9, Enter; Down x 5, Enter	index
+menu/file/9/6	menu/file/9	action	File > #9 > #6	menus/item/file-9-6		File (label); Down x 9, Enter; Down x 6, Enter	index
+menu/file/9/7	menu/file/9	action	File > #9 > #7	menus/item/file-9-7		File (label); Down x 9, Enter; Down x 7, Enter	index
+menu/file/9/8	menu/file/9	action	File > #9 > #8	menus/item/file-9-8		File (label); Down x 9, Enter; Down x 8, Enter	index
+menu/file/9/9	menu/file/9	submenu	File > #9 > #9			File (label); Down x 9, Enter; Down x 9, Enter	index
+menu/file/9/9/open	menu/file/9/9	action	File > #9 > #9	menus/item/file-9-9		File (label); Down x 9, Enter; Down x 9, Enter	index
+menu/file/9/10	menu/file/9	submenu	File > #9 > #10			File (label); Down x 9, Enter; Down x 10, Enter	index
+menu/file/9/10/open	menu/file/9/10	action	File > #9 > #10	menus/item/file-9-10		File (label); Down x 9, Enter; Down x 10, Enter	index
+menu/file/9/11	menu/file/9	action	File > #9 > #11	menus/item/file-9-11		File (label); Down x 9, Enter; Down x 11, Enter	index
+menu/file/9/12	menu/file/9	action	File > #9 > #12	menus/item/file-9-12		File (label); Down x 9, Enter; Down x 12, Enter	index
+menu/file/9/13	menu/file/9	action	File > #9 > #13	menus/item/file-9-13		File (label); Down x 9, Enter; Down x 13, Enter	index
+menu/file/9/9/1	menu/file/9/9	action	File > #9 > #9 > #1	menus/item/file-9-9-1		File (label); Down x 9, Enter; Down x 9, Enter; Down x 1, Enter	index
+menu/file/9/9/2	menu/file/9/9	action	File > #9 > #9 > #2	menus/item/file-9-9-2		File (label); Down x 9, Enter; Down x 9, Enter; Down x 2, Enter	index
+menu/file/9/10/1	menu/file/9/10	action	File > #9 > #10 > #1	menus/item/file-9-10-1		File (label); Down x 9, Enter; Down x 10, Enter; Down x 1, Enter	index
+menu/file/9/10/2	menu/file/9/10	action	File > #9 > #10 > #2	menus/item/file-9-10-2		File (label); Down x 9, Enter; Down x 10, Enter; Down x 2, Enter	index
+menu/add/5/1	menu/add/5	action	Add > #5 > #1	menus/item/add-5-1		Add (label); Down x 5, Enter; Down x 1, Enter	index
+menu/add/5/2	menu/add/5	action	Add > #5 > #2	menus/item/add-5-2		Add (label); Down x 5, Enter; Down x 2, Enter	index
+menu/add/5/3	menu/add/5	action	Add > #5 > #3	menus/item/add-5-3		Add (label); Down x 5, Enter; Down x 3, Enter	index
+menu/add/5/4	menu/add/5	action	Add > #5 > #4	menus/item/add-5-4		Add (label); Down x 5, Enter; Down x 4, Enter	index
+menu/add/5/5	menu/add/5	action	Add > #5 > #5	menus/item/add-5-5		Add (label); Down x 5, Enter; Down x 5, Enter	index
+menu/view/11/1	menu/view/11	action	View > #11 > #1	menus/item/view-11-1		View (label); Down x 11, Enter; Down x 1, Enter	index
+menu/view/11/2	menu/view/11	action	View > #11 > #2	menus/item/view-11-2		View (label); Down x 11, Enter; Down x 2, Enter	index
+menu/view/11/3	menu/view/11	action	View > #11 > #3	menus/item/view-11-3		View (label); Down x 11, Enter; Down x 3, Enter	index
+menu/view/11/4	menu/view/11	action	View > #11 > #4	menus/item/view-11-4		View (label); Down x 11, Enter; Down x 4, Enter	index
+menu/view/11/5	menu/view/11	action	View > #11 > #5	menus/item/view-11-5		View (label); Down x 11, Enter; Down x 5, Enter	index
+menu/view/11/6	menu/view/11	action	View > #11 > #6	menus/item/view-11-6		View (label); Down x 11, Enter; Down x 6, Enter	index
+menu/view/11/7	menu/view/11	action	View > #11 > #7	menus/item/view-11-7		View (label); Down x 11, Enter; Down x 7, Enter	index
+menu/view/11/8	menu/view/11	action	View > #11 > #8	menus/item/view-11-8		View (label); Down x 11, Enter; Down x 8, Enter	index
+menu/view/11/9	menu/view/11	action	View > #11 > #9	menus/item/view-11-9		View (label); Down x 11, Enter; Down x 9, Enter	index
+menu/view/11/10	menu/view/11	action	View > #11 > #10	menus/item/view-11-10		View (label); Down x 11, Enter; Down x 10, Enter	index
+menu/view/11/11	menu/view/11	action	View > #11 > #11	menus/item/view-11-11		View (label); Down x 11, Enter; Down x 11, Enter	index
+menu/view/11/12	menu/view/11	action	View > #11 > #12	menus/item/view-11-12		View (label); Down x 11, Enter; Down x 12, Enter	index
+menu/view/11/13	menu/view/11	action	View > #11 > #13	menus/item/view-11-13		View (label); Down x 11, Enter; Down x 13, Enter	index
+menu/view/11/14	menu/view/11	action	View > #11 > #14	menus/item/view-11-14		View (label); Down x 11, Enter; Down x 14, Enter	index
+menu/view/11/15	menu/view/11	action	View > #11 > #15	menus/item/view-11-15		View (label); Down x 11, Enter; Down x 15, Enter	index
+menu/view/11/16	menu/view/11	action	View > #11 > #16	menus/item/view-11-16		View (label); Down x 11, Enter; Down x 16, Enter	index
+menu/view/11/17	menu/view/11	action	View > #11 > #17	menus/item/view-11-17		View (label); Down x 11, Enter; Down x 17, Enter	index
+menu/view/11/18	menu/view/11	action	View > #11 > #18	menus/item/view-11-18		View (label); Down x 11, Enter; Down x 18, Enter	index
+menu/view/19/1	menu/view/19	action	View > #19 > #1	menus/item/view-19-1		View (label); Down x 19, Enter; Down x 1, Enter	index
+menu/view/19/2	menu/view/19	action	View > #19 > #2	menus/item/view-19-2		View (label); Down x 19, Enter; Down x 2, Enter	index
+menu/view/19/3	menu/view/19	action	View > #19 > #3	menus/item/view-19-3		View (label); Down x 19, Enter; Down x 3, Enter	index
+menu/view/19/4	menu/view/19	action	View > #19 > #4	menus/item/view-19-4		View (label); Down x 19, Enter; Down x 4, Enter	index
+menu/view/19/5	menu/view/19	action	View > #19 > #5	menus/item/view-19-5		View (label); Down x 19, Enter; Down x 5, Enter	index
+menu/view/19/6	menu/view/19	action	View > #19 > #6	menus/item/view-19-6		View (label); Down x 19, Enter; Down x 6, Enter	index
+menu/view/19/7	menu/view/19	action	View > #19 > #7	menus/item/view-19-7		View (label); Down x 19, Enter; Down x 7, Enter	index
+topbar	root	toolbar	Top bar (under the main form)				index
+topbar/twpcontrol	topbar	toolbar	TWPControl #16		lid 16 parent lid 14 TWPControl	at 372,82 3468x2078 vis 1	index
+topbar/twpcontrol/open	topbar/twpcontrol	action	TWPControl #16	topbar/part/twpcontrol	lid 16 parent lid 14 TWPControl	at 372,82 3468x2078 vis 1	index
+topbar/twpcontrol-2	topbar	toolbar	TWPControl #49		lid 49 parent lid 14 TWPControl	at 0,82 364x2078 vis 1	index
+topbar/twpcontrol-2/open	topbar/twpcontrol-2	action	TWPControl #49	topbar/part/twpcontrol-2	lid 49 parent lid 14 TWPControl	at 0,82 364x2078 vis 1	index
+topbar/tquickcontrolbar	topbar	toolbar	TQuickControlBar #50		lid 50 parent lid 14 TQuickControlBar	at 0,0 3840x82 vis 1	index
+topbar/tquickcontrolbar/open	topbar/tquickcontrolbar	action	TQuickControlBar #50	topbar/part/tquickcontrolbar	lid 50 parent lid 14 TQuickControlBar	at 0,0 3840x82 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar	topbar/tquickcontrolbar	toolbar	TQuickEditToolBar #51		lid 51 parent lid 50 TQuickEditToolBar	at 0,0 3839x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/open	topbar/tquickcontrolbar/tquickedittoolbar	action	TQuickEditToolBar #51	topbar/part/tquickedittoolbar	lid 51 parent lid 50 TQuickEditToolBar	at 0,0 3839x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel	topbar/tquickcontrolbar/tquickedittoolbar	toolbar	TQuickEditToolbarPanel #52		lid 52 parent lid 51 TQuickEditToolbarPanel	at 861,0 172x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel/open	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel	action	TQuickEditToolbarPanel #52	topbar/part/tquickedittoolbarpanel	lid 52 parent lid 51 TQuickEditToolbarPanel	at 861,0 172x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar-2	topbar/tquickcontrolbar	toolbar	TQuickEditToolBar #71		lid 71 parent lid 50 TQuickEditToolBar	at 0,41 3839x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/open	topbar/tquickcontrolbar/tquickedittoolbar-2	action	TQuickEditToolBar #71	topbar/part/tquickedittoolbar-2	lid 71 parent lid 50 TQuickEditToolBar	at 0,41 3839x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-2	topbar/tquickcontrolbar/tquickedittoolbar-2	toolbar	TQuickEditToolbarPanel #72		lid 72 parent lid 71 TQuickEditToolbarPanel	at 935,0 172x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-2/open	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-2	action	TQuickEditToolbarPanel #72	topbar/part/tquickedittoolbarpanel-2	lid 72 parent lid 71 TQuickEditToolbarPanel	at 935,0 172x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-3	topbar/tquickcontrolbar/tquickedittoolbar-2	toolbar	TQuickEditToolbarPanel #73		lid 73 parent lid 71 TQuickEditToolbarPanel	at 532,0 92x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-3/open	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-3	action	TQuickEditToolbarPanel #73	topbar/part/tquickedittoolbarpanel-3	lid 73 parent lid 71 TQuickEditToolbarPanel	at 532,0 92x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-4	topbar/tquickcontrolbar/tquickedittoolbar-2	toolbar	TQuickEditToolbarPanel #74		lid 74 parent lid 71 TQuickEditToolbarPanel	at 900,0 35x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-4/open	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-4	action	TQuickEditToolbarPanel #74	topbar/part/tquickedittoolbarpanel-4	lid 74 parent lid 71 TQuickEditToolbarPanel	at 900,0 35x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-5	topbar/tquickcontrolbar/tquickedittoolbar-2	toolbar	TQuickEditToolbarPanel #75		lid 75 parent lid 71 TQuickEditToolbarPanel	at 1,0 300x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-5/open	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-5	action	TQuickEditToolbarPanel #75	topbar/part/tquickedittoolbarpanel-5	lid 75 parent lid 71 TQuickEditToolbarPanel	at 1,0 300x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-6	topbar/tquickcontrolbar/tquickedittoolbar-2	toolbar	TQuickEditToolbarPanel #76		lid 76 parent lid 71 TQuickEditToolbarPanel	at 624,0 144x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-6/open	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-6	action	TQuickEditToolbarPanel #76	topbar/part/tquickedittoolbarpanel-6	lid 76 parent lid 71 TQuickEditToolbarPanel	at 624,0 144x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-7	topbar/tquickcontrolbar/tquickedittoolbar	toolbar	TQuickEditToolbarPanel #77		lid 77 parent lid 51 TQuickEditToolbarPanel	at 1033,0 156x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-7/open	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-7	action	TQuickEditToolbarPanel #77	topbar/part/tquickedittoolbarpanel-7	lid 77 parent lid 51 TQuickEditToolbarPanel	at 1033,0 156x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-8	topbar/tquickcontrolbar/tquickedittoolbar	toolbar	TQuickEditToolbarPanel #78		lid 78 parent lid 51 TQuickEditToolbarPanel	at 301,0 196x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-8/open	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-8	action	TQuickEditToolbarPanel #78	topbar/part/tquickedittoolbarpanel-8	lid 78 parent lid 51 TQuickEditToolbarPanel	at 301,0 196x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-9	topbar/tquickcontrolbar/tquickedittoolbar	toolbar	TQuickEditToolbarPanel #79		lid 79 parent lid 51 TQuickEditToolbarPanel	at 497,0 136x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-9/open	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-9	action	TQuickEditToolbarPanel #79	topbar/part/tquickedittoolbarpanel-9	lid 79 parent lid 51 TQuickEditToolbarPanel	at 497,0 136x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-10	topbar/tquickcontrolbar/tquickedittoolbar	toolbar	TQuickEditToolbarPanel #80		lid 80 parent lid 51 TQuickEditToolbarPanel	at 1,0 300x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-10/open	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-10	action	TQuickEditToolbarPanel #80	topbar/part/tquickedittoolbarpanel-10	lid 80 parent lid 51 TQuickEditToolbarPanel	at 1,0 300x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-10/tnewmenu	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-10	toolbar	TNewMenu #81		lid 81 parent lid 80 TNewMenu	at 3,4 293x33 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-10/tnewmenu/open	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-10/tnewmenu	action	TNewMenu #81	topbar/part/tnewmenu	lid 81 parent lid 80 TNewMenu	at 3,4 293x33 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-11	topbar/tquickcontrolbar/tquickedittoolbar	toolbar	TQuickEditToolbarPanel #82		lid 82 parent lid 51 TQuickEditToolbarPanel	at 3771,0 68x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-11/open	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-11	action	TQuickEditToolbarPanel #82	topbar/part/tquickedittoolbarpanel-11	lid 82 parent lid 51 TQuickEditToolbarPanel	at 3771,0 68x41 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-12	topbar/tquickcontrolbar/tquickedittoolbar	toolbar	TQuickEditToolbarPanel #83		lid 83 parent lid 51 TQuickEditToolbarPanel	at 765,0 96x40 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-12/open	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-12	action	TQuickEditToolbarPanel #83	topbar/part/tquickedittoolbarpanel-12	lid 83 parent lid 51 TQuickEditToolbarPanel	at 765,0 96x40 vis 1	index
+topbar/tquickcontrolbar/tquickedittoolbar/splitter-1	topbar/tquickcontrolbar/tquickedittoolbar	toolbar	Splitter_1		lid 84 parent lid 51 TQuickEditToolbarPanel	at 1191,0 2580x41 vis 1	memory
+topbar/tquickcontrolbar/tquickedittoolbar/splitter-1/open	topbar/tquickcontrolbar/tquickedittoolbar/splitter-1	action	Splitter_1	topbar/part/splitter-1	lid 84 parent lid 51 TQuickEditToolbarPanel	at 1191,0 2580x41 vis 1	memory
+topbar/twpcontrol-3	topbar	toolbar	TWPControl #92		lid 92 parent lid 53 TWPControl	at 167,28 112x41 vis 1	index
+topbar/twpcontrol-3/open	topbar/twpcontrol-3	action	TWPControl #92	topbar/part/twpcontrol-3	lid 92 parent lid 53 TWPControl	at 167,28 112x41 vis 1	index
+topbar/tquickcontrolbar-2	topbar	action	TQuickControlBar #103	topbar/part/tquickcontrolbar-2	lid 103 parent lid 14 TQuickControlBar	at 0,2160 3840x0 vis 1	index
+topbar/twpcontrol-4	topbar	action	TWPControl #109	topbar/part/twpcontrol-4	lid 109 parent lid 14 TWPControl	at 3840,82 0x2078 vis 1	index
+topbar/twpcontrol/click	topbar/twpcontrol	action	TWPControl #1	topbar/click/twpcontrol	features/topbar.tsv	scenarios/topbar/click-twpcontrol.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/twpcontrol-2/click	topbar/twpcontrol-2	action	TWPControl #2	topbar/click/twpcontrol-2	features/topbar.tsv	scenarios/topbar/click-twpcontrol-2.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/twpcontrol-3/click	topbar/twpcontrol-3	action	TWPControl #3	topbar/click/twpcontrol-3	features/topbar.tsv	scenarios/topbar/click-twpcontrol-3.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/click	topbar/tquickcontrolbar/tquickedittoolbar	action	TQuickEditToolBar #1	topbar/click/tquickedittoolbar	features/topbar.tsv	scenarios/topbar/click-tquickedittoolbar.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/click	topbar/tquickcontrolbar/tquickedittoolbar-2	action	TQuickEditToolBar #2	topbar/click/tquickedittoolbar-2	features/topbar.tsv	scenarios/topbar/click-tquickedittoolbar-2.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-10/tnewmenu/click	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-10/tnewmenu	action	TNewMenu #1	topbar/click/tnewmenu	features/topbar.tsv	scenarios/topbar/click-tnewmenu.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/splitter-1/click	topbar/tquickcontrolbar/tquickedittoolbar/splitter-1	action	Splitter_1(TQuickEditToolbarPanel #13)	topbar/click/splitter-1	features/topbar.tsv	scenarios/topbar/click-splitter-1.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel/click	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel	action	TQuickEditToolbarPanel #1	topbar/click/tquickedittoolbarpanel	features/topbar.tsv	scenarios/topbar/click-tquickedittoolbarpanel.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-2/click	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-2	action	TQuickEditToolbarPanel #2	topbar/click/tquickedittoolbarpanel-2	features/topbar.tsv	scenarios/topbar/click-tquickedittoolbarpanel-2.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-3/click	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-3	action	TQuickEditToolbarPanel #3	topbar/click/tquickedittoolbarpanel-3	features/topbar.tsv	scenarios/topbar/click-tquickedittoolbarpanel-3.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-4/click	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-4	action	TQuickEditToolbarPanel #4	topbar/click/tquickedittoolbarpanel-4	features/topbar.tsv	scenarios/topbar/click-tquickedittoolbarpanel-4.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-5/click	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-5	action	TQuickEditToolbarPanel #5	topbar/click/tquickedittoolbarpanel-5	features/topbar.tsv	scenarios/topbar/click-tquickedittoolbarpanel-5.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-6/click	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-6	action	TQuickEditToolbarPanel #6	topbar/click/tquickedittoolbarpanel-6	features/topbar.tsv	scenarios/topbar/click-tquickedittoolbarpanel-6.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-7/click	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-7	action	TQuickEditToolbarPanel #7	topbar/click/tquickedittoolbarpanel-7	features/topbar.tsv	scenarios/topbar/click-tquickedittoolbarpanel-7.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-8/click	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-8	action	TQuickEditToolbarPanel #8	topbar/click/tquickedittoolbarpanel-8	features/topbar.tsv	scenarios/topbar/click-tquickedittoolbarpanel-8.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-9/click	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-9	action	TQuickEditToolbarPanel #9	topbar/click/tquickedittoolbarpanel-9	features/topbar.tsv	scenarios/topbar/click-tquickedittoolbarpanel-9.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-10/click	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-10	action	TQuickEditToolbarPanel #10	topbar/click/tquickedittoolbarpanel-10	features/topbar.tsv	scenarios/topbar/click-tquickedittoolbarpanel-10.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-11/click	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-11	action	TQuickEditToolbarPanel #11	topbar/click/tquickedittoolbarpanel-11	features/topbar.tsv	scenarios/topbar/click-tquickedittoolbarpanel-11.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-12/click	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-12	action	TQuickEditToolbarPanel #12	topbar/click/tquickedittoolbarpanel-12	features/topbar.tsv	scenarios/topbar/click-tquickedittoolbarpanel-12.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/twpcontrol/rclick	topbar/twpcontrol	action	TWPControl #1	topbar/rclick/twpcontrol	features/topbar.tsv	scenarios/topbar/rclick-twpcontrol.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/twpcontrol-2/rclick	topbar/twpcontrol-2	action	TWPControl #2	topbar/rclick/twpcontrol-2	features/topbar.tsv	scenarios/topbar/rclick-twpcontrol-2.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/twpcontrol-3/rclick	topbar/twpcontrol-3	action	TWPControl #3	topbar/rclick/twpcontrol-3	features/topbar.tsv	scenarios/topbar/rclick-twpcontrol-3.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/rclick	topbar/tquickcontrolbar/tquickedittoolbar	action	TQuickEditToolBar #1	topbar/rclick/tquickedittoolbar	features/topbar.tsv	scenarios/topbar/rclick-tquickedittoolbar.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/rclick	topbar/tquickcontrolbar/tquickedittoolbar-2	action	TQuickEditToolBar #2	topbar/rclick/tquickedittoolbar-2	features/topbar.tsv	scenarios/topbar/rclick-tquickedittoolbar-2.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-10/tnewmenu/rclick	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-10/tnewmenu	action	TNewMenu #1	topbar/rclick/tnewmenu	features/topbar.tsv	scenarios/topbar/rclick-tnewmenu.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/splitter-1/rclick	topbar/tquickcontrolbar/tquickedittoolbar/splitter-1	action	Splitter_1(TQuickEditToolbarPanel #13)	topbar/rclick/splitter-1	features/topbar.tsv	scenarios/topbar/rclick-splitter-1.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel/rclick	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel	action	TQuickEditToolbarPanel #1	topbar/rclick/tquickedittoolbarpanel	features/topbar.tsv	scenarios/topbar/rclick-tquickedittoolbarpanel.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-2/rclick	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-2	action	TQuickEditToolbarPanel #2	topbar/rclick/tquickedittoolbarpanel-2	features/topbar.tsv	scenarios/topbar/rclick-tquickedittoolbarpanel-2.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-3/rclick	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-3	action	TQuickEditToolbarPanel #3	topbar/rclick/tquickedittoolbarpanel-3	features/topbar.tsv	scenarios/topbar/rclick-tquickedittoolbarpanel-3.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-4/rclick	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-4	action	TQuickEditToolbarPanel #4	topbar/rclick/tquickedittoolbarpanel-4	features/topbar.tsv	scenarios/topbar/rclick-tquickedittoolbarpanel-4.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-5/rclick	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-5	action	TQuickEditToolbarPanel #5	topbar/rclick/tquickedittoolbarpanel-5	features/topbar.tsv	scenarios/topbar/rclick-tquickedittoolbarpanel-5.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-6/rclick	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-6	action	TQuickEditToolbarPanel #6	topbar/rclick/tquickedittoolbarpanel-6	features/topbar.tsv	scenarios/topbar/rclick-tquickedittoolbarpanel-6.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-7/rclick	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-7	action	TQuickEditToolbarPanel #7	topbar/rclick/tquickedittoolbarpanel-7	features/topbar.tsv	scenarios/topbar/rclick-tquickedittoolbarpanel-7.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-8/rclick	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-8	action	TQuickEditToolbarPanel #8	topbar/rclick/tquickedittoolbarpanel-8	features/topbar.tsv	scenarios/topbar/rclick-tquickedittoolbarpanel-8.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-9/rclick	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-9	action	TQuickEditToolbarPanel #9	topbar/rclick/tquickedittoolbarpanel-9	features/topbar.tsv	scenarios/topbar/rclick-tquickedittoolbarpanel-9.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-10/rclick	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-10	action	TQuickEditToolbarPanel #10	topbar/rclick/tquickedittoolbarpanel-10	features/topbar.tsv	scenarios/topbar/rclick-tquickedittoolbarpanel-10.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-11/rclick	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-11	action	TQuickEditToolbarPanel #11	topbar/rclick/tquickedittoolbarpanel-11	features/topbar.tsv	scenario なし: この版で右クリックしても、メニューは出なかった(右上の Memory の欄と推定。効果の確認は未了)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-12/rclick	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-12	action	TQuickEditToolbarPanel #12	topbar/rclick/tquickedittoolbarpanel-12	features/topbar.tsv	scenarios/topbar/rclick-tquickedittoolbarpanel-12.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/twpcontrol/wheel	topbar/twpcontrol	action	TWPControl #	topbar/wheel/twpcontrol	features/topbar.tsv	scenarios/topbar/wheel-twpcontrol.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/twpcontrol-2/wheel	topbar/twpcontrol-2	action	TWPControl #-2	topbar/wheel/twpcontrol-2	features/topbar.tsv	scenarios/topbar/wheel-twpcontrol-2.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/twpcontrol-3/wheel	topbar/twpcontrol-3	action	TWPControl #-3	topbar/wheel/twpcontrol-3	features/topbar.tsv	scenarios/topbar/wheel-twpcontrol-3.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/wheel	topbar/tquickcontrolbar/tquickedittoolbar	action	TQuickEditToolBar #1	topbar/wheel/tquickedittoolbar	features/topbar.tsv	scenarios/topbar/wheel-tquickedittoolbar.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/wheel	topbar/tquickcontrolbar/tquickedittoolbar-2	action	TQuickEditToolBar #2	topbar/wheel/tquickedittoolbar-2	features/topbar.tsv	scenarios/topbar/wheel-tquickedittoolbar-2.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel/wheel	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel	action	TQuickEditToolbarPanel #1	topbar/wheel/tquickedittoolbarpanel	features/topbar.tsv	scenarios/topbar/wheel-tquickedittoolbarpanel.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-2/wheel	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-2	action	TQuickEditToolbarPanel #2	topbar/wheel/tquickedittoolbarpanel-2	features/topbar.tsv	scenarios/topbar/wheel-tquickedittoolbarpanel-2.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-3/wheel	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-3	action	TQuickEditToolbarPanel #3	topbar/wheel/tquickedittoolbarpanel-3	features/topbar.tsv	scenarios/topbar/wheel-tquickedittoolbarpanel-3.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-4/wheel	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-4	action	TQuickEditToolbarPanel #4	topbar/wheel/tquickedittoolbarpanel-4	features/topbar.tsv	scenarios/topbar/wheel-tquickedittoolbarpanel-4.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-5/wheel	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-5	action	TQuickEditToolbarPanel #5	topbar/wheel/tquickedittoolbarpanel-5	features/topbar.tsv	scenarios/topbar/wheel-tquickedittoolbarpanel-5.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-6/wheel	topbar/tquickcontrolbar/tquickedittoolbar-2/tquickedittoolbarpanel-6	action	TQuickEditToolbarPanel #6	topbar/wheel/tquickedittoolbarpanel-6	features/topbar.tsv	scenarios/topbar/wheel-tquickedittoolbarpanel-6.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-7/wheel	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-7	action	TQuickEditToolbarPanel #7	topbar/wheel/tquickedittoolbarpanel-7	features/topbar.tsv	scenarios/topbar/wheel-tquickedittoolbarpanel-7.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-8/wheel	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-8	action	TQuickEditToolbarPanel #8	topbar/wheel/tquickedittoolbarpanel-8	features/topbar.tsv	scenario なし: この版でホイールの効果が観測されなかった(原因は未確認)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-9/wheel	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-9	action	TQuickEditToolbarPanel #9	topbar/wheel/tquickedittoolbarpanel-9	features/topbar.tsv	scenarios/topbar/wheel-tquickedittoolbarpanel-9.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-10/wheel	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-10	action	TQuickEditToolbarPanel #10	topbar/wheel/tquickedittoolbarpanel-10	features/topbar.tsv	scenarios/topbar/wheel-tquickedittoolbarpanel-10.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-11/wheel	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-11	action	TQuickEditToolbarPanel #11	topbar/wheel/tquickedittoolbarpanel-11	features/topbar.tsv	scenarios/topbar/wheel-tquickedittoolbarpanel-11.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-12/wheel	topbar/tquickcontrolbar/tquickedittoolbar/tquickedittoolbarpanel-12	action	TQuickEditToolbarPanel #12	topbar/wheel/tquickedittoolbarpanel-12	features/topbar.tsv	scenarios/topbar/wheel-tquickedittoolbarpanel-12.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/twpcontrol/drag	topbar/twpcontrol	action	TWPControl #1	topbar/drag/twpcontrol	features/topbar.tsv	scenarios/topbar/drag-twpcontrol.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/twpcontrol-2/drag	topbar/twpcontrol-2	action	TWPControl #2	topbar/drag/twpcontrol-2	features/topbar.tsv	scenarios/topbar/drag-twpcontrol-2.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/twpcontrol-3/drag	topbar/twpcontrol-3	action	TWPControl #3	topbar/drag/twpcontrol-3	features/topbar.tsv	scenarios/topbar/drag-twpcontrol-3.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/tquickcontrolbar/tquickedittoolbar/splitter-1/drag	topbar/tquickcontrolbar/tquickedittoolbar/splitter-1	action	Splitter_1(TQuickEditToolbarPanel #13)	topbar/drag/splitter-1	features/topbar.tsv	scenarios/topbar/drag-splitter-1.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)	index
+topbar/value/memory	topbar	action	Memory Usage(上段右の「N MB」)	topbar/value/memory	features/topbar.tsv	scenarios/topbar/memory-usage-value.mjs(ゲストのメモリの「 MB」の文字列。guestText。3 秒後にも、ゲストが K32 を呼び直し、「N MB」が新しい値に合う)	index
+topbar/value/cpu	topbar	action	CPU Load(左上の数字)	topbar/value/cpu	features/topbar.tsv	未実装: 単位の無い数字の読み方が未確定(過去調査メモは git 履歴に保存)	index
+topbar/value/fps	topbar	action	Frame Rate(右下。View FPS の時)	topbar/value/fps	features/topbar.tsv	未実装: 右クリック「Misc」→「View FPS」の項目の位置が未確定(過去調査メモは git 履歴に保存)	index
+topbar/value/tempo	topbar	action	テンポ(BPM)の表示(140.000 など)	topbar/value/tempo	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存；右クリック項目は実測済み)	index
+topbar/value/position	topbar	action	Song position の表示(B:S:T・M:S:CS)	topbar/value/position	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/rclick/tempo	topbar	action	Tempo #1(テンポの右クリック)	topbar/rclick/tempo	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/rclick/song-position	topbar	action	Song Position(位置の右クリック)	topbar/rclick/song-position	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/rclick/pattern-selector	topbar	action	Pattern Selector(パターン番号の右クリック)	topbar/rclick/pattern-selector	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/click/metronome	topbar	action	Metronome(点灯)	topbar/click/metronome	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/click/precount	topbar	action	Precount(点灯)	topbar/click/precount	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/click/loop-record	topbar	action	Loop record(点灯)	topbar/click/loop-record	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/click/blend-record	topbar	action	Blend record(点灯)	topbar/click/blend-record	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/click/start-on-input	topbar	action	Start on input(点灯)	topbar/click/start-on-input	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/click/view-pl	topbar	action	View pl(ウィンドウの切り替え)	topbar/click/view-pl	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/click/view-pr	topbar	action	View pr(ウィンドウの切り替え)	topbar/click/view-pr	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/click/view-ss	topbar	action	View ss(ウィンドウの切り替え)	topbar/click/view-ss	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/click/view-fx	topbar	action	View fx(ウィンドウの切り替え)	topbar/click/view-fx	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/click/view-sb	topbar	action	View sb(ウィンドウの切り替え)	topbar/click/view-sb	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/click/view-projpicker	topbar	action	View projpicker(ウィンドウの切り替え)	topbar/click/view-projpicker	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/click/view-plugpicker	topbar	action	View plugpicker(ウィンドウの切り替え)	topbar/click/view-plugpicker	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/click/view-tt	topbar	action	View tt(ウィンドウの切り替え)	topbar/click/view-tt	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/click/view-kb	topbar	action	View kb(ウィンドウの切り替え)	topbar/click/view-kb	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/command/undo	topbar	action	Undo(直前の操作を戻す)	topbar/command/undo	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/command/save-as	topbar	action	Save as(保存のウィンドウ)	topbar/command/save-as	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/command/render	topbar	action	Render(レンダリングのウィンドウ)	topbar/command/render	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/command/edit-audio	topbar	action	Edit audio(音声の編集のウィンドウ)	topbar/command/edit-audio	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/hint/tooltip	topbar	action	ヒントバー(マウスを部品に止めた時の文字)	topbar/hint/tooltip	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+context-menu/channel-rack	root	context-menu	Channel rack				index
+context-menu/channel-rack/open	context-menu/channel-rack	action	right-click Channel rack	windows/popup/right-click-channel-rack	TStepSeqForm lid 17, offset 20,60 in its rectangle	drop-down lid 170 at 392,142 162x344	index
+context-menu/mixer	root	context-menu	Mixer				index
+context-menu/mixer/open	context-menu/mixer	action	right-click Mixer	windows/popup/right-click-mixer	TFXForm lid 64, offset 20,60 in its rectangle	drop-down lid 171 at 439,1417 251x727	index
+context-menu/playlist	root	context-menu	Playlist				index
+context-menu/playlist/open	context-menu/playlist	action	right-click Playlist	windows/popup/right-click-playlist	TEventEditForm lid 53, offset 20,60 in its rectangle	drop-down lid 172 at 878,147 103x96	index
+window/browser	root	window	Browser				index
+window/browser/tedgebrowser	window/browser	action	TEdgeBrowser #70 under the Browser	windows/child/tedgebrowser	lid 70 TEdgeBrowser under lid 68 TSampleListForm	at 0,0 364x2009 (the Browser's web content)	index
+window/tpluglistform	root	window	PlugList				index
+window/tpluglistform/open	window/tpluglistform	action	PlugList	windows/window/tpluglistform	key F8 -> lid 270 class TPlugListForm	top-level, at 0,0 3840x2160	memory
+window/tmidiform	root	window	Settings - MIDI input / output devices				index
+window/tmidiform/open	window/tmidiform	action	Settings - MIDI input / output devices	windows/window/tmidiform	key F10 -> lid 22 class TMIDIForm	top-level, at 1586,630 668x900	memory
+window/tmidiform-2	root	window	Settings - Project credits				index
+window/tmidiform-2/open	window/tmidiform-2	action	Settings - Project credits	windows/window/tmidiform-2	key F11 -> lid 22 class TMIDIForm	top-level, at 1586,630 668x900	memory
+window/tpluglistform-2	root	window	PlugList				index
+window/tpluglistform-2/open	window/tpluglistform-2	action	PlugList	windows/window/tpluglistform-2	key Alt+F8 -> lid 271 class TPlugListForm	top-level, at 0,0 3840x2160	memory
+window/rack	root	window	Channel rack				index
+window/rack/add	window/rack	action	Channel rack: add a channel (the + under the channels)	windows/rack/add	features/windows.tsv	click the + (rack offset from the table's rectangle), then the picture and the drop-downs are read	index
+window/rack/remove	window/rack	action	Channel rack: remove a channel	windows/rack/remove	features/windows.tsv	scenarios/windows/rack-remove.mjs	index
+window/rack/mute	window/rack	action	Channel rack: mute (LED)	windows/rack/mute	features/windows.tsv	press the LED of row 1 twice (the picture hash of the LED area)	index
+window/rack/solo	window/rack	action	Channel rack: solo	windows/rack/solo	features/windows.tsv	scenarios/windows/rack-solo.mjs	index
+window/rack/knob	window/rack	action	Channel rack: knob (drag)	windows/rack/knob	features/windows.tsv	drag the knob of a row up and down (the hash of the knob area)	index
+window/rack/graph-editor	window/rack	action	Channel rack: graph editor	windows/rack/graph-editor	features/windows.tsv	scenarios/windows/rack-graph-editor.mjs	index
+window/rack/menu	window/rack	action	Channel rack: right-click menu	windows/rack/menu	features/windows.tsv	right-click a channel's name; count the new drop-downs; Escape closes it	index
+window/rack/select	window/rack	action	Channel rack: select a channel (name click)	windows/rack/select	features/windows.tsv	click a channel's name (the hash of the row strip)	index
+window/step	root	window	Step sequencer				index
+window/step/toggle	window/step	action	Step sequencer: a step is pressed on and off	windows/step/toggle	features/windows.tsv	press a step of the Channel rack twice (the hash of the row's steps)	index
+window/step/open	window/step	action	Step sequencer: open the window	windows/step/open	features/windows.tsv	scenarios/windows/step-open.mjs	index
+window/playlist	root	window	Playlist				index
+window/playlist/tool-select	window/playlist	action	Playlist tool: select	windows/playlist/tool-select	features/windows.tsv	scenarios/windows/playlist-tool-select.mjs	index
+window/playlist/tool-draw	window/playlist	action	Playlist tool: draw	windows/playlist/tool-draw	features/windows.tsv	scenarios/windows/playlist-tool-draw.mjs	index
+window/playlist/tool-erase	window/playlist	action	Playlist tool: erase	windows/playlist/tool-erase	features/windows.tsv	the Delete tool (the caption's ⊘) is chosen and a click on a clip the Draw tool placed removes it: the cell before, after the placing and after the click (scenarios/windows/playlist-tool-erase.mjs)	index
+window/playlist/clip-place	window/playlist	action	Playlist clip: place (a click on the grid)	windows/playlist/clip-place	features/windows.tsv	click a cell of the grid (track and bar offsets from the table's rectangle)	index
+window/playlist/clip-move	window/playlist	action	Playlist clip: move	windows/playlist/clip-move	features/windows.tsv	a clip placed on track 5 bar 4 is dragged by its middle to bar 8 (the Draw tool): the old cell is emptied and the new cell is filled (scenarios/windows/playlist-clip-move.mjs)	index
+window/playlist/clip-delete	window/playlist	action	Playlist clip: delete	windows/playlist/clip-delete	features/windows.tsv	a clip selected by the Select tool's marquee, then the Delete key: the clip's cell is read before, after the placing, after the selection and after the key (scenarios/windows/playlist-clip-delete.mjs)	index
+window/playlist/track	window/playlist	action	Playlist track	windows/playlist/track	features/windows.tsv	a click on track 4's name moves the track's frame (at the grid's left edge) from track 2 to track 4; the name is read as ink (scenarios/windows/playlist-track.mjs)	index
+window/playlist/zoom	window/playlist	action	Playlist: zoom (Ctrl + wheel)	windows/playlist/zoom	features/windows.tsv	Ctrl + wheel (2 notches, Control held down first) over the grid: the grid's picture changes; the zoom is not taken back (the wheel down does nothing after it), so this is the last Playlist scenario in ID order (scenarios/windows/playlist-zoom.mjs)	index
+window/playlist/snap	window/playlist	action	Playlist: snap	windows/playlist/snap	features/windows.tsv	the snap drop-down (Line, in the main toolbar) is opened and ArrowDown and Enter choose the item below: the label's picture changes; ArrowUp and Enter put it back (scenarios/windows/playlist-snap.mjs)	index
+window/playlist/marker	window/playlist	action	Playlist: marker	windows/playlist/marker	features/windows.tsv	a click on the ruler at bar 6: the ruler's picture changes (scenarios/windows/playlist-marker.mjs)	index
+window/playlist/range	window/playlist	action	Playlist: range selection	windows/playlist/range	features/windows.tsv	a marquee (the Select tool) over a clip selects it: the clip's cell picture changes (scenarios/windows/playlist-range.mjs)	index
+window/playlist/menu	window/playlist	action	Playlist: right-click menu	windows/playlist/menu	features/windows.tsv	right-click the grid; count the new drop-downs	index
+window/piano	root	window	Piano roll				index
+window/piano/open	window/piano	action	Piano roll: open (F7)	windows/piano/open	features/windows.tsv	F7 with channel 1 selected; the child is read from the table	index
+window/piano/close	window/piano	action	Piano roll: close	windows/piano/close	features/windows.tsv	Escape; the child is read from the table	index
+window/piano/tool-pencil	window/piano	action	Piano roll tool: pencil	windows/piano/tool-pencil	features/windows.tsv	Shift+P switches from Select to Draw; the click changes pixels in the clicked column (piano-note-tool-pencil)	index
+window/piano/tool-select	window/piano	action	Piano roll tool: select	windows/piano/tool-select	features/windows.tsv	Shift+E and drag: only the existing note's pixels change, highlighting it (piano-note-tool-select)	index
+window/piano/note-add	window/piano	action	Piano roll: add a note	windows/piano/note-add	features/windows.tsv	a click on the grid; the grid's picture changes (piano-note-add)	index
+window/piano/note-move	window/piano	action	Piano roll: move a note	windows/piano/note-move	features/windows.tsv	a click adds a note; the note is dragged 0.15 of the width: the old place and the new place change (piano-note-move)	index
+window/piano/note-delete	window/piano	action	Piano roll: delete a note	windows/piano/note-delete	features/windows.tsv	a right-click on a note; the grid is the picture before the note (piano-note-delete)	index
+window/piano/chord	window/piano	action	Piano roll: chord (the chord tool)	windows/piano/chord	features/windows.tsv	Tools (the menu bar), five ArrowDown, Enter; Start creating, Generate and Accept: the editor closes without an error dialog and the grid changes by at least 500 px (piano-chord)	index
+window/piano/riff	window/piano	action	Piano roll: riff (the riff machine)	windows/piano/riff	features/windows.tsv	TOOLS > Riff machine (F7, the TOOLS drop-down, 4 ArrowDown, Enter); Accept (the riff window's lower right) changes the Piano roll's grid by at least 5000 px (the thin lines and the cursor column left out), Cancel (the window's close box) changes none; the grid is still first; the engine is engine-idle 3 s after	index
+window/piano/riff-open	window/piano	action	Piano roll: riff machine opens (TOOLS > Riff machine)	windows/piano/riff-open	features/windows.tsv	scenarios/windows/riff-machine-open.mjs: F7 with channel 1 selected, TOOLS (the menu bar), 4 ArrowDown, Enter; a new top-level window whose caption has "riff" is read from the window table	index
+window/piano/snap	window/piano	action	Piano roll: snap	windows/piano/snap	features/windows.tsv	the caption's magnet (54 px from its left at a 23 px caption height); Main, then Bar: the grid changes by at least 40 px, and Main takes it back (piano-snap)	index
+window/piano/zoom	window/piano	action	Piano roll: zoom	windows/piano/zoom	features/windows.tsv	Ctrl + wheel (3 notches) over the grid's centre (0.5 x, 0.45 y): the grid changes by at least 1000 px (piano-zoom)	index
+window/piano/undo	window/piano	action	Piano roll: Undo	windows/piano/undo	features/windows.tsv	Ctrl+Z after a note is added; the grid is the picture before the note (piano-note-undo)	index
+window/piano/redo	window/piano	action	Piano roll: Redo	windows/piano/redo	features/windows.tsv	not covered: after a note delete in the same page, Edit > #1 (menus/item/edit-1) restores the deleted note, not the note taken back by Ctrl+Z (Ctrl+Y does not redo; piano-note-redo, marked new)	index
+window/mixer	root	window	Mixer				index
+window/mixer/insert-select	window/mixer	action	Mixer insert: select (a click)	windows/mixer/insert-select	features/windows.tsv	click an insert slot (the insert area's hash)	index
+window/mixer/insert-open	window/mixer	action	Mixer insert: open	windows/mixer/insert-open	features/windows.tsv	windows/mixer-insert-open	index
+window/mixer/insert-close	window/mixer	action	Mixer insert: close	windows/mixer/insert-close	features/windows.tsv	windows/mixer-insert-close	index
+window/mixer/route	window/mixer	action	Mixer: routing	windows/mixer/route	features/windows.tsv	windows/mixer-route (scenarios/windows/mixer-route.mjs). Places: the routing row at the bottom of the Mixer with Insert 1 selected, 4k-dpr1 (the Mixer is 500 px high; the places are placed by its height): the Master send at 73 px from its left, 47 px above its bottom (lit test 40 px above), and the Insert 2 send at 179 px, 41 px above its bottom. Evidence: scenarios/audio/route-insert-output.mjs lines 49-50 (masterSend, insert2Send, measured on the 4K picture) and line 24 (routeOnly: a right-click on a send opens one drop-down; its second row, Route to this track only, is at 32/87 of its height); a send is lit (green) while the insert is routed there (hasGreen, line 13)	index
+window/mixer/fx-slot	window/mixer	action	Mixer: FX slot (choose or remove a plugin)	windows/mixer/fx-slot	features/windows.tsv	windows/mixer-fx-slot	index
+window/mixer/fader	window/mixer	action	Mixer: fader (value)	windows/mixer/fader	features/windows.tsv	drag a fader up and down (the hash of the fader area)	index
+window/mixer/meter	window/mixer	action	Mixer: meter	windows/mixer/meter	features/windows.tsv	windows/mixer-meter	index
+window/browser/tab-1	window/browser	action	Browser tab 1	windows/browser/tab-1	features/windows.tsv	press the tab (the hash of the strip)	index
+window/browser/tab-2	window/browser	action	Browser tab 2	windows/browser/tab-2	features/windows.tsv	press the tab (the hash of the strip)	index
+window/browser/tab-3	window/browser	action	Browser tab 3	windows/browser/tab-3	features/windows.tsv	press slot 1, then slot 3 (files); compare hashes of the strip from the window table with the pointer off the tabs	index
+window/browser/tab-4	window/browser	action	Browser tab 4	windows/browser/tab-4	features/windows.tsv	press the tab (the hash of the strip)	index
+window/browser/tab-5	window/browser	action	Browser tab 5	windows/browser/tab-5	features/windows.tsv	press the tab (the hash of the strip)	index
+window/browser/tab-6	window/browser	action	Browser tab 6	windows/browser/tab-6	features/windows.tsv	press slot 1, then slot 6 (cloud); compare strip hashes with the pointer off the tabs; the run fails on any console error (the cloud page's CSP errors are removed by withoutCspBlocked, #1419)	index
+window/browser/tab-7	window/browser	action	Browser tab 7	windows/browser/tab-7	features/windows.tsv	press slot 1, then slot 7 (the right side of the cloud tab in the default layout); compare strip hashes with the pointer off the tabs	index
+window/browser/tab-8	window/browser	action	Browser tab 8	windows/browser/tab-8	features/windows.tsv	press the tab (the hash of the strip)	index
+window/browser/search	window/browser	action	Browser: search (type a text)	windows/browser/search	features/windows.tsv	not covered: the Browser's list is not drawn (the web view is not in the runtime)	index
+window/browser/preview	window/browser	action	Browser: preview (a sound)	windows/browser/preview	features/windows.tsv	not covered: the list is not drawn (the web view is not in the runtime); the sound is checked in #1491	index
+window/event	root	window	Event editor				index
+window/event/open	window/event	action	Event editor: open	windows/event/open	features/windows.tsv	F7 (the piano roll is the event editor's window)	index
+window/event/value	window/event	action	Event editor: change a value	windows/event/value	features/windows.tsv	the wheel over the Piano roll (the Event editor's window): 15 notches to one end, then 3 back; the Piano roll's picture changes (its view moves); the picture is still before the wheel	index
+window/event/close	window/event	action	Event editor: close	windows/event/close	features/windows.tsv	the close button at the right end of the Piano roll's caption bar (a TNewCaption child, 98 % of its width, the middle of its height); the child is read from the table	index
+window/plugin	root	window	Plugin picker				index
+window/plugin/open	window/plugin	action	Plugin picker: open (F8)	windows/plugin/open	features/windows.tsv	F8; the window is read from the table	index
+window/plugin/value	window/plugin	action	Plugin picker: change a value	windows/plugin/value	features/windows.tsv	ArrowDown in the plugin list (F8): the list's picture changes (its selected row moves); the picture is still before the key	index
+window/plugin/close	window/plugin	action	Plugin picker: close	windows/plugin/close	features/windows.tsv	Escape	index
+window/project	root	window	Project picker				index
+window/project/open	window/project	action	Project picker: open	windows/project/open	features/windows.tsv	read TWelcomeWizard (top-level) in the window table at the first engine idle, before any input (waited for up to 30 s after the idle)	index
+window/project/value	window/project	action	Project picker: change a value	windows/project/value	features/windows.tsv	after the usage box's No thanks, the demo grid (TQuickStringGrid under TDemoSongsModule, "Load a demo project") is read in the window table; ArrowDown changes its selection picture and ArrowUp restores it	index
+window/project/close	window/project	action	Project picker: close	windows/project/close	features/windows.tsv	after the usage box's No thanks, Escape once; the Welcome window (top-level) is gone from the window table	index
+window/op	root	window	Any window				index
+window/op/move	window/op	action	Window: move (drag the title)	windows/op/move	features/windows.tsv	drag the Settings window's title; the table's rectangle is read before and after	index
+window/op/resize	window/op	action	Window: resize (drag an edge)	windows/op/resize	features/windows.tsv	drag the Settings window's bottom edge; the table's rectangle is read	index
+window/op/detach	window/op	action	Window: Detached	windows/op/detach	features/windows.tsv	toggle the Playlist options item on the main canvas and in the browser window; resize and close the browser window	index
+window/op/minimize	window/op	action	Window: minimize	windows/op/minimize	features/windows.tsv	the Piano roll's "—" button (the first from the right of its caption bar; its hint is "Captionize"): the window rolls up to its caption bar, and its rectangle is read before and after (392 x 31 at DPR 1, 784 x 62 at DPR 2, in the measured runs). The taskbar's minimize is not used: the Settings window's caption has only "×"	index
+window/op/maximize	window/op	action	Window: maximize	windows/op/maximize	features/windows.tsv	not covered: the scenario windows/event-maximize is marked new (it fails on the current HEAD, so it does not count). The entrance exists: the Piano roll's "□" (the second from the right of its caption bar, 30 px from its right end at DPR 1) is highlighted on hover, but one click leaves the Piano roll's rectangle as it was (2078 x 1662 at 1658,290 at DPR 1; the same before and after in all 4 rows), while the desk (TFruityLoopsMainForm) is 3840 x 2160 at 0,0. The product is not changed here. Read from the code, not stepped through: lift/runtime/ss_win.c ss_imp_ShowWindow (line 4621) changes a window's rectangle only for a top-level window (`top`, line 4654), and the Piano roll's parent is lid 16 (TWPControl), so it keeps the flags only (the note at line 4652)	index
+window/op/close	window/op	action	Window: close (Escape)	windows/op/close	features/windows.tsv	Escape on the Settings window and on the plugin list	index
+window/op/f12	window/op	action	Window: F12 (close all)	windows/op/f12	features/windows.tsv	F12 with the Settings window or the plugin list open	index
+window/settings	root	window	Settings window (F10)				index
+window/settings/midi	window/settings	submenu	MIDI		lid 24 TVectorSheet under lid 22	tab at x 6 of the selector (guest px from its left)	memory
+window/settings/midi/open	window/settings/midi	action	MIDI	settings/page/midi	lid 24 TVectorSheet under lid 22	tab at x 6 of the selector (guest px from its left)	memory
+window/settings/audio	window/settings	submenu	Audio		lid 176 TVectorSheet under lid 22	tab at x 54 of the selector (guest px from its left)	memory
+window/settings/audio/open	window/settings/audio	action	Audio	settings/page/audio	lid 176 TVectorSheet under lid 22	tab at x 54 of the selector (guest px from its left)	memory
+window/settings/general	window/settings	submenu	General		lid 181 TVectorSheet under lid 22	tab at x 114 of the selector (guest px from its left)	memory
+window/settings/general/open	window/settings/general	action	General	settings/page/general	lid 181 TVectorSheet under lid 22	tab at x 114 of the selector (guest px from its left)	memory
+window/settings/file	window/settings	submenu	File		lid 29 TVectorSheet under lid 22	tab at x 186 of the selector (guest px from its left)	memory
+window/settings/file/open	window/settings/file	action	File	settings/page/file	lid 29 TVectorSheet under lid 22	tab at x 186 of the selector (guest px from its left)	memory
+window/settings/theme	window/settings	submenu	Theme		lid 203 TVectorSheet under lid 22	tab at x 234 of the selector (guest px from its left)	memory
+window/settings/theme/open	window/settings/theme	action	Theme	settings/page/theme	lid 203 TVectorSheet under lid 22	tab at x 234 of the selector (guest px from its left)	memory
+window/settings/project	window/settings	submenu	Project		lid 217 TVectorSheet under lid 22	tab at x 306 of the selector (guest px from its left)	memory
+window/settings/project/open	window/settings/project	action	Project	settings/page/project	lid 217 TVectorSheet under lid 22	tab at x 306 of the selector (guest px from its left)	memory
+window/settings/info	window/settings	submenu	Info		lid 193 TVectorSheet under lid 22	tab at x 378 of the selector (guest px from its left)	memory
+window/settings/info/open	window/settings/info	action	Info	settings/page/info	lid 193 TVectorSheet under lid 22	tab at x 378 of the selector (guest px from its left)	memory
+window/settings/debug	window/settings	submenu	Debug		lid 214 TVectorSheet under lid 22	tab at x 438 of the selector (guest px from its left)	memory
+window/settings/debug/open	window/settings/debug	action	Debug	settings/page/debug	lid 214 TVectorSheet under lid 22	tab at x 438 of the selector (guest px from its left)	memory
+window/settings/account	window/settings	submenu	Account		lid 245 TVectorSheet under lid 22	tab at x 498 of the selector (guest px from its left)	memory
+window/settings/account/open	window/settings/account	action	Account	settings/page/account	lid 245 TVectorSheet under lid 22	tab at x 498 of the selector (guest px from its left)	memory
+window/settings/about	window/settings	submenu	About		lid 241 TVectorSheet under lid 22	tab at x 570 of the selector (guest px from its left)	memory
+window/settings/about/open	window/settings/about	action	About	settings/page/about	lid 241 TVectorSheet under lid 22	tab at x 570 of the selector (guest px from its left)	memory
+window/settings/page-tabs	window/settings	action	TQuickSheetSelector #23	settings/selector/page-tabs	lid 23 TQuickSheetSelector under lid 22	at 5,33 658x32; the pages are the places clicked along it	index
+window/settings/midi/section/output	window/settings/midi	action	Output	settings/section/output	lid 25 TVectorPanel	under the page lid 24 (MIDI), at 24,8 608x280 vis 0	memory
+window/settings/midi/section/input	window/settings/midi	action	Input	settings/section/input	lid 26 TVectorPanel	under the page lid 24 (MIDI), at 24,296 608x386 vis 0	memory
+window/settings/midi/list/midi-tquickstringgrid-1	window/settings/midi	action	TQuickStringGrid #1 in MIDI	settings/list/midi-tquickstringgrid-1	lid 27 TQuickStringGrid	under the page lid 24 (MIDI), at 7,27 594x175 vis 0	index
+window/settings/midi/list/midi-tquickstringgrid-2	window/settings/midi	action	TQuickStringGrid #2 in MIDI	settings/list/midi-tquickstringgrid-2	lid 28 TQuickStringGrid	under the page lid 24 (MIDI), at 7,27 594x176 vis 0	index
+window/settings/midi/section/external-sync	window/settings/midi	action	External sync	settings/section/external-sync	lid 174 TVectorPanel	under the page lid 24 (MIDI), at 24,690 608x83 vis 0	memory
+window/settings/midi/control/midi-tquickscrollboxscroller-1	window/settings/midi	action	TQuickScrollBoxScroller #1 in MIDI	settings/control/midi-tquickscrollboxscroller-1	lid 175 TQuickScrollBoxScroller	under the page lid 24 (MIDI), at 639,0 17x829 vis 0	index
+window/settings/midi/control/midi-tquickscrollboxscroller-2	window/settings/midi	action	TQuickScrollBoxScroller #2 in MIDI	settings/control/midi-tquickscrollboxscroller-2	lid 226 TQuickScrollBoxScroller	under the page lid 24 (MIDI), at 577,0 17x176 vis 0	index
+window/settings/midi/control/midi-tquickscrollboxscroller-3	window/settings/midi	action	TQuickScrollBoxScroller #3 in MIDI	settings/control/midi-tquickscrollboxscroller-3	lid 227 TQuickScrollBoxScroller	under the page lid 24 (MIDI), at 577,0 17x175 vis 0	index
+window/settings/audio/section/mixer	window/settings/audio	action	Mixer	settings/section/mixer	lid 177 TVectorPanel	under the page lid 176 (Audio), at 24,438 608x141 vis 0	memory
+window/settings/audio/section/input-output	window/settings/audio	action	Input / output	settings/section/input-output	lid 178 TVectorPanel	under the page lid 176 (Audio), at 24,16 608x324 vis 0	memory
+window/settings/audio/section/cpu	window/settings/audio	action	CPU	settings/section/cpu	lid 180 TVectorPanel	under the page lid 176 (Audio), at 24,348 608x82 vis 0	memory
+window/settings/audio/control/audio-tquickscrollboxscroller-1	window/settings/audio	action	TQuickScrollBoxScroller #1 in Audio	settings/control/audio-tquickscrollboxscroller-1	lid 230 TQuickScrollBoxScroller	under the page lid 176 (Audio), at 639,0 17x829 vis 0	index
+window/settings/general/section/system	window/settings/general	action	System	settings/section/system	lid 182 TVectorPanel	under the page lid 181 (General), at 24,993 608x60 vis 0	memory
+window/settings/general/section/display-requires-a-restart-to-take-effect	window/settings/general	action	Display ?(requires a restart to take effect)?	settings/section/display-requires-a-restart-to-take-effect	lid 183 TVectorPanel	under the page lid 181 (General), at 24,16 608x339 vis 0	memory
+window/settings/general/section/advanced	window/settings/general	action	Advanced	settings/section/advanced	lid 184 TVectorPanel	under the page lid 181 (General), at 24,1643 608x273 vis 0	memory
+window/settings/general/section/miscellaneous	window/settings/general	action	Miscellaneous	settings/section/miscellaneous	lid 185 TVectorPanel	under the page lid 181 (General), at 24,1185 608x450 vis 0	memory
+window/settings/general/section/input-2	window/settings/general	action	Input	settings/section/input-2	lid 186 TVectorPanel	under the page lid 181 (General), at 24,520 608x187 vis 0	memory
+window/settings/general/section/updates-and-privacy	window/settings/general	action	Updates and privacy	settings/section/updates-and-privacy	lid 187 TVectorPanel	under the page lid 181 (General), at 24,1061 608x116 vis 0	memory
+window/settings/general/section/language-requires-a-restart-to-take-effect	window/settings/general	action	Language ?(requires a restart to take effect)?	settings/section/language-requires-a-restart-to-take-effect	lid 188 TVectorPanel	under the page lid 181 (General), at 24,363 608x149 vis 0	memory
+window/settings/general/section/hints-and-warnings	window/settings/general	action	Hints and warnings	settings/section/hints-and-warnings	lid 189 TVectorPanel	under the page lid 181 (General), at 24,894 608x91 vis 0	memory
+window/settings/general/section/undo-history	window/settings/general	action	Undo history	settings/section/undo-history	lid 190 TVectorPanel	under the page lid 181 (General), at 24,715 608x171 vis 0	memory
+window/settings/general/control/general-tquickscrollboxscroller-1	window/settings/general	action	TQuickScrollBoxScroller #1 in General	settings/control/general-tquickscrollboxscroller-1	lid 191 TQuickScrollBoxScroller	under the page lid 181 (General), at 639,0 17x829 vis 0	index
+window/settings/file/section/browser-extra-search-folders	window/settings/file	action	Browser extra search folders	settings/section/browser-extra-search-folders	lid 30 TVectorPanel	under the page lid 29 (File), at 24,187 608x418 vis 0	memory
+window/settings/file/list/file-tquickstringgrid-1	window/settings/file	action	TQuickStringGrid #1 in File	settings/list/file-tquickstringgrid-1	lid 31 TQuickStringGrid	under the page lid 29 (File), at 7,27 594x384 vis 0	index
+window/settings/file/section/external-tools	window/settings/file	action	External tools	settings/section/external-tools	lid 32 TVectorPanel	under the page lid 29 (File), at 24,614 608x171 vis 0	memory
+window/settings/file/list/file-tquickstringgrid-2	window/settings/file	action	TQuickStringGrid #2 in File	settings/list/file-tquickstringgrid-2	lid 33 TQuickStringGrid	under the page lid 29 (File), at 7,27 477x97 vis 0	index
+window/settings/file/control/file-tquickstringgridheader-1	window/settings/file	action	TQuickStringGridHeader #1 in File	settings/control/file-tquickstringgridheader-1	lid 194 TQuickStringGridHeader	under the page lid 29 (File), at 0,0 460x19 vis 0	index
+window/settings/file/control/file-tquickscrollboxscroller-1	window/settings/file	action	TQuickScrollBoxScroller #1 in File	settings/control/file-tquickscrollboxscroller-1	lid 195 TQuickScrollBoxScroller	under the page lid 29 (File), at 460,0 17x97 vis 0	index
+window/settings/file/control/file-tquickstringgridheader-2	window/settings/file	action	TQuickStringGridHeader #2 in File	settings/control/file-tquickstringgridheader-2	lid 196 TQuickStringGridHeader	under the page lid 29 (File), at 0,0 577x19 vis 0	index
+window/settings/file/control/file-tquickscrollboxscroller-2	window/settings/file	action	TQuickScrollBoxScroller #2 in File	settings/control/file-tquickscrollboxscroller-2	lid 197 TQuickScrollBoxScroller	under the page lid 29 (File), at 577,0 17x384 vis 0	index
+window/settings/file/section/backup	window/settings/file	action	Backup	settings/section/backup	lid 198 TVectorPanel	under the page lid 29 (File), at 24,16 608x91 vis 0	memory
+window/settings/file/section/plugins	window/settings/file	action	Plugins	settings/section/plugins	lid 200 TVectorPanel	under the page lid 29 (File), at 1,1 140x62 vis 0	memory
+window/settings/file/section/user-data-folder	window/settings/file	action	User data folder	settings/section/user-data-folder	lid 201 TVectorPanel	under the page lid 29 (File), at 149,1 460x62 vis 0	memory
+window/settings/file/section/troubleshooting	window/settings/file	action	Troubleshooting	settings/section/troubleshooting	lid 202 TVectorPanel	under the page lid 29 (File), at 24,794 608x19 vis 0	memory
+window/settings/theme/section/presets	window/settings/theme	action	Presets	settings/section/presets	lid 209 TVectorPanel	under the page lid 203 (Theme), at 24,16 608x494 vis 0	memory
+window/settings/theme/list/theme-tquickstringgrid-1	window/settings/theme	action	TQuickStringGrid #1 in Theme	settings/list/theme-tquickstringgrid-1	lid 210 TQuickStringGrid	under the page lid 203 (Theme), at 0,27 608x467 vis 0	index
+window/settings/theme/section/adjustments	window/settings/theme	action	Adjustments	settings/section/adjustments	lid 211 TVectorPanel	under the page lid 203 (Theme), at 24,518 608x169 vis 0	memory
+window/settings/theme/section/options	window/settings/theme	action	Options	settings/section/options	lid 212 TVectorPanel	under the page lid 203 (Theme), at 24,695 608x81 vis 0	memory
+window/settings/theme/control/theme-tquickscrollboxscroller-1	window/settings/theme	action	TQuickScrollBoxScroller #1 in Theme	settings/control/theme-tquickscrollboxscroller-1	lid 213 TQuickScrollBoxScroller	under the page lid 203 (Theme), at 591,0 17x467 vis 0	index
+window/settings/project/section/advanced-2	window/settings/project	action	Advanced	settings/section/advanced-2	lid 218 TVectorPanel	under the page lid 217 (Project), at 24,396 608x19 vis 0	memory
+window/settings/project/section/data-folder	window/settings/project	action	Data folder	settings/section/data-folder	lid 219 TVectorPanel	under the page lid 217 (Project), at 24,16 608x147 vis 0	memory
+window/settings/project/section/time-settings	window/settings/project	action	Time settings	settings/section/time-settings	lid 220 TVectorPanel	under the page lid 217 (Project), at 24,171 608x149 vis 0	memory
+window/settings/project/section/playlist	window/settings/project	action	Playlist	settings/section/playlist	lid 221 TVectorPanel	under the page lid 217 (Project), at 24,423 608x60 vis 0	memory
+window/settings/project/section/fl-studio-remote	window/settings/project	action	FL Studio Remote	settings/section/fl-studio-remote	lid 222 TVectorPanel	under the page lid 217 (Project), at 24,491 608x79 vis 0	memory
+window/settings/project/control/project-tquickedit-1	window/settings/project	action	TQuickEdit #1 in Project	settings/control/project-tquickedit-1	lid 223 TQuickEdit	under the page lid 217 (Project), at 103,32 321x23 vis 0	index
+window/settings/project/control/project-tquickscrollboxscroller-1	window/settings/project	action	TQuickScrollBoxScroller #1 in Project	settings/control/project-tquickscrollboxscroller-1	lid 224 TQuickScrollBoxScroller	under the page lid 217 (Project), at 0,19 321x4 vis 0	index
+window/settings/project/section/fl-cloud	window/settings/project	action	FL Cloud	settings/section/fl-cloud	lid 225 TVectorPanel	under the page lid 217 (Project), at 24,328 608x60 vis 0	memory
+window/settings/info/control/info-tquickmemo-1	window/settings/info	action	TQuickMemo #1 in Info	settings/control/info-tquickmemo-1	lid 231 TQuickMemo	under the page lid 193 (Info), at 24,131 608x571 vis 0	index
+window/settings/info/control/info-tquickscrollboxscroller-1	window/settings/info	action	TQuickScrollBoxScroller #1 in Info	settings/control/info-tquickscrollboxscroller-1	lid 232 TQuickScrollBoxScroller	under the page lid 193 (Info), at 591,0 17x571 vis 0	index
+window/settings/info/control/info-tquickedit-1	window/settings/info	action	TQuickEdit #1 in Info	settings/control/info-tquickedit-1	lid 233 TQuickEdit	under the page lid 193 (Info), at 24,730 608x20 vis 0	index
+window/settings/info/control/info-tquickscrollboxscroller-2	window/settings/info	action	TQuickScrollBoxScroller #2 in Info	settings/control/info-tquickscrollboxscroller-2	lid 234 TQuickScrollBoxScroller	under the page lid 193 (Info), at 0,16 608x4 vis 0	index
+window/settings/info/control/info-tquickedit-2	window/settings/info	action	TQuickEdit #2 in Info	settings/control/info-tquickedit-2	lid 235 TQuickEdit	under the page lid 193 (Info), at 24,83 401x20 vis 0	index
+window/settings/info/control/info-tquickscrollboxscroller-3	window/settings/info	action	TQuickScrollBoxScroller #3 in Info	settings/control/info-tquickscrollboxscroller-3	lid 236 TQuickScrollBoxScroller	under the page lid 193 (Info), at 0,16 401x4 vis 0	index
+window/settings/info/control/info-tquickedit-3	window/settings/info	action	TQuickEdit #3 in Info	settings/control/info-tquickedit-3	lid 237 TQuickEdit	under the page lid 193 (Info), at 453,83 158x20 vis 0	index
+window/settings/info/control/info-tquickscrollboxscroller-4	window/settings/info	action	TQuickScrollBoxScroller #4 in Info	settings/control/info-tquickscrollboxscroller-4	lid 238 TQuickScrollBoxScroller	under the page lid 193 (Info), at 0,16 158x4 vis 0	index
+window/settings/info/control/info-tquickedit-4	window/settings/info	action	TQuickEdit #4 in Info	settings/control/info-tquickedit-4	lid 239 TQuickEdit	under the page lid 193 (Info), at 24,32 401x23 vis 0	index
+window/settings/info/control/info-tquickscrollboxscroller-5	window/settings/info	action	TQuickScrollBoxScroller #5 in Info	settings/control/info-tquickscrollboxscroller-5	lid 240 TQuickScrollBoxScroller	under the page lid 193 (Info), at 0,19 401x4 vis 0	index
+window/settings/debug/control/debug-tquickmemo-1	window/settings/debug	action	TQuickMemo #1 in Debug	settings/control/debug-tquickmemo-1	lid 215 TQuickMemo	under the page lid 214 (Debug), at 24,16 608x797 vis 0	index
+window/settings/debug/control/debug-tquickscrollboxscroller-1	window/settings/debug	action	TQuickScrollBoxScroller #1 in Debug	settings/control/debug-tquickscrollboxscroller-1	lid 216 TQuickScrollBoxScroller	under the page lid 214 (Debug), at 591,0 17x797 vis 0	index
+window/settings/account/section/fl-studio-license	window/settings/account	action	FL Studio license??	settings/section/fl-studio-license	lid 246 TVectorPanel	under the page lid 245 (Account), at 24,16 608x165 vis 0	memory
+window/settings/account/section/fl-cloud-2	window/settings/account	action	FL Cloud	settings/section/fl-cloud-2	lid 247 TVectorPanel	under the page lid 245 (Account), at 24,189 608x176 vis 0	memory
+window/settings/account/list/account-tquickstringgrid-1	window/settings/account	action	TQuickStringGrid #1 in Account	settings/list/account-tquickstringgrid-1	lid 249 TQuickStringGrid	under the page lid 245 (Account), at 3,5 578x63 vis 0	index
+window/settings/account/control/account-tquickscrollboxscroller-1	window/settings/account	action	TQuickScrollBoxScroller #1 in Account	settings/control/account-tquickscrollboxscroller-1	lid 250 TQuickScrollBoxScroller	under the page lid 245 (Account), at 561,0 17x63 vis 0	index
+window/settings/about/control/about-tquickmemo-1	window/settings/about	action	TQuickMemo #1 in About	settings/control/about-tquickmemo-1	lid 242 TQuickMemo	under the page lid 241 (About), at 271,98 357x731 vis 1	index
+window/settings/about/control/about-tquickscrollboxscroller-1	window/settings/about	action	TQuickScrollBoxScroller #1 in About	settings/control/about-tquickscrollboxscroller-1	lid 243 TQuickScrollBoxScroller	under the page lid 241 (About), at 353,0 4x731 vis 0	index
+window/settings/about/control/about-twpcontrol-1	window/settings/about	action	TWPControl #1 in About	settings/control/about-twpcontrol-1	lid 244 TWPControl	under the page lid 241 (About), at 271,98 357x32 vis 1	index
+window/settings/window/f10	window/settings	action	Settings window (F10): opens, Escape closes, F10 opens it again after a reload	settings/window/f10	features/settings.tsv	key F10; Escape; reload (persist)	index
+window/settings/general/choice/general-language	window/settings/general	action	Language drop-down (General > Language)	settings/choice/general-language	features/settings.tsv	click the Language panel at (60, 30); the item i of the 8 (English, German, Spanish, French, Japanese, Korean, Vietnamese, Chinese)	index
+window/settings/general/choice/display-main-gui-scaling	window/settings/general	action	Main GUI scaling drop-down (General > Display)	settings/choice/display-main-gui-scaling	features/settings.tsv	click the Display panel at (40, 40)	index
+window/settings/general/choice/display-pop-ups-scaling	window/settings/general	action	Pop-ups scaling drop-down (General > Display)	settings/choice/display-pop-ups-scaling	features/settings.tsv	click the Display panel at (40, 124)	index
+window/settings/general/choice/display-toolbars-scaling	window/settings/general	action	Toolbars scaling drop-down (General > Display)	settings/choice/display-toolbars-scaling	features/settings.tsv	click the Display panel at (40, 151)	index
+window/settings/general/choice/display-animations	window/settings/general	action	Animations drop-down (General > Display)	settings/choice/display-animations	features/settings.tsv	click the Display panel at (40, 205)	index
+window/settings/general/choice/display-animation-refresh-rate	window/settings/general	action	Animation refresh rate drop-down (General > Display)	settings/choice/display-animation-refresh-rate	features/settings.tsv	click the Display panel at (40, 266)	index
+window/settings/general/choice/display-colorful-waveforms	window/settings/general	action	Colorful waveforms drop-down (General > Display)	settings/choice/display-colorful-waveforms	features/settings.tsv	click the Display panel at (320, 320)	index
+window/settings/audio/choice/audio-output-device	window/settings/audio	action	Output device drop-down (Audio > Input / output)	settings/choice/audio-output-device	features/settings.tsv	click the Input / output panel at (100, 40)	index
+window/settings/general/check/display-high-visibility	window/settings/general	action	High visibility check box (General > Display)	settings/check/display-high-visibility	features/settings.tsv	click the Display panel at (21, 316)	index
+window/settings/general/check/display-force-refreshes	window/settings/general	action	Force refreshes check box (General > Display)	settings/check/display-force-refreshes	features/settings.tsv	click the Display panel at (309, 266)	index
+window/settings/general/check/display-transparent-menus	window/settings/general	action	Transparent menus check box (General > Display)	settings/check/display-transparent-menus	features/settings.tsv	click the Display panel at (309, 287)	index
+window/settings/general/check/input-click-and-hold	window/settings/general	action	Click-and-hold check box (General > Input)	settings/check/input-click-and-hold	features/settings.tsv	click the Input panel at (21, 65)	index
+window/settings/value/debug-log	window/settings	action	Debug log text (guest memory)	settings/value/debug-log	features/settings.tsv	read the guest memory for the start-up markers	index
+window/settings/value/info-text	window/settings	action	Info text (guest memory)	settings/value/info-text	features/settings.tsv	read the guest memory for the Info text marker	index
+window/settings/value/about-text	window/settings	action	About text (guest memory)	settings/value/about-text	features/settings.tsv	read the guest memory for the About text marker	index
+window/settings/project/value/data-folder-path	window/settings/project	action	Data folder path (Project > Data folder)	settings/value/data-folder-path	features/settings.tsv	read the guest memory for the path text	index
+window/settings/midi/value/midi-output-device	window/settings/midi	action	MIDI output device list (MIDI > Output)	settings/value/midi-output-device	features/settings.tsv	click the Output list's first row	index
+window/settings/midi/value/midi-input-device	window/settings/midi	action	MIDI input device list (MIDI > Input)	settings/value/midi-input-device	features/settings.tsv	click the Input list's first row	index
+window/settings/value/autosave-interval	window/settings	action	Autosave interval	settings/value/autosave-interval	features/settings.tsv	-	index
+window/settings/file/value/backup-enabled	window/settings/file	action	Backup (File > Backup) on/off	settings/value/backup-enabled	features/settings.tsv	-	index
+window/settings/audio/value/audio-buffer	window/settings/audio	action	Audio buffer size (Audio > CPU or Input / output)	settings/value/audio-buffer	features/settings.tsv	-	index
+window/settings/value/ui-scale-window-size	window/settings	action	UI scale effect on the window size (restart required)	settings/value/ui-scale-window-size	features/settings.tsv	click the Display panel at (40, 40); the last item of the list; the window table's size before the restart, after a reload (persist) and after a second reload	index
