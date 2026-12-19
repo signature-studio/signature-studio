@@ -1,0 +1,2 @@
+key	guest	role	sha256	size	hook	args	omit
+elastique_x64.dll	Shared\elastique_x64.dll	補助	8551e92209cdd2ce4e6a97e62861e3a8378d0d1e4daf40767130f03ddc1689c3	4997632	none	--pdata --hle-entries lift/harness/hooks/elastique-hle-entries.txt	-

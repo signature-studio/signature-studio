@@ -9,7 +9,6 @@ QuickFontCache_x64.dll	lift/out-qfc/quickfontcache_x64.dll	afc5a0ed70eb7e4af3d0f
 freetype_x64.dll	lift/out-wallQ/freetype/freetype_x64.dll	6ea6c106ad2695b5ec75738a0c790bba81dca7866d63254c2c69602973837cb8
 ILTools_x64.dll	lift/out-inventory/extracted/ILTools_x64.dll	20409dcbc5eb5055c476ed663d6e944984281155f15c6b3a5a2961ba061a0f95
 oggio_x64.dll	lift/out-sampledec/oggio_x64.dll	b26c544f5d3987331bbc946d4e5ec3084004a5fff5739cafb9f602c66e6466f9
-elastique_x64.dll	lift/out-sampledec/elastique_x64.dll	8551e92209cdd2ce4e6a97e62861e3a8378d0d1e4daf40767130f03ddc1689c3
 # 2026-11-16 (R6-12): the two Fruity plugin DLLs of gen-direct.sh (decision 0313 G9-c) were not extracted by this table, so the gen stage failed in the workflow.
 # Their SHA-256 are those the extractor verified from the installer 26.1.7.5653 (evidence/R6-12.md section 5: extract_fl.py exit 0, "all SHA-256 verified").
 # 2026-11-17 (R5-6a, decision 0408): Fruity Delay 2, the tenth module. The SHA-256 is the one extract_fl.py verifies from the installer 26.1.7.5653 (evidence/R5-6a.md section 2).
@@ -190,5 +189,3 @@ EasyFLAC_x64.dll	lift/out-plugins/easyflac_x64.dll	cd2d670f29381613d496be517d7e9
 ildsp_x64.dll	lift/out-plugins/ildsp_x64.dll	f4b23b0f93ee9119ca21ad5255c2e239f9bb78d6664289e9888ddcab082faea2
 # 2026-11-28 (#1513): oggio_x64.dll, a second row of the same DLL as the lift/out-sampledec/ row (Shared\oggio_x64.dll of the installer Shared folder, 1,872,384 B). This row extracts it to lift/out-plugins/oggio_x64.dll, the key name in lift/plugins/oggio/plugin.tsv (the plugin step of ss-build reads it: plugins.rs host_file); not lifted. The lift/out-sampledec/ row stays (b2d2 reads it). When lift/plugins/oggio/plugin.tsv is on main, remove this row (the same DLL in two rows is extracted twice).
 oggio_x64.dll	lift/out-plugins/oggio_x64.dll	b26c544f5d3987331bbc946d4e5ec3084004a5fff5739cafb9f602c66e6466f9
-# 2026-11-28 (the Elastique Issue, filed after this row: pm-work/created-issues.tsv has its number): elastique_x64.dll, a second row of the same DLL as the lift/out-sampledec/ row (Shared\elastique_x64.dll of the installer Shared folder, 4,997,632 B). This row extracts it to lift/out-plugins/elastique_x64.dll, the key name in lift/plugins/elastique/plugin.tsv (the plugin step of ss-build reads it: plugins.rs host_file); not lifted. The lift/out-sampledec/ row stays (b2d2 reads it). When lift/plugins/elastique/plugin.tsv is on main, remove this row (the same DLL in two rows is extracted twice).
-elastique_x64.dll	lift/out-plugins/elastique_x64.dll	8551e92209cdd2ce4e6a97e62861e3a8378d0d1e4daf40767130f03ddc1689c3

@@ -378,7 +378,7 @@ int ss_hle_manage_files_click(void) {
 typedef uint32_t ss_hle_v4u32 __attribute__((vector_size(16), aligned(1)));
 typedef uint16_t ss_hle_v8u16 __attribute__((vector_size(16)));
 
-/* elastique_x64.dll rva:0x2ca5b0 (0xb2ca5b0): MSVC memcpy/memmove (rcx=dst, rdx=src, r8=len -> rax=dst).
+/* elastique_x64.dll rva:0x2ca5b0: MSVC memcpy/memmove (rcx=dst, rdx=src, r8=len -> rax=dst).
  * Compiles to native WASM bulk memory.copy and eliminates <16B jump-table fallback to ss-interp. */
 int ss_hle_msvc_memcpy(void) {
     uint64_t dst = R[1], src = R[2], len = R[8];
