@@ -3283,7 +3283,7 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
     ),
     // Issue #1820: msimg32.dll (virtual module N = 46, ss_modules.c) answers AlphaBlend (ss_gdi.c). Appended last (decision 0015: no pseudo-VA moves).
     ("msimg32.dll", "AlphaBlend", "ss_imp_AlphaBlend", "jmp_imp:AlphaBlend"),
-    // Issue #2535 (phase 1, runtime/ss_d3d.c): the Direct3D 11 and DXGI creation calls answer DXGI_ERROR_UNSUPPORTED, so no device is made. Drawing (phase 2) is not wired.
+    // Issue #2635 (runtime/ss_d3d.c, on the phase 1 rows of Issue #2535): the Direct3D 11 and DXGI creation calls return S_OK with stand-in COM objects whose other methods answer E_NOTIMPL. Drawing (phase 2) is not wired.
     (
         "d3d11.dll",
         "D3D11CreateDevice",
