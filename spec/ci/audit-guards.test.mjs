@@ -107,7 +107,7 @@ describe('CI wiring for E2E-04 live expectFail audit and IMP-01 ss-wasmgen audit
     assert.ok(topPerms, 'ci.yml must declare top-level permissions');
     assert.equal(/\bissues\s*:/.test(topPerms), false, 'ci.yml top-level permissions must not expand to issues');
 
-    // Dedicated isolated read-only job runs live expectFail audit and skips issue_comment.
+    // Dedicated isolated read-only job separates scrubbed offline scan from token-bearing live GraphQL check (zero PR code executed with GH_TOKEN).
     const auditJob = extractYamlBlock(ciRaw, /^  audit-expect-fail:\s*$/, 2);
     assert.ok(auditJob, 'ci.yml must define dedicated audit-expect-fail job');
     assert.match(auditJob, /if:\s*github\.event_name != 'issue_comment'/);
@@ -116,8 +116,18 @@ describe('CI wiring for E2E-04 live expectFail audit and IMP-01 ss-wasmgen audit
     assert.equal(/:\s*write\b/.test(auditJob), false, 'audit-expect-fail job must be strictly read-only');
     assert.match(
       auditJob,
-      /node tools\/e2e\/lib\/audit-expect-fail\.mjs --gh --fail-on-closed --fail-on-unknown/,
-      'audit-expect-fail job must run live --gh --fail-on-closed --fail-on-unknown gate',
+      /run-scrubbed\.sh node tools\/e2e\/lib\/audit-expect-fail\.mjs --json/,
+      'audit-expect-fail job must run offline scan under run-scrubbed.sh without tokens',
+    );
+    assert.match(
+      auditJob,
+      /gh api graphql/,
+      'audit-expect-fail job must verify scanned marks against live GitHub GraphQL without executing PR JS',
+    );
+    assert.match(
+      auditJob,
+      /\.state\s*!=\s*"OPEN"/,
+      'audit-expect-fail job must reject any non-OPEN state (COMPLETED/NOT_PLANNED/UNKNOWN)',
     );
 
     // tier0 must gate on audit-expect-fail for non-issue_comment events.
@@ -130,12 +140,17 @@ describe('CI wiring for E2E-04 live expectFail audit and IMP-01 ss-wasmgen audit
     assert.match(depCallJob, /issues:\s*read/, 'dispatch.yml dependabot-ci must grant issues: read for workflow_call');
     assert.equal(/:\s*write\b/.test(depCallJob), false, 'dispatch.yml dependabot-ci must remain strictly read-only');
 
-    // build-engine uploads win32-imports-audit.tsv and run-engine-gates.sh invokes run-engine-audit-imports.sh.
+    // build-engine uploads win32-imports-audit.tsv fail-closed and run-engine-gates.sh invokes run-engine-audit-imports.sh.
     const buildEngineJob = extractYamlBlock(ciRaw, /^  build-engine:\s*$/, 2);
     assert.match(
       buildEngineJob,
       /path:\s*lift\/out-app\/bundle\/win32-imports-audit\.tsv/,
       'build-engine must upload lift/out-app/bundle/win32-imports-audit.tsv',
+    );
+    assert.match(
+      buildEngineJob,
+      /if-no-files-found:\s*error/,
+      'build-engine win32-imports-audit upload must fail closed when TSV is missing',
     );
 
     const engineGates = fs.readFileSync(path.join(REPO, 'tools', 'harness', 'run-engine-gates.sh'), 'utf8');

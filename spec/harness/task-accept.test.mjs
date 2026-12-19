@@ -104,6 +104,7 @@ test('rejects pm-work/findings/*.md checks, cargo --no-run/run, scan.sh no-op ar
     'cd app && npx vitest --reporter',
     'cd app && node tools/e2e/run.mjs --scenarios smoke',
     'cd app && bash guard/scan.sh',
+    'cd app && cd tools/e2e && npm test',
     'bash spec/workflow.test.sh --workflow-only',
     'bash spec/guard.test.sh',
     'node tools/e2e/run.mjs --scenarios smoke --report-only',

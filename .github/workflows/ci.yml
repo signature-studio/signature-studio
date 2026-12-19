@@ -81,11 +81,28 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: 26
-      - name: Verify zero expectFail marks point to closed Issues (E2E-04)
+      - name: Scan E2E expectFail marks offline (scrubbed)
+        run: bash tools/harness/run-scrubbed.sh node tools/e2e/lib/audit-expect-fail.mjs --json > "$RUNNER_TEMP/expect-fail-scan.json"
+      - name: Verify scanned marks are OPEN via live GitHub GraphQL (E2E-04)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: node tools/e2e/lib/audit-expect-fail.mjs --gh --fail-on-closed --fail-on-unknown
+        run: |
+          set -euo pipefail; scan="$RUNNER_TEMP/expect-fail-scan.json"
+          jq -er '.totalFiles > 0 and .totalFeatureFiles > 0 and ((.closedGuardViolations // []) | length == 0) and ((.issueMarks // []) | all(.mark | test("^#[1-9][0-9]*$")))' "$scan" >/dev/null
+          ids=$(jq -c '(.issueMarks // []) | map(.mark[1:]) | unique' "$scan"); count=$(jq 'length' <<<"$ids")
+          [ "$count" -eq 0 ] && { echo "audit-expect-fail: 0 issue marks to query"; exit 0; }
+          owner=${GH_REPO%%/*}; repo=${GH_REPO#*/}; bad=""
+          chk='$n[] as $i | .data.repository["i"+$i] | if .==null then "#\($i)\tUNKNOWN" elif .state!="OPEN" then "#\($i)\t\(.state):\(.stateReason//"-")" else empty end'
+          for ((off = 0; off < count; off += 50)); do
+            chunk=$(jq -c --argjson o "$off" '.[$o:$o+50]' <<<"$ids")
+            fields=$(jq -r '.[] | "i\(.): issue(number: \(.)) { state stateReason }"' <<<"$chunk" | tr '\n' ' ')
+            q="query(\$o: String!, \$r: String!) { repository(owner: \$o, name: \$r) { ${fields} } }"
+            res=""; for a in 1 2 3; do res=$(gh api graphql -F "o=$owner" -F "r=$repo" -f "query=$q") && break || { [ "$a" -lt 3 ] && sleep "$a" || exit 1; }; done
+            hit=$(jq -r --argjson n "$chunk" "$chk" <<<"$res"); [ -n "$hit" ] && bad+="${bad:+$'\n'}${hit}"
+          done
+          echo "audit-expect-fail: verified ${count} unique issue mark(s) against live GitHub"
+          [ -z "$bad" ] || { echo "audit-expect-fail: non-OPEN expectFail issue mark(s) detected:" >&2; printf '%s\n' "$bad" >&2; exit 1; }
   tier0:
     name: Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)
     needs:
@@ -299,6 +316,7 @@ jobs:
           name: win32-imports-audit-${{ steps.fn.outputs.v }}
           retention-days: 90
           path: lift/out-app/bundle/win32-imports-audit.tsv
+          if-no-files-found: error
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: app-dist-engine-${{ github.sha }}

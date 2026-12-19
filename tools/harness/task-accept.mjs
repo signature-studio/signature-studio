@@ -12,7 +12,7 @@
 //   --area/--scenarios/--only scenario ID (strictly 2-segment <area>/<name> or existing legacy set name; never
 //   3-segment feature IDs), node [--test] script/test file, npm/npx test file, and bash script MUST already exist
 //   on disk inside repoRoot. Tasks adding new unit tests should use suite commands (`npm --prefix app test` or
-//   `cargo test -p <crate>`) so nonexistent target paths are rejected fail-closed before worker launch.
+//   `cargo test -p <crate>`), which run all discovered tests without referencing a not-yet-existing file path.
 // - Supports stricter `source: 'client-error'` profile matching V2's minimal browser-originated subset.
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -921,7 +921,12 @@ export function validateAcceptCommand(cmd = '', { source = 'default', repoRoot =
     }
     const check = validateAcceptSegment(seg, { isClientError, repoRoot, cwdRel });
     if (!check.ok) return { ok: false, reason: check.reason };
-    if (check.nextCwdRel) cwdRel = check.nextCwdRel;
+    if (check.nextCwdRel) {
+      if (cwdRel) {
+        return { ok: false, reason: `accept command allows at most one cd segment: ${seg}` };
+      }
+      cwdRel = check.nextCwdRel;
+    }
     if (check.isRealExec) realExecCount += 1;
   }
   if (realExecCount === 0) {
