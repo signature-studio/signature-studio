@@ -322,7 +322,11 @@ app.post("/webhook", async (c) => {
         issue: normalized.issueNumber,
         ...outcome,
       });
-    } catch {
+    } catch (err) {
+      console.error(
+        `client-error-redrive #${normalized.issueNumber} failed; deferring to DO:`,
+        err,
+      );
       // GitHub does not redeliver failed webhooks; persist durable DO alarm retry instead of dropping.
       const queued = await enqueueRedrive();
       if (!queued) {

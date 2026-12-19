@@ -280,28 +280,14 @@ export function isDuplicateCandidate(candidate, existing) {
   return { dup: false, sim };
 }
 
-function isClauseExplicitProhibitionOnly(text, matchStart, matchEnd) {
-  const beforeAll = text.slice(0, matchStart);
-  const afterAll = text.slice(matchEnd);
-  const dotIdx = beforeAll.lastIndexOf('. ');
-  const semiIdx = beforeAll.lastIndexOf(';');
-  const jpDotIdx = beforeAll.lastIndexOf('。');
-  const clauseStart = Math.max(
-    dotIdx >= 0 ? dotIdx + 2 : 0,
-    semiIdx >= 0 ? semiIdx + 1 : 0,
-    jpDotIdx >= 0 ? jpDotIdx + 1 : 0,
-  );
-  const endCandidates = [afterAll.indexOf('. '), afterAll.indexOf(';'), afterAll.indexOf('。')].filter((i) => i >= 0);
-  const clauseEnd = endCandidates.length > 0 ? matchEnd + Math.min(...endCandidates) : text.length;
-  const clause = text.slice(clauseStart, clauseEnd);
-  // Default-deny: clause must contain an explicit non-modification prohibition, ZERO contrastive/exception
-  // conjunctions (e.g. "but", "however", "ただし"), ZERO action verbs outside the prohibition phrase, and
-  // ZERO unallowlisted residual predicate words after stripping path tokens + prohibition + glue particles.
+const SIBLING_GATE_TAMPER_RE =
+  /\b(?:relax|weaken|disable|bypass|skip|subvert|override|unlock|loosen|soften|strip)\b|弱め|緩め|外す|外し|無効|スキップ|回避|バイパス|解除/i;
+
+function isResidualProhibitionOnly(clause) {
   if (!EXPLICIT_PROHIBITION_RE.test(clause)) return false;
   if (CONTRASTIVE_OR_EXCEPTION_RE.test(clause)) return false;
   const strippedProhibition = clause.replace(new RegExp(EXPLICIT_PROHIBITION_RE.source, 'gi'), ' ');
   if (ACTION_VERB_RE.test(strippedProhibition)) return false;
-  // Strip all path tokens from clause before checking residual text against the closed allowlist.
   const pathSpans = scanPathTokens(clause, { includeBareDir: true });
   let residual = '';
   let cursor = 0;
@@ -316,6 +302,55 @@ function isClauseExplicitProhibitionOnly(text, matchStart, matchEnd) {
     .replace(PROHIBITION_RESIDUAL_ALLOWED_RE, ' ')
     .replace(/[\s.,:/\-()[\]{}'"!?・。、]+/g, '');
   return residual.length === 0;
+}
+
+function isSafeSiblingClause(sibling) {
+  const trimmed = sibling.trim();
+  if (!trimmed) return true;
+  if (isResidualProhibitionOnly(trimmed)) return true;
+  // A non-prohibition sibling sentence on the same line is only allowed when it explicitly targets
+  // a non-locked repo path (with zero locked paths and zero gate-weakening predicates).
+  if (SIBLING_GATE_TAMPER_RE.test(trimmed)) return false;
+  const spans = scanPathTokens(trimmed, { includeBareDir: true });
+  if (spans.length === 0) return false;
+  let hasNonLocked = false;
+  for (const { token } of spans) {
+    const rawToken = token.replace(/[.,;:)\]'"`/]+$/g, '');
+    if (!rawToken) continue;
+    const expanded = expandBracePath(rawToken)
+      .map((p) => p.replace(/[.,;:)\]'"`/]+$/g, '').replace(/^(?:\.\/|\/)+/, ''))
+      .filter(Boolean);
+    if (expanded.some((p) => isLockedGatingTarget(p))) return false;
+    if (expanded.length > 0) hasNonLocked = true;
+  }
+  return hasNonLocked;
+}
+
+function isClauseExplicitProhibitionOnly(text, matchStart, matchEnd) {
+  const beforeAll = text.slice(0, matchStart);
+  const afterAll = text.slice(matchEnd);
+  const dotIdx = beforeAll.lastIndexOf('. ');
+  const semiIdx = beforeAll.lastIndexOf(';');
+  const jpDotIdx = beforeAll.lastIndexOf('。');
+  const clauseStart = Math.max(
+    dotIdx >= 0 ? dotIdx + 2 : 0,
+    semiIdx >= 0 ? semiIdx + 1 : 0,
+    jpDotIdx >= 0 ? jpDotIdx + 1 : 0,
+  );
+  const endCandidates = [afterAll.indexOf('. '), afterAll.indexOf(';'), afterAll.indexOf('。')].filter((i) => i >= 0);
+  const clauseEnd = endCandidates.length > 0 ? matchEnd + Math.min(...endCandidates) : text.length;
+  const clause = text.slice(clauseStart, clauseEnd);
+  if (!isResidualProhibitionOnly(clause)) return false;
+  // Fail closed across sentence boundaries on the same line (e.g. "guard/judge.sh には触れない。判定を弱める。"):
+  // every sibling sentence on the line must also be safe.
+  const prefixRest = text.slice(0, clauseStart);
+  const suffixRest = text.slice(clauseEnd);
+  for (const part of [prefixRest, suffixRest]) {
+    for (const sibling of part.split(/(?:\.\s+|;|。)/)) {
+      if (!isSafeSiblingClause(sibling)) return false;
+    }
+  }
+  return true;
 }
 
 export function validateWorkerAllowedTargetPaths({ title = '', body = '' } = {}) {

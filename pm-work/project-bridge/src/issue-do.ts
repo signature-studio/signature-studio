@@ -603,8 +603,13 @@ export class BridgeSqlStore {
     return out.slice(0, limit);
   }
 
-  ackClientErrorRedriveRetry(issueNumber: number): void {
-    this.deleteMeta(`ce_redrive_retry:${issueNumber}`);
+  ackClientErrorRedriveRetry(issueNumber: number, expectedNextAttemptAt?: number): void {
+    const key = `ce_redrive_retry:${issueNumber}`;
+    if (expectedNextAttemptAt !== undefined) {
+      const cur = parseClientErrorRedriveRetry(this.getMeta(key));
+      if (!cur || cur.nextAttemptAt !== expectedNextAttemptAt) return;
+    }
+    this.deleteMeta(key);
   }
 
   failClientErrorRedriveRetry(
@@ -1473,7 +1478,7 @@ export class BridgeStateDO extends DurableObject<Env> {
         try {
           token ??= await mintInstallationToken(this.env);
           await executeClientErrorRedrive(token, this.env, rd.issueNumber, rd.rearm);
-          this.#store.ackClientErrorRedriveRetry(rd.issueNumber);
+          this.#store.ackClientErrorRedriveRetry(rd.issueNumber, rd.nextAttemptAt);
         } catch (err) {
           console.error(`alarm ce_redrive_retry #${rd.issueNumber} failed:`, err);
           this.#store.failClientErrorRedriveRetry(rd.issueNumber, now);
