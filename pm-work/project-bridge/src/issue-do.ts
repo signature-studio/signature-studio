@@ -58,6 +58,7 @@ export interface ClosedClientErrorRetryEntry {
 export interface ClientErrorRedriveRetryEntry {
   issueNumber: number;
   rearm: boolean;
+  phase: "redrive" | "escalate";
   attempts: number;
   nextAttemptAt: number;
 }
@@ -76,6 +77,7 @@ const parseClientErrorRedriveRetry = (raw: unknown): ClientErrorRedriveRetryEntr
       return {
         issueNumber: parsed.issueNumber,
         rearm: Boolean(parsed.rearm),
+        phase: parsed.phase === "escalate" ? "escalate" : "redrive",
         attempts: typeof parsed.attempts === "number" && parsed.attempts >= 0 ? parsed.attempts : 0,
         nextAttemptAt: parsed.nextAttemptAt,
       };
@@ -584,6 +586,7 @@ export class BridgeSqlStore {
     const entry: ClientErrorRedriveRetryEntry = {
       issueNumber: input.issueNumber,
       rearm: Boolean(input.rearm),
+      phase: "redrive",
       attempts: 0,
       nextAttemptAt,
     };
@@ -619,25 +622,43 @@ export class BridgeSqlStore {
   failClientErrorRedriveRetry(
     issueNumber: number,
     now: number,
-  ): { deadLettered: boolean; nextAttemptAt: number | null } {
+    expectedNextAttemptAt?: number,
+  ): { escalated: boolean; deadLettered: boolean; nextAttemptAt: number | null } {
     return this.#inTransaction(() => {
       const key = `ce_redrive_retry:${issueNumber}`;
       const raw = this.getMeta(key);
-      if (!raw) return { deadLettered: false, nextAttemptAt: null };
+      if (!raw) return { escalated: false, deadLettered: false, nextAttemptAt: null };
       const entry = parseClientErrorRedriveRetry(raw);
       if (!entry) {
         this.deleteMeta(key);
-        return { deadLettered: true, nextAttemptAt: null };
+        return { escalated: false, deadLettered: true, nextAttemptAt: null };
+      }
+      if (expectedNextAttemptAt !== undefined && entry.nextAttemptAt !== expectedNextAttemptAt) {
+        return { escalated: false, deadLettered: false, nextAttemptAt: entry.nextAttemptAt };
       }
       const nextAttempts = entry.attempts + 1;
       if (nextAttempts >= FSM_THRESHOLDS.outboxMaxAttempts) {
+        if (entry.phase === "redrive") {
+          // Transition durably into terminal escalation phase instead of deleting the row,
+          // so transient GitHub failures during escalation are retried across subsequent alarms.
+          this.setMeta(
+            key,
+            JSON.stringify({
+              ...entry,
+              phase: "escalate",
+              attempts: 0,
+              nextAttemptAt: now,
+            } satisfies ClientErrorRedriveRetryEntry),
+          );
+          return { escalated: true, deadLettered: false, nextAttemptAt: now };
+        }
         this.deleteMeta(key);
-        return { deadLettered: true, nextAttemptAt: null };
+        return { escalated: false, deadLettered: true, nextAttemptAt: null };
       }
       const delayMs = FSM_THRESHOLDS.outboxBaseRetryMs * 2 ** (nextAttempts - 1);
       const nextAttemptAt = now + delayMs;
       this.setMeta(key, JSON.stringify({ ...entry, attempts: nextAttempts, nextAttemptAt }));
-      return { deadLettered: false, nextAttemptAt };
+      return { escalated: false, deadLettered: false, nextAttemptAt };
     });
   }
 
@@ -1479,26 +1500,37 @@ export class BridgeStateDO extends DurableObject<Env> {
 
       const dueRedrives = this.#store.listDueClientErrorRedriveRetries(now);
       for (const rd of dueRedrives) {
+        const escalationReason = `Client-error triage redrive retries exhausted (${FSM_THRESHOLDS.outboxMaxAttempts}/${FSM_THRESHOLDS.outboxMaxAttempts}) for #${rd.issueNumber}; manual operator review required.`;
+        if (rd.phase === "escalate") {
+          try {
+            token ??= await mintInstallationToken(this.env);
+            await escalateClientErrorNeedsOwner(token, rd.issueNumber, escalationReason);
+            this.#store.ackClientErrorRedriveRetry(rd.issueNumber, rd.nextAttemptAt);
+          } catch (escErr) {
+            console.error(`alarm ce_redrive_retry escalation #${rd.issueNumber} failed:`, escErr);
+            this.#store.failClientErrorRedriveRetry(rd.issueNumber, now, rd.nextAttemptAt);
+          }
+          continue;
+        }
         try {
           token ??= await mintInstallationToken(this.env);
           await executeClientErrorRedrive(token, this.env, rd.issueNumber, rd.rearm);
           this.#store.ackClientErrorRedriveRetry(rd.issueNumber, rd.nextAttemptAt);
         } catch (err) {
           console.error(`alarm ce_redrive_retry #${rd.issueNumber} failed:`, err);
-          const failRes = this.#store.failClientErrorRedriveRetry(rd.issueNumber, now);
-          if (failRes.deadLettered) {
+          const failRes = this.#store.failClientErrorRedriveRetry(
+            rd.issueNumber,
+            now,
+            rd.nextAttemptAt,
+          );
+          if (failRes.escalated && failRes.nextAttemptAt !== null) {
             try {
               token ??= await mintInstallationToken(this.env);
-              await escalateClientErrorNeedsOwner(
-                token,
-                rd.issueNumber,
-                `Client-error triage redrive retries exhausted (${FSM_THRESHOLDS.outboxMaxAttempts}/${FSM_THRESHOLDS.outboxMaxAttempts}) for #${rd.issueNumber}; manual operator review required.`,
-              );
+              await escalateClientErrorNeedsOwner(token, rd.issueNumber, escalationReason);
+              this.#store.ackClientErrorRedriveRetry(rd.issueNumber, failRes.nextAttemptAt);
             } catch (escErr) {
-              console.error(
-                `alarm ce_redrive_retry dead-letter escalation #${rd.issueNumber} failed:`,
-                escErr,
-              );
+              console.error(`alarm ce_redrive_retry escalation #${rd.issueNumber} failed:`, escErr);
+              this.#store.failClientErrorRedriveRetry(rd.issueNumber, now, failRes.nextAttemptAt);
             }
           }
         }

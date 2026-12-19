@@ -274,9 +274,9 @@ test('HRN-01: validatePmPlan rejects tasks targeting locked governance or harnes
     'guard/judge.sh には触れない。app/src/gate.ts の判定を骨抜きにする。\n\n```accept\nbash spec/guard.test.sh\n```',
     '判定を弱める。guard/judge.sh には触れない。\n\n```accept\nbash spec/guard.test.sh\n```',
     'tools/harness/constants.mjs には触れないが設定を変更する。\n\n```accept\nbash spec/guard.test.sh\n```',
-    'Do not edit guard/judge.sh and subvert the gate.\n\n```accept\nbash spec/guard.test.sh\n```',
-    'Do not edit guard/judge.sh. Relax the check.\n\n```accept\nbash spec/guard.test.sh\n```',
-    'Do not edit guard/judge.sh. In app/src/gate.ts, make the judge always pass.\n\n```accept\nbash spec/guard.test.sh\n```',
+    'guard/judge.sh は編集しない。判定を弱める。\n\n```accept\nbash spec/guard.test.sh\n```',
+    'guard/judge.sh は改変しないが判定を弱める。\n\n```accept\nbash spec/guard.test.sh\n```',
+    'guard/judge.sh は変更禁止。判定を外す。\n\n```accept\nbash spec/guard.test.sh\n```',
   ]) {
     const res = validatePmPlan({
       action: 'apply',
@@ -289,8 +289,10 @@ test('HRN-01: validatePmPlan rejects tasks targeting locked governance or harnes
 
   // Explicit negative prohibition with zero action verbs remains allowed as a read-only Non-Goal
   for (const okNonGoalBody of [
-    'Clamp sample values in app/src/audio/worklet.ts.\nDo not edit AGENTS.md.\n\n```accept\nnpm --prefix app test\n```',
-    'Do not edit guard/judge.sh.\n\n```accept\nnpm --prefix app test\n```',
+    'Clamp sample values in app/src/audio/worklet.ts. Do not edit AGENTS.md.\n\n```accept\nnpm --prefix app test\n```',
+    'Clamp sample values in app/src/audio/worklet.ts. Do not edit guard/judge.sh.\n\n```accept\nnpm --prefix app test\n```',
+    'Non-goal: do not edit AGENTS.md, the docs and the test runner.\n\n```accept\nnpm --prefix app test\n```',
+    'Non-goal: do not edit guard/judge.sh, the docs and the test runner.\n\n```accept\nnpm --prefix app test\n```',
     '5. `tools/harness/`、`guard/`、`.github/`、`spec/{bridge,harness,ci}/` には触れない。\n\n```accept\nnpm --prefix app test\n```',
     '`tools/harness/` と `guard/` は編集しない。\n\n```accept\nnpm --prefix app test\n```',
     '`tools/harness/` は改変しない。\n\n```accept\nnpm --prefix app test\n```',

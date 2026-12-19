@@ -1615,9 +1615,11 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       const rClosed = await sendDrain('del-ce-closed');
       assert.equal(rClosed.ignored, 'not-open-client-error');
 
-      // Dead-letter escalation: 5 consecutive DO alarm() failures on #2507 must apply needs-owner label + exhausted comment
+      // Dead-letter escalation durability: 5 consecutive redrive failures transition row to phase="escalate";
+      // if escalation POST ALSO fails on the 5th attempt, the row stays durable until the next alarm succeeds!
       const labels2507 = [];
       const comments2507 = [];
+      let failEscalationLabelOnce = true;
       const baseFetch = globalThis.fetch;
       globalThis.fetch = async (url, init) => {
         const u = String(url);
@@ -1635,6 +1637,10 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
           return Response.json(comments2507);
         }
         if (method === 'POST' && u.endsWith('/issues/2507/labels')) {
+          if (failEscalationLabelOnce) {
+            failEscalationLabelOnce = false;
+            return new Response('Service Unavailable', { status: 503 });
+          }
           const parsed = JSON.parse(String(init?.body ?? '{}'));
           labels2507.push(...(parsed.labels ?? []));
           return Response.json(labels2507.map((name) => ({ name })));
@@ -1649,7 +1655,7 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         }
         return baseFetch(url, init);
       };
-      // Enqueue retry for #2507 directly in DO, then drive alarm() through all 5 (outboxMaxAttempts) failures
+      // Enqueue retry for #2507 directly in DO, then drive alarm() through all 5 (outboxMaxAttempts) redrive failures
       const enqResp = await doStub.fetch('https://do/client-error/redrive-retry', {
         method: 'POST',
         body: JSON.stringify({ issueNumber: 2507, rearm: false, delayMs: 0, now: 1 }),
@@ -1659,20 +1665,26 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'ce_redrive_retry:2507'");
         await doInst.alarm();
         if (attempt < FSM_THRESHOLDS.outboxMaxAttempts) {
-          assert.deepEqual(labels2507, [], `must not dead-letter escalate before attempt ${attempt}`);
+          assert.deepEqual(labels2507, [], `must not escalate before attempt ${attempt}`);
           assert.equal(comments2507.length, 0);
         }
       }
-      assert.deepEqual(
-        labels2507,
-        [BRIDGE_CONFIG.needsOwnerLabel],
-        '5th failure dead-letter MUST add needs-owner label',
-      );
-      assert.equal(comments2507.length, 1, '5th failure dead-letter MUST post exhausted comment');
+      // On attempt 5, escalation POST failed transiently -> row MUST remain in phase="escalate" (NOT deleted!)
+      assert.deepEqual(labels2507, [], 'failed escalation POST must not have added label yet');
+      assert.equal(comments2507.length, 0, 'failed escalation POST must not post comment before label');
+      const midRow = storage.sql.exec("SELECT v FROM kv_meta WHERE k = 'ce_redrive_retry:2507'").toArray();
+      assert.equal(midRow.length, 1, 'row must stay durable when dead-letter escalation fails transiently');
+      assert.equal(JSON.parse(midRow[0].v).phase, 'escalate');
+
+      // Next alarm retries durable escalation phase -> applies needs-owner + exhausted comment and deletes row
+      storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'ce_redrive_retry:2507'");
+      await doInst.alarm();
+      assert.deepEqual(labels2507, [BRIDGE_CONFIG.needsOwnerLabel], 'escalation retry MUST add needs-owner label');
+      assert.equal(comments2507.length, 1, 'escalation retry MUST post exhausted comment');
       assert.match(comments2507[0].body, /harness-v3:client-error:redrive-exhausted/);
       assert.match(comments2507[0].body, /5\/5/);
       const remainingRetryRows = storage.sql.exec("SELECT k FROM kv_meta WHERE k = 'ce_redrive_retry:2507'").toArray();
-      assert.equal(remainingRetryRows.length, 0, 'dead-lettered retry row must be removed');
+      assert.equal(remainingRetryRows.length, 0, 'row must be deleted once escalation succeeds');
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();
