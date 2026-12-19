@@ -1616,10 +1616,11 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       assert.equal(rClosed.ignored, 'not-open-client-error');
 
       // Dead-letter escalation durability: 5 consecutive redrive failures transition row to phase="escalate";
-      // if escalation POST ALSO fails on the 5th attempt, the row stays durable until the next alarm succeeds!
+      // even if escalation POST fails >= 5 consecutive times (sustained outage), row stays durable with capped
+      // backoff and is deleted ONLY once escalation succeeds on a later alarm!
       const labels2507 = [];
       const comments2507 = [];
-      let failEscalationLabelOnce = true;
+      let failEscalationRemaining = 6;
       const baseFetch = globalThis.fetch;
       globalThis.fetch = async (url, init) => {
         const u = String(url);
@@ -1637,8 +1638,8 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
           return Response.json(comments2507);
         }
         if (method === 'POST' && u.endsWith('/issues/2507/labels')) {
-          if (failEscalationLabelOnce) {
-            failEscalationLabelOnce = false;
+          if (failEscalationRemaining > 0) {
+            failEscalationRemaining--;
             return new Response('Service Unavailable', { status: 503 });
           }
           const parsed = JSON.parse(String(init?.body ?? '{}'));
@@ -1669,14 +1670,22 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
           assert.equal(comments2507.length, 0);
         }
       }
-      // On attempt 5, escalation POST failed transiently -> row MUST remain in phase="escalate" (NOT deleted!)
-      assert.deepEqual(labels2507, [], 'failed escalation POST must not have added label yet');
-      assert.equal(comments2507.length, 0, 'failed escalation POST must not post comment before label');
-      const midRow = storage.sql.exec("SELECT v FROM kv_meta WHERE k = 'ce_redrive_retry:2507'").toArray();
-      assert.equal(midRow.length, 1, 'row must stay durable when dead-letter escalation fails transiently');
-      assert.equal(JSON.parse(midRow[0].v).phase, 'escalate');
+      // Attempt 5 triggered inline escalation failure #1; drive 5 MORE consecutive escalation failures (6 total >= outboxMaxAttempts)
+      for (let escAttempt = 2; escAttempt <= 6; escAttempt++) {
+        const midRow = storage.sql.exec("SELECT v FROM kv_meta WHERE k = 'ce_redrive_retry:2507'").toArray();
+        assert.equal(midRow.length, 1, `escalate row must stay durable before escalation failure #${escAttempt}`);
+        assert.equal(JSON.parse(midRow[0].v).phase, 'escalate');
+        storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'ce_redrive_retry:2507'");
+        await doInst.alarm();
+      }
+      assert.deepEqual(labels2507, [], 'failed escalation POSTs must not have added label yet');
+      assert.equal(comments2507.length, 0, 'failed escalation POSTs must not post comment before label');
+      const afterSix = storage.sql.exec("SELECT v FROM kv_meta WHERE k = 'ce_redrive_retry:2507'").toArray();
+      assert.equal(afterSix.length, 1, 'escalate row must NEVER be dead-lettered/deleted after >=5 failures');
+      assert.equal(JSON.parse(afterSix[0].v).phase, 'escalate');
+      assert.equal(JSON.parse(afterSix[0].v).attempts, 6);
 
-      // Next alarm retries durable escalation phase -> applies needs-owner + exhausted comment and deletes row
+      // 7th escalation attempt succeeds -> applies needs-owner + exhausted comment and deletes row
       storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'ce_redrive_retry:2507'");
       await doInst.alarm();
       assert.deepEqual(labels2507, [BRIDGE_CONFIG.needsOwnerLabel], 'escalation retry MUST add needs-owner label');

@@ -637,23 +637,30 @@ export class BridgeSqlStore {
         return { escalated: false, deadLettered: false, nextAttemptAt: entry.nextAttemptAt };
       }
       const nextAttempts = entry.attempts + 1;
+      if (entry.phase === "escalate") {
+        // Never dead-letter/drop an escalate-phase row on transient GitHub outages: cap exponential backoff
+        // at 15 minutes and delete ONLY once escalateClientErrorNeedsOwner() completes via ackClientErrorRedriveRetry().
+        const delayMs = Math.min(
+          FSM_THRESHOLDS.outboxBaseRetryMs * 2 ** Math.min(nextAttempts - 1, 6),
+          15 * 60_000,
+        );
+        const nextAttemptAt = now + delayMs;
+        this.setMeta(key, JSON.stringify({ ...entry, attempts: nextAttempts, nextAttemptAt }));
+        return { escalated: false, deadLettered: false, nextAttemptAt };
+      }
       if (nextAttempts >= FSM_THRESHOLDS.outboxMaxAttempts) {
-        if (entry.phase === "redrive") {
-          // Transition durably into terminal escalation phase instead of deleting the row,
-          // so transient GitHub failures during escalation are retried across subsequent alarms.
-          this.setMeta(
-            key,
-            JSON.stringify({
-              ...entry,
-              phase: "escalate",
-              attempts: 0,
-              nextAttemptAt: now,
-            } satisfies ClientErrorRedriveRetryEntry),
-          );
-          return { escalated: true, deadLettered: false, nextAttemptAt: now };
-        }
-        this.deleteMeta(key);
-        return { escalated: false, deadLettered: true, nextAttemptAt: null };
+        // Transition durably into terminal escalation phase instead of deleting the row,
+        // so transient GitHub failures during escalation are retried across subsequent alarms.
+        this.setMeta(
+          key,
+          JSON.stringify({
+            ...entry,
+            phase: "escalate",
+            attempts: 0,
+            nextAttemptAt: now,
+          } satisfies ClientErrorRedriveRetryEntry),
+        );
+        return { escalated: true, deadLettered: false, nextAttemptAt: now };
       }
       const delayMs = FSM_THRESHOLDS.outboxBaseRetryMs * 2 ** (nextAttempts - 1);
       const nextAttemptAt = now + delayMs;
