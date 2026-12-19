@@ -8051,6 +8051,7 @@ const C_WRP1_WINDOW_HARNESS: &str = r#"
 #include "ss_dispatch.h"
 #include "ss_modules.h"
 #include "ss_class.h"
+#include "ss_thread.h"
 #include "ss_win.h"
 
 #define CHECK(cond) do { \
@@ -8327,11 +8328,86 @@ static void suite_defframeproc(void)
     CHECK(def_frame(f, SS_WM_NCCREATE, 0u, 0u) == 1u);
 }
 
+/* The scheduler (ss_thread.c) is not linked here: g_cur_thread is the running thread, ss_thread_post records the posted messages. */
+static unsigned g_cur_thread;
+static int g_post_ok = 1;
+static int g_posts;
+static unsigned g_post_idx;
+static uint64_t g_post_hwnd;
+static uint32_t g_post_msg;
+
+unsigned ss_thread_current(void)
+{
+    return g_cur_thread;
+}
+
+ss_tqueue *ss_thread_queue(unsigned idx, int create)
+{
+    (void)idx;
+    (void)create;
+    return NULL;
+}
+
+int ss_thread_post(unsigned idx, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp)
+{
+    (void)wp;
+    (void)lp;
+    g_posts++;
+    g_post_idx = idx;
+    g_post_hwnd = hwnd;
+    g_post_msg = msg;
+    return g_post_ok;
+}
+
+/* user32!SendNotifyMessageW (Issue #2488). A window of the running thread: the procedure runs and the answer is the BOOL 1 (WM_CLOSE makes the guest stub answer 0,
+ * so an LRESULT would be 0). A window of another thread: the message is posted to its owner (ss_thread_post), the call returns 1 without the procedure, and a full queue is
+ * 0 and ERROR_NOT_ENOUGH_QUOTA (1816). An invalid or NULL hWnd: 0 and ERROR_INVALID_WINDOW_HANDLE (1400). */
+static void suite_sendnotifyw(void)
+{
+    static const uint16_t cls_send[] = { 'S', 'S', 'N', 'N', 'W', 0 };
+    uint64_t w;
+
+    register_class(cls_send);
+    g_cur_thread = 1u;
+    w = create_window(ptr(cls_send), NULL, 0, 0, SS_WS_POPUP);
+    R[1] = w;
+    R[2] = 0x0010u;
+    R[8] = 0u;
+    R[9] = 0u;
+    ss_imp_SendNotifyMessageW();
+    CHECK(R[0] == 1u && g_posts == 0);
+
+    g_cur_thread = 2u;
+    R[1] = w;
+    R[2] = 0x0111u;
+    R[8] = 0x22u;
+    R[9] = 0x33u;
+    ss_imp_SendNotifyMessageW();
+    CHECK(R[0] == 1u && g_posts == 1 && g_post_idx == 1u && g_post_hwnd == w && g_post_msg == 0x0111u);
+
+    g_post_ok = 0;
+    g_last_error = 0u;
+    ss_imp_SendNotifyMessageW();
+    CHECK(R[0] == 0u && g_last_error == SS_ERROR_NOT_ENOUGH_QUOTA);
+    g_post_ok = 1;
+
+    g_last_error = 0u;
+    R[1] = 0x1234u;
+    ss_imp_SendNotifyMessageW();
+    CHECK(R[0] == 0u && g_last_error == SS_ERROR_INVALID_WINDOW_HANDLE);
+    g_last_error = 0u;
+    R[1] = 0u;
+    ss_imp_SendNotifyMessageW();
+    CHECK(R[0] == 0u && g_last_error == SS_ERROR_INVALID_WINDOW_HANDLE);
+    CHECK(g_posts == 2);
+}
+
 int main(void)
 {
     suite_findexw();
     suite_getdlgitem();
     suite_defframeproc();
+    suite_sendnotifyw();
     printf("ok\n");
     return 0;
 }
