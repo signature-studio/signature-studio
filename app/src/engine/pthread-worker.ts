@@ -5,6 +5,7 @@
 
 import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
 import { IN_W, W } from '../audio/ring-layout.ts';
+import { OUTPUT_FAILURE } from '../audio/output-device.ts';
 import {
   capturePlanar,
   consumedFrames,
@@ -149,6 +150,7 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
   xmodLoader.onClaimFailed = () => self.postMessage({ t: 'xmod-released' });
   activeXmod = xmodLoader;
 
+  let audioOutputResult = 0;
   const env: Record<string, unknown> = {
     memory,
 
@@ -310,6 +312,17 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     ss_midi_host_long_byte: (): void => {},
     ss_midi_host_long_send: (): void => {},
     ss_js_midi_poll: (): number => 0,
+    // The browser's output list is held by the engine Worker only (audio/worker-hook.ts). A guest thread on a pthread can still call DirectSoundCreate (runtime/ss_dsound.c create), so a pthread lists no device and refuses a non-default GUID at once (OUTPUT_FAILURE.noOutputList). No switch is tried there, so there is no fallback either (-1: not attempted). A default route is taken as done: the engine Worker's own answer is the one that counts for the output.
+    ss_js_audio_output_count: (): number => 0,
+    ss_js_audio_output_name: (): number => 0,
+    ss_js_audio_output_guid: (): void => {},
+    ss_js_audio_output_route: (guid: number): void => {
+      audioOutputResult = guid === 0 ? 1 : -OUTPUT_FAILURE.noOutputList;
+    },
+    ss_js_audio_output_result: (): number => audioOutputResult,
+    ss_js_audio_output_fallback: (): number => -1,
+    // never reached: the answer above is never 0 on a pthread, so await_route does not wait
+    ss_js_audio_output_wait: (ms: number): number => ms,
     ss_filedlg_host_pick: (): number => 0,
     ss_filedlg_host_poll: (): number => 0,
 
