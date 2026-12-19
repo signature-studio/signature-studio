@@ -244,12 +244,6 @@ jobs:
         with:
           path: lift/out-app/bundle
           key: ${{ steps.keys.outputs.engine_key }}
-      - uses: $/.github/actions/setup-external-extra
-        with:
-          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
-          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
-          r2-art-key-id: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_ACCESS_KEY_ID || '' }}
-          r2-art-secret-key: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_SECRET_ACCESS_KEY || '' }}
       - if: steps.bundle-hit.outputs.cache-hit != 'true'
         uses: $/.github/actions/setup-engine-assets
         with:
@@ -257,6 +251,13 @@ jobs:
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
           r2-art-key-id: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_ACCESS_KEY_ID || '' }}
           r2-art-secret-key: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_SECRET_ACCESS_KEY || '' }}
+      - uses: $/.github/actions/setup-external-extra
+        with:
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+          r2-art-key-id: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_ACCESS_KEY_ID || '' }}
+          r2-art-secret-key: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_SECRET_ACCESS_KEY || '' }}
+          retain-needed: ${{ steps.bundle-hit.outputs.cache-hit != 'true' && env.HIT_HOST != 'true' && 'true' || 'false' }}
       - if: steps.bundle-hit.outputs.cache-hit != 'true'
         uses: $/.github/actions/setup-engine-toolchain
         with:

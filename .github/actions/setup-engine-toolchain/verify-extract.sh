@@ -10,7 +10,7 @@ exp_ext="${EXP_EXT:-}"
 [[ "$ref" =~ ^[0-9a-f]{40}$ ]] && [[ "$exp_lock" =~ ^[0-9a-f]{64}$ ]] && [[ "$exp_ext" =~ ^[0-9a-f]{64}$ ]] \
   || { echo "setup-engine-toolchain: invalid pinned trusted ref" >&2; exit 1; }
 tm="$RUNNER_TEMP/trusted-main-extract"
-trap 'rm -rf "$va"; bash tools/harness/setup-trusted-ref.sh cleanup "$tm"' EXIT
+trap 'rm -rf "$va" lift/out-app/external-extra lift/out-app/external-vst3; bash tools/harness/setup-trusted-ref.sh cleanup "$tm"' EXIT
 bash tools/harness/setup-trusted-ref.sh create "$tm" --ref "$ref" >/dev/null
 [ "$(sha256sum "$tm/ci/artifacts.lock" | awk '{print $1}')" = "$exp_lock" ] \
   || { echo "setup-engine-toolchain: trusted artifacts.lock digest mismatch" >&2; exit 1; }
