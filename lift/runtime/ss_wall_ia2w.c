@@ -1,5 +1,5 @@
 /* Walls of the second wave of user operations that need the window table and the pixel model (decision 0191, PROVISIONAL): user32!ScrollWindowEx (wall ia2-W23). See ss_wall_ia2.h.
- * Separate from ss_wall_ia2.c, which needs nothing of the window table (its tests link it alone). */
+ * Separate from ss_wall_ia2.c, whose pure parts need nothing of the window table. Since Issue #2566 ss_wall_ia2.c's message box is a host window of ss_win.c (ss_win_host_create), so it is linked with ss_win.c. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

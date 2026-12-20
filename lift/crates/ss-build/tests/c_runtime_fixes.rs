@@ -6890,6 +6890,1038 @@ fn defwindowproc_answers_wm_nccreate_and_wm_create_with_a_null_lparam() {
     run_defwndproc_suite("nullparam");
 }
 
+/// Issue #2566 (S-msgbox-host): user32!MessageBoxW and user32!MessageBoxA show a modal box of the engine's own (ss_wall_ia2.c; the host window is
+/// ss_win_host_create in ss_win.c) and answer from its clicks and keys. The harness links ss_win.c, ss_class.c, ss_input.c, ss_cursor.c, ss_locale.c and ss_wall_ia2.c
+/// (the clicks of suite_inputclick go through ss_input.c; the ANSI text of MessageBoxA is converted by ss_locale.c). The GDI of the box
+/// (GetDC, FillRect, TextOutW, ReleaseDC) and the message queue of the one thread are recorded or scripted here, so each suite checks the drawn text and
+/// buttons, the answer ID, and the disabled state of the owner.
+const C_MSGBOX_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_callback.h"
+#include "ss_dispatch.h"
+#include "ss_modules.h"
+#include "ss_class.h"
+#include "ss_thread.h"
+#include "ss_win.h"
+#include "ss_wall_ia2.h"
+#include "ss_input.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+
+/* a suite that expects the run to stop (suite_osstop) runs the call in a child process and ends it there with 0 */
+static int g_expect_stop;
+
+void ss_stop(const char *api, const char *why)
+{
+    if (g_expect_stop) {
+        fprintf(stderr, "stopped as expected: ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+        _exit(0);
+    }
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
+}
+
+unsigned ss_callback_depth(void)
+{
+    return 0;
+}
+
+/* the virtual clock of the input path (ss_input.c clk): not advanced, since no timer or hover is due here, and each box is a new window (no double click) */
+uint64_t ss_sys_clock_ticks(void)
+{
+    return 0;
+}
+
+/* ss_input.c wakes the thread of a queued input event: the scripted wait of this harness has no thread to wake */
+void ss_thread_wake_check(void)
+{
+}
+
+const uint64_t ss_dispatch_count = 0;
+const ss_fn_entry ss_dispatch_table[1] = { { 0 } };
+
+/* The windows of this harness are host windows (wndproc 0), so no guest window procedure runs in them, except a window that is given one
+ * (SetWindowLongPtrW, suite_outerpaint). The guest calls are: the procedure of a scripted WM_TIMER (suite_ownerdead) destroys the window in
+ * g_destroy_in_guest, as a guest procedure may do; the first message to g_nest_proc shows a nested box (suite_outerpaint). */
+static uint64_t g_destroy_in_guest, g_nest_proc;
+static int g_nest_pending;
+static void nest_from_guest(void);
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)r8;
+    (void)r9;
+    if (rdx == 0x000Fu) {   /* WM_PAINT: a guest procedure paints and validates its update region (BeginPaint, EndPaint); the stub only validates */
+        R[1] = rcx;
+        R[2] = 0;
+        ss_imp_ValidateRect();
+    }
+    if (g_nest_pending && va == g_nest_proc) {
+        g_nest_pending = 0;
+        nest_from_guest();
+    }
+    if (g_destroy_in_guest != 0) {
+        R[1] = g_destroy_in_guest;
+        g_destroy_in_guest = 0;
+        ss_imp_DestroyWindow();
+    }
+    return 0;
+}
+
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+int ss_w_icmp(const uint16_t *a, size_t an, const uint16_t *b, size_t bn)
+{
+    size_t i, n = an < bn ? an : bn;
+
+    for (i = 0; i < n; i++) {
+        uint16_t x = ss_w_fold(a[i]), y = ss_w_fold(b[i]);
+
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return an < bn ? -1 : (an > bn ? 1 : 0);
+}
+
+/* The message queue of the one thread: a FIFO of posted messages. The wait stub below is the cooperative scheduler's job here: when the queue is empty it posts the next scripted input. */
+static ss_tqueue g_q;
+static ss_tmsg mq[32];
+static unsigned mq_n;
+
+unsigned ss_thread_current(void)
+{
+    return 0;
+}
+
+ss_tqueue *ss_thread_queue(unsigned idx, int create)
+{
+    (void)idx;
+    (void)create;
+    return &g_q;
+}
+
+int ss_thread_post(unsigned idx, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp)
+{
+    (void)idx;
+    CHECK(mq_n < 32u);
+    memset(&mq[mq_n], 0, sizeof mq[0]);
+    mq[mq_n].hwnd = hwnd;
+    mq[mq_n].msg = msg;
+    mq[mq_n].wp = wp;
+    mq[mq_n].lp = lp;
+    mq_n++;
+    return 1;
+}
+
+void ss_thread_queue_lock(void)
+{
+}
+
+void ss_thread_queue_unlock(void)
+{
+}
+
+int ss_thread_queue_find(const ss_tqueue *q, uint64_t fhwnd, uint32_t fmin, uint32_t fmax)
+{
+    (void)q;
+    (void)fhwnd;
+    (void)fmin;
+    (void)fmax;
+    return mq_n ? 0 : -1;
+}
+
+ss_tmsg ss_thread_queue_remove(ss_tqueue *q, int pos)
+{
+    ss_tmsg m = mq[pos];
+
+    (void)q;
+    memmove(&mq[pos], &mq[pos + 1], (mq_n - (unsigned)pos - 1u) * sizeof mq[0]);
+    mq_n--;
+    return m;
+}
+
+/* the message another thread sent to a window of this thread (the sent queue of ss_thread.c): one, handed out by the next retrieval of ss_win_process_sent */
+static ss_sent g_sent;
+static int g_sent_pending;
+
+ss_sent *ss_thread_dequeue_sent(unsigned idx)
+{
+    (void)idx;
+    if (!g_sent_pending) return NULL;
+    g_sent_pending = 0;
+    return &g_sent;
+}
+
+/* ---- the GDI of the box: the rectangles and the strings it draws are recorded; a paint starts with GetDC ---- */
+#define REC_MAX 32
+#define REC_TEXT 64
+static struct { int l, t, r, b; uint64_t hbr; } frects[REC_MAX];
+static unsigned nfrects;
+static char texts[REC_MAX][REC_TEXT];
+static uint16_t units[REC_MAX][REC_TEXT];
+static unsigned ntexts;
+static unsigned npaints;
+
+void ss_imp_GetDC(void)
+{
+    nfrects = 0;
+    ntexts = 0;
+    npaints++;
+    R[0] = 0xD0000u + R[1];
+}
+
+/* ReleaseDC ends a paint (R[1] is the window painted): the texts it drew are kept per window, the last paint of a window is the one checked */
+#define SNAP_MAX 256
+static struct { uint64_t host; unsigned n; char texts[REC_MAX][REC_TEXT]; } snaps[SNAP_MAX];
+static unsigned nsnaps;
+
+void ss_imp_ReleaseDC(void)
+{
+    CHECK(nsnaps < SNAP_MAX);
+    snaps[nsnaps].host = R[1];
+    snaps[nsnaps].n = ntexts;
+    memcpy(snaps[nsnaps].texts, texts, sizeof texts);
+    nsnaps++;
+    R[0] = 1;
+}
+
+/* the index in snaps of the last paint of `host`, -1 when it was never painted */
+static int last_snap(uint64_t host)
+{
+    int k;
+
+    for (k = (int)nsnaps - 1; k >= 0; k--) if (snaps[k].host == host) return k;
+    return -1;
+}
+
+void ss_imp_GetStockObject(void)
+{
+    R[0] = 0x7000u + R[1];
+}
+
+void ss_imp_FillRect(void)
+{
+    CHECK(nfrects < REC_MAX);
+    frects[nfrects].l = (int32_t)ss_ld(R[2], 4);
+    frects[nfrects].t = (int32_t)ss_ld(R[2] + 4, 4);
+    frects[nfrects].r = (int32_t)ss_ld(R[2] + 8, 4);
+    frects[nfrects].b = (int32_t)ss_ld(R[2] + 12, 4);
+    frects[nfrects].hbr = R[8];
+    nfrects++;
+    R[0] = 1;
+}
+
+void ss_imp_TextOutW(void)
+{
+    size_t n = (size_t)ss_arg(5), j;
+    const uint16_t *s = (const uint16_t *)(uintptr_t)R[9];
+
+    CHECK(ntexts < REC_MAX && n < REC_TEXT);
+    for (j = 0; j < n; j++) {
+        texts[ntexts][j] = (char)s[j];
+        units[ntexts][j] = s[j];
+    }
+    texts[ntexts][n] = 0;
+    ntexts++;
+    R[0] = 1;
+}
+
+/* ---- the script of the waits ---- */
+enum { OP_KEY, OP_CLICK, OP_HWCLICK, OP_NESTED, OP_DISABLED, OP_TIMER, OP_DRAG, OP_HWDRAG, OP_TITLE };
+typedef struct {
+    int op;
+    int outer;      /* the target: 0 the newest window of the table (the box whose loop waits), 1 the first box of the call */
+    uint32_t v;     /* OP_KEY: the virtual key; OP_CLICK / OP_HWCLICK / OP_DRAG / OP_HWDRAG: the button index of the press (0xFFFF: a client point outside the buttons); OP_DISABLED: 1 = disabled */
+    uint32_t type;  /* OP_NESTED: uType; OP_DRAG / OP_HWDRAG: the button index of the release (0xFFFF: a client point outside the buttons) */
+} step;
+static step script[16];
+static unsigned nscript, cur;
+static uint64_t g_outer, g_owner, g_nested;
+static const char *g_title_want;
+uint64_t ss_win_input_key_target(unsigned *thread);
+
+static uint64_t newest(void)
+{
+    return SS_WIN_HANDLE_BASE + (uint64_t)SS_WIN_HANDLE_STEP * ss_win_count();
+}
+
+/* the painter of the windows that are not a box's (the owners of the suites): it paints nothing, and the paint is validated */
+static void no_paint(const char *api, uint64_t h, void *ctx)
+{
+    (void)api;
+    (void)h;
+    (void)ctx;
+}
+
+/* the painter of suite_dispatchpaint: counts the paints it is asked for */
+static unsigned g_counted_paints;
+static void count_paint(const char *api, uint64_t h, void *ctx)
+{
+    (void)api;
+    (void)h;
+    (void)ctx;
+    g_counted_paints++;
+}
+
+static void post(uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp)
+{
+    (void)ss_thread_post(0, h, msg, wp, lp);
+}
+
+/* the centre of the i-th button of the last paint: the buttons are the rectangles of the box that are SS_MB_BTN_W wide, in the order of the paint */
+static void button_centre(unsigned i, int *x, int *y)
+{
+    unsigned k, n = 0;
+
+    for (k = 0; k < nfrects; k++) {
+        if (frects[k].r - frects[k].l == 84) {
+            if (n == i) {
+                *x = frects[k].l + 42;
+                *y = frects[k].t + 13;
+                return;
+            }
+            n++;
+        }
+    }
+    fprintf(stderr, "FAIL: button %u not drawn (%u buttons)\n", i, n);
+    exit(1);
+}
+
+static void wait_step(void)
+{
+    step *s;
+    uint64_t target;
+
+    if (g_outer == 0) g_outer = newest();
+    CHECK(cur < nscript);
+    s = &script[cur++];
+    target = s->outer ? g_outer : newest();
+    switch (s->op) {
+    case OP_KEY: {
+        unsigned thr = 0;
+        uint64_t routed = ss_win_input_key_target(&thr);
+
+        CHECK(routed == target);    /* the key goes to the box through the key routing of ss_win.c, not straight to it */
+        post(routed, 0x0100u, s->v, 0);
+        break;
+    }
+    case OP_TIMER:
+        post(g_owner, SS_WM_TIMER, 1, 0x1000u);    /* a non-zero procedure: its dispatch runs guest code (ss_call_guest) */
+        break;
+    case OP_TITLE: {
+        ss_win_view v;
+        size_t n = strlen(g_title_want), k;
+
+        CHECK(ss_win_get(target, &v) == 1 && v.text_len == n);    /* the box's window text is its caption, as the window table lists it */
+        for (k = 0; k < n; k++) CHECK(v.text[k] == (uint16_t)g_title_want[k]);
+        break;
+    }
+    case OP_CLICK: {
+        int x = 1, y = 1;
+        uint64_t lp;
+
+        if (s->v != 0xFFFFu) button_centre(s->v, &x, &y);
+        lp = ((uint64_t)(uint16_t)y << 16) | (uint16_t)x;
+        post(target, 0x0201u, 0, lp);    /* a click is a press and a release on the same point */
+        post(target, 0x0202u, 0, lp);
+        break;
+    }
+    case OP_DRAG: {
+        /* a press on the button v and a release on the button rel: the release is not on the button of the press, so it answers nothing */
+        int x = 1, y = 1, x2 = 1, y2 = 1;
+
+        if (s->v != 0xFFFFu) button_centre(s->v, &x, &y);
+        if (s->type != 0xFFFFu) button_centre(s->type, &x2, &y2);
+        post(target, 0x0201u, 0, ((uint64_t)(uint16_t)y << 16) | (uint16_t)x);
+        post(target, 0x0202u, 0, ((uint64_t)(uint16_t)y2 << 16) | (uint16_t)x2);
+        break;
+    }
+    case OP_HWCLICK: {
+        /* the press and the release are fed to ss_input.c as the host feeds them, at the screen point of the button (the client origin of the box + the client point) */
+        int x = 1, y = 1;
+        ss_win_iview v;
+
+        if (s->v != 0xFFFFu) button_centre(s->v, &x, &y);
+        CHECK(ss_win_input_view(g_outer, &v));
+        CHECK(ss_input_host_mouse(SS_IN_MOVE, v.ox + x, v.oy + y, 0));
+        CHECK(ss_input_host_mouse(SS_IN_BDOWN, v.ox + x, v.oy + y, SS_IN_BTN_L));
+        CHECK(ss_input_host_mouse(SS_IN_BUP, v.ox + x, v.oy + y, SS_IN_BTN_L));
+        break;
+    }
+    case OP_HWDRAG: {
+        /* the same as OP_HWCLICK with the pointer moved to the button rel while the button is held */
+        int x = 1, y = 1, x2 = 1, y2 = 1;
+        ss_win_iview v;
+
+        if (s->v != 0xFFFFu) button_centre(s->v, &x, &y);
+        if (s->type != 0xFFFFu) button_centre(s->type, &x2, &y2);
+        CHECK(ss_win_input_view(g_outer, &v));
+        CHECK(ss_input_host_mouse(SS_IN_MOVE, v.ox + x, v.oy + y, 0));
+        CHECK(ss_input_host_mouse(SS_IN_BDOWN, v.ox + x, v.oy + y, SS_IN_BTN_L));
+        CHECK(ss_input_host_mouse(SS_IN_MOVE, v.ox + x2, v.oy + y2, 0));
+        CHECK(ss_input_host_mouse(SS_IN_BUP, v.ox + x2, v.oy + y2, SS_IN_BTN_L));
+        break;
+    }
+    case OP_NESTED: {
+        static uint16_t nt[4] = { 'n', 0 }, nc[4] = { 'c', 0 };
+
+        R[1] = s->outer ? g_outer : 0;
+        R[2] = (uint64_t)(uintptr_t)nt;
+        R[8] = (uint64_t)(uintptr_t)nc;
+        R[9] = s->type;
+        ss_imp_MessageBoxW();
+        g_nested = R[0];
+        break;
+    }
+    case OP_DISABLED: {
+        ss_win_view v;
+        uint64_t w = s->outer ? g_outer : g_owner;
+
+        CHECK(ss_win_get(w, &v) == 1);
+        CHECK(((v.style & 0x08000000u) != 0) == (s->v != 0));
+        break;
+    }
+    }
+}
+
+void ss_thread_wait_message(const char *api, int kind, uint64_t fhwnd, uint32_t fmin, uint32_t fmax)
+{
+    (void)api;
+    (void)kind;
+    (void)fhwnd;
+    (void)fmin;
+    (void)fmax;
+    wait_step();
+}
+
+static void set_script(const step *s, unsigned n)
+{
+    memcpy(script, s, n * sizeof script[0]);
+    nscript = n;
+    cur = 0;
+}
+
+static void wstr(uint16_t *out, const char *s)
+{
+    size_t i;
+
+    for (i = 0; s[i]; i++) out[i] = (uint16_t)s[i];
+    out[i] = 0;
+}
+
+/* the guest stack of the import: the box's windows are destroyed through ShowWindow, which writes below R[4] */
+static _Alignas(16) uint64_t gstack[512];
+
+static uint64_t call_box(uint64_t owner, uint32_t type, const char *text, const char *cap)
+{
+    static uint16_t wt[64], wc[64];
+
+    wstr(wt, text);
+    wstr(wc, cap);
+    g_outer = 0;
+    R[4] = (uint64_t)(uintptr_t)&gstack[256];
+    R[1] = owner;
+    R[2] = (uint64_t)(uintptr_t)wt;
+    R[8] = (uint64_t)(uintptr_t)wc;
+    R[9] = type;
+    ss_imp_MessageBoxW();
+    return R[0];
+}
+
+/* SetWindowLongPtrW(h, GWLP_WNDPROC, proc): the window gets a guest procedure, so its messages reach ss_call_guest */
+static void set_wndproc(uint64_t h, uint64_t proc)
+{
+    R[1] = h;
+    R[2] = 0xFFFFFFFCu;     /* GWLP_WNDPROC (-4) */
+    R[8] = proc;
+    ss_imp_SetWindowLongPtrW();
+}
+
+/* the nested box of suite_outerpaint, shown from the guest procedure with no owner: the outer box is the newest window of the table when the
+ * procedure runs (it is created before the activation that calls the procedure) */
+static void nest_from_guest(void)
+{
+    static uint16_t nt[4] = { 'n', 0 }, nc[4] = { 'c', 0 };
+    uint64_t sv = R[4];
+
+    g_outer = newest();
+    R[4] = (uint64_t)(uintptr_t)&gstack[384];
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)nt;
+    R[8] = (uint64_t)(uintptr_t)nc;
+    R[9] = 0;
+    ss_imp_MessageBoxW();
+    g_nested = R[0];
+    R[4] = sv;
+}
+
+static const uint32_t exp_ids[7][3] = { { 1, 0, 0 }, { 1, 2, 0 }, { 3, 4, 5 }, { 6, 7, 2 }, { 6, 7, 0 }, { 4, 2, 0 }, { 2, 10, 11 } };
+static const char *const exp_labels[7][3] = {
+    { "OK", NULL, NULL }, { "OK", "Cancel", NULL }, { "Abort", "Retry", "Ignore" }, { "Yes", "No", "Cancel" },
+    { "Yes", "No", NULL }, { "Retry", "Cancel", NULL }, { "Cancel", "Try Again", "Continue" },
+};
+static const uint32_t exp_n[7] = { 1, 2, 3, 3, 2, 2, 3 };
+static const uint32_t exp_esc[7] = { 1, 2, 0, 2, 7, 2, 2 };
+
+static void suite_buttons(void)
+{
+    uint32_t kind, def, k;
+
+    for (kind = 0; kind < 7; kind++) {
+        for (def = 0; def < 4; def++) {
+            static const step enter[1] = { { OP_KEY, 0, 0x0D, 0 } };
+            uint32_t d = def >= exp_n[kind] ? 0u : def;
+            uint64_t ret;
+
+            set_script(enter, 1);
+            ret = call_box(0, kind | (def << 8), "t", "c");
+            CHECK(ret == exp_ids[kind][d]);
+            CHECK(cur == 1);
+            CHECK(ntexts == 2u + exp_n[kind]);
+            CHECK(strcmp(texts[0], "c") == 0 && strcmp(texts[1], "t") == 0);
+            for (k = 0; k < exp_n[kind]; k++) CHECK(strcmp(texts[2 + k], exp_labels[kind][k]) == 0);
+        }
+    }
+}
+
+static void suite_clicks(void)
+{
+    uint32_t kind, i;
+
+    for (kind = 0; kind < 7; kind++) {
+        for (i = 0; i < exp_n[kind]; i++) {
+            static step click[1] = { { OP_CLICK, 0, 0, 0 } };
+            uint64_t ret;
+
+            click[0].v = i;
+            set_script(click, 1);
+            ret = call_box(0, kind, "t", "c");
+            CHECK(ret == exp_ids[kind][i]);
+        }
+        if (exp_esc[kind] != 0) {
+            static const step esc[1] = { { OP_KEY, 0, 0x1B, 0 } };
+            set_script(esc, 1);
+            CHECK(call_box(0, kind, "t", "c") == exp_esc[kind]);
+        }
+    }
+    {
+        /* a click on the caption answers nothing; the Escape of a type with no Cancel, No or OK is ignored: Enter answers */
+        static const step caption_then_enter[2] = { { OP_CLICK, 0, 0xFFFF, 0 }, { OP_KEY, 0, 0x0D, 0 } };
+        static const step esc_then_enter[2] = { { OP_KEY, 0, 0x1B, 0 }, { OP_KEY, 0, 0x0D, 0 } };
+
+        set_script(caption_then_enter, 2);
+        CHECK(call_box(0, 1, "t", "c") == 1);
+        CHECK(cur == 2);
+        set_script(esc_then_enter, 2);
+        CHECK(call_box(0, 2, "t", "c") == 3);
+        CHECK(cur == 2);
+    }
+}
+
+/* A press and a release on each button through the input path (ss_input.c: the hit test is sent to the host window, which answers HTCLIENT by its
+ * default processing, so the release reaches the box as WM_LBUTTONUP). The answer is the button's ID, and a press on the caption answers nothing. */
+static void suite_inputclick(void)
+{
+    uint32_t kind, i;
+
+    for (kind = 0; kind < 7; kind++) {
+        for (i = 0; i < exp_n[kind]; i++) {
+            static step click[1] = { { OP_HWCLICK, 0, 0, 0 } };
+
+            click[0].v = i;
+            set_script(click, 1);
+            CHECK(call_box(0, kind, "t", "c") == exp_ids[kind][i]);
+            CHECK(cur == 1);
+        }
+    }
+    {
+        static const step caption_then_enter[2] = { { OP_HWCLICK, 0, 0xFFFF, 0 }, { OP_KEY, 0, 0x0D, 0 } };
+
+        set_script(caption_then_enter, 2);
+        CHECK(call_box(0, 1, "t", "c") == 1);
+        CHECK(cur == 2);
+    }
+}
+
+/* A press on one button and a release on another answers nothing: the box keeps waiting, and Enter or a click that presses and releases on one button answers then.
+ * MB_YESNOCANCEL (type 3) with the default Cancel (MB_DEFBUTTON3, ID 2): a box that answered the release would return Yes (6) or No (7), not the default. */
+static void suite_drag(void)
+{
+    static const step drag_enter[2] = { { .op = OP_DRAG, .v = 0, .type = 1 }, { .op = OP_KEY, .v = 0x0D } };
+    static const step drag_click[2] = { { .op = OP_DRAG, .v = 0, .type = 1 }, { .op = OP_CLICK, .v = 1 } };
+    static const step drag_back_click[2] = { { .op = OP_DRAG, .v = 1, .type = 0 }, { .op = OP_CLICK, .v = 0 } };
+    static const step drag_outside_enter[2] = { { .op = OP_DRAG, .v = 0, .type = 0xFFFF }, { .op = OP_KEY, .v = 0x0D } };
+    static const step hw_drag_enter[2] = { { .op = OP_HWDRAG, .v = 0, .type = 1 }, { .op = OP_KEY, .v = 0x0D } };
+    static const step hw_drag_click[2] = { { .op = OP_HWDRAG, .v = 0, .type = 1 }, { .op = OP_HWCLICK, .v = 1 } };
+
+    set_script(drag_enter, 2);
+    CHECK(call_box(0, 3 | (2u << 8), "t", "c") == 2);
+    CHECK(cur == 2);
+    set_script(drag_click, 2);
+    CHECK(call_box(0, 3 | (2u << 8), "t", "c") == 7);
+    CHECK(cur == 2);
+    set_script(drag_back_click, 2);
+    CHECK(call_box(0, 3 | (2u << 8), "t", "c") == 6);
+    CHECK(cur == 2);
+    set_script(drag_outside_enter, 2);
+    CHECK(call_box(0, 3 | (2u << 8), "t", "c") == 2);
+    CHECK(cur == 2);
+    set_script(hw_drag_enter, 2);
+    CHECK(call_box(0, 3 | (2u << 8), "t", "c") == 2);
+    CHECK(cur == 2);
+    set_script(hw_drag_click, 2);
+    CHECK(call_box(0, 3 | (2u << 8), "t", "c") == 7);
+    CHECK(cur == 2);
+}
+
+static void suite_owner(void)
+{
+    static const step check_then_enter[2] = { { OP_DISABLED, 0, 1, 0 }, { OP_KEY, 0, 0x0D, 0 } };
+    static const step enter[1] = { { OP_KEY, 0, 0x0D, 0 } };
+    ss_win_view v;
+
+    g_owner = ss_win_host_create("test", 0, 0, 0, 100, 100, no_paint, NULL);
+    CHECK(ss_win_get(g_owner, &v) == 1 && (v.style & 0x08000000u) == 0u);
+
+    set_script(check_then_enter, 2);
+    CHECK(call_box(g_owner, 0, "t", "c") == 1);
+    CHECK(ss_win_get(g_owner, &v) == 1 && (v.style & 0x08000000u) == 0u);
+
+    set_script(enter, 1);
+    CHECK(call_box(0, 0, "t", "c") == 1);
+
+    ss_win_host_enable(g_owner, 0);
+    CHECK(ss_win_get(g_owner, &v) == 1 && (v.style & 0x08000000u) != 0u);
+    set_script(check_then_enter, 2);
+    CHECK(call_box(g_owner, 0, "t", "c") == 1);
+    CHECK(ss_win_get(g_owner, &v) == 1 && (v.style & 0x08000000u) != 0u);
+}
+
+static void suite_title(void)
+{
+    static const step title_then_enter[2] = { { OP_TITLE, 0, 0, 0 }, { OP_KEY, 0, 0x0D, 0 } };
+
+    g_title_want = "Language change";
+    set_script(title_then_enter, 2);
+    CHECK(call_box(0, 0, "t", "Language change") == 1);
+}
+
+static void suite_nested(void)
+{
+    static step outer[7];
+    ss_win_view v;
+
+    g_owner = ss_win_host_create("test", 0, 0, 0, 100, 100, no_paint, NULL);
+    outer[0] = (step){ OP_DISABLED, 0, 1, 0 };
+    outer[1] = (step){ OP_NESTED, 1, 0, 4u };
+    outer[2] = (step){ OP_DISABLED, 1, 1, 0 };
+    outer[3] = (step){ OP_KEY, 0, 0x1B, 0 };
+    outer[4] = (step){ OP_DISABLED, 1, 0, 0 };
+    outer[5] = (step){ OP_DISABLED, 0, 1, 0 };
+    outer[6] = (step){ OP_KEY, 1, 0x0D, 0 };
+    set_script(outer, 7);
+    CHECK(call_box(g_owner, 0, "t", "c") == 1);
+    CHECK(cur == 7);
+    CHECK(g_nested == 7u);
+    CHECK(ss_win_get(g_owner, &v) == 1 && (v.style & 0x08000000u) == 0u);
+}
+
+static void suite_ansi(void)
+{
+    static const step enter[1] = { { OP_KEY, 0, 0x0D, 0 } };
+    uint64_t ret;
+
+    set_script(enter, 1);
+    g_outer = 0;
+    R[4] = (uint64_t)(uintptr_t)&gstack[256];
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)"A\nB";
+    R[8] = (uint64_t)(uintptr_t)"Cap";
+    R[9] = 0;
+    ss_imp_MessageBoxA();
+    ret = R[0];
+    CHECK(ret == 1);
+    CHECK(ntexts == 4u);
+    CHECK(strcmp(texts[0], "Cap") == 0 && strcmp(texts[1], "A") == 0 && strcmp(texts[2], "B") == 0 && strcmp(texts[3], "OK") == 0);
+
+    /* CP_ACP is CP1252 (ss_emulated_locale.acp): 0x80 is U+20AC and 0xE9 is U+00E9, the units that are drawn (not the bytes as Latin-1 units) */
+    set_script(enter, 1);
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)"\x80\xE9";
+    R[8] = (uint64_t)(uintptr_t)"Cap";
+    R[9] = 0;
+    ss_imp_MessageBoxA();
+    ret = R[0];
+    CHECK(ret == 1);
+    CHECK(ntexts == 3u);
+    CHECK(units[1][0] == 0x20ACu && units[1][1] == 0x00E9u);
+}
+
+/* the window with the keyboard focus of the one thread (GetFocus), 0 when none */
+static uint64_t focus_now(void)
+{
+    ss_imp_GetFocus();
+    return R[0];
+}
+
+/* A window of the thread has the focus when the box is shown: the Enter key must reach the box (OP_KEY checks the routing), and the focus goes back to that
+ * window when the box closes, both when it is an unowned window and when it is the owner. */
+static void suite_focus(void)
+{
+    static const step enter[1] = { { OP_KEY, 0, 0x0D, 0 } };
+    uint64_t other;
+
+    other = ss_win_host_create("test", 0, 300, 300, 100, 100, no_paint, NULL);
+    ss_win_host_focus("test", other);
+    CHECK(focus_now() == other);
+    set_script(enter, 1);
+    CHECK(call_box(0, 0, "t", "c") == 1);
+    CHECK(cur == 1);
+    CHECK(focus_now() == other);
+
+    g_owner = ss_win_host_create("test", 0, 0, 0, 100, 100, no_paint, NULL);
+    ss_win_host_focus("test", g_owner);
+    CHECK(focus_now() == g_owner);
+    set_script(enter, 1);
+    CHECK(call_box(g_owner, 0, "t", "c") == 1);
+    CHECK(cur == 1);
+    CHECK(focus_now() == g_owner);
+}
+
+/* The owner is destroyed by a guest procedure that runs in the box's loop (a dispatched WM_TIMER): the owned host goes with it, and the box ends with
+ * the Escape answer (IDCANCEL of OK / Cancel) instead of waiting for a message of a window that is gone. */
+static void suite_ownerdead(void)
+{
+    static const step timer[1] = { { OP_TIMER, 0, 0, 0 } };
+    ss_win_view v;
+
+    g_owner = ss_win_host_create("test", 0, 0, 0, 100, 100, no_paint, NULL);
+    g_destroy_in_guest = g_owner;
+    set_script(timer, 1);
+    CHECK(call_box(g_owner, 1, "t", "c") == 2);
+    CHECK(cur == 1);
+    CHECK(g_destroy_in_guest == 0);
+    CHECK(ss_win_get(g_owner, &v) == 1 && !v.live);
+    CHECK(ss_win_get(g_outer, &v) == 1 && !v.live);
+}
+
+/* The owner of the box is a window with a guest procedure, and it is the active window. The activation of the box sends it a message, and the
+ * procedure shows a nested box before the outer box has been painted (its first WM_PAINT is still pending). The nested loop retrieves that paint:
+ * the outer box must be painted there by its own painter, not only validated, so its last paint draws the caption, the text and the button. */
+static void suite_outerpaint(void)
+{
+    static const step answers[2] = { { OP_KEY, 0, 0x0D, 0 }, { OP_KEY, 1, 0x0D, 0 } };
+    uint64_t owner;
+    int k;
+
+    owner = ss_win_host_create("test", 0, 0, 0, 100, 100, no_paint, NULL);
+    set_wndproc(owner, 0x400000u);
+    ss_win_host_focus("test", owner);
+    g_nest_proc = 0x400000u;
+    g_nest_pending = 1;
+    set_script(answers, 2);
+    CHECK(call_box(0, 0, "t", "c") == 1);
+    CHECK(g_nest_pending == 0);
+    CHECK(cur == 2);
+    CHECK(g_nested == 1u);
+    k = last_snap(g_outer);
+    CHECK(k >= 0);
+    CHECK(snaps[k].n == 3u);
+    CHECK(strcmp(snaps[k].texts[0], "c") == 0 && strcmp(snaps[k].texts[1], "t") == 0 && strcmp(snaps[k].texts[2], "OK") == 0);
+}
+
+/* A WM_PAINT that a guest's own message pump retrieves (DispatchMessage) goes to the window's painter, and the window is validated: it is not
+ * retrieved again (the same message would come back on every retrieval). */
+static void suite_dispatchpaint(void)
+{
+    uint8_t msg[64];
+    uint64_t h, hv;
+    uint32_t mv = SS_WM_PAINT;
+
+    h = ss_win_host_create("test", 0, 0, 0, 100, 100, count_paint, NULL);
+    CHECK(ss_win_has_paint(0) == 1);
+    memset(msg, 0, sizeof msg);
+    hv = h;
+    memcpy(msg + SS_MSG_OFF_HWND, &hv, sizeof hv);
+    memcpy(msg + SS_MSG_OFF_MESSAGE, &mv, sizeof mv);
+    R[1] = (uint64_t)(uintptr_t)msg;
+    ss_imp_DispatchMessageW();
+    CHECK(g_counted_paints == 1u);
+    CHECK(ss_win_has_paint(0) == 0);
+}
+
+/* A host window has no guest procedure, and every way of sending it a message reaches call_wndproc: SendMessageW answers it as DefWindowProcW does
+ * (HTCLIENT for WM_NCHITTEST inside the window, the painter for WM_PAINT). The owner's procedure can send it one (GetFocus gives the box while it is shown). */
+static void suite_sendmsg(void)
+{
+    uint64_t h = ss_win_host_create("test", 0, 0, 0, 100, 100, count_paint, NULL);
+
+    R[1] = h;
+    R[2] = SS_WM_NCHITTEST;
+    R[8] = 0;
+    R[9] = (50u << 16) | 50u;
+    ss_imp_SendMessageW();
+    CHECK(R[0] == (uint64_t)SS_HTCLIENT);
+
+    g_counted_paints = 0;
+    R[1] = h;
+    R[2] = SS_WM_PAINT;
+    R[8] = 0;
+    R[9] = 0;
+    ss_imp_SendMessageW();
+    CHECK(g_counted_paints == 1u);
+    CHECK(ss_win_has_paint(0) == 0);
+}
+
+/* The message another thread sent to the box's host window is answered in the receiving thread (ss_win_process_sent, the retrieval of the drag loop):
+ * the result is the default processing's answer, and the sender is woken. */
+static void suite_sentmsg(void)
+{
+    uint64_t h = ss_win_host_create("test", 0, 0, 0, 100, 100, no_paint, NULL);
+
+    memset(&g_sent, 0, sizeof g_sent);
+    g_sent.hwnd = h;
+    g_sent.msg = SS_WM_NCHITTEST;
+    g_sent.lp = (50u << 16) | 50u;
+    g_sent_pending = 1;
+    ss_win_process_sent("test");
+    CHECK(g_sent_pending == 0);
+    CHECK(g_sent.done == 1);
+    CHECK(g_sent.result == (uint64_t)SS_HTCLIENT);
+}
+
+/* an OS worker thread (ss_is_os_worker) gives the engine's notice: no window is made, nothing stops, and the owner thread (the first one to make a window) is still the main thread */
+static void *os_thread_notice(void *arg)
+{
+    (void)arg;
+    ss_is_os_worker = 1;
+    ss_msgbox_notice("The selected audio output could not be used.");
+    ss_is_os_worker = 0;
+    return NULL;
+}
+
+static void suite_osnotice(void)
+{
+    static const step enter[1] = { { OP_KEY, 0, 0x0D, 0 } };
+    pthread_t t;
+
+    CHECK(ss_win_count() == 0);
+    CHECK(pthread_create(&t, NULL, os_thread_notice, NULL) == 0);
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(ss_win_count() == 0);
+    set_script(enter, 1);
+    CHECK(call_box(0, 0, "t", "c") == 1);
+}
+
+/* a guest's MessageBox on an OS worker thread stops by name (the child process ends with 0 at the stop, see ss_stop) */
+static void suite_osstop(void)
+{
+    int st = 0;
+    pid_t pid = fork();
+
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        g_expect_stop = 1;
+        ss_is_os_worker = 1;
+        (void)call_box(0, 0, "t", "c");
+        _exit(3);
+    }
+    CHECK(waitpid(pid, &st, 0) == pid);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
+int main(int argc, char **argv)
+{
+    const char *suite = argc > 1 ? argv[1] : "";
+
+    if (strcmp(suite, "buttons") == 0) suite_buttons();
+    else if (strcmp(suite, "clicks") == 0) suite_clicks();
+    else if (strcmp(suite, "inputclick") == 0) suite_inputclick();
+    else if (strcmp(suite, "drag") == 0) suite_drag();
+    else if (strcmp(suite, "owner") == 0) suite_owner();
+    else if (strcmp(suite, "nested") == 0) suite_nested();
+    else if (strcmp(suite, "ansi") == 0) suite_ansi();
+    else if (strcmp(suite, "focus") == 0) suite_focus();
+    else if (strcmp(suite, "ownerdead") == 0) suite_ownerdead();
+    else if (strcmp(suite, "outerpaint") == 0) suite_outerpaint();
+    else if (strcmp(suite, "dispatchpaint") == 0) suite_dispatchpaint();
+    else if (strcmp(suite, "sendmsg") == 0) suite_sendmsg();
+    else if (strcmp(suite, "sentmsg") == 0) suite_sentmsg();
+    else if (strcmp(suite, "osnotice") == 0) suite_osnotice();
+    else if (strcmp(suite, "osstop") == 0) suite_osstop();
+    else if (strcmp(suite, "title") == 0) suite_title();
+    else {
+        fprintf(stderr, "unknown suite `%s`\n", suite);
+        return 2;
+    }
+    return 0;
+}
+"#;
+
+fn run_msgbox_suite(suite: &str) {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let base = env::temp_dir().join(format!("ss_msgbox_{}_{suite}", std::process::id()));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_MSGBOX_HARNESS).expect("write C message box harness");
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+            // ss_win.c compares an int with a size_t at two lines (356, 8083); the product build does not pass -Wextra.
+            "-Wno-sign-compare",
+            "-pthread",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_win.c"))
+        .arg(runtime_dir.join("ss_class.c"))
+        .arg(runtime_dir.join("ss_input.c"))
+        .arg(runtime_dir.join("ss_cursor.c"))
+        .arg(runtime_dir.join("ss_locale.c"))
+        .arg(runtime_dir.join("ss_wall_ia2.c"))
+        .arg("-lm")
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile message box test");
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .arg(suite)
+        .output()
+        .expect("run compiled message box test");
+    assert!(
+        run.status.success(),
+        "message box `{suite}` test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn msgbox_modal_seven_button_sets_draw_their_labels_and_enter_answers_the_default() {
+    run_msgbox_suite("buttons");
+}
+
+#[test]
+fn msgbox_modal_click_on_a_button_and_escape_answer_the_button_id() {
+    run_msgbox_suite("clicks");
+}
+
+#[test]
+fn msgbox_modal_press_and_release_through_the_input_path_answer_the_button() {
+    run_msgbox_suite("inputclick");
+}
+
+#[test]
+fn msgbox_modal_press_and_release_on_different_buttons_answer_nothing_until_enter_or_a_matching_click() {
+    run_msgbox_suite("drag");
+}
+
+#[test]
+fn msgbox_modal_window_text_is_the_caption_the_window_table_lists() {
+    run_msgbox_suite("title");
+}
+
+#[test]
+fn msgbox_modal_owner_is_disabled_while_the_box_is_shown_and_restored_after() {
+    run_msgbox_suite("owner");
+}
+
+#[test]
+fn msgbox_modal_nested_box_keeps_the_outer_answer_and_the_owner_states() {
+    run_msgbox_suite("nested");
+}
+
+#[test]
+fn msgbox_modal_ansi_form_draws_the_split_text_and_answers_enter() {
+    run_msgbox_suite("ansi");
+}
+
+#[test]
+fn msgbox_modal_takes_the_keyboard_focus_and_gives_it_back_when_it_closes() {
+    run_msgbox_suite("focus");
+}
+
+#[test]
+fn msgbox_modal_owner_destroyed_during_the_loop_ends_the_box_with_escape() {
+    run_msgbox_suite("ownerdead");
+}
+
+#[test]
+fn msgbox_modal_outer_box_is_painted_by_a_nested_loop_before_its_first_paint() {
+    run_msgbox_suite("outerpaint");
+}
+
+#[test]
+fn msgbox_modal_paint_retrieved_by_dispatch_message_is_painted_and_validated() {
+    run_msgbox_suite("dispatchpaint");
+}
+
+#[test]
+fn msgbox_modal_sendmessage_to_the_host_window_gets_its_default_processing() {
+    run_msgbox_suite("sendmsg");
+}
+
+#[test]
+fn msgbox_modal_sent_message_to_the_host_window_is_answered_by_its_default_processing() {
+    run_msgbox_suite("sentmsg");
+}
+
+#[test]
+fn msgbox_modal_notice_from_an_os_worker_thread_is_not_stopped_and_leaves_the_owner_alone() {
+    run_msgbox_suite("osnotice");
+}
+
+#[test]
+fn msgbox_modal_box_from_an_os_worker_thread_stops_by_name() {
+    run_msgbox_suite("osstop");
+}
+
 /// Issue #2060: d3d8.dll (virtual module N = 47, ss_modules.c) for the LoadLibraryW of Fruity LSD (#2045). The harness links the
 /// loader and the module table only. The module loads, and again to the same handle; it has no export row, so GetProcAddress
 /// gives NULL and 127. propsys.dll stays absent.

@@ -6,6 +6,7 @@
 #ifndef SS_LOCALE_H
 #define SS_LOCALE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /* The one place that holds the emulated locale. These are settings of this lift environment, not values
@@ -56,6 +57,9 @@ void ss_imp_CompareStringOrdinal(void);
 void ss_imp_NormalizeString(void);
 /* kernel32!MultiByteToWideChar: int f(UINT, DWORD, LPCCH, int, LPWSTR, int). */
 void ss_imp_MultiByteToWideChar(void);
+/* The ANSI text of n bytes (no NUL) as UTF-16 units in CP_ACP, converted as MultiByteToWideChar converts it with flags 0 (Issue #2566: MessageBoxA). dst may be NULL
+ * (the count only). Returns the number of units. */
+int64_t ss_acp_to_wide(const uint8_t *src, size_t n, uint16_t *dst);
 /* kernel32!WideCharToMultiByte: int f(UINT, DWORD, LPCWCH, int, LPSTR, int, LPCCH, LPBOOL). */
 void ss_imp_WideCharToMultiByte(void);
 

@@ -149,7 +149,7 @@ user32.dll GetKeyNameTextW ss_imp_GetKeyNameTextW
 user32.dll ScrollWindowEx ss_imp_ScrollWindowEx
 # wall ia2-W24: dragging a pattern out of the playlist's pattern list (runtime/ss_wall_ia2.c: the drag is answered as cancelled, S-ia2-dragdrop-cancel)
 ole32.dll DoDragDrop ss_imp_DoDragDrop
-# wall ia2-W28: Tools > Riff machine shows a message box (runtime/ss_wall_ia2.c: no window is shown, the default button is answered, S-ia2-msgbox-default)
+# wall ia2-W28: Tools > Riff machine shows a message box (runtime/ss_wall_ia2.c: a modal host window of ss_win.c is shown and answered from its clicks and keys, S-msgbox-host, Issue #2566)
 user32.dll MessageBoxW ss_imp_MessageBoxW
 # wall ia2-W16 (decision 0171, met again): Help and Tools > Cloud items open a URL (runtime/ss_wall_ia2.c: nothing is started, SE_ERR_NOASSOC is answered, S-ia2-shellexecute-noassoc)
 shell32.dll ShellExecuteW ss_imp_ShellExecuteW

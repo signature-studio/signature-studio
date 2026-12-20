@@ -24,11 +24,11 @@ void ss_imp_GetPrivateProfileIntA(void);
 size_t ss_ia2_ini_put(const uint8_t *in, size_t n, const uint16_t *app, const uint16_t *key, const uint16_t *str, uint8_t *out, size_t cap);
 void ss_imp_WritePrivateProfileStringW(void);
 
-/* user32!MessageBoxW (wall ia2-W28): the default button is answered, no window is shown (S-ia2-msgbox-default); see ss_wall_ia2.c */
+/* user32!MessageBoxW (wall ia2-W28): a modal box, a host window of ss_win.c whose owner is disabled while it is shown (Issue #2566); on an OS worker thread it stops by name; see ss_wall_ia2.c */
 void ss_imp_MessageBoxW(void);
-/* user32!MessageBoxA (Issue #1512, the ANSI form of the same answer) */
+/* user32!MessageBoxA (Issue #1512, the ANSI form of the same box; the text and the caption are converted in CP_ACP, ss_locale.c) */
 void ss_imp_MessageBoxA(void);
-/* the engine's own OK-box notice (ADR-010) with the given ASCII text; the same answer as MessageBoxW, see ss_wall_ia2.c */
+/* the engine's own OK-box notice (ADR-010) with the given ASCII text: the modal box of MessageBoxW with no owner; on an OS worker thread the text goes to stderr instead; see ss_wall_ia2.c */
 void ss_msgbox_notice(const char *text);
 /* kernel32!GetTimeZoneInformationForYear (wall ia2-W21), ss_wall_ia2t.c */
 void ss_imp_GetTimeZoneInformationForYear(void);
