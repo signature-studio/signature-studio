@@ -1125,7 +1125,12 @@ export const executeEffects = async (
           );
         }
         if (queued) {
-          await options?.onQueuedPrDetected?.(effect.issueNumber, queued);
+          if (!options?.onQueuedPrDetected) {
+            throw new Error(
+              `dispatch-worker for #${effect.issueNumber} intercepted by queued PR #${queued.prNumber} without onQueuedPrDetected handler`,
+            );
+          }
+          await options.onQueuedPrDetected(effect.issueNumber, queued);
           break;
         }
         await dispatchWorkflow(

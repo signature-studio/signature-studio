@@ -1563,34 +1563,8 @@ describe('FSM state-machine.ts', () => {
     );
   });
 
-  it('worker.failed stage=spec halts immediately (spec_invalid) and stage=infra halts at 8x consecutive identical (infra_loop)', () => {
-    // 1. stage=spec halts immediately on first occurrence with zero retries and zero slow escalation
-    const specRunning = transition(
-      null,
-      2662,
-      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
-      T0,
-    ).next;
-    const specHalt = transition(
-      specRunning,
-      2662,
-      { type: 'worker.failed', stage: 'spec', summary: 'invalid accept spec: 3-segment scenario', killSwitch: false },
-      T0 + 1000,
-    );
-    assert.equal(specHalt.next.state, 'Halted');
-    assert.equal(specHalt.next.haltedReason, 'spec_invalid');
-    assert.equal(specHalt.next.modelTier, 'primary');
-    assert.equal(specHalt.next.substantiveFailures, 0);
-    assert.equal(
-      specHalt.effects.some((e) => e.kind === 'add-label' && e.label === 'needs-owner'),
-      true,
-    );
-    assert.equal(
-      specHalt.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'schedule-retry-alarm'),
-      false,
-    );
-
-    // 2. stage=infra retries 7x identical without counting substantive failures, resets on distinct sig or PR open, halts on 8th identical
+  it('worker.failed stage=infra halts cleanly at 8x consecutive identical (infra_loop) and resets on distinct sig / PR / reset', () => {
+    // stage=infra retries 7x identical without counting substantive failures, resets on distinct sig or PR open, halts on 8th identical
     let rec = transition(
       null,
       2663,

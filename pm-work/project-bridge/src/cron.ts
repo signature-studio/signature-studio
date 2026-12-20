@@ -254,7 +254,11 @@ export const handleScheduled = async (
                 now: nowMs,
               }),
             });
-            if (!eqRes.ok) return;
+            if (!eqRes.ok) {
+              throw new Error(
+                `DO pr.enqueued reconciliation failed for #${issueNumber} (${eqRes.status})`,
+              );
+            }
             const eqBody = (await eqRes.json()) as ApplyEventResult;
             if (githubEffectsOnly(eqBody.effects).length > 0 && hasWorkBudget(3)) {
               await dispatchEffects(eqBody.effects, eqBody.outboxId);

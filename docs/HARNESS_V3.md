@@ -28,7 +28,6 @@ States: `Backlog`, `Ready`, `Running`, `InReview`, `Done`, `Halted` (Project #3 
 | `Ready` | `dispatch.launch` | kill switch off | `Running` | `attempt_count++`, 130m lease; MQ guard→`pr.enqueued` |
 | `Running` | `worker.pr_opened` / `pr.enqueued` | current attempt/fresh SHA (`pr.enqueued`: non-`Done`/`Halted`) | `InReview` | record PR/SHA, clear lease & infra streak |
 | `Running`/`InReview` | `worker.failed` `stage=infra` | current attempt | `Ready`→`Running` / `Halted` | non-substantive; 60s backoff; 8x same→`infra_loop` |
-| `Running`/`InReview` | `worker.failed` `stage=spec` | current attempt | `Halted` | immediate `spec_invalid` (`needs-owner`, 0 retries) |
 | `Running`/`InReview` | `worker.failed` `agent\|judge\|diff-review\|open-pr` | current attempt (MQ `open-pr`→`InReview`) | `Running`/slow/`Halted` | §3 |
 | `Running` | `cron.lease_expired` | > 180m since launch, kill switch off | `Ready`→`Running` | `substantive_failures++` |
 | `InReview` | `review.changes_requested` | matches active PR SHA, not yet recorded | `Running` or `Halted` | append SHA; halt at 10 distinct SHAs |
@@ -42,8 +41,8 @@ States: `Backlog`, `Ready`, `Running`, `InReview`, `Done`, `Halted` (Project #3 
 
 ## 3. Halts and escalation
 
-- Halt thresholds (`L-134`): `consecutive_identical_failures >= 4`, `substantive_failures >= 12`, `changes_requested_shas >= 10` distinct SHAs, `consecutive_infra_failures >= 8` (same signature), or `stage=spec` (immediate, 0 retries).
-- `L-113` single slow escalation: first substantive/CR threshold on `primary` runs 1 attempt with `OPENCODE_MODEL_SLOW` (`model_tier: slow_used`); next hit halts (`Halted`, `halted_reason` ∈ `identical_failure|substantive_cap|cr_pingpong|needs_owner|spec_invalid|infra_loop`, Project → `Backlog`, `needs-owner`, one summary comment).
+- Halt thresholds (`L-134`): `consecutive_identical_failures >= 4`, `substantive_failures >= 12`, `changes_requested_shas >= 10` distinct SHAs, or `consecutive_infra_failures >= 8` (same signature).
+- `L-113` single slow escalation: first substantive/CR threshold on `primary` runs 1 attempt with `OPENCODE_MODEL_SLOW` (`model_tier: slow_used`); next hit halts (`Halted`, `halted_reason` ∈ `identical_failure|substantive_cap|cr_pingpong|needs_owner|infra_loop`, Project → `Backlog`, `needs-owner`, one summary comment).
 - Decompose: at `substantive_failures % 3 == 0` with `decompose_request_count < 3` and `pm_decomposed_count < 3`, dispatch `pm` (`mode=decompose`).
 - Infra failures (`stage=infra`: runner loss, network, quota, checkout) never count as substantive; only 8 consecutive identical infra failures halt (`infra_loop`).
 - Only trusted-operator reset or blocker close with live `needs-owner` absent restarts `Halted`; cron never does.
@@ -79,9 +78,9 @@ Validation (any violation → reject, no dispatch):
 
 **Report** (Actions → bridge). Actions never calls `POST /internal/report` (outside Path B). Channel: Issue comment by `oc-worker-for-signature-studio[bot]` with line 1 `<!-- harness-v3:report {json} -->`:
 
-`{"event":"worker.pr_opened"|"worker.failed"|"pm.done"|"pm.failed","issue":N,"attempt":A,"idempotency_key":"<echo of dispatch key>","run_id":<int>,"pr":M (pr_opened only),"stage":"infra|spec|agent|judge|diff-review|open-pr" (failed only),"signature":"<16-hex sha256 prefix of normalized failure>" (failed only)}`
+`{"event":"worker.pr_opened"|"worker.failed"|"pm.done"|"pm.failed","issue":N,"attempt":A,"idempotency_key":"<echo of dispatch key>","run_id":<int>,"pr":M (pr_opened only),"stage":"infra|agent|judge|diff-review|open-pr" (failed only),"signature":"<16-hex sha256 prefix of normalized failure>" (failed only)}`
 
-`stage=infra` is non-substantive (8x identical cap); `stage=spec` halts immediately (`spec_invalid`). `auto-merge-gate.mjs` posts `<!-- harness-v3:codeql-blocked pr=#M sha=<40-hex> -->` (`oc-worker[bot]`, 1x/PR+SHA) → `ci.failed` (`CodeQL`).
+`stage=infra` is non-substantive (8x identical cap → `infra_loop`). `auto-merge-gate.mjs` posts `<!-- harness-v3:codeql-blocked pr=#M sha=<40-hex> -->` (`oc-worker[bot]`, 1x/PR+SHA) → `ci.failed` (`CodeQL`).
 
 ## 6. Cron allowlist (`HRN-19`, `L-115`)
 

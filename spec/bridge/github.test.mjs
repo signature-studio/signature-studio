@@ -633,6 +633,22 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
         assert.equal(intercepted[0].issueNum, 2252);
         assert.equal(intercepted[0].queued.prNumber, 2297);
 
+        // Omitting onQueuedPrDetected when a live queued PR is found MUST fail closed (never silently drop)
+        await assert.rejects(
+          () =>
+            executeEffects('tok', { DISPATCH_MODE: 'comment-router' }, [
+              {
+                kind: 'dispatch-worker',
+                issueNumber: 2252,
+                attempt: 20,
+                modelTier: 'primary',
+                reason: 'unblocked',
+                idempotencyKey: 'worker:2252:20',
+              },
+            ]),
+          /without onQueuedPrDetected handler/,
+        );
+
         isQueued = false;
         await executeEffects('tok', { DISPATCH_MODE: 'comment-router' }, [
           {

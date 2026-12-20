@@ -2345,7 +2345,7 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
     }
   });
 
-  it('Layer B E2E: pull_request.enqueued, live MQ guards (blocker.closed / open-pr / dispatch-worker), stage=spec, and 8x infra_loop halt', async () => {
+  it('Layer B E2E: pull_request.enqueued, live MQ guards (blocker.closed / open-pr / dispatch-worker), and 8x infra_loop halt', async () => {
     const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
     const storage = createMockDoStorage();
     const env = {
@@ -2375,7 +2375,6 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
           },
           { issueNumber: 2253, nodeId: 'I_2253', state: 'Running', isTask: true, authorTrusted: true },
           { issueNumber: 2254, nodeId: 'I_2254', state: 'Running', isTask: true, authorTrusted: true },
-          { issueNumber: 2662, nodeId: 'I_2662', state: 'Running', isTask: true, authorTrusted: true },
           { issueNumber: 2663, nodeId: 'I_2663', state: 'Ready', isTask: true, authorTrusted: true },
         ],
       }),
@@ -2593,34 +2592,7 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         false,
       );
 
-      // 5. worker.failed(stage=spec) on #2662 halts immediately with spec_invalid + needs-owner (zero retries)
-      const specRes = await send(
-        'issue_comment',
-        {
-          action: 'created',
-          repository: REPO,
-          sender: { login: BOT_LOGINS.worker, type: 'Bot' },
-          issue: { number: 2662, state: 'open' },
-          comment: {
-            body: `<!-- harness-v3:report ${JSON.stringify({
-              event: 'worker.failed',
-              issue: 2662,
-              attempt: 1,
-              idempotency_key: 'worker:2662:1',
-              run_id: 9002,
-              stage: 'spec',
-              signature: 'bbbbbbbbbbbbbbbb',
-            })} -->`,
-          },
-        },
-        'del-spec-2662',
-      );
-      assert.equal(specRes.state, 'Halted');
-      const rec2662 = (await (await stub.fetch('https://do/issue/2662')).json()).issue;
-      assert.equal(rec2662.haltedReason, 'spec_invalid');
-      assert.deepEqual(addedLabels.get(2662), ['needs-owner']);
-
-      // 6. 8 consecutive identical worker.failed(stage=infra) reports halt #2663 with infra_loop + needs-owner
+      // 5. 8 consecutive identical worker.failed(stage=infra) reports halt #2663 with infra_loop + needs-owner
       for (let i = 1; i <= FSM_THRESHOLDS.maxIdenticalInfraFailures; i++) {
         await stub.fetch('https://do/event', {
           method: 'POST',

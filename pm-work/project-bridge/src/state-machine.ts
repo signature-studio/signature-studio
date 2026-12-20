@@ -526,20 +526,6 @@ export const transition = (
           effects: base.state !== "InReview" ? [statusFx(next, "In review")] : [],
         };
       }
-      if (event.stage === "spec") {
-        const sig = normalizeOrKeepHash(event.summary);
-        return haltIssue(
-          {
-            ...base,
-            lastFailureSignature: sig,
-            lastInfraSignature: null,
-            consecutiveInfraFailures: 0,
-          },
-          "spec_invalid",
-          `Invalid issue task/accept spec (\`${sig}\`); fix the issue body/accept command before retrying`,
-          now,
-        );
-      }
       if (event.stage === "infra") {
         const sig = normalizeOrKeepHash(event.summary);
         const consecutiveInfraFailures =
