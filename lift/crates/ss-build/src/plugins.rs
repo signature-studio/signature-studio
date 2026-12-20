@@ -2864,8 +2864,9 @@ mod tests {
     /// Fruity Delay 3 (Issue #1694) is in lift/plugins and not in the table: its helper engine_x64.dll is VFX yes, so the table leaves the folder out.
     /// Tuner (Issue #1997) is too: its 本体 is in lift/plugins without the helper engine_x64.dll (a Non-Goal of that Issue), so the table leaves the folder out.
     /// FL Studio Mobile Rack (Issue #2553) is too: its 本体 is a deferred DLL (inputs/vfx-deferred.tsv) that lift/plugins has, so the table leaves the folder out.
+    /// FL Studio Mobile Rack FX (Issue #2552) is too: its 本体 is a deferred DLL (inputs/vfx-deferred.tsv) that lift/plugins has, so the table leaves the folder out.
     fn first_wave_folder(guest: &str) -> bool {
-        const FIRST_WAVE: [&str; 16] = [
+        const FIRST_WAVE: [&str; 17] = [
             r"Plugins\Fruity\Effects\Fruity Balance",
             r"Plugins\Fruity\Effects\Fruity Filter",
             r"Plugins\Fruity\Effects\Fruity Delay 2",
@@ -2873,6 +2874,7 @@ mod tests {
             r"Plugins\Fruity\Generators\Sytrus",
             r"Plugins\Fruity\Effects\Tuner",
             r"Plugins\Fruity\Generators\FL Studio Mobile Rack",
+            r"Plugins\Fruity\Effects\FL Studio Mobile Rack FX",
             r"Shared\Reverb_x64.dll",
             r"System\Tools\Plugin Manager\PluginManager.exe",
             r"System\Tools\Control Creator\ControlCreator.exe",
