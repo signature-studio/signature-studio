@@ -3327,6 +3327,25 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
         "ss_imp_CorExitProcess",
         "jmp_imp:CorExitProcess",
     ),
+    // CPython process attach (Issue #2716; runtime/ss_ucrt.c). Append only: decision 0015.
+    (
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "_initialize_onexit_table",
+        "ss_imp__initialize_onexit_table",
+        "jmp_imp:_initialize_onexit_table",
+    ),
+    (
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "_initterm_e",
+        "ss_imp__initterm_e",
+        "jmp_imp:_initterm_e",
+    ),
+    (
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "_initterm",
+        "ss_imp__initterm",
+        "jmp_imp:_initterm",
+    ),
 ];
 
 /// First pseudo-VA handed out by GetProcAddress (docs/decisions/0015-virtual-modules.md). Row `k` of

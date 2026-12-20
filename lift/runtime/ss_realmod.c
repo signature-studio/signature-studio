@@ -109,21 +109,29 @@ static void table_check(const char *api)
 const ss_realmod_path_entry ss_realmod_path_table[] __attribute__((weak)) = { { NULL, NULL } };
 const uint64_t ss_realmod_path_count __attribute__((weak)) = 0;
 
-/* The path-table entry whose suffix the path u[0..n) ends with (the rule of ss_realmod_find_path), or -1. */
-static int path_entry_of(const uint16_t *u, size_t n)
+/* The path u[0..n) as the path table compares it (ASCII lower case, '/' as '\'), in buf (cap bytes). 0 when it does not fit or has a unit above 0x7F. */
+static int fold_path(const uint16_t *u, size_t n, char *buf, size_t cap)
 {
-    char buf[520];
-    size_t i, k;
-    uint64_t e;
-    if (n == 0 || n >= sizeof buf) return -1;
+    size_t i;
+    if (n == 0 || n >= cap) return 0;
     for (i = 0; i < n; i++) {
         uint16_t c = u[i];
-        if (c > 0x7f) return -1;
+        if (c > 0x7f) return 0;
         if (c >= 'A' && c <= 'Z') c = (uint16_t)(c - 'A' + 'a');
         if (c == '/') c = '\\';
         buf[i] = (char)c;
     }
     buf[n] = 0;
+    return 1;
+}
+
+/* The path-table entry whose suffix the path u[0..n) ends with (the rule of ss_realmod_find_path), or -1. */
+static int path_entry_of(const uint16_t *u, size_t n)
+{
+    char buf[520];
+    size_t k;
+    uint64_t e;
+    if (!fold_path(u, n, buf, sizeof buf)) return -1;
     for (e = 0; e < ss_realmod_path_count; e++) {
         const char *suf = ss_realmod_path_table[e].suffix;
         size_t sl = strlen(suf);
@@ -140,6 +148,47 @@ int ss_realmod_find_path(const uint16_t *u, size_t n)
 {
     int e = path_entry_of(u, n);
     return e < 0 ? -1 : ss_realmod_find(ss_realmod_path_table[e].name);
+}
+
+static const char shared_prefix[] = "shared\\";
+
+static const char *shared_subfolder(const char *suffix)
+{
+    const size_t len = sizeof shared_prefix - 1;
+    if (strncmp(suffix, shared_prefix, len) != 0 || strchr(suffix + len, '\\') == NULL) return NULL;
+    return suffix + len;
+}
+
+const char *ss_realmod_shared_subpath(int idx)
+{
+    const char *name;
+    uint64_t e;
+    if (idx < 0 || (uint64_t)idx >= ss_realmod_total()) return NULL;
+    name = ss_realmod_table[idx].name;
+    for (e = 0; e < ss_realmod_path_count; e++) {
+        if (strcmp(name, ss_realmod_path_table[e].name) == 0) {
+            const char *subpath = shared_subfolder(ss_realmod_path_table[e].suffix);
+            if (subpath != NULL) return subpath;
+        }
+    }
+    return NULL;
+}
+
+/* Issue #2716: a relative path into a subfolder of the installer's Shared folder. Python\Python312.dll is the module of the suffix
+ * shared\python\python312.dll when it is relative to Shared, and Shared\Python\python312.dll is that suffix itself. Only a suffix with a
+ * subfolder is compared: a helper directly in Shared (LAMEenc_x64.dll) and a plugin's folder (Fruity Balance\...) keep their lookups. */
+int ss_realmod_find_relative(const uint16_t *u, size_t n)
+{
+    char buf[520];
+    uint64_t e;
+    if (!fold_path(u, n, buf, sizeof buf)) return -1;
+    for (e = 0; e < ss_realmod_path_count; e++) {
+        const char *suf = ss_realmod_path_table[e].suffix;
+        const char *subpath = shared_subfolder(suf);
+        if (subpath == NULL || (strcmp(buf, suf) != 0 && strcmp(buf, subpath) != 0)) continue;
+        return ss_realmod_find(ss_realmod_path_table[e].name);
+    }
+    return -1;
 }
 
 int ss_realmod_find(const char *name)

@@ -2325,12 +2325,13 @@ void ss_imp_GetTempPathW(void)
  * provisional: it was SS_VIRTUAL_DLL_PATH from decision 0018 to 0117); the lifted DLL's handle (0x400000, decision 0015) is SS_VIRTUAL_DLL_PATH
  * (decision 0018, the PM's value, not a Windows rule; GetModuleHandleW(NULL) still answers 0x400000, so NULL and 0x400000 are no longer the same module
  * here, which is decision 0118's open point). The handle (= base) of a real module (ss_realmod.h) is
- * SS_VIRTUAL_SHARED_DIR + the file name that the module's own export directory records (decision 0104, provisional; this also settles the
+ * SS_VIRTUAL_SHARED_DIR + its path within Shared for helpers in subfolders (Issue #2716), or the file name that the module's own export directory records (decision 0104, provisional; this also settles the
  * value that decision 0082 D6 left open and that decision 0102 W1 first set to the directory of SS_VIRTUAL_DLL_PATH + the table name).
  * Any other handle stops (the other virtual modules have no path). */
 static const char *module_path(const char *api, uint64_t h, char *buf, size_t cap)
 {
     char nm[128];
+    const char *subpath;
     int rm;
 
     if (h == 0) {
@@ -2347,6 +2348,12 @@ static const char *module_path(const char *api, uint64_t h, char *buf, size_t ca
     rm = SS_REALMOD_PRESENT() ? ss_realmod_find_handle(h) : -1;
     /* Issue #1499 (Phase B): a program started by ShellExecute is the file it was started from */
     if (rm >= 0 && ss_realmod_program_file(rm, buf, (unsigned)cap) >= 0) return buf;
+    subpath = rm >= 0 ? ss_realmod_shared_subpath(rm) : NULL;
+    if (subpath != NULL) {
+        if (!ss_realmod_loaded(rm)) ss_stop(api, "the file name of a real module that is not loaded");
+        snprintf(buf, cap, "%s%s", SS_VIRTUAL_SHARED_DIR, subpath);
+        return buf;
+    }
     if (rm < 0 || ss_realmod_file_name(api, rm, nm, sizeof nm) <= 0)
         ss_stop(api, "only the lifted DLL has a path (hModule is not NULL or 0x400000)");
     snprintf(buf, cap, "%s%s", SS_VIRTUAL_SHARED_DIR, nm);

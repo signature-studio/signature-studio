@@ -115,6 +115,12 @@ extern const uint64_t ss_realmod_path_count;
 /* Index of the real module for the path u[0..n), or -1 (no entry matches, or the path has a non-ASCII unit). */
 int ss_realmod_find_path(const uint16_t *u, size_t n) SS_REALMOD_REF;
 
+/* Issue #2716: a relative path into a subfolder of Shared ("Python\Python312.dll", or "Shared\Python\python312.dll") is the real module of the path-table
+ * entry shared\<folder>\<name> that it names, or -1. A bare name is not this rule (ss_load.c's load_by_name). */
+int ss_realmod_find_relative(const uint16_t *u, size_t n) SS_REALMOD_REF;
+/* The same path-table entry in reverse, without the shared\ prefix, for GetModuleFileName. */
+const char *ss_realmod_shared_subpath(int idx) SS_REALMOD_REF;
+
 /* Issue #1499 (Phase B): a program of the table is an .exe image (its PE Characteristics have no IMAGE_FILE_DLL) whose path-table suffix ends in ".exe". ShellExecuteW and ShellExecuteExW
  * start it when the file is the program's path on the virtual volume (ss_vfs_peek_file finds it) and the verb is NULL or "open" (the only verb a program has here). The start is a new
  * cooperative thread that runs the image's entry point with no argument (ss_realmod_shell_program). Its handle is returned in *thread: that thread is the program's process here

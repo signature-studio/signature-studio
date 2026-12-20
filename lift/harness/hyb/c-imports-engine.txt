@@ -726,3 +726,6 @@ SHGetFileInfoW
 WICConvertBitmapSource
 CreateSemaphoreW
 ReleaseSemaphore
+_initialize_onexit_table
+_initterm_e
+_initterm

@@ -191,7 +191,6 @@ try {
   const shared = [...new Set([...requested, ...prefixes].map(base))];
   // 追跡の表: 接続されない DLL だけを載せる。番号は pm-work の計画(plan.md)か作成表(created-issues.tsv)に実在しなければならない(下で確かめる)
   const TRACKED = {
-    'python312.dll': '#1802（FL 内蔵の CPython 3.12）',
     'directwavectengine_x64.dll': '#1465（内蔵インストゥルメント 3: DirectWave。どの DLL の import 列にも無く、共有 DLL 要求表にも無い）',
   };
   const fixedRows = readRepo('lift/harness/seeds/vfs-seed-idle1.tsv').split('\n').filter((l) => l.startsWith('C:\\')).map((l) => l.split('\t'));

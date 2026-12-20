@@ -33,7 +33,8 @@
  *     invented: a file of the volume that cannot run fails like a search that finds nothing (NULL, ERROR_MOD_NOT_FOUND; the load is isolated, PIN-04); a search that finds nothing fails like the pages say. (Before decision 0233 this case stopped, and decision
  *     0209's soft stop or decision 0178's SS_LOADLIB_MISSING answered it in an exploration.)
  * A name with a path ('\\', '/' or ':') is load_with_path() below (decision 0233): the search of a full path, or of a relative path appended to
- * the directories of the search order, ends without a module when the virtual volume holds no file there. A name longer than
+ * the directories of the search order, ends without a module when the virtual volume holds no file there. A relative path into a Shared subfolder
+ * names the real module that the installer keeps there (step 3b of load_with_path, Issue #2716: Python\Python312.dll). A name longer than
  * LOAD_NAME_MAX characters, an empty name and a NULL pointer are not defined by the pages and stop. */
 
 #define LOAD_NAME_MAX    256u
@@ -124,8 +125,6 @@ const uint16_t *ss_load_dll_directory(void) { return dll_dir; }
 
 /* Turns the name (n code units, any above 0x7F becomes '?', which no table name has) into the table spelling:
  * ASCII letters folded to lower case, ".dll" appended when there is no '.', a trailing '.' removed. */
-extern int ss_ia2_path_absent(const uint16_t *u, size_t n) __attribute__((weak));   /* decision 0191: ss_wall_ia2.c; weak: a link without it is as before */
-
 static void normalize(const char *api, const uint16_t *u, size_t n, char *out)
 {
     size_t i, len = 0;
@@ -409,6 +408,13 @@ static void load_with_path(const char *api, const uint16_t *u, size_t n)
             }
         }
     }
+    if (!full && base > 0 && base < n && SS_REALMOD_PRESENT()) {   /* 3b. a relative path into a Shared subfolder (ss_realmod_find_relative; Issue #2716: Python\Python312.dll is the helper python312.dll). No volume check, as load_by_name has none for a real module: step 2 has searched the search directories for this relative name */
+        rm = ss_realmod_find_relative(u, n);
+        if (rm >= 0) {
+            R[0] = ss_realmod_load(api, rm);
+            return;
+        }
+    }
     not_found(api, u, n);   /* 4. */
 }
 
@@ -481,10 +487,6 @@ static void load_by_name(const char *api, const uint16_t *u, size_t n)
          * pages of LoadLibraryW / LoadLibraryExW say what happens then: "If the function cannot find the module, the function fails" and "If the function fails, the return value is NULL". The pages name no error
          * code; ERROR_MOD_NOT_FOUND (126, "The specified module could not be found") is the code this file gives for every module that is not there (S-ref1-loadlib-empty-code: ERROR_INVALID_PARAMETER (87) is the other
          * candidate; a real machine's code for an empty name was not read). The engine asks for an empty name after the file of a plugin DLL was not found on the volume (46 times while the reference project loads). */
-        not_found(api, u, n);
-        return;
-    }
-    if (ss_ia2_path_absent != NULL && ss_ia2_path_absent(u, n)) {   /* decision 0191 (opt-in: the layer-4 marker row), wall ia2-W21: see ss_wall_ia2.c */
         not_found(api, u, n);
         return;
     }

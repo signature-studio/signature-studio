@@ -7917,6 +7917,194 @@ fn real_module_whose_image_does_not_map_answers_not_found_without_stopping() {
     run_linked_c_harness("realmod_map_fail", C_REALMOD_MAP_FAIL_HARNESS, &["ss_realmod.c"], "-O0");
 }
 
+/// Issue #2716: a relative path into a Shared subfolder (Python\Python312.dll, or Shared\Python\python312.dll) finds the real module of its path-table entry,
+/// in any letter case with either separator. Another folder (Lib\Python\Python312.dll), a file name without the folder (Shared\Python312.dll), a helper
+/// directly in Shared (Shared\LAMEenc_x64.dll) and a plugin's folder (Fruity Balance\...) find nothing, so their loads are as before.
+const C_REALMOD_RELATIVE_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_sse.h"
+#include "ss_env.h"
+#include "ss_realmod.h"
+#include "ss_dispatch.h"
+#include "ss_x87.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+
+const ss_realmod_entry ss_realmod_table[] = {
+    { "python312.dll", UINT64_C(0x24260000) },
+    { "lameenc_x64.dll", UINT64_C(0x24930000) },
+    { "fruity balance_x64.dll", UINT64_C(0x24940000) },
+};
+const uint64_t ss_realmod_count = 3;
+const ss_realmod_path_entry ss_realmod_path_table[] = {
+    { "shared\\python\\python312.dll", "python312.dll" },
+    { "shared\\lameenc_x64.dll", "lameenc_x64.dll" },
+    { "plugins\\fruity\\effects\\fruity balance\\fruity balance_x64.dll", "fruity balance_x64.dll" },
+};
+const uint64_t ss_realmod_path_count = 3;
+
+int ss_realmod_map_image(const char *api, int idx)
+{
+    (void)api;
+    (void)idx;
+    return -1;
+}
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
+}
+
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
+int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va;
+    (void)rcx;
+    (void)rdx;
+    (void)r8;
+    (void)r9;
+    abort();
+}
+
+static int find_relative(const char *s)
+{
+    uint16_t u[300];
+    size_t i, n = strlen(s);
+    CHECK(n < 300u);
+    for (i = 0; i <= n; i++) u[i] = (uint16_t)(unsigned char)s[i];
+    return ss_realmod_find_relative(u, n);
+}
+
+int main(void)
+{
+    CHECK(find_relative("Python\\Python312.dll") == 0);
+    CHECK(find_relative("python\\python312.dll") == 0);
+    CHECK(find_relative("PYTHON/PYTHON312.DLL") == 0);
+    CHECK(find_relative("Shared\\Python\\python312.dll") == 0);
+    CHECK(find_relative("Lib\\Python\\Python312.dll") == -1);
+    CHECK(find_relative("Shared\\Python312.dll") == -1);
+    CHECK(find_relative("Python312.dll") == -1);
+    CHECK(find_relative("ython\\python312.dll") == -1);
+    CHECK(find_relative("Anything\\LAMEenc_x64.dll") == -1);
+    CHECK(find_relative("Shared\\LAMEenc_x64.dll") == -1);
+    CHECK(find_relative("Fruity Balance\\Fruity Balance_x64.dll") == -1);
+    CHECK(find_relative("Plugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll") == -1);
+    CHECK(strcmp(ss_realmod_shared_subpath(0), "python\\python312.dll") == 0);
+    CHECK(ss_realmod_shared_subpath(1) == NULL);
+    CHECK(ss_realmod_shared_subpath(2) == NULL);
+    CHECK(ss_realmod_shared_subpath(-1) == NULL);
+    CHECK(ss_realmod_shared_subpath(3) == NULL);
+    return 0;
+}
+"#;
+
+#[test]
+fn relative_path_into_a_shared_subfolder_finds_its_real_module() {
+    run_linked_c_harness("realmod_relative", C_REALMOD_RELATIVE_HARNESS, &["ss_realmod.c"], "-O0");
+}
+
+#[test]
+fn ucrt_startup_walks_guest_initializers_and_initializes_onexit_tables() {
+    run_linked_c_harness(
+        "ucrt_startup",
+        r#"
+#include <assert.h>
+#include "ss_runtime.h"
+#include "ss_callback.h"
+#include "ss_ucrt.h"
+
+uint64_t R[16];
+static uint64_t calls[3];
+static unsigned count;
+
+uint64_t ss_call_guest(uint64_t va, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    assert(a == 0 && b == 0 && c == 0 && d == 0);
+    assert(count < 3);
+    calls[count++] = va;
+    /* A guest call may clobber volatile registers. */
+    R[1] = UINT64_MAX;
+    R[2] = 0;
+    return va == 2 ? UINT32_C(0xfffffff9) : UINT64_C(0x100000000);
+}
+
+static void range(uint64_t *first, uint64_t *last)
+{
+    R[1] = (uintptr_t)first;
+    R[2] = (uintptr_t)last;
+    count = 0;
+}
+
+int main(void)
+{
+    uint64_t init[] = {1, 0, 2, 3};
+    uint64_t table[] = {5, 6, 5};
+
+    range(init, init + 4);
+    ss_imp__initterm_e();
+    assert(count == 2 && calls[0] == 1 && calls[1] == 2);
+    assert((uint32_t)R[0] == UINT32_C(0xfffffff9));
+    range(init, init + 4);
+    ss_imp__initterm();
+    assert(count == 3 && calls[0] == 1 && calls[1] == 2 && calls[2] == 3);
+    range(init, init);
+    ss_imp__initterm_e();
+    assert(count == 0 && R[0] == 0);
+
+    R[1] = 0;
+    ss_imp__initialize_onexit_table();
+    assert((uint32_t)R[0] == UINT32_MAX);
+    R[1] = (uintptr_t)table;
+    ss_imp__initialize_onexit_table();
+    assert(R[0] == 0 && table[0] == 0 && table[1] == 0 && table[2] == 0);
+    table[0] = 1;
+    table[1] = 2;
+    table[2] = 3;
+    ss_imp__initialize_onexit_table();
+    assert(R[0] == 0 && table[0] == 1 && table[1] == 2 && table[2] == 3);
+    return 0;
+}
+"#,
+        &["ss_ucrt.c"],
+        "-O2",
+    );
+}
+
 /// PIN-04: the unwinder's image table (ss_seh.c) holds every mapped image: 1100 PE images (the exe and the 512 real modules, and the plugin images after them,
 /// more than the 1024 the table starts with, so that it grows) are all found by their base, where the former fixed table of 513 stopped the run at the 514th.
 /// The images are built in host memory; the runtime symbols that the path does not reach are left unresolved (the link flag).
