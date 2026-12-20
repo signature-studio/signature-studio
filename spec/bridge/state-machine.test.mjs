@@ -1421,4 +1421,275 @@ describe('FSM state-machine.ts', () => {
     assert.equal(dropConfirmedClosed.next.state, 'Running');
     assert.deepEqual(dropConfirmedClosed.next.blockedBy, []);
   });
+
+  it('pr.enqueued and blocker.closed/open-pr live MQ guards park in InReview without launching workers', () => {
+    const sha = 'b'.repeat(40);
+    const queuedPr = { prNumber: 2297, headSha: sha };
+
+    // 1. pr.enqueued moves Backlog/Ready/Running -> InReview, clears lease/infra streak, stays idempotent in InReview
+    const running = {
+      ...transition(
+        null,
+        2252,
+        { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+        T0,
+      ).next,
+      lastInfraSignature: 'runner-lost',
+      consecutiveInfraFailures: 3,
+    };
+    const enq1 = transition(running, 2252, { type: 'pr.enqueued', prNumber: 2297, headSha: sha }, T0 + 1000);
+    assert.equal(enq1.next.state, 'InReview');
+    assert.equal(enq1.next.activePrNumber, 2297);
+    assert.equal(enq1.next.activePrSha, sha);
+    assert.equal(enq1.next.leaseExpiresAt, null);
+    assert.equal(enq1.next.lastInfraSignature, null);
+    assert.equal(enq1.next.consecutiveInfraFailures, 0);
+    assert.equal(
+      enq1.effects.some((e) => e.kind === 'set-project-status' && e.status === 'In review'),
+      true,
+    );
+    const enq2 = transition(enq1.next, 2252, { type: 'pr.enqueued', prNumber: 2297, headSha: sha }, T0 + 2000);
+    assert.equal(enq2.next.state, 'InReview');
+    assert.equal(enq2.effects.length, 0);
+
+    // Done and Halted ignore pr.enqueued
+    const doneRec = { ...enq1.next, state: 'Done' };
+    assert.equal(
+      transition(doneRec, 2252, { type: 'pr.enqueued', prNumber: 2297, headSha: sha }, T0 + 2500).next.state,
+      'Done',
+    );
+    const haltedRec = { ...running, state: 'Halted', haltedReason: 'needs_owner', activePrNumber: null };
+    assert.equal(
+      transition(haltedRec, 2252, { type: 'pr.enqueued', prNumber: 2297, headSha: sha }, T0 + 2600).next.state,
+      'Halted',
+    );
+
+    // 2. blocker.closed with live queuedPr parks Backlog or unblocked Halted (without needs-owner) in InReview
+    const blockedBacklog = createInitialIssueRecord(2252, { isTask: true, authorTrusted: true, blockedBy: [2200] }, T0);
+    const unblockedQueued = transition(
+      blockedBacklog,
+      2252,
+      {
+        type: 'blocker.closed',
+        blockerNumber: 2200,
+        liveOpenBlockedBy: [],
+        fromNativeBlocking: true,
+        hasNeedsOwnerLabel: false,
+        isTask: true,
+        authorTrusted: true,
+        queuedPr,
+        killSwitch: false,
+      },
+      T0 + 3000,
+    );
+    assert.equal(unblockedQueued.next.state, 'InReview');
+    assert.equal(unblockedQueued.next.activePrNumber, 2297);
+    assert.equal(unblockedQueued.next.activePrSha, sha);
+    assert.equal(
+      unblockedQueued.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+    assert.equal(
+      unblockedQueued.effects.some((e) => e.kind === 'set-project-status' && e.status === 'In review'),
+      true,
+    );
+
+    // Halted WITH needs-owner stays Halted even when queuedPr is present; WITHOUT needs-owner parks InReview (no worker)
+    const blockedHalted = {
+      ...blockedBacklog,
+      state: 'Halted',
+      haltedReason: 'identical_failure',
+      substantiveFailures: 4,
+    };
+    const haltedStillNeedsOwner = transition(
+      blockedHalted,
+      2252,
+      {
+        type: 'blocker.closed',
+        blockerNumber: 2200,
+        liveOpenBlockedBy: [],
+        fromNativeBlocking: true,
+        hasNeedsOwnerLabel: true,
+        queuedPr,
+        killSwitch: false,
+      },
+      T0 + 3500,
+    );
+    assert.equal(haltedStillNeedsOwner.next.state, 'Halted');
+    assert.equal(haltedStillNeedsOwner.effects.length, 0);
+
+    const haltedClearedQueued = transition(
+      blockedHalted,
+      2252,
+      {
+        type: 'blocker.closed',
+        blockerNumber: 2200,
+        liveOpenBlockedBy: [],
+        fromNativeBlocking: true,
+        hasNeedsOwnerLabel: false,
+        queuedPr,
+        killSwitch: false,
+      },
+      T0 + 3600,
+    );
+    assert.equal(haltedClearedQueued.next.state, 'InReview');
+    assert.equal(haltedClearedQueued.next.haltedReason, null);
+    assert.equal(haltedClearedQueued.next.activePrNumber, 2297);
+    assert.equal(
+      haltedClearedQueued.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+
+    // 3. worker.failed(open-pr) with live queuedPr parks InReview with zero substantive count / zero decompose / zero retry
+    const openPrQueued = transition(
+      running,
+      2252,
+      {
+        type: 'worker.failed',
+        stage: 'open-pr',
+        summary: 'GH006: queued for merging cannot be updated',
+        attempt: running.attemptCount,
+        queuedPr,
+        killSwitch: false,
+      },
+      T0 + 4000,
+    );
+    assert.equal(openPrQueued.next.state, 'InReview');
+    assert.equal(openPrQueued.next.activePrNumber, 2297);
+    assert.equal(openPrQueued.next.substantiveFailures, 0);
+    assert.equal(
+      openPrQueued.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'dispatch-pm'),
+      false,
+    );
+  });
+
+  it('worker.failed stage=spec halts immediately (spec_invalid) and stage=infra halts at 8x consecutive identical (infra_loop)', () => {
+    // 1. stage=spec halts immediately on first occurrence with zero retries and zero slow escalation
+    const specRunning = transition(
+      null,
+      2662,
+      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+      T0,
+    ).next;
+    const specHalt = transition(
+      specRunning,
+      2662,
+      { type: 'worker.failed', stage: 'spec', summary: 'invalid accept spec: 3-segment scenario', killSwitch: false },
+      T0 + 1000,
+    );
+    assert.equal(specHalt.next.state, 'Halted');
+    assert.equal(specHalt.next.haltedReason, 'spec_invalid');
+    assert.equal(specHalt.next.modelTier, 'primary');
+    assert.equal(specHalt.next.substantiveFailures, 0);
+    assert.equal(
+      specHalt.effects.some((e) => e.kind === 'add-label' && e.label === 'needs-owner'),
+      true,
+    );
+    assert.equal(
+      specHalt.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'schedule-retry-alarm'),
+      false,
+    );
+
+    // 2. stage=infra retries 7x identical without counting substantive failures, resets on distinct sig or PR open, halts on 8th identical
+    let rec = transition(
+      null,
+      2663,
+      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+      T0,
+    ).next;
+    for (let i = 1; i <= 4; i++) {
+      const f = transition(
+        rec,
+        2663,
+        { type: 'worker.failed', stage: 'infra', summary: 'deadbeef01234567', killSwitch: false },
+        T0 + i * 10_000,
+      );
+      assert.equal(f.next.state, 'Ready');
+      assert.equal(f.next.consecutiveInfraFailures, i);
+      assert.equal(f.next.substantiveFailures, 0);
+      rec = transition(f.next, 2663, { type: 'dispatch.launch', killSwitch: false }, T0 + i * 10_000 + 1000).next;
+    }
+    // Distinct infra signature resets consecutiveInfraFailures to 1
+    const diffInfra = transition(
+      rec,
+      2663,
+      { type: 'worker.failed', stage: 'infra', summary: '1111222233334444', killSwitch: false },
+      T0 + 60_000,
+    );
+    assert.equal(diffInfra.next.state, 'Ready');
+    assert.equal(diffInfra.next.consecutiveInfraFailures, 1);
+    assert.equal(diffInfra.next.lastInfraSignature, '1111222233334444');
+    rec = transition(diffInfra.next, 2663, { type: 'dispatch.launch', killSwitch: false }, T0 + 61_000).next;
+
+    // 6 more identical hits (total 7) still stay Ready + schedule retry alarm
+    for (let i = 2; i <= FSM_THRESHOLDS.maxIdenticalInfraFailures - 1; i++) {
+      const f = transition(
+        rec,
+        2663,
+        { type: 'worker.failed', stage: 'infra', summary: '1111222233334444', killSwitch: false },
+        T0 + 60_000 + i * 10_000,
+      );
+      assert.equal(f.next.state, 'Ready');
+      assert.equal(f.next.consecutiveInfraFailures, i);
+      assert.equal(f.next.substantiveFailures, 0);
+      assert.equal(
+        f.effects.some((e) => e.kind === 'schedule-retry-alarm'),
+        true,
+      );
+      rec = transition(
+        f.next,
+        2663,
+        { type: 'dispatch.launch', killSwitch: false },
+        T0 + 60_000 + i * 10_000 + 1000,
+      ).next;
+    }
+
+    // 8th consecutive identical infra failure halts cleanly with infra_loop + needs-owner (no retry alarm)
+    const infraHalt = transition(
+      rec,
+      2663,
+      { type: 'worker.failed', stage: 'infra', summary: '1111222233334444', killSwitch: false },
+      T0 + 200_000,
+    );
+    assert.equal(infraHalt.next.state, 'Halted');
+    assert.equal(infraHalt.next.haltedReason, 'infra_loop');
+    assert.equal(infraHalt.next.consecutiveInfraFailures, FSM_THRESHOLDS.maxIdenticalInfraFailures);
+    assert.equal(infraHalt.next.substantiveFailures, 0);
+    assert.equal(
+      infraHalt.effects.some((e) => e.kind === 'add-label' && e.label === 'needs-owner'),
+      true,
+    );
+    assert.equal(
+      infraHalt.effects.some((e) => e.kind === 'post-comment' && e.body.includes('infra=8')),
+      true,
+    );
+    assert.equal(
+      infraHalt.effects.some((e) => e.kind === 'schedule-retry-alarm' || e.kind === 'dispatch-worker'),
+      false,
+    );
+
+    // Operator reset clears infra streak and relaunches cleanly
+    const reset = transition(
+      infraHalt.next,
+      2663,
+      { type: 'operator.reset', senderTrusted: true, killSwitch: false },
+      T0 + 210_000,
+    );
+    assert.equal(reset.next.state, 'Running');
+    assert.equal(reset.next.haltedReason, null);
+    assert.equal(reset.next.lastInfraSignature, null);
+    assert.equal(reset.next.consecutiveInfraFailures, 0);
+
+    // Opening a PR also clears infra streak
+    const withStreak = { ...reset.next, lastInfraSignature: '1111222233334444', consecutiveInfraFailures: 5 };
+    const opened = transition(
+      withStreak,
+      2663,
+      { type: 'worker.pr_opened', prNumber: 2700, headSha: 'd'.repeat(40), attempt: withStreak.attemptCount },
+      T0 + 220_000,
+    );
+    assert.equal(opened.next.state, 'InReview');
+    assert.equal(opened.next.lastInfraSignature, null);
+    assert.equal(opened.next.consecutiveInfraFailures, 0);
+  });
 });

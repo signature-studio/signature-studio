@@ -545,6 +545,98 @@ export const fetchBlockingDependents = async (
   return [...byNumber.values()].sort((a, b) => a.issueNumber - b.issueNumber);
 };
 
+export interface QueuedAgentPr {
+  prNumber: number;
+  headSha: string;
+  position: number | null;
+  state: string | null;
+}
+
+interface QueuedAgentPrNode {
+  number?: number;
+  headRefOid?: string | null;
+  isCrossRepository?: boolean | null;
+  author?: { __typename?: string | null; login?: string | null } | null;
+  headRepository?: { nameWithOwner?: string | null } | null;
+  mergeQueueEntry?: { position?: number | null; state?: string | null } | null;
+}
+
+export const parseQueuedAgentPrResponse = (data: unknown): QueuedAgentPr | null => {
+  if (typeof data !== "object" || data === null) return null;
+  const repo = (data as { repository?: { pullRequests?: { nodes?: unknown } } }).repository;
+  const nodes = repo?.pullRequests?.nodes;
+  if (!Array.isArray(nodes)) return null;
+  const candidates: QueuedAgentPr[] = [];
+  for (const raw of nodes) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const node = raw as QueuedAgentPrNode;
+    if (typeof node.number !== "number" || !Number.isInteger(node.number) || node.number <= 0) {
+      continue;
+    }
+    if (typeof node.headRefOid !== "string" || !/^[0-9a-f]{40}$/i.test(node.headRefOid)) {
+      continue;
+    }
+    if (node.isCrossRepository !== false) continue;
+    if (node.headRepository?.nameWithOwner !== BRIDGE_CONFIG.repoFull) continue;
+    if (!isTrustedTaskAuthor(normalizeGraphqlActorLogin(node.author))) continue;
+    const entry = node.mergeQueueEntry;
+    if (!entry || typeof entry !== "object") continue;
+    const position =
+      typeof entry.position === "number" && Number.isInteger(entry.position) && entry.position > 0
+        ? entry.position
+        : null;
+    const state =
+      typeof entry.state === "string" && entry.state.trim().length > 0 ? entry.state.trim() : null;
+    candidates.push({
+      prNumber: node.number,
+      headSha: node.headRefOid.toLowerCase(),
+      position,
+      state,
+    });
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    if (a.position !== null && b.position !== null && a.position !== b.position) {
+      return a.position - b.position;
+    }
+    if (a.position !== null && b.position === null) return -1;
+    if (a.position === null && b.position !== null) return 1;
+    return a.prNumber - b.prNumber;
+  });
+  return candidates[0] ?? null;
+};
+
+export const fetchQueuedAgentPr = async (
+  token: string,
+  issueNumber: number,
+  budget?: SubrequestBudget,
+): Promise<QueuedAgentPr | null> => {
+  const data = await ghGraphql<unknown>(
+    token,
+    `query($owner: String!, $repo: String!, $headRefName: String!) {
+      repository(owner: $owner, name: $repo) {
+        pullRequests(first: 10, states: [OPEN], headRefName: $headRefName) {
+          nodes {
+            number
+            headRefOid
+            isCrossRepository
+            author { __typename login }
+            headRepository { nameWithOwner }
+            mergeQueueEntry { position state }
+          }
+        }
+      }
+    }`,
+    {
+      owner: BRIDGE_CONFIG.owner,
+      repo: BRIDGE_CONFIG.repo,
+      headRefName: `${BRIDGE_CONFIG.agentBranchPrefix}${issueNumber}`,
+    },
+    budget,
+  );
+  return parseQueuedAgentPrResponse(data);
+};
+
 export const resolveLiveDependentsForClosedIssue = async (
   token: string,
   closedIssueNumber: number,
@@ -619,6 +711,29 @@ export const resolveLiveDependentsForClosedIssue = async (
         fromNativeBlocking: false,
         failClosed: true,
       });
+    }
+  }
+  for (const dep of dependents) {
+    if (
+      !dep.isOpen ||
+      dep.failClosed ||
+      !dep.isTask ||
+      !dep.authorTrusted ||
+      dep.hasNeedsOwnerLabel ||
+      dep.openBlockedBy.length > 0
+    ) {
+      continue;
+    }
+    try {
+      const queued = await fetchQueuedAgentPr(token, dep.issueNumber);
+      if (queued) {
+        dep.queuedPr = { prNumber: queued.prNumber, headSha: queued.headSha };
+      }
+    } catch (err) {
+      console.error(
+        `fetchQueuedAgentPr(#${dep.issueNumber}) failed during unblock; skipping:`,
+        err,
+      );
     }
   }
   return { dependents, incomplete };
@@ -942,6 +1057,7 @@ const estimateEffectSubrequests = (effect: TransitionEffect): number => {
     case "set-project-status":
       return effect.nodeId ? 2 : 3;
     case "dispatch-worker":
+      return 2;
     case "dispatch-pm":
     case "dispatch-review":
     case "add-label":
@@ -958,6 +1074,7 @@ export interface ExecuteEffectsOptions {
   startIndex?: number;
   budget?: SubrequestBudget;
   onEffectDone?: (completedCount: number) => Promise<void> | void;
+  onQueuedPrDetected?: (issueNumber: number, queued: QueuedAgentPr) => Promise<void> | void;
 }
 
 export const executeEffects = async (
@@ -996,7 +1113,21 @@ export const executeEffects = async (
         }
         break;
       }
-      case "dispatch-worker":
+      case "dispatch-worker": {
+        let queued: QueuedAgentPr | null = null;
+        try {
+          queued = await fetchQueuedAgentPr(token, effect.issueNumber, budget);
+        } catch (err) {
+          if (err instanceof SubrequestBudgetError) throw err;
+          console.error(
+            `fetchQueuedAgentPr(#${effect.issueNumber}) failed before worker dispatch; proceeding:`,
+            err,
+          );
+        }
+        if (queued) {
+          await options?.onQueuedPrDetected?.(effect.issueNumber, queued);
+          break;
+        }
         await dispatchWorkflow(
           token,
           mode,
@@ -1011,6 +1142,7 @@ export const executeEffects = async (
           budget,
         );
         break;
+      }
       case "dispatch-pm":
         await dispatchWorkflow(
           token,

@@ -2,13 +2,16 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { BOT_LOGINS, BRIDGE_CONFIG } from '../../pm-work/project-bridge/src/config.ts';
 import {
+  executeEffects,
   fetchAllIssueComments,
   fetchBlockingDependents,
   fetchCommitCheckRuns,
   fetchOpenBlockedBy,
+  fetchQueuedAgentPr,
   hasCodeQlCheckAnnotations,
   hasOcPmApproval,
   inspectCommitChecks,
+  parseQueuedAgentPrResponse,
 } from '../../pm-work/project-bridge/src/github.ts';
 
 const SHA = 'a'.repeat(40);
@@ -512,6 +515,138 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
         },
       ]),
       false,
+    );
+  });
+
+  it('fetchQueuedAgentPr enforces same-repo trusted PRs and executeEffects skips dispatch-worker when queued', async () => {
+    const shaA = 'a'.repeat(40);
+    const shaB = 'b'.repeat(40);
+    // Rejects forks, untrusted authors, wrong repo, null mergeQueueEntry; picks lowest numeric position deterministically
+    const parsed = parseQueuedAgentPrResponse({
+      repository: {
+        pullRequests: {
+          nodes: [
+            {
+              number: 100,
+              headRefOid: shaA,
+              isCrossRepository: true,
+              author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+              headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+              mergeQueueEntry: { position: 1, state: 'QUEUED' },
+            },
+            {
+              number: 101,
+              headRefOid: shaA,
+              isCrossRepository: false,
+              author: { __typename: 'User', login: 'outsider' },
+              headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+              mergeQueueEntry: { position: 1, state: 'QUEUED' },
+            },
+            {
+              number: 102,
+              headRefOid: shaA,
+              isCrossRepository: false,
+              author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+              headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+              mergeQueueEntry: null,
+            },
+            {
+              number: 2299,
+              headRefOid: shaB,
+              isCrossRepository: false,
+              author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+              headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+              mergeQueueEntry: { position: 9, state: 'QUEUED' },
+            },
+            {
+              number: 2297,
+              headRefOid: shaA,
+              isCrossRepository: false,
+              author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+              headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+              mergeQueueEntry: { position: 4, state: 'UNMERGEABLE' },
+            },
+          ],
+        },
+      },
+    });
+    assert.deepEqual(parsed, { prNumber: 2297, headSha: shaA, position: 4, state: 'UNMERGEABLE' });
+    assert.equal(parseQueuedAgentPrResponse({ updateProjectV2ItemFieldValue: { id: 'x' } }), null);
+
+    // Live executeEffects intercepts dispatch-worker when PR is queued (zero comment posted) and dispatches when unqueued
+    const postedComments = [];
+    const intercepted = [];
+    let isQueued = true;
+    await withMockFetch(
+      async (url, init) => {
+        const u = String(url);
+        if (u.includes('/graphql')) {
+          return Response.json({
+            data: {
+              repository: {
+                pullRequests: {
+                  nodes: isQueued
+                    ? [
+                        {
+                          number: 2297,
+                          headRefOid: shaA,
+                          isCrossRepository: false,
+                          author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                          headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+                          mergeQueueEntry: { position: 7, state: 'UNMERGEABLE' },
+                        },
+                      ]
+                    : [],
+                },
+              },
+            },
+          });
+        }
+        postedComments.push({ u, body: JSON.parse(String(init?.body ?? '{}')).body });
+        return Response.json({ id: 1 });
+      },
+      async () => {
+        const live = await fetchQueuedAgentPr('tok', 2252);
+        assert.equal(live?.prNumber, 2297);
+
+        await executeEffects(
+          'tok',
+          { DISPATCH_MODE: 'comment-router' },
+          [
+            {
+              kind: 'dispatch-worker',
+              issueNumber: 2252,
+              attempt: 20,
+              modelTier: 'primary',
+              reason: 'unblocked',
+              idempotencyKey: 'worker:2252:20',
+            },
+          ],
+          {
+            onQueuedPrDetected: (issueNum, queued) => {
+              intercepted.push({ issueNum, queued });
+            },
+          },
+        );
+        assert.equal(postedComments.length, 0);
+        assert.equal(intercepted.length, 1);
+        assert.equal(intercepted[0].issueNum, 2252);
+        assert.equal(intercepted[0].queued.prNumber, 2297);
+
+        isQueued = false;
+        await executeEffects('tok', { DISPATCH_MODE: 'comment-router' }, [
+          {
+            kind: 'dispatch-worker',
+            issueNumber: 2252,
+            attempt: 21,
+            modelTier: 'primary',
+            reason: 'merge-conflict',
+            idempotencyKey: 'worker:2252:21',
+          },
+        ]);
+        assert.equal(postedComments.length, 1);
+        assert.ok(postedComments[0].body.includes('"worker:2252:21"'));
+      },
     );
   });
 });

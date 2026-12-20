@@ -11,7 +11,7 @@ import {
   SubrequestBudgetError,
   type SubrequestBudget,
 } from "./github.ts";
-import { githubEffectsOnly, type OutboxEntry } from "./issue-do.ts";
+import { githubEffectsOnly, type ApplyEventResult, type OutboxEntry } from "./issue-do.ts";
 import type { Env, KillSwitchResumeState, TransitionEffect } from "./types.ts";
 
 /** Strictly read-only check of KILL_SWITCH_KV (zero writes allowed). Fail-closed unless explicitly "off". */
@@ -240,6 +240,26 @@ export const handleScheduled = async (
           startIndex,
           budget,
           onEffectDone,
+          onQueuedPrDetected: async (issueNumber, queued) => {
+            budget.used++;
+            const eqRes = await doStub.fetch("https://do/event", {
+              method: "POST",
+              body: JSON.stringify({
+                issueNumber,
+                event: {
+                  type: "pr.enqueued",
+                  prNumber: queued.prNumber,
+                  headSha: queued.headSha,
+                },
+                now: nowMs,
+              }),
+            });
+            if (!eqRes.ok) return;
+            const eqBody = (await eqRes.json()) as ApplyEventResult;
+            if (githubEffectsOnly(eqBody.effects).length > 0 && hasWorkBudget(3)) {
+              await dispatchEffects(eqBody.effects, eqBody.outboxId);
+            }
+          },
         });
       }
       // Always ack unconditionally on full success so a dropped progress RPC never leaves a stale outbox row.

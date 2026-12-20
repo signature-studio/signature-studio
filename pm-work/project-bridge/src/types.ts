@@ -9,6 +9,8 @@ export type HaltedReason =
   | "substantive_cap"
   | "cr_pingpong"
   | "needs_owner"
+  | "spec_invalid"
+  | "infra_loop"
   | null;
 
 export type DispatchMode = "comment-router";
@@ -25,6 +27,8 @@ export interface IssueRecord {
   substantiveFailures: number;
   lastFailureSignature: string | null;
   consecutiveIdenticalFailures: number;
+  lastInfraSignature: string | null;
+  consecutiveInfraFailures: number;
   changesRequestedShas: string[];
   decomposeRequestCount: number;
   pmDecomposedCount: number;
@@ -47,7 +51,12 @@ export interface PrRecord {
   updatedAt: number;
 }
 
-export type WorkerFailureStage = "infra" | "agent" | "judge" | "diff-review" | "open-pr";
+export type WorkerFailureStage = "infra" | "spec" | "agent" | "judge" | "diff-review" | "open-pr";
+
+export interface QueuedAgentPrRef {
+  prNumber: number;
+  headSha: string;
+}
 
 export interface LiveBlockedDependent {
   issueNumber: number;
@@ -63,6 +72,8 @@ export interface LiveBlockedDependent {
   /** True when returned by GitHub's native `blocking` connection on the closed issue. */
   fromNativeBlocking: boolean;
   failClosed?: boolean;
+  /** Live open same-repo PR for `agent/issue-<N>` currently queued in GitHub Merge Queue. */
+  queuedPr?: QueuedAgentPrRef | null;
 }
 
 export type TransitionEvent =
@@ -84,6 +95,7 @@ export type TransitionEvent =
       isTask?: boolean;
       authorTrusted?: boolean;
       nodeId?: string | null;
+      queuedPr?: QueuedAgentPrRef | null;
       killSwitch: boolean;
     }
   | { type: "project.moved_to_ready"; senderTrusted: boolean; killSwitch: boolean }
@@ -91,12 +103,14 @@ export type TransitionEvent =
   | { type: "operator.sendback"; senderTrusted: boolean; killSwitch: boolean }
   | { type: "dispatch.launch"; killSwitch: boolean }
   | { type: "worker.pr_opened"; prNumber: number; headSha?: string | null; attempt?: number | null }
+  | { type: "pr.enqueued"; prNumber: number; headSha: string }
   | {
       type: "worker.failed";
       stage: WorkerFailureStage;
       summary: string;
       attempt?: number | null;
       runId?: number | null;
+      queuedPr?: QueuedAgentPrRef | null;
       killSwitch: boolean;
     }
   | { type: "pm.done"; prereqNumbers?: number[]; killSwitch: boolean }

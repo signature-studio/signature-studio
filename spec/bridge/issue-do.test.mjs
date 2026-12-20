@@ -972,4 +972,69 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
       true,
     );
   });
+
+  it('migrates legacy 20-column SQLite issues table idempotently and persists infra counters + new halted reasons', () => {
+    const sql = createMemorySql();
+    sql.exec(`CREATE TABLE issues (
+      issue_number INTEGER PRIMARY KEY,
+      node_id TEXT,
+      state TEXT NOT NULL,
+      is_task INTEGER NOT NULL DEFAULT 1,
+      author_trusted INTEGER NOT NULL DEFAULT 0,
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      substantive_failures INTEGER NOT NULL DEFAULT 0,
+      last_failure_signature TEXT,
+      consecutive_identical_failures INTEGER NOT NULL DEFAULT 0,
+      changes_requested_shas TEXT NOT NULL DEFAULT '[]',
+      decompose_request_count INTEGER NOT NULL DEFAULT 0,
+      pm_decomposed_count INTEGER NOT NULL DEFAULT 0,
+      model_tier TEXT NOT NULL DEFAULT 'primary',
+      active_pr_number INTEGER,
+      active_pr_sha TEXT,
+      active_run_id INTEGER,
+      lease_expires_at INTEGER,
+      blocked_by TEXT NOT NULL DEFAULT '[]',
+      halted_reason TEXT,
+      updated_at INTEGER NOT NULL
+    )`);
+    sql.exec(
+      `INSERT INTO issues (
+        issue_number, node_id, state, is_task, author_trusted, attempt_count, updated_at
+      ) VALUES (2662, 'I_2662', 'Running', 1, 1, 3, ?)`,
+      T0,
+    );
+
+    // First and second BridgeSqlStore instantiations migrate idempotently without losing legacy rows
+    const store1 = new BridgeSqlStore(sql);
+    const store2 = new BridgeSqlStore(sql);
+    const migrated = store2.getIssue(2662);
+    assert.ok(migrated);
+    assert.equal(migrated.state, 'Running');
+    assert.equal(migrated.attemptCount, 3);
+    assert.equal(migrated.lastInfraSignature, null);
+    assert.equal(migrated.consecutiveInfraFailures, 0);
+
+    // Infra counters persist across reloads
+    const fail1 = store1.applyEvent(
+      2662,
+      { type: 'worker.failed', stage: 'infra', summary: 'deadbeef01234567', attempt: 3, killSwitch: false },
+      T0 + 1000,
+    );
+    assert.equal(fail1.record.state, 'Ready');
+    const reloaded = store2.getIssue(2662);
+    assert.equal(reloaded?.lastInfraSignature, 'deadbeef01234567');
+    assert.equal(reloaded?.consecutiveInfraFailures, 1);
+
+    // New HaltedReason values ('spec_invalid', 'infra_loop') are accepted by seedIssues
+    const seeded = store2.seedIssues(
+      [
+        { issueNumber: 2664, state: 'Halted', isTask: true, authorTrusted: true, haltedReason: 'spec_invalid' },
+        { issueNumber: 2665, state: 'Halted', isTask: true, authorTrusted: true, haltedReason: 'infra_loop' },
+      ],
+      T0 + 2000,
+    );
+    assert.deepEqual(seeded, { inserted: 2, skipped: 0 });
+    assert.equal(store2.getIssue(2664)?.haltedReason, 'spec_invalid');
+    assert.equal(store2.getIssue(2665)?.haltedReason, 'infra_loop');
+  });
 });

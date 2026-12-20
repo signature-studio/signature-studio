@@ -173,6 +173,8 @@ const VALID_HALTED_REASONS = new Set<HaltedReason>([
   "substantive_cap",
   "cr_pingpong",
   "needs_owner",
+  "spec_invalid",
+  "infra_loop",
 ]);
 
 export const githubEffectsOnly = (effects: readonly TransitionEffect[]): TransitionEffect[] =>
@@ -209,6 +211,8 @@ const SCHEMA_STATEMENTS = [
     substantive_failures INTEGER NOT NULL DEFAULT 0,
     last_failure_signature TEXT,
     consecutive_identical_failures INTEGER NOT NULL DEFAULT 0,
+    last_infra_signature TEXT,
+    consecutive_infra_failures INTEGER NOT NULL DEFAULT 0,
     changes_requested_shas TEXT NOT NULL DEFAULT '[]',
     decompose_request_count INTEGER NOT NULL DEFAULT 0,
     pm_decomposed_count INTEGER NOT NULL DEFAULT 0,
@@ -260,6 +264,9 @@ const rowToIssue = (row: Record<string, unknown>): IssueRecord => ({
   lastFailureSignature:
     typeof row.last_failure_signature === "string" ? row.last_failure_signature : null,
   consecutiveIdenticalFailures: Number(row.consecutive_identical_failures ?? 0),
+  lastInfraSignature:
+    typeof row.last_infra_signature === "string" ? row.last_infra_signature : null,
+  consecutiveInfraFailures: Number(row.consecutive_infra_failures ?? 0),
   changesRequestedShas: parseJsonArray<string>(row.changes_requested_shas),
   decomposeRequestCount: Number(row.decompose_request_count ?? 0),
   pmDecomposedCount: Number(row.pm_decomposed_count ?? 0),
@@ -293,6 +300,24 @@ export class BridgeSqlStore {
     this.#runInTransaction = runInTransaction;
     for (const ddl of SCHEMA_STATEMENTS) {
       this.#sql.exec(ddl);
+    }
+    this.#migrateIssuesSchema();
+  }
+
+  #migrateIssuesSchema(): void {
+    const cols = new Set(
+      this.#sql
+        .exec("SELECT name FROM pragma_table_info('issues')")
+        .toArray()
+        .map((r) => (typeof r.name === "string" ? r.name : "")),
+    );
+    if (!cols.has("last_infra_signature")) {
+      this.#sql.exec("ALTER TABLE issues ADD COLUMN last_infra_signature TEXT");
+    }
+    if (!cols.has("consecutive_infra_failures")) {
+      this.#sql.exec(
+        "ALTER TABLE issues ADD COLUMN consecutive_infra_failures INTEGER NOT NULL DEFAULT 0",
+      );
     }
   }
 
@@ -876,11 +901,12 @@ export class BridgeSqlStore {
       `INSERT INTO issues (
         issue_number, node_id, state, is_task, author_trusted,
         attempt_count, substantive_failures, last_failure_signature,
-        consecutive_identical_failures, changes_requested_shas,
+        consecutive_identical_failures, last_infra_signature,
+        consecutive_infra_failures, changes_requested_shas,
         decompose_request_count, pm_decomposed_count, model_tier,
         active_pr_number, active_pr_sha, active_run_id,
         lease_expires_at, blocked_by, halted_reason, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(issue_number) DO UPDATE SET
         node_id = excluded.node_id,
         state = excluded.state,
@@ -890,6 +916,8 @@ export class BridgeSqlStore {
         substantive_failures = excluded.substantive_failures,
         last_failure_signature = excluded.last_failure_signature,
         consecutive_identical_failures = excluded.consecutive_identical_failures,
+        last_infra_signature = excluded.last_infra_signature,
+        consecutive_infra_failures = excluded.consecutive_infra_failures,
         changes_requested_shas = excluded.changes_requested_shas,
         decompose_request_count = excluded.decompose_request_count,
         pm_decomposed_count = excluded.pm_decomposed_count,
@@ -910,6 +938,8 @@ export class BridgeSqlStore {
       rec.substantiveFailures,
       rec.lastFailureSignature,
       rec.consecutiveIdenticalFailures,
+      rec.lastInfraSignature,
+      rec.consecutiveInfraFailures,
       JSON.stringify(rec.changesRequestedShas),
       rec.decomposeRequestCount,
       rec.pmDecomposedCount,
@@ -1026,6 +1056,7 @@ export class BridgeSqlStore {
           isTask: live.isTask,
           authorTrusted: live.authorTrusted,
           nodeId: live.nodeId,
+          queuedPr: live.queuedPr ?? null,
         },
         now,
       );
@@ -1059,6 +1090,7 @@ export class BridgeSqlStore {
           isTask: live.isTask,
           authorTrusted: live.authorTrusted,
           nodeId: live.nodeId,
+          queuedPr: live.queuedPr ?? null,
           killSwitch,
         },
         now,
@@ -1896,6 +1928,32 @@ export class BridgeStateDO extends DurableObject<Env> {
             onEffectDone: (done) => {
               completedCount = done;
               this.#store.advanceOutboxProgress(entry.id, done, Date.now());
+            },
+            onQueuedPrDetected: async (issueNum, queued) => {
+              const eqRes = this.#store.applyEvent(
+                issueNum,
+                { type: "pr.enqueued", prNumber: queued.prNumber, headSha: queued.headSha },
+                Date.now(),
+              );
+              const eqGh = githubEffectsOnly(eqRes.effects);
+              if (eqGh.length === 0) return;
+              let eqDone = 0;
+              try {
+                await executeEffects(token!, this.env, eqGh, {
+                  onEffectDone: (done) => {
+                    eqDone = done;
+                    if (eqRes.outboxId) {
+                      this.#store.advanceOutboxProgress(eqRes.outboxId, done, Date.now());
+                    }
+                  },
+                });
+                if (eqRes.outboxId) this.#store.ackOutbox(eqRes.outboxId);
+              } catch (err) {
+                console.error(`alarm queued-pr status sync #${issueNum} failed:`, err);
+                if (eqRes.outboxId) {
+                  this.#store.markOutboxAttemptFailed(eqRes.outboxId, Date.now(), eqDone);
+                }
+              }
             },
           });
           this.#store.ackOutbox(entry.id);
