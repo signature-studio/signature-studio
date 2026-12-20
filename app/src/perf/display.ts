@@ -246,8 +246,8 @@ export interface VisibilitySummary {
 
 export interface DisplaySnapshot {
   rafSupported: boolean;
-  /** decision 0202: how the rAF was asked for ('burst': a burst of onMs at the start, at the first idle and every periodMs, `count` bursts so far, `recent10s` is the latest burst; 'continuous': a loop all the time, decision 0192's). A record without this field is continuous. */
-  mode?: DisplayMode;
+  /** decision 0202: how the rAF was asked for ('burst': a burst of onMs at the start, at the first idle and every periodMs, `count` bursts so far, `recent10s` is the latest burst; 'continuous': a loop all the time, decision 0192's) */
+  mode: DisplayMode;
   burst?: { onMs: number; periodMs: number; count: number } | null;
   /** the meter has been running for this many ms of page time (0: not started) */
   runningMs: number;
@@ -853,7 +853,7 @@ export function hzClass(hz: number | null): number | null {
 
 export type HzFitState = 'match' | 'engine-slower' | 'display-slower' | 'page-behind' | 'unknown';
 export interface HzInfo {
-  /** the fields of beacon version 3 (the server still accepts the other values of records stored earlier): the page measures the rate (auto) and passes no parameter */
+  /** the fields of beacon version 3: the page measures the rate (auto) and passes no parameter */
   param: null;
   request: 'auto';
   /** what the page put into SS_DWM_HZ / SS_DISPLAYSETTINGS_FREQUENCY (null: nothing — the engine runs at its own 60) */

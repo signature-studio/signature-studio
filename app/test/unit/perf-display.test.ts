@@ -20,6 +20,31 @@ import { beaconProblems } from '../../shared/perf.ts';
 
 const T0 = 1_700_000_000_000;
 
+const EMPTY_LATENCY = { n: 0, p50Ms: null, p95Ms: null, maxMs: null, lastMs: [] };
+/** a version 3 beacon with the given display block and nothing else in it (the other blocks are checked in perf-beacon.test.ts) */
+const v3 = (display: unknown) => ({
+  v: 3,
+  sid: 'a1b2c3d4e5f6',
+  display,
+  hz: null,
+  client: null,
+  input: {
+    sent: 0,
+    processed: 0,
+    dropped: 0,
+    pending: 0,
+    answered: 0,
+    late: 0,
+    noAnswer: 0,
+    targetP95Ms: 17,
+    eventToRaf: EMPTY_LATENCY,
+    listenerToPut: EMPTY_LATENCY,
+    lateVisible: null,
+    eventToRafWithLate: null,
+    stages: null,
+  },
+});
+
 /** a deterministic pseudo-random in [-1, 1) (a small LCG; the tests need jitter, not randomness) */
 function rng(seed: number): () => number {
   let x = seed >>> 0;
@@ -530,7 +555,7 @@ describe('the monitor wired to a fake browser', () => {
     expect(s.longTasks).toMatchObject({ supported: true, total: 1, maxMs: 88 });
     expect(s.events).toMatchObject({ supported: true, slow: 1, inputsSent: 12 });
     expect(s.events.delayMs?.p50).toBe(6);
-    expect(beaconProblems({ v: 2, sid: 'a1b2c3d4e5f6', display: s, hz: null, client: null })).toEqual([]);
+    expect(beaconProblems(v3(s))).toEqual([]);
     expect(s.mode).toBe('continuous');
     expect(s.burst).toBeNull();
   });
@@ -793,11 +818,11 @@ describe('the monitor in burst mode (decision 0202): no requestAnimationFrame ou
     m.markIdle();
     h.run(5);
     const display = JSON.parse(JSON.stringify(m.snapshot(true, 0)));
-    expect(beaconProblems({ v: 2, sid: 'a1b2c3d4e5f6', display, hz: null, client: null })).toEqual([]);
+    expect(beaconProblems(v3(display))).toEqual([]);
     const bad = (mutate: (d: any) => void): string => {
       const d = JSON.parse(JSON.stringify(display));
       mutate(d);
-      return beaconProblems({ v: 2, sid: 'a1b2c3d4e5f6', display: d, hz: null, client: null }).join('\n');
+      return beaconProblems(v3(d)).join('\n');
     };
     expect(
       bad((d) => {
@@ -827,6 +852,6 @@ describe('the monitor in burst mode (decision 0202): no requestAnimationFrame ou
     const old = JSON.parse(JSON.stringify(display));
     delete old.mode;
     delete old.burst;
-    expect(beaconProblems({ v: 2, sid: 'a1b2c3d4e5f6', display: old, hz: null, client: null })).toEqual([]); // a version 2 record has neither
+    expect(beaconProblems(v3(old))).toEqual([expect.stringContaining('display.mode')]); // a version 2 record has neither, and is refused
   });
 });

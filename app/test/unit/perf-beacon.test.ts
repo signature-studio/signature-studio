@@ -630,9 +630,10 @@ describe('beaconProblems: engine.exit (decision 0209)', () => {
 
 describe('beaconProblems: numbers that cannot be true are found', () => {
   const good = () => JSON.parse(beaconText(v2()));
-  it('a good record has none; a version 1 record (no new blocks) has none', () => {
+  it('a good record has none; a version 1 or version 2 record is a problem (only version 3 is read)', () => {
     expect(beaconProblems(good())).toEqual([]);
-    expect(beaconProblems({ v: 1, seq: 0 })).toEqual([]);
+    expect(beaconProblems({ v: 1, seq: 0 })).toContain('v: 1 is outside 3..3');
+    expect(beaconProblems({ ...good(), v: 2 })).toContain('v: 2 is outside 3..3');
   });
   it.each([
     [
@@ -898,7 +899,7 @@ describe('beaconProblems: numbers that cannot be true are found', () => {
     expect(b.input.stages).toBeNull();
     expect(beaconProblems(b)).toEqual([]);
   });
-  it('a version 2 record (the flat input of decision 0192) is still accepted: its input block is not checked, because it is the old definition', () => {
+  it('a version 2 record (the flat input of decision 0192) is refused: the version is 3, and its input is the definition of decision 0202', () => {
     const b = good();
     b.v = 2;
     b.input = {
@@ -913,7 +914,9 @@ describe('beaconProblems: numbers that cannot be true are found', () => {
       lastMs: [10, 20],
       targetP95Ms: 17,
     };
-    expect(beaconProblems(b)).toEqual([]);
+    const p = beaconProblems(b);
+    expect(p).toContain('v: 2 is outside 3..3');
+    expect(p).toContain('input.eventToRaf: not an object');
   });
   it('the worst case still fits: with 20 values of each definition and the stages, the beacon with every histogram full is under the limit', () => {
     const lastMs = Array.from({ length: 20 }, (_, i) => 12.345 + i * 3.14159);
