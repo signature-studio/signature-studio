@@ -1,0 +1,7 @@
+パス	hook	args	omit	理由
+Plugins\Fruity\Effects\Vocodex\Vocodex_x64.dll		--pdata --reloc-seeds	-	本体。再配置シード（--reloc-seeds）を使う。lift/plugins/vocodex/plugin.tsv の手調整の値を移した
+Plugins\Fruity\Effects\Vocodex\Synthesizer\Sytrus_x64.dll		--pdata --reloc-seeds	-	補助（Vocodex の Synthesizer の Sytrus）。再配置シード（--reloc-seeds）を使う。lift/plugins/vocodex/plugin.tsv の手調整の値を移した
+Plugins\Fruity\Effects\Fruity Balance\Fruity Balance_x64.dll	existing	--pdata	0x2c13a0	手で調べた値。guest の setjmp を呼ぶ関数の入口を外す。hook は共有の hook 点ファイルの 3 点（token existing）。lift/plugins/fruity-balance/plugin.tsv の手調整の値を移した
+Plugins\Fruity\Effects\Fruity Filter\Fruity Filter_x64.dll	existing	--pdata	-	hook は共有の hook 点ファイルの 3 点（token existing）。lift/plugins/fruity-filter/plugin.tsv の定義どおり
+Plugins\Fruity\Effects\Fruity dB Meter\Fruity dB meter_x64.dll	existing	--pdata	-	hook は共有の hook 点ファイルの 3 点（token existing）。lift/plugins/fruity-db-meter/plugin.tsv の定義どおり
+Plugins\Fruity\Generators\Sytrus\Sytrus_x64.dll		--pdata	0x48cb70	手で調べた値。guest の setjmp を呼ぶ関数の入口を外す（#1400）。lift/plugins/sytrus/plugin.tsv の手調整の値を移した

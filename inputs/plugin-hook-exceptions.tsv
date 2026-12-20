@@ -1,0 +1,3 @@
+パス	扱い	理由
+Plugins\Fruity\Effects\Distructor\module\Module_x64.dll	none	補助。CreatePlugInstance を export するが、同じ組の本体 Distructor_x64.dll が名前で読み込むエンジン。hook は本体の 3 点だけで、補助は hook を持たない（lift/plugins/distructor/plugin.tsv の定義どおり）。
+Plugins\Fruity\Generators\DirectWave\editor_x64.dll	未計測	補助。CreatePlugInstance を export せず入口が無い。分類表の hook の要否は 要 だが、hook 点は未計測で、none とは決めない。計測して inputs/plugin-hooks.tsv に行が入るまで、フォルダ DirectWave は作らない。
