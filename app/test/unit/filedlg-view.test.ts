@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SAVE_FOLDER, type FileDlgRequest } from '../../src/engine/filedlg.ts';
+import type { FileDlgRequest } from '../../src/engine/filedlg.ts';
 import { FileDialogView, SavedFilesView, type FileDlgHost } from '../../src/ui/filedlg.ts';
+
+const SAVE_FOLDER = 'C:\\Users\\user\\Documents';
 
 // Issue #1519: the engine's Open / Save dialog is answered by the page's file manager window when the host has one (select); no browser chooser is opened then.
 // The DOM is a small stand-in here (the unit tests run in node): what the view makes, the clicks on what it made, and the listeners it adds to the document.
@@ -92,6 +94,7 @@ function setup(extra: Partial<FileDlgHost> = {}) {
     answer: (id, a) => {
       answers.push([id, a]);
     },
+    select: () => () => {},
     closed,
     ...extra,
   };
@@ -134,11 +137,13 @@ describe('the file manager window answers the engine (Issue #1519)', () => {
     const { view, root, answers, closed } = setup({ select: select as never });
     view.show(7, openReq());
     const done = select.mock.calls[0]?.[3] as (a: unknown) => void;
-    const file = new File(['abc'], 'Song.flp');
-    done({ ok: true, items: [{ role: 'R', path: 'C:\\Users\\user\\Downloads\\Song.flp', file }] });
-    expect(answers).toEqual([
-      [7, { ok: true, items: [{ role: 'R', path: 'C:\\Users\\user\\Downloads\\Song.flp', file }] }],
-    ]);
+    const item = {
+      role: 'R',
+      path: 'C:\\Users\\user\\Downloads\\Song.flp',
+      opfs: { path: 'Users/user/Downloads/Song.flp', size: 3, modified: 0 },
+    };
+    done({ ok: true, items: [item] });
+    expect(answers).toEqual([[7, { ok: true, items: [item] }]]);
     expect(view.open).toBe(false);
     expect(root.dataset.select).toBeUndefined();
     expect(root.children).toEqual([]);
@@ -161,6 +166,26 @@ describe('the file manager window answers the engine (Issue #1519)', () => {
     done({ ok: true, items: [{ role: 'S', path: `${SAVE_FOLDER}\\Song.flp` }] });
     expect(answers).toEqual([[8, { ok: true, items: [{ role: 'S', path: `${SAVE_FOLDER}\\Song.flp` }] }]]);
     expect(view.history[0]).toMatchObject({ id: 8, kind: 'save', outcome: 'answered' });
+  });
+
+  it('reports the size of a streamed Open without a File payload', () => {
+    const select = vi.fn(
+      (_id: number, _req: FileDlgRequest, _root: HTMLElement, _done: (a: unknown) => void) => () => {},
+    );
+    const { view } = setup({ select: select as never });
+    const size = 300 * 1024 * 1024;
+    view.show(7, openReq());
+    select.mock.calls[0]![3]({
+      ok: true,
+      items: [
+        {
+          role: 'R',
+          path: 'C:\\Projects\\Song.flp',
+          opfs: { path: '/Projects/Song.flp', size, modified: 1 },
+        },
+      ],
+    });
+    expect(view.history).toEqual([{ id: 7, kind: 'open', outcome: 'answered', files: 1, bytes: size }]);
   });
 
   it('a window that is cancelled answers the engine with the reason, as cancelled', () => {
@@ -187,43 +212,6 @@ describe('the file manager window answers the engine (Issue #1519)', () => {
     expect(root.children).toEqual([]);
     expect(root.dataset.select).toBeUndefined();
     expect(view.open).toBe(false);
-  });
-});
-
-describe('without a window the view is as before (Issue #1481)', () => {
-  it('Open with a gesture just made: the browser chooser is opened at once (a hidden file input, several files)', () => {
-    const { view } = setup();
-    view.show(11, openReq());
-    const input = made.find((e) => e.tag === 'input');
-    expect(input).toBeDefined();
-    expect(input?.attrs.type).toBe('file');
-    expect(input?.attrs.id).toBe('filedlg-input');
-    expect(input?.attrs.multiple).toBe('');
-    expect(input?.clicks).toBe(1);
-  });
-
-  it('Open with no gesture just made: the chooser waits for the next key press or click on the page', () => {
-    setActivation(false);
-    const { view } = setup();
-    view.show(12, openReq());
-    const input = made.find((e) => e.tag === 'input');
-    expect(input?.clicks).toBe(0);
-    expect(docListeners.get('pointerdown')).toBe(1);
-    expect(docListeners.get('keydown')).toBe(1);
-  });
-
-  it("Save: the engine's suggested name is answered at once (no window to ask)", () => {
-    const { view, answers } = setup();
-    view.show(13, saveReq());
-    expect(answers).toEqual([[13, { ok: true, items: [{ role: 'S', path: `${SAVE_FOLDER}\\Song.flp` }] }]]);
-    expect(made.some((e) => e.tag === 'input')).toBe(false);
-  });
-
-  it("a folder dialog is refused when there is no window (the page has no folder of the engine's volume to offer)", () => {
-    const { view, answers } = setup();
-    view.show(14, openReq({ options: 0x20 }));
-    expect(answers[0]?.[0]).toBe(14);
-    expect(answers[0]?.[1]).toMatchObject({ ok: false });
   });
 });
 
@@ -259,7 +247,7 @@ describe('SavedFilesView (Issue #1481, #1519, A-05: the list keeps no bytes)', (
 
   it('a file handed to the download is listed without its bytes, and the download is started', () => {
     const saved = new SavedFilesView();
-    saved.addDownload({ name: 'a.wav', guestPath: 'C:\\a.wav', size: 3, data: new Uint8Array([1, 2, 3]).buffer });
+    saved.addDownload({ name: 'a.wav', guestPath: 'C:\\a.wav', size: 3 }, new File([Uint8Array.of(1, 2, 3)], 'a.wav'));
     expect(saved.files).toEqual([
       { name: 'a.wav', guestPath: 'C:\\a.wav', size: 3, at: expect.any(Number), opfsPath: null },
     ]);
@@ -273,7 +261,10 @@ describe('SavedFilesView (Issue #1481, #1519, A-05: the list keeps no bytes)', (
     const saved = new SavedFilesView();
     const size = 8 << 20;
     for (let i = 0; i < 5; i++) {
-      saved.addDownload({ name: `take${i}.wav`, guestPath: `C:\\take${i}.wav`, size, data: new ArrayBuffer(size) });
+      saved.addDownload(
+        { name: `take${i}.wav`, guestPath: `C:\\take${i}.wav`, size },
+        new File([new Uint8Array(size)], `take${i}.wav`),
+      );
       saved.addPlaced({ name: `song${i}.flp`, guestPath: `C:\\song${i}.flp`, size }, `/song${i}.flp`);
     }
     expect(saved.files.map((f) => f.name)).toEqual([
@@ -299,33 +290,5 @@ describe('SavedFilesView (Issue #1481, #1519, A-05: the list keeps no bytes)', (
     saved.addPlaced({ name: 'A.flp', guestPath: 'c:\\users\\user\\A.flp', size: 4 }, '/a.flp');
     expect(saved.files).toHaveLength(1);
     expect(saved.files[0]).toMatchObject({ name: 'A.flp', size: 4, opfsPath: '/a.flp' });
-  });
-
-  it('a file whose copy failed is recorded with its error and no OPFS path (the list is data only: the file window tells the person), and is not handed to the download', () => {
-    const saved = new SavedFilesView();
-    saved.addFailed(
-      { name: 'a.flp', guestPath: 'C:\\Users\\user\\Documents\\a.flp', size: 3 },
-      "the file could not be copied to the browser's storage",
-    );
-    expect(saved.files).toEqual([
-      {
-        name: 'a.flp',
-        guestPath: 'C:\\Users\\user\\Documents\\a.flp',
-        size: 3,
-        at: expect.any(Number),
-        opfsPath: null,
-        error: "the file could not be copied to the browser's storage",
-      },
-    ]);
-    expect(made.some((e) => e.tag === 'a')).toBe(false);
-  });
-
-  it('a failed copy that is saved again and copied replaces its record, which then has no error', () => {
-    const saved = new SavedFilesView();
-    saved.addFailed({ name: 'a.flp', guestPath: 'C:\\a.flp', size: 3 }, 'failed');
-    saved.addPlaced({ name: 'a.flp', guestPath: 'C:\\a.flp', size: 3 }, '/a.flp');
-    expect(saved.files).toHaveLength(1);
-    expect(saved.files[0]).toMatchObject({ opfsPath: '/a.flp' });
-    expect(saved.files[0]).not.toHaveProperty('error');
   });
 });

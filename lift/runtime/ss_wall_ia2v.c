@@ -143,7 +143,9 @@ void ss_imp_GetPrivateProfileStringW(void)
     uint64_t size = 0, h, saved[16], st[8] = { 0 };
     unsigned cr = 0, cw = 0;
     int have = 0;
+    uint8_t *loaded = NULL;
     size_t ret = 0;
+    int readfail = 0;
 
     {
         uint64_t sp = R[4];
@@ -184,10 +186,17 @@ void ss_imp_GetPrivateProfileStringW(void)
     h = R[0];
     memcpy(R, saved, sizeof saved);
     if (h != UINT64_MAX && h != 0) {
-        if (!ss_vfs_file_info(api, h, &data, &size, &cr, &cw) || !(cr)) ss_stop(api, "the initialization file cannot be read");
-        if (size > (1u << 20)) ss_stop(api, "the initialization file is larger than 1 MiB: not modelled");
-        if (size >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF))) ss_stop(api, "the initialization file starts with a UTF-16 byte-order mark: not modelled");
-        have = 1;
+        if (!ss_vfs_file_info(api, h, &data, &size, &cr, &cw) || !(cr)) readfail = 1;   /* a handle opened for reading that the volume will not read: a read error, the default text answers (L-106, ADR-010: no stop) */
+        else {
+            if (size > (1u << 20)) ss_stop(api, "the initialization file is larger than 1 MiB: not modelled");
+            if (size && !data) {
+                loaded = malloc((size_t)size);
+                if (loaded && ss_vfs_file_read_at(api, h, 0, loaded, (size_t)size)) data = loaded;
+                else readfail = 1;   /* a host read error: the file counts as not read, the default text answers (L-106, ADR-010: no stop) */
+            }
+            if (!readfail && size >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF))) ss_stop(api, "the initialization file starts with a UTF-16 byte-order mark: not modelled");
+            have = !readfail;
+        }
     }
     {
         uint16_t *tmp = calloc((size_t)nsize + 2u, 2);
@@ -198,16 +207,15 @@ void ss_imp_GetPrivateProfileStringW(void)
         free(tmp);
         ret = r2;
     }
-    if (have) {
+    if (h != UINT64_MAX && h != 0) {
         memcpy(saved, R, sizeof saved);
         R[1] = h;
         ss_imp_CloseHandle();
         memcpy(R, saved, sizeof saved);
-    } else {
-        ss_set_last_error(2);      /* the page: not found -> 0x2 */
     }
+    if (!have) ss_set_last_error(readfail ? 30 : 2);   /* the page: not found -> 0x2; a read that the host failed -> ERROR_READ_FAULT */
     R[0] = ret;
-    free(app); free(key); free(def); free(file); free(buf);
+    free(app); free(key); free(def); free(file); free(buf); free(loaded);
 }
 
 /* ---- kernel32!GetPrivateProfileIntA (Issue #1512: LAMEenc_x64.dll's beInitStream reads Debug / WriteLogFile of lame_enc.ini, a file that the volume does not have) ----
@@ -354,7 +362,7 @@ void ss_imp_WritePrivateProfileStringW(void)
     const uint8_t *data = NULL;
     uint64_t size = 0;
     unsigned cr = 0, cw = 0;
-    int ok = 1;
+    int ok = 1, readfail = 0;
 
     /* The page: "If all parameters are NULL, the function flushes the cache" and the setup recipe calls it with the first three NULL and the file name; "if it flushes the cached version of the most recently accessed initialization file,
      * the return value is zero". This runtime keeps no cache (every call reads the file), so a flush has nothing to do: 0, nothing written, the last error left alone (the page gives none for the flush: S-ia2-ini-flush-lasterror). */
@@ -381,16 +389,25 @@ void ss_imp_WritePrivateProfileStringW(void)
     h = R[0];
     memcpy(R, saved, sizeof saved);
     if (h != UINT64_MAX && h != 0) {
-        if (!ss_vfs_file_info(api, h, &data, &size, &cr, &cw) || !cr) ss_stop(api, "the initialization file cannot be read");
-        if (size > (1u << 18)) ss_stop(api, "the initialization file is larger than 256 KiB: not modelled");
-        if (size >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF))) ss_stop(api, "the initialization file starts with a UTF-16 byte-order mark: not modelled");
-        oldn = (size_t)size;
-        old = malloc(oldn + 1);
-        memcpy(old, data, oldn);
+        if (!ss_vfs_file_info(api, h, &data, &size, &cr, &cw) || !cr) readfail = 1;   /* a handle opened for reading that the volume will not read: a read error (L-106, ADR-010: no stop) */
+        else {
+            if (size > (1u << 18)) ss_stop(api, "the initialization file is larger than 256 KiB: not modelled");
+            oldn = (size_t)size;
+            old = malloc(oldn + 1);
+            if (!old) ss_stop(api, "out of memory");
+            readfail = oldn && !ss_vfs_file_read_at(api, h, 0, old, oldn);
+            if (!readfail && oldn >= 2 && ((old[0] == 0xFF && old[1] == 0xFE) || (old[0] == 0xFE && old[1] == 0xFF))) ss_stop(api, "the initialization file starts with a UTF-16 byte-order mark: not modelled");
+        }
         memcpy(saved, R, sizeof saved);
         R[1] = h;
         ss_imp_CloseHandle();
         memcpy(R, saved, sizeof saved);
+        if (readfail) {   /* a host read error: the file is not rewritten (its other lines would be lost); the call fails with ERROR_READ_FAULT (L-106, ADR-010: no stop) */
+            free(app); free(key); free(str); free(file); free(buf); free(old);
+            ss_set_last_error(30);
+            R[0] = 0;
+            return;
+        }
     }
     out = malloc(oldn + 1200 + 4 * 600);
     outn = ss_ia2_ini_put(old ? old : (const uint8_t *)"", oldn, app, key, str, out, oldn + 1200 + 4 * 600 - 1);
@@ -410,6 +427,7 @@ void ss_imp_WritePrivateProfileStringW(void)
         if (R[0] == 0 || wr != outn) ok = 0;
         R[1] = h;
         ss_imp_CloseHandle();
+        if (R[0] == 0) ok = 0;   /* the close commits the file: a failed commit (Issue #2250, the OPFS flush) is not a written file */
         memcpy(R, saved, sizeof saved);
     }
     free(app); free(key); free(str); free(file); free(buf); free(old); free(out);

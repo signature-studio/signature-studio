@@ -193,7 +193,7 @@ static void read_ansi_name(const char *api, uint64_t p, uint16_t *buf, size_t *n
  *  3. the base name is a virtual module (kernel32.dll ...): the module has no path in this environment (ss_modules.c), so neither a handle nor a failure is true: stop by name;
  *  4. otherwise the search ends without a module: NULL, ERROR_MOD_NOT_FOUND (the boundary (a)). A full path on another drive than C: ends the same way (the volume has the drive C: only, decision 0018).
  * Forms that the volume does not model stop by name as they did: a UNC or device prefix, a drive-relative name (C:name), a ':' elsewhere. */
-extern int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size) __attribute__((weak));
+extern int ss_vfs_guest_is_file(const char *api, uint64_t guest) __attribute__((weak));
 
 #define LOAD_PATH_MAX (LOAD_NAME_MAX + 96u)
 
@@ -210,11 +210,7 @@ static int name_has_path(const uint16_t *u, size_t n)
 /* 1 when the volume holds a FILE at the NUL-terminated UTF-16 path w (a relative one is the current directory's). ss_vfs.c may stop by name for a name form that it does not model (a reserved character, a device name). */
 static int volume_file(const char *api, const uint16_t *w)
 {
-    const uint8_t *d;
-    uint64_t sz;
-    (void)api;
-    if (!ss_vfs_peek_file) return 0;   /* a link without ss_vfs.c (the unit tests of the loader) has no volume, so no file */
-    return ss_vfs_peek_file(w, &d, &sz);
+    return ss_vfs_guest_is_file && ss_vfs_guest_is_file(api, (uint64_t)(uintptr_t)w);
 }
 
 /* dir (ASCII, no trailing backslash) + '\\' + rel -> out (NUL-terminated); 0 when it does not fit */
@@ -366,7 +362,7 @@ static void load_with_path(const char *api, const uint16_t *u, size_t n)
     if (SS_REALMOD_PRESENT()) {   /* 1. the link's path table (decision 0183) */
         rm = ss_realmod_find_path(u, n);
         if (rm >= 0) {
-            if (!ss_vfs_peek_file) ss_stop(api, "a path names a real module but ss_vfs.c is not linked (no virtual volume to check the file in)");
+            if (!ss_vfs_guest_is_file) ss_stop(api, "a path names a real module but ss_vfs.c is not linked (no virtual volume to check the file in)");
             if (!volume_file(api, u)) {
                 not_found(api, u, n);
                 return;

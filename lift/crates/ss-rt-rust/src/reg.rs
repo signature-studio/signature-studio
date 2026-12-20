@@ -1518,21 +1518,7 @@ mod ffi {
             if got != n {
                 stop_str("registry", "the saved registry changed between the two reads");
             }
-            hive.replay_journal(&buf, |op, key, data| unsafe {
-                match op {
-                    REG_OP_FILE_PUT => {
-                        let copy = malloc_copy(data);
-                        ss_rt_vfs_restore_put(key.as_ptr(), key.len(), copy, data.len() as u64);
-                    }
-                    REG_OP_FILE_DEL => {
-                        ss_rt_vfs_restore_drop(key.as_ptr(), key.len());
-                    }
-                    REG_OP_DIR_MAKE => {
-                        ss_rt_vfs_restore_mkdir(key.as_ptr(), key.len());
-                    }
-                    _ => {}
-                }
-            });
+            hive.replay_journal(&buf, |_, _, _| {});
         }
         hive.journal_on = true;
     }

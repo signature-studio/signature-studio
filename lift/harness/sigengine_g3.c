@@ -525,13 +525,17 @@ int g3_script_idle(uint64_t now, uint64_t next, uint64_t *adv) {
         }
         if (!strcmp(cmd, "vfsdump") && nf >= 3) {   /* decision 0188: vfsdump GUESTPATH HOSTFILE (no spaces): write the bytes of a file the guest wrote on the virtual volume to a host file, print size and SHA-256 */
             uint16_t *w = ss_w_from_ascii(a1);
-            const uint8_t *d = NULL;
+            uint8_t *d = NULL;
             uint64_t n = 0;
-            int ok = ss_vfs_peek_file(w, &d, &n);
+            int ok = ss_vfs_path_read(w, 0, NULL, 0, &n);
             sha_t sh;
             char hex[65];
             FILE *of;
 
+            if (ok && n) {
+                d = malloc((size_t)n);
+                ok = d != NULL && ss_vfs_path_read(w, 0, d, (size_t)n, &n);
+            }
             free(w);
             if (ok) {
                 sha_init(&sh); sha_update(&sh, d, (size_t)n); sha_final(&sh, hex);
@@ -539,6 +543,7 @@ int g3_script_idle(uint64_t now, uint64_t next, uint64_t *adv) {
                 if (of) { if (n) fwrite(d, 1, (size_t)n, of); fclose(of); }
                 printf("g3-vfsdump: %s -> %s: %" PRIu64 " bytes sha256 %s%s\n", a1, a2, n, hex, of ? "" : " (HOST FILE NOT WRITTEN)");
             } else printf("g3-vfsdump: %s: not a file on the virtual volume\n", a1);
+            free(d);
             fflush(stdout);
             continue;
         }

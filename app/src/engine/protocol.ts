@@ -200,10 +200,8 @@ export type FromWorker =
   | { t: 'readback-error'; key: string; message: string }
   /** decision 0193: the engine is suspended in IFileOpenDialog::Show / IFileSaveDialog::Show and asks the person at the page */
   | { t: 'filedlg-request'; id: number; request: FileDlgRequest }
-  /** decision 0193: bytes of a large chosen file read into the engine's memory so far */
-  | { t: 'filedlg-progress'; id: number; done: number; total: number }
   /** decision 0193: a file the engine saved (a Save dialog target the person named) is complete on its virtual volume; `data` is a copy of its bytes (transferred) */
-  | { t: 'saved-file'; guestPath: string; name: string; size: number; data: ArrayBuffer }
+  | { t: 'saved-file'; guestPath: string; name: string; size: number; opfsPath: string }
   | { t: 'pong'; id: number }
   | {
       t: 'desk-dump';
