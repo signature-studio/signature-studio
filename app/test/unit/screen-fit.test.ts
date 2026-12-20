@@ -212,8 +212,7 @@ describe('the beacon block guestScreen (additive in version 3)', () => {
   it('the block the page writes is accepted; absent and null are accepted', () => {
     expect(problems(ok)).toEqual([]);
     expect(problems({ ...ok, roomWidth: null, roomHeight: null })).toEqual([]);
-    // the server still accepts the other values of the records stored earlier
-    expect(problems({ ...ok, dpi: 169, mode: 'fit-device', source: 'stored', follow: 'reload' })).toEqual([]);
+    expect(problems({ ...ok, dpi: 169 })).toEqual([]);
     expect(beaconProblems({ v: 3, sid: '0123456789ab' }).filter((p) => p.startsWith('guestScreen'))).toEqual([]);
     expect(problems(null)).toEqual([]);
   });
@@ -227,6 +226,19 @@ describe('the beacon block guestScreen (additive in version 3)', () => {
     expect(problems({ ...ok, dpr: 0 }).join()).toMatch(/guestScreen\.dpr/);
     expect(problems({ ...ok, reported: 'yes' }).join()).toMatch(/guestScreen\.reported/);
     expect(problems('x').join()).toMatch(/guestScreen: not an object/);
+  });
+  it('the values the page no longer writes are refused, each in its own field (one problem each)', () => {
+    for (const [field, value] of [
+      ['mode', 'fit-device'],
+      ['mode', 'fixed'],
+      ['mode', 'legacy'],
+      ['source', 'url'],
+      ['source', 'stored'],
+      ['follow', 'reload'],
+    ] as const)
+      expect(problems({ ...ok, [field]: value })).toEqual([
+        expect.stringMatching(new RegExp(`^guestScreen\\.${field}:`)),
+      ]);
   });
 });
 
@@ -267,7 +279,7 @@ describe('what the engine reports about its screen (ss_av_poll words 12 and 13, 
             roomWidth: null,
             roomHeight: null,
             dpr: 1,
-            follow: 'reload',
+            follow: 'live',
           },
         }).filter((p) => p.startsWith('guestScreen')),
       ).toEqual([]);

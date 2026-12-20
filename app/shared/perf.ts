@@ -143,7 +143,7 @@ export function perfLine(value: Record<string, unknown>, now: Date, remote: Remo
   return JSON.stringify({ t: now.toISOString(), remote, perf: value }) + '\n';
 }
 
-// ---- the shape of a version 2 beacon's new blocks (decision 0192) and of a version 3 beacon's `input` block (decision 0202) ----
+// ---- the shape of the blocks a version 3 beacon has: client, display and hz (decision 0192), input (decision 0202) ----
 // The server does NOT reject a beacon for these (a refusal would stop the page from sending anything: the log is better with an odd record than without one); the tests, the summary script and a reader of the log use this to find
 // a record whose numbers cannot be true. `PERF_RAF_BINS` = RAF_BIN_EDGES_MS.length + 1 (src/perf/display.ts).
 export const PERF_RAF_BINS = 10;
@@ -216,7 +216,7 @@ export const PERF_ASSET_HASH_MODES = ['subtle', 'js-stream'] as const;
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
 
-/** the reasons a beacon's `client`, `display` and `hz` blocks are not what the page writes (an empty list: they are). A version 1 beacon (no such blocks) has no problems of this kind. */
+/** the reasons a beacon is not what the page writes (an empty list: it is). Only version 3 is read: any other version is a problem. */
 export function beaconProblems(b: unknown): string[] {
   const out: string[] = [];
   if (!isObj(b)) return ['the beacon is not an object'];
@@ -294,10 +294,9 @@ export function beaconProblems(b: unknown): string[] {
     if (typeof v.freshTicks === 'number' && typeof v.ticks === 'number' && v.freshTicks > v.ticks)
       out.push(`${path}: more fresh ticks than ticks`);
   };
-  if (b.v === 1 && b.client === undefined && b.display === undefined && b.hz === undefined) return out;
-  num('v', b.v, 2, 3, true);
+  num('v', b.v, 3, 3, true);
   if (typeof b.sid !== 'string' || !/^[0-9a-f]{12}$/.test(b.sid)) out.push('sid: not 12 hex digits');
-  if (b.v === 3) inputBlock(b.input, num, out);
+  inputBlock(b.input, num, out);
   audioBlock(b.audio, num, str, out);
   const eng = b.engine;
   // decision 0209: optional `engine.softStops`: at most 10 {api, n, ret?}
@@ -391,8 +390,8 @@ export function beaconProblems(b: unknown): string[] {
     if (!isObj(d)) out.push('display: not an object or null');
     else {
       if (typeof d.rafSupported !== 'boolean') out.push('display.rafSupported: not a boolean');
-      // decision 0202: how the rAF was asked for; a record without `mode` is a continuous loop (decision 0192's)
-      if (d.mode !== undefined && d.mode !== 'burst' && d.mode !== 'continuous')
+      // decision 0202: how the rAF was asked for (a burst, or a loop all the time); the page always writes it
+      if (d.mode !== 'burst' && d.mode !== 'continuous')
         out.push(`display.mode: ${JSON.stringify(d.mode)} is not burst or continuous`);
       if (d.mode === 'burst') {
         if (!isObj(d.burst))
@@ -584,17 +583,14 @@ export function beaconProblems(b: unknown): string[] {
   if (b.warns !== undefined && !warnsValid(b.warns))
     out.push('warns: not a map of at most 20 API names to whole counts');
   assetsBlock(b.assets, num, out);
-  // decision 0212: optional; which display the page asked for and what the engine uses
+  // decision 0212: optional; which display the page asked for and what the engine uses: the values the page writes (mode fit, source default, follow live), nothing else
   const g = b.guestScreen;
   if (g !== null && g !== undefined) {
     if (!isObj(g)) out.push('guestScreen: not an object or null');
     else {
-      if (typeof g.mode !== 'string' || !['fit', 'fit-device', 'fixed', 'legacy'].includes(g.mode))
-        out.push(`guestScreen.mode: ${JSON.stringify(g.mode)} is not one of fit, fit-device, fixed, legacy`);
-      if (typeof g.source !== 'string' || !['url', 'stored', 'default'].includes(g.source))
-        out.push(`guestScreen.source: ${JSON.stringify(g.source)} is not one of url, stored, default`);
-      if (typeof g.follow !== 'string' || !['reload', 'live'].includes(g.follow))
-        out.push(`guestScreen.follow: ${JSON.stringify(g.follow)} is not reload or live`);
+      if (g.mode !== 'fit') out.push(`guestScreen.mode: ${JSON.stringify(g.mode)} is not fit`);
+      if (g.source !== 'default') out.push(`guestScreen.source: ${JSON.stringify(g.source)} is not default`);
+      if (g.follow !== 'live') out.push(`guestScreen.follow: ${JSON.stringify(g.follow)} is not live`);
       num('guestScreen.width', g.width, 1, 16384, true);
       num('guestScreen.height', g.height, 1, 16384, true);
       num('guestScreen.dpi', g.dpi, 96, 384, true, true);
