@@ -12,6 +12,8 @@
 #include "ss_open_url.h"
 #include "ss_win.h"
 #include "ss_input.h"
+#include "ss_gdc.h"
+#include "ss_locale.h"
 
 /* ---- user32!GetKeyNameTextW (wall ia2-W18) ----
  * Learn (winuser.h, "GetKeyNameTextW function"): lParam "the second parameter of the keyboard message": bits 16-23 the scan code, bit 24 "whether the key is an extended key, such as the right-hand ALT and CTRL
@@ -111,11 +113,14 @@ int ss_ia2_path_absent(const uint16_t *u, size_t n)
  * int f(HWND hWnd rcx, LPCWSTR lpText rdx, LPCWSTR lpCaption r8, UINT uType r9d). Learn (winuser.h, "MessageBox function"): "Displays a modal dialog box that contains a system icon, a set of buttons, and a brief
  * application-specific message"; uType: the buttons MB_OK 0x0, MB_OKCANCEL 0x1, MB_ABORTRETRYIGNORE 0x2, MB_YESNOCANCEL 0x3, MB_YESNO 0x4, MB_RETRYCANCEL 0x5, MB_CANCELTRYCONTINUE 0x6 (+ MB_HELP 0x4000 adds Help); the default
  * button MB_DEFBUTTON1 0x0, MB_DEFBUTTON2 0x100, MB_DEFBUTTON3 0x200, MB_DEFBUTTON4 0x300; the return value is the ID of the button the user chose: IDOK 1, IDCANCEL 2, IDABORT 3, IDRETRY 4, IDIGNORE 5, IDYES 6, IDNO 7, IDHELP 9,
- * IDTRYAGAIN 10, IDCONTINUE 11. The buttons of each type, in the order they are shown, are the ones the Remarks and the constant list give.
- * S-ia2-msgbox-default (a CHOICE WITHOUT A SOURCE for what the virtual machine does; alternatives: show the text on the page, or fix the answer to Cancel/No): NO WINDOW IS SHOWN and nobody chooses. The call answers at once with the ID of the DEFAULT button, as if the user pressed Enter, and writes one
- * line with the caller VA (the guest return address), the type, the caption and the text on stderr EVERY TIME (a failure the engine reports through a message box must not pass unseen). A message box that the user is meant to read and decide on is therefore decided by this rule: the engine goes on as if the default button had been chosen. The text, the caption and
- * the type are real (they are the engine's own); the choice is not. (The browser build needs a modal-dialog host to replace this.) MB_HELP's Help button is the 4th button; a default-button index beyond the buttons of the
- * type is the first button (the pages give no rule). The last error and the window handle are not touched or checked. */
+ * IDTRYAGAIN 10, IDCONTINUE 11. The buttons of each type, in the order they are shown, are the ones the Remarks and the constant list give. A default-button index beyond the buttons of the type is the first button (the pages give no rule).
+ * Learn (MessageBox, hWnd): the owner window is disabled while the box is shown and enabled again when it closes; a NULL hWnd is left as it is, and so is a window that is already disabled.
+ * Issue #2566 (S-msgbox-host; S-msgbox-look: CHOICES WITHOUT A SOURCE for the look, the page gives no layout): the box is a host window of ss_win.c (ss_win_host_create), owned by hWnd, with no guest window procedure and the caption as its window text (the window table lists it as the title). Its frame, caption,
+ * text (one line per "\n", not wrapped) and buttons are drawn with the GDI of ss_gdi.c. The box waits in the cooperative loop of ss_win_drag_next_msg / ss_win_drag_dispatch, so the audio and the other threads go on: a message of another
+ * window is dispatched as it is. The answer: a left click on a button (the press and the release on the same button, as a push button answers; a release elsewhere answers nothing), Enter = the default button, Escape = IDCANCEL, else IDNO, else IDOK (a type with none of the three ignores Escape). The box has the keyboard focus while it is shown, and the window that had it gets it back when the box closes. The Tab / Space focus and the MB_HELP button are not modelled (Issue #2518).
+ * An OS worker thread (ss_is_os_worker: an audio thread that ss_thread_spawn_os made a pthread) cannot make the box: the window table belongs to the owner thread, and ss_win_check_thread would stop the run there.
+ * So a guest's MessageBox stops by name, as every other window call of a second thread does (no answer is made without a box), and the engine's notice (ss_msgbox_notice) is written to stderr instead.
+ * The last error is not touched. */
 static void msg_ascii(char *out, size_t cap, uint64_t p)
 {
     size_t i = 0;
@@ -129,58 +134,377 @@ static void msg_ascii(char *out, size_t cap, uint64_t p)
     out[i] = 0;
 }
 
-/* the ANSI form (MessageBoxA, Issue #1512): one byte per character; a byte of 0x80 or above is shown as '?' like the other non-ASCII text */
-static void msg_ansi(char *out, size_t cap, uint64_t p)
+/* ---- the box (Issue #2566): see the comment of ss_imp_MessageBoxW ----
+ * The limits are CHOICES (the page gives none): a text is cut at MB_TEXT_MAX units, a caption at MB_CAP_MAX, and the lines after the MB_LINES_MAX-th are not drawn (no marker is shown). */
+#define MB_TEXT_MAX 1024u
+#define MB_CAP_MAX 256u
+#define MB_LINES_MAX 16u
+#define MB_W 420
+#define MB_CAP_H 24
+#define MB_LINE_H 18
+#define MB_BODY_TOP 12
+#define MB_BTN_W 84
+#define MB_BTN_H 26
+#define MB_BTN_GAP 8
+#define MB_PAD 12
+#define MB_CHAR_W 7
+#define MB_WM_PAINT 0x000Fu
+#define MB_WM_KEYDOWN 0x0100u
+#define MB_WM_SYSKEYDOWN 0x0104u  /* the same keys with Alt held (ss_input.c translate_key) */
+#define MB_WM_LBUTTONDOWN 0x0201u
+#define MB_WM_LBUTTONUP 0x0202u
+#define MB_VK_RETURN 0x0Du
+#define MB_VK_ESCAPE 0x1Bu
+#define MB_BRUSH_WHITE 0u     /* GetStockObject: WHITE_BRUSH */
+#define MB_BRUSH_LTGRAY 1u    /* LTGRAY_BRUSH */
+#define MB_BRUSH_BLACK 4u     /* BLACK_BRUSH */
+
+extern void ss_imp_GetDC(void) __attribute__((weak));
+extern void ss_imp_ReleaseDC(void) __attribute__((weak));
+extern void ss_imp_GetStockObject(void) __attribute__((weak));
+extern void ss_imp_FillRect(void) __attribute__((weak));
+extern void ss_imp_TextOutW(void) __attribute__((weak));
+
+/* the buttons of each type (MB_OK ... MB_CANCELTRYCONTINUE) in the order they are shown, and their count */
+static const uint8_t mb_btn[7][3] = { { 1, 0, 0 }, { 1, 2, 0 }, { 3, 4, 5 }, { 6, 7, 2 }, { 6, 7, 0 }, { 4, 2, 0 }, { 2, 10, 11 } };
+static const uint8_t mb_nbtn[7] = { 1, 2, 3, 3, 2, 2, 3 };
+
+typedef struct {
+    uint32_t kind, def, nlines, h;
+    uint32_t ls[MB_LINES_MAX], ln[MB_LINES_MAX];    /* line k is the units [ls[k], ls[k] + ln[k]) of the text */
+} mb_box;
+
+static const char *mb_label(uint32_t id)
+{
+    switch (id) {
+    case 1: return "OK";
+    case 2: return "Cancel";
+    case 3: return "Abort";
+    case 4: return "Retry";
+    case 5: return "Ignore";
+    case 6: return "Yes";
+    case 7: return "No";
+    case 10: return "Try Again";
+    default: return "Continue";
+    }
+}
+
+/* the answer of Escape: IDCANCEL, else IDNO, else IDOK; 0 when the type has none of the three */
+static uint32_t mb_escape_id(uint32_t kind)
+{
+    static const uint32_t want[3] = { 2, 7, 1 };
+    uint32_t k, n;
+
+    for (k = 0; k < 3; k++) {
+        for (n = 0; n < mb_nbtn[kind]; n++) if (mb_btn[kind][n] == want[k]) return want[k];
+    }
+    return 0;
+}
+
+static size_t wlen(const uint16_t *s)
+{
+    size_t n = 0;
+
+    while (s[n]) n++;
+    return n;
+}
+
+/* a button label (ASCII, mb_label) as UTF-16 units; at most cap units are written */
+static size_t mb_wide(uint16_t *out, size_t cap, const char *s)
 {
     size_t i = 0;
 
-    if (p == 0) { snprintf(out, cap, "(NULL)"); return; }
-    for (; i + 1 < cap; i++) {
-        uint8_t c = (uint8_t)ss_ld(p + i, 1);
+    for (; i < cap && s[i] != '\0'; i++) out[i] = (uint16_t)(unsigned char)s[i];
+    return i;
+}
+
+static void mb_layout(mb_box *b, uint32_t kind, uint32_t def, const uint16_t *text)
+{
+    size_t i = 0, start = 0;
+
+    b->kind = kind;
+    b->def = def;
+    b->nlines = 0;
+    for (;;) {
+        if (text[i] == '\n' || text[i] == 0) {
+            if (b->nlines < MB_LINES_MAX) {
+                b->ls[b->nlines] = (uint32_t)start;
+                b->ln[b->nlines] = (uint32_t)(i - start);
+                b->nlines++;
+            }
+            if (text[i] == 0) break;
+            start = i + 1;
+        }
+        i++;
+    }
+    b->h = MB_CAP_H + MB_BODY_TOP + b->nlines * MB_LINE_H + MB_PAD + MB_BTN_H + MB_PAD;
+}
+
+static int mb_button_x(uint32_t kind, uint32_t i)
+{
+    int n = mb_nbtn[kind];
+    int total = n * MB_BTN_W + (n - 1) * MB_BTN_GAP;
+
+    return (MB_W - total) / 2 + (int)i * (MB_BTN_W + MB_BTN_GAP);
+}
+
+static int mb_button_y(const mb_box *b)
+{
+    return (int)b->h - MB_PAD - MB_BTN_H;
+}
+
+/* the ID of the button under the client point (x, y), 0 when there is none */
+static uint32_t mb_hit(const mb_box *b, int x, int y)
+{
+    uint32_t i;
+
+    for (i = 0; i < mb_nbtn[b->kind]; i++) {
+        int bx = mb_button_x(b->kind, i), by = mb_button_y(b);
+
+        if (x >= bx && x < bx + MB_BTN_W && y >= by && y < by + MB_BTN_H) return mb_btn[b->kind][i];
+    }
+    return 0;
+}
+
+static void mb_fill(uint64_t dc, uint64_t hbr, int l, int t, int r, int bt)
+{
+    static uint8_t rc[16];
+    uint64_t prc = (uint64_t)(uintptr_t)rc;
+
+    ss_st(prc, 4, (uint32_t)l);
+    ss_st(prc + 4, 4, (uint32_t)t);
+    ss_st(prc + 8, 4, (uint32_t)r);
+    ss_st(prc + 12, 4, (uint32_t)bt);
+    R[1] = dc;
+    R[2] = prc;
+    R[8] = hbr;
+    ss_imp_FillRect();
+}
+
+static void mb_text(uint64_t dc, int x, int y, const uint16_t *s, size_t n)
+{
+    static uint64_t frame[8];
+    static uint16_t units[MB_TEXT_MAX + 1];
+    uint64_t sv4 = R[4];
+
+    memcpy(units, s, n * sizeof units[0]);
+    units[n] = 0;
+    memset(frame, 0, sizeof frame);
+    frame[5] = n;   /* the fifth argument of TextOutW (cchString) is on the guest stack, at R[4] + 0x28 */
+    R[4] = (uint64_t)(uintptr_t)frame;
+    R[1] = dc;
+    R[2] = (uint32_t)x;
+    R[8] = (uint32_t)y;
+    R[9] = (uint64_t)(uintptr_t)units;
+    ss_imp_TextOutW();
+    R[4] = sv4;
+}
+
+/* The paint of the box: the frame, the caption (in the caption bar), the lines of the text and the buttons, in this order. The registers of the caller are kept. No guest code runs in a paint, so the static
+ * buffers of mb_fill and mb_text are never in use twice at once. */
+static void mb_paint(const char *api, uint64_t host, const mb_box *b, const uint16_t *text, const uint16_t *cap)
+{
+    uint64_t sv[6] = { R[0], R[1], R[2], R[4], R[8], R[9] };
+    uint64_t dc, white, ltgray, black;
+    uint32_t i;
+
+    if (!ss_imp_GetDC || !ss_imp_ReleaseDC || !ss_imp_GetStockObject || !ss_imp_FillRect || !ss_imp_TextOutW) ss_stop(api, "no GDI is linked (ss_gdi.c): the message box cannot be drawn");
+    R[1] = host;
+    ss_imp_GetDC();
+    dc = R[0];
+    R[1] = MB_BRUSH_WHITE;
+    ss_imp_GetStockObject();
+    white = R[0];
+    R[1] = MB_BRUSH_LTGRAY;
+    ss_imp_GetStockObject();
+    ltgray = R[0];
+    R[1] = MB_BRUSH_BLACK;
+    ss_imp_GetStockObject();
+    black = R[0];
+    mb_fill(dc, black, 0, 0, MB_W, (int)b->h);
+    mb_fill(dc, white, 1, 1, MB_W - 1, (int)b->h - 1);
+    mb_fill(dc, ltgray, 1, 1, MB_W - 1, MB_CAP_H);
+    mb_text(dc, 8, 4, cap, wlen(cap));
+    for (i = 0; i < b->nlines; i++) mb_text(dc, 12, MB_CAP_H + MB_BODY_TOP + (int)i * MB_LINE_H, text + b->ls[i], b->ln[i]);
+    for (i = 0; i < mb_nbtn[b->kind]; i++) {
+        int bx = mb_button_x(b->kind, i), by = mb_button_y(b);
+        const char *lab = mb_label(mb_btn[b->kind][i]);
+        uint16_t u[24];
+        size_t n = mb_wide(u, sizeof u / sizeof u[0], lab);
+
+        mb_fill(dc, black, bx - 1, by - 1, bx + MB_BTN_W + 1, by + MB_BTN_H + 1);
+        mb_fill(dc, ltgray, bx, by, bx + MB_BTN_W, by + MB_BTN_H);
+        mb_text(dc, bx + (MB_BTN_W - (int)n * MB_CHAR_W) / 2, by + (MB_BTN_H - 14) / 2, u, n);
+    }
+    R[1] = host;
+    R[2] = dc;
+    ss_imp_ReleaseDC();
+    R[0] = sv[0];
+    R[1] = sv[1];
+    R[2] = sv[2];
+    R[4] = sv[3];
+    R[8] = sv[4];
+    R[9] = sv[5];
+}
+
+/* what a box's host window shows: the box, its text and its caption (the painter of ss_win_host_create gets it as its context). The window keeps the pointer for as long as it lives, so the view is a heap block of its own
+ * (message_box), and the text and the caption are copies: the guest's strings are not kept. */
+typedef struct { mb_box b; uint16_t text[MB_TEXT_MAX + 1], cap[MB_CAP_MAX + 1]; } mb_view;
+
+static void mb_paint_host(const char *api, uint64_t host, void *ctx)
+{
+    const mb_view *v = ctx;
+
+    mb_paint(api, host, &v->b, v->text, v->cap);
+}
+
+/* a window of the table that is not destroyed (ss_win_get finds a destroyed one too, with live 0) */
+static int mb_live(uint64_t h)
+{
+    ss_win_view v;
+
+    return ss_win_get(h, &v) && v.live;
+}
+
+/* The modal loop: the host window of the box is made, the box is activated and takes the keyboard focus (the focus it replaces is kept for the exit), the owner is disabled (when it is a window that is enabled), and
+ * the messages are retrieved cooperatively until a button is chosen. Messages of other windows go to ss_win_drag_dispatch as they are. A quit (WM_QUIT), or the loss of the host (a guest procedure that runs in the loop
+ * destroyed the owner, and the host with it), ends the box with the Escape answer (or the default button). A button is pressed by a WM_LBUTTONDOWN on it (pressed) and answered by the WM_LBUTTONUP on the same button only. On exit the owner is enabled, the host is destroyed and the focus goes back to the window that had it when it is still
+ * live. The state is local to the call: a box may be shown inside another (a message of the outer box's loop may run a guest window procedure that calls MessageBox). A WM_PAINT goes to ss_win_drag_dispatch, whichever window it is for:
+ * a host window is painted by its own box (mb_paint_host), so an outer box that has not been painted yet is painted by the nested loop too. */
+static uint32_t mb_run(const char *api, uint64_t owner, mb_view *view)
+{
+    const mb_box *b = &view->b;
+    ss_win_view ov;
+    uint64_t host, disabled = 0, prev;
+    uint32_t answer = mb_escape_id(b->kind), pressed = 0;
+    int done = 0;
+    int32_t x = (SS_GDC_HORZRES - MB_W) / 2, y = (SS_GDC_VERTRES - (int32_t)b->h) / 2;
+
+    if (answer == 0) answer = mb_btn[b->kind][b->def];
+    host = ss_win_host_create(api, owner, x, y, MB_W, (int32_t)b->h, mb_paint_host, view);
+    ss_win_host_set_text(host, view->cap);
+    ss_win_input_activate(api, host, 1u);
+    prev = ss_win_host_focus(api, host);
+    if (owner != 0 && ss_win_get(owner, &ov) && ov.live && !(ov.style & SS_WS_DISABLED)) disabled = owner;
+    if (disabled) ss_win_host_enable(disabled, 0);
+    while (!done && mb_live(host)) {
+        ss_win_drag_msg m;
+        uint32_t id = 0;
+
+        if (!ss_win_drag_next_msg(api, &m)) break;
+        if (m.hwnd != host || m.msg == MB_WM_PAINT) {
+            ss_win_drag_dispatch(api, &m);
+            continue;
+        }
+        if (m.msg == MB_WM_LBUTTONDOWN) {
+            pressed = mb_hit(b, (int16_t)(m.lp & 0xFFFFu), (int16_t)((m.lp >> 16) & 0xFFFFu));
+        } else if (m.msg == MB_WM_LBUTTONUP) {
+            uint32_t up = mb_hit(b, (int16_t)(m.lp & 0xFFFFu), (int16_t)((m.lp >> 16) & 0xFFFFu));
+
+            if (up != 0 && up == pressed) id = up;
+            pressed = 0;
+        } else if ((m.msg == MB_WM_KEYDOWN || m.msg == MB_WM_SYSKEYDOWN) && (m.wp & 0xFFFFu) == MB_VK_RETURN) {
+            id = mb_btn[b->kind][b->def];
+        } else if ((m.msg == MB_WM_KEYDOWN || m.msg == MB_WM_SYSKEYDOWN) && (m.wp & 0xFFFFu) == MB_VK_ESCAPE) {
+            id = mb_escape_id(b->kind);
+        }
+        if (id != 0) {
+            answer = id;
+            done = 1;
+        }
+    }
+    if (disabled && mb_live(disabled)) ss_win_host_enable(disabled, 1);
+    if (mb_live(host)) ss_win_host_destroy(host);
+    if (prev != 0) ss_win_host_focus(api, prev);
+    return answer;
+}
+
+static uint32_t message_box(const char *api, uint64_t owner, uint32_t type, const uint16_t *text, const uint16_t *cap)
+{
+    uint32_t kind = type & 0xFu, def = (type >> 8) & 3u, answer;
+    mb_view *view;
+
+    if (ss_is_os_worker) ss_stop(api, "called from an OS worker thread: a message box is a window of the owner thread, not supported");
+    if (kind > 6) ss_stop(api, "uType holds a button set that the page does not list");
+    if (def >= mb_nbtn[kind]) def = 0;
+    view = malloc(sizeof *view);
+    if (view == NULL) ss_stop(api, "out of memory");
+    memcpy(view->text, text, sizeof view->text);
+    memcpy(view->cap, cap, sizeof view->cap);
+    mb_layout(&view->b, kind, def, view->text);
+    answer = mb_run(api, owner, view);
+    free(view);
+    return answer;
+}
+
+/* a guest string of MessageBoxW (UTF-16 units, at most cap; NULL is the empty text) */
+static void wide_read(uint16_t *out, size_t cap, uint64_t p)
+{
+    size_t i = 0;
+
+    for (; p != 0 && i < cap; i++) {
+        uint16_t c = (uint16_t)ss_ld(p + 2u * i, 2);
+
         if (c == 0) break;
-        out[i] = c >= 0x20 && c < 0x7f ? (char)c : (c == '\n' ? '/' : '?');
+        out[i] = c;
     }
     out[i] = 0;
 }
 
-static uint32_t message_box(const char *api, uint32_t type, const char *text, const char *cap, uint64_t caller)
+/* a guest string of MessageBoxA: its ANSI bytes up to the NUL (at most cap of them), converted in CP_ACP as MultiByteToWideChar converts them (ss_acp_to_wide, ss_locale.c) */
+static void ansi_read(uint16_t *out, size_t cap, uint64_t p)
 {
-    static const uint8_t btn[7][4] = { { 1, 0, 0, 0 }, { 1, 2, 0, 0 }, { 3, 4, 5, 0 }, { 6, 7, 2, 0 }, { 6, 7, 0, 0 }, { 4, 2, 0, 0 }, { 2, 10, 11, 0 } };
-    static const uint8_t nbtn[7] = { 1, 2, 3, 3, 2, 2, 3 };
-    uint32_t kind = type & 0xFu, def = (type >> 8) & 3u;
-    uint32_t id;
+    uint8_t bytes[MB_TEXT_MAX];
+    size_t i = 0;
+    int64_t n;
 
-    if (kind > 6) ss_stop(api, "uType holds a button set that the page does not list");
-    if (def >= nbtn[kind]) def = 0;
-    id = btn[kind][def];
-    fprintf(stderr, "fle: %s NOT SHOWN, answered by the virtual machine with the default button (id %u; S-ia2-msgbox-default), type %#x, caller %#llx, caption \"%s\", text \"%s\"\n", api, (unsigned)id, (unsigned)type, (unsigned long long)caller, cap, text);
-    return id;
+    for (; p != 0 && i < cap; i++) {
+        uint8_t c = (uint8_t)ss_ld(p + i, 1);
+
+        if (c == 0) break;
+        bytes[i] = c;
+    }
+    n = ss_acp_to_wide(bytes, i, out);
+    out[n] = 0;
 }
 
 void ss_imp_MessageBoxW(void)
 {
-    char text[300], cap[120];
+    uint16_t text[MB_TEXT_MAX + 1], cap[MB_CAP_MAX + 1];
 
-    msg_ascii(text, sizeof text, R[2]);
-    msg_ascii(cap, sizeof cap, R[8]);
-    R[0] = message_box("MessageBoxW", (uint32_t)R[9], text, cap, ss_ld(R[4], 8));
+    wide_read(text, MB_TEXT_MAX, R[2]);
+    wide_read(cap, MB_CAP_MAX, R[8]);
+    R[0] = message_box("MessageBoxW", R[1], (uint32_t)R[9], text, cap);
 }
 
-/* Runtime diagnostic: the MessageBoxW stub only logs. Unlike the guest import,
- * this entry point can run in the scheduler without reading or modifying guest registers. */
+/* The engine's own OK-box notice (ADR-010): the ASCII text and the caption "Signature Studio", shown as MessageBoxW shows its box, with no owner. route_listed (ss_dsound.c) calls it from a guest import.
+ * A guest thread on the host thread shows the box there. On an OS worker thread (a listed device refused by pthread-worker.ts, so route_listed gets here too) the box cannot be made (see ss_imp_MessageBoxW),
+ * and a notice is not a reason to stop the run: the text goes to stderr. */
 void ss_msgbox_notice(const char *text)
 {
-    (void)message_box("MessageBoxW", 0, text, "Signature Studio", 0);
+    uint16_t u[MB_TEXT_MAX + 1], cap[MB_CAP_MAX + 1];
+    size_t n, c;
+
+    if (ss_is_os_worker) {
+        fprintf(stderr, "fle: notice not shown (an OS worker thread cannot make the owner's window): %s\n", text);
+        return;
+    }
+    n = mb_wide(u, MB_TEXT_MAX, text);
+    c = mb_wide(cap, MB_CAP_MAX, "Signature Studio");
+
+    u[n] = 0;
+    cap[c] = 0;
+    (void)message_box("MessageBoxW", 0, 0, u, cap);
 }
 
-/* user32!MessageBoxA (wall ia2-W28's ANSI form, Issue #1512: LAMEenc_x64.dll's beWriteInfoTag calls it): the same answer as MessageBoxW, with the text and the caption read as ANSI bytes. */
+/* user32!MessageBoxA (wall ia2-W28's ANSI form, Issue #1512: LAMEenc_x64.dll's beWriteInfoTag calls it): the same box as MessageBoxW, with the text and the caption read as ANSI bytes. */
 void ss_imp_MessageBoxA(void)
 {
-    char text[300], cap[120];
+    uint16_t text[MB_TEXT_MAX + 1], cap[MB_CAP_MAX + 1];
 
-    msg_ansi(text, sizeof text, R[2]);
-    msg_ansi(cap, sizeof cap, R[8]);
-    R[0] = message_box("MessageBoxA", (uint32_t)R[9], text, cap, ss_ld(R[4], 8));
+    ansi_read(text, MB_TEXT_MAX, R[2]);
+    ansi_read(cap, MB_CAP_MAX, R[8]);
+    R[0] = message_box("MessageBoxA", R[1], (uint32_t)R[9], text, cap);
 }
 
 /* ---- shell32!ShellExecuteW (wall ia2-W16 of decision 0171, met again by Help and Tools > Cloud items) ----
@@ -260,8 +584,8 @@ extern uint64_t ss_call_guest_args(uint64_t va, uint64_t rcx, uint64_t rdx, uint
                                     const uint64_t *extra, unsigned n_extra) __attribute__((weak));
 extern uint64_t ss_ole_dragdrop_target(uint64_t hwnd) __attribute__((weak));
 extern void ss_win_drag_capture(const char *api, int on) __attribute__((weak));
-extern int ss_win_drag_next_msg(const char *api, ss_win_drag_msg *out) __attribute__((weak));
-extern void ss_win_drag_dispatch(const char *api, const ss_win_drag_msg *m) __attribute__((weak));
+extern int ss_win_drag_next_msg(const char *api, ss_win_drag_msg *out);
+extern void ss_win_drag_dispatch(const char *api, const ss_win_drag_msg *m);
 extern uint64_t ss_win_input_hit(int32_t x, int32_t y) __attribute__((weak));
 extern int ss_win_input_view(uint64_t h, ss_win_iview *v) __attribute__((weak));
 extern void ss_win_pointer_get(int32_t *x, int32_t *y) __attribute__((weak));
@@ -421,7 +745,7 @@ void ss_imp_DoDragDrop(void)
         R[0] = SS_E_INVALIDARG_HR;
         return;
     }
-    if (in_drag || !ss_call_guest || !ss_call_guest_args || !ss_ole_dragdrop_target || !ss_win_drag_capture || !ss_win_drag_next_msg || !ss_win_drag_dispatch) {
+    if (in_drag || !ss_call_guest || !ss_call_guest_args || !ss_ole_dragdrop_target || !ss_win_drag_capture) {
         R[0] = SS_DRAGDROP_S_CANCEL;
         return;
     }

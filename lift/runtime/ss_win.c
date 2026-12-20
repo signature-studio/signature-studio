@@ -146,6 +146,8 @@ typedef struct {
     uint64_t hmenu;                             /* decision 0123: the menu handle set by SetMenu (0 = none; a handle other than NULL is not modelled: SetMenu stops) */
     uint32_t nprops;                            /* R7: the property list (SetPropW / GetPropW / RemovePropW) */
     struct wprop *props;
+    ss_win_host_paint_fn host_paint;            /* Issue #2566: the painter of a host window (ss_win_host_create); NULL for every other window */
+    void *host_ctx;
 } win;
 
 static win *tab;
@@ -498,12 +500,24 @@ static uint64_t call_wndproc_body(const char *api, uint64_t proc, uint64_t h, ui
     return r;
 }
 
+/* Issue #2566: defined below (live_index, host_window and host_send of the host windows), needed by call_wndproc */
+static int64_t live_index(uint64_t h);
+static int host_window(int64_t i);
+static uint64_t host_send(const char *api, int64_t i, uint32_t msg, uint64_t wp, uint64_t lp);
+
 static uint64_t call_wndproc(const char *api, uint64_t proc, uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp)
 {
     const char *sapi = wsite_api;
     uint64_t sproc = wsite_proc, r;
     uint32_t smsg = wsite_msg;
+    int64_t i;
 
+    /* Issue #2566: the one choke point of the messages to a window procedure (SendMessage, the sent queue of ss_thread.c, DispatchMessage, the drag loop, CallWindowProc). A host window has no guest procedure and its
+     * messages go to host_send from here, whichever caller sends them; any other window without a procedure answers 0 as before. */
+    if (proc == 0) {
+        i = live_index(h);
+        return i >= 0 && host_window(i) ? host_send(api, i, msg, wp, lp) : 0;
+    }
     wsite_api = api;
     wsite_proc = proc;
     wsite_msg = msg;
@@ -546,6 +560,7 @@ static uint32_t next_lid = 1;
 static int g2_seen;                            /* the first visible top-level window has appeared (G2) */
 static char g2_text[12000];
 static uint64_t handle_of(int64_t i) { return SS_WIN_HANDLE_BASE + (uint64_t)SS_WIN_HANDLE_STEP * ((uint64_t)i + 1u); }
+static void tab_reserve(const char *api);
 
 /* The window `i` is a top-level window of the desktop (no parent window; owned or not). A message-only window is not part of the z-order and is not enumerated (Learn Window Features). */
 static int is_toplevel(int64_t i) { return tab[i].parent < 0 && !tab[i].msgonly; }
@@ -1663,20 +1678,7 @@ void ss_imp_CreateWindowExW(void)
         return;
     }
     if (tab_n + 2 >= SS_WIN_REGION_SIZE / SS_WIN_HANDLE_STEP) ss_stop(api, "the window handle region is exhausted");
-    if (tab_n >= tab_cap) {
-        uint64_t nc = tab_cap ? tab_cap * 2 : 16;
-        win *n;
-
-        ss_spin_lock(&ss_win_tab_lock);
-        n = (win *)realloc(tab, nc * sizeof *tab);
-        if (!n) {
-            ss_spin_unlock(&ss_win_tab_lock);
-            ss_stop(api, "out of memory");
-        }
-        tab = n;
-        tab_cap = nc;
-        ss_spin_unlock(&ss_win_tab_lock);
-    }
+    tab_reserve(api);
     /* The position and size (Learn CreateWindowExW, X and nWidth): CW_USEDEFAULT is valid only for overlapped windows; for a pop-up or child window the position and the size are zero. For an overlapped window (neither
      * WS_POPUP nor WS_CHILD) the default is a CHOICE WITHOUT A SOURCE: the page says "the system selects the default position" and "a default width that extends from the initial x-coordinate to the right edge of the screen" and
      * "a default height that extends from the initial y-coordinate to the top of the icon area"; the virtual screen is 1920 x 1080 (decision 0053): x = y = 0, width = 1920, height = 1080. */
@@ -2666,6 +2668,50 @@ void ss_imp_TranslateMessage(void)
         return;
     }
     R[0] = 0;
+}
+
+/* Issue #2566: ValidateRect(h, NULL) (the registers of the caller are kept) */
+static void host_validate(uint64_t h)
+{
+    uint64_t sv[4] = { R[0], R[1], R[2], R[4] };
+
+    R[1] = h;
+    R[2] = 0;
+    ss_imp_ValidateRect();
+    R[0] = sv[0];
+    R[1] = sv[1];
+    R[2] = sv[2];
+    R[4] = sv[3];
+}
+
+/* Issue #2566: the WM_PAINT of a host window (ss_win_host_create) is painted by its painter and then validated, so it is not retrieved again. It is the same in every loop that retrieves it
+ * (the box's own loop, a nested box's loop, another modal loop, DispatchMessage): a loop that only validated it would leave the window unpainted. */
+static void host_paint(const char *api, int64_t i)
+{
+    uint64_t h = handle_of(i);
+
+    tab[i].host_paint(api, h, tab[i].host_ctx);
+    host_validate(h);
+}
+
+/* Issue #2566: a host window is a window of ss_win_host_create that has no guest window procedure (a window whose procedure is set later, SetWindowLongPtrW, is a guest window). */
+static int host_window(int64_t i)
+{
+    return tab[i].host_paint != NULL && tab[i].wndproc == 0;
+}
+
+/* Issue #2566: a message to a host window, called by call_wndproc (so SendMessage, the sent queue and DispatchMessage all reach it): its WM_PAINT is painted as above, and every other message gets the default processing of
+ * DefWindowProc for the input messages (ss_input_defproc): WM_NCHITTEST answers HTCLIENT inside the window, so a click on it reaches the box's loop as WM_LBUTTONUP with client coordinates. */
+static uint64_t host_send(const char *api, int64_t i, uint32_t msg, uint64_t wp, uint64_t lp)
+{
+    uint64_t res = 0;
+
+    if (msg == SS_WM_PAINT) {
+        host_paint(api, i);
+        return 0;
+    }
+    if (ss_input_defproc && ss_input_defproc(api, handle_of(i), msg, wp, lp, &res)) return res;
+    return 0;
 }
 
 /* user32!DispatchMessageW / DispatchMessageA: LRESULT f(const MSG *lpMsg rcx). Learn (one page for both): "dispatches a message to a window procedure"; the return value "specifies the value returned by the window procedure". A message with
@@ -8601,6 +8647,128 @@ void ss_win_drag_dispatch(const char *api, const ss_win_drag_msg *m)
     i = live_index(m->hwnd);
     if (i < 0 || tab[i].owner != ss_thread_current()) return;
     (void)call_wndproc(api, tab[i].wndproc, m->hwnd, m->msg, m->wp, m->lp);
+}
+
+static void tab_reserve(const char *api)
+{
+    if (tab_n >= tab_cap) {
+        uint64_t nc = tab_cap ? tab_cap * 2 : 16;
+        win *n;
+
+        ss_spin_lock(&ss_win_tab_lock);
+        n = (win *)realloc(tab, nc * sizeof *tab);
+        if (!n) {
+            ss_spin_unlock(&ss_win_tab_lock);
+            ss_stop(api, "out of memory");
+        }
+        tab = n;
+        tab_cap = nc;
+        ss_spin_unlock(&ss_win_tab_lock);
+    }
+}
+
+/* Issue #2566 (S-msgbox-host): the host window of a modal message box (ss_wall_ia2.c). A top-level pop-up with no guest window procedure (wndproc 0; its messages go to host_send), owned by `owner`
+ * when that is a live window of the table (the owner is the top-level window of it, as for CreateWindowExW). It is entered the way CreateWindowExW enters a window, but no class is looked up and no WM_NCCREATE, WM_CREATE or
+ * WM_SHOWWINDOW is sent: nothing of the guest runs in it. Its WM_PAINT is answered by `paint` (host_paint), whichever loop retrieves it. The window is topmost (WS_EX_TOPMOST): a box waits with no
+ * timeout, so it must not be left behind a topmost window of the guest where the user cannot answer it. */
+uint64_t ss_win_host_create(const char *api, uint64_t owner, int32_t x, int32_t y, int32_t cx, int32_t cy, ss_win_host_paint_fn paint, void *ctx)
+{
+    int64_t ow = owner != 0 ? live_index(owner) : -1;
+    uint64_t idx;
+
+    ss_win_check_thread(api);
+    if (tab_n + 2 >= SS_WIN_REGION_SIZE / SS_WIN_HANDLE_STEP) ss_stop(api, "the window handle region is exhausted");
+    tab_reserve(api);
+    ss_win_table_begin();
+    idx = tab_n++;
+    memset(&tab[idx], 0, sizeof tab[idx]);
+    tab[idx].lid = next_lid++;
+    tab[idx].parent = -1;
+    tab[idx].owner_win = ow >= 0 ? root_of(ow) : -1;
+    tab[idx].style = SS_WS_POPUP | SS_WS_VISIBLE;
+    tab[idx].exstyle = SS_WS_EX_TOPMOST;
+    tab[idx].enabled = 1;
+    tab[idx].px = x;
+    tab[idx].py = y;
+    tab[idx].pcx = cx;
+    tab[idx].pcy = cy;
+    tab[idx].rest_x = x;
+    tab[idx].rest_y = y;
+    tab[idx].rest_cx = cx;
+    tab[idx].rest_cy = cy;
+    tab[idx].live = 1;
+    tab[idx].visible = 1;
+    tab[idx].ever_shown = 1;
+    tab[idx].owner = ss_thread_current ? ss_thread_current() : 0u;
+    tab[idx].host_paint = paint;
+    tab[idx].host_ctx = ctx;
+    ss_win_table_end();
+    z_place((int64_t)idx, 0, -1);
+    upd_set_full((int64_t)idx);
+    note_visibility_changed();
+    return handle_of((int64_t)idx);
+}
+
+/* Issue #2566: EnableWindow of a window of the table, called by the box for its owner (the registers of the caller are kept). */
+void ss_win_host_enable(uint64_t h, int enable)
+{
+    uint64_t sv[4] = { R[0], R[1], R[2], R[4] };
+
+    R[1] = h;
+    R[2] = enable ? 1u : 0u;
+    ss_imp_EnableWindow();
+    R[0] = sv[0];
+    R[1] = sv[1];
+    R[2] = sv[2];
+    R[4] = sv[3];
+}
+
+/* Issue #2566: DestroyWindow of the box's host window (the registers of the caller are kept). */
+void ss_win_host_destroy(uint64_t h)
+{
+    uint64_t sv[3] = { R[0], R[1], R[4] };
+
+    R[1] = h;
+    ss_imp_DestroyWindow();
+    R[0] = sv[0];
+    R[1] = sv[1];
+    R[4] = sv[2];
+}
+
+/* Issue #2566: the window text of a host window (the box's caption: a message box's window text is its caption, and the window table lists it as the title). The text is copied as CreateWindowExW copies lpWindowName,
+ * at most SS_WIN_TEXT_CAP units; a host that is not live is left as it is. */
+void ss_win_host_set_text(uint64_t h, const uint16_t *s)
+{
+    int64_t i = live_index(h);
+    uint16_t n = 0;
+
+    if (i < 0) return;
+    while (n < SS_WIN_TEXT_CAP && s[n] != 0) n++;
+    ss_win_table_begin();
+    memcpy(tab[i].text, s, (size_t)n * 2u);
+    tab[i].text[n] = 0;
+    tab[i].text_len = n;
+    ss_win_table_end();
+}
+
+/* Issue #2566: the keyboard focus of a window of the table, given the way SetFocus gives it (the window is activated first, then it gets WM_KILLFOCUS / WM_SETFOCUS), for the box (ss_wall_ia2.c). A window that is not live,
+ * not of the calling thread or disabled does not get it, and the last error is not set (SetFocus sets it; a box must not change it). Returns the window that had the focus before, 0 when none. */
+uint64_t ss_win_host_focus(const char *api, uint64_t h)
+{
+    unsigned t = cur_thread();
+    int64_t i = live_index(h), r, prev;
+
+    inp_ensure();
+    prev = inp[t].focus;
+    if (i >= 0 && tab[i].owner == t && is_enabled_chain(i)) {
+        r = root_of(i);
+        if (inp[t].active != r && is_visible(r) && !(tab[r].exstyle & SS_WS_EX_NOACTIVATE)) do_activate(api, r, 1);
+        if (inp[t].focus != i) {
+            inp[t].focus = i;
+            send_focus_msgs(api, prev, i);
+        }
+    }
+    return (prev >= 0 && tab[prev].live) ? handle_of(prev) : 0;
 }
 
 uint64_t ss_win_input_capture_any(unsigned *thread)

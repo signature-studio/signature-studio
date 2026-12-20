@@ -547,4 +547,15 @@ void ss_win_drag_capture(const char *api, int on);
 int ss_win_drag_next_msg(const char *api, ss_win_drag_msg *out);
 void ss_win_drag_dispatch(const char *api, const ss_win_drag_msg *m);
 
+/* Issue #2566 (S-msgbox-host): the host window of a modal message box (ss_wall_ia2.c): a top-level pop-up with no guest window procedure, owned by `owner` (0 or not live = no owner). `paint` draws the window with `ctx`:
+ * it runs in whichever loop retrieves the window's WM_PAINT (the box's own loop, a nested box's loop, a guest's DispatchMessage), and the window is validated after it. ss_win_host_set_text: the window text (the caption,
+ * NUL-terminated UTF-16), which the window table lists as the title. ss_win_host_enable: EnableWindow of a window of the table; ss_win_host_destroy: DestroyWindow; ss_win_host_focus: the keyboard focus (SetFocus without
+ * the last error), returns the window that had it. See ss_win.c. */
+typedef void (*ss_win_host_paint_fn)(const char *api, uint64_t h, void *ctx);
+uint64_t ss_win_host_create(const char *api, uint64_t owner, int32_t x, int32_t y, int32_t cx, int32_t cy, ss_win_host_paint_fn paint, void *ctx);
+void ss_win_host_set_text(uint64_t h, const uint16_t *s);
+void ss_win_host_enable(uint64_t h, int enable);
+void ss_win_host_destroy(uint64_t h);
+uint64_t ss_win_host_focus(const char *api, uint64_t h);
+
 #endif

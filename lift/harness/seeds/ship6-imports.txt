@@ -151,7 +151,7 @@ user32.dll GetKeyNameTextW ss_imp_GetKeyNameTextW
 user32.dll ScrollWindowEx ss_imp_ScrollWindowEx
 # wall ia2-W24: dragging a pattern out of the playlist's pattern list (runtime/ss_wall_ia2.c: the drag is answered as cancelled, S-ia2-dragdrop-cancel)
 ole32.dll DoDragDrop ss_imp_DoDragDrop
-# wall ia2-W28: Tools > Riff machine shows a message box (runtime/ss_wall_ia2.c: no window is shown, the default button is answered, S-ia2-msgbox-default)
+# wall ia2-W28: Tools > Riff machine shows a message box (runtime/ss_wall_ia2.c: a modal host window of ss_win.c is shown and answered from its clicks and keys, S-msgbox-host, Issue #2566)
 user32.dll MessageBoxW ss_imp_MessageBoxW
 # wall ia2-W16 (decision 0171, met again): Help and Tools > Cloud items open a URL (runtime/ss_wall_ia2.c: nothing is started, SE_ERR_NOASSOC is answered, S-ia2-shellexecute-noassoc)
 shell32.dll ShellExecuteW ss_imp_ShellExecuteW
@@ -332,7 +332,7 @@ comctl32.dll ImageList_Read ss_imp_ImageList_Read
 comctl32.dll ImageList_Write ss_imp_ImageList_Write
 # Issue #1512 (LAMEenc_x64.dll, the MP3 encoder of Shared; lift/plugins/lameenc): beInitStream reads Debug / WriteLogFile of lame_enc.ini (runtime/ss_wall_ia2v.c: the file is not on the volume, nDefault answers, S-ia2-profile-int)
 kernel32.dll GetPrivateProfileIntA ss_imp_GetPrivateProfileIntA
-# Issue #1512 (LAMEenc_x64.dll): beWriteInfoTag shows a message box (runtime/ss_wall_ia2.c: the ANSI form of MessageBoxW, no window, the default button is answered, S-ia2-msgbox-default)
+# Issue #1512 (LAMEenc_x64.dll): beWriteInfoTag shows a message box (runtime/ss_wall_ia2.c: the ANSI form of MessageBoxW, the same modal host window as MessageBoxW, S-msgbox-host, Issue #2566)
 user32.dll MessageBoxA ss_imp_MessageBoxA
 # Issue #1554 step ② (the OpenGL and pixel-format bridge of the FLEX engines, runtime/ss_opengl.c): the initialisation calls of gdi32 (pixel format, SwapBuffers) and opengl32 (wgl context, glGetString, glGetError, glViewport, glClear, glClearColor)
 gdi32.dll ChoosePixelFormat ss_imp_ChoosePixelFormat
