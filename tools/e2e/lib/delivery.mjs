@@ -60,13 +60,98 @@ export async function seedBucket({ appDir, stateDir, objects, log }) {
   return { objects: objects.length, bytes };
 }
 
-async function pollUntil(fn, ms, what) {
+/** Strips ANSI escapes, control chars, and token-like secrets from a wrangler log tail. */
+export function sanitizeLogTail(raw = '', n = 4000) {
+  const s = String(raw ?? '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    // oxlint-disable-next-line no-control-regex
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    // oxlint-disable-next-line no-control-regex
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    // oxlint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+    .replace(/(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{10,}/g, '[REDACTED_TOKEN]')
+    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED_TOKEN]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]{16,}/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[REDACTED_TOKEN]')
+    .trimEnd();
+  return n > 0 && s.length > n ? s.slice(-n) : s;
+}
+
+/**
+ * Polls `probe(signal)` until it returns a truthy value or `timeoutMs` elapses,
+ * aborting immediately if `child` emits `exit` or `error` before readiness.
+ */
+export async function waitForWorkerReady({ child, probe, timeoutMs, pollMs = 300, what }) {
+  const formatExit = (code, sig) =>
+    sig
+      ? `wrangler dev exited before ready (signal ${sig}, exit code ${code ?? 'null'})`
+      : `wrangler dev exited before ready (exit code ${code})`;
+
+  if (child.exitCode !== null || child.signalCode !== null) {
+    throw new Error(formatExit(child.exitCode, child.signalCode));
+  }
+
+  const ac = new AbortController();
+  let earlyFailure = null;
+  let onEarlyReject = null;
+  const earlyExitPromise = new Promise((_, reject) => {
+    onEarlyReject = reject;
+  });
+  earlyExitPromise.catch(() => {});
+
+  const failEarly = (err) => {
+    if (earlyFailure) return;
+    earlyFailure = err;
+    ac.abort(err);
+    onEarlyReject?.(err);
+  };
+  const onExit = (code, sig) => failEarly(new Error(formatExit(code, sig)));
+  const onError = (err) => failEarly(new Error(`wrangler dev failed to start: ${err?.message ?? err}`));
+
+  child.once('exit', onExit);
+  child.once('error', onError);
+
+  const sleepOrAbort = (ms) =>
+    new Promise((resolve, reject) => {
+      if (earlyFailure) {
+        reject(earlyFailure);
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(earlyFailure ?? new Error('wrangler dev aborted'));
+      };
+      const timer = setTimeout(() => {
+        ac.signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      ac.signal.addEventListener('abort', onAbort, { once: true });
+    });
+
   const t0 = Date.now();
-  for (;;) {
-    const v = await fn().catch(() => null);
-    if (v) return v;
-    if (Date.now() - t0 >= ms) throw new Error(`timeout ${ms} ms: ${what}`);
-    await new Promise((r) => setTimeout(r, 300));
+  try {
+    for (;;) {
+      if (earlyFailure) throw earlyFailure;
+      let v = null;
+      try {
+        const probePromise = Promise.resolve().then(() => probe(ac.signal));
+        probePromise.catch(() => {});
+        v = await Promise.race([probePromise, earlyExitPromise]);
+      } catch {
+        if (earlyFailure) throw earlyFailure;
+        v = null;
+      }
+      if (earlyFailure) throw earlyFailure;
+      if (v) return v;
+      const remaining = timeoutMs - (Date.now() - t0);
+      if (remaining <= 0) throw new Error(`timeout ${timeoutMs} ms: ${what}`);
+      await sleepOrAbort(Math.min(pollMs, remaining));
+    }
+  } finally {
+    child.off('exit', onExit);
+    child.off('error', onError);
   }
 }
 
@@ -120,20 +205,25 @@ export async function startDelivery({ appDir, workDir, objects, log }) {
     '--var', `ACCESS_TEAM_DOMAIN:${access.team}`, '--var', `ACCESS_AUD:${access.aud}`, '--var', `ACCESS_CERTS_URL:${jwks.url}`,
   ];
   const child = spawn(process.execPath, args, { cwd: appDir, env: cleanEnv(), stdio: ['ignore', out, out], detached: true });
-  let exited = null;
-  child.on('exit', (code, sig) => { exited = { code, sig }; });
   const origin = `http://127.0.0.1:${port}`;
-  const probe = async () => {
-    if (exited) throw new Error(`wrangler dev exited: ${JSON.stringify(exited)}`);
-    const r = await fetch(`${origin}/`, { headers: { 'Cf-Access-Jwt-Assertion': access.token() }, signal: AbortSignal.timeout(3000) });
+  const probe = async (signal) => {
+    const r = await fetch(`${origin}/`, {
+      headers: { 'Cf-Access-Jwt-Assertion': access.token() },
+      signal: AbortSignal.any([AbortSignal.timeout(3000), signal]),
+    });
     await r.body?.cancel();
     return r.status === 200 ? r : null;
   };
   try {
-    await pollUntil(probe, 180000, 'the Worker answers 200 under wrangler dev --local');
+    await waitForWorkerReady({
+      child,
+      probe,
+      timeoutMs: 180000,
+      what: 'the Worker answers 200 under wrangler dev --local',
+    });
   } catch (e) {
     await stopChild(child, jwks, out);
-    throw new Error(`${e.message}\n--- wrangler log (tail) ---\n${tail(logFile)}`);
+    throw new Error(formatDeliveryFailure(e, logFile));
   }
   const proxy = await startAccessProxy(port, () => access.token());
   const pageOrigin = `http://127.0.0.1:${proxy.port}`;
@@ -169,15 +259,36 @@ export async function inProcessDelivery() {
   return live;
 }
 
+export function readSanitizedLogTail(file, n = 4000) {
+  try {
+    return sanitizeLogTail(fs.readFileSync(file, 'utf8'), n);
+  } catch {
+    return '';
+  }
+}
+
+export function formatDeliveryFailure(err, logFile, maxChars = 4000) {
+  const msg = err instanceof Error ? err.message : String(err);
+  const logTail = logFile ? readSanitizedLogTail(logFile, maxChars) : '';
+  return logTail ? `${msg}\n--- wrangler log (tail) ---\n${logTail}` : msg;
+}
+
 function tail(file, n = 4000) {
-  try { const s = fs.readFileSync(file, 'utf8'); return s.slice(-n); } catch { return ''; }
+  return readSanitizedLogTail(file, n);
 }
 
 async function stopChild(child, jwks, fd) {
-  if (child.exitCode === null && child.signalCode === null) {
+  if (child.pid && child.exitCode === null && child.signalCode === null) {
     const exited = new Promise((r) => child.once('exit', r));
     try { process.kill(-child.pid, 'SIGTERM'); } catch { /* gone */ }
-    await Promise.race([exited, new Promise((r) => setTimeout(r, 8000))]);
+    let timer;
+    await Promise.race([
+      exited,
+      new Promise((r) => {
+        timer = setTimeout(r, 8000);
+      }),
+    ]);
+    clearTimeout(timer);
     try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ }
   }
   await jwks.close().catch(() => {});
