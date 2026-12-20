@@ -12,7 +12,6 @@ import {
   loadPack,
   loadWasm,
   LoadError,
-  type LazyLoadOptions,
   type LoadedPack,
   type Progress,
   type StoredFile,
@@ -116,6 +115,7 @@ import {
 } from './bundle/assets-report.ts';
 import type { AssetRef, LazyRef } from './bundle/manifest.ts';
 import { downloadLazy, downloadOneLazy, type LazyDownload, type LazyResult } from './bundle/lazy.ts';
+import { startEngineWithLazy } from './bundle/lazy-start.ts';
 import {
   LAZY_FAILED,
   LAZY_READY,
@@ -573,7 +573,7 @@ let lazyDocStates: Int32Array | null = null;
 // the byte server's Worker (Issue #1815): kept referenced for the life of the page
 let lazyByteWorker: Worker | null = null;
 let lazyFetchOne: ((path: string) => Promise<LazyResult> | null) | null = null;
-let pendingLazyStart: (() => void) | null = null;
+let pendingFirstIdle: (() => void) | null = null;
 // the requests the page makes of the byte server (Issue #2160: a hand-over of memory bytes, a read of a file that has no stored copy); each is answered by its id
 const lazyByteReplies = new Map<number, (r: LazyByteReply) => void>();
 let lazyByteSeq = 0;
@@ -598,9 +598,9 @@ function releaseEngineResources(): void {
   for (const [id, resolve] of lazyByteReplies) resolve({ type: 'read-failed', id });
   lazyByteReplies.clear();
 }
-function startPendingLazy(): void {
-  const fn = pendingLazyStart;
-  pendingLazyStart = null;
+function runPendingFirstIdle(): void {
+  const fn = pendingFirstIdle;
+  pendingFirstIdle = null;
   fn?.();
 }
 async function lazyResource(path: string): Promise<Uint8Array | null> {
@@ -1340,7 +1340,7 @@ const client = new EngineClient({
       if (m.caps.input && document.activeElement === document.body) $('desktop').focus({ preventScroll: true });
       displayMonitor.markIdle(); // the "since the first idle" windows of the screen meter start here, before the beacon that reports them
       beacons.firstIdle(); // after the state is "engine-idle": the beacon carries it
-      startPendingLazy(); // begin background lazy downloads and OPFS cleanup only after boot reaches first idle
+      runPendingFirstIdle(); // the OPFS clean-up and its asset report wait for the first idle; the lazy downloads began at the engine's start (Issue #2501)
       if (app.screen.asked) followRoom(measureRoom()); // decision 0212: the room may have changed while the engine started
       // the guest may not have taken its rate yet: a re-check once idle settles can still put the screen's rate in (until the guest takes it, Issue #1848)
       scheduleHzRecheck(150);
@@ -1613,25 +1613,8 @@ async function finishAssets(
   for (const line of assetLines(r)) addLog('info', `asset: ${line}`);
 }
 
-// Issue #1314 (PROVISIONAL): the lazy files (manifest.lazy) are downloaded after first idle in the manifest's order; any file read earlier (e.g. non-English language files during boot or immediate plugin loads) is fetched on demand via lazy-need and deduplicated in `inFlight`.
-function startLazy(
-  items: readonly LazyDownload[],
-  opts: LazyLoadOptions,
-  store: AssetStore,
-  recorder: AssetsRecorder,
-  keep: AssetRef[],
-  onResult: (r: LazyResult) => void,
-  inFlight: Map<string, Promise<LazyResult>>,
-): void {
-  if (items.length === 0) return;
-  stamp('lazy_start');
-  void downloadLazy(items, opts, onResult, inFlight).then(async () => {
-    stamp('lazy_done');
-    await finishAssets(store, recorder, keep, false);
-  });
-}
-
-// Issue #1314: the lazy downloads that start after the engine has started: one feed per file (its state word), the download of a file the engine reads first (on demand), and the start after first idle.
+// Issue #1314: one feed per lazy file and on-demand downloads for engine reads.
+// Issue #2501: the background downloads begin with the engine's start; the OPFS clean-up stays at first idle, and runs again after the queue.
 // Kept outside boot(): the closures it makes live as long as the page does and must not hold boot's locals (the compiled engine module).
 function wireLazyDownloads(
   refs: readonly LazyRef[],
@@ -1639,7 +1622,7 @@ function wireLazyDownloads(
   store: AssetStore,
   recorder: AssetsRecorder,
   keep: AssetRef[],
-): void {
+): (startEngine: () => void) => void {
   const lazyItems: LazyDownload[] = refs.map((ref, i) => ({ ref, feed: new LazyFileFeed(shared, i) }));
   const lazyItemByPath = new Map<string, LazyDownload>(lazyItems.map((it) => [it.ref.path, it]));
   const lazyInFlight = new Map<string, Promise<LazyResult>>();
@@ -1699,9 +1682,21 @@ function wireLazyDownloads(
     });
     return p;
   };
-  pendingLazyStart = () => {
-    void finishAssets(store, recorder, keep);
-    startLazy(lazyItems, opts, store, recorder, keep, onLazyResult, lazyInFlight);
+  return (startEngine) => {
+    let markFirstIdle!: () => void;
+    const firstIdle = new Promise<void>((resolve) => {
+      markFirstIdle = () => resolve();
+    });
+    pendingFirstIdle = () => {
+      markFirstIdle();
+      void finishAssets(store, recorder, keep);
+    };
+    void startEngineWithLazy(startEngine, firstIdle, lazyItems, async (items, waitForTurn) => {
+      stamp('lazy_start');
+      await downloadLazy(items, opts, onLazyResult, lazyInFlight, waitForTurn);
+      stamp('lazy_done');
+      await finishAssets(store, recorder, keep, false);
+    });
   };
 }
 
@@ -1849,8 +1844,8 @@ async function boot(): Promise<void> {
     clock.startedAt = nowAbs();
     perfRecorder.start(clock.startedAt);
     if (apiTraceWanted) client.windowApiTrace(true); // #1347: on before the engine's first instruction, so the start-up's DPI answers are traced
-    wireLazyDownloads(lazyRefs, lazyShared, store, recorder, keep);
-    client.start();
+    const startEngineWithDownloads = wireLazyDownloads(lazyRefs, lazyShared, store, recorder, keep);
+    startEngineWithDownloads(() => client.start()); // Issue #2501 (L-035): the background downloads begin with the engine's start, before its first idle
     installHzTracking();
   } catch (e) {
     releaseEngineResources(); // the start failed: nothing of the engine's runs on (no exit is told for a start that did not begin)
