@@ -8365,6 +8365,34 @@ int ss_win_input_view(uint64_t h, ss_win_iview *v)
     return 1;
 }
 
+enum ss_f12_scope ss_win_input_f12_scope(uint64_t target, uint64_t *main, unsigned *shown)
+{
+    int64_t i = live_index(target), root;
+
+    if (i < 0 || !is_enabled_chain(i) || !is_visible(i)) return SS_F12_OTHER;
+    root = root_of(i);
+    if (atom_named(tab[root].atom, "TPlugListForm")) return SS_F12_PLUGIN_LIST;
+    if (tab[root].detached) root = tab[root].owner_win;
+    if (root < 0 || !tab[root].live || tab[root].owner != tab[i].owner || !tab[root].enabled ||
+        !atom_named(tab[root].atom, "TFruityLoopsMainForm")) return SS_F12_OTHER;
+
+    *main = handle_of(root);
+    *shown = 0;
+    for (uint64_t k = 0; k < tab_n; k++) {
+        if (!tab[k].live || tab[k].iconic || tab[k].owner != tab[root].owner || !is_visible((int64_t)k)) continue;
+        if (tab[k].parent >= 0 ? root_of((int64_t)k) != root : tab[k].owner_win != root) continue;
+        if (atom_named(tab[k].atom, "TStepSeqForm")) *shown |= SS_F12_RACK;
+        else if (atom_named(tab[k].atom, "TFXForm")) *shown |= SS_F12_MIXER;
+        else if (atom_named(tab[k].atom, "TEventEditForm")) {
+            /* The Piano roll shares the Playlist's class but not its caption. */
+            static const uint16_t piano_roll[] = {'P','i','a','n','o',' ','r','o','l','l'};
+            if (tab[k].text_len < sizeof piano_roll / sizeof piano_roll[0] ||
+                memcmp(tab[k].text, piano_roll, sizeof piano_roll) != 0) *shown |= SS_F12_PLAYLIST;
+        }
+    }
+    return SS_F12_WORKSPACE;
+}
+
 uint64_t ss_win_input_send(const char *api, uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp)
 {
     int64_t i = live_index(h);

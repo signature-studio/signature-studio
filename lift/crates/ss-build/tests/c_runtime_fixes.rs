@@ -2415,6 +2415,7 @@ unsigned ss_win_input_remaximize(int32_t dw, int32_t dh) { (void)dw; (void)dh; r
 uint64_t ss_win_input_capture_any(unsigned *thread) { (void)thread; return 0; }
 uint64_t ss_win_input_active(void) { return 0; }
 uint64_t ss_win_input_key_target(unsigned *thread) { (void)thread; return 0; }
+enum ss_f12_scope ss_win_input_f12_scope(uint64_t target, uint64_t *main, unsigned *shown) { (void)target; (void)main; (void)shown; return SS_F12_OTHER; }
 void ss_win_input_activate(const char *api, uint64_t hwnd, uint64_t how) { (void)api; (void)hwnd; (void)how; }
 unsigned ss_win_input_toplevels(uint64_t *handles, unsigned max) { (void)handles; (void)max; return 0; }
 int ss_win_input_call_hooks(int id, unsigned thread, int ncode, uint64_t wp, uint64_t lp, const void *blob, unsigned len, uint64_t *result) { (void)id; (void)thread; (void)ncode; (void)wp; (void)lp; (void)blob; (void)len; (void)result; return 0; }
@@ -5143,6 +5144,7 @@ int ss_win_input_view(uint64_t hwnd, ss_win_iview *v)
 
 static int g_no_focus;
 uint64_t ss_win_input_key_target(unsigned *thread) { *thread = 0; return g_no_focus ? 0 : WIN_H; }
+enum ss_f12_scope ss_win_input_f12_scope(uint64_t target, uint64_t *main, unsigned *shown) { (void)target; (void)main; (void)shown; return SS_F12_OTHER; }
 uint64_t ss_win_input_capture_any(unsigned *thread) { (void)thread; return 0; }
 uint64_t ss_win_input_hit(int32_t x, int32_t y) { (void)x; (void)y; return 0; }
 unsigned ss_win_input_hit_list(int32_t x, int32_t y, uint64_t *out, unsigned max) { (void)x; (void)y; (void)out; (void)max; return 0; }

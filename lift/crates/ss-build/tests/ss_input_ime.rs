@@ -1,4 +1,3 @@
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -19,9 +18,18 @@ impl Drop for TempFiles {
 /// DefWindowProcW answers the composition messages with 0.
 #[test]
 fn ime_composition_reaches_the_focus_window_and_ime_keys_wait_for_it() {
+    run_input_harness("ime", &[]);
+}
+
+#[test]
+fn f12_dismisses_the_list_and_restores_only_the_hidden_workspace_panels() {
+    run_input_harness("f12", &["f12"]);
+}
+
+fn run_input_harness(name: &str, args: &[&str]) {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
     let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ss_input_ime_harness.c");
-    let bin_path = env::temp_dir().join(format!("ss_input_ime_{}.bin", std::process::id()));
+    let bin_path = runtime_dir.join(format!(".tmp-ss-input-{name}-{}.bin", std::process::id()));
     let _cleanup = TempFiles(vec![bin_path.clone()]);
 
     let compile = Command::new("cc")
@@ -52,7 +60,10 @@ fn ime_composition_reaches_the_focus_window_and_ime_keys_wait_for_it() {
         String::from_utf8_lossy(&compile.stderr),
     );
 
-    let run = Command::new(&bin_path).output().expect("run the ss_input IME harness");
+    let run = Command::new(&bin_path)
+        .args(args)
+        .output()
+        .expect("run the ss_input harness");
     assert!(
         run.status.success(),
         "ss_input IME harness failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
