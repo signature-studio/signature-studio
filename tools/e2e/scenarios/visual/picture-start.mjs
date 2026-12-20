@@ -1,6 +1,6 @@
 // visual/picture-start: at the start, the whole picture is the golden of the start (start.tsv).
-// Known (Issue #1533 run, 2026-11-27): 5.86 % of the cells differ, all in the Browser panel's column (x 0-240: the web view, as window-tedgebrowser-golden).
-// new: a measured value that does not fit the judge (the README's rule for new); the cause is not checked.
+// The Browser panel's column (x 0-240) is the desk colour #05070a, not pure black: the area of a WebView2 controller takes SS_DESK_BACKGROUND until the page covers it (Issue #1483, L-080).
+// The golden of that column was recorded before #1483 (pure black), so start.tsv and start.cells.tsv were refreshed for it; the 15 cells above the tolerance were all in this column.
 import { defineScenario } from '../../lib/scenario.mjs';
 import { pictureStart } from '../../lib/visual.mjs';
 
@@ -8,6 +8,6 @@ export default defineScenario({
   id: 'visual/picture-start',
   covers: ['visual/picture/start'],
   displays: ['4k-dpr1'],
-  expectFail: 'new',
+  expectFail: null,
   run: (ctx) => pictureStart(ctx),
 });
