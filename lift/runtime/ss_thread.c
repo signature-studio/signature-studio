@@ -1706,7 +1706,12 @@ void ss_spin_slice(void)
 #define SS_MUTEX_HOLDERS    128u
 #define SS_MUTEX_WAIT_LIMIT 100000u   /* Sleep(1) rounds (100 virtual seconds) before a wait is a deadlock */
 int __real_pthread_mutex_unlock(pthread_mutex_t *m);
-static struct { const pthread_mutex_t *m; unsigned thread; int is_os; } mutex_held[SS_MUTEX_HOLDERS];
+static struct {
+    const pthread_mutex_t *m;
+    unsigned thread;
+    int is_os;
+    uint64_t acquire_ra;
+} mutex_held[SS_MUTEX_HOLDERS];
 static uint32_t mutex_tbl_lock;
 static uint32_t mutex_wake_seq;
 static uint32_t mutex_waiters;
@@ -1719,11 +1724,29 @@ static int mutex_find_locked(const pthread_mutex_t *m)
     return -1;
 }
 
+/* Diagnostics must not fault on an unavailable stack word (e.g. a host call before guest entry). */
+static uint64_t mutex_stack_word(uint64_t addr)
+{
+    if (addr < 0x10000u) return 0;
+    if (ss_guest_readable) {
+        if (addr > UINT32_MAX || !ss_guest_readable(addr)) return 0;
+    } else {
+        const uint8_t *teb = ss_teb_cur ? ss_teb_cur : ss_teb;
+        uint64_t limit, base;
+
+        memcpy(&limit, teb + SS_TEB_STACKLIMIT, sizeof limit);
+        memcpy(&base, teb + SS_TEB_STACKBASE, sizeof base);
+        if (!limit || addr < limit || addr > base || base - addr < 8u) return 0;
+    }
+    return ss_ld(addr, 8);
+}
+
 static void mutex_put_locked(const pthread_mutex_t *m, unsigned tid, int is_os)
 {
     unsigned k;
     for (k = 0; k < SS_MUTEX_HOLDERS; k++)
         if (!mutex_held[k].m) {
+            mutex_held[k].acquire_ra = mutex_stack_word(R[4]);
             mutex_held[k].m = m;
             mutex_held[k].thread = tid;
             mutex_held[k].is_os = is_os;
@@ -1733,18 +1756,30 @@ static void mutex_put_locked(const pthread_mutex_t *m, unsigned tid, int is_os)
     ss_stop("pthread_mutex_lock", "more mutexes held at once than the table keeps");
 }
 
-/* Issue #1541: the libc mutexes the current guest thread holds, and the words at its guest stack pointer (the return addresses of the frames that hold them). A log line only. */
+/* Issue #1541: the current guest stack and the return address recorded when each currently held libc mutex was acquired. */
 void ss_thread_log_locks(const char *what)
 {
+    struct { uintptr_t addr; uint64_t acquire_ra; } locks[SS_MUTEX_HOLDERS];
+    uint64_t rsp = R[4];
     unsigned k, held = 0, j;
 
     ss_spin_lock(&mutex_tbl_lock);
-    for (k = 0; k < SS_MUTEX_HOLDERS; k++)
-        if (mutex_held[k].m && mutex_held[k].thread == cur && mutex_held[k].is_os == ss_is_os_worker) held++;
+    for (k = 0; k < SS_MUTEX_HOLDERS; k++) {
+        if (mutex_held[k].m && mutex_held[k].thread == cur && mutex_held[k].is_os == ss_is_os_worker) {
+            locks[held].addr = (uintptr_t)mutex_held[k].m;
+            locks[held++].acquire_ra = mutex_held[k].acquire_ra;
+        }
+    }
     ss_spin_unlock(&mutex_tbl_lock);
     fprintf(stderr, "fle: %s: thread %u holds %u libc mutex(es); guest stack at rsp:", what, cur, held);
-    for (j = 0; j < 24; j++) fprintf(stderr, " %llx", (unsigned long long)ss_ld(R[4] + 8u * j, 8));
+    for (j = 0; j < 24; j++) {
+        uint64_t offset = 8u * j;
+        fprintf(stderr, " %llx", (unsigned long long)(rsp <= UINT64_MAX - offset ? mutex_stack_word(rsp + offset) : 0));
+    }
     fprintf(stderr, "\n");
+    for (j = 0; j < held; j++)
+        fprintf(stderr, "fle: %s: thread %u holds libc mutex 0x%llx; acquisition return address 0x%llx\n",
+                what, cur, (unsigned long long)locks[j].addr, (unsigned long long)locks[j].acquire_ra);
 }
 
 int __wrap_pthread_mutex_lock(pthread_mutex_t *m)
