@@ -26,7 +26,7 @@ States: `Backlog`, `Ready`, `Running`, `InReview`, `Done`, `Halted` (Project #3 
 | `Backlog`/`Halted` | `operator.reset` (Project→`Ready`) | trusted op, Task, trusted author, unblocked, no PR | `Ready`→`Running` | reset cycle counters & `halted_reason` |
 | `Halted` | `blocker.closed` | unblocked, no live `needs-owner` | `Ready`→`Running` (`InReview` if MQ PR) | reset counters (keep `attemptCount`, `slow_used`) |
 | `Ready` | `dispatch.launch` | kill switch off | `Running` | `attempt_count++`, 130m lease; MQ guard→`pr.enqueued` |
-| `Running` | `worker.pr_opened` / `pr.enqueued` | current attempt/fresh SHA (`pr.enqueued`: non-`Done`/`Halted`) | `InReview` | record PR/SHA, clear lease & infra streak |
+| `Running` | `worker.pr_opened` / `pr.enqueued` | current attempt/fresh SHA (`pr.enqueued`: trusted Task, non-`Done`/`Halted`) | `InReview` | record PR/SHA, clear lease & infra streak |
 | `Running`/`InReview` | `worker.failed` `stage=infra` | current attempt | `Ready`→`Running` / `Halted` | non-substantive; 60s backoff; 8x same→`infra_loop` |
 | `Running`/`InReview` | `worker.failed` `agent\|judge\|diff-review\|open-pr` | current attempt (MQ `open-pr`→`InReview`) | `Running`/slow/`Halted` | §3 |
 | `Running` | `cron.lease_expired` | > 180m since launch, kill switch off | `Ready`→`Running` | `substantive_failures++` |

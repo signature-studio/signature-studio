@@ -1452,7 +1452,7 @@ describe('FSM state-machine.ts', () => {
     assert.equal(enq2.next.state, 'InReview');
     assert.equal(enq2.effects.length, 0);
 
-    // Done and Halted ignore pr.enqueued
+    // Done, Halted, unknown (unseeded -> authorTrusted=false), untrusted, and non-Task ignore pr.enqueued (L-111)
     const doneRec = { ...enq1.next, state: 'Done' };
     assert.equal(
       transition(doneRec, 2252, { type: 'pr.enqueued', prNumber: 2297, headSha: sha }, T0 + 2500).next.state,
@@ -1463,6 +1463,49 @@ describe('FSM state-machine.ts', () => {
       transition(haltedRec, 2252, { type: 'pr.enqueued', prNumber: 2297, headSha: sha }, T0 + 2600).next.state,
       'Halted',
     );
+    const unknownEnq = transition(null, 2299, { type: 'pr.enqueued', prNumber: 2297, headSha: sha }, T0 + 2700);
+    assert.equal(unknownEnq.next.state, 'Backlog');
+    assert.equal(unknownEnq.next.authorTrusted, false);
+    assert.equal(unknownEnq.effects.length, 0);
+    const untrustedRec = createInitialIssueRecord(2298, { isTask: true, authorTrusted: false }, T0);
+    const untrustedEnq = transition(
+      untrustedRec,
+      2298,
+      { type: 'pr.enqueued', prNumber: 2297, headSha: sha },
+      T0 + 2800,
+    );
+    assert.equal(untrustedEnq.next.state, 'Backlog');
+    assert.equal(untrustedEnq.effects.length, 0);
+    const nonTaskRec = createInitialIssueRecord(2297, { isTask: false, authorTrusted: true }, T0);
+    const nonTaskEnq = transition(nonTaskRec, 2297, { type: 'pr.enqueued', prNumber: 2297, headSha: sha }, T0 + 2900);
+    assert.equal(nonTaskEnq.next.state, 'Backlog');
+    assert.equal(nonTaskEnq.effects.length, 0);
+
+    // Still-blocked Backlog dependent with queuedPr stays Backlog until all blockers close
+    const multiBlocked = createInitialIssueRecord(
+      2252,
+      { isTask: true, authorTrusted: true, blockedBy: [2200, 2201] },
+      T0,
+    );
+    const stillBlockedQueued = transition(
+      multiBlocked,
+      2252,
+      {
+        type: 'blocker.closed',
+        blockerNumber: 2200,
+        liveOpenBlockedBy: [2201],
+        fromNativeBlocking: true,
+        hasNeedsOwnerLabel: false,
+        isTask: true,
+        authorTrusted: true,
+        queuedPr,
+        killSwitch: false,
+      },
+      T0 + 2950,
+    );
+    assert.equal(stillBlockedQueued.next.state, 'Backlog');
+    assert.deepEqual(stillBlockedQueued.next.blockedBy, [2201]);
+    assert.equal(stillBlockedQueued.effects.length, 0);
 
     // 2. blocker.closed with live queuedPr parks Backlog or unblocked Halted (without needs-owner) in InReview
     const blockedBacklog = createInitialIssueRecord(2252, { isTask: true, authorTrusted: true, blockedBy: [2200] }, T0);
@@ -1665,5 +1708,33 @@ describe('FSM state-machine.ts', () => {
     assert.equal(opened.next.state, 'InReview');
     assert.equal(opened.next.lastInfraSignature, null);
     assert.equal(opened.next.consecutiveInfraFailures, 0);
+
+    // cron.lease_expired increments substantiveFailures and resets infra streak (infra x7 -> lease expiry -> infra x1 must NOT halt)
+    const nearCapRunning = {
+      ...reset.next,
+      state: 'Running',
+      lastInfraSignature: '1111222233334444',
+      consecutiveInfraFailures: FSM_THRESHOLDS.maxIdenticalInfraFailures - 1,
+      leaseExpiresAt: T0 + 230_000,
+    };
+    const expired = transition(
+      nearCapRunning,
+      2663,
+      { type: 'cron.lease_expired', killSwitch: false },
+      T0 + 230_000 + FSM_THRESHOLDS.staleRecoveryMs + 1,
+    );
+    assert.equal(expired.next.state, 'Running');
+    assert.equal(expired.next.substantiveFailures, 1);
+    assert.equal(expired.next.lastInfraSignature, null);
+    assert.equal(expired.next.consecutiveInfraFailures, 0);
+    const afterExpiryInfra = transition(
+      expired.next,
+      2663,
+      { type: 'worker.failed', stage: 'infra', summary: '1111222233334444', killSwitch: false },
+      T0 + 230_000 + FSM_THRESHOLDS.staleRecoveryMs + 5_000,
+    );
+    assert.equal(afterExpiryInfra.next.state, 'Ready');
+    assert.equal(afterExpiryInfra.next.haltedReason, null);
+    assert.equal(afterExpiryInfra.next.consecutiveInfraFailures, 1);
   });
 });

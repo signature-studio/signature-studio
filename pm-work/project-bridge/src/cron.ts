@@ -304,7 +304,7 @@ export const handleScheduled = async (
   const resumeState = await readKillSwitchResumeState(env);
   if (resumeState?.resumePending && hasWorkBudget(2)) {
     const nextTicks = resumeState.resumeTicks + 1;
-    // Cap batch size so each launch (~3 subrequests) stays comfortably inside the 40-subrequest budget.
+    // Cap batch size per tick; executeEffects enforces the exact 40-subrequest budget (incl. MQ lookup) and defers overflow to outbox.
     const remainingBudgetLaunches = Math.max(1, Math.floor((budget.limit - budget.used - 2) / 3));
     const drainLimit = Math.min(CRON_LIMITS.maxLaunchesPerSweep, remainingBudgetLaunches);
     budget.used++;

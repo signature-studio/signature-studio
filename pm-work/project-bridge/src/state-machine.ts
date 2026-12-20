@@ -344,24 +344,7 @@ export const transition = (
         blockedBy,
         updatedAt: now,
       };
-      if (event.queuedPr && updated.state !== "Halted") {
-        const next: IssueRecord = {
-          ...updated,
-          state: "InReview",
-          activePrNumber: event.queuedPr.prNumber,
-          activePrSha: event.queuedPr.headSha,
-          leaseExpiresAt: null,
-          activeRunId: null,
-          lastInfraSignature: null,
-          consecutiveInfraFailures: 0,
-          updatedAt: now,
-        };
-        return {
-          next,
-          effects: base.state !== "InReview" ? [statusFx(next, "In review")] : [],
-        };
-      }
-      // Fail-closed: never auto-launch Backlog or Halted tasks on blocker.closed unless live GitHub
+      // Fail-closed: never auto-launch or park Backlog/Halted tasks on blocker.closed unless live GitHub
       // positively verified that the needs-owner label is absent (event.hasNeedsOwnerLabel === false).
       if (
         blockedBy.length > 0 ||
@@ -373,6 +356,20 @@ export const transition = (
         return { next: updated, effects: [] };
       }
       if (updated.state === "Backlog" && updated.haltedReason === null) {
+        if (event.queuedPr) {
+          const next: IssueRecord = {
+            ...updated,
+            state: "InReview",
+            activePrNumber: event.queuedPr.prNumber,
+            activePrSha: event.queuedPr.headSha,
+            leaseExpiresAt: null,
+            activeRunId: null,
+            lastInfraSignature: null,
+            consecutiveInfraFailures: 0,
+            updatedAt: now,
+          };
+          return { next, effects: [statusFx(next, "In review")] };
+        }
         return launchWorker(updated, "unblocked", now, event.killSwitch);
       }
       if (updated.state === "Halted") {
@@ -480,7 +477,7 @@ export const transition = (
     }
 
     case "pr.enqueued": {
-      if (base.state === "Done" || base.state === "Halted") {
+      if (base.state === "Done" || base.state === "Halted" || !base.isTask || !base.authorTrusted) {
         return { next: base, effects: [] };
       }
       const next: IssueRecord = {
@@ -589,6 +586,8 @@ export const transition = (
       const updated: IssueRecord = {
         ...base,
         substantiveFailures: base.substantiveFailures + 1,
+        lastInfraSignature: null,
+        consecutiveInfraFailures: 0,
         leaseExpiresAt: null,
         activeRunId: null,
         updatedAt: now,
