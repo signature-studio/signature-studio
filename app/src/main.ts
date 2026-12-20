@@ -92,7 +92,8 @@ import {
   type BeaconReason,
   type SendResult,
 } from './perf/beacon.ts';
-import { DisplayMonitor, hzFit, type DisplaySnapshot, type HzInfo } from './perf/display.ts';
+import { BURST_PERIOD_MS, DisplayMonitor, hzFit, type DisplaySnapshot, type HzInfo } from './perf/display.ts';
+import { FPS_SAMPLE_MS, sampledFrameRate } from './engine/raf-frame-rate.ts';
 import { browserDisplayHost } from './perf/display-host.ts';
 import { engineExitMessage, engineStopFacts, type EngineStop } from './perf/exit-message.ts';
 import { warnsOf } from './perf/warns.ts';
@@ -268,6 +269,8 @@ interface AppApi {
   detachedWindows(): DetachedWindowInfo[];
   /** ss-interp fallback telemetry snapshot from the engine worker */
   interpStats(): Promise<{ calls: number; insns: number; top: { va: string; calls: number; insns: number }[] } | null>;
+  /** UTF-16 caption read from the guest's View FPS control, or null when it is not showing FPS. */
+  guestFrameRate: string | null;
   /** #1358 (a test aid, the measurement only calls it): the text the engine's memory holds for the markers, read without writing it (ASCII and UTF-16LE); radius > 0 also lists the printable runs near each place (of at least minRun characters, 2 by default) */
   guestText(
     markers: string[],
@@ -426,6 +429,7 @@ const app: AppApi = {
     const d = await client.deskDump();
     return { width: d.width, height: d.height, sha256: await sha256Hex(new Uint8Array(d.data)) };
   },
+  guestFrameRate: null,
   guestText: (markers, radius = 0, minRun) => client.guestText(markers, radius, minRun),
   deskDumpBase64: async (peek = false) => {
     const d = await client.deskDump(peek);
@@ -1240,6 +1244,41 @@ function applyGuestCursor(): CursorChoice {
 // AUD-01: the browser's MIDI ports are the guest's MIDI devices. Without Web MIDI, or when the person refuses it, there are zero devices (WebMidi never throws).
 let webMidi: WebMidi | null = null;
 
+// Like DisplayMonitor (decision 0202), sample in short bursts so pointer
+// delivery is not tied to rAF between samples. Hold the last 3 s reading.
+let viewFps = false;
+let fpsRequest: number | null = null;
+let fpsTimer: ReturnType<typeof setTimeout> | null = null;
+let fpsBurstStart: number | null = null;
+let fpsBurstFrames = 0;
+function startFpsBurst(): void {
+  fpsTimer = null;
+  fpsBurstStart = null;
+  fpsBurstFrames = 0;
+  if (viewFps && !document.hidden) fpsRequest = requestAnimationFrame(countFrame);
+}
+function countFrame(at: number): void {
+  fpsRequest = null;
+  if (!viewFps || document.hidden) return;
+  if (fpsBurstStart === null) fpsBurstStart = at;
+  else fpsBurstFrames++;
+  const elapsed = at - fpsBurstStart;
+  if (elapsed < FPS_SAMPLE_MS) {
+    fpsRequest = requestAnimationFrame(countFrame);
+  } else {
+    const fps = sampledFrameRate(fpsBurstFrames, elapsed);
+    if (fps !== null) client.setFrameRate(fps);
+    fpsTimer = setTimeout(startFpsBurst, Math.max(0, BURST_PERIOD_MS - elapsed));
+  }
+}
+function resetFrameRate(): void {
+  if (fpsRequest !== null) cancelAnimationFrame(fpsRequest);
+  if (fpsTimer !== null) clearTimeout(fpsTimer);
+  fpsRequest = null;
+  startFpsBurst();
+}
+document.addEventListener('visibilitychange', resetFrameRate);
+
 const client = new EngineClient({
   deskCanvas: () => view.deskCanvas(),
   cursorPicture(m) {
@@ -1265,6 +1304,12 @@ const client = new EngineClient({
   },
   openUrl(url) {
     openExternalUrl(url);
+  },
+  frameRateLabel(enabled, caption) {
+    app.guestFrameRate = caption;
+    if (viewFps === enabled) return;
+    viewFps = enabled;
+    resetFrameRate();
   },
   dwmLatched(hz) {
     addLog(
@@ -1419,6 +1464,9 @@ const client = new EngineClient({
   detached: (m) => detachedDesktop.report(m.windows),
   detachedCanvas: (m) => detachedDesktop.canvasStatus(m.lid, m.id, m.ready),
   exit(info) {
+    viewFps = false;
+    app.guestFrameRate = null;
+    resetFrameRate();
     detachedDesktop.close();
     if (info.restart) {
       endRequested = true; // WEB-05: the page reloads the engine itself; the person is not asked about leaving a restart
