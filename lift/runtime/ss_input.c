@@ -1269,6 +1269,7 @@ int ss_input_defproc(const char *api, uint64_t hwnd, uint32_t msg, uint64_t wp, 
         /* S-syscommand: SC_CLOSE (0xF060) becomes WM_CLOSE ("Closes the window", Learn WM_SYSCOMMAND). Decision 0267 (alpha10): SC_MINIMIZE (0xF020 "Minimizes the window"), SC_MAXIMIZE (0xF030 "Maximizes the window") and SC_RESTORE
          * (0xF120 "Restores the window to its normal position and size") are what DefWindowProc turns into ShowWindow(SW_MINIMIZE / SW_MAXIMIZE / SW_RESTORE) (Wine 10.0, UNOFFICIAL: the same message sequence as the ShowWindow call, with no check of
          * WS_MINIMIZEBOX / WS_MAXIMIZEBOX: harness/alpha10/syscmd_seq.c); the other commands (SC_SIZE, SC_MOVE ... a model without a frame) have no effect. The command is the wParam without its low four bits ("the four low-order bits are used internally"). */
+        if (ss_win_api_trace_on()) fprintf(stderr, "window-api: WM_SYSCOMMAND %#" PRIx64 " cmd=%#x api=%s\n", hwnd, (unsigned)(wp & 0xFFF0u), api);   /* Issue #2659: the trace line only */
         switch (wp & 0xFFF0u) {
         case 0xF060u: (void)ss_win_input_send(api, hwnd, 0x0010u, 0, 0); break;
         case 0xF020u: ss_win_input_showwindow(api, hwnd, 6 /* SW_MINIMIZE */); break;
