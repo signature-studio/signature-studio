@@ -5,6 +5,8 @@
 // index 6-9 the 4 device px below it. The frame of sideReading (index 4 to 9 that differ from both plateaus by more than 8) is written by index.
 // After each run, the top-level windows (other than the Settings window) that cross the 6 device px above the top edge (index 0-5, over the window's width) are listed
 // in drawing order (1 = bottom), with the owner line of that band (Issue #2570).
+// After the Settings window is closed (Issue #2646), the top and left sides are read again from a new picture. An outer line (index 4-5) that is 8 or more darker
+// than its plateau (index 0-3, median) after the close is owned by the desk or the composite; one that is dark only while the window is open is owned by the window.
 import { defineScenario } from '../../lib/scenario.mjs';
 import { closeNew, picture } from '../../lib/common.mjs';
 import { sleep } from '../../lib/flow.mjs';
@@ -13,17 +15,29 @@ import { EDGE_MIN_CONTRAST, THEMES, currentDpr, edgeReadings, ensure, openWindow
 const TARGETS = [['dedzii-light', false], ['light-pear', false], ['light-tangerine', false], ['dedzii', true]];
 const themeName = (slug) => THEMES.find(([s]) => s === slug)[1];
 const rounded = (r) => ({ x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.w), h: Math.round(r.h) });
+const roundProfile = (p) => (p ? p.map((v) => Math.round(v)) : null);
 const median = (a) => { const s = [...a].sort((p, q) => p - q); return s[Math.floor(s.length / 2)]; };
 const BAND_PX = 6;
+const DARK_STEP = 8;
 
-/** the top-level windows other than the Settings window that cross the band (the BAND_PX device px above its top edge, over its width), in drawing order (1 = bottom) */
-function bandCrossers(wins, w) {
-  const r = w.rect, mx = Math.round(r.x + r.w / 2);
-  const isSettings = (x) => x.cls === w.cls && x.x === r.x && x.y === r.y && x.w === r.w && x.h === r.h;
+/** the outer band of a side: the BAND_PX device px outside the side, over the side's length */
+function bandOf(side, r) {
+  return side === 'top' ? { x: r.x, y: r.y - BAND_PX, w: r.w, h: BAND_PX } : { x: r.x - BAND_PX, y: r.y, w: BAND_PX, h: r.h };
+}
+
+function isSettings(x, w) {
+  const r = w.rect;
+  return x.cls === w.cls && ((w.lid != null && x.lid === w.lid) || (x.x === r.x && x.y === r.y && x.w === r.w && x.h === r.h));
+}
+
+/** the top-level windows other than the Settings window that cross the outer band of a side, in drawing order (1 = bottom); samples: the window covers the middle of the side */
+function bandCrossers(wins, w, side = 'top') {
+  const r = w.rect, b = bandOf(side, r);
+  const mx = Math.round(r.x + r.w / 2), my = Math.round(r.y + r.h / 2);
   return wins
     .map((x, i) => ({ ...x, order: i + 1 }))
-    .filter((x) => !isSettings(x) && x.x < r.x + r.w && x.x + x.w > r.x && x.y < r.y && x.y + x.h > r.y - BAND_PX)
-    .map((x) => ({ ...x, samples: x.x <= mx && mx < x.x + x.w }));
+    .filter((x) => !isSettings(x, w) && x.x < b.x + b.w && x.x + x.w > b.x && x.y < b.y + b.h && x.y + x.h > b.y)
+    .map((x) => ({ ...x, samples: side === 'top' ? x.x <= mx && mx < x.x + x.w : x.y <= my && my < x.y + x.h }));
 }
 
 function frameIndices(p) {
@@ -40,35 +54,94 @@ function placement(idx) {
   return 'both outside (index 4-5) and inside (index 6-9)';
 }
 
+/** the outer line (index 4-5, the 2 device px outside the edge) against its plateau (index 0-3, median): dark when its darkest value is DARK_STEP or more below */
+function outerLine(p) {
+  if (!p) return null;
+  // sideProfile's RGB weights have three decimal places. Keep that precision when comparing with the threshold.
+  const samples = p.map((v) => Math.round(v * 1000));
+  const outside = samples.slice(0, 4).sort((a, b) => a - b);
+  const plateau = (outside[1] + outside[2]) / 2, darkest = Math.min(samples[4], samples[5]);
+  const step = plateau - darkest;
+  return { plateau: plateau / 1000, darkest: darkest / 1000, step: step / 1000, dark: step >= DARK_STEP * 1000 };
+}
+
+/** the owner of an outer line: the desk or the composite when it is dark after the close; the window when it is dark only while the window is open; else not judged */
+function ownerOf(closed, open, settingsOpen) {
+  if (!closed || settingsOpen) return '判定不能';
+  if (closed.dark) return '所有者はデスクまたは合成（窓の外）';
+  if (open?.dark) return '所有者は窓（scene 記述かゲストの面）';
+  return '判定不能';
+}
+
 async function measure(ctx, theme) {
   const did = await ensure(ctx, { theme });
   const w = await openWindow(ctx.guest, 'tmidiform');
+  let m, stillOpen;
   try {
     await sleep(1500);
     const pic = await picture(ctx.guest);
     const wins = await ctx.guest.windows();
+    w.lid = wins.find((x) => isSettings(x, w))?.lid;
     const raw = sideProfile(pic, w.rect, 'top');
+    const left = sideProfile(pic, w.rect, 'left');
     const idx = raw ? frameIndices(raw) : [];
     const e = edgeReadings(pic, w.rect);
-    return {
+    m = {
       did, cls: w.cls, rect: rounded(w.rect), dpr: await currentDpr(ctx.guest),
-      top: raw ? raw.map((v) => Math.round(v)) : null, reading: e.sides.top, frameIndices: idx, placement: raw ? placement(idx) : 'no outside to read',
+      top: roundProfile(raw), reading: e.sides.top, frameIndices: idx, placement: raw ? placement(idx) : 'no outside to read',
+      left: roundProfile(left), outerLines: { top: outerLine(raw), left: outerLine(left) },
       sides: e.sides, windows: wins.length, crossers: bandCrossers(wins, w),
     };
   } finally {
-    await closeNew(ctx.guest, w.base);
+    stillOpen = await closeNew(ctx.guest, w.base);
   }
+  await sleep(1500);
+  const after = await picture(ctx.guest);
+  const winsAfter = await ctx.guest.windows();
+  const top = sideProfile(after, w.rect, 'top'), left = sideProfile(after, w.rect, 'left');
+  m.closed = {
+    stillOpen: stillOpen.length, windows: winsAfter.length,
+    settingsOpen: winsAfter.some((x) => isSettings(x, w)),
+    top: roundProfile(top), left: roundProfile(left), outerLines: { top: outerLine(top), left: outerLine(left) },
+    crossers: { top: bandCrossers(winsAfter, w, 'top'), left: bandCrossers(winsAfter, w, 'left') },
+  };
+  return m;
 }
 
-function bandNotes(label, m) {
-  const band = `${label} top outer band (y ${m.rect.y - BAND_PX} to ${m.rect.y - 1})`;
-  const rows = m.crossers.length
-    ? m.crossers.map((x) => `${band}: lid ${x.lid} ${x.cls} rect (x ${x.x}, y ${x.y}, w ${x.w}, h ${x.h}), drawn ${x.order} of ${m.windows} (1 = bottom), covers the sampled column x ${Math.round(m.rect.x + m.rect.w / 2)}: ${x.samples ? 'yes' : 'no'}`)
+/** the notes of one outer band of a side: the windows (other than the Settings window) that cross it, in drawing order, and the owner line (Issue #2570) */
+function bandNotes(label, side, rect, crossers, total) {
+  const b = bandOf(side, rect);
+  const band = side === 'top' ? `${label} top outer band (y ${b.y} to ${b.y + b.h - 1})` : `${label} left outer band (x ${b.x} to ${b.x + b.w - 1})`;
+  const at = side === 'top' ? `the sampled column x ${Math.round(rect.x + rect.w / 2)}` : `the sampled row y ${Math.round(rect.y + rect.h / 2)}`;
+  const rows = crossers.length
+    ? crossers.map((x) => `${band}: lid ${x.lid} ${x.cls} rect (x ${x.x}, y ${x.y}, w ${x.w}, h ${x.h}), drawn ${x.order} of ${total} (1 = bottom), covers ${at}: ${x.samples ? 'yes' : 'no'}`)
     : [`${band}: windows crossing it: なし`];
-  const owner = m.crossers.length
-    ? `別の窓が帯と重なる（${m.crossers.map((x) => `lid ${x.lid} ${x.cls}`).join('; ')}）`
+  const owner = crossers.length
+    ? `別の窓が帯と重なる（${crossers.map((x) => `lid ${x.lid} ${x.cls}`).join('; ')}）`
     : '帯と重なる窓は無い（デスクまたは合成の背景）';
-  return [...rows, `${label} top outer band owner: ${owner}`];
+  return [...rows, `${label} ${side} outer band owner: ${owner}`];
+}
+
+/** the judgement line of one side: the owner, and the numbers it is judged by (after the close, and while the window is open) */
+function ownerNote(label, side, closed, open, settingsOpen) {
+  const fmt = (o) => (o ? `darkest ${o.darkest}, plateau ${o.plateau}, difference ${o.step}` : 'not read');
+  return `${label} ${side} outer line owner (after close): ${ownerOf(closed, open, settingsOpen)} (after close: ${fmt(closed)}; open: ${fmt(open)}; dark when difference >= ${DARK_STEP})`;
+}
+
+function closedNotes(label, m) {
+  const c = m.closed, tag = `${label} after close`;
+  const profile = (side) => (c[side]
+    ? `${tag} ${side} side, 12 luminances from the outside (index 0) to the inside (index 11): [${c[side].join(', ')}]`
+    : `${tag} ${side} side: no outside to read (null profile)`);
+  return [
+    `${tag}: Settings window ${c.settingsOpen ? 'still open' : 'closed'}; new windows still open ${c.stillOpen} (at end of closeNew)`,
+    profile('top'),
+    profile('left'),
+    ...bandNotes(tag, 'top', m.rect, c.crossers.top, c.windows),
+    ...bandNotes(tag, 'left', m.rect, c.crossers.left, c.windows),
+    ownerNote(label, 'top', c.outerLines.top, m.outerLines.top, c.settingsOpen),
+    ownerNote(label, 'left', c.outerLines.left, m.outerLines.left, c.settingsOpen),
+  ];
 }
 
 function notesOf(label, name, m) {
@@ -82,7 +155,8 @@ function notesOf(label, name, m) {
       ? `${label} top judgement: contrast ${r.contrast}, frame ${r.frame}, band ${r.band}, sharp ${r.sharp} (criteria: |contrast| >= ${EDGE_MIN_CONTRAST}, frame <= 2, band <= 2)`
       : `${label} top judgement: not measured`,
     `${label} top frame at index ${m.frameIndices.join(', ') || '-'}: ${m.placement}`,
-    ...bandNotes(label, m),
+    ...bandNotes(label, 'top', m.rect, m.crossers, m.windows),
+    ...closedNotes(label, m),
   ];
 }
 
