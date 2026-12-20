@@ -173,6 +173,7 @@ const VALID_HALTED_REASONS = new Set<HaltedReason>([
   "substantive_cap",
   "cr_pingpong",
   "needs_owner",
+  "infra_loop",
 ]);
 
 export const githubEffectsOnly = (effects: readonly TransitionEffect[]): TransitionEffect[] =>
@@ -249,6 +250,25 @@ const parseJsonArray = <T>(raw: unknown): T[] => {
   }
 };
 
+const parseInfraStreak = (raw: string | null): { sig: string; count: number } | null => {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { sig?: unknown; count?: unknown };
+    if (
+      typeof parsed.sig === "string" &&
+      parsed.sig.length > 0 &&
+      typeof parsed.count === "number" &&
+      Number.isInteger(parsed.count) &&
+      parsed.count > 0
+    ) {
+      return { sig: parsed.sig, count: parsed.count };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+};
+
 const rowToIssue = (row: Record<string, unknown>): IssueRecord => ({
   issueNumber: Number(row.issue_number),
   nodeId: typeof row.node_id === "string" ? row.node_id : null,
@@ -260,6 +280,8 @@ const rowToIssue = (row: Record<string, unknown>): IssueRecord => ({
   lastFailureSignature:
     typeof row.last_failure_signature === "string" ? row.last_failure_signature : null,
   consecutiveIdenticalFailures: Number(row.consecutive_identical_failures ?? 0),
+  lastInfraSignature: null,
+  consecutiveInfraFailures: 0,
   changesRequestedShas: parseJsonArray<string>(row.changes_requested_shas),
   decomposeRequestCount: Number(row.decompose_request_count ?? 0),
   pmDecomposedCount: Number(row.pm_decomposed_count ?? 0),
@@ -294,6 +316,35 @@ export class BridgeSqlStore {
     for (const ddl of SCHEMA_STATEMENTS) {
       this.#sql.exec(ddl);
     }
+  }
+
+  #attachInfraStreak(rec: IssueRecord): IssueRecord {
+    const streak = parseInfraStreak(this.getMeta(`infra_streak:${rec.issueNumber}`));
+    return streak
+      ? { ...rec, lastInfraSignature: streak.sig, consecutiveInfraFailures: streak.count }
+      : rec;
+  }
+
+  #attachInfraStreaks(recs: IssueRecord[]): IssueRecord[] {
+    if (recs.length === 0) return recs;
+    const rows = this.#sql.exec("SELECT k, v FROM kv_meta WHERE k LIKE 'infra_streak:%'").toArray();
+    if (rows.length === 0) return recs;
+    const byIssue = new Map<number, { sig: string; count: number }>();
+    for (const row of rows) {
+      if (typeof row.k !== "string" || typeof row.v !== "string") continue;
+      const issueNum = Number(row.k.slice("infra_streak:".length));
+      const streak = parseInfraStreak(row.v);
+      if (Number.isInteger(issueNum) && issueNum > 0 && streak) {
+        byIssue.set(issueNum, streak);
+      }
+    }
+    if (byIssue.size === 0) return recs;
+    return recs.map((rec) => {
+      const streak = byIssue.get(rec.issueNumber);
+      return streak
+        ? { ...rec, lastInfraSignature: streak.sig, consecutiveInfraFailures: streak.count }
+        : rec;
+    });
   }
 
   #inTransaction<T>(fn: () => T): T {
@@ -842,14 +893,14 @@ export class BridgeSqlStore {
         limit,
       )
       .toArray();
-    return rows.map(rowToIssue);
+    return this.#attachInfraStreaks(rows.map(rowToIssue));
   }
 
   getIssue(issueNumber: number): IssueRecord | null {
     const rows = this.#sql
       .exec("SELECT * FROM issues WHERE issue_number = ?", issueNumber)
       .toArray();
-    return rows[0] ? rowToIssue(rows[0]) : null;
+    return rows[0] ? this.#attachInfraStreak(rowToIssue(rows[0])) : null;
   }
 
   listDependents(blockerNumber: number): number[] {
@@ -868,60 +919,70 @@ export class BridgeSqlStore {
           .exec("SELECT * FROM issues WHERE state = ? ORDER BY issue_number ASC", state)
           .toArray()
       : this.#sql.exec("SELECT * FROM issues ORDER BY issue_number ASC").toArray();
-    return rows.map(rowToIssue);
+    return this.#attachInfraStreaks(rows.map(rowToIssue));
   }
 
   upsertIssue(rec: IssueRecord): void {
-    this.#sql.exec(
-      `INSERT INTO issues (
-        issue_number, node_id, state, is_task, author_trusted,
-        attempt_count, substantive_failures, last_failure_signature,
-        consecutive_identical_failures, changes_requested_shas,
-        decompose_request_count, pm_decomposed_count, model_tier,
-        active_pr_number, active_pr_sha, active_run_id,
-        lease_expires_at, blocked_by, halted_reason, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(issue_number) DO UPDATE SET
-        node_id = excluded.node_id,
-        state = excluded.state,
-        is_task = excluded.is_task,
-        author_trusted = excluded.author_trusted,
-        attempt_count = excluded.attempt_count,
-        substantive_failures = excluded.substantive_failures,
-        last_failure_signature = excluded.last_failure_signature,
-        consecutive_identical_failures = excluded.consecutive_identical_failures,
-        changes_requested_shas = excluded.changes_requested_shas,
-        decompose_request_count = excluded.decompose_request_count,
-        pm_decomposed_count = excluded.pm_decomposed_count,
-        model_tier = excluded.model_tier,
-        active_pr_number = excluded.active_pr_number,
-        active_pr_sha = excluded.active_pr_sha,
-        active_run_id = excluded.active_run_id,
-        lease_expires_at = excluded.lease_expires_at,
-        blocked_by = excluded.blocked_by,
-        halted_reason = excluded.halted_reason,
-        updated_at = excluded.updated_at`,
-      rec.issueNumber,
-      rec.nodeId,
-      rec.state,
-      rec.isTask ? 1 : 0,
-      rec.authorTrusted ? 1 : 0,
-      rec.attemptCount,
-      rec.substantiveFailures,
-      rec.lastFailureSignature,
-      rec.consecutiveIdenticalFailures,
-      JSON.stringify(rec.changesRequestedShas),
-      rec.decomposeRequestCount,
-      rec.pmDecomposedCount,
-      rec.modelTier,
-      rec.activePrNumber,
-      rec.activePrSha,
-      rec.activeRunId,
-      rec.leaseExpiresAt,
-      JSON.stringify(rec.blockedBy),
-      rec.haltedReason,
-      rec.updatedAt,
-    );
+    this.#inTransaction(() => {
+      this.#sql.exec(
+        `INSERT INTO issues (
+          issue_number, node_id, state, is_task, author_trusted,
+          attempt_count, substantive_failures, last_failure_signature,
+          consecutive_identical_failures, changes_requested_shas,
+          decompose_request_count, pm_decomposed_count, model_tier,
+          active_pr_number, active_pr_sha, active_run_id,
+          lease_expires_at, blocked_by, halted_reason, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(issue_number) DO UPDATE SET
+          node_id = excluded.node_id,
+          state = excluded.state,
+          is_task = excluded.is_task,
+          author_trusted = excluded.author_trusted,
+          attempt_count = excluded.attempt_count,
+          substantive_failures = excluded.substantive_failures,
+          last_failure_signature = excluded.last_failure_signature,
+          consecutive_identical_failures = excluded.consecutive_identical_failures,
+          changes_requested_shas = excluded.changes_requested_shas,
+          decompose_request_count = excluded.decompose_request_count,
+          pm_decomposed_count = excluded.pm_decomposed_count,
+          model_tier = excluded.model_tier,
+          active_pr_number = excluded.active_pr_number,
+          active_pr_sha = excluded.active_pr_sha,
+          active_run_id = excluded.active_run_id,
+          lease_expires_at = excluded.lease_expires_at,
+          blocked_by = excluded.blocked_by,
+          halted_reason = excluded.halted_reason,
+          updated_at = excluded.updated_at`,
+        rec.issueNumber,
+        rec.nodeId,
+        rec.state,
+        rec.isTask ? 1 : 0,
+        rec.authorTrusted ? 1 : 0,
+        rec.attemptCount,
+        rec.substantiveFailures,
+        rec.lastFailureSignature,
+        rec.consecutiveIdenticalFailures,
+        JSON.stringify(rec.changesRequestedShas),
+        rec.decomposeRequestCount,
+        rec.pmDecomposedCount,
+        rec.modelTier,
+        rec.activePrNumber,
+        rec.activePrSha,
+        rec.activeRunId,
+        rec.leaseExpiresAt,
+        JSON.stringify(rec.blockedBy),
+        rec.haltedReason,
+        rec.updatedAt,
+      );
+      if (rec.lastInfraSignature && rec.consecutiveInfraFailures > 0) {
+        this.setMeta(
+          `infra_streak:${rec.issueNumber}`,
+          JSON.stringify({ sig: rec.lastInfraSignature, count: rec.consecutiveInfraFailures }),
+        );
+      } else {
+        this.deleteMeta(`infra_streak:${rec.issueNumber}`);
+      }
+    });
   }
 
   hasIdempotencyKey(key: string): boolean {
@@ -988,11 +1049,13 @@ export class BridgeSqlStore {
         liveByIssue.set(live.issueNumber, live);
       }
     }
-    const sqlDependents = this.#sql
-      .exec("SELECT * FROM issues WHERE state != 'Done' AND blocked_by != '[]'")
-      .toArray()
-      .map(rowToIssue)
-      .filter((dep) => dep.blockedBy.includes(closedIssue));
+    const sqlDependents = this.#attachInfraStreaks(
+      this.#sql
+        .exec("SELECT * FROM issues WHERE state != 'Done' AND blocked_by != '[]'")
+        .toArray()
+        .map(rowToIssue)
+        .filter((dep) => dep.blockedBy.includes(closedIssue)),
+    );
     const processed = new Set<number>();
     const resolveLiveClosed = (
       depBlocked: readonly number[],
@@ -1026,6 +1089,7 @@ export class BridgeSqlStore {
           isTask: live.isTask,
           authorTrusted: live.authorTrusted,
           nodeId: live.nodeId,
+          queuedPr: live.queuedPr ?? null,
         },
         now,
       );
@@ -1059,6 +1123,7 @@ export class BridgeSqlStore {
           isTask: live.isTask,
           authorTrusted: live.authorTrusted,
           nodeId: live.nodeId,
+          queuedPr: live.queuedPr ?? null,
           killSwitch,
         },
         now,
@@ -1205,7 +1270,7 @@ export class BridgeSqlStore {
         limit,
       )
       .toArray();
-    return rows.map(rowToIssue);
+    return this.#attachInfraStreaks(rows.map(rowToIssue));
   }
 
   recoverExpiredLeases(
@@ -1248,15 +1313,17 @@ export class BridgeSqlStore {
   } {
     return this.#inTransaction(() => {
       const ageCutoff = minAgeMs > 0 ? now - minAgeMs : Number.POSITIVE_INFINITY;
-      const readyRows = this.#sql
-        .exec(
-          `SELECT * FROM issues
-           WHERE state = 'Ready' AND is_task = 1 AND author_trusted = 1 AND blocked_by = '[]'
-           ORDER BY issue_number ASC`,
-        )
-        .toArray()
-        .map(rowToIssue)
-        .filter((row) => row.updatedAt <= ageCutoff);
+      const readyRows = this.#attachInfraStreaks(
+        this.#sql
+          .exec(
+            `SELECT * FROM issues
+             WHERE state = 'Ready' AND is_task = 1 AND author_trusted = 1 AND blocked_by = '[]'
+             ORDER BY issue_number ASC`,
+          )
+          .toArray()
+          .map(rowToIssue)
+          .filter((row) => row.updatedAt <= ageCutoff),
+      );
       const batch = readyRows.slice(0, limit);
       const launched: number[] = [];
       const rechecked: number[] = [];
@@ -1896,6 +1963,32 @@ export class BridgeStateDO extends DurableObject<Env> {
             onEffectDone: (done) => {
               completedCount = done;
               this.#store.advanceOutboxProgress(entry.id, done, Date.now());
+            },
+            onQueuedPrDetected: async (issueNum, queued) => {
+              const eqRes = this.#store.applyEvent(
+                issueNum,
+                { type: "pr.enqueued", prNumber: queued.prNumber, headSha: queued.headSha },
+                Date.now(),
+              );
+              const eqGh = githubEffectsOnly(eqRes.effects);
+              if (eqGh.length === 0) return;
+              let eqDone = 0;
+              try {
+                await executeEffects(token!, this.env, eqGh, {
+                  onEffectDone: (done) => {
+                    eqDone = done;
+                    if (eqRes.outboxId) {
+                      this.#store.advanceOutboxProgress(eqRes.outboxId, done, Date.now());
+                    }
+                  },
+                });
+                if (eqRes.outboxId) this.#store.ackOutbox(eqRes.outboxId);
+              } catch (err) {
+                console.error(`alarm queued-pr status sync #${issueNum} failed:`, err);
+                if (eqRes.outboxId) {
+                  this.#store.markOutboxAttemptFailed(eqRes.outboxId, Date.now(), eqDone);
+                }
+              }
             },
           });
           this.#store.ackOutbox(entry.id);

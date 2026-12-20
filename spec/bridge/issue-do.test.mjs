@@ -972,4 +972,48 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
       true,
     );
   });
+
+  it('persists infra_streak atomically in kv_meta across reloads, clears on PR/reset, and accepts infra_loop in seedIssues', () => {
+    const sql = createMemorySql();
+    const store1 = new BridgeSqlStore(sql);
+    const store2 = new BridgeSqlStore(sql);
+
+    store1.seedIssues([{ issueNumber: 2662, state: 'Running', isTask: true, authorTrusted: true }], T0);
+    const initial = store2.getIssue(2662);
+    assert.ok(initial);
+    assert.equal(initial.lastInfraSignature, null);
+    assert.equal(initial.consecutiveInfraFailures, 0);
+
+    // Infra failure persists streak in kv_meta and hydrates via both getIssue() and listIssues()
+    const fail1 = store1.applyEvent(
+      2662,
+      { type: 'worker.failed', stage: 'infra', summary: 'deadbeef01234567', attempt: 1, killSwitch: false },
+      T0 + 1000,
+    );
+    assert.equal(fail1.record.state, 'Ready');
+    const reloaded = store2.getIssue(2662);
+    assert.equal(reloaded?.lastInfraSignature, 'deadbeef01234567');
+    assert.equal(reloaded?.consecutiveInfraFailures, 1);
+    assert.equal(store2.listIssues('Ready').find((r) => r.issueNumber === 2662)?.consecutiveInfraFailures, 1);
+    assert.ok(store2.getMeta('infra_streak:2662'));
+
+    // Relaunch + PR open clears kv_meta streak cleanly
+    store1.applyEvent(2662, { type: 'dispatch.launch', killSwitch: false }, T0 + 2000);
+    store1.applyEvent(
+      2662,
+      { type: 'worker.pr_opened', prNumber: 2700, headSha: 'a'.repeat(40), attempt: 1 },
+      T0 + 3000,
+    );
+    assert.equal(store2.getIssue(2662)?.lastInfraSignature, null);
+    assert.equal(store2.getIssue(2662)?.consecutiveInfraFailures, 0);
+    assert.equal(store2.getMeta('infra_streak:2662'), null);
+
+    // New HaltedReason ('infra_loop') is accepted by seedIssues
+    const seeded = store2.seedIssues(
+      [{ issueNumber: 2665, state: 'Halted', isTask: true, authorTrusted: true, haltedReason: 'infra_loop' }],
+      T0 + 4000,
+    );
+    assert.deepEqual(seeded, { inserted: 1, skipped: 0 });
+    assert.equal(store2.getIssue(2665)?.haltedReason, 'infra_loop');
+  });
 });

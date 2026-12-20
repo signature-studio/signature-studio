@@ -8,7 +8,7 @@ import {
   parseBlockedByFromBody,
 } from "./config.ts";
 import { extractClientErrorFingerprint } from "./client-error.ts";
-import type { TransitionEvent } from "./types.ts";
+import type { TransitionEvent, WorkerFailureStage } from "./types.ts";
 
 export type WebhookPayload = Record<string, unknown>;
 
@@ -121,7 +121,13 @@ const RESTACK_CONFLICT_RE = /^<!--\s*harness-v3:restack-conflict\s+pr=#([1-9]\d*
 const CODEQL_BLOCKED_RE =
   /^<!--\s*harness-v3:codeql-blocked\s+pr=#([1-9]\d*)\s+sha=([0-9a-f]{40})\s*-->/i;
 const CLIENT_ERROR_DRAIN_RE = /^<!--\s*harness-v3:client-error-drain(?:\s+(rearm))?\s*-->/i;
-const WORKER_FAILURE_STAGES = new Set(["infra", "agent", "judge", "diff-review", "open-pr"]);
+const WORKER_FAILURE_STAGES = new Set<string>([
+  "infra",
+  "agent",
+  "judge",
+  "diff-review",
+  "open-pr",
+]);
 const DEPENDABOT_FATAL_CONCLUSIONS = new Set([
   "failure",
   "timed_out",
@@ -168,7 +174,7 @@ export const parseStructuredReport = (
       idempotencyKey: reportKeyBase ? `${reportKeyBase}:failed` : undefined,
       event: {
         type: "worker.failed",
-        stage: stage as "infra" | "agent" | "judge" | "diff-review" | "open-pr",
+        stage: stage as WorkerFailureStage,
         summary,
         attempt,
         runId,
@@ -438,6 +444,14 @@ export const normalizeWebhook = (
           idempotencyKey: deliveryId ? `webhook:${deliveryId}` : undefined,
           ...(orphanPrCheck ? { orphanPrCheck } : {}),
           event: { type: "worker.pr_opened", prNumber, headSha },
+        };
+      }
+      if (action === "enqueued") {
+        return {
+          kind: "issue-event",
+          issueNumber,
+          idempotencyKey: deliveryId ? `webhook:${deliveryId}` : undefined,
+          event: { type: "pr.enqueued", prNumber, headSha },
         };
       }
       if (action === "dequeued") {

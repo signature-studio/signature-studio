@@ -11,7 +11,7 @@ import {
   SubrequestBudgetError,
   type SubrequestBudget,
 } from "./github.ts";
-import { githubEffectsOnly, type OutboxEntry } from "./issue-do.ts";
+import { githubEffectsOnly, type ApplyEventResult, type OutboxEntry } from "./issue-do.ts";
 import type { Env, KillSwitchResumeState, TransitionEffect } from "./types.ts";
 
 /** Strictly read-only check of KILL_SWITCH_KV (zero writes allowed). Fail-closed unless explicitly "off". */
@@ -240,6 +240,30 @@ export const handleScheduled = async (
           startIndex,
           budget,
           onEffectDone,
+          onQueuedPrDetected: async (issueNumber, queued) => {
+            budget.used++;
+            const eqRes = await doStub.fetch("https://do/event", {
+              method: "POST",
+              body: JSON.stringify({
+                issueNumber,
+                event: {
+                  type: "pr.enqueued",
+                  prNumber: queued.prNumber,
+                  headSha: queued.headSha,
+                },
+                now: nowMs,
+              }),
+            });
+            if (!eqRes.ok) {
+              throw new Error(
+                `DO pr.enqueued reconciliation failed for #${issueNumber} (${eqRes.status})`,
+              );
+            }
+            const eqBody = (await eqRes.json()) as ApplyEventResult;
+            if (githubEffectsOnly(eqBody.effects).length > 0 && hasWorkBudget(3)) {
+              await dispatchEffects(eqBody.effects, eqBody.outboxId);
+            }
+          },
         });
       }
       // Always ack unconditionally on full success so a dropped progress RPC never leaves a stale outbox row.
@@ -280,7 +304,7 @@ export const handleScheduled = async (
   const resumeState = await readKillSwitchResumeState(env);
   if (resumeState?.resumePending && hasWorkBudget(2)) {
     const nextTicks = resumeState.resumeTicks + 1;
-    // Cap batch size so each launch (~3 subrequests) stays comfortably inside the 40-subrequest budget.
+    // Cap batch size per tick; executeEffects enforces the exact 40-subrequest budget (incl. MQ lookup) and defers overflow to outbox.
     const remainingBudgetLaunches = Math.max(1, Math.floor((budget.limit - budget.used - 2) / 3));
     const drainLimit = Math.min(CRON_LIMITS.maxLaunchesPerSweep, remainingBudgetLaunches);
     budget.used++;

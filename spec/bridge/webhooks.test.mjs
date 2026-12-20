@@ -2344,4 +2344,294 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       clearTokenCache();
     }
   });
+
+  it('Layer B E2E: pull_request.enqueued, live MQ guards (blocker.closed / open-pr / dispatch-worker), and 8x infra_loop halt', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const storage = createMockDoStorage();
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh-layer-b',
+      KILL_SWITCH_KV: ksKv,
+    };
+    const doInst = new BridgeStateDO({ storage }, env);
+    const stub = wrapDoStub(doInst);
+    env.BRIDGE_STATE_DO = { idFromName: () => 'singleton', get: () => stub };
+
+    const sha2297 = 'e'.repeat(40);
+    await stub.fetch('https://do/seed', {
+      method: 'POST',
+      body: JSON.stringify({
+        issues: [
+          { issueNumber: 2250, nodeId: 'I_2250', state: 'Running', isTask: true, authorTrusted: true },
+          {
+            issueNumber: 2252,
+            nodeId: 'I_2252',
+            state: 'Backlog',
+            isTask: true,
+            authorTrusted: true,
+            blockedBy: [2250],
+          },
+          { issueNumber: 2253, nodeId: 'I_2253', state: 'Running', isTask: true, authorTrusted: true },
+          { issueNumber: 2254, nodeId: 'I_2254', state: 'Running', isTask: true, authorTrusted: true },
+          { issueNumber: 2663, nodeId: 'I_2663', state: 'Ready', isTask: true, authorTrusted: true },
+        ],
+      }),
+    });
+
+    const queuedByBranch = new Map([
+      ['agent/issue-2252', { number: 2297, headRefOid: sha2297, position: 7, state: 'UNMERGEABLE' }],
+      ['agent/issue-2253', { number: 2298, headRefOid: sha2297, position: 3, state: 'QUEUED' }],
+      ['agent/issue-2255', { number: 2299, headRefOid: sha2297, position: 2, state: 'QUEUED' }],
+    ]);
+    const postedComments = [];
+    const addedLabels = new Map();
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_layer_b', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if (u.includes('/graphql')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}'));
+        const q = String(parsed.query ?? '');
+        if (q.includes('mergeQueueEntry')) {
+          const hit = queuedByBranch.get(parsed.variables?.headRefName);
+          return Response.json({
+            data: {
+              repository: {
+                pullRequests: {
+                  nodes: hit
+                    ? [
+                        {
+                          number: hit.number,
+                          headRefOid: hit.headRefOid,
+                          isCrossRepository: false,
+                          author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                          headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+                          mergeQueueEntry: { position: hit.position, state: hit.state },
+                        },
+                      ]
+                    : [],
+                },
+              },
+            },
+          });
+        }
+        if (q.includes('blocking(')) {
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  blocking: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        id: 'I_2252',
+                        number: 2252,
+                        state: 'OPEN',
+                        body: '',
+                        author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                        issueType: { name: 'Task' },
+                        labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                        blockedBy: {
+                          pageInfo: { hasNextPage: false },
+                          nodes: [{ number: 2250, state: 'CLOSED' }],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
+        if (q.includes('blockedBy(')) {
+          return Response.json({
+            data: { repository: { issue: { blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] } } } },
+          });
+        }
+        if (q.includes('addProjectV2ItemById')) {
+          return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_1' } } } });
+        }
+        return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_1' } } } });
+      }
+      if (method === 'POST' && /\/issues\/(\d+)\/comments$/.test(u)) {
+        postedComments.push({ url: u, body: JSON.parse(String(init?.body ?? '{}')).body });
+        return Response.json({ id: postedComments.length });
+      }
+      if (method === 'POST' && /\/issues\/(\d+)\/labels$/.test(u)) {
+        const num = Number(u.match(/\/issues\/(\d+)\/labels$/)[1]);
+        const list = addedLabels.get(num) ?? [];
+        list.push(...(JSON.parse(String(init?.body ?? '{}')).labels ?? []));
+        addedLabels.set(num, list);
+        return Response.json([]);
+      }
+      return Response.json({ ok: true });
+    };
+
+    const send = async (event, payload, delivery) => {
+      const body = JSON.stringify(payload);
+      const resp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-layer-b', body),
+            'x-github-event': event,
+            'x-github-delivery': delivery,
+          },
+          body,
+        }),
+        env,
+      );
+      assert.equal(resp.status, 200);
+      return resp.json();
+    };
+
+    try {
+      // 1. pull_request.enqueued moves Running #2254 -> InReview
+      const enq = await send(
+        'pull_request',
+        {
+          action: 'enqueued',
+          repository: REPO,
+          pull_request: {
+            number: 2300,
+            user: { login: BOT_LOGINS.worker },
+            head: { ref: 'agent/issue-2254', sha: sha2297, repo: REPO },
+            base: { ref: 'main', repo: REPO },
+          },
+        },
+        'del-enq-2254',
+      );
+      assert.equal(enq.state, 'InReview');
+      const rec2254 = (await (await stub.fetch('https://do/issue/2254')).json()).issue;
+      assert.equal(rec2254.activePrNumber, 2300);
+
+      // 2. issues.closed on #2250 finds live queued PR #2297 for dependent #2252 -> parks #2252 InReview (zero worker launch!)
+      await send(
+        'issues',
+        {
+          action: 'closed',
+          repository: REPO,
+          issue: {
+            number: 2250,
+            state: 'closed',
+            state_reason: 'completed',
+            node_id: 'I_2250',
+            user: { login: 'pycabbage' },
+            body: '',
+          },
+        },
+        'del-close-2250',
+      );
+      const rec2252 = (await (await stub.fetch('https://do/issue/2252')).json()).issue;
+      assert.equal(rec2252.state, 'InReview');
+      assert.equal(rec2252.activePrNumber, 2297);
+      assert.equal(
+        postedComments.some((c) => c.url.endsWith('/issues/2252/comments')),
+        false,
+      );
+
+      // 3. worker.failed(open-pr) for #2253 when PR #2298 is queued -> parks InReview with zero retry/decompose!
+      const openPrRes = await send(
+        'issue_comment',
+        {
+          action: 'created',
+          repository: REPO,
+          sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+          issue: { number: 2253, state: 'open' },
+          comment: {
+            body: `<!-- harness-v3:report ${JSON.stringify({
+              event: 'worker.failed',
+              issue: 2253,
+              attempt: 1,
+              idempotency_key: 'worker:2253:1',
+              run_id: 9001,
+              stage: 'open-pr',
+              signature: 'aaaaaaaaaaaaaaaa',
+            })} -->`,
+          },
+        },
+        'del-openpr-2253',
+      );
+      assert.equal(openPrRes.state, 'InReview');
+      const rec2253 = (await (await stub.fetch('https://do/issue/2253')).json()).issue;
+      assert.equal(rec2253.activePrNumber, 2298);
+      assert.equal(rec2253.substantiveFailures, 0);
+      assert.equal(
+        postedComments.some((c) => c.url.endsWith('/issues/2253/comments')),
+        false,
+      );
+
+      // 4. dispatch-worker live MQ guard on fresh issue.opened #2255 (whose PR #2299 is already queued) skips launch & reconciles InReview!
+      await send(
+        'issues',
+        {
+          action: 'opened',
+          repository: REPO,
+          issue: {
+            number: 2255,
+            node_id: 'I_2255',
+            state: 'open',
+            type: { name: 'Task' },
+            user: { login: 'pycabbage' },
+            body: 'Task',
+          },
+        },
+        'del-open-2255',
+      );
+      const rec2255 = (await (await stub.fetch('https://do/issue/2255')).json()).issue;
+      assert.equal(rec2255.state, 'InReview');
+      assert.equal(rec2255.activePrNumber, 2299);
+      assert.equal(
+        postedComments.some((c) => c.url.endsWith('/issues/2255/comments')),
+        false,
+      );
+
+      // 5. 8 consecutive identical worker.failed(stage=infra) reports halt #2663 with infra_loop + needs-owner
+      for (let i = 1; i <= FSM_THRESHOLDS.maxIdenticalInfraFailures; i++) {
+        await stub.fetch('https://do/event', {
+          method: 'POST',
+          body: JSON.stringify({ issueNumber: 2663, event: { type: 'dispatch.launch', killSwitch: false } }),
+        });
+        const infraRes = await send(
+          'issue_comment',
+          {
+            action: 'created',
+            repository: REPO,
+            sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+            issue: { number: 2663, state: 'open' },
+            comment: {
+              body: `<!-- harness-v3:report ${JSON.stringify({
+                event: 'worker.failed',
+                issue: 2663,
+                attempt: i,
+                idempotency_key: `worker:2663:${i}`,
+                run_id: 9100 + i,
+                stage: 'infra',
+                signature: 'cccccccccccccccc',
+              })} -->`,
+            },
+          },
+          `del-infra-2663-${i}`,
+        );
+        if (i < FSM_THRESHOLDS.maxIdenticalInfraFailures) {
+          assert.equal(infraRes.state, 'Ready');
+        } else {
+          assert.equal(infraRes.state, 'Halted');
+        }
+      }
+      const rec2663 = (await (await stub.fetch('https://do/issue/2663')).json()).issue;
+      assert.equal(rec2663.haltedReason, 'infra_loop');
+      assert.equal(rec2663.consecutiveInfraFailures, FSM_THRESHOLDS.maxIdenticalInfraFailures);
+      assert.deepEqual(addedLabels.get(2663), ['needs-owner']);
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
+  });
 });

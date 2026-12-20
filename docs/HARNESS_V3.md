@@ -22,13 +22,13 @@ States: `Backlog`, `Ready`, `Running`, `InReview`, `Done`, `Halted` (Project #3 
 |---|---|---|---|---|
 | (new) | `issue.opened`/typed | Task, trusted author, no blockers | `Ready`→`Running` | dispatch `worker` (`attempt=1`, `primary`) |
 | (new) | `issue.opened`/typed | Task, trusted author, blockers | `Backlog` | — |
-| `Backlog` | `blocker.closed` | blockers empty, live `needs-owner` absent, not halted | `Ready`→`Running` | dispatch `worker` |
-| `Backlog`/`Halted` | `operator.reset` (Project → `Ready`) | trusted operator, Task, trusted author, no blockers, no open PR | `Ready`→`Running` | reset cycle counters and `halted_reason` |
-| `Halted` | `blocker.closed` | blockers empty, live `needs-owner` absent | `Ready`→`Running` | reset cycle counters (keep `attemptCount`, `slow_used`) |
-| `Ready` | `dispatch.launch` | kill switch off | `Running` | `attempt_count++`, lease = now + 130m |
-| `Running` | `worker.pr_opened` | current attempt/fresh SHA | `InReview` | record PR/SHA, clear lease |
-| `Running`/`InReview` | `worker.failed` `stage=infra` | current attempt | `Ready`→`Running` | no substantive count; 60s backoff |
-| `Running`/`InReview` | `worker.failed` `stage=agent\|judge\|diff-review\|open-pr` | current attempt (stale ignored) | `Running`/slow/`Halted` | §3 |
+| `Backlog` | `blocker.closed` | unblocked, no live `needs-owner`, not halted | `Ready`→`Running` (`InReview` if MQ PR) | launch `worker` (or park `InReview` on live MQ PR) |
+| `Backlog`/`Halted` | `operator.reset` (Project→`Ready`) | trusted op, Task, trusted author, unblocked, no PR | `Ready`→`Running` | reset cycle counters & `halted_reason` |
+| `Halted` | `blocker.closed` | unblocked, no live `needs-owner` | `Ready`→`Running` (`InReview` if MQ PR) | reset counters (keep `attemptCount`, `slow_used`) |
+| `Ready` | `dispatch.launch` | kill switch off | `Running` | `attempt_count++`, 130m lease; MQ guard→`pr.enqueued` |
+| `Running` | `worker.pr_opened` / `pr.enqueued` | current attempt/fresh SHA (`pr.enqueued`: trusted Task, non-`Done`/`Halted`) | `InReview` | record PR/SHA, clear lease & infra streak |
+| `Running`/`InReview` | `worker.failed` `stage=infra` | current attempt | `Ready`→`Running` / `Halted` | non-substantive; 60s backoff; 8x same→`infra_loop` |
+| `Running`/`InReview` | `worker.failed` `agent\|judge\|diff-review\|open-pr` | current attempt (MQ `open-pr`→`InReview`) | `Running`/slow/`Halted` | §3 |
 | `Running` | `cron.lease_expired` | > 180m since launch, kill switch off | `Ready`→`Running` | `substantive_failures++` |
 | `InReview` | `review.changes_requested` | matches active PR SHA, not yet recorded | `Running` or `Halted` | append SHA; halt at 10 distinct SHAs |
 | `InReview` | `ci.failed` on active SHA | non-gate check failed | `Running` or `Halted` | dedup `ci-fail:<sha>`, `substantive_failures++` |
@@ -41,24 +41,24 @@ States: `Backlog`, `Ready`, `Running`, `InReview`, `Done`, `Halted` (Project #3 
 
 ## 3. Halts and escalation
 
-- Halt thresholds (`L-134`): `consecutive_identical_failures >= 4`, `substantive_failures >= 12`, `changes_requested_shas >= 10` distinct head SHAs.
-- `L-113` single slow escalation: when the first threshold is hit on `primary`, run exactly one more attempt with `OPENCODE_MODEL_SLOW` (`model_tier: slow_used`). If it hits a threshold again, the issue goes to `Halted` with `halted_reason` ∈ `identical_failure|substantive_cap|cr_pingpong|needs_owner`, Project → `Backlog`, label `needs-owner`, and one human summary comment.
-- Decompose: when `substantive_failures % 3 == 0`, `decompose_request_count < 3`, and `pm_decomposed_count < 3`, dispatch `pm` with `mode=decompose`.
-- Infra failures (`stage=infra`: runner loss, network, quota, checkout) never count as substantive and never move an issue toward a halt.
-- Only a trusted-operator reset or blocker close with live `needs-owner` absent restarts `Halted`. Cron never does.
+- Halt thresholds (`L-134`): `consecutive_identical_failures >= 4`, `substantive_failures >= 12`, `changes_requested_shas >= 10` distinct SHAs, or `consecutive_infra_failures >= 8` (same signature).
+- `L-113` single slow escalation: first substantive/CR threshold on `primary` runs 1 attempt with `OPENCODE_MODEL_SLOW` (`model_tier: slow_used`); next hit halts (`Halted`, `halted_reason` ∈ `identical_failure|substantive_cap|cr_pingpong|needs_owner|infra_loop`, Project → `Backlog`, `needs-owner`, one summary comment).
+- Decompose: at `substantive_failures % 3 == 0` with `decompose_request_count < 3` and `pm_decomposed_count < 3`, dispatch `pm` (`mode=decompose`).
+- Infra failures (`stage=infra`: runner loss, network, quota, checkout) never count as substantive; only 8 consecutive identical infra failures halt (`infra_loop`).
+- Only trusted-operator reset or blocker close with live `needs-owner` absent restarts `Halted`; cron never does.
 
 ## 4. Workflow topology (Path B, ADR-008/ADR-011)
 
 | Workflow | Triggers | Responsibilities |
 |---|---|---|
-| `ci.yml` | `pull_request` (`main`, `agent/issue-*`), `merge_group`, `push` (`main`), `workflow_call` (dependabot) | scope → tier0 → engine build → E2E tier1 + perf gate → **`Merge Gate (app-ci)`** and **`Merge Gate (engine-build)`** (exact ruleset check names) → preview deploy (PR) / `deploy-prod` (push). `deploy-prod` has job-scoped `permissions: {contents: read, actions: read}`, runs `tools/harness/verify-deploy-head.sh` (refuses only when a newer commit is already deployed), uploads with `--no-prune` (ADR-009), then `tools/harness/post-deploy-check.sh`. Bundle cache key comes only from `tools/harness/bundle-cache-key.sh`. |
-| `worker.yml` | `workflow_call` only | Isolated `worker` job (no push/App creds; prompt, judge and diff review loaded from trusted `main`), then `open-pr` job (fresh VM, `oc-worker` token). Posts the §5 report comment. |
-| `review.yml` | `pull_request`, `workflow_call` | Read-only `oc-pm` LLM review from trusted `main`. Exits 0 on both `APPROVE` and `REQUEST_CHANGES`; failure means an infra/parse error only. `auto-merge` runs `tools/harness/run-auto-merge.sh`. |
-| `pm.yml` | `workflow_call` only (no `issues:` trigger) | `replenish`, `decompose`, `client-error` via `tools/harness/pm/`. Untrusted text stays inside `<untrusted-data>` delimiters. |
+| `ci.yml` | `pull_request` (`main`, `agent/issue-*`), `merge_group`, `push` (`main`), `workflow_call` (dependabot) | scope → tier0 → engine build → E2E tier1 + perf gate → **`Merge Gate (app-ci)`** & **`Merge Gate (engine-build)`** (ruleset check names) → preview (PR) / `deploy-prod` (push). `deploy-prod` (`permissions: {contents: read, actions: read}`) runs `tools/harness/verify-deploy-head.sh`, uploads `--no-prune` (ADR-009), then `tools/harness/post-deploy-check.sh`. Cache key: `tools/harness/bundle-cache-key.sh`. |
+| `worker.yml` | `workflow_call` only | Isolated `worker` (no push/App creds; prompt/judge/diff-review from trusted `main`), then `open-pr` (fresh VM, `oc-worker` token); posts §5 report comment. |
+| `review.yml` | `pull_request`, `workflow_call` | Read-only `oc-pm` LLM review from trusted `main` (exits 0 on `APPROVE`/`REQUEST_CHANGES`; non-zero = infra/parse only). `auto-merge` runs `tools/harness/run-auto-merge.sh`. |
+| `pm.yml` | `workflow_call` only (no `issues:` trigger) | `replenish`, `decompose`, `client-error` via `tools/harness/pm/`. Untrusted text wrapped in `<untrusted-data>`. |
 | `quarantine.yml` | `workflow_dispatch`, `pull_request` `labeled: run-quarantine` | Sharded E2E quarantine; burndown runs `jq -e -f tools/e2e/judge-coverage.jq`. |
-| `dispatch.yml` | `issue_comment: created` (sole listener) | Job-level filter: `comment.user.login == 'oc-bridge-for-signature-studio[bot]'` and line 1 is the dispatch marker. Validates (§5), then routes via `workflow_call` to `worker`/`pm`/`ci` (dependabot)/`review` (recheck). |
+| `dispatch.yml` | `issue_comment: created` (sole listener) | Filter: `oc-bridge-for-signature-studio[bot]` + §5 line-1 dispatch marker; validates and routes via `workflow_call` to `worker`/`pm`/`ci`/`review`. |
 
-Guard invariants (`guard/deploy-lint.sh` + `spec/ci/workflows.test.mjs`): every external `uses:` is locked to an immutable 40-char SHA + `owner_id`/`repo_id` via `.github/workflows/actions.lock` (`gh actions-lock --verify` clean, server-enforced with `sha_pinning_required: true`) and local actions use inherently-pinned `$/`; `dispatch.yml` is the only `issue_comment` workflow; `workflow_dispatch` appears only in `quarantine.yml`; `permissions:` are job-scoped; inline `run:` blocks are at most 15 lines (longer logic goes in `tools/harness/*.sh`); YAML uses block style (`L-101`).
+Guard invariants (`guard/deploy-lint.sh` + `spec/ci/workflows.test.mjs`): external `uses:` pinned to 40-char SHA + `owner_id`/`repo_id` via `.github/workflows/actions.lock` (`gh actions-lock --verify`, `sha_pinning_required: true`); local actions use `$/`; `dispatch.yml` is the sole `issue_comment` workflow; `workflow_dispatch` only in `quarantine.yml`; job-scoped `permissions:`; inline `run:` ≤ 15 lines (extract to `tools/harness/*.sh`); block-style YAML (`L-101`).
 
 ## 5. Comment contracts
 
@@ -80,14 +80,14 @@ Validation (any violation → reject, no dispatch):
 
 `{"event":"worker.pr_opened"|"worker.failed"|"pm.done"|"pm.failed","issue":N,"attempt":A,"idempotency_key":"<echo of dispatch key>","run_id":<int>,"pr":M (pr_opened only),"stage":"infra|agent|judge|diff-review|open-pr" (failed only),"signature":"<16-hex sha256 prefix of normalized failure>" (failed only)}`
 
-`stage=infra` is non-substantive. `auto-merge-gate.mjs` posts `<!-- harness-v3:codeql-blocked pr=#M sha=<40-hex> -->` (`oc-worker[bot]`, 1x/PR+SHA) on CodeQL-blocked PRs → `ci.failed` (`CodeQL`).
+`stage=infra` is non-substantive (8x identical cap → `infra_loop`). `auto-merge-gate.mjs` posts `<!-- harness-v3:codeql-blocked pr=#M sha=<40-hex> -->` (`oc-worker[bot]`, 1x/PR+SHA) → `ci.failed` (`CodeQL`).
 
 ## 6. Cron allowlist (`HRN-19`, `L-115`)
 
-`scheduled()` runs at `*/2 * * * *`, enforces `MAX_SCHEDULED_SUBREQUESTS = 40` (counting `ghRest` retries + all DO ack/fail/KV calls with a 10-subrequest reserve), and runs only these four bounded tasks while `agent_kill_switch == "off"`:
-1. Drain kill-switch resume (`v3:kill_switch_resume`, ≤ 10 ticks, `L-119`: launches unblocked trusted `Ready` issues + deferred `InReview` auto-merge rechecks), or on steady-state ticks sweep unblocked trusted `Ready` issues aged > 5m (missed webhooks, `L-119`/`L-130`).
-2. Recover `Running` rows whose lease expired > 50m ago (> 180m total, `L-130`, max 8/tick) via `cron.lease_expired` (`ADR-002`/`ADR-008`).
-3. Flush due durable outbox entries (max 8/tick, atomic 60s in-flight claim lease).
+`scheduled()` (`*/2 * * * *`) enforces `MAX_SCHEDULED_SUBREQUESTS = 40` (counting `ghRest` retries + DO/KV calls, 10-subrequest reserve) and runs only 4 bounded tasks while `agent_kill_switch == "off"`:
+1. Drain kill-switch resume (`v3:kill_switch_resume`, ≤ 10 ticks, `L-119`: unblocked trusted `Ready` + deferred `InReview` rechecks), or steady-state sweep of `Ready` issues aged > 5m (`L-119`/`L-130`).
+2. Recover `Running` leases expired > 50m (> 180m total, `L-130`, max 8/tick) via `cron.lease_expired` (`ADR-002`/`ADR-008`).
+3. Flush due outbox entries (max 8/tick, atomic 60s lease).
 4. Sweep open same-repo `dependabot/*` → `main` non-draft PRs with `auto_merge == null` (max 3/tick) via `dependabot.ts`.
 
 Cron never restarts `Halted`, `Backlog`, or non-deferred `InReview` issues. Adding a task requires amending this list and `spec/bridge/cron.test.mjs`.
@@ -120,7 +120,7 @@ curl -fsS "$BRIDGE_BASE_URL/kill-switch"          # {"enabled":false}
 
 Rollback on any anomaly: set the kill switch to `on`, then run `cf workers deployments create --worker signature-studio-project-bridge --version <PREV_VERSION_ID>`, smoke-check, and set it back to `off`.
 
-Public routes: `GET /health`, `GET /kill-switch`, `POST /webhook` (HMAC-SHA256); everything else returns 404. Standing HMAC-authenticated (`BRIDGE_INTERNAL_SECRET`) operator routes: `POST /internal/report` (server-side, unused by Actions) and `POST /internal/seed` (permanent insert-only GitHub-to-DO reconciliation because DO SQLite has no external write channel; schema-validated, `authorTrusted` defaults to `false`, `InReview` requires `activePrNumber`/`activePrSha`, `Running` initializes `leaseExpiresAt`).
+Public routes: `GET /health`, `GET /kill-switch`, `POST /webhook` (HMAC-SHA256); all else 404. HMAC-authenticated (`BRIDGE_INTERNAL_SECRET`) operator routes: `POST /internal/report` (server-side, unused by Actions) and `POST /internal/seed` (insert-only GitHub→DO reconciliation; schema-validated, `authorTrusted` defaults `false`, `InReview` requires `activePrNumber`/`activePrSha`, `Running` initializes `leaseExpiresAt`).
 
 ## 8. Operator discipline
 
