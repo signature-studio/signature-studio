@@ -4,6 +4,7 @@ import {
   LOG_QUEUE_BYTES,
   LOG_QUEUE_LINES,
   LOG_TAIL_LINES,
+  engineLogSince,
   matchStopNotes,
   summarizeEngineLog,
 } from '../../src/engine/engine-log.ts';
@@ -129,6 +130,29 @@ describe('matchStopNotes', () => {
     expect(matchStopNotes('fle: indirect call to 0x33d6e70', notes)).toEqual([]);
     expect(matchStopNotes('', notes)).toEqual([]);
     expect(matchStopNotes('x', undefined)).toEqual([]);
+  });
+});
+
+describe('engineLogSince', () => {
+  it('within the limit: every line is kept, so none is lost, and a position at or past the end gives nothing', () => {
+    const kept = ['a', 'b', 'c'];
+    expect(engineLogSince(kept, 3, 0)).toEqual({ lines: ['a', 'b', 'c'], lost: 0 });
+    expect(engineLogSince(kept, 3, 2)).toEqual({ lines: ['c'], lost: 0 });
+    expect(engineLogSince(kept, 3, 3)).toEqual({ lines: [], lost: 0 });
+    expect(engineLogSince(kept, 3, 9)).toEqual({ lines: [], lost: 0 });
+  });
+
+  it('over the limit: the kept lines are the last ones printed, and the lines before them are lost from the start', () => {
+    const kept = ['c', 'd', 'e']; // the last 3 of the 5 lines printed
+    expect(engineLogSince(kept, 5, 0)).toEqual({ lines: ['c', 'd', 'e'], lost: 2 });
+    expect(engineLogSince(kept, 5, 2)).toEqual({ lines: ['c', 'd', 'e'], lost: 0 });
+    expect(engineLogSince(kept, 5, 3)).toEqual({ lines: ['d', 'e'], lost: 0 });
+    expect(engineLogSince(kept, 5, 5)).toEqual({ lines: [], lost: 0 });
+  });
+
+  it('a position in the range the page no longer keeps: the lines from its first kept line on, and the number of lost lines up to it', () => {
+    const kept = ['c', 'd', 'e'];
+    expect(engineLogSince(kept, 5, 1)).toEqual({ lines: ['c', 'd', 'e'], lost: 1 });
   });
 });
 

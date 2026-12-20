@@ -150,6 +150,17 @@ export function matchStopNotes(
   return notes.filter((n) => runtimeMessage.includes(n.contains)).map((n) => n.note);
 }
 
+/** the engine's lines from position `from` on (positions count every line printed, from 0), out of the `kept` lines the page still holds (the last ones of the `total` printed), and how many lines before `from` the page no longer holds */
+export function engineLogSince(
+  kept: readonly string[],
+  total: number,
+  from: number,
+): { lines: string[]; lost: number } {
+  const first = total - kept.length;
+  const start = Math.max(0, from);
+  return { lines: kept.slice(Math.max(0, start - first)), lost: Math.max(0, first - start) };
+}
+
 /** the lines the page takes per stream between two posts (A-21): at most LOG_QUEUE_LINES, of which the last LOG_TAIL_LINES are the most recent ones */
 export const LOG_QUEUE_LINES = 4096;
 export const LOG_TAIL_LINES = 1024;
