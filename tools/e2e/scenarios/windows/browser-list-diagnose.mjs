@@ -2,11 +2,11 @@
 // listeners are set before the project opens, when the list's face loads. Its steps are those of browser-face-tabs: the Welcome is closed, the default project opens,
 // the Browser is shown, and the page waits 10 s. Five probes are reported in notes and results (none of them decides ok):
 //   1. the face (iframe[data-ss-webview2]): its count, src, rectangle (CSS px) and load events;
-//   2. the face's document, read from the same origin: its body text length and its a and img counts, or that it is not reachable;
-//   3. the /_wv2/ responses of the page by status, and failedRequests (requestfailed and responses of 4xx or 5xx);
+//   2. the face's document: element counts and Preview candidates, or that it is not reachable;
+//   3. the /_wv2/ responses by status, details of errors and sampled HTML responses, and failedRequests;
 //   4. the engine log's webview2: lines (the first 20);
 //   5. the black share of the Browser window's rectangle in a screenshot (CSS px mapped to screenshot px).
-// ok is decided by the engine only: it is engine-idle when the run starts and when it ends, and the probes run to their end. A value that cannot be read is written as such.
+// ok is decided by engine-idle at the start and end. A value that cannot be read is written as such.
 import { windowTable } from '../../lib/common.mjs';
 import { absoluteRect, childrenOfClass } from '../../lib/dump.mjs';
 import { closeWelcome, dismissProblems, noThanks, sleep, waitProjectOpen, waitStable } from '../../lib/flow.mjs';
@@ -17,6 +17,8 @@ import { BROWSER } from '../../lib/windows.mjs';
 const FACE_ATTR = 'data-ss-webview2';
 const WV2_PATH = '/_wv2/';
 const SETTLE_MS = 10000;
+const HTML_RESPONSE_LIMIT = 20;
+const RESPONSE_READ_WAIT_MS = 5000;
 const WV2_LOG_LINES = 20;
 const LOG_CHARS = 300;
 const WEBVIEW2_LOG = /^(?:\[err\] )?webview2: /;
@@ -24,13 +26,14 @@ const UNREAD = '確認できない';
 const UNMEASURED = '未測定';
 
 const cut = (v, n = 200) => String(v ?? '').slice(0, n);
-const isWv2 = (url) => {
+const parseUrl = (url) => {
   try {
-    return new URL(url).pathname.startsWith(WV2_PATH);
+    return new URL(url);
   } catch {
-    return false;
+    return null;
   }
 };
+const hostPath = (url) => url ? `${url.host}${url.pathname}` : UNREAD;
 
 /** counts the face's load events: the window's total and each face's own (the capture listener of the document) */
 const FACE_LOADS = (attr) => {
@@ -49,7 +52,7 @@ const FACE_INFO = (attr) => Array.from(document.querySelectorAll(`iframe[${attr}
   const r = f.getBoundingClientRect();
   return {
     id: f.getAttribute('data-ss-webview2-id'),
-    src: f.getAttribute('src'),
+    src: f.getAttribute('src')?.split(/[?#]/, 1)[0] ?? null,
     srcdocChars: f.hasAttribute('srcdoc') ? (f.getAttribute('srcdoc') ?? '').length : null,
     rect: { left: r.left, top: r.top, width: r.width, height: r.height },
     loads: f.__e2eLoads ?? 0,
@@ -60,12 +63,28 @@ const FACE_DOCS = (attr) => Array.from(document.querySelectorAll(`iframe[${attr}
   try {
     const d = f.contentDocument;
     if (!d) return { reachable: false, reason: 'contentDocument は null' };
+    const previewCandidates = [];
+    let previewCount = 0;
+    for (const el of d.querySelectorAll('button, a, [aria-label], [title]')) {
+      const text = [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title')]
+        .find((value) => /preview|プレビュー/i.test(value ?? ''));
+      if (text === undefined) continue;
+      previewCount++;
+      if (previewCandidates.length < 5) previewCandidates.push({
+        tag: el.localName.slice(0, 80),
+        class: (el.getAttribute('class') ?? '').slice(0, 80),
+        text: text.trim().slice(0, 80),
+      });
+    }
     return {
       reachable: true,
-      location: String(d.location?.href ?? '').slice(0, 160),
+      location: String(d.location?.href ?? '').split(/[?#]/, 1)[0].slice(0, 160),
       bodyChars: d.body ? d.body.textContent.length : 0,
       a: d.querySelectorAll('a').length,
       img: d.querySelectorAll('img').length,
+      previewCount,
+      previewCandidates,
+      listItemCount: d.querySelectorAll('li, tr, [role=row], [role=option]').length,
     };
   } catch (e) {
     return { reachable: false, reason: `${e?.name ?? 'Error'}: ${String(e?.message ?? e).slice(0, 160)}` };
@@ -75,10 +94,15 @@ const FACE_DOCS = (attr) => Array.from(document.querySelectorAll(`iframe[${attr}
 /** the page's /_wv2/ responses by status (and the ones of a child frame: the faces'), its responses of 4xx or 5xx, and its failed requests; the listeners stay until stop() */
 function watchTraffic(page) {
   const t = { wv2ByStatus: {}, wv2FromFrame: 0, wv2Urls: [], responses4xx5xx: 0, requestFailed: 0, wv2Failed: 0, failures: [] };
+  const details = [];
+  const pending = [];
+  let htmlResponses = 0;
   const onResponse = (r) => {
     const status = r.status();
-    if (status >= 400) t.responses4xx5xx++;
-    if (!isWv2(r.url())) return;
+    const isError = status >= 400 && status < 600;
+    if (isError) t.responses4xx5xx++;
+    const url = parseUrl(r.url());
+    if (!url?.pathname.startsWith(WV2_PATH)) return;
     t.wv2ByStatus[status] = (t.wv2ByStatus[status] ?? 0) + 1;
     let fromFrame = false;
     try {
@@ -87,16 +111,42 @@ function watchTraffic(page) {
       fromFrame = false;
     }
     if (fromFrame) t.wv2FromFrame++;
-    if (t.wv2Urls.length < 5) t.wv2Urls.push(`${status} ${cut(r.url(), 160)}`);
+    if (t.wv2Urls.length < 5) t.wv2Urls.push(`${status} ${cut(hostPath(url), 160)}`);
+    const contentType = r.headers()['content-type'] ?? null;
+    const isHtml = contentType?.split(';', 1)[0].trim().toLowerCase() === 'text/html';
+    if (isHtml) htmlResponses++;
+    if (!isError && !(isHtml && htmlResponses <= HTML_RESPONSE_LIMIT)) return;
+
+    const detail = { host: url.host, path: url.pathname, status, contentType, bodyPrefix: null, hasCookie: null };
+    details.push(detail);
+    // Start reading immediately; Playwright may lose access to the body after a navigation.
+    pending.push(r.text().then((text) => { detail.bodyPrefix = cut(text); }).catch(() => {}));
+    pending.push(r.request().headerValue('cookie').then((value) => { detail.hasCookie = value !== null; }).catch(() => {}));
   };
   const onFailed = (r) => {
     t.requestFailed++;
-    if (isWv2(r.url())) t.wv2Failed++;
-    if (t.failures.length < 5) t.failures.push(`${r.failure()?.errorText ?? 'failed'} ${cut(r.url(), 160)}`);
+    const url = parseUrl(r.url());
+    if (url?.pathname.startsWith(WV2_PATH)) t.wv2Failed++;
+    if (t.failures.length < 5) t.failures.push(`${r.failure()?.errorText ?? 'failed'} ${cut(hostPath(url), 160)}`);
   };
   page.on('response', onResponse);
   page.on('requestfailed', onFailed);
-  return { t, stop: () => { page.off('response', onResponse); page.off('requestfailed', onFailed); } };
+  const stop = () => { page.off('response', onResponse); page.off('requestfailed', onFailed); };
+  async function responseDetails() {
+    stop();
+    let timer;
+    // An unfinished download must not turn this diagnostic into a failure or stall the scenario.
+    try {
+      await Promise.race([
+        Promise.all(pending),
+        new Promise((resolve) => { timer = setTimeout(resolve, RESPONSE_READ_WAIT_MS); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    return details.map((detail) => ({ ...detail }));
+  }
+  return { t, stop, responseDetails };
 }
 
 /** the black share of the Browser window's rectangle: pixels whose R, G and B are 0, in a screenshot of the page (the face is in it). A value that cannot be measured says why */
@@ -165,14 +215,18 @@ export default defineScenario({
       notes.push(`2. 面の文書: ${docs.length} 件`);
       for (const [i, d] of docs.entries()) {
         notes.push(d.reachable
-          ? `   面 ${i + 1}: 同一オリジンで届く（${d.location}）、body の文字数 ${d.bodyChars}、a ${d.a}、img ${d.img}`
+          ? `   面 ${i + 1}: 同一オリジンで届く（${d.location}）、body の文字数 ${d.bodyChars}、a ${d.a}、img ${d.img}、Preview の操作候補 ${d.previewCount} 件、一覧の項目候補 ${d.listItemCount} 件`
           : `   面 ${i + 1}: 届かない（${d.reason}）`);
+        for (const candidate of d.previewCandidates ?? []) notes.push(`      ${JSON.stringify(candidate)}`);
       }
 
       const { t } = traffic;
+      const responseDetails = await traffic.responseDetails();
       const failed = t.requestFailed + t.responses4xx5xx;
       notes.push(`3. /_wv2/ 応答（ステータス別）: ${JSON.stringify(t.wv2ByStatus)}、子フレームからの応答 ${t.wv2FromFrame} 件`);
       notes.push(`   failedRequests ${failed}（requestfailed ${t.requestFailed}、4xx・5xx の応答 ${t.responses4xx5xx}、/_wv2/ の失敗 ${t.wv2Failed}）`);
+      notes.push(`   応答の詳細: ${responseDetails.length} 件`);
+      for (const detail of responseDetails) notes.push(`      ${JSON.stringify(detail)}`);
 
       let logLines = null;
       try {
@@ -197,7 +251,7 @@ export default defineScenario({
       const results = {
         faces: { count: faces.length, items: faces, loadEventsTotal: loadsTotal },
         faceDocuments: docs,
-        wv2: { byStatus: t.wv2ByStatus, fromChildFrame: t.wv2FromFrame, urls: t.wv2Urls },
+        wv2: { byStatus: t.wv2ByStatus, fromChildFrame: t.wv2FromFrame, urls: t.wv2Urls, responseDetails },
         failedRequests: { total: failed, requestFailed: t.requestFailed, responses4xx5xx: t.responses4xx5xx, wv2Failed: t.wv2Failed, failures: t.failures },
         engineLog: { webview2Lines: wv2Lines ? wv2Lines.length : null, first20 },
         browserBlackShare: black,
