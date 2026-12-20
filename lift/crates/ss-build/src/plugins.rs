@@ -27,8 +27,9 @@ const EXTRA_IMPORTS: &str = "lift/harness/seeds/ship6-imports.txt";
 const HOOK_EXISTING: &str = "lift/harness/hooks/sigengine-delphi-effect-hook-points.txt";
 const XMOD_DIR: &str = "lift/out-app/xmod";
 const ALIGN: u64 = 0x1_0000;
-/// The end of the image area (Issue #1573, from 0x3AFD_0000 of Issue #1379): Balance's base 0xC1D0000 up to 0x48000000 (1,207,959,552 B), which holds the
-/// 165 images of the plugins with room for the external DLLs of Issue #1573 (image area B1). Must be the --global-base of link.rsp (the test the_global_base_is_the_one_of_the_link).
+/// The end of the image area (Issue #1573, from 0x3AFD_0000 of Issue #1379): 0x48000000 (1,207,959,552 B). The images are at the bases of BASES_TABLE
+/// (Issue #2244), and a new image is appended after its end (the room for the external DLLs of Issue #1573: image area B1). Must be the --global-base
+/// of link.rsp (the test the_global_base_is_the_one_of_the_link).
 const GLOBAL_BASE: u64 = 0x4800_0000;
 const FLENGINE_PE: &str = "binaries/win64/FLEngine_x64.dll";
 /// The sizes that bound the number of modules (realmods): the runtime's table, the handles of the cursor, and the harness's arrays.
@@ -2288,7 +2289,8 @@ mod tests {
     }
 
     /// Issue #2244 (PIN-03): an image that the table records keeps its base whatever is added after it: the recorded images of the real table
-    /// keep their bases when an effect that sorts before the generators is added, and the new effect goes after the table's end.
+    /// keep their bases when an effect that sorts before the generators is added, and the new effect goes after the table's end. Four recorded
+    /// bases are written out here (Issue #2765), so the expectation is not read back from the table it checks.
     #[test]
     fn the_recorded_bases_do_not_move_when_an_effect_is_added() {
         let table = parse_bases(include_str!("../../../../inputs/plugin-bases.tsv")).unwrap();
@@ -2300,6 +2302,19 @@ mod tests {
         let mut added = images.clone();
         added.insert(first_generator, ("effects.zz-new.zz_x64.dll".to_string(), 0x10001));
         let bases = assign_bases(0xC1CF000, &table, &added).unwrap();
+        let base_of = |key: &str| bases[added.iter().position(|(k, _)| k == key).unwrap()];
+        assert_eq!(base_of("control-creator.controlcreator.dll"), 0xc1d0000);
+        assert_eq!(base_of("effects.fruity-balance.fruity_balance_x64.dll"), 0xdfb0000);
+        assert_eq!(base_of("generators.sytrus.sytrus_x64.dll"), 0x21dc0000);
+        assert_eq!(
+            base_of("generators.fl-studio-mobile-rack.fl_studio_mobile_rack_x64.dll"),
+            0x24260000
+        );
+        assert_eq!(
+            base_of("effects.zz-new.zz_x64.dll"),
+            end,
+            "the new effect is not after the table's end"
+        );
         for ((key, _), base) in added.iter().zip(&bases) {
             match table.iter().find(|r| &r.content_key == key) {
                 Some(row) => assert_eq!(*base, row.base, "{key} moved"),
