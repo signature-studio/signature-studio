@@ -6,7 +6,7 @@ export default defineScenario({
   id: 'plugins/position-effects-fruity-delay-2-fruity-delay-2-x64',
   covers: ['plugins/window/effects-fruity-delay-2-fruity-delay-2-x64'],
   displays: ['4k-dpr1', '4k-random'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     const ins = await insertFromDatabase(guest, "Fruity Delay 2");
     if (!ins.ok) return { ok: false, engineState: (await guest.state())?.state ?? null, notes: ins.notes, results: ins.results };

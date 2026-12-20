@@ -22,7 +22,7 @@ function walkScenarioFiles(dir) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     const p = path.join(dir, entry.name);
     if (entry.isDirectory()) out.push(...walkScenarioFiles(p));
-    else if (entry.name.endsWith('.mjs') && !entry.name.startsWith('_')) out.push(p);
+    else if (entry.name.endsWith('.mjs') && entry.name !== '_generate.mjs') out.push(p);
   }
   return out;
 }
@@ -102,11 +102,11 @@ export function scanFeatureTsvMarks(featuresDir = defaultFeaturesDir) {
         for (const tok of cell.matchAll(/(#\d+|\bnew\b)/g)) marks.add(tok[1]);
       }
       for (const m of line.matchAll(
-        /\b(?:expectFail|expectStop)\s*(?:[:=]\s*|\s+)(\[[^\]]*\]|['"]?(?:#\d+|new)['"]?)/gi,
+        /\b(?:expectFail|expectStop)\s*(?:[:=]\s*|\s+)(\[[^\]]*\]|(?:['"`]?(?:#\d+|new)['"`]?(?:[\s,]+['"`]?(?:#\d+|new)['"`]?)*))/gi,
       )) {
         for (const tok of m[1].matchAll(/(#\d+|\bnew\b)/g)) marks.add(tok[1]);
       }
-      for (const m of line.matchAll(/['"](#\d+)['"]/g)) marks.add(m[1]);
+      for (const m of line.matchAll(/['"`](#\d+)['"`]/g)) marks.add(m[1]);
       for (const m of line.matchAll(/not (?:kept )?in this build\s*\((#\d+)\)/gi)) marks.add(m[1]);
       if (marks.size === 0) continue;
       markedRows++;

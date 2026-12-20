@@ -6,7 +6,7 @@ export default defineScenario({
   id: 'plugins/position-effects-vfx-script-vfx-script-x64',
   covers: ['plugins/window/effects-vfx-script-vfx-script-x64'],
   displays: ['4k-dpr1', '4k-random'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     const ins = await insertFromDatabase(guest, "VFX Script");
     if (!ins.ok) return { ok: false, engineState: (await guest.state())?.state ?? null, notes: ins.notes, results: ins.results };

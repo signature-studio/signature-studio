@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-luxeverb-luxeverb-x64',
   covers: ['plugins/effects/luxeverb-luxeverb-x64', 'plugins/window/effects-luxeverb-luxeverb-x64', 'plugins/param/effects-luxeverb-luxeverb-x64', 'plugins/audio/effects-luxeverb-luxeverb-x64', 'plugins/stop/effects-luxeverb-luxeverb-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Luxeverb", kind: 'effects' });
   },

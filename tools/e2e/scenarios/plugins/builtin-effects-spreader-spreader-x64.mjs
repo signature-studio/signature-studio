@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-spreader-spreader-x64',
   covers: ['plugins/effects/spreader-spreader-x64', 'plugins/window/effects-spreader-spreader-x64', 'plugins/param/effects-spreader-spreader-x64', 'plugins/audio/effects-spreader-spreader-x64', 'plugins/stop/effects-spreader-spreader-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Spreader", kind: 'effects' });
   },

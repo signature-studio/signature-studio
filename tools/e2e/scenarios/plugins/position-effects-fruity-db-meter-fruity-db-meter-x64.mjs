@@ -6,7 +6,7 @@ export default defineScenario({
   id: 'plugins/position-effects-fruity-db-meter-fruity-db-meter-x64',
   covers: ['plugins/window/effects-fruity-db-meter-fruity-db-meter-x64'],
   displays: ['4k-dpr1', '4k-random'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     const ins = await insertFromDatabase(guest, "Fruity dB Meter");
     if (!ins.ok) return { ok: false, engineState: (await guest.state())?.state ?? null, notes: ins.notes, results: ins.results };

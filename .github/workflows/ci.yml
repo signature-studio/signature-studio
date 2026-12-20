@@ -66,10 +66,95 @@ jobs:
           bash tools/harness/setup-trusted-ref.sh cleanup "$RUNNER_TEMP/mg-base"; exit "$rc"
       - id: detect
         run: bash tools/harness/detect-engine-scope.sh
+  audit-expect-fail-scan:
+    name: Scan E2E expectFail Marks (Zero-Token)
+    if: github.event_name != 'issue_comment'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Reject symlinks, non-mjs files, and obfuscated expectFail syntax (zero PR code)
+        run: |
+          set -euo pipefail; export LC_ALL=C
+          [ -z "$(find tools/e2e/scenarios tools/e2e/features -type l)" ]
+          [ -z "$(find tools/e2e/scenarios -type f ! -name '*.mjs')" ]
+          mapfile -d '' sc_f < <(find tools/e2e/scenarios -type f -name '*.mjs' ! -name '_generate.mjs' -print0)
+          [ "${#sc_f[@]}" -gt 0 ]
+          q='['"'"'"`]'
+          v="(?:null|undefined|${q}(?:new|#[1-9][0-9]*)${q})"
+          arr="\[\s*(?:${v}(?:\s*,\s*${v})*,?)?\s*\]"
+          key='\[(?:[^\[\]\n]|\[[^\[\]\n]*\])+\]\s*:'
+          sc_bad="(?m)^[ \t]*+(?!//)[^\n]*(?:(?<=[\w\$.'\"\`])expect(?:Fail|Stop)|expect(?:Fail|Stop)(?!\s*:\s*+(?:${v}|${arr})(?:\s*(?:,|}|//|$))))"
+          comp_re="(?m)^[ \t]*+(?!//)(?:(?:${key})|[^\n]*(?:(?:\{|,)\s*${key}|\\\\(?:u(?!FEFF)|x)[0-9a-fA-F{]|\\\\\r?$|\bdefineScenario\s*\(\s*(?:(?!\{)|\{[^{}]*\.\.\.)))"
+          for ((o = 0; o < ${#sc_f[@]}; o += 500)); do
+            rc=0; bad=$(grep -alPz "$sc_bad" -- "${sc_f[@]:o:500}" | tr '\0' '\n') || rc=$?; [ -z "$bad" ] || { printf 'sc_bad:\n%s\n' "$bad" >&2; exit 1; }; [ "$rc" -eq 1 ]
+            rc=0; cmp=$(grep -alPz "$comp_re" -- "${sc_f[@]:o:500}" | tr '\0' '\n') || rc=$?; [ -z "$cmp" ] || { printf 'comp_re:\n%s\n' "$cmp" >&2; exit 1; }; [ "$rc" -eq 1 ]
+          done
+      - name: Scan E2E expectFail marks as pure data (zero PR code executed)
+        run: |
+          set -euo pipefail; export LC_ALL=C
+          mapfile -d '' sc_f < <(find tools/e2e/scenarios -type f -name '*.mjs' ! -name '_generate.mjs' -print0)
+          mapfile -d '' ft_f < <(find tools/e2e/features -type f -name '*.tsv' -print0)
+          [ "${#sc_f[@]}" -gt 0 ]; [ "${#ft_f[@]}" -gt 0 ]
+          q='['"'"'"`]'; sc_re='\b(?:expectFail|expectStop)\s*:\s*(?:\[[^\]]*\]|'"$q"'#[0-9]+'"$q"')'
+          ft_re='\b(?:expectFail|expectStop)\s*(?:[:=]\s*|\s+)(?:\[[^\]]*\]|(?:'"$q"'?#[0-9]+'"$q"'?(?:[\s,]+'"$q"'?#[0-9]+'"$q"'?)*))'
+          ft_re+='|'"$q"'#[0-9]+'"$q"'|not (?:kept )?in this build\s*\(#[0-9]+\)'
+          ft_awk='!/^[[:space:]]*(#|$)/{if(!h[FILENAME]++){for(i=1;i<=NF;i++)if(tolower($i)~/^[[:space:]]*expect(fail|stop)[[:space:]]*$/)c[FILENAME,i]=1;next}'
+          ft_awk+='for(i=1;i<=NF;i++)if(c[FILENAME,i]){s=$i;gsub(/[\[\]]/,"",s);print "expectFail: ["s"]"};print}'
+          sc_raw=""; for ((o = 0; o < ${#sc_f[@]}; o += 500)); do rc=0; p=$(grep -ahPzo "$sc_re" -- "${sc_f[@]:o:500}" | tr '\0' '\n') || rc=$?; [ "$rc" -le 1 ]; sc_raw+="${p}"$'\n'; done
+          ft_txt=$(awk -F'\t' "$ft_awk" "${ft_f[@]}"); rc=0; ft_raw=$(grep -aioP "$ft_re" <<<"$ft_txt") || rc=$?; [ "$rc" -le 1 ]
+          rc=0; marks=$(grep -aoE '#[0-9]+' <<<"${sc_raw}${ft_raw}") || rc=$?; [ "$rc" -le 1 ]
+          mj=$(printf '%s\n' "$marks" | awk 'NF' | sort -u | jq -R . | jq -s -c '.')
+          jq -nc --argjson tf "${#sc_f[@]}" --argjson ff "${#ft_f[@]}" --argjson m "$mj" '{totalFiles:$tf,totalFeatureFiles:$ff,issueMarks:($m|map({mark:.}))}' > "$RUNNER_TEMP/expect-fail-scan.json"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: expect-fail-scan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/expect-fail-scan.json
+          retention-days: 1
+          if-no-files-found: error
+  audit-expect-fail:
+    name: Audit E2E expectFail (Live GitHub)
+    needs:
+      - audit-expect-fail-scan
+    if: github.event_name != 'issue_comment'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: read
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: expect-fail-scan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/expect-fail-scan
+      - name: Verify scanned marks are OPEN via live GitHub GraphQL (E2E-04)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail; scan="$RUNNER_TEMP/expect-fail-scan/expect-fail-scan.json"
+          jq -er '.totalFiles > 0 and .totalFeatureFiles > 0 and ((.issueMarks // []) | all(.mark | test("^#[1-9][0-9]*$")))' "$scan" >/dev/null
+          ids=$(jq -c '(.issueMarks // []) | map(.mark[1:]) | unique' "$scan"); count=$(jq 'length' <<<"$ids")
+          [ "$count" -eq 0 ] && { echo "audit-expect-fail: 0 issue marks"; exit 0; }
+          owner=${GH_REPO%%/*}; repo=${GH_REPO#*/}; bad=""
+          chk='$n[] as $i | .data.repository["i"+$i] | if .==null then "#\($i)\tUNKNOWN" elif .state!="OPEN" then "#\($i)\t\(.state):\(.stateReason//"-")" else empty end'
+          for ((off = 0; off < count; off += 50)); do
+            chunk=$(jq -c --argjson o "$off" '.[$o:$o+50]' <<<"$ids")
+            fields=$(jq -r '.[] | "i\(.): issue(number: \(.)) { state stateReason }"' <<<"$chunk" | tr '\n' ' ')
+            q="query(\$o: String!, \$r: String!) { repository(owner: \$o, name: \$r) { ${fields} } }"
+            res=""; for a in 1 2 3; do res=$(gh api graphql -F "o=$owner" -F "r=$repo" -f "query=$q") && break || { [ "$a" -lt 3 ] && sleep "$a" || exit 1; }; done
+            hit=$(jq -r --argjson n "$chunk" "$chk" <<<"$res"); [ -n "$hit" ] && bad+="${bad:+$'\n'}${hit}"
+          done
+          echo "audit-expect-fail: verified ${count} unique issue mark(s)"; [ -z "$bad" ] || { printf '%s\n' "$bad" >&2; exit 1; }
   tier0:
     name: Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)
-    needs: scope
-    if: always() && !cancelled() && (github.event_name == 'issue_comment' || needs.scope.result == 'success')
+    needs:
+      - scope
+      - audit-expect-fail
+    if: always() && !cancelled() && (github.event_name == 'issue_comment' || (needs.scope.result == 'success' && needs.audit-expect-fail.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
