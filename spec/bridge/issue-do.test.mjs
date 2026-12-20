@@ -849,30 +849,28 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
       false,
     );
 
-    // Unblock retry backoff transitions durably to escalate phase at outboxMaxAttempts;
-    // escalate phase NEVER dead-letters/drops on transient GitHub failures (caps backoff at 15m until completeUnblockEscalation),
-    // and malformed rows are purged by getNextAlarmTime().
-    let failRes = null;
+    // Unblock retry backoff NEVER dead-letters/halts on a retry-count cap (L-117/L-119/L-126):
+    // caps exponential backoff at 15m, requests a single diagnostic comment at outboxMaxAttempts,
+    // keeps blockedBy intact until recovery, and purges malformed rows in getNextAlarmTime().
     let cursorTs = T0 + 3000 + FSM_THRESHOLDS.outboxBaseRetryMs;
-    for (let i = 1; i <= FSM_THRESHOLDS.outboxMaxAttempts; i++) {
-      failRes = storeFc.failUnblockRetry(3002, cursorTs);
-      cursorTs = (failRes.nextAttemptAt ?? cursorTs) + 1;
-    }
-    assert.equal(failRes?.escalated, true);
-    let escRow = storeFc.listDueUnblockRetries(cursorTs).find((r) => r.closedIssue === 3002);
-    assert.equal(escRow?.phase, 'escalate');
+    let notifyCount = 0;
     for (let i = 1; i <= FSM_THRESHOLDS.outboxMaxAttempts + 3; i++) {
-      const escRetry = storeFc.failUnblockRetry(3002, cursorTs, escRow?.nextAttemptAt);
-      assert.equal(escRetry.deadLettered, false, 'escalate phase must never silently dead-letter');
-      assert.ok((escRetry.nextAttemptAt ?? 0) <= cursorTs + 15 * 60_000);
-      cursorTs = (escRetry.nextAttemptAt ?? cursorTs) + 1;
-      escRow = storeFc.listDueUnblockRetries(cursorTs).find((r) => r.closedIssue === 3002);
-      assert.equal(escRow?.phase, 'escalate');
+      const dueRow = storeFc.listDueUnblockRetries(cursorTs).find((r) => r.closedIssue === 3002);
+      assert.ok(dueRow, `retry row must remain durable on attempt ${i}`);
+      const res = storeFc.failUnblockRetry(3002, cursorTs, dueRow.nextAttemptAt);
+      assert.ok((res.nextAttemptAt ?? 0) > cursorTs);
+      assert.ok((res.nextAttemptAt ?? 0) <= cursorTs + 15 * 60_000);
+      if (res.notifyDiagnostic) {
+        notifyCount++;
+        storeFc.markUnblockRetryNotified(3002, res.nextAttemptAt);
+      }
+      cursorTs = (res.nextAttemptAt ?? cursorTs) + 1;
     }
-    storeFc.completeUnblockEscalation(3002, [3011, 3012, 3014], cursorTs, escRow?.nextAttemptAt);
-    assert.deepEqual(storeFc.getIssue(3011)?.blockedBy, []);
-    assert.deepEqual(storeFc.getIssue(3012)?.blockedBy, []);
-    assert.deepEqual(storeFc.getIssue(3014)?.blockedBy, []);
+    assert.equal(notifyCount, 1, 'diagnostic notification triggers once at outboxMaxAttempts');
+    assert.deepEqual(storeFc.getIssue(3011)?.blockedBy, [3002]);
+    assert.deepEqual(storeFc.getIssue(3012)?.blockedBy, [3002]);
+    assert.deepEqual(storeFc.getIssue(3014)?.blockedBy, [3002]);
+    storeFc.ackUnblockRetry(3002);
     assert.equal(
       storeFc.listDueUnblockRetries(cursorTs + 999_999).find((r) => r.closedIssue === 3002),
       undefined,
@@ -880,6 +878,16 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     storeFc.setMeta('unblock_retry:bad', JSON.stringify({ closedIssue: 0 }));
     storeFc.getNextAlarmTime();
     assert.equal(storeFc.getMeta('unblock_retry:bad'), null);
+
+    // Missing liveDependents array on issue.closed also auto-schedules unblock_retry fail-closed
+    storeFc.seedIssues([{ issueNumber: 3009, state: 'Running', isTask: true, authorTrusted: true }], T0 + 3100);
+    const closeNoLive = storeFc.applyEvent(
+      3009,
+      { type: 'issue.closed', stateReason: 'completed', killSwitch: false },
+      T0 + 3150,
+    );
+    assert.equal(closeNoLive.unblockRetryAt, T0 + 3150 + FSM_THRESHOLDS.outboxBaseRetryMs);
+    storeFc.ackUnblockRetry(3009);
 
     // Reopened blocker skips retryUnblockDependents safely
     storeFc.applyEvent(

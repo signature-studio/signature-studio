@@ -624,25 +624,12 @@ export const resolveLiveDependentsForClosedIssue = async (
   return { dependents, incomplete };
 };
 
-export const escalateUnblockRetryExhausted = async (
+export const notifyUnblockRetryDelayed = async (
   token: string,
   closedIssueNumber: number,
-  strandedDependents: readonly number[],
+  pendingDependents: readonly number[],
 ): Promise<void> => {
-  const marker = `<!-- harness-v3:unblock-retry-exhausted blocker=#${closedIssueNumber} -->`;
-  for (const depNum of strandedDependents) {
-    try {
-      await ghRest(
-        token,
-        "POST",
-        `/repos/${BRIDGE_CONFIG.repoFull}/issues/${depNum}/labels`,
-        { labels: [BRIDGE_CONFIG.needsOwnerLabel] },
-        false,
-      );
-    } catch (err) {
-      if (!isMissingIssueError(err)) throw err;
-    }
-  }
+  const marker = `<!-- harness-v3:unblock-retry-delayed blocker=#${closedIssueNumber} -->`;
   let comments: { items: RestIssueComment[]; truncated: boolean };
   try {
     comments = await fetchAllIssueComments(token, closedIssueNumber);
@@ -655,8 +642,8 @@ export const escalateUnblockRetryExhausted = async (
   );
   if (alreadyPosted) return;
   const depList =
-    strandedDependents.length > 0
-      ? ` (SQL-tracked: ${strandedDependents.map((n) => `#${n}`).join(", ")})`
+    pendingDependents.length > 0
+      ? ` (SQL-tracked: ${pendingDependents.map((n) => `#${n}`).join(", ")})`
       : "";
   try {
     await ghRest(
@@ -664,7 +651,7 @@ export const escalateUnblockRetryExhausted = async (
       "POST",
       `/repos/${BRIDGE_CONFIG.repoFull}/issues/${closedIssueNumber}/comments`,
       {
-        body: `${marker}\nLive dependent verification for closed blocker #${closedIssueNumber} failed after ${FSM_THRESHOLDS.outboxMaxAttempts}/${FSM_THRESHOLDS.outboxMaxAttempts} retries; dependents were held fail-closed${depList}. Inspect affected dependent issue(s), remove \`${BRIDGE_CONFIG.needsOwnerLabel}\` if appropriate, and post \`@oc-bridge reset\`.`,
+        body: `${marker}\nLive dependent verification for closed blocker #${closedIssueNumber} is still failing after ${FSM_THRESHOLDS.outboxMaxAttempts} attempts${depList}; dependents remain held fail-closed and DO alarm will keep retrying with capped 15m backoff until GitHub recovers.`,
       },
       false,
     );

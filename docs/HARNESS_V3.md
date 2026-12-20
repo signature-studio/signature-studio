@@ -36,7 +36,7 @@ States: `Backlog`, `Ready`, `Running`, `InReview`, `Done`, `Halted` (Project #3 
 | `InReview` | checks green + `oc-pm` approved | 1x/SHA (+1x CodeQL annotations) | `InReview` | dispatch `review-recheck` (`auto-merge`) |
 | `InReview` | `pr.closed_unmerged` | — | `Ready`→`Running` | clear PR |
 | `InReview`/`Running` | `operator.sendback` | trusted operator (`Running`: only after lease expires) | `Running` | `reason=operator-sendback` |
-| any | `issue.closed` | — | `Done` | unblock SQL+live `blocking` dependents in one tx (fail-closed on `needs-owner`, DO retry+escalate on API fail); `completed` Task → `pm` (`replenish`) |
+| any | `issue.closed` | — | `Done` | unblock SQL+live `blocking` dependents in one tx (fail-closed on `needs-owner`, hydrates unseeded Tasks, DO backoff retry on API fail); `completed` Task → `pm` (`replenish`) |
 | `Done` (closed issue) | `pull_request` `opened`/`reopened` (`agent/issue-N`) | verified `oc-worker[bot]` same-repo PR (`L-126`) | `Done` | close orphan PR with idempotent `<!-- harness-v3:orphan-pr-closed issue=#N -->` comment; keep Project `Done` |
 
 ## 3. Halts and escalation

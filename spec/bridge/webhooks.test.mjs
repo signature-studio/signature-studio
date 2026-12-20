@@ -2063,6 +2063,7 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         }),
       });
       let fail2521Graphql = true;
+      let fail2523Graphql = true;
       const addedLabelsByIssue = new Map();
       const prevHandler = globalThis.fetch;
       globalThis.fetch = async (url, init) => {
@@ -2127,7 +2128,14 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
             });
           }
           if (q.includes('blocking(') && parsed.variables?.num === 2523) {
-            return Response.json({ errors: [{ message: 'persistent graphql outage' }] });
+            if (fail2523Graphql) {
+              return Response.json({ errors: [{ message: 'persistent graphql outage' }] });
+            }
+            return Response.json({
+              data: {
+                repository: { issue: { blocking: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+              },
+            });
           }
           if (q.includes('blocking(') && parsed.variables?.num === 2522) {
             return Response.json({
@@ -2143,6 +2151,16 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
               },
             });
           }
+        }
+        if (method === 'GET' && u.endsWith('/issues/2394')) {
+          return Response.json({
+            number: 2394,
+            node_id: 'I_2394',
+            state: 'open',
+            type: { name: 'Task' },
+            user: { login: BOT_LOGINS.worker },
+            labels: [],
+          });
         }
         if (method === 'GET' && u.endsWith('/issues/2398')) {
           return Response.json({
@@ -2237,7 +2255,9 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         'recovered unblock_retry row must be acked',
       );
 
-      // (b) Persistent GraphQL failure on #2523 exhausts bounded DO retries and escalates cleanly (needs-owner on #2394 + diagnostic comment on #2523)
+      // (b) Prolonged GraphQL outage on #2523 keeps retrying with capped backoff (L-117/L-119/L-126:
+      //     NO needs-owner halt, NO clearing blockedBy, posts at most one diagnostic comment on #2523),
+      //     and self-heals automatically once GitHub recovers!
       const close2523 = await send(
         'issues',
         {
@@ -2255,46 +2275,41 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
         'del-2523-close-gql-perm-err',
       );
       assert.equal(close2523.state, 'Done');
-      for (let i = 0; i < 5; i++) {
+      for (let i = 0; i < 6; i++) {
         storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'unblock_retry:2523'");
         await doInst.alarm();
       }
-      const afterEsc2394 = (await (await stub.fetch('https://do/issue/2394')).json()).issue;
-      assert.equal(afterEsc2394.state, 'Backlog');
-      assert.deepEqual(afterEsc2394.blockedBy, []);
-      assert.deepEqual(addedLabelsByIssue.get(2394), [BRIDGE_CONFIG.needsOwnerLabel]);
+      const duringOutage2394 = (await (await stub.fetch('https://do/issue/2394')).json()).issue;
+      assert.equal(duringOutage2394.state, 'Backlog');
+      assert.deepEqual(duringOutage2394.blockedBy, [2523]);
+      assert.equal(addedLabelsByIssue.get(2394), undefined, 'L-117/L-126: must never apply needs-owner on retry cap');
+      const delayedNotes = postedComments.filter(
+        (c) =>
+          c.url.endsWith('/issues/2523/comments') &&
+          c.body.includes('<!-- harness-v3:unblock-retry-delayed blocker=#2523 -->') &&
+          c.body.includes('#2394'),
+      );
+      assert.equal(delayedNotes.length, 1, 'posts at most one deduplicated diagnostic comment during prolonged outage');
       assert.equal(
-        postedComments.some(
-          (c) =>
-            c.url.endsWith('/issues/2523/comments') &&
-            c.body.includes('<!-- harness-v3:unblock-retry-exhausted blocker=#2523 -->') &&
-            c.body.includes('#2394'),
-        ),
+        storage.sql.exec("SELECT k FROM kv_meta WHERE k = 'unblock_retry:2523'").toArray().length,
+        1,
+        'unblock_retry row must remain durable until GitHub recovers',
+      );
+      // Once GitHub recovers, the next DO alarm tick self-heals #2394 automatically with zero operator action!
+      fail2523Graphql = false;
+      storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'unblock_retry:2523'");
+      await doInst.alarm();
+      const healed2394 = (await (await stub.fetch('https://do/issue/2394')).json()).issue;
+      assert.equal(healed2394.state, 'Running');
+      assert.deepEqual(healed2394.blockedBy, []);
+      assert.equal(
+        postedComments.some((c) => c.url.endsWith('/issues/2394/comments') && c.body.includes('"reason":"unblocked"')),
         true,
       );
       assert.equal(
         storage.sql.exec("SELECT k FROM kv_meta WHERE k = 'unblock_retry:2523'").toArray().length,
         0,
-        'exhausted unblock_retry row must be acked once escalation succeeds',
-      );
-      // Prescribed operator recovery: after removing needs-owner, `@oc-bridge reset` on #2394 launches cleanly!
-      const reset2394 = await send(
-        'issue_comment',
-        {
-          action: 'created',
-          repository: REPO,
-          sender: { login: 'pycabbage', type: 'User' },
-          issue: { number: 2394, state: 'open' },
-          comment: { user: { login: 'pycabbage', type: 'User' }, body: '@oc-bridge reset' },
-        },
-        'del-2394-operator-reset-after-esc',
-      );
-      assert.equal(reset2394.state, 'Running');
-      assert.equal(
-        postedComments.some(
-          (c) => c.url.endsWith('/issues/2394/comments') && c.body.includes('"reason":"operator-reset"'),
-        ),
-        true,
+        'self-healed unblock_retry row must be acked',
       );
       // (c) Body-text-only blockers on #2522: Backlog #2397 WITH needs-owner stays held; Backlog #2396 WITHOUT needs-owner launches!
       const close2522 = await send(
