@@ -95,6 +95,23 @@ if [ "$live_state" != "open" ]; then
   exit 0
 fi
 
+mq_json=$(node "$script_dir/mq-guard.mjs" "$GH_REPO" "$ISSUE" || printf '{"queued":false}')
+if jq -e '.queued == true and (.pr | type) == "number" and .pr > 0' <<<"$mq_json" >/dev/null 2>&1; then
+  mq_pr=$(jq -r '.pr | tostring' <<<"$mq_json")
+  mq_sha=$(jq -r '.headSha // ""' <<<"$mq_json")
+  mq_state=$(jq -r '.mqState // "UNKNOWN"' <<<"$mq_json")
+  mq_pos=$(jq -r 'if .position == null then "?" else (.position | tostring) end' <<<"$mq_json")
+  echo "open-pr: PR #${mq_pr} on $branch is already queued in Merge Queue (state=${mq_state}, position=${mq_pos}); skipping edit and push to avoid GH006"
+  jq -cn \
+    --argjson issue "$ISSUE" \
+    --argjson pr "$mq_pr" \
+    --arg head_sha "$mq_sha" \
+    --arg mq_state "$mq_state" \
+    '{issue: $issue, ok: false, skipped: true, reason: "pr_queued", pr: $pr, head_sha: $head_sha, mq_state: $mq_state}' \
+    > "$RUNNER_TEMP/pr-out/open-pr.json"
+  exit 0
+fi
+
 if [ -n "$existing" ] && [ "$cur_base" = "$BASE_BRANCH" ]; then
   gh pr edit "$existing" --repo "$GH_REPO" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"
 fi

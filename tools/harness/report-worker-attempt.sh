@@ -86,9 +86,18 @@ fi
 # Strictly artifact-based fail-closed outcome (never infer success from workflow job conclusions).
 event="worker.failed"
 stage="$worker_stage"
+queued_skip="false"
+queued_head_sha=""
 if [ "$worker_stage" = "export" ] && [ "$agent_ok" = "true" ] && [ "$judge_ok" = "true" ] && [ "$export_ok" = "true" ] && [ "$pr_ok" = "true" ] && [ "$rev_ok" = "true" ]; then
   event="worker.pr_opened"
   stage=""
+elif [[ "${QUEUED_PR_NUMBER:-}" =~ ^[1-9][0-9]*$ ]] && [[ "${QUEUED_PR_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+  # Verified live by trusted worker/report.sh against GitHub GraphQL mergeQueueEntry.
+  event="worker.pr_opened"
+  stage=""
+  pr_num="$QUEUED_PR_NUMBER"
+  queued_head_sha="$QUEUED_PR_SHA"
+  queued_skip="true"
 else
   if [ "$worker_stage" = "export" ] && [ "$agent_ok" != "true" ]; then
     stage="agent"
@@ -134,7 +143,20 @@ fi
 
 # Build exact BridgeStateDO contract JSON (compact single line).
 if [ "$event" = "worker.pr_opened" ]; then
-  if [[ "$pr_num" =~ ^[1-9][0-9]*$ ]]; then
+  if [ "$queued_skip" = "true" ]; then
+    report_json=$(jq -cn \
+      --arg event "$event" \
+      --argjson issue "$ISSUE" \
+      --argjson attempt "$attempt" \
+      --arg key "$idempotency_key" \
+      --argjson run_id "$run_id" \
+      --argjson pr "$pr_num" \
+      --arg head_sha "$queued_head_sha" \
+      '{event: $event, issue: $issue, attempt: $attempt, idempotency_key: $key, run_id: $run_id, pr: $pr, head_sha: $head_sha}')
+    queued_state="${QUEUED_PR_STATE:-UNKNOWN}"
+    queued_pos="${QUEUED_PR_POSITION:-}"
+    human_summary="Worker attempt #${attempt} (tier=${tier}) skipped execution/push because PR #${pr_num} on \`agent/issue-${ISSUE}\` is already queued in Merge Queue (state=${queued_state}${queued_pos:+, position=${queued_pos}}); returning issue to In review. Run: ${run_url}"
+  elif [[ "$pr_num" =~ ^[1-9][0-9]*$ ]]; then
     report_json=$(jq -cn \
       --arg event "$event" \
       --argjson issue "$ISSUE" \
@@ -143,6 +165,7 @@ if [ "$event" = "worker.pr_opened" ]; then
       --argjson run_id "$run_id" \
       --argjson pr "$pr_num" \
       '{event: $event, issue: $issue, attempt: $attempt, idempotency_key: $key, run_id: $run_id, pr: $pr}')
+    human_summary="Worker attempt #${attempt} (tier=${tier}) opened/updated PR${pr_num:+ #$pr_num} on \`agent/issue-${ISSUE}\` and passed Independent Diff-Review. Run: ${run_url}"
   else
     report_json=$(jq -cn \
       --arg event "$event" \
@@ -151,8 +174,8 @@ if [ "$event" = "worker.pr_opened" ]; then
       --arg key "$idempotency_key" \
       --argjson run_id "$run_id" \
       '{event: $event, issue: $issue, attempt: $attempt, idempotency_key: $key, run_id: $run_id}')
+    human_summary="Worker attempt #${attempt} (tier=${tier}) opened/updated PR${pr_num:+ #$pr_num} on \`agent/issue-${ISSUE}\` and passed Independent Diff-Review. Run: ${run_url}"
   fi
-  human_summary="Worker attempt #${attempt} (tier=${tier}) opened/updated PR${pr_num:+ #$pr_num} on \`agent/issue-${ISSUE}\` and passed Independent Diff-Review. Run: ${run_url}"
 else
   report_json=$(jq -cn \
     --arg event "$event" \
