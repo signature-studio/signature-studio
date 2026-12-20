@@ -2378,6 +2378,32 @@ mod tests {
         }
     }
 
+    /// Issue #2741: the closure of ILVideo_x64.dll (the 8 DLLs of Shared\ffmpeg\x64\ in inputs/installer-files.tsv) has its rows in
+    /// inputs/plugin-image-sizes.tsv, each with the installer's SHA-256 and size, and a SizeOfImage above 0.
+    #[test]
+    fn the_ffmpeg_closure_has_its_image_sizes() {
+        let text = include_str!("../../../../inputs/plugin-image-sizes.tsv");
+        let rows: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect()).collect();
+        let closure: Vec<(String, (u64, String))> = installer()
+            .into_iter()
+            .filter(|(g, _)| g.starts_with("Shared\\ffmpeg\\x64\\") && g.to_lowercase().ends_with(".dll"))
+            .collect();
+        assert_eq!(closure.len(), 8, "the closure of ILVideo_x64.dll is 8 DLLs");
+        for (guest, (size, sha)) in &closure {
+            let row = rows
+                .iter()
+                .find(|f| f[0] == sha.as_str())
+                .unwrap_or_else(|| panic!("{guest}: no row in inputs/plugin-image-sizes.tsv"));
+            assert_eq!(
+                row[1].parse::<u64>().unwrap(),
+                *size,
+                "{guest}: the size is the installer's"
+            );
+            assert_eq!(row[3], guest.as_str(), "{guest}: the guest path is the installer's");
+            assert!(row[2].parse::<u64>().unwrap() > 0, "{guest}: SizeOfImage");
+        }
+    }
+
     #[test]
     fn bad_rows_stop_the_plugins() {
         let good = "key\tguest\trole\tsha256\tsize\thook\targs\tomit\n";
