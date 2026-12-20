@@ -10969,3 +10969,133 @@ fn gl_command_ring_two_threads_200k_records_arrive_in_order() {
 fn gl_command_ring_consumer_close_releases_a_blocked_producer() {
     run_gl_command_ring_suite("closed");
 }
+
+const C_CPU_LOAD_CAPTION_HARNESS: &str = r#"
+#include <assert.h>
+#include <math.h>
+#include <sys/mman.h>
+#include "ss_runtime.h"
+#include "ss_callback.h"
+#include "ss_hle.h"
+
+uint64_t R[16];
+ss_eflags FL;
+static uint64_t toolbar[0x810 / 8], gauge[0x3b8 / 8];
+static uint8_t xmm[16 * 16];
+static unsigned calls;
+static const char *expected;
+static uint64_t stored;
+
+void *ss_xmm_native_ptr(void) { return xmm; }
+
+uint64_t ss_call_guest(uint64_t va, uint64_t target, uint64_t text, uint64_t r8, uint64_t r9) {
+    assert(va == 0x7f31e0 && target == (uintptr_t)gauge && !r8 && !r9);
+    assert(ss_ld(text - 12, 2) == 1200 && ss_ld(text - 10, 2) == 2);
+    assert(ss_ld(text - 8, 4) == UINT32_MAX);
+    assert(ss_ld(text - 4, 4) == strlen(expected));
+    for (size_t i = 0; i <= strlen(expected); i++) assert(ss_ld(text + i * 2, 2) == (unsigned char)expected[i]);
+    stored = text;
+    calls++;
+    R[0] = R[1] = R[2] = 0;
+    FL.zf = 0;
+    xmm[32] = 0;
+    return 0;
+}
+
+static void __attribute__((noinline)) scribble_stack(void) {
+    volatile unsigned char junk[4096];
+    memset((void *)junk, 0x5a, sizeof junk);
+}
+
+static void check(const char *caption, unsigned expected_calls) {
+    expected = caption;
+    unsigned before = calls;
+    uint64_t regs[16];
+    memcpy(regs, R, sizeof regs);
+    FL.zf = 1;
+    xmm[32] = 37;
+    assert(ss_hle_cpu_load_caption() == 0);
+    assert(calls - before == expected_calls);
+    assert(memcmp(regs, R, sizeof regs) == 0 && FL.zf == 1 && xmm[32] == 37);
+    if (expected_calls) {
+        scribble_stack();
+        for (size_t i = 0; i <= strlen(caption); i++) assert(ss_ld(stored + i * 2, 2) == (unsigned char)caption[i]);
+    }
+}
+
+int main(void) {
+    void *base = (void *)0x015df000;
+    const size_t size = 0x01940000 - (uintptr_t)base;
+    assert(mmap(base, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == base);
+    const uint64_t ring = 0x193fbc8;
+    uint64_t ret = 0x11fb7b5;
+    R[4] = (uintptr_t)&ret;
+    R[1] = ring;
+    R[2] = 3;
+    ss_st(0x15dff90, 8, 0x193fbb0);
+    ss_st(0x15e2eb8, 8, 0x16ba6d0);
+    ss_st(0x15e4528, 8, 0x193fb78);
+    ss_st(0x15e1ed8, 8, 0x193fbb8);
+    ss_st(0x16ba6d0, 8, (uintptr_t)toolbar);
+    toolbar[0] = 0xdc66a8;
+    toolbar[0x808 / 8] = (uintptr_t)gauge;
+    gauge[0] = 0x7c6e60;
+    ss_st(ring - 8, 8, 3);
+
+    const float height = 20.0f, samples[] = {0.006f, 7.6f, 20.0f};
+    memcpy((void *)0x193fbb8, &height, sizeof height);
+    memcpy((void *)(uintptr_t)ring, samples, sizeof samples);
+    ss_st(0x193fbb0, 8, 0);
+    check(NULL, 0); // no history written
+    ss_st(0x193fbb0, 8, ring);
+
+    ss_st(0x193fb78, 4, 1);
+    check("0%", 1); // real sub-percent sample, even though Position is unchanged
+    ss_st(0x193fb78, 4, 2);
+    check("38%", 1);
+    ss_st(0x193fb78, 4, 0);
+    check("100%", 1); // wrapped cursor: use the newest entry, not the first
+    assert(memcmp((void *)(uintptr_t)ring, samples, sizeof samples) == 0);
+    assert(gauge[0x398 / 8] == 0);
+
+    ss_st(0x193fb78, 4, 3);
+    check(NULL, 0); // invalid cursor
+    ss_st(0x193fb78, 4, 1);
+    const float bad = NAN;
+    memcpy((void *)(uintptr_t)ring, &bad, sizeof bad);
+    check(NULL, 0); // invalid measurement
+    ret = 0x6817fd;
+    memcpy((void *)(uintptr_t)ring, samples, sizeof samples);
+    check(NULL, 0); // another caller of the history utility must not set the caption
+    assert(munmap(base, size) == 0);
+}
+"#;
+
+#[test]
+fn cpu_load_caption_uses_the_newest_guest_history_sample() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let runtime = root.join("lift/runtime");
+    let base = root.join(format!(".tmp-cpu-load-caption-{}", std::process::id()));
+    let c = base.with_extension("c");
+    let bin = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c.clone(), bin.clone()]);
+    fs::write(&c, C_CPU_LOAD_CAPTION_HARNESS).expect("write CPU Load test harness");
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-Wl,--gc-sections",
+        ])
+        .arg("-I")
+        .arg(&runtime)
+        .arg(&c)
+        .arg(runtime.join("ss_hle.c"))
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("compile CPU Load test harness");
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    assert!(Command::new(bin).status().expect("run CPU Load test harness").success());
+}
