@@ -737,6 +737,7 @@ static void switch_to(unsigned to)
  * ABOVE_NORMAL 1, HIGHEST 2, TIME_CRITICAL 15; the REALTIME levels -7..6 between them), so the level stands for the base priority. Off by default (ss_thread_set_priorities): every thread then counts as priority 0 and the rotation of decision 0122 is unchanged. Not modelled: the dynamic boosts (Learn "Priority Boosts"), THREAD_MODE_BACKGROUND_BEGIN's effect on the CPU priority (the pages say nothing about its value). */
 static int prio_on;
 static int boot_idle_seen;
+static int boot_wall_clock;
 static unsigned low_prio_rr;
 void ss_thread_set_priorities(int on) { prio_on = on; }
 int ss_thread_wall_paced(void)
@@ -747,7 +748,14 @@ static int32_t prio_of(unsigned i)
 {
     if (!prio_on) return 0;
     if (i == 0) return ss_proc_first_thread_priority ? ss_proc_first_thread_priority() : 0;
-    if (ss_thread_idle_hook && T[i].ps.prio < 0 && (T[i].is_dwm || !boot_idle_seen)) return 0;
+    if (ss_thread_idle_hook && T[i].ps.prio < 0) {
+        /* Keep the boot boost until the splash thread has published its first layered update. It needs
+         * this turn to process the startup message before CloseSplash. Once drawing, an overlay (unlike
+         * a DwmFlush timer) uses the below-normal quantum until the first idle, so repeated redraws
+         * do not get a full round-robin share alongside the ready main thread. Without a wall clock the
+         * anti-starvation turn of schedule_ex does not run, so the overlay keeps the boost there. */
+        if (boot_idle_seen ? T[i].is_dwm : (!boot_wall_clock || !T[i].is_dwm || T[i].is_dwm_timer)) return 0;
+    }
     return T[i].ps.prio;
 }
 
@@ -1189,6 +1197,7 @@ static int schedule_ex(int slice)
         if (ss_winmm_midi_in_poll) ss_winmm_midi_in_poll();
 #endif
         now_ms = ss_audio_now_ms ? ss_audio_now_ms() : -1.0;
+        boot_wall_clock = now_ms >= 0.0;
         if (now_ms >= 0.0) last_sched_ms = now_ms;
         if (!boot_idle_seen) boot_sched_note(now_ms);
         audio_block_update(now_ms, cur != 0 && !T[cur].is_dwm && prio_of(cur) > 0);
@@ -1258,9 +1267,8 @@ static int schedule_ex(int slice)
             int uo = pick_other_ui();
             if (uo >= 0) o = uo;
         }
-        /* Windows BalanceSetManager anti-starvation floor: during boot (!boot_idle_seen), prio_of() lifts
-         * below-normal threads to 0 for fair round-robin so TLayeredControlThread cannot lose FL's splash
-         * mode == mode_prev == 0 race; post-boot, rotate a 2 ms quantum every 50 ms across below-normal threads. */
+        /* Windows BalanceSetManager anti-starvation floor: rotate a 2 ms quantum every 50 ms across
+         * threads that prio_of() leaves below normal, including overlays that have started drawing during boot. */
         if (o >= 0 && (!(slice && prio_of((unsigned)o) < prio_of(cur)) ||
                        (slice && now_ms >= 0.0 && prio_of(cur) == 0 && prio_of((unsigned)o) < 0 &&
                         now_ms - low_prio_last_ms >= 50.0))) {

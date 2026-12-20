@@ -5571,8 +5571,24 @@ void ss_vfs_add_close_hook(int (*hook)(uint64_t h)) { (void)hook; }
 int ss_event_wait_state(uint64_t h, int consume) { (void)h; (void)consume; return -1; }
 int ss_event_wait_os(uint64_t h, uint32_t ms) { (void)h; (void)ms; return -1; }
 uint32_t *ss_event_multi_futex(uint32_t **waiters_out) { if (waiters_out) *waiters_out = NULL; return NULL; }
-double ss_audio_now_ms(void) { return -1.0; }
-int ss_audio_paced(void) { return 0; }
+static double g_wall_ms = -1.0;
+static int g_audio_playing;
+static unsigned g_audio_waits;
+double ss_audio_now_ms(void) { return g_wall_ms; }
+int ss_audio_paced(void) { return g_audio_playing; }
+int ss_audio_wait_until(uint64_t dl)
+{
+    CHECK(g_audio_playing && dl > g_vclock);
+    g_audio_waits++;
+    g_wall_ms += (double)(dl - g_vclock) / SS_TICKS_PER_MS;
+    return 2; /* Host reached the deadline. */
+}
+int ss_thread_idle_hook(uint64_t now, uint64_t next, uint64_t *adv)
+{
+    (void)now; (void)next; (void)adv;
+    CHECK(0); /* No scenario should enter the host wait. */
+    return 0;
+}
 
 /* The guest stack of a CreateThread is allocated here; the scenario "two-creators" makes the first creator yield in it, with its place taken and not yet filled. fail_alloc makes the
  * next allocation fail. */
@@ -5750,6 +5766,72 @@ static void scenario_failed_create_keeps_the_index(void)
     while (!ss_thread_is_done(1)) ss_thread_sleep("wait", 1);
 }
 
+static unsigned overlay_step;
+
+static void boot_overlay(uint64_t arg)
+{
+    (void)arg;
+    CHECK(ss_thread_wall_paced() == g_audio_playing);
+    overlay_step = 1;
+    ss_thread_mark_ui_overlay();
+    ss_progress_slice(); /* Back to the ready main thread after the first update. */
+    overlay_step = 2;
+    if (g_wall_ms >= 0.0) g_wall_ms = 101.0;
+    ss_progress_slice(); /* The overlay keeps its anti-starvation turn for 2 ms. */
+    overlay_step = 3;
+    if (g_wall_ms >= 0.0) g_wall_ms = 102.0;
+    ss_progress_slice(); /* The turn has expired. */
+    overlay_step = 4;
+}
+
+static void scenario_boot_overlay(int audio_playing)
+{
+    uint64_t h = ss_thread_spawn(boot_overlay, 0);
+    int i = handle_index(h), ok;
+    ss_thread_pstate *ps = ss_thread_pstate_of(h, &ok);
+
+    CHECK(ok && ps && i > 0);
+    ps->prio = -1;
+    ss_thread_set_priorities(1);
+    g_audio_playing = audio_playing;
+    g_wall_ms = 100.0;
+
+    ss_progress_slice(); /* The initial boost gives the unstarted overlay its first turn. */
+    CHECK(overlay_step == 1);
+    ss_progress_slice(); /* First below-normal turn. */
+    CHECK(overlay_step == 3);
+    ss_progress_slice(); /* A ready overlay does not take another turn immediately. */
+    CHECK(overlay_step == 3);
+    CHECK(g_audio_waits == 0); /* With runnable work, audio does not wait for a deadline. */
+    ss_thread_sleep("main blocked", 1); /* With no ready main, let the overlay run. */
+    CHECK(overlay_step == 4 && ss_thread_is_done((unsigned)i));
+    CHECK(g_audio_waits == (unsigned)audio_playing); /* Preserve idle pacing for active audio. */
+}
+
+/* Without a wall clock (no audio consumer) the anti-starvation turn cannot run, so the boost of the overlay stays and it shares the turns with the ready main thread. */
+static void scenario_boot_overlay_no_clock(void)
+{
+    uint64_t h = ss_thread_spawn(boot_overlay, 0);
+    int i = handle_index(h), ok;
+    ss_thread_pstate *ps = ss_thread_pstate_of(h, &ok);
+
+    CHECK(ok && ps && i > 0);
+    ps->prio = -1;
+    ss_thread_set_priorities(1);
+    g_audio_playing = 0;
+    g_wall_ms = -1.0;
+
+    ss_progress_slice(); /* The initial boost gives the unstarted overlay its first turn. */
+    CHECK(overlay_step == 1);
+    ss_progress_slice(); /* The boost keeps the overlay in the round robin after its first layered update. */
+    CHECK(overlay_step == 2);
+    ss_progress_slice();
+    CHECK(overlay_step == 3);
+    CHECK(g_audio_waits == 0);
+    ss_thread_sleep("main blocked", 1); /* With no ready main, let the overlay run to its end. */
+    CHECK(overlay_step == 4 && ss_thread_is_done((unsigned)i));
+}
+
 /* Issue #2515: the first thread ends the process, by ExitThread or by the end of a program thread that resolves to the first thread. Both are exit requests: they reach
  * ss_stop_process_end (never ss_stop, which a plugin call catches), so the run ends with the stop line that names the call. */
 static void scenario_first_thread_exit_ends_the_process(void)
@@ -5770,6 +5852,9 @@ int main(int argc, char **argv)
     else if (argc == 2 && strcmp(argv[1], "two-creators-calloc") == 0) scenario_two_creators_calloc_yield();
     else if (argc == 2 && strcmp(argv[1], "two-creators-full-table") == 0) scenario_two_creators_in_a_full_table();
     else if (argc == 2 && strcmp(argv[1], "create-fails-keeps-index") == 0) scenario_failed_create_keeps_the_index();
+    else if (argc == 2 && strcmp(argv[1], "boot-overlay") == 0) scenario_boot_overlay(0);
+    else if (argc == 2 && strcmp(argv[1], "boot-overlay-playing") == 0) scenario_boot_overlay(1);
+    else if (argc == 2 && strcmp(argv[1], "boot-overlay-no-clock") == 0) scenario_boot_overlay_no_clock();
     else if (argc == 2 && strcmp(argv[1], "first-thread-exit") == 0) scenario_first_thread_exit_ends_the_process();
     else if (argc == 2 && strcmp(argv[1], "first-thread-end-running") == 0) scenario_first_thread_end_running_ends_the_process();
     else return 2;
@@ -5871,6 +5956,20 @@ fn two_create_thread_calls_never_share_a_reused_place_when_the_table_is_full() {
 #[test]
 fn failed_create_thread_gives_its_place_back_and_the_next_one_takes_the_same_index() {
     run_native_thread_harness("create_failed", "create-fails-keeps-index");
+}
+
+/// Issue #2686: a below-normal splash thread gets its initial turn, but after its first layered update
+/// it does not compete at normal priority with the runnable main thread during boot.
+#[test]
+fn boot_overlay_uses_below_normal_turns_after_its_first_layered_update() {
+    run_native_thread_harness("boot_overlay", "boot-overlay");
+    run_native_thread_harness("boot_overlay_playing", "boot-overlay-playing");
+}
+
+/// Issue #2686: without a wall clock (no audio consumer) the anti-starvation turn cannot run, so the overlay keeps the boot boost.
+#[test]
+fn boot_overlay_keeps_its_boost_without_a_wall_clock() {
+    run_native_thread_harness("boot_overlay_no_clock", "boot-overlay-no-clock");
 }
 
 /// Issue #2515 (PIN-04): the ExitThread of the first thread and the end of a program thread that resolves to the first thread end the process. Both reach
