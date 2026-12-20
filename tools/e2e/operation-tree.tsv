@@ -411,7 +411,7 @@ window/piano/riff-open	window/piano	action	Piano roll: riff machine opens (TOOLS
 window/piano/snap	window/piano	action	Piano roll: snap	windows/piano/snap	features/windows.tsv	the caption's magnet (54 px from its left at a 23 px caption height); Main, then Bar: the grid changes by at least 40 px, and Main takes it back (piano-snap)	index
 window/piano/zoom	window/piano	action	Piano roll: zoom	windows/piano/zoom	features/windows.tsv	Ctrl + wheel (3 notches) over the grid's centre (0.5 x, 0.45 y): the grid changes by at least 1000 px (piano-zoom)	index
 window/piano/undo	window/piano	action	Piano roll: Undo	windows/piano/undo	features/windows.tsv	Ctrl+Z after a note is added; the grid is the picture before the note (piano-note-undo)	index
-window/piano/redo	window/piano	action	Piano roll: Redo	windows/piano/redo	features/windows.tsv	not covered: after a note delete in the same page, Edit > #1 (menus/item/edit-1) restores the deleted note, not the note taken back by Ctrl+Z (Ctrl+Y does not redo; piano-note-redo, marked new)	index
+window/piano/redo	window/piano	action	Piano roll: Redo	windows/piano/redo	features/windows.tsv	Ctrl+Z after a note is added, then Edit > Redo (down to the Redo row after inspecting the Edit drop-down highlight): the grid is the picture with the note once more (piano-note-redo)	index
 window/mixer	root	window	Mixer				index
 window/mixer/insert-select	window/mixer	action	Mixer insert: select (a click)	windows/mixer/insert-select	features/windows.tsv	click an insert slot (the insert area's hash)	index
 window/mixer/insert-open	window/mixer	action	Mixer insert: open	windows/mixer/insert-open	features/windows.tsv	windows/mixer-insert-open	index
