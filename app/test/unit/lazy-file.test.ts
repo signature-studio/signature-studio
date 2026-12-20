@@ -486,6 +486,38 @@ describe('downloadLazy: the page side (verified, written to the stored copy, rea
     }
   });
 
+  it('keeps on-demand downloads unpaced and joins them after a background wait', async () => {
+    const asset = ref('one.dll', '/a/one.dll', body);
+    const { store } = newStore();
+    const item = { ref: asset, feed: new LazyFileFeed(makeLazyShared(1), 0) };
+    let hits = 0;
+    const opts = {
+      store,
+      hashStored: hashStoredBlob,
+      fetchImpl: async () => {
+        hits++;
+        return new Response(new Uint8Array(body));
+      },
+    };
+    const inFlight = new Map<string, Promise<LazyResult>>();
+    let admit!: () => void;
+    const turn = new Promise<void>((resolve) => {
+      admit = resolve;
+    });
+    const background = downloadLazy([item], opts, undefined, inFlight, () => turn);
+    expect(hits).toBe(0);
+    expect(inFlight.has(asset.path)).toBe(false);
+
+    const demand = downloadOneLazy(item, opts);
+    inFlight.set(asset.path, demand);
+    const result = await demand;
+    expect(result.ok).toBe(true);
+    expect(hits).toBe(1);
+    admit();
+    expect((await background)[0]).toBe(result);
+    expect(hits).toBe(1);
+  });
+
   it('closes the server', () => {
     server.close();
   });
@@ -817,7 +849,7 @@ describe('a full storage quota (Issue #2160): the background stops, an on-demand
     const feed = new LazyFileFeed(shared, 0);
     const opts = { baseUrl: base, store: AssetStore.open(fakeEnv(new FakeDir())), hashStored: hashStoredBlob };
     const inFlight = new Map<string, Promise<LazyResult>>();
-    // the download that starts at first idle (main.ts startLazy): no on-demand delivery
+    // the download that starts at the engine's start (main.ts wireLazyDownloads): no on-demand delivery
     const background = downloadLazy([{ ref: r, feed }], opts, undefined, inFlight);
     const joined: Promise<LazyResult>[] = [];
     const got = await readLazyInWorker(shared, meta('flaky.bin', 'flaky.bin', other.length, 0), (path) => {

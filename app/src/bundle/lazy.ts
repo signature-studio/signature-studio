@@ -1,4 +1,4 @@
-// Issue #1314 (PROVISIONAL): the downloads that start when the engine has started (manifest.lazy), one after another in the manifest's order. Each file is fetched and verified the way the
+// Issue #1314 (PROVISIONAL): the downloads that start when the engine has started (manifest.lazy), one after another in the order the start gives (lazy-start.ts). Each file is fetched and verified the way the
 // start-up assets are (loader.ts fetchAssetToStore: the size and the SHA-256 from the manifest), written into the stored copy in OPFS as it arrives, and only then is its state set (engine/lazy-file.ts).
 // A file that fails does not stop the others: its state is set to failed (a read of it then fails by name) and the failure is returned for the page to show.
 // Issue #2160: when the browser's storage quota is full, a background download stops there (the rest are not fetched; each file stays WAITING, so the engine's read asks for it again).
@@ -98,10 +98,17 @@ export async function downloadLazy(
   opts: LazyLoadOptions,
   onResult?: (r: LazyResult) => void,
   existing?: Map<string, Promise<LazyResult>>,
+  waitForTurn?: (item: LazyDownload) => Promise<void> | undefined,
 ): Promise<LazyResult[]> {
   const out: LazyResult[] = [];
   for (const item of items) {
     const path = item.ref.path;
+    // Do not reserve an in-flight slot while pacing: an engine read can start
+    // immediately, and we join that download once the background turn comes.
+    if (!existing?.has(path)) {
+      const turn = waitForTurn?.(item);
+      if (turn) await turn;
+    }
     const prev = existing?.get(path);
     const r = prev ? await prev : await startOne(item, path);
     out.push(r);
