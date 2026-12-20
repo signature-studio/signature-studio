@@ -6,6 +6,8 @@
 // (the VFX folders are not extracted; the layout test reads only the plan's folders and says so when a row it needs is missing).
 // Issue #2678: the Shared\ffmpeg\x64\ DLLs of inputs/installer-files.tsv are rows too, and they are required: one of them that the tree does not have
 // stops the script (exit 1) instead of being left out, so the closure of ILVideo_x64.dll is measured whole.
+// Issue #2741: the required rows are looked for in lift/out-app/host-extra/resources too, after host (the installer's Shared\ffmpeg\x64\ DLLs are
+// extracted there); the other rows are looked for in host only, so the output gains the closure's rows and no others.
 // Output (stdout): one row per matched DLL: SHA-256, file size, SizeOfImage (the PE optional header), and the installer path.
 // Nothing is written except stdout. Exit code 0 on success, 1 when a matched file is not a PE or a required DLL is not in the tree, 2 on a usage error.
 import crypto from 'node:crypto';
@@ -20,6 +22,7 @@ if (process.argv.length !== 2) {
 }
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const host = join(root, 'lift', 'out-app', 'host');
+const hostExtra = join(root, 'lift', 'out-app', 'host-extra', 'resources');
 const rows = fs.readFileSync(join(root, 'inputs', 'plugin-classes.tsv'), 'utf8').replace(/\r\n/g, '\n').split('\n').slice(1).filter((l) => l !== '').map((l) => {
   const f = l.split('\t');
   return { guest: f[0], size: Number(f[1]), sha: f[2], required: false };
@@ -50,20 +53,23 @@ function* files(dir) {
 }
 
 const found = new Map();
-for (const p of files(host)) {
-  const size = fs.statSync(p).size;
-  const cands = bySize.get(size);
-  if (!cands) continue;
-  const data = fs.readFileSync(p);
-  const sha = crypto.createHash('sha256').update(data).digest('hex');
-  const hit = cands.find((r) => r.sha === sha);
-  if (!hit || found.has(sha)) continue;
-  const image = sizeOfImage(data);
-  if (typeof image !== 'number') {
-    process.stderr.write(`image-sizes: ${hit.guest}: ${image}\n`);
-    process.exit(1);
+for (const [dir, wanted] of [[host, () => true], [hostExtra, (r) => r.required]]) {
+  if (!fs.existsSync(dir)) continue;
+  for (const p of files(dir)) {
+    const size = fs.statSync(p).size;
+    const cands = (bySize.get(size) ?? []).filter(wanted);
+    if (!cands.length) continue;
+    const data = fs.readFileSync(p);
+    const sha = crypto.createHash('sha256').update(data).digest('hex');
+    const hit = cands.find((r) => r.sha === sha);
+    if (!hit || found.has(sha)) continue;
+    const image = sizeOfImage(data);
+    if (typeof image !== 'number') {
+      process.stderr.write(`image-sizes: ${hit.guest}: ${image}\n`);
+      process.exit(1);
+    }
+    found.set(sha, { size, image, guest: hit.guest });
   }
-  found.set(sha, { size, image, guest: hit.guest });
 }
 
 const missing = rows.filter((r) => !found.has(r.sha));
