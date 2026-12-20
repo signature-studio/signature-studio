@@ -1,4 +1,4 @@
-// audio/sample-rate-matches: the context, the ring and the configured rate are equal. Check: sample-rate (lib/audio.mjs). The display is 4k-dpr1: the output's numbers do not depend on the DPR.
+// audio/sample-rate-matches: the active AudioContext sample rate matches the guest-written output ring W.RATE (during active publishing) and the input ring IN_W.RATE. Check: sample-rate (lib/audio.mjs). The display is 4k-dpr1: the output's numbers do not depend on the DPR.
 import { defineScenario } from '../../lib/scenario.mjs';
 import { runCheck } from '../../lib/audio.mjs';
 
