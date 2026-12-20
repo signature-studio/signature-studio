@@ -312,7 +312,7 @@ declare global {
 
 const view = new DesktopView($('desktop'));
 // decision 0193 / 0216 (opfs1) / Issue #1519: the engine's Open, Save and folder dialogs are answered by the person in the page's file manager window (OPFS, files/engine-dialog.ts), never by the browser's own chooser; the answer goes to the Worker, never to a server
-const engineFiles = new EngineFiles((kind, text) => addLog(kind, text), $('filedlg'));
+const engineFiles = new EngineFiles((kind, text) => addLog(kind, text));
 const fileDlgView = new FileDialogView($('filedlg'), {
   answer: (id, answer) => client.answerFileDlg(id, answer),
   closed: () => $('desktop').focus({ preventScroll: true }),
@@ -1394,9 +1394,8 @@ const client = new EngineClient({
     });
     fileDlgView.show(id, request);
   },
-  fileDlgProgress: (id, done, total) => fileDlgView.progress(id, done, total),
   savedFile(f) {
-    // a Save whose place the person chose in the file window is copied to that OPFS path (engine-dialog.ts copyToOpfs), so it is not handed to the browser's download too
+    // OPFS Save targets are already written in place by the engine.
     const target = engineFiles.takePendingSave(f.guestPath);
     addLog(
       'info',
@@ -1405,14 +1404,14 @@ const client = new EngineClient({
         : `the engine finished writing a file it was asked to save (${f.size} bytes); it is listed under "Files the engine wrote"`,
     );
     if (target === null) {
-      savedView.addDownload(f);
+      void engineFiles.readSaved(f.opfsPath).then(
+        (file) => savedView.addDownload(f, file),
+        (e: unknown) => addLog('warn', `The saved file could not be downloaded: ${String(e)}`),
+      );
       return;
     }
-    void engineFiles
-      .copyToOpfs(f, target, (error) => savedView.addFailed(f, error))
-      .then((opfsPath) => {
-        if (opfsPath !== null) savedView.addPlaced(f, opfsPath);
-      });
+    engineFiles.recordSaved(f);
+    savedView.addPlaced(f, f.opfsPath);
   },
   inputDone: (items) => app.latency.done(items),
   inputDropped: (seq, reason) => app.latency.dropped(seq, reason),

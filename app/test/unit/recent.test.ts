@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  fileRecord,
   RECENT_KEY,
   RECENT_MAX,
   recentAfterOpen,
@@ -33,7 +32,9 @@ describe('recent: the records of the journal', () => {
   });
 
   it('writes a file record (op 5): the path is the key, the content is the data', () => {
-    const p = whole(fileRecord('C:\\Users\\user\\Downloads\\x.flp', Uint8Array.from([1, 2, 3, 4])));
+    const p = whole(
+      recordBytes(REG_OP.filePut, 'C:\\Users\\user\\Downloads\\x.flp', '', 0, Uint8Array.from([1, 2, 3, 4])),
+    );
     expect(p.op).toBe(REG_OP.filePut);
     expect(p.key).toBe('C:\\Users\\user\\Downloads\\x.flp');
     expect(p.name).toBe('');

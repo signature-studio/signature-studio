@@ -25,6 +25,21 @@ export class FsError extends Error {
   }
 }
 
+/** a file's sync access handle or writable is refused while an earlier Worker still holds the file (after a reload): it is asked again, ACQUIRE_TRIES times ACQUIRE_WAIT_MS apart */
+export const ACQUIRE_TRIES = 50,
+  ACQUIRE_WAIT_MS = 100;
+
+export async function whileHeld<T>(attempt: () => Promise<T>): Promise<T> {
+  for (let tries = 0; ; tries++) {
+    try {
+      return await attempt();
+    } catch (e) {
+      if (tries >= ACQUIRE_TRIES) throw e;
+      await new Promise((r) => setTimeout(r, ACQUIRE_WAIT_MS));
+    }
+  }
+}
+
 type DirIter = FileSystemDirectoryHandle & { entries(): AsyncIterable<[string, FileSystemHandle]> };
 const iter = (d: Dir): AsyncIterable<[string, FileSystemHandle]> => (d as DirIter).entries();
 
@@ -283,7 +298,7 @@ export class OpfsFs {
     onBytes?: (n: number) => void,
   ): Promise<void> {
     const fh = await this.fileHandle(path, true);
-    const w = await fh.createWritable();
+    const w = await whileHeld(() => fh.createWritable());
     try {
       if (data instanceof ReadableStream) {
         const r = data.getReader();

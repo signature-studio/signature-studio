@@ -4837,6 +4837,7 @@ uint64_t ss_gdi_dc_font(uint64_t hdc)
 }
 #define GDI_TEXT_STOP(Name, Why) void ss_imp_##Name(void) { if (ss_text_hook) ss_text_hook(#Name, R[1]); ss_stop(#Name, Why " (decision 0111)"); }
 extern int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size) __attribute__((weak));
+extern int ss_vfs_path_read(const uint16_t *wpath, uint64_t off, void *dst, size_t len, uint64_t *size) __attribute__((weak));
 
 /* ---- Text metrics and extents from the substitute font (#1711) ----
  * GetTextMetricsW, GetTextExtentPoint32W and GetTextExtentPointW answer from the TrueType tables (head, hhea, hmtx, OS/2, cmap) of the
@@ -4872,7 +4873,8 @@ static const text_seed_row text_seed_rows[] = {
 };
 
 typedef struct {
-    const uint8_t *b;                          /* the file; the volume keeps its bytes until the next write to it */
+    const uint8_t *b;                          /* points into the volume or owned */
+    uint8_t *owned;                            /* only for a streamed font, released by the text call */
     uint64_t n;
     uint64_t head, hhea, hmtx, os2, post, cmap4;    /* offsets in b of the tables and of the format-4 cmap subtable */
     uint64_t glyf, loca;                            /* the outlines (tf_outlines: read only when a glyph is drawn) */
@@ -5006,18 +5008,34 @@ static const text_seed_row *text_row_for(const uint8_t lf[SS_GDI_LOGFONTW_SIZE])
     return NULL;
 }
 
-/* The file C:\Windows\Fonts\<name> of the virtual volume: 1 and its bytes, or 0 (not on the volume, or no volume is linked). */
-static int tf_file(const char *name, const uint8_t **data, uint64_t *size)
+/* A streamed substitute has no resident bytes: hand ownership of its buffer to the text call. */
+static int tf_file(const char *name, const uint8_t **data, uint64_t *size, uint8_t **owned)
 {
     static const char dir[] = "C:\\Windows\\Fonts\\";
     uint16_t w[64];
     size_t i = 0;
+    uint8_t *p;
+    size_t n;
 
-    if (!ss_vfs_peek_file) return 0;
     for (size_t k = 0; dir[k]; k++) w[i++] = (uint16_t)(unsigned char)dir[k];
     for (size_t k = 0; name[k]; k++) w[i++] = (uint16_t)(unsigned char)name[k];
     w[i] = 0;
-    return ss_vfs_peek_file(w, data, size) == 1;
+    *owned = NULL;
+    if (ss_vfs_peek_file && ss_vfs_peek_file(w, data, size)) return 1;
+    if (!ss_vfs_path_read || !ss_vfs_path_read(w, 0, NULL, 0, size) || *size > 0x7FFFFFFFu) return 0;
+    if (*size == 0) {
+        *data = NULL;
+        return 1;
+    }
+    n = (size_t)*size;
+    p = malloc(n);
+    if (!p || !ss_vfs_path_read(w, 0, p, n, size) || n != *size) {
+        free(p);
+        return 0;
+    }
+    *data = p;
+    *owned = p;
+    return 1;
 }
 
 /* Decision 0236 (PROVISIONAL): the stock SYSTEM_FONT, and the default font every DC starts with (the window, screen and memory DCs), are the system
@@ -5062,7 +5080,7 @@ static void tf_for_dc(const char *api, uint64_t hdc, uint8_t lf[SS_GDI_LOGFONTW_
         file = row->file;
     }
     if (lf[23] != 0 && lf[23] != 1 && lf[23] != row->charset) ss_stop(api, "lfCharSet is neither ANSI, DEFAULT nor the charset of the face: no substitute for it is on the table");
-    if (!tf_file(file, &data, &size)) ss_stop(api, "the substitute font file is not on the virtual volume (lift/harness/seeds/vfs-seed-idle1.tsv)");
+    if (!tf_file(file, &data, &size, &f->owned)) ss_stop(api, "the substitute font file is not on the virtual volume (lift/harness/seeds/vfs-seed-idle1.tsv)");
     tf_open(api, data, size, f);
     f->charset = lf[23] == 1 ? row->charset : lf[23];
     if (h < 0) {
@@ -5139,6 +5157,7 @@ static void tf_extent(const char *api, uint64_t hdc, uint64_t s, int64_t c, uint
     }
     ss_st(psz, 4, (uint32_t)(int32_t)cx);
     ss_st(psz + 4, 4, (uint32_t)(int32_t)tf_height(api, &f));
+    free(f.owned);
     R[0] = 1;
 }
 
@@ -5152,6 +5171,7 @@ void ss_imp_GetTextMetricsW(void)
     if (R[2] == 0) ss_stop(api, "lptm is NULL: the page does not define it");
     tf_for_dc(api, R[1], lf, &f);
     tf_put_tm(api, &f, lf, R[2]);
+    free(f.owned);
     R[0] = 1;
 }
 
@@ -5557,11 +5577,9 @@ static void text_stop(const char *api, uint64_t hdc, const char *why)
 
 /* The text of one call (the pen at the logical point (x, y), the string s of c UTF-16 units): fill, when not NULL, is the ETO_OPAQUE rectangle, clip, when not NULL,
  * the ETO_CLIPPED rectangle (both logical). */
-static void text_run(const char *api, uint64_t hdc, int64_t x, int64_t y, uint64_t s, int64_t c, const ss_rrect *fill, const ss_rrect *clip)
+static void text_draw(const char *api, uint64_t hdc, int64_t x, int64_t y, uint64_t s, int64_t c, const ss_rrect *fill, const ss_rrect *clip, text_font *f)
 {
     static const char pre[] = "drawing the text";
-    uint8_t lf[SS_GDI_LOGFONTW_SIZE];
-    text_font f;
     tf_draw d;
     target t;
     gdi_dc *dc;
@@ -5569,15 +5587,14 @@ static void text_run(const char *api, uint64_t hdc, int64_t x, int64_t y, uint64
     int64_t asc, pen;
     uint64_t n = 0;
 
-    tf_for_dc(api, hdc, lf, &f);
-    tf_outlines(api, &f);
+    tf_outlines(api, f);
     get_target(api, pre, hdc, "hdc", &t);
     dc = target_attrs(hdc);
     mode_check(api, pre, dc, "hdc");
     if (!target_live(api, &t)) return;
     if (!ss_r_direct(&t.s)) pixel_stop(api, pre, "the target is not a 24- or 32-bit RGB surface: the glyphs are mixed into its pixels, and the other forms have no page for the mixing (decision 0126)");
-    asc = tf_scale(&f, (int64_t)tf_u(api, &f, f.os2 + 74, 2));
-    cell = dev_rect(dc, &t, x, y, tf_run_width(api, &f, s, c), tf_height(api, &f));
+    asc = tf_scale(f, (int64_t)tf_u(api, f, f->os2 + 74, 2));
+    cell = dev_rect(dc, &t, x, y, tf_run_width(api, f, s, c), tf_height(api, f));
     wr = cell;
     if (fill) {
         ss_rrect fr = lrect_dev(dc, &t, fill);
@@ -5589,10 +5606,10 @@ static void text_run(const char *api, uint64_t hdc, int64_t x, int64_t y, uint64
     if (dc->bk_mode == SS_GDI_OPAQUE) EACH_CLIP(t, n += ss_r_rop_rect(&t.s, CL_, cell, SS_R_PATCOPY_IDX, dc->bk));
     memset(&d, 0, sizeof d);
     d.api = api;
-    d.f = &f;
+    d.f = f;
     pen = cell.x0;
     for (int64_t k = 0; k < c; k++) {
-        uint32_t g = tf_mapped(api, &f, (uint32_t)ss_ld(s + 2u * (uint64_t)k, 2));
+        uint32_t g = tf_mapped(api, f, (uint32_t)ss_ld(s + 2u * (uint64_t)k, 2));
         tf_mat id = tf_ident;
 
         d.ox = pen * TF_FP;
@@ -5600,10 +5617,20 @@ static void text_run(const char *api, uint64_t hdc, int64_t x, int64_t y, uint64
         d.n = 0;
         td_glyph(&d, g, &id, 0);
         td_paint(api, &d, &t, dc->text, &n, &wr);
-        pen += tf_adv(api, &f, g);
+        pen += tf_adv(api, f, g);
     }
     free(d.e);
     target_wrote(api, &t, wr, n);
+}
+
+static void text_run(const char *api, uint64_t hdc, int64_t x, int64_t y, uint64_t s, int64_t c, const ss_rrect *fill, const ss_rrect *clip)
+{
+    uint8_t lf[SS_GDI_LOGFONTW_SIZE];
+    text_font f;
+
+    tf_for_dc(api, hdc, lf, &f);
+    text_draw(api, hdc, x, y, s, c, fill, clip, &f);
+    free(f.owned);
 }
 
 void ss_imp_TextOutW(void)
@@ -5695,7 +5722,8 @@ void ss_imp_DrawTextW(void)
     y = tp;
     if (fmt & 4) y = tp + (b - tp - cy) / 2;
     else if (fmt & 8) y = b - cy;
-    text_run(api, hdc, x, y, s, n, NULL, (fmt & 0x100) ? NULL : &rc);
+    text_draw(api, hdc, x, y, s, n, NULL, (fmt & 0x100) ? NULL : &rc, &f);
+    free(f.owned);
     R[0] = (uint64_t)cy;
 }
 
