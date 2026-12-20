@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // spec/plugin-rows.test.mjs : app/scripts/lib/plugin-rows.mjs(lift/plugins/<名前>/plugin.tsv の行を、抽出の表と seed の表の行にする)を、一時の plugin.tsv で確かめる。
 // Balance の行は、表(ci/extract-dlls.tsv・vfs-seed-idle1.tsv)に在った行と同じ文字列になることを確かめる。一時のフォルダは .tmp-spec-pr-* に作り、終わったら消す。終了コード 0 = 全部通った。
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -263,6 +264,52 @@ try {
   const deferredFolders = new Set(deferredRows.map(folderOf));
   ok('遅延: 第 2 波の表に、遅延の DLL のあるフォルダの DLL は無い', waveGuests.filter((g) => deferredFolders.has(folderOf(g))), []);
   ok('遅延: 第 2 波の表の DLL は、どれも plugin-classes.tsv の行', waveGuests.filter((g) => !classGuests.has(g)), []);
+
+  // 11. image-sizes(Issue #2678): installer-files.tsv の Shared\ffmpeg\x64\ の .dll は、木に在れば必ず計測され、1 本でも無ければ終了コード 1 で止まる(left out にしない)。
+  //     plugin-classes の行は従来どおり、木に無ければ left out(終了コード 0)。試験の木は一時のフォルダに、実物の表の名前と偽の PE で作る
+  const FFMPEG = readRepo('inputs/installer-files.tsv').split('\n').map((l) => l.split('\t')).filter((f) => f[0].startsWith('Shared\\ffmpeg\\x64\\') && f[0].endsWith('.dll')).map((f) => f[0]);
+  const ILVIDEO = 'Shared\\ffmpeg\\x64\\ILVideo_x64.dll';
+  ok('image-sizes: 実物の表の Shared\\ffmpeg\\x64\\ の .dll は 8 本で、ILVideo_x64.dll を含む', [FFMPEG.length, FFMPEG.includes(ILVIDEO)], [8, true]);
+  // 偽の PE(SizeOfImage は 0x10000 × (i + 1)。ヘッダは image-sizes.mjs の読み方と同じ位置)
+  const pe = (i) => {
+    const b = Buffer.alloc(0x200 + i);
+    b.write('MZ', 0, 'latin1');
+    b.writeUInt32LE(0x80, 0x3c);
+    b.write('PE\0\0', 0x80, 'latin1');
+    b.writeUInt16LE(0x20b, 0x98);
+    b.writeUInt32LE(0x10000 * (i + 1), 0x98 + 56);
+    return b;
+  };
+  const ABSENT = 'Plugins\\Absent_x64.dll';
+  // 一時の木で script を走らせる。omit の DLL は木に置かない
+  const sizeRun = (omit) => {
+    const dir = fs.mkdtempSync(path.join(tmp, 'sz-'));
+    fs.mkdirSync(path.join(dir, 'tools/plugin-layout'), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, 'tools/plugin-layout/image-sizes.mjs'), path.join(dir, 'tools/plugin-layout/image-sizes.mjs'));
+    fs.mkdirSync(path.join(dir, 'inputs'));
+    fs.writeFileSync(path.join(dir, 'inputs/plugin-classes.tsv'), `パス\t大きさ\tSHA-256\n${ABSENT}\t100\t${'0'.repeat(64)}\n`);
+    const installer = FFMPEG.map((g, i) => `${g}\t${0x200 + i}\t${createHash('sha256').update(pe(i)).digest('hex')}\tdll\t\n`);
+    fs.writeFileSync(path.join(dir, 'inputs/installer-files.tsv'), `# 注釈\nguest\tbytes\tsha256\tkind\timports\n${installer.join('')}Shared\\ffmpeg\\readme.txt\t\t\tother\t\n`);
+    FFMPEG.forEach((g, i) => {
+      if (g === omit) return;
+      const f = path.join(dir, 'lift/out-app/host', ...g.split('\\'));
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, pe(i));
+    });
+    const r = spawnSync('node', [path.join(dir, 'tools/plugin-layout/image-sizes.mjs')], { encoding: 'utf8' });
+    return { status: r.status, out: r.stdout, err: r.stderr };
+  };
+  const outRows = (out) => out.split('\n').slice(1).filter(Boolean).map((l) => {
+    const c = l.split('\t');
+    return [c[3], Number(c[2])];
+  });
+  const full = sizeRun(null);
+  ok('image-sizes: 8 本が木に在れば、終了コード 0 で、8 行(installer のパス・SizeOfImage)が installer の順に出る。木に無い plugin-classes の行は left out のまま',
+    [full.status, outRows(full.out), full.err.includes(`left out (no DLL of the tree): ${ABSENT}`)],
+    [0, FFMPEG.map((g, i) => [g, 0x10000 * (i + 1)]), true]);
+  const miss = sizeRun(ILVIDEO);
+  ok('image-sizes: 8 本のうち ILVideo_x64.dll が木に無ければ、終了コード 1 で、標準出力は空。名前は標準エラーに出る',
+    [miss.status, miss.out, miss.err.includes(`required DLL is not in the tree: ${ILVIDEO}`)], [1, '', true]);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
