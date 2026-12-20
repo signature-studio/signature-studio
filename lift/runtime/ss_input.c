@@ -748,6 +748,13 @@ static void hit_line(const hwev *e, uint64_t first, uint64_t w, int ht, int cap)
     fprintf(stderr, "hit: %s btn=%d first=%#" PRIx64 " final=%#" PRIx64 " ht=%d captured=%d ptr=%d,%d\n", what, (int)e->data, first, w, ht, cap, (int)e->x, (int)e->y);
 }
 
+/* C-6 (#2780): one line for a wheel event that is translated while the window-API trace is on: the window the event was first given to (the capture window when one holds the capture, 0 = none), the window it
+ * went to (0 = dropped), the hit-test code (WM_NCHITTEST's answer; -1 when no WM_NCHITTEST was asked: no window was found, or a window holds the capture), whether a window holds the capture, and the delta and the pointer. */
+static void wheel_line(const hwev *e, uint64_t first, uint64_t w, int ht, int cap)
+{
+    fprintf(stderr, "hit: %s delta=%d first=%#" PRIx64 " final=%#" PRIx64 " ht=%d captured=%d ptr=%d,%d\n", e->kind == SS_IN_HWHEEL ? "hwheel" : "wheel", (int)e->data, first, w, ht, cap, (int)e->x, (int)e->y);
+}
+
 static void translate_mouse(const hwev *e)
 {
     unsigned tt = 0;
@@ -871,6 +878,7 @@ static void translate_wheel(const hwev *e, uint32_t msg)
     unsigned tt = 0;
     int cap = 0, ht = -1;
     uint64_t w = mouse_target(e->hwnd, e->x, e->y, &tt, &cap);
+    uint64_t first = w;
     ss_win_iview v;
 
     /* Windows 10/11 wheel-under-cursor routing: prefer the hovered enabled window at (e->x, e->y) so scrollable
@@ -881,8 +889,12 @@ static void translate_wheel(const hwev *e, uint32_t msg)
     }
     if (!w || !ss_win_input_view(w, &v)) {
         w = key_target(e->hwnd, &tt);
-        if (!w || !ss_win_input_view(w, &v)) return;
+        if (!w || !ss_win_input_view(w, &v)) {
+            if (ss_win_api_trace_on()) wheel_line(e, first, 0, ht, cap);
+            return;
+        }
     }
+    if (ss_win_api_trace_on()) wheel_line(e, first, w, ht, cap);
     out_push(v.owner, w, msg, ((uint64_t)(uint16_t)(int16_t)e->data << 16) | e->mk, lparam_xy(e->x, e->y), e->ticks, e->x, e->y);
 }
 
