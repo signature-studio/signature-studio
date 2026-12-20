@@ -60,6 +60,97 @@ test('a 1 px frame on a window is read as a frame of 1 with sharp sides', () => 
   assert.equal(e.sharp, true);
 });
 
+test('sideReading: before/after ownership excludes unchanged pre-existing desktop lines at indices 4..5 without altering the plateau contrast gate', () => {
+  // Empirical profiles from #2580 (PR #2592, run 50565633321), #2681 (PR #2685, run 50566326503), and #2674 (PR #2691, run 50572609876):
+  // pre-existing desktop pixels at index 5 stay identical before vs after opening the window, so frame reads exact 2 (not 3),
+  // while plateau contrast (inner - outer) and EDGE_MIN_CONTRAST = 20 remain unchanged.
+  const empiricalCases = [
+    ['dpr 1.25/1.5/1.75 top (unchanged i=5=48)', [58, 58, 58, 58, 58, 48, 10, 10, 67, 67, 67, 67], [58, 58, 58, 58, 58, 48, 30, 48, 58, 58, 58, 58], 9, 2, false],
+    ['dpr 2.06/2.07 top (unchanged i=5=54)', [64, 64, 64, 64, 64, 54, 10, 10, 67, 67, 67, 67], [64, 64, 64, 64, 64, 54, 36, 54, 64, 64, 64, 64], 3, 2, false],
+    ['dpr 1 left (unchanged i=5=40)', [58, 58, 58, 58, 58, 40, 10, 10, 67, 67, 67, 58], [58, 58, 58, 58, 58, 40, 58, 58, 58, 58, 58, 58], 9, 2, false],
+    ['dpr 2 top (unchanged bright i=5=94)', [74, 74, 74, 74, 74, 94, 10, 10, 67, 67, 67, 67], [74, 74, 74, 74, 74, 94, 74, 74, 74, 74, 74, 74], -7, 2, false],
+    ['dpr 3 left (outer 7, inner 67, plateau contrast 60)', [7, 7, 7, 7, 7, 7, 10, 10, 67, 67, 67, 67], [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7], 60, 0, true],
+    ['contrast >= 20 window over unchanged desktop line i=5=48', [58, 58, 58, 58, 58, 48, 10, 10, 90, 90, 90, 90], [58, 58, 58, 58, 58, 48, 58, 58, 58, 58, 58, 58], 32, 2, true],
+  ];
+  for (const [label, profile, beforeProfile, expectedContrast, expectedFrame, expectedSharp] of empiricalCases) {
+    const r = sideReading(profile, beforeProfile);
+    assert.equal(r.contrast, expectedContrast, `${label}: contrast`);
+    assert.equal(r.frame, expectedFrame, `${label}: frame`);
+    assert.equal(r.band, 0, `${label}: band`);
+    assert.equal(r.sharp, expectedSharp, `${label}: sharp`);
+  }
+
+  // Whole-window contrast >= 20 framed window with pre-existing desktop divider lines at top (48) and left (40)
+  const rect = { x: 20, y: 20, w: 60, h: 60 };
+  const desktop = picture(100, 100, (x, y) => {
+    if (y === 19) return 48;
+    if (x === 19) return 40;
+    return 58;
+  });
+  const withWindow = picture(100, 100, (x, y) => {
+    const inside = x >= 20 && x < 80 && y >= 20 && y < 80;
+    if (inside) {
+      const dist = Math.min(x - 20, 79 - x, y - 20, 79 - y);
+      return dist < 2 ? 10 : 90;
+    }
+    if (y === 19) return 48;
+    if (x === 19) return 40;
+    return 58;
+  });
+  const e = edgeReadings(withWindow, rect, desktop);
+  assert.equal(e.measured, 4);
+  assert.equal(e.width, 2);
+  assert.equal(e.sharp, true);
+  assert.equal(e.sides.top.frame, 2);
+  assert.equal(e.sides.left.frame, 2);
+  // Fail-closed: omitting beforePic, passing identical beforePic === withWindow, or mismatched dimensions still counts outside index 5 as frame=3
+  assert.equal(edgeReadings(withWindow, rect).sides.top.frame, 3);
+  assert.equal(edgeReadings(withWindow, rect).sharp, false);
+  assert.equal(edgeReadings(withWindow, rect, withWindow).sides.top.frame, 3);
+  assert.equal(edgeReadings(withWindow, rect, withWindow).sharp, false);
+  assert.equal(edgeReadings(withWindow, rect, picture(80, 80, () => 58)).sides.top.frame, 3);
+  assert.equal(edgeReadings(withWindow, rect, picture(80, 80, () => 58)).sharp, false);
+});
+
+test('sideReading: rejects changed outside bleed (matching or non-matching), 3 px frames, blur bands, and plateau contrast < 20', () => {
+  const flat58 = [58, 58, 58, 58, 58, 58, 58, 58, 58, 58, 58, 58];
+  // 2 px non-matching outside dark bleed (4 px total border) fails both without and with beforeProfile
+  const bleed4NoBefore = sideReading([58, 58, 58, 58, 40, 40, 10, 10, 90, 90, 90, 90]);
+  assert.equal(bleed4NoBefore.frame, 4);
+  assert.equal(bleed4NoBefore.sharp, false);
+  const bleed4WithBefore = sideReading([58, 58, 58, 58, 40, 40, 10, 10, 90, 90, 90, 90], flat58);
+  assert.equal(bleed4WithBefore.frame, 4);
+  assert.equal(bleed4WithBefore.sharp, false);
+  // 1 px non-matching outside bleed drawn by window (changed 58 -> 40 at i=5) fails with frame=3
+  const bleed1NonMatch = sideReading([58, 58, 58, 58, 58, 40, 10, 10, 90, 90, 90, 90], flat58);
+  assert.equal(bleed1NonMatch.frame, 3);
+  assert.equal(bleed1NonMatch.sharp, false);
+  // 1 px matching outside bleed (changed 0 -> 200 at i=5) fails with frame=3
+  const bleed1Match = sideReading([0, 0, 0, 0, 0, 200, 200, 200, 100, 100, 100, 100], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  assert.equal(bleed1Match.frame, 3);
+  assert.equal(bleed1Match.sharp, false);
+  // 3 px inside frame fails
+  const threePx = sideReading([58, 58, 58, 58, 58, 58, 10, 10, 10, 90, 90, 90], flat58);
+  assert.equal(threePx.frame, 3);
+  assert.equal(threePx.sharp, false);
+  // 3 px and 4 px blur bands fail
+  const blur3 = sideReading([50, 50, 50, 50, 50, 58, 66, 74, 80, 80, 80, 80]);
+  assert.equal(blur3.band, 3);
+  assert.equal(blur3.sharp, false);
+  const blur4 = sideReading([0, 0, 0, 0, 40, 80, 120, 160, 200, 200, 200, 200]);
+  assert.equal(blur4.band, 4);
+  assert.equal(blur4.sharp, false);
+  // Plateau contrast < 20 still fails even with a crisp 2 px dark frame (plateau criterion intact)
+  const zeroStep = sideReading([64, 64, 64, 64, 64, 64, 10, 10, 64, 64, 64, 64]);
+  assert.equal(zeroStep.contrast, 0);
+  assert.equal(zeroStep.frame, 2);
+  assert.equal(zeroStep.sharp, false);
+  const faintStep = sideReading([64, 64, 64, 64, 64, 64, 10, 10, 67, 67, 67, 58]);
+  assert.equal(faintStep.contrast, 3);
+  assert.equal(faintStep.frame, 2);
+  assert.equal(faintStep.sharp, false);
+});
+
 test('a window that fills the picture has no outside on its sides', () => {
   const pic = picture(40, 40, () => 90);
   const e = edgeReadings(pic, { x: 0, y: 0, w: 40, h: 40 });
