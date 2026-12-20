@@ -1,9 +1,9 @@
 // Reads the JSONL the measurement beacon writes (SS_PERF_LOG, decision 0152) and prints one line per record, then the numbers against the targets P1-P3 of docs/milestones/performance-targets.md,
 // then (decision 0192) a table per kind of machine / browser / screen rate: whose numbers are these, how fast did the engine start, how fast did the screen run, how many frames were slow.
 // usage: node scripts/perf-log-summary.mjs <perf-log.jsonl> [--json] [--machine tailnet|loopback|lan|other|all]
-// Only what was measured is printed; a stand-in's records are marked STAND-IN and are not counted in the verdict lines. A record of beacon version 1 has no screen measurement: its columns are dashes.
-// Input -> update (decision 0202): a record of beacon version 3 measures it from the DOM event's own timeStamp to the next animation frame after the answer was drawn (`input.eventToRaf`): that number is the P2 verdict (p95 <= 17 ms).
-// A record of version 1 or 2 measured it from the page's listener to the putImageData (10-25 ms below what a person feels: decision 0194): it is shown under its own name (listener->put), in its own column, and is NOT compared with 17 ms.
+// Only what was measured is printed; a stand-in's records are marked STAND-IN and are not counted in the verdict lines. A record with no display block (the display meter was not running) has no screen measurement: its columns are dashes.
+// Input -> update (decision 0202): a version 3 record measures it from the DOM event's own timeStamp to the next animation frame after the answer was drawn (`input.eventToRaf`): that number is the P2 verdict (p95 <= 17 ms).
+// The page's listener to the putImageData (`input.listenerToPut`, 10-25 ms below what a person feels: decision 0194) is shown under its own name (listener->put), in its own column, and is NOT compared with 17 ms.
 // Engine stops (decision 0209): a record of the same version 3 may carry `engine.exit.message`, the engine's last words (at most 400 characters, personal parts removed by the page). The summary counts RUNS by how they ended
 // (exit reason, code and message) and prints the table, the most frequent first: that is the list of walls the people who use the page run into. A run whose exit has no message (an older page, or the engine printed none) is counted under that name.
 // Whose machine: remote "tailnet" is the owner's (also behind `tailscale serve`, which the server classifies by X-Forwarded-For since decision 0192); "loopback" is this server's own machine (the automated headless Chrome runs; a record of
@@ -44,7 +44,7 @@ export function hzClass(hz) {
   return bd < 0.06 ? best : null;
 }
 
-/** name and major version out of a user agent (for a record without the page's own parse: beacon version 1) */
+/** name and major version out of a user agent (for a record without the page's own parse, the optional `client` block) */
 function parseUa(ua) {
   const m =
     /Edg(?:e|A|iOS)?\/(\d+)/.exec(ua) ??
@@ -139,18 +139,16 @@ export function summarize(text) {
         : d.canvas.total
       : null;
     const gpu = b.webglRenderer ?? null;
-    // decision 0202: version 3 has both numbers under their names; a record of version 1 or 2 has the flat listener -> put number only
+    // decision 0202: `input.eventToRaf` is the P2 number; `input.listenerToPut` is shown beside it under its own name
     const inp = p.input ?? null;
-    const v3 =
-      typeof p.v === 'number' && p.v >= 3 && inp && typeof inp.eventToRaf === 'object' && inp.eventToRaf !== null;
-    const answeredOnly = v3 ? inp.eventToRaf : null;
+    const answeredOnly = inp?.eventToRaf ?? null;
     // decision 0205: with ?dedupe=1 the verdict is over the answered inputs and the late visible changes (eventToRafWithLate); the answered-only number is kept beside it
     const withLate =
-      v3 && inp.eventToRafWithLate && typeof inp.eventToRafWithLate === 'object' && inp.eventToRafWithLate.n > 0
+      inp?.eventToRafWithLate && typeof inp.eventToRafWithLate === 'object' && inp.eventToRafWithLate.n > 0
         ? inp.eventToRafWithLate
         : null;
     const eventToRaf = withLate ?? answeredOnly;
-    const listenerToPut = v3 ? (inp.listenerToPut ?? null) : inp && typeof inp.p95Ms === 'number' ? inp : null;
+    const listenerToPut = inp?.listenerToPut ?? null;
     const headless = parsed.headless || (typeof gpu === 'string' && SOFTWARE_GPU.test(gpu));
     return {
       t: r.t,
@@ -158,7 +156,7 @@ export function summarize(text) {
       reason: p.reason,
       seq: p.seq,
       sid: typeof p.sid === 'string' ? p.sid : null,
-      v: p.v ?? 1,
+      v: p.v ?? null,
       kind: p.bundle?.engineKind ?? null,
       bundle: p.bundle?.name ?? null,
       standIn: p.bundle?.standIn === true,
@@ -168,18 +166,17 @@ export function summarize(text) {
       inputP95Ms: eventToRaf?.p95Ms ?? null,
       inputP50Ms: eventToRaf?.p50Ms ?? null,
       inputN: eventToRaf?.n ?? 0,
-      inputStages: v3 ? (inp.stages?.p50 ?? null) : null,
+      inputStages: inp?.stages?.p50 ?? null,
       // decision 0205: the processed inputs by how they were answered (a record from before it has none of these)
       inputBasis: withLate ? 'answered+late' : 'answered',
       inputAnsweredP95Ms: answeredOnly?.p95Ms ?? null,
       inputAnsweredP50Ms: answeredOnly?.p50Ms ?? null,
       inputAnsweredN: answeredOnly?.n ?? 0,
-      inputLate:
-        v3 && inp.lateVisible
-          ? { n: inp.lateVisible.n, p50Ms: inp.lateVisible.p50Ms, p95Ms: inp.lateVisible.p95Ms }
-          : null,
+      inputLate: inp?.lateVisible
+        ? { n: inp.lateVisible.n, p50Ms: inp.lateVisible.p50Ms, p95Ms: inp.lateVisible.p95Ms }
+        : null,
       inputCounts:
-        v3 && typeof inp.noAnswer === 'number'
+        typeof inp?.noAnswer === 'number'
           ? {
               processed: inp.processed ?? null,
               answered: inp.answered ?? null,
@@ -189,7 +186,6 @@ export function summarize(text) {
           : null,
       listenerToPutP95Ms: listenerToPut?.p95Ms ?? null,
       listenerToPutN: listenerToPut?.n ?? 0,
-      inputDefinition: v3 ? 'event->rAF' : 'listener->put',
       underruns: p.audio?.underruns ?? null,
       audio: audioOf(p.audio),
       cores: b.hardwareConcurrency ?? null,
@@ -243,18 +239,10 @@ export function summarize(text) {
         : [],
     };
   });
-  // runs: the records of one page load. A record with a session id is grouped by it; a version 1 record has none, so a run starts at its seq 0 (per remote and user agent)
+  // runs: the records of one page load, grouped by its session token (`sid`: a version 3 record always has one)
   const runs = new Map();
-  const open = new Map();
-  let counter = 0;
   for (const r of rows) {
-    let key;
-    if (r.sid) key = `${r.remote}|sid:${r.sid}`;
-    else {
-      const k = `${r.remote}|${r.ua}`;
-      if (r.seq === 0 || !open.has(k)) open.set(k, ++counter);
-      key = `${k}|n${open.get(k)}`;
-    }
+    const key = `${r.remote}|sid:${r.sid}`;
     if (!runs.has(key)) runs.set(key, []);
     runs.get(key).push(r);
   }
@@ -318,7 +306,7 @@ export function summarize(text) {
   const firstIdles = real.map((r) => r.firstIdleSeconds).filter((x) => typeof x === 'number');
   const rates = real.map((r) => r.updatesPerSecond).filter((x) => typeof x === 'number');
   const inputs = real.map((r) => r.inputP95Ms).filter((x) => typeof x === 'number');
-  const oldInputs = real.map((r) => r.listenerToPutP95Ms).filter((x) => typeof x === 'number');
+  const listenerToPuts = real.map((r) => r.listenerToPutP95Ms).filter((x) => typeof x === 'number');
   return {
     records: rows.length,
     unreadableLines: bad,
@@ -333,7 +321,7 @@ export function summarize(text) {
       inputP95Ms: inputs,
       inputTargetMs: 17,
       bestInputP95Ms: inputs.length ? Math.min(...inputs) : null,
-      listenerToPutP95Ms: oldInputs,
+      listenerToPutP95Ms: listenerToPuts,
     },
     p3: {
       underruns: real.map((r) => r.underruns).filter((x) => typeof x === 'number'),
@@ -588,20 +576,17 @@ function groupRuns(runs) {
 
 /** one record's input numbers with their definition named (decision 0202) */
 function inputText(r) {
-  if (r.inputDefinition === 'event->rAF') {
-    const st = r.inputStages,
-      c = r.inputCounts;
-    const withLate = r.inputBasis === 'answered+late';
-    // decision 0205: with ?dedupe=1 the p95 includes the late inputs whose later frame changed pixels, and the answered-only number stands beside it; without it the late inputs are not in the p95
-    const basis = withLate
-      ? `; p95 over the answered inputs and the late visible changes, answered only p95 ${f1(r.inputAnsweredP95Ms)} ms p50 ${f1(r.inputAnsweredP50Ms)} ms (n=${r.inputAnsweredN})`
-      : '';
-    const none = c
-      ? `; of ${c.processed} processed ${c.answered} have a value, ${c.late + c.noAnswer} (${c.processed ? ((100 * (c.late + c.noAnswer)) / c.processed).toFixed(0) : 0}%) have none (${c.late} late${r.inputLate && r.inputLate.n > 0 ? `, ${f1(r.inputLate.p50Ms)} / ${f1(r.inputLate.p95Ms)} ms p50 / p95 after the event` : ''}; ${c.noAnswer} with no frame soon enough), ${withLate ? 'the late ones are in the p95' : 'not in the p95'}`
-      : '';
-    return `input event->rAF p95 ${f1(r.inputP95Ms)} ms p50 ${f1(r.inputP50Ms)} ms (n=${r.inputN}; old listener->put p95 ${f1(r.listenerToPutP95Ms)} ms${basis}${none})${st ? ` stages p50 S0 ${f1(st.s0)} + page ${f1(st.s0b)} + toWorker ${f1(st.toWorker)} + worker ${f1(st.worker)} + fromWorker ${f1(st.fromWorker)} + put ${f1(st.put)} + rAF ${f1(st.raf)} ms` : ''}`;
-  }
-  return `input listener->put p95 ${f1(r.listenerToPutP95Ms)} ms (n=${r.listenerToPutN}; the old definition, v${r.v}: not event->rAF)`;
+  const st = r.inputStages,
+    c = r.inputCounts;
+  const withLate = r.inputBasis === 'answered+late';
+  // decision 0205: with ?dedupe=1 the p95 includes the late inputs whose later frame changed pixels, and the answered-only number stands beside it; without it the late inputs are not in the p95
+  const basis = withLate
+    ? `; p95 over the answered inputs and the late visible changes, answered only p95 ${f1(r.inputAnsweredP95Ms)} ms p50 ${f1(r.inputAnsweredP50Ms)} ms (n=${r.inputAnsweredN})`
+    : '';
+  const none = c
+    ? `; of ${c.processed} processed ${c.answered} have a value, ${c.late + c.noAnswer} (${c.processed ? ((100 * (c.late + c.noAnswer)) / c.processed).toFixed(0) : 0}%) have none (${c.late} late${r.inputLate && r.inputLate.n > 0 ? `, ${f1(r.inputLate.p50Ms)} / ${f1(r.inputLate.p95Ms)} ms p50 / p95 after the event` : ''}; ${c.noAnswer} with no frame soon enough), ${withLate ? 'the late ones are in the p95' : 'not in the p95'}`
+    : '';
+  return `input event->rAF p95 ${f1(r.inputP95Ms)} ms p50 ${f1(r.inputP50Ms)} ms (n=${r.inputN}; listener->put p95 ${f1(r.listenerToPutP95Ms)} ms${basis}${none})${st ? ` stages p50 S0 ${f1(st.s0)} + page ${f1(st.s0b)} + toWorker ${f1(st.toWorker)} + worker ${f1(st.worker)} + fromWorker ${f1(st.fromWorker)} + put ${f1(st.put)} + rAF ${f1(st.raf)} ms` : ''}`;
 }
 
 export function format(s, opts = {}) {
@@ -631,7 +616,7 @@ export function format(s, opts = {}) {
     `P2 updates per second (target >= ${s.p2.target}), real engine: ${s.p2.updatesPerSecond.length ? s.p2.updatesPerSecond.map(f1).join(', ') : 'no record'}; input event->rAF p95 (version 3 records; target <= ${s.p2.inputTargetMs} ms): ${s.p2.inputP95Ms.length ? s.p2.inputP95Ms.map(f1).join(', ') + ' ms' : 'no version 3 record'}`,
   );
   out.push(
-    `  input listener->put p95 (the old definition of versions 1 and 2, and version 3's second number; 10-25 ms below what a person feels, decision 0194; NOT compared with the target): ${s.p2.listenerToPutP95Ms.length ? s.p2.listenerToPutP95Ms.map(f1).join(', ') + ' ms' : 'no record'}`,
+    `  input listener->put p95 (the page's listener to the putImageData, beside event->rAF; 10-25 ms below what a person feels, decision 0194; NOT compared with the target): ${s.p2.listenerToPutP95Ms.length ? s.p2.listenerToPutP95Ms.map(f1).join(', ') + ' ms' : 'no record'}`,
   );
   out.push(`P3 audio under-runs: ${s.p3.underruns.length ? s.p3.underruns.join(', ') : 'not measured'}`);
   out.push(
@@ -727,7 +712,7 @@ export function format(s, opts = {}) {
       `    P2 window updates/s median ${f1(g.p2.updatesPerSecondMedian)} (max ${f1(g.p2.updatesPerSecondMax)}); rAF Hz median ${f1(g.p2.rafHzMedian)}; canvas-updating screen frames/s median ${f1(g.p2.canvasFreshPerSecondMedian)} (target >= 120, met in ${g.p2.metRuns}/${g.runs} runs), fresh ${pct(g.p2.canvasFreshRatioMedian)}`,
     );
     out.push(
-      `    slow frames (> 1.5 x median interval) median ${pct(g.p2.slowFrameRatioMedian)}, rAF gap p95 median ${f1(g.p2.rafP95MsMedian)} ms, draw p95 median ${f2(g.p2.drawP95MsMedian)} ms, input event->rAF p95 best ${f1(g.p2.inputP95MsMin)} ms (target <= 17, met in ${g.p2.inputMetRuns}/${g.p2.inputRuns} version 3 runs) [old listener->put p95 best ${f1(g.p2.listenerToPutP95MsMin)} ms, not judged], long tasks max ${g.p2.longTasksMax ?? '-'}, slow events max ${g.p2.slowEventsMax ?? '-'}${
+      `    slow frames (> 1.5 x median interval) median ${pct(g.p2.slowFrameRatioMedian)}, rAF gap p95 median ${f1(g.p2.rafP95MsMedian)} ms, draw p95 median ${f2(g.p2.drawP95MsMedian)} ms, input event->rAF p95 best ${f1(g.p2.inputP95MsMin)} ms (target <= 17, met in ${g.p2.inputMetRuns}/${g.p2.inputRuns} version 3 runs) [listener->put p95 best ${f1(g.p2.listenerToPutP95MsMin)} ms, not judged], long tasks max ${g.p2.longTasksMax ?? '-'}, slow events max ${g.p2.slowEventsMax ?? '-'}${
         Object.keys(g.hzFits).length
           ? `; ?hz= vs screen: ${Object.entries(g.hzFits)
               .map(([k, v]) => `${k} ${v}`)

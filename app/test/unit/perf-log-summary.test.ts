@@ -2,18 +2,27 @@
 import { describe, expect, it } from 'vitest';
 import { NO_STOP_MESSAGE, format, hzClass, machineOf, summarize } from '../../scripts/perf-log-summary.mjs';
 
+const stat = (n: number, p50: number, p95: number) => ({
+  n,
+  p50Ms: p50,
+  p95Ms: p95,
+  maxMs: p95,
+  lastMs: [] as number[],
+});
+
 const rec = (over: Record<string, unknown>, standIn = false, kind = 'signature-studio-v1'): string =>
   JSON.stringify({
     t: '2026-11-03T01:00:00.000Z',
     remote: 'tailnet',
     perf: {
-      v: 1,
+      v: 3,
+      sid: standIn ? 'bbbbbbbbbbbb' : 'aaaaaaaaaaaa',
       seq: 0,
       reason: 'first-idle',
       bundle: { name: standIn ? 'standin-x' : 'fl', version: '1', engineKind: kind, standIn },
       startup: { firstIdleSeconds: 38.5, targetSeconds: 10 },
       ui: { updates: { total: 9, recent10s: { n: 9, intervalMedianMs: 3, intervalP95Ms: 3000, perSecond: 0.9 } } },
-      input: { n: 4, p95Ms: 1900 },
+      input: { eventToRaf: stat(4, 12, 14), listenerToPut: stat(4, 3, 6) },
       audio: { underruns: null },
       browser: {
         hardwareConcurrency: 12,
@@ -37,7 +46,7 @@ describe('perf-log-summary', () => {
         reason: 'periodic',
         startup: { firstIdleSeconds: 38.5 },
         ui: { updates: { recent10s: { perSecond: 0.7, intervalP95Ms: 3300 } } },
-        input: { n: 5, p95Ms: 1500 },
+        input: { eventToRaf: stat(5, 11, 13), listenerToPut: stat(5, 3, 5) },
       }),
       rec({ startup: { firstIdleSeconds: 0.2 } }, true, 'unknown-engine-kind-v0'),
       '{"t": broken',
@@ -52,10 +61,10 @@ describe('perf-log-summary', () => {
     expect(s.p1.bestSeconds).toBe(38.5);
     expect(s.p2.updatesPerSecond).toEqual([0.9, 0.7]);
     expect(s.p2.bestUpdatesPerSecond).toBe(0.9);
-    // these are version 1 records: their input number is the old listener -> put one, in its own column, and is not the P2 verdict
-    expect(s.p2.inputP95Ms).toEqual([]);
-    expect(s.p2.bestInputP95Ms).toBeNull();
-    expect(s.p2.listenerToPutP95Ms).toEqual([1900, 1500]);
+    // the P2 verdict is the event->rAF number; the listener -> put number is kept apart, in its own column
+    expect(s.p2.inputP95Ms).toEqual([14, 13]);
+    expect(s.p2.bestInputP95Ms).toBe(13);
+    expect(s.p2.listenerToPutP95Ms).toEqual([6, 5]);
     expect(s.p3.underruns).toEqual([]);
     expect(s.rows[0]).toMatchObject({ remote: 'tailnet', cores: 12, memGB: 8, gpu: 'GPU X', screen: '2560x1440@1.25' });
   });
@@ -66,11 +75,11 @@ describe('perf-log-summary', () => {
     expect(out).toContain('STAND-IN unknown-engine-kind-v0 first idle 0.2 s');
     expect(out).toContain('P1 first idle (target <= 10 s), real engine: 38.5 s');
     expect(out).toContain('P2 updates per second (target >= 120), real engine: 0.9');
-    expect(out).toContain('input event->rAF p95 (version 3 records; target <= 17 ms): no version 3 record');
+    expect(out).toContain('input event->rAF p95 (version 3 records; target <= 17 ms): 14 ms');
     expect(out).toContain(
-      "input listener->put p95 (the old definition of versions 1 and 2, and version 3's second number; 10-25 ms below what a person feels, decision 0194; NOT compared with the target): 1900 ms",
+      "input listener->put p95 (the page's listener to the putImageData, beside event->rAF; 10-25 ms below what a person feels, decision 0194; NOT compared with the target): 6.0 ms",
     );
-    expect(out).toContain('input listener->put p95 1900 ms (n=4; the old definition, v1: not event->rAF)');
+    expect(out).toContain('input event->rAF p95 14 ms p50 12 ms (n=4; listener->put p95 6.0 ms)');
     expect(out).toContain('P3 audio under-runs: not measured');
     expect(out).toContain('2 records (1 real engine, 1 stand-in)');
   });
@@ -141,14 +150,14 @@ const rec2 = (
     t: `2026-11-03T0${seq}:00:00.000Z`,
     remote,
     perf: {
-      v: 2,
+      v: 3,
       sid,
       seq,
       reason,
       bundle: { name: 'fl', version: '1', engineKind: 'signature-studio-v1', standIn: false },
       startup: { firstIdleSeconds: idle, targetSeconds: 10 },
       ui: { updates: { total: 9, recent10s: { n: 9, intervalMedianMs: 8, intervalP95Ms: 9, perSecond: hz } } },
-      input: { n: 4, p95Ms: 30 },
+      input: { eventToRaf: stat(4, 20, 30), listenerToPut: stat(4, 3, 6) },
       audio: { underruns: null },
       browser: {
         hardwareConcurrency: 12,
@@ -282,16 +291,16 @@ describe('perf-log-summary: by machine, browser and screen rate (decision 0192)'
     expect(only).not.toContain('loopback, headless (this machine, automated) | Chrome');
     expect(format(s, { machine: 'lan' })).toContain('no real-engine run from machine "lan"');
   });
-  it('a record of beacon version 1 has no screen measurement: its group says so and its columns are dashes; a stand-in is in no group', () => {
+  it('a record with no display block has no screen measurement: its group says so and its columns are dashes; a stand-in is in no group', () => {
     const old = summarize([rec({}), rec({}, true, 'unknown-engine-kind-v0')].join('\n'));
     expect(old.groups).toHaveLength(1);
     expect(old.groups[0]!.screen).toBe('no screen measurement');
     expect(old.groups[0]!.p2.rafHzMedian).toBeNull();
     expect(format(old)).toContain('rAF Hz median -');
   });
-  it('version 1 records without a token are cut into runs at seq 0 (the same browser twice)', () => {
+  it('the session token alone makes the run: a seq 0 again under the same token does not start a new one', () => {
     const o = (seq: number) => rec({ seq, reason: seq === 0 ? 'first-idle' : 'periodic' });
-    expect(summarize([o(0), o(1), o(0), o(1), o(2)].join('\n')).runs.map((r) => r.records)).toEqual([2, 3]);
+    expect(summarize([o(0), o(1), o(0), o(1), o(2)].join('\n')).runs.map((r) => r.records)).toEqual([5]);
   });
   it('two page loads of the same browser at the same time are told apart by the session token (their records interleave in the log)', () => {
     const t = [
@@ -334,13 +343,6 @@ describe('perf-log-summary: by machine, browser and screen rate (decision 0192)'
 
 // ---- decision 0202: input -> update from the event's timeStamp to the next animation frame ----
 
-const stat = (n: number, p50: number, p95: number) => ({
-  n,
-  p50Ms: p50,
-  p95Ms: p95,
-  maxMs: p95,
-  lastMs: [] as number[],
-});
 const stages = { s0: 13, s0b: 0.3, toWorker: 0.5, worker: 2.7, fromWorker: 0.4, put: 0.2, raf: 13 };
 const rec3 = (
   sid: string,
@@ -362,7 +364,6 @@ const rec3 = (
       'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device))',
     ),
   );
-  r.perf.v = 3;
   r.perf.input = {
     sent: 30,
     processed: 30,
@@ -389,7 +390,6 @@ describe('perf-log-summary: input -> update has two definitions and the log says
       inputP95Ms: 34,
       inputP50Ms: 22,
       listenerToPutP95Ms: 9,
-      inputDefinition: 'event->rAF',
       inputN: 20,
     });
     expect(s.rows[0]!.inputStages).toEqual(stages);
@@ -430,31 +430,26 @@ describe('perf-log-summary: input -> update has two definitions and the log says
     expect(s.rows[0]).toMatchObject({ inputP95Ms: 14, inputBasis: 'answered', inputLate: null });
     expect(format(s)).toContain('have none (1 late; 4 with no frame soon enough), not in the p95');
   });
-  it("a version 2 record's input number stays the old definition: it is NOT in the P2 verdict list and not compared with 17 ms, even when it is small", () => {
+  it('an input block without the new numbers (eventToRaf, listenerToPut) gives no P2 number and no listener -> put number, even when its p95 is small', () => {
     const s = summarize(
       rec2('tailnet', 'bbbbbbbbbbbb', 0, 'first-idle', UA_WIN, 120, 7.5, { input: { n: 20, p50Ms: 3, p95Ms: 6 } }),
     );
-    expect(s.rows[0]).toMatchObject({
-      v: 2,
-      inputP95Ms: null,
-      inputDefinition: 'listener->put',
-      listenerToPutP95Ms: 6,
-    });
+    expect(s.rows[0]).toMatchObject({ inputP95Ms: null, inputN: 0, listenerToPutP95Ms: null, listenerToPutN: 0 });
     expect(s.p2.inputP95Ms).toEqual([]);
+    expect(s.p2.listenerToPutP95Ms).toEqual([]);
     expect(s.groups[0]!.p2.inputP95MsMin).toBeNull();
-    expect(s.groups[0]!.p2.listenerToPutP95MsMin).toBe(6);
+    expect(s.groups[0]!.p2.listenerToPutP95MsMin).toBeNull();
     expect(s.groups[0]!.p2).toMatchObject({ inputRuns: 0, inputMetRuns: 0 });
   });
-  it('version 2 and version 3 records in one log: each run is judged by its own definition, in separate columns', () => {
+  it('each run is judged by its own event->rAF number, and its listener -> put number is kept beside it', () => {
     const s = summarize(
       [
-        rec2('tailnet', 'bbbbbbbbbbbb', 0, 'first-idle', UA_WIN, 120, 7.5, { input: { n: 20, p50Ms: 3, p95Ms: 6 } }),
         rec3('cccccccccccc', 0, { p50: 20, p95: 40 }, { p50: 3, p95: 8 }),
         rec3('dddddddddddd', 0, { p50: 9, p95: 15 }, { p50: 2, p95: 5 }),
       ].join('\n'),
     );
     expect(s.p2.inputP95Ms).toEqual([40, 15]);
-    expect(s.p2.listenerToPutP95Ms).toEqual([6, 8, 5]);
+    expect(s.p2.listenerToPutP95Ms).toEqual([8, 5]);
     const g = s.groups.find((x) => x.machine.startsWith('loopback'))!;
     expect(g.p2).toMatchObject({ inputP95MsMin: 15, inputMetRuns: 1, inputRuns: 2, listenerToPutP95MsMin: 5 });
     expect(g.p2.inputStages).toEqual(stages);
@@ -462,24 +457,16 @@ describe('perf-log-summary: input -> update has two definitions and the log says
   it('a version 3 record with no animation frame yet (empty event->rAF) has no P2 number, not 0', () => {
     const s = summarize(rec3('eeeeeeeeeeee', 0, null, { p50: 4, p95: 9 }));
     expect(s.p2.inputP95Ms).toEqual([]);
-    expect(s.rows[0]).toMatchObject({ inputP95Ms: null, inputN: 0, inputDefinition: 'event->rAF' });
+    expect(s.rows[0]).toMatchObject({ inputP95Ms: null, inputN: 0 });
   });
   it('the text names the definition on every line: record line, verdict line, group line', () => {
-    const out = format(
-      summarize(
-        [
-          rec3('aaaaaaaaaaaa', 0, { p50: 22, p95: 34 }, { p50: 4, p95: 9 }),
-          rec2('tailnet', 'bbbbbbbbbbbb', 0, 'first-idle', UA_WIN, 120, 7.5, { input: { n: 20, p50Ms: 3, p95Ms: 6 } }),
-        ].join('\n'),
-      ),
-    );
+    const out = format(summarize(rec3('aaaaaaaaaaaa', 0, { p50: 22, p95: 34 }, { p50: 4, p95: 9 })));
     expect(out).toContain(
-      'input event->rAF p95 34 ms p50 22 ms (n=20; old listener->put p95 9.0 ms; of 30 processed 25 have a value, 5 (17%) have none (1 late; 4 with no frame soon enough), not in the p95) stages p50 S0 13 + page 0.3 + toWorker 0.5 + worker 2.7 + fromWorker 0.4 + put 0.2 + rAF 13 ms',
+      'input event->rAF p95 34 ms p50 22 ms (n=20; listener->put p95 9.0 ms; of 30 processed 25 have a value, 5 (17%) have none (1 late; 4 with no frame soon enough), not in the p95) stages p50 S0 13 + page 0.3 + toWorker 0.5 + worker 2.7 + fromWorker 0.4 + put 0.2 + rAF 13 ms',
     );
-    expect(out).toContain('input listener->put p95 6.0 ms (n=20; the old definition, v2: not event->rAF)');
     expect(out).toContain('input event->rAF p95 (version 3 records; target <= 17 ms): 34 ms');
     expect(out).toContain(
-      'input event->rAF p95 best 34 ms (target <= 17, met in 0/1 version 3 runs) [old listener->put p95 best 9.0 ms, not judged]',
+      'input event->rAF p95 best 34 ms (target <= 17, met in 0/1 version 3 runs) [listener->put p95 best 9.0 ms, not judged]',
     );
   });
 });
