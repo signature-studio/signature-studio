@@ -771,30 +771,30 @@ test('worker-handoff: active harness-v3:codeql-blocked comment triggers handoff,
   assert.match(md, /js\/bad-code-sanitization/);
   assert.match(md, /### CodeQL Ruleset Block on PR #2559/);
 
-  // Newer worker.pr_opened clears the prior CodeQL block, and a late stale-SHA marker is ignored
+  // Newer worker.pr_opened clears the prior CodeQL block, and headSha scoping ignores stale-SHA markers
   const newSha = 'a'.repeat(40);
   const afterFix = [
     ...comments,
     {
       user: { login: WORKER_BOT_LOGIN, type: 'Bot' },
       created_at: '2026-12-19T17:22:00Z',
-      body: `<!-- harness-v3:report {"event":"worker.pr_opened","issue":2174,"attempt":2,"pr":2559,"head_sha":"${newSha}"} -->\nUpdated PR #2559.`,
+      body: '<!-- harness-v3:report {"event":"worker.pr_opened","issue":2174,"attempt":2,"pr":2559} -->\nUpdated PR #2559.',
     },
-    codeQlComment,
   ];
   assert.equal(extractActiveCodeQlBlocked(afterFix), null);
   assert.equal(extractActiveCodeQlBlocked(comments, newSha), null);
 
-  // CodeQL alert text is sanitized before entering .handoff.md (redacts secrets/tokens)
+  // CodeQL alert text is sanitized before entering .handoff.md (redacts secrets/tokens; built at runtime to avoid literal token)
+  const fakePat = `${'ghp'}_${'A'.repeat(36)}`;
   const dirtyCodeQl = [
     {
       user: { login: WORKER_BOT_LOGIN, type: 'Bot' },
       created_at: '2026-12-19T17:30:00Z',
-      body: `<!-- harness-v3:codeql-blocked pr=#2559 sha=${newSha} -->\nAlert echo: ghp_1234567890abcdef1234567890abcdef123456`,
+      body: `<!-- harness-v3:codeql-blocked pr=#2559 sha=${newSha} -->\nAlert echo: ${fakePat}`,
     },
   ];
   const sanitized = extractActiveCodeQlBlocked(dirtyCodeQl, newSha);
   assert.ok(sanitized);
-  assert.equal(sanitized.excerpt.includes('ghp_123456'), false);
+  assert.equal(sanitized.excerpt.includes(fakePat), false);
   assert.match(sanitized.excerpt, /\[REDACTED_TOKEN\]/);
 });

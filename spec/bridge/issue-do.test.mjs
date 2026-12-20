@@ -849,7 +849,9 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
       false,
     );
 
-    // Unblock retry backoff transitions durably to escalate phase at outboxMaxAttempts and purges corrupt rows
+    // Unblock retry backoff transitions durably to escalate phase at outboxMaxAttempts;
+    // escalate phase NEVER dead-letters/drops on transient GitHub failures (caps backoff at 15m until completeUnblockEscalation),
+    // and malformed rows are purged by getNextAlarmTime().
     let failRes = null;
     let cursorTs = T0 + 3000 + FSM_THRESHOLDS.outboxBaseRetryMs;
     for (let i = 1; i <= FSM_THRESHOLDS.outboxMaxAttempts; i++) {
@@ -857,9 +859,24 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
       cursorTs = (failRes.nextAttemptAt ?? cursorTs) + 1;
     }
     assert.equal(failRes?.escalated, true);
-    const escRow = storeFc.listDueUnblockRetries(cursorTs).find((r) => r.closedIssue === 3002);
+    let escRow = storeFc.listDueUnblockRetries(cursorTs).find((r) => r.closedIssue === 3002);
     assert.equal(escRow?.phase, 'escalate');
-    storeFc.ackUnblockRetry(3002, escRow?.nextAttemptAt);
+    for (let i = 1; i <= FSM_THRESHOLDS.outboxMaxAttempts + 3; i++) {
+      const escRetry = storeFc.failUnblockRetry(3002, cursorTs, escRow?.nextAttemptAt);
+      assert.equal(escRetry.deadLettered, false, 'escalate phase must never silently dead-letter');
+      assert.ok((escRetry.nextAttemptAt ?? 0) <= cursorTs + 15 * 60_000);
+      cursorTs = (escRetry.nextAttemptAt ?? cursorTs) + 1;
+      escRow = storeFc.listDueUnblockRetries(cursorTs).find((r) => r.closedIssue === 3002);
+      assert.equal(escRow?.phase, 'escalate');
+    }
+    storeFc.completeUnblockEscalation(3002, [3011, 3012, 3014], cursorTs, escRow?.nextAttemptAt);
+    assert.deepEqual(storeFc.getIssue(3011)?.blockedBy, []);
+    assert.deepEqual(storeFc.getIssue(3012)?.blockedBy, []);
+    assert.deepEqual(storeFc.getIssue(3014)?.blockedBy, []);
+    assert.equal(
+      storeFc.listDueUnblockRetries(cursorTs + 999_999).find((r) => r.closedIssue === 3002),
+      undefined,
+    );
     storeFc.setMeta('unblock_retry:bad', JSON.stringify({ closedIssue: 0 }));
     storeFc.getNextAlarmTime();
     assert.equal(storeFc.getMeta('unblock_retry:bad'), null);

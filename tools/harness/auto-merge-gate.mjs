@@ -1307,27 +1307,28 @@ export function fetchCodeQlBlockingDetails(repo, prNum, headSha, codeQlRun = nul
   const num = Number(prNum);
   const shaLower = String(headSha ?? '').toLowerCase();
   try {
-    const headAlerts = ghApiPaginateArray(
-      `repos/${repo}/code-scanning/alerts?ref=${encodeURIComponent(`refs/pull/${num}/head`)}&state=open&tool_name=CodeQL`,
-      null,
-      execGh,
-    );
-    let mergeAlerts = [];
-    let mergeRefVerified = true;
-    try {
-      mergeAlerts = ghApiPaginateArray(
-        `repos/${repo}/code-scanning/alerts?ref=${encodeURIComponent(`refs/pull/${num}/merge`)}&state=open&tool_name=CodeQL`,
-        null,
-        execGh,
-      );
-    } catch (err) {
-      const msg = String(err?.stderr ?? err?.message ?? err);
-      if (!/\b(?:404|422)\b|not found|no analysis found/i.test(msg)) {
-        mergeRefVerified = false;
+    const rawAlerts = [];
+    let allRefsVerified = true;
+    let anyRefSucceeded = false;
+    for (const refKind of ['head', 'merge']) {
+      try {
+        const refAlerts = ghApiPaginateArray(
+          `repos/${repo}/code-scanning/alerts?ref=${encodeURIComponent(`refs/pull/${num}/${refKind}`)}&state=open&tool_name=CodeQL`,
+          null,
+          execGh,
+        );
+        rawAlerts.push(...refAlerts);
+        anyRefSucceeded = true;
+      } catch (err) {
+        const msg = String(err?.stderr ?? err?.message ?? err);
+        if (/\b(?:401|403)\b|resource not accessible|must have/i.test(msg)) throw err;
+        if (!/\b(?:404|422)\b|not found|no analysis found/i.test(msg)) {
+          allRefsVerified = false;
+        }
       }
     }
     const mergedByKey = new Map();
-    for (const a of [...headAlerts, ...mergeAlerts]) {
+    for (const a of rawAlerts) {
       if (!isCodeQlAlertBlocking(a, codeQlTool)) continue;
       const key = Number.isInteger(a?.number)
         ? `num:${a.number}`
@@ -1345,10 +1346,10 @@ export function fetchCodeQlBlockingDetails(repo, prNum, headSha, codeQlRun = nul
       message: String(a?.most_recent_instance?.message?.text ?? ''),
       url: String(a?.html_url ?? ''),
     }));
-    if (alerts.length > 0 || mergeRefVerified) {
+    if (alerts.length > 0 || (allRefsVerified && anyRefSucceeded)) {
       return { verified: true, alerts };
     }
-    // Transient error on merge ref with 0 confirmed head alerts -> fall through to unverified fallback.
+    // Transient error or missing analysis on refs with 0 confirmed alerts -> fall through to unverified fallback.
   } catch {
     // Fallback when App lacks security_events:read — use check-run annotations & github-advanced-security PR comments.
   }

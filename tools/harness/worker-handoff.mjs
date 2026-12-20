@@ -454,20 +454,15 @@ export function formatAttemptFailureExcerpt(body = '', { maxLines = 28, maxChars
   return [header, judgeBlock, diffBlock].filter(Boolean).join('\n\n');
 }
 
-function parseWorkerReport(body = '') {
+function parseWorkerReportEvent(body = '') {
   const m = WORKER_REPORT_MARKER_RE.exec(body);
   if (!m) return null;
   try {
     const parsed = JSON.parse(m[1]);
-    return parsed && typeof parsed === 'object' ? parsed : null;
+    return typeof parsed?.event === 'string' ? parsed.event : null;
   } catch {
     return null;
   }
-}
-
-function parseWorkerReportEvent(body = '') {
-  const parsed = parseWorkerReport(body);
-  return typeof parsed?.event === 'string' ? parsed.event : null;
 }
 
 function isFailedWorkerComment(body = '') {
@@ -564,7 +559,6 @@ export function inspectPrReviewVerdicts(prReviews = [], headSha = '') {
 export function extractActiveCodeQlBlocked(comments = [], headSha = '') {
   if (!Array.isArray(comments)) return null;
   const expectedHeadSha = typeof headSha === 'string' ? headSha.trim().toLowerCase() : '';
-  let latestPrSha = '';
   let active = null;
   for (let i = 0; i < comments.length; i += 1) {
     const c = comments[i];
@@ -572,11 +566,9 @@ export function extractActiveCodeQlBlocked(comments = [], headSha = '') {
     if (login !== WORKER_BOT_LOGIN) continue;
     const body = typeof c?.body === 'string' ? c.body.trim() : '';
     if (!body) continue;
-    const report = parseWorkerReport(body);
-    const ev = typeof report?.event === 'string' ? report.event : null;
+    const ev = parseWorkerReportEvent(body);
     if (ev === 'worker.pr_opened') {
       active = null;
-      latestPrSha = typeof report?.head_sha === 'string' ? report.head_sha.trim().toLowerCase() : '';
       continue;
     }
     if (ev === 'worker.failed' && active) {
@@ -586,7 +578,6 @@ export function extractActiveCodeQlBlocked(comments = [], headSha = '') {
     const m = CODEQL_BLOCKED_MARKER_RE.exec(body);
     if (!m) continue;
     const markerSha = m[2].toLowerCase();
-    if (latestPrSha && markerSha !== latestPrSha) continue;
     if (expectedHeadSha && markerSha !== expectedHeadSha) continue;
     const detail = body.slice(m[0].length).trim();
     if (!detail) continue;

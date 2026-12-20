@@ -778,10 +778,8 @@ export class BridgeSqlStore {
       }
       const nextAttempts = entry.attempts + 1;
       if (entry.phase === "escalate") {
-        if (nextAttempts >= FSM_THRESHOLDS.outboxMaxAttempts) {
-          this.deleteMeta(key);
-          return { escalated: false, deadLettered: true, nextAttemptAt: null };
-        }
+        // Never dead-letter/drop an escalate-phase row on transient GitHub outages (mirrors ce_redrive_retry):
+        // cap exponential backoff at 15 minutes and delete ONLY once escalation + SQL cleanup completes.
         const delayMs = Math.min(
           FSM_THRESHOLDS.outboxBaseRetryMs * 2 ** Math.min(nextAttempts - 1, 6),
           15 * 60_000,
@@ -1876,12 +1874,7 @@ export class BridgeStateDO extends DurableObject<Env> {
             this.#store.completeUnblockEscalation(ub.closedIssue, stranded, now, ub.nextAttemptAt);
           } catch (escErr) {
             console.error(`alarm unblock_retry escalation #${ub.closedIssue} failed:`, escErr);
-            const escFail = this.#store.failUnblockRetry(ub.closedIssue, now, ub.nextAttemptAt);
-            if (escFail.deadLettered) {
-              console.error(
-                `alarm unblock_retry escalation #${ub.closedIssue} dead-lettered after ${FSM_THRESHOLDS.outboxMaxAttempts} attempts`,
-              );
-            }
+            this.#store.failUnblockRetry(ub.closedIssue, now, ub.nextAttemptAt);
           }
           continue;
         }
