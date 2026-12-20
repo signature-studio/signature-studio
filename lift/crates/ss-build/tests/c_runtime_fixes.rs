@@ -2605,6 +2605,148 @@ int main(void)
 }
 "#;
 
+const C_K32_MEMORY_INFO_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_sys.h"
+#include "ss_sysinfo.h"
+
+uint64_t R[16];
+
+static uint32_t g_last_err;
+void ss_set_last_error(uint32_t code) { g_last_err = code; }
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); abort(); } } while (0)
+
+#define MEM_COMMIT     0x1000u
+#define MEM_RESERVE    0x2000u
+#define MEM_RELEASE    0x8000u
+#define PAGE_READWRITE 0x04u
+#define MB (UINT64_C(1) << 20)
+
+void ss_imp_VirtualAlloc(void);
+void ss_imp_VirtualFree(void);
+void ss_imp_K32GetProcessMemoryInfo(void);
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "fle: %s: %s\n", api, why);
+    abort();
+}
+
+static uint64_t vm_alloc(uint64_t size)
+{
+    R[1] = 0;
+    R[2] = size;
+    R[8] = MEM_RESERVE | MEM_COMMIT;
+    R[9] = PAGE_READWRITE;
+    ss_imp_VirtualAlloc();
+    return R[0];
+}
+
+static uint64_t k32(uint64_t out, uint64_t cb)
+{
+    R[1] = UINT64_C(0xFFFFFFFFFFFFFFFF);
+    R[2] = out;
+    R[8] = cb;
+    ss_imp_K32GetProcessMemoryInfo();
+    return R[0];
+}
+
+int main(void)
+{
+    uint8_t pmc[72], ex[80];
+    uint32_t cb;
+    uint64_t before, grown, after, pagefile, block, priv;
+
+    memset(pmc, 0, sizeof pmc);
+    CHECK(k32((uint64_t)(uintptr_t)pmc, sizeof pmc) == 1);
+    memcpy(&cb, pmc, 4);
+    CHECK(cb == 72u);
+    memcpy(&before, pmc + 16, 8);
+
+    block = vm_alloc(8 * MB);
+    CHECK(block != 0);
+    memset(pmc, 0, sizeof pmc);
+    CHECK(k32((uint64_t)(uintptr_t)pmc, sizeof pmc) == 1);
+    memcpy(&grown, pmc + 16, 8);
+    memcpy(&pagefile, pmc + 56, 8);
+    CHECK(grown >= before + 8 * MB);
+    CHECK(pagefile == grown);
+
+    memset(ex, 0xAA, sizeof ex);
+    CHECK(k32((uint64_t)(uintptr_t)ex, sizeof ex) == 1);
+    memcpy(&cb, ex, 4);
+    CHECK(cb == 80u);
+    memcpy(&pagefile, ex + 56, 8);
+    memcpy(&priv, ex + 72, 8);
+    CHECK(priv == pagefile);
+    CHECK(priv >= before + 8 * MB);
+    memset(ex, 0xAA, sizeof ex);
+    CHECK(k32((uint64_t)(uintptr_t)ex, 72) == 1);
+    CHECK(ex[72] == 0xAA);
+
+    CHECK(k32((uint64_t)(uintptr_t)pmc, 71) == 0);
+
+    R[1] = block;
+    R[2] = 0;
+    R[8] = MEM_RELEASE;
+    ss_imp_VirtualFree();
+    CHECK(R[0] == 1);
+    memset(pmc, 0, sizeof pmc);
+    CHECK(k32((uint64_t)(uintptr_t)pmc, sizeof pmc) == 1);
+    memcpy(&after, pmc + 16, 8);
+    CHECK(after + 8 * MB <= grown);
+
+    printf("k32 memory info: ok\n");
+    return 0;
+}
+"#;
+
+/// Issue #2754 (the top bar's Memory Usage reads K32GetProcessMemoryInfo): WorkingSetSize and PagefileUsage follow the committed VirtualAlloc pages (runtime/ss_sysinfo.c, ss_sys_in_use_bytes),
+/// a cb of 80 (PROCESS_MEMORY_COUNTERS_EX) also gets PrivateUsage at offset 72, a cb of 72 leaves the bytes after the structure alone, and a cb below 72 fails (returns 0).
+/// The error code is the runtime's assumption (ss_sysinfo.c) and is not pinned here.
+#[test]
+fn k32_get_process_memory_info_counts_the_committed_bytes() {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let runtime_dir = crate_dir.join("../../runtime");
+    let base = crate_dir.join(format!("../../../.tmp-k32-memory-info-{}", std::process::id()));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+    fs::write(&c_path, C_K32_MEMORY_INFO_HARNESS).expect("write K32 C harness");
+    let compile = Command::new("cc")
+        .args(["-std=gnu11", "-O1", "-DSS_VMEM_ARENA", "-no-pie"])
+        .arg("-I")
+        .arg(&runtime_dir)
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_sys.c"))
+        .arg(runtime_dir.join("ss_sysinfo.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("compile K32 harness");
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+    let run = Command::new(&bin_path).output().expect("run K32 harness");
+    assert!(
+        run.status.success(),
+        "K32 harness {:?}:\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
 #[test]
 fn vmem_arena_reserves_host_blocks_on_demand_and_releases_them() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));

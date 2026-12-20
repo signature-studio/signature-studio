@@ -237,16 +237,17 @@ void ss_imp_GlobalMemoryStatusEx(void)
  * The 64-bit PROCESS_MEMORY_COUNTERS (72 bytes): cb 0, PageFaultCount 4 (0: not counted here), PeakWorkingSetSize 8, WorkingSetSize 16, QuotaPeakPagedPoolUsage 24, QuotaPagedPoolUsage 32,
  * QuotaPeakNonPagedPoolUsage 40, QuotaNonPagedPoolUsage 48 (0: pool use is not tracked), PagefileUsage 56, PeakPagefileUsage 64. WorkingSetSize and PagefileUsage are the bytes the guest holds now
  * (ss_sys_in_use_bytes: the committed VirtualAlloc pages and the live HeapAlloc blocks, plus ss_vmap_image_bytes: the registered images, each SizeOfImage read from its headers; read, not made up),
- * the peaks are the largest of those values this call has reported. Each call writes one "memory-usage:" line to the engine's log (the page reads it: measure.mjs). */
+ * the peaks are the largest of those values this call has reported. A cb of 80 or more is the PROCESS_MEMORY_COUNTERS_EX layout (80 bytes): the same fields and PrivateUsage at 72, the commit charge (equal to PagefileUsage). Each call writes one "memory-usage:" line to the engine's log (the page reads it: measure.mjs). */
 #define SS_PMC_SIZE         72u
+#define SS_PMCEX_SIZE       80u
 #define SS_ERROR_BAD_LENGTH 24u
 
 void ss_imp_K32GetProcessMemoryInfo(void)
 {
     static uint64_t peak;
     uint64_t h = R[1], out = R[2], use;
-    uint32_t cb = (uint32_t)R[8], size = SS_PMC_SIZE;
-    uint8_t pmc[SS_PMC_SIZE];
+    uint32_t cb = (uint32_t)R[8], size;
+    uint8_t pmc[SS_PMCEX_SIZE];
 
     ss_sysinfo_check_thread("K32GetProcessMemoryInfo");
     if (h != SS_PSEUDO_PROCESS_HANDLE) ss_stop("K32GetProcessMemoryInfo", "a handle that GetCurrentProcess did not return");
@@ -256,6 +257,7 @@ void ss_imp_K32GetProcessMemoryInfo(void)
         R[0] = 0;
         return;
     }
+    size = cb >= SS_PMCEX_SIZE ? SS_PMCEX_SIZE : SS_PMC_SIZE;
     use = ss_sys_in_use_bytes() + (ss_vmap_image_bytes ? ss_vmap_image_bytes() : 0);
     if (use > peak) peak = use;
     fprintf(stderr, "memory-usage: K32GetProcessMemoryInfo WorkingSetSize %llu\n", (unsigned long long)use);
@@ -265,7 +267,8 @@ void ss_imp_K32GetProcessMemoryInfo(void)
     memcpy(pmc + 16, &use, 8);
     memcpy(pmc + 56, &use, 8);
     memcpy(pmc + 64, &peak, 8);
-    memcpy((void *)ss_addr(out, (unsigned)sizeof pmc, 1), pmc, sizeof pmc);
+    if (size == SS_PMCEX_SIZE) memcpy(pmc + 72, &use, 8);
+    memcpy((void *)ss_addr(out, (unsigned)size, 1), pmc, size);
     R[0] = 1;
 }
 
