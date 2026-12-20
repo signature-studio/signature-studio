@@ -1012,16 +1012,6 @@ pub fn build_fruity_fst(name: &str, category: &str) -> Vec<u8> {
     out
 }
 
-/// Formats a favorite `.nfo` descriptor for a classic Fruity plugin (`Plugin database\Effects\Classic\<Name>.nfo`).
-/// Emits `Bitmap=<Name>.png` (matching stock FL Studio `.nfo` files) when a sibling thumbnail PNG is present.
-pub fn format_classic_fav_nfo(name: &str, has_bitmap: bool) -> String {
-    if has_bitmap {
-        format!("Bitmap={name}.png\r\nTip={name}\r\n")
-    } else {
-        format!("Tip={name}\r\n")
-    }
-}
-
 /// Formats an authentic FL Studio `fileversion=2` `.nfo` descriptor for `Plugin database\Installed\{Effects,Generators}\{Fruity,VST3}\`.
 pub fn format_installed_nfo(
     name: &str,
@@ -1058,14 +1048,15 @@ pub fn format_installed_nfo(
 }
 
 struct SimplePreset {
+    stem: String,
     subcategory: String,
     fst_host: String,
     nfo_host: Option<String>,
     png_host: Option<String>,
 }
 
-/// Indexes `resources/System/Config/Thumbnails/*.png` by lowercase plugin name stem so classic Fruity plugins
-/// absent from `Plugin database (simple)` still ship authentic Plugin Picker thumbnails.
+/// Indexes `resources/System/Config/Thumbnails/*.png` by lowercase plugin name stem, so a Favorite of `Plugin database (simple)` that has
+/// no `.png` of its own still ships the authentic Plugin Picker thumbnail.
 /// Checks both `host_dir` (`lift/out-app/host`) and `host_extra_dir` (`lift/out-app/host-extra`, where CI
 /// extracts `ci/resources-prefixes.txt`), returning `(host_rel_or_empty, full_src_path)`.
 fn scan_config_thumbnails(
@@ -1119,7 +1110,8 @@ fn host_resource(rel: &str, host_dir: &str, host_extra_dir: &str) -> Result<Opti
 }
 
 /// Indexes categorized `.fst`/`.nfo`/`.png` presets from `Plugin database (simple)`, in `host_dir` or else in `host_extra_dir` (the host tree
-/// first). The presets are staged for the host tree (host_resource), so their paths are relative to `host_dir`.
+/// first). The presets are staged for the host tree (host_resource), so their paths are relative to `host_dir`. The key is the lowercase stem,
+/// since a plugin's folder may differ from the preset's name in case (`Luxeverb` and `LuxeVerb`); `stem` keeps the official name.
 fn scan_simple_plugin_db(
     host_dir: &str,
     host_extra_dir: &str,
@@ -1155,7 +1147,7 @@ fn scan_simple_plugin_db(
                     let Some(stem) = fname.strip_suffix(".fst") else {
                         continue;
                     };
-                    let key = (category.to_string(), stem.to_string());
+                    let key = (category.to_string(), stem.to_ascii_lowercase());
                     if map.contains_key(&key) {
                         continue;
                     }
@@ -1168,6 +1160,7 @@ fn scan_simple_plugin_db(
                     map.insert(
                         key,
                         SimplePreset {
+                            stem: stem.to_string(),
                             subcategory: sub.clone(),
                             fst_host,
                             nfo_host,
@@ -1182,8 +1175,8 @@ fn scan_simple_plugin_db(
 }
 
 /// Builds the complete list of available plugins (lifted Fruity plugins, fixed Fruity Delay 2, and built-in FLEngine
-/// generators) for both Favorites and Installed Plugin database trees.
-fn collect_plugin_db_entries(dlls: &[Dll]) -> Result<Vec<PluginDbEntry>, String> {
+/// generators) for the Installed Plugin database tree. The Favorites are not made here: they are the entries of `Plugin database (simple)`.
+fn collect_plugin_db_entries(dlls: &[Dll], host_dir: &str) -> Result<Vec<PluginDbEntry>, String> {
     let mut entries = Vec::new();
     let mut seen = BTreeSet::new();
     let mut by_name: BTreeMap<(&str, &str), &Dll> = BTreeMap::new();
@@ -1210,12 +1203,12 @@ fn collect_plugin_db_entries(dlls: &[Dll]) -> Result<Vec<PluginDbEntry>, String>
             guest_file: format!("%FLPath%{}", d.guest),
             size: d.size,
             vendor: "Image-Line",
-            default_subcategory: "Classic",
+            default_subcategory: "",
         });
     }
     // Fixed core lifted Fruity effect (modules.tsv, not in lift/plugins/).
     if seen.insert(("Effects", "Fruity Delay 2")) {
-        let delay2_size = fs::metadata(format!("{HOST_DIR}/lift/out-plugins/fruity_delay2_x64.dll"))
+        let delay2_size = fs::metadata(format!("{host_dir}/lift/out-plugins/fruity_delay2_x64.dll"))
             .map(|m| m.len())
             .unwrap_or(0);
         entries.push(PluginDbEntry {
@@ -1229,7 +1222,7 @@ fn collect_plugin_db_entries(dlls: &[Dll]) -> Result<Vec<PluginDbEntry>, String>
         });
     }
     // Built-in generators compiled directly inside FLEngine_x64.dll (zero external DLL required).
-    let fe_size = fs::metadata(format!("{HOST_DIR}/{FLENGINE_PE}"))
+    let fe_size = fs::metadata(format!("{host_dir}/{FLENGINE_PE}"))
         .map(|m| m.len())
         .unwrap_or(0);
     for (name, sub) in [
@@ -1254,14 +1247,15 @@ fn collect_plugin_db_entries(dlls: &[Dll]) -> Result<Vec<PluginDbEntry>, String>
     Ok(entries)
 }
 
-/// Seeds the full build-time Plugin database (`PLUGIN_DB_ROOT`):
+/// Seeds the full build-time Plugin database (`PLUGIN_DB_ROOT`) from the DLLs and the resources of `host_dir` (or `host_extra_dir`):
 /// 1) Folder metadata `.nfo` nodes (`Effects.nfo`, `Generators.nfo`, `Installed*.nfo`, `Fruity.nfo`, `VST3.nfo`).
-/// 2) Favorites (`Effects\<Subcategory>\` and `Generators\<Subcategory>\`) from `Plugin database (simple)` with real
-///    `.fst`, `.nfo`, and `.png` thumbnails (plus valid minimal `.fst` presets for classic lifted effects).
+/// 2) Favorites (`Effects\<Subcategory>\` and `Generators\<Subcategory>\`): only the entries of `Plugin database (simple)`, under their
+///    official subcategory and file name, with real `.fst`, `.nfo`, and `.png` files. A lifted plugin that the Plugin database does not list
+///    (the Fruity Wrapper, for one) has no Favorite.
 /// 3) Installed (`Installed\{Effects,Generators}\{Fruity,VST3}\`) with real `.fst` presets and FL Studio `fileversion=2`
 ///    `ps_*` `.nfo` descriptors so Plugin Picker, `+ -> More plugins`, Mixer FX slots, and Plugin Manager are all populated.
-fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
-    let dir = format!("{HOST_DIR}/{PLUGIN_DB_HOST}");
+fn plugin_db_rows_in(dlls: &[Dll], host_dir: &str, host_extra_dir: &str) -> Result<Vec<String>, String> {
+    let dir = format!("{host_dir}/{PLUGIN_DB_HOST}");
     if Path::new(&dir).exists() {
         fs::remove_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
     }
@@ -1274,20 +1268,20 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
         if !emitted.insert(guest_full.to_ascii_lowercase()) {
             return Ok(());
         }
-        let sha = crate::sha256_hex(&format!("{HOST_DIR}/{host_rel}"))?;
+        let sha = crate::sha256_hex(&format!("{host_dir}/{host_rel}"))?;
         rows.push(format!("{guest_full}\t{host_rel}\t{sha}"));
         Ok(())
     };
 
     for (rel_guest, host) in PLUGIN_DB_NODE_NFO {
-        if let Some(host_rel) = host_resource(host, HOST_DIR, HOST_EXTRA_DIR)? {
+        if let Some(host_rel) = host_resource(host, host_dir, host_extra_dir)? {
             push_row(rel_guest, &host_rel)?;
         }
     }
 
-    let simple = scan_simple_plugin_db(HOST_DIR, HOST_EXTRA_DIR)?;
-    let thumbnails = scan_config_thumbnails(HOST_DIR, HOST_EXTRA_DIR)?;
-    let entries = collect_plugin_db_entries(dlls)?;
+    let simple = scan_simple_plugin_db(host_dir, host_extra_dir)?;
+    let thumbnails = scan_config_thumbnails(host_dir, host_extra_dir)?;
+    let entries = collect_plugin_db_entries(dlls, host_dir)?;
     let mut subcat_nfos = BTreeSet::new();
     let resolve_thumb = |name: &str| -> Result<Option<String>, String> {
         let Some((host_rel, src_full)) = thumbnails.get(&name.to_ascii_lowercase()) else {
@@ -1301,7 +1295,7 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
             .and_then(|s| s.to_str())
             .ok_or_else(|| format!("bad thumbnail path: {src_full}"))?;
         let dst_rel = format!("{PLUGIN_DB_HOST}/thumbs/{fname}");
-        let dst_full = format!("{HOST_DIR}/{dst_rel}");
+        let dst_full = format!("{host_dir}/{dst_rel}");
         if let Some(parent) = Path::new(&dst_full).parent() {
             fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
@@ -1312,7 +1306,7 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
     };
 
     for entry in &entries {
-        let key = (entry.category.clone(), entry.name.clone());
+        let key = (entry.category.clone(), entry.name.to_ascii_lowercase());
         let simple_match = simple.get(&key);
         let subcat = simple_match
             .map(|s| s.subcategory.as_str())
@@ -1322,8 +1316,8 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
         let def_gen = if simple_match.is_none() && entry.category == "Generators" {
             host_resource(
                 &format!("{PLUGIN_DB_DEFAULT_GEN_DIR}/{}.fst", entry.name),
-                HOST_DIR,
-                HOST_EXTRA_DIR,
+                host_dir,
+                host_extra_dir,
             )?
         } else {
             None
@@ -1334,7 +1328,7 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
             def_gen
         } else {
             let gen_fst = format!("{PLUGIN_DB_HOST}/fst/{}/{}.fst", entry.category, entry.name);
-            let full_fst = format!("{HOST_DIR}/{gen_fst}");
+            let full_fst = format!("{host_dir}/{gen_fst}");
             if let Some(parent) = Path::new(&full_fst).parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
             }
@@ -1343,33 +1337,20 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
             gen_fst
         };
 
-        // 1) Favorites tree (`Plugin database\{Effects,Generators}\{Subcategory}\<Name>.{fst,nfo,png}`)
+        // 1) Favorites tree (`Plugin database\{Effects,Generators}\{Subcategory}\<Name>.{fst,nfo,png}`): only the entries of
+        //    `Plugin database (simple)`, under their official subcategory and file name
         if let Some(s) = simple_match {
-            let fav_prefix = format!("{}\\{subcat}\\{}", entry.category, entry.name);
+            let fav_prefix = format!("{}\\{}\\{}", entry.category, s.subcategory, s.stem);
             push_row(&format!("{fav_prefix}.fst"), &s.fst_host)?;
             if let Some(ref nfo) = s.nfo_host {
                 push_row(&format!("{fav_prefix}.nfo"), nfo)?;
             }
             if let Some(ref png) = s.png_host {
                 push_row(&format!("{fav_prefix}.png"), png)?;
-            } else if let Some(thumb) = resolve_thumb(&entry.name)? {
+            } else if let Some(thumb) = resolve_thumb(&s.stem)? {
                 push_row(&format!("{fav_prefix}.png"), &thumb)?;
             }
-            subcat_nfos.insert((entry.category.clone(), subcat.to_string()));
-        } else if entry.format == "Fruity" {
-            let fav_nfo = format!("{PLUGIN_DB_HOST}/fav/{}/{subcat}/{}.nfo", entry.category, entry.name);
-            let full_nfo = format!("{HOST_DIR}/{fav_nfo}");
-            if let Some(parent) = Path::new(&full_nfo).parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-            }
-            let thumb = resolve_thumb(&entry.name)?;
-            write(&full_nfo, &format_classic_fav_nfo(&entry.name, thumb.is_some()))?;
-            let fav_prefix = format!("{}\\{subcat}\\{}", entry.category, entry.name);
-            push_row(&format!("{fav_prefix}.fst"), &fst_host_rel)?;
-            push_row(&format!("{fav_prefix}.nfo"), &fav_nfo)?;
-            if let Some(thumb) = thumb {
-                push_row(&format!("{fav_prefix}.png"), &thumb)?;
-            }
+            subcat_nfos.insert((entry.category.clone(), s.subcategory.clone()));
         }
 
         // 2) Installed tree (`Plugin database\Installed\{Effects,Generators}\{Fruity,VST3}\<Name>.{fst,nfo}`)
@@ -1377,7 +1358,7 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
             "{PLUGIN_DB_HOST}/Installed/{}/{}/{}.nfo",
             entry.category, entry.format, entry.name
         );
-        let full_inst_nfo = format!("{HOST_DIR}/{inst_nfo}");
+        let full_inst_nfo = format!("{host_dir}/{inst_nfo}");
         if let Some(parent) = Path::new(&full_inst_nfo).parent() {
             fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
@@ -1399,7 +1380,7 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
     // Subcategory folder metadata `.nfo` files from `Plugin database (simple)` (when present).
     for (category, subcat) in subcat_nfos {
         let host_nfo = format!("{PLUGIN_DB_SIMPLE_DIR}/{category}/{subcat}.nfo");
-        if let Some(host_rel) = host_resource(&host_nfo, HOST_DIR, HOST_EXTRA_DIR)? {
+        if let Some(host_rel) = host_resource(&host_nfo, host_dir, host_extra_dir)? {
             push_row(&format!("{category}\\{subcat}.nfo"), &host_rel)?;
         }
     }
@@ -1550,7 +1531,7 @@ pub fn generate(with_base: bool) -> Result<(), String> {
         return Ok(());
     }
     let mut idle1 = seed_table(&fixed_seed, &dlls, &data);
-    for row in plugin_db_rows(&dlls)? {
+    for row in plugin_db_rows_in(&dlls, HOST_DIR, HOST_EXTRA_DIR)? {
         idle1.push_str(&format!("{row}\n"));
     }
     write(&format!("{OUT_DIR}/vfs-seed-idle1.tsv"), &idle1)?;
@@ -1874,7 +1855,7 @@ mod tests {
                 ("Generators", "Fruity Wrapper")
             ]
         );
-        let entries = collect_plugin_db_entries(&dlls).unwrap();
+        let entries = collect_plugin_db_entries(&dlls, HOST_DIR).unwrap();
         let wrappers: Vec<_> = entries
             .iter()
             .filter(|e| e.name == "Fruity Wrapper")
@@ -1905,7 +1886,10 @@ mod tests {
         validate(&dlls).unwrap();
         let err = plugin_db_names(&dlls).unwrap_err();
         assert!(err.contains("the Plugin database name Effects\\Fruity Wrapper"));
-        assert_eq!(collect_plugin_db_entries(&dlls).err().as_deref(), Some(err.as_str()));
+        assert_eq!(
+            collect_plugin_db_entries(&dlls, HOST_DIR).err().as_deref(),
+            Some(err.as_str())
+        );
     }
 
     #[test]
@@ -1922,7 +1906,7 @@ mod tests {
             plugin_db_names(&dlls).unwrap(),
             [("Effects", "Patcher"), ("Generators", "Patcher")]
         );
-        let entries = collect_plugin_db_entries(&dlls).unwrap();
+        let entries = collect_plugin_db_entries(&dlls, HOST_DIR).unwrap();
         let patchers: Vec<_> = entries
             .iter()
             .filter(|e| e.name == "Patcher")
@@ -3259,8 +3243,9 @@ mod tests {
         fs::write(extra_dir.join("Fruity Convolver.png"), b"extra-png").unwrap();
         fs::create_dir_all(Path::new(&host)).unwrap();
         let simple = scan_simple_plugin_db(&host, &extra).unwrap();
-        let key = ("Effects".to_string(), "Fruity Convolver".to_string());
+        let key = ("Effects".to_string(), "fruity convolver".to_string());
         let p = simple.get(&key).expect("a preset of the extraction is indexed");
+        assert_eq!(p.stem, "Fruity Convolver");
         assert_eq!(p.subcategory, "Delay reverb");
         let staged = format!("{PLUGIN_DB_HOST}/{rel_dir}/Fruity Convolver");
         assert_eq!(p.fst_host, format!("{staged}.fst"));
@@ -3365,11 +3350,116 @@ mod tests {
         assert!(!thumbs.contains_key("readme"));
     }
 
+    /// Issue #2624: the Favorites are the entries of `Plugin database (simple)` only. A lifted plugin that the Plugin database does not list
+    /// (the Fruity Wrapper, Alpha) has no Favorite and no `Classic` folder, and a Favorite takes the official subcategory and file name
+    /// (`Luxeverb` is `Effects\Delay reverb\LuxeVerb.fst`). The Installed tree keeps every plugin, with no subcategory for an unlisted one.
     #[test]
-    fn format_classic_fav_nfo_includes_bitmap_line_when_thumbnail_present() {
-        let with_thumb = format_classic_fav_nfo("Fruity Delay", true);
-        assert_eq!(with_thumb, "Bitmap=Fruity Delay.png\r\nTip=Fruity Delay\r\n");
-        let without_thumb = format_classic_fav_nfo("Fruity Delay", false);
-        assert_eq!(without_thumb, "Tip=Fruity Delay\r\n");
+    fn plugin_db_favorites_are_the_plugin_database_simple_entries() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-plugin-db-favorites");
+        let _scratch = Scratch::new(root);
+        let host = format!("{root}/host");
+        let extra = format!("{root}/host-extra");
+        let put = |rel: &str, bytes: &[u8]| {
+            let path = Path::new(&host).join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+        put(
+            &format!("{PLUGIN_DB_SIMPLE_DIR}/Effects/Delay reverb/LuxeVerb.fst"),
+            b"luxe-fst",
+        );
+        put(
+            &format!("{PLUGIN_DB_SIMPLE_DIR}/Effects/Delay reverb/LuxeVerb.nfo"),
+            b"luxe-nfo",
+        );
+        put(
+            &format!("{PLUGIN_DB_SIMPLE_DIR}/Effects/Delay reverb/LuxeVerb.png"),
+            b"luxe-png",
+        );
+        put(
+            &format!("{PLUGIN_DB_SIMPLE_DIR}/Generators/Synth classic/MiniSynth.fst"),
+            b"mini-fst",
+        );
+
+        let main = |plugin: &str, key: &str, guest: &str, size: u64| {
+            parse_plugin(
+                plugin,
+                &format!(
+                    "key\tguest\trole\tsha256\tsize\thook\targs\tomit\n{key}\t{guest}\t本体\t{}\t{size}\tnone\t\t-\n",
+                    "a".repeat(64)
+                ),
+            )
+            .unwrap()
+        };
+        let mut dlls = main(
+            "luxeverb",
+            "effects.luxeverb.luxeverb_x64.dll",
+            "Plugins\\Fruity\\Effects\\Luxeverb\\LuxeVerb_x64.dll",
+            10,
+        );
+        dlls.extend(main(
+            "wrapper-effect",
+            "effects.fruity-wrapper.fruity_wrapper_x64.dll",
+            "Plugins\\Fruity\\Effects\\Fruity Wrapper\\Fruity Wrapper_x64.dll",
+            20,
+        ));
+        dlls.extend(main(
+            "wrapper-generator",
+            "generators.fruity-wrapper.fruity_wrapper_x64.dll",
+            "Plugins\\Fruity\\Generators\\Fruity Wrapper\\Fruity Wrapper_x64.dll",
+            30,
+        ));
+        dlls.extend(main(
+            "minisynth",
+            "generators.minisynth.minisynth_x64.dll",
+            "Plugins\\Fruity\\Generators\\Minisynth\\Minisynth_x64.dll",
+            40,
+        ));
+        dlls.extend(main(
+            "generator-alpha",
+            "generators.alpha.alpha_x64.dll",
+            "Plugins\\Fruity\\Generators\\Alpha\\Alpha_x64.dll",
+            50,
+        ));
+        validate(&dlls).unwrap();
+
+        let rows = plugin_db_rows_in(&dlls, &host, &extra).unwrap();
+        let guests: Vec<&str> = rows
+            .iter()
+            .map(|row| row.split('\t').next().unwrap().strip_prefix(PLUGIN_DB_ROOT).unwrap())
+            .collect();
+        assert!(guests.iter().all(|g| !g.contains("\\Classic\\")), "{guests:?}");
+        let favorites: Vec<&str> = guests
+            .iter()
+            .copied()
+            .filter(|g| g.starts_with("Effects\\") || g.starts_with("Generators\\"))
+            .collect();
+        assert_eq!(
+            favorites,
+            [
+                "Effects\\Delay reverb\\LuxeVerb.fst",
+                "Effects\\Delay reverb\\LuxeVerb.nfo",
+                "Effects\\Delay reverb\\LuxeVerb.png",
+                "Generators\\Synth classic\\MiniSynth.fst",
+            ]
+        );
+
+        for installed in [
+            "Installed\\Effects\\Fruity\\Fruity Wrapper.nfo",
+            "Installed\\Effects\\Fruity\\Fruity Wrapper.fst",
+            "Installed\\Generators\\Fruity\\Fruity Wrapper.nfo",
+            "Installed\\Generators\\Fruity\\Fruity Wrapper.fst",
+            "Installed\\Effects\\Fruity\\Luxeverb.fst",
+        ] {
+            assert!(guests.contains(&installed), "{installed}");
+        }
+        let wrapper = fs::read_to_string(format!(
+            "{host}/{PLUGIN_DB_HOST}/Installed/Effects/Fruity/Fruity Wrapper.nfo"
+        ))
+        .unwrap();
+        assert!(wrapper.contains("ps_file_category_0=\r\n"), "{wrapper}");
+        let luxe =
+            fs::read_to_string(format!("{host}/{PLUGIN_DB_HOST}/Installed/Effects/Fruity/Luxeverb.nfo")).unwrap();
+        assert!(luxe.contains("ps_file_category_0=Delay reverb\r\n"), "{luxe}");
     }
 }
