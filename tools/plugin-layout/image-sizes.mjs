@@ -4,8 +4,10 @@
 // Input: inputs/plugin-classes.tsv (the installer's DLLs: path, size, SHA-256) and the installer's tree lift/out-app/host (extracted by
 // app/scripts/extract-installer.mjs; not committed). The DLLs of the tree are matched by SHA-256 with the rows; a row without a DLL of the tree is left out
 // (the VFX folders are not extracted; the layout test reads only the plan's folders and says so when a row it needs is missing).
+// Issue #2678: the Shared\ffmpeg\x64\ DLLs of inputs/installer-files.tsv are rows too, and they are required: one of them that the tree does not have
+// stops the script (exit 1) instead of being left out, so the closure of ILVideo_x64.dll is measured whole.
 // Output (stdout): one row per matched DLL: SHA-256, file size, SizeOfImage (the PE optional header), and the installer path.
-// Nothing is written except stdout. Exit code 0 on success, 1 when a matched file is not a PE, 2 on a usage error.
+// Nothing is written except stdout. Exit code 0 on success, 1 when a matched file is not a PE or a required DLL is not in the tree, 2 on a usage error.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -20,8 +22,9 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const host = join(root, 'lift', 'out-app', 'host');
 const rows = fs.readFileSync(join(root, 'inputs', 'plugin-classes.tsv'), 'utf8').replace(/\r\n/g, '\n').split('\n').slice(1).filter((l) => l !== '').map((l) => {
   const f = l.split('\t');
-  return { guest: f[0], size: Number(f[1]), sha: f[2] };
+  return { guest: f[0], size: Number(f[1]), sha: f[2], required: false };
 });
+rows.push(...fs.readFileSync(join(root, 'inputs', 'installer-files.tsv'), 'utf8').replace(/\r\n/g, '\n').split('\n').map((l) => l.split('\t')).filter((f) => f[0].startsWith('Shared\\ffmpeg\\x64\\') && f[0].toLowerCase().endsWith('.dll')).map((f) => ({ guest: f[0], size: Number(f[1]), sha: f[2], required: true })));
 const bySize = new Map();
 for (const r of rows) {
   if (!bySize.has(r.size)) bySize.set(r.size, []);
@@ -64,6 +67,11 @@ for (const p of files(host)) {
 }
 
 const missing = rows.filter((r) => !found.has(r.sha));
+const absent = missing.filter((r) => r.required);
+if (absent.length) {
+  for (const r of absent) process.stderr.write(`image-sizes: required DLL is not in the tree: ${r.guest}\n`);
+  process.exit(1);
+}
 for (const r of missing) process.stderr.write(`image-sizes: left out (no DLL of the tree): ${r.guest}\n`);
 process.stdout.write('sha256\tsize\tSizeOfImage\tguest\n');
 for (const r of rows) {
