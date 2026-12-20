@@ -181,6 +181,7 @@ typedef struct {
     twait w;
     ss_tqueue q;
     uint64_t tr_site;   /* Issue #1502: the return address of the last traced wait of this thread (the trace prints a wait when its call site changes) */
+    uint64_t slices;    /* Issue #2694: the progress slices that this thread ran (counted with pst.slices; a place that is given to a new thread starts at 0), shown by boot_sched_note */
 } thr;
 
 static thr T[SS_THREAD_MAX];
@@ -1128,6 +1129,47 @@ static void vclock_wall_sync(double now_ms)
     }
 }
 
+/* Issue #2694: the boot diagnosis, while no idle has been seen. One line "boot-sched:" goes to stderr at the first scheduler point, when ss_audio_paced() changes, and when the virtual clock has moved 1000 ms since
+ * the last line; at most BOOT_SCHED_LINES lines per run. The counters only add integers (the real time of the waits in microseconds). Nothing here changes a decision. The line does not start with "fle: ": the harness reads the newest of those as the
+ * engine's stop reason (app/src/engine/hz.ts). */
+#define BOOT_SCHED_LINES 64u
+static unsigned boot_sched_lines;
+static int boot_sched_paced = -1;
+static uint64_t boot_sched_next;
+static uint64_t boot_sched_waits, boot_sched_wait_us, boot_sched_mindt_skips;
+
+static const char *boot_sched_state(const thr *t)
+{
+    switch (t->state) {
+    case T_READY: return t->suspend ? "suspended" : t->started ? "ready" : "new";
+    case T_RUNNING: return "running";
+    case T_WAITING: return "waiting";
+    default: return "done";
+    }
+}
+
+static void boot_sched_note(double now_ms)
+{
+    char list[2048];
+    size_t k = 0;
+    unsigned i;
+    int paced;
+    uint64_t now = now_ticks();
+
+    if (boot_sched_lines >= BOOT_SCHED_LINES) return;
+    paced = ss_audio_paced ? ss_audio_paced() : 0;
+    if (boot_sched_lines && paced == boot_sched_paced && now < boot_sched_next) return;
+    boot_sched_lines++;
+    boot_sched_paced = paced;
+    boot_sched_next = now + 1000u * SS_TICKS_PER_MS;
+    list[0] = 0;
+    for (i = 0; i < nthr && k + 64u < sizeof list; i++)
+        k += (size_t)snprintf(list + k, sizeof list - k, " %u:%d:%s:%" PRIu64, i, (int)prio_of(i), boot_sched_state(&T[i]), T[i].slices);
+    if (i < nthr) snprintf(list + k, sizeof list - k, " +%u more", nthr - i);
+    fprintf(stderr, "boot-sched: vclock %" PRIu64 " ms, audio %.1f ms, paced %d, running thread %u, waits %" PRIu64 " (%.1f ms real), min_dt skips %" PRIu64 "; threads index:priority:state:slices%s\n",
+            now / SS_TICKS_PER_MS, now_ms, paced, cur, boot_sched_waits, (double)boot_sched_wait_us / 1000.0, boot_sched_mindt_skips, list);
+}
+
 static int schedule_ex(int slice)
 {
     for (;;) {
@@ -1145,6 +1187,7 @@ static int schedule_ex(int slice)
 #endif
         now_ms = ss_audio_now_ms ? ss_audio_now_ms() : -1.0;
         if (now_ms >= 0.0) last_sched_ms = now_ms;
+        if (!boot_idle_seen) boot_sched_note(now_ms);
         audio_block_update(now_ms, cur != 0 && !T[cur].is_dwm && prio_of(cur) > 0);
         vclock_wall_sync(now_ms);
         /* decision 0280 (PROVISIONAL): the host's input ring is read at every scheduler point, so that an input need not wait for the engine's idle */
@@ -1283,6 +1326,8 @@ static int schedule_ex(int slice)
                 __atomic_store_n(&ss_coop_idle, 0, __ATOMIC_RELEASE);
                 if (ss_audio_idle_note) ss_audio_idle_note();
                 after_ms = ss_audio_now_ms ? ss_audio_now_ms() : -1.0;
+                boot_sched_waits++;
+                if (now_ms >= 0.0 && after_ms >= now_ms) boot_sched_wait_us += (uint64_t)((after_ms - now_ms) * 1000.0);
                 audio_block_update(after_ms, 0);
                 if (w == 0) stop_report("MessageLoop", "idle: the browser ended the wait (the session was closed by the page while the audio device played)");
                 if (w == 1) {
@@ -1569,6 +1614,7 @@ void ss_progress_slice(void)
         return;
     }
     pst.slices++;
+    t->slices++;
     if (!(ss_audio_now_ms && ss_thread_wall_paced() && ss_audio_now_ms() >= 0.0)) {
         pst.ticks += slice_ticks;
         ss_sys_clock_advance_to(now_ticks() + slice_ticks);
@@ -1598,7 +1644,10 @@ void ss_loop_slice(void)
     if (ss_audio_now_ms && (boot_idle_seen || (ss_audio_paced && ss_audio_paced()))) {
         double now_ms = ss_audio_now_ms();
         double min_dt = (ui_turn_active || (cur != 0 && prio_of(cur) > 0)) ? 0.35 : 0.8;
-        if (now_ms >= 0.0 && now_ms - last_sched_ms < min_dt) return;
+        if (now_ms >= 0.0 && now_ms - last_sched_ms < min_dt) {
+            boot_sched_mindt_skips++;
+            return;
+        }
     }
     t->state = T_READY;
     schedule_ex(1);
