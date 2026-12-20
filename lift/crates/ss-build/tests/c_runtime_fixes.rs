@@ -9887,3 +9887,333 @@ fn run_dsound_output_harness() {
 fn dsound_output_follows_the_listed_device_and_a_default_create_never_displaces_it() {
     run_dsound_output_harness();
 }
+
+const C_GL_COMMAND_RING_HARNESS: &str = r#"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "ss_gl_ring.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define RING_CAP 4096u
+#define RECORDS 200000u
+#define CLOSE_CAP 256u
+#define CLOSE_REC 40u
+
+static ss_gl_ring_t *ring;
+static int producer_rc;
+static uint32_t producer_puts;
+
+static uint32_t get_u32(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void fill_pattern(unsigned char *p, uint32_t n, unsigned seed)
+{
+    uint32_t i;
+
+    for (i = 0; i < n; i++) p[i] = (unsigned char)(seed + i * 7u);
+}
+
+static void put_pattern(ss_gl_ring_t *r, uint32_t n, unsigned seed)
+{
+    unsigned char p[64];
+
+    fill_pattern(p, n, seed);
+    CHECK(ss_gl_ring_put(r, p, n) == SS_GL_RING_OK);
+}
+
+static void take_pattern(ss_gl_ring_t *r, uint32_t n, unsigned seed)
+{
+    unsigned char p[64], buf[64];
+    uint32_t len = 0;
+
+    fill_pattern(p, n, seed);
+    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1);
+    CHECK(len == n);
+    CHECK(memcmp(buf, p, n) == 0);
+}
+
+static void single_thread(void)
+{
+    static uint64_t mem[(SS_GL_RING_DATA_OFFSET + 64u) / 8u];
+    const unsigned char *b = (const unsigned char *)mem;
+    unsigned char rec[64], buf[64];
+    uint32_t len = 0, seed;
+    ss_gl_ring_t *r;
+
+    CHECK(ss_gl_ring_init(mem, 6u) == NULL);
+    CHECK(ss_gl_ring_init(mem, 0u) == NULL);
+    CHECK(ss_gl_ring_init((unsigned char *)mem + 4, 64u) == NULL);
+    r = ss_gl_ring_init(mem, 64u);
+    CHECK(r != NULL);
+    CHECK(b[0] == 1u && b[4] == 64u && b[8] == 0u && b[16] == 0u && b[24] == 0u);
+
+    CHECK(ss_gl_ring_put(r, "abcde", 5u) == SS_GL_RING_OK);
+    CHECK(b[16] == 12u);
+    CHECK(ss_gl_ring_put(r, "", 0u) == SS_GL_RING_OK);
+    CHECK(b[16] == 16u);
+    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1 && len == 5u && memcmp(buf, "abcde", 5u) == 0);
+    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1 && len == 0u);
+    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 0);
+    CHECK(b[24] == 16u);
+
+    for (seed = 0; seed < 3u; seed++) put_pattern(r, 10u, seed);
+    CHECK(b[16] == 64u);
+    for (seed = 0; seed < 3u; seed++) take_pattern(r, 10u, seed);
+    CHECK(b[24] == 64u);
+    for (seed = 3; seed < 6u; seed++) put_pattern(r, 10u, seed);
+    for (seed = 3; seed < 6u; seed++) take_pattern(r, 10u, seed);
+    CHECK(b[24] == 112u);
+    put_pattern(r, 20u, 9u);
+    CHECK(b[16] == 152u);
+    CHECK(b[32 + 48] == 0xFFu && b[32 + 51] == 0xFFu);
+    CHECK(b[32] == 20u && b[33] == 0u);
+    take_pattern(r, 20u, 9u);
+    CHECK(b[24] == 152u);
+
+    r = ss_gl_ring_init(mem, 64u);
+    CHECK(r != NULL);
+    fill_pattern(rec, 64u, 5u);
+    CHECK(ss_gl_ring_put(r, rec, 29u) == SS_GL_RING_TOO_LARGE);
+    CHECK(ss_gl_ring_put(r, rec, 36u) == SS_GL_RING_TOO_LARGE);
+    CHECK(b[16] == 0u);
+    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 0);
+    CHECK(ss_gl_ring_put(r, rec, 28u) == SS_GL_RING_OK);
+    CHECK(b[16] == 32u);
+    CHECK(ss_gl_ring_take(r, buf, 27u, &len) == SS_GL_RING_TOO_LARGE);
+    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1 && len == 28u && memcmp(buf, rec, 28u) == 0);
+
+    /* The write position is 36 of 64: a 28-byte record (slot 32) wraps and wastes 28 bytes, so it needs all 60 bytes of room, which an empty ring has. */
+    CHECK(ss_gl_ring_put(r, rec, 0u) == SS_GL_RING_OK);
+    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1 && len == 0u);
+    CHECK(b[16] == 36u && b[24] == 36u);
+    CHECK(ss_gl_ring_put(r, rec, 28u) == SS_GL_RING_OK);
+    CHECK(b[16] == 96u);
+    CHECK(b[32 + 36] == 0xFFu && b[32 + 39] == 0xFFu);
+    CHECK(b[32] == 28u && b[33] == 0u);
+    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1 && len == 28u && memcmp(buf, rec, 28u) == 0);
+    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 0);
+    CHECK(b[24] == 96u);
+
+    ss_gl_ring_close(r);
+    CHECK(b[8] == 1u);
+    CHECK(ss_gl_ring_put(r, rec, 4u) == SS_GL_RING_CLOSED);
+}
+
+static uint32_t record_len(uint32_t seq)
+{
+    return 4u + (seq * 37u) % 253u;
+}
+
+static void build_record(unsigned char *p, uint32_t seq)
+{
+    uint32_t i;
+
+    p[0] = (unsigned char)seq;
+    p[1] = (unsigned char)(seq >> 8);
+    p[2] = (unsigned char)(seq >> 16);
+    p[3] = (unsigned char)(seq >> 24);
+    for (i = 4; i < record_len(seq); i++) p[i] = (unsigned char)(seq + i);
+}
+
+static void check_record(const unsigned char *p, uint32_t len, uint32_t seq)
+{
+    uint32_t i;
+
+    CHECK(len == record_len(seq));
+    CHECK(get_u32(p) == seq);
+    for (i = 4; i < len; i++) CHECK(p[i] == (unsigned char)(seq + i));
+}
+
+static void *produce_all(void *arg)
+{
+    unsigned char buf[260];
+    uint32_t seq;
+
+    (void)arg;
+    for (seq = 0; seq < RECORDS; seq++) {
+        build_record(buf, seq);
+        CHECK(ss_gl_ring_put(ring, buf, record_len(seq)) == SS_GL_RING_OK);
+    }
+    return NULL;
+}
+
+static void two_threads(void)
+{
+    static uint64_t mem[(SS_GL_RING_DATA_OFFSET + RING_CAP) / 8u];
+    unsigned char buf[260];
+    pthread_t t;
+    uint32_t got = 0, len = 0;
+
+    ring = ss_gl_ring_init(mem, RING_CAP);
+    CHECK(ring != NULL);
+    CHECK(pthread_create(&t, NULL, produce_all, NULL) == 0);
+    while (got < RECORDS) {
+        int rc = ss_gl_ring_take(ring, buf, sizeof buf, &len);
+
+        if (rc == 0) continue;
+        CHECK(rc == 1);
+        check_record(buf, len, got);
+        got++;
+    }
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(ss_gl_ring_take(ring, buf, sizeof buf, &len) == 0);
+    CHECK(atomic_load(&ring->write) == atomic_load(&ring->read));
+}
+
+static void *produce_until_closed(void *arg)
+{
+    unsigned char rec[CLOSE_REC];
+    int rc;
+
+    (void)arg;
+    memset(rec, 0xAB, sizeof rec);
+    do {
+        rc = ss_gl_ring_put(ring, rec, sizeof rec);
+        if (rc == SS_GL_RING_OK) producer_puts++;
+    } while (rc == SS_GL_RING_OK);
+    producer_rc = rc;
+    return NULL;
+}
+
+static void wait_fill(void)
+{
+    uint64_t rd, w;
+
+    do {
+        rd = atomic_load(&ring->read);
+        w = atomic_load(&ring->write);
+    } while (w - rd < 160u);
+}
+
+static int next_put_blocked(uint64_t rd, uint64_t w)
+{
+    const uint32_t slot = 4u + CLOSE_REC;
+    const uint32_t off = (uint32_t)(w % CLOSE_CAP);
+    const uint32_t rem = CLOSE_CAP - off;
+    const uint64_t need = slot <= rem ? slot : (uint64_t)rem + slot;
+
+    return w - rd + need > CLOSE_CAP;
+}
+
+/* Returns once the producer has stopped writing and its next put does not fit, so it is waiting for room. */
+static void wait_producer_blocked(void)
+{
+    uint64_t rd, w;
+
+    for (;;) {
+        rd = atomic_load(&ring->read);
+        w = atomic_load(&ring->write);
+        usleep(10000);
+        if (atomic_load(&ring->read) == rd && atomic_load(&ring->write) == w && next_put_blocked(rd, w)) return;
+    }
+}
+
+static void consumer_close(void)
+{
+    static uint64_t mem[(SS_GL_RING_DATA_OFFSET + CLOSE_CAP) / 8u];
+    unsigned char buf[64];
+    pthread_t t;
+    uint32_t len = 0, k;
+
+    ring = ss_gl_ring_init(mem, CLOSE_CAP);
+    CHECK(ring != NULL);
+    CHECK(pthread_create(&t, NULL, produce_until_closed, NULL) == 0);
+    wait_fill();
+    for (k = 0; k < 3u; k++) {
+        CHECK(ss_gl_ring_take(ring, buf, sizeof buf, &len) == 1);
+        CHECK(len == CLOSE_REC);
+        CHECK(buf[0] == 0xABu && buf[CLOSE_REC - 1] == 0xABu);
+    }
+    wait_producer_blocked();
+    ss_gl_ring_close(ring);
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(producer_rc == SS_GL_RING_CLOSED);
+    CHECK(producer_puts >= 3u);
+}
+
+int main(int argc, char **argv)
+{
+    const char *suite = argc > 1 ? argv[1] : "";
+
+    alarm(120);
+    if (strcmp(suite, "single") == 0) single_thread();
+    else if (strcmp(suite, "threads") == 0) two_threads();
+    else if (strcmp(suite, "closed") == 0) consumer_close();
+    else {
+        fprintf(stderr, "unknown suite: %s\n", suite);
+        return 2;
+    }
+    return 0;
+}
+"#;
+
+fn run_gl_command_ring_suite(suite: &str) {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_gl_command_ring_{pid}_{suite}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_GL_COMMAND_RING_HARNESS).expect("write GL command ring C harness");
+
+    let compile = Command::new("cc")
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread"])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_gl_ring.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile the GL command ring test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .arg(suite)
+        .output()
+        .expect("run compiled GL command ring test");
+
+    assert!(
+        run.status.success(),
+        "GL command ring test `{suite}` failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn gl_command_ring_single_thread_layout_wrap_and_bounds() {
+    run_gl_command_ring_suite("single");
+}
+
+#[test]
+fn gl_command_ring_two_threads_200k_records_arrive_in_order() {
+    run_gl_command_ring_suite("threads");
+}
+
+#[test]
+fn gl_command_ring_consumer_close_releases_a_blocked_producer() {
+    run_gl_command_ring_suite("closed");
+}
