@@ -4714,6 +4714,29 @@ static void get_min_max_info(const char *api, int64_t i, int32_t out[8])
     for (k = 0; k < 8; k++) out[k] = (int32_t)ss_ld(mm + 8 + 4u * k, 4);
 }
 
+/* Issue #2692 (trace only): a child window's maximize, in time order. trace_max_request runs before apply_pos_ex and the messages of the change: the rectangle it is given and its
+ * SWP flags (apply 0: no SetWindowPos), then the minimum and maximum answer, which a child does not ask for (get_min_max_info is called for a top-level window only). trace_max_after runs after
+ * them: the window, and its parent with the work area. No call here sends a message or changes a value. */
+static void trace_max_request(int64_t i, int apply, int32_t x, int32_t y, int32_t cx, int32_t cy, uint32_t flags)
+{
+    unsigned lid = (unsigned)tab[i].lid;
+
+    if (apply) fprintf(stderr, "window-api: maximize-child lid=%u step=request apply=1 x=%d y=%d cx=%d cy=%d swp=%#x\n", lid, (int)x, (int)y, (int)cx, (int)cy, (unsigned)flags);
+    else fprintf(stderr, "window-api: maximize-child lid=%u step=request apply=0 (no SetWindowPos)\n", lid);
+    fprintf(stderr, "window-api: maximize-child lid=%u step=minmax not-asked (get_min_max_info is called for a top-level window only)\n", lid);
+}
+
+static void trace_max_after(int64_t i)
+{
+    int64_t p = tab[i].parent;
+    unsigned lid = (unsigned)tab[i].lid;
+
+    fprintf(stderr, "window-api: maximize-child lid=%u step=after px=%d py=%d pcx=%d pcy=%d\n", lid, (int)tab[i].px, (int)tab[i].py, (int)tab[i].pcx, (int)tab[i].pcy);
+    if (p < 0) fprintf(stderr, "window-api: maximize-child lid=%u step=parent none\n", lid);
+    else fprintf(stderr, "window-api: maximize-child lid=%u step=parent lid=%u px=%d py=%d pcx=%d pcy=%d work-left=%d work-top=%d work-right=%d work-bottom=%d\n", lid, (unsigned)tab[p].lid,
+        (int)tab[p].px, (int)tab[p].py, (int)tab[p].pcx, (int)tab[p].pcy, (int)SS_MONITOR_WORK_LEFT, (int)SS_MONITOR_WORK_TOP, (int)SS_MONITOR_WORK_RIGHT, (int)SS_MONITOR_WORK_BOTTOM);
+}
+
 /* decision 0222: set by DestroyWindow around its hide of a window that is not a child: the hide that destroying such a window makes is a SetWindowPos(SWP_HIDEWINDOW) and sends no WM_SHOWWINDOW (Wine 10.0, win_act.c scenario 6; UNOFFICIAL) */
 static int sw_silent;
 void ss_imp_ShowWindow(void)
@@ -4753,6 +4776,7 @@ void ss_imp_ShowWindow(void)
         int cur = was_iconic ? 1 : was_zoomed ? 2 : 0, want = -1, fin;
         int32_t rx = tab[i].px, ry = tab[i].py, rcx = tab[i].pcx, rcy = tab[i].pcy;
         int change, do_rect = 0, restore_max = tab[i].restore_max;
+        int diag = api_trace && !top && cmd == SS_SW_SHOWMAXIMIZED;
 
         if (cmd == SS_SW_SHOWMINIMIZED || cmd == SS_SW_MINIMIZE || cmd == SS_SW_SHOWMINNOACTIVE) want = 1;
         else if (cmd == SS_SW_SHOWMAXIMIZED) want = 2;
@@ -4805,6 +4829,7 @@ void ss_imp_ShowWindow(void)
             if (change) swp |= SS_SWP_FRAMECHANGED;
             if (!do_rect) swp |= SS_SWP_NOMOVE | SS_SWP_NOSIZE;
             ss_win_table_end();
+            if (diag) trace_max_request(i, 1, do_rect ? rx : 0, do_rect ? ry : 0, do_rect ? rcx : 0, do_rect ? rcy : 0, swp);
             /* WM_SHOWWINDOW first (the page: it is sent when the visibility state is changed by ShowWindow), then the position change notices */
             if (was != now && cmd != SS_SW_SHOWNORMAL && !silent) (void)send_to(api, i, SS_WM_SHOWWINDOW, now ? 1u : 0u, 0);   /* Learn WM_SHOWWINDOW: "not sent ... when the SW_SHOWNORMAL flag is specified in the call to the ShowWindow function" */
             {
@@ -4819,7 +4844,10 @@ void ss_imp_ShowWindow(void)
                 apply_pos_ex(api, i, 0, do_rect ? rx : 0, do_rect ? ry : 0, do_rect ? rcx : 0, do_rect ? rcy : 0, swp, -1, carried);
             }
             if (now) note_visibility_changed();
+        } else if (diag) {
+            trace_max_request(i, 0, 0, 0, 0, 0, 0);
         }
+        if (diag) trace_max_after(i);
     }
     if (now && !was && tab[i].pcx > 0 && tab[i].pcy > 0) {   /* decision 0247: the whole client area, whatever was invalid while the window was hidden (it was: only when nothing was invalid, which a bounding rectangle hid) */
         /* a window that becomes visible has its whole client area to paint (Learn BeginPaint: the update region is set "by the system after ... creating"): a choice for the show */
