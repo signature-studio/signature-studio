@@ -1,6 +1,7 @@
-/* Decision 0183 (wrp1, PROVISIONAL; linked into every engine build by Issue #1326, which defines the two hooks): the loader's work for a third-party VST3 (a module of the table below, keyed by its ImageBase) as a real module of the engine.
- * Ported from the vst3a harness of decision 0165 (removed): (1) the IMPLICIT TLS of the module (S-vst-tls), (2) the IAT slots of the imports that have a row are set to the row's pseudo-VA, because Serum 2's code loads an
- * IAT slot into a register and calls it later (S-vst3a-iatptr; harness/image.c leaves each slot at its own VA), (3) the module's TLS callbacks run before the first DllMain (ss_realmod_pre_attach).
+/* Decision 0183 (wrp1, PROVISIONAL; linked into every engine build by Issue #1326, which defines the hooks): the loader's work for a third-party VST3 (a module of the table below, keyed by its ImageBase) as a real module of the engine.
+ * Ported from the vst3a harness of decision 0165 (removed): (1) the IAT slots of the imports that have a row are set to the row's pseudo-VA, because Serum 2's code loads an
+ * IAT slot into a register and calls it later (S-vst3a-iatptr; harness/image.c leaves each slot at its own VA), (2) the PEB pointer of every thread's TEB (decision 0200).
+ * The IMPLICIT TLS of a module (its slot, block and callbacks) is not here: ss_realmod.c does it for every module with a TLS directory (Issue #2774).
  * Only the modules of the list vst3_mods (Issue #1834: keyed by ImageBase) are touched. The ordinal imports of a module without an ordinal row get no pseudo-VA (the 17 ordinal imports of Serum2.vst3 stay `ss_unsupported`: a named stop if reached). */
 #include <stdint.h>
 #include <stdio.h>
@@ -14,12 +15,8 @@
 #include "ss_callback.h"
 #include "ss_thread.h"
 
-#define ULL(x) ((unsigned long long)(x))
-
-extern uint64_t ss_tls_values[];
 /* the ordinal imports of a module (its row of the module table gives the table; NULL = none gets a pseudo-VA) */
 typedef struct { const char *dll; int ordinal; uint64_t va; } wrp1_ord_row;
-void ss_imp_TlsAlloc(void);
 
 /* Decision 0200 (wrp3, wall W23): a minimal PEB for the TEB field ProcessEnvironmentBlock (TEB+0x60; Learn, TEB structure, winternl.h). Serum2's UCRT thread start (f_8a05724 -> f_8a057cc) reads
  * gs:[0x30] -> [+0x60] -> [PEB+0x20] (ProcessParameters; Learn PEB structure) -> [+8] and tests bit 31: the TEB of every thread but the first held 0, so the first Serum 2 worker thread stored through NULL + 0x20.
@@ -43,7 +40,7 @@ static void teb_peb(uint8_t *teb)
     if (!cur) { uint64_t p = peb_get(); memcpy(teb + 0x60, &p, 8); }
 }
 
-/* The VST3 modules that the glue serves, keyed by ImageBase (Issue #1834): a list in declaration order, with no limit on its rows. A row is in the list before its image is mapped; wrp1_after_image_load sets its size, and the TLS and IAT work of a
+/* The VST3 modules that the glue serves, keyed by ImageBase (Issue #1834): a list in declaration order, with no limit on its rows. A row is in the list before its image is mapped; wrp1_after_image_load sets its size, and the IAT work of a
  * module touches only its own row. The list starts empty: wrp1_vst3_declare appends the row of a module (its ImageBase and its ordinal table). */
 typedef struct wrp1_vst3_mod {
     struct wrp1_vst3_mod *next;  /* the next row in declaration order, NULL = the last */
@@ -51,13 +48,6 @@ typedef struct wrp1_vst3_mod {
     uint64_t size;               /* SizeOfImage once the image is mapped; 0 before */
     const wrp1_ord_row *ord;     /* the module's ordinal table, NULL = none */
     const unsigned *nord;        /* its row count */
-    int loaded;                  /* ss_realmod_pre_attach has run for the module */
-    /* decision 0200 (wrp3): what the loader needs again for every thread other than the first (the template of the module's TLS directory, the index, the load state) */
-    int tls_have;
-    uint64_t tls_idx, tls_start, tls_base;
-    size_t tls_n, tls_raw;
-    uint64_t tls_cb[8];
-    int ntls_cb;
 } wrp1_vst3_mod;
 static wrp1_vst3_mod *vst3_mods, *vst3_last;
 
@@ -87,32 +77,6 @@ void wrp1_vst3_declare(uint64_t base, const wrp1_ord_row *ord, const unsigned *n
     if (vst3_last) vst3_last->next = vm;
     else vst3_mods = vm;
     vst3_last = vm;
-}
-
-static int tls_setup(wrp1_vst3_mod *vm, uint64_t base, uint64_t size)
-{
-    const uint8_t *m = (const uint8_t *)(uintptr_t)base;
-    uint32_t lfa, rva, sz, zero;
-    uint64_t start, end, idxva, cbva, block, idx;
-    size_t n;
-    memcpy(&lfa, m + 0x3c, 4);
-    memcpy(&rva, m + lfa + 24 + 112 + 9 * 8, 4);
-    memcpy(&sz, m + lfa + 24 + 112 + 9 * 8 + 4, 4);
-    if (!rva || sz < 0x28) return 0;
-    memcpy(&start, m + rva, 8); memcpy(&end, m + rva + 8, 8); memcpy(&idxva, m + rva + 16, 8); memcpy(&cbva, m + rva + 24, 8); memcpy(&zero, m + rva + 32, 4);
-    if (end < start || start < base || end > base + size) { fprintf(stderr, "wrp1: bad TLS directory\n"); exit(2); }
-    n = (size_t)(end - start) + zero;
-    block = (uint64_t)(uintptr_t)aligned_alloc(64, (n + 63) & ~(size_t)63);
-    memset((void *)(uintptr_t)block, 0, (n + 63) & ~(size_t)63);
-    memcpy((void *)(uintptr_t)block, (void *)(uintptr_t)start, (size_t)(end - start));
-    ss_imp_TlsAlloc();
-    idx = (uint32_t)R[0];
-    ss_tls_values[idx] = block;
-    vm->tls_idx = idx; vm->tls_start = start; vm->tls_base = base; vm->tls_n = n; vm->tls_raw = (size_t)(end - start); vm->tls_have = 1;
-    ss_st(idxva, 4, idx);
-    if (cbva) for (int k = 0; k < 8 && ss_ld(cbva + 8u * k, 8); k++) vm->tls_cb[vm->ntls_cb++] = ss_ld(cbva + 8u * k, 8);
-    printf("wrp1: VST3 TLS callbacks: %d; tls raw %llu B + zero %u -> index %llu\n", vm->ntls_cb, ULL(end - start), zero, ULL(idx));
-    return 1;
 }
 
 static int iat_fixup(const wrp1_vst3_mod *vm)
@@ -168,48 +132,16 @@ void wrp1_after_image_load(uint64_t base, uint64_t size)
     wrp1_vst3_mod *vm = mod_of(base);
     if (!vm) return;
     vm->size = size;
-    (void)tls_setup(vm, base, size);
     teb_peb(ss_teb);
     (void)iat_fixup(vm);
 }
 
-void ss_realmod_pre_attach(uint64_t base, int idx)
-{
-    wrp1_vst3_mod *vm = mod_of(base);
-    (void)idx;
-    if (!vm) return;
-    for (int k = 0; k < vm->ntls_cb; k++) {
-        printf("wrp1: VST3 TLS callback %#llx(DLL_PROCESS_ATTACH)\n", ULL(vm->tls_cb[k]));
-        (void)ss_call_guest(vm->tls_cb[k], base, 1, 0, 0);
-    }
-    vm->loaded = 1;
-}
-
-/* Decision 0200 (wrp3; S-wrp3-tls-per-thread): the loader's per-thread TLS work for the VST3 module, called by ss_realmod_thread_notify (runtime/ss_realmod.c) in the context of the thread that starts (reason 2) or ends (3).
- * Learn (PE format, the .tls section): "The system copies all of this data each time a thread is created"; the TLS array is per thread and the module's slot holds its block; since Windows Vista the loader also allocates the
- * slot for a DLL that is loaded dynamically ("allocating TLS slots for such DLLs at load time"). So a thread has the block whether it started before or after the module was loaded: here the block is made when the thread starts,
- * whatever the load state. The TLS callbacks run with DLL_THREAD_ATTACH / DLL_THREAD_DETACH ("sent for all but the first thread") only while the module is loaded. The first thread keeps the block of tls_setup (ss_tls_values). */
+/* Decision 0200 (wrp3; S-wrp3-peb-minimal): the PEB pointer of a thread's TEB, called by ss_realmod_thread_notify (runtime/ss_realmod.c) in the context of the thread that starts (reason 2) or ends (3).
+ * The TLS of the modules is done by ss_realmod.c (Issue #2774), not here. */
 void ss_realmod_pre_thread(uint32_t reason)
 {
-    uint64_t *tbl;
-
+    (void)reason;
     if (ss_teb_cur) teb_peb(ss_teb_cur);   /* a thread's TEB: the PEB pointer (wall W23) */
-    tbl = ss_thread_tls_values ? ss_thread_tls_values() : NULL;
-    if (!tbl) return;
-    for (wrp1_vst3_mod *vm = vst3_mods; vm; vm = vm->next) {
-        if (!vm->tls_have) continue;
-        if (reason == 2) {
-            if (!tbl[vm->tls_idx]) {
-                uint64_t blk = (uint64_t)(uintptr_t)aligned_alloc(64, (vm->tls_n + 63) & ~(size_t)63);
-                memset((void *)(uintptr_t)blk, 0, (vm->tls_n + 63) & ~(size_t)63);
-                memcpy((void *)(uintptr_t)blk, (void *)(uintptr_t)vm->tls_start, vm->tls_raw);
-                tbl[vm->tls_idx] = blk;
-                fprintf(stderr, "wrp3: TLS block %#llx for slot %llu of guest thread %u (table %p), callbacks %d\n", ULL(blk), ULL(vm->tls_idx), ss_thread_current(), (void *)tbl, vm->loaded ? vm->ntls_cb : 0);
-            }
-        }
-        if (vm->loaded && (reason == 2 || reason == 3))
-            for (int k = 0; k < vm->ntls_cb; k++) (void)ss_call_guest(vm->tls_cb[k], vm->tls_base, reason, 0, 0);
-    }
 }
 
 /* ---- answers for the walls that decision 0165 met in the plug-in's own image (ported from the removed vst3a harness; the S-vst3a-* / S-vst-* names are the IDs of the answers) ---- */
