@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-pitch-shifter-pitch-shifter-x64',
   covers: ['plugins/effects/pitch-shifter-pitch-shifter-x64', 'plugins/window/effects-pitch-shifter-pitch-shifter-x64', 'plugins/param/effects-pitch-shifter-pitch-shifter-x64', 'plugins/audio/effects-pitch-shifter-pitch-shifter-x64', 'plugins/stop/effects-pitch-shifter-pitch-shifter-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Pitch Shifter", kind: 'effects' });
   },

@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-dashboard-dashboard-x64',
   covers: ['plugins/generators/dashboard-dashboard-x64', 'plugins/window/generators-dashboard-dashboard-x64', 'plugins/param/generators-dashboard-dashboard-x64', 'plugins/audio/generators-dashboard-dashboard-x64', 'plugins/stop/generators-dashboard-dashboard-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Dashboard", kind: 'generators' });
   },

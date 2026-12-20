@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-kepler-exo-kepler-exo-x64',
   covers: ['plugins/generators/kepler-exo-kepler-exo-x64', 'plugins/window/generators-kepler-exo-kepler-exo-x64', 'plugins/param/generators-kepler-exo-kepler-exo-x64', 'plugins/audio/generators-kepler-exo-kepler-exo-x64', 'plugins/stop/generators-kepler-exo-kepler-exo-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Kepler Exo", kind: 'generators' });
   },

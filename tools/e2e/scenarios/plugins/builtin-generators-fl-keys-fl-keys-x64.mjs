@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-fl-keys-fl-keys-x64',
   covers: ['plugins/generators/fl-keys-fl-keys-x64', 'plugins/window/generators-fl-keys-fl-keys-x64', 'plugins/param/generators-fl-keys-fl-keys-x64', 'plugins/audio/generators-fl-keys-fl-keys-x64', 'plugins/stop/generators-fl-keys-fl-keys-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "FL Keys", kind: 'generators' });
   },

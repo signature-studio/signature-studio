@@ -6,7 +6,7 @@ export default defineScenario({
   id: 'plugins/position-vital',
   covers: ['plugins/window/vital'],
   displays: ['4k-dpr1', '4k-random'],
-  expectFail: '#2039',
+  expectFail: '#2242',
   async run({ guest }) {
     const ins = await insertFromDatabase(guest, "Vital");
     if (!ins.ok) return { ok: false, engineState: (await guest.state())?.state ?? null, notes: ins.notes, results: ins.results };

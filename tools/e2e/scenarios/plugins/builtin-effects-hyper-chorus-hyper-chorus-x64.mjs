@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-hyper-chorus-hyper-chorus-x64',
   covers: ['plugins/effects/hyper-chorus-hyper-chorus-x64', 'plugins/window/effects-hyper-chorus-hyper-chorus-x64', 'plugins/param/effects-hyper-chorus-hyper-chorus-x64', 'plugins/audio/effects-hyper-chorus-hyper-chorus-x64', 'plugins/stop/effects-hyper-chorus-hyper-chorus-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Hyper Chorus", kind: 'effects' });
   },

@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-vfx-keyboard-splitter-vfx-keyboard-splitter-x64',
   covers: ['plugins/effects/vfx-keyboard-splitter-vfx-keyboard-splitter-x64', 'plugins/window/effects-vfx-keyboard-splitter-vfx-keyboard-splitter-x64', 'plugins/param/effects-vfx-keyboard-splitter-vfx-keyboard-splitter-x64', 'plugins/audio/effects-vfx-keyboard-splitter-vfx-keyboard-splitter-x64', 'plugins/stop/effects-vfx-keyboard-splitter-vfx-keyboard-splitter-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "VFX Keyboard Splitter", kind: 'effects' });
   },

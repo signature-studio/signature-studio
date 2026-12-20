@@ -6,7 +6,7 @@ export default defineScenario({
   id: 'plugins/position-effects-newtime-newtime-x64',
   covers: ['plugins/window/effects-newtime-newtime-x64'],
   displays: ['4k-dpr1', '4k-random'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     const ins = await insertFromDatabase(guest, "Newtime");
     if (!ins.ok) return { ok: false, engineState: (await guest.state())?.state ?? null, notes: ins.notes, results: ins.results };

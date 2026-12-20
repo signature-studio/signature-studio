@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-fl-studio-mobile-rack-fx-fl-studio-mobile-rack-fx-x64',
   covers: ['plugins/effects/fl-studio-mobile-rack-fx-fl-studio-mobile-rack-fx-x64', 'plugins/window/effects-fl-studio-mobile-rack-fx-fl-studio-mobile-rack-fx-x64', 'plugins/param/effects-fl-studio-mobile-rack-fx-fl-studio-mobile-rack-fx-x64', 'plugins/audio/effects-fl-studio-mobile-rack-fx-fl-studio-mobile-rack-fx-x64', 'plugins/stop/effects-fl-studio-mobile-rack-fx-fl-studio-mobile-rack-fx-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "FL Studio Mobile Rack FX", kind: 'effects' });
   },

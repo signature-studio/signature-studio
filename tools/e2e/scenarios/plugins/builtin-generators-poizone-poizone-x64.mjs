@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-poizone-poizone-x64',
   covers: ['plugins/generators/poizone-poizone-x64', 'plugins/window/generators-poizone-poizone-x64', 'plugins/param/generators-poizone-poizone-x64', 'plugins/audio/generators-poizone-poizone-x64', 'plugins/stop/generators-poizone-poizone-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "PoiZone", kind: 'generators' });
   },

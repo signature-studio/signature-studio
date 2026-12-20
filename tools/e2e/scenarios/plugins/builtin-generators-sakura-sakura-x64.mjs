@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-sakura-sakura-x64',
   covers: ['plugins/generators/sakura-sakura-x64', 'plugins/window/generators-sakura-sakura-x64', 'plugins/param/generators-sakura-sakura-x64', 'plugins/audio/generators-sakura-sakura-x64', 'plugins/stop/generators-sakura-sakura-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Sakura", kind: 'generators' });
   },

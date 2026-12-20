@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-3x-osc-3x-osc-x64',
   covers: ['plugins/generators/3x-osc-3x-osc-x64', 'plugins/window/generators-3x-osc-3x-osc-x64', 'plugins/param/generators-3x-osc-3x-osc-x64', 'plugins/audio/generators-3x-osc-3x-osc-x64', 'plugins/stop/generators-3x-osc-3x-osc-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "3x Osc", kind: 'generators' });
   },

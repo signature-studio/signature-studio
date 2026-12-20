@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-beepmap-beepmap-x64',
   covers: ['plugins/generators/beepmap-beepmap-x64', 'plugins/window/generators-beepmap-beepmap-x64', 'plugins/param/generators-beepmap-beepmap-x64', 'plugins/audio/generators-beepmap-beepmap-x64', 'plugins/stop/generators-beepmap-beepmap-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "BeepMap", kind: 'generators' });
   },

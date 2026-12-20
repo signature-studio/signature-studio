@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-fruity-video-player-fruity-video-player-x64',
   covers: ['plugins/generators/fruity-video-player-fruity-video-player-x64', 'plugins/window/generators-fruity-video-player-fruity-video-player-x64', 'plugins/param/generators-fruity-video-player-fruity-video-player-x64', 'plugins/audio/generators-fruity-video-player-fruity-video-player-x64', 'plugins/stop/generators-fruity-video-player-fruity-video-player-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Fruity Video Player", kind: 'generators' });
   },

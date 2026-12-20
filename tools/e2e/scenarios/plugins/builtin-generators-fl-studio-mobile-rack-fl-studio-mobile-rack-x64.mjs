@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-fl-studio-mobile-rack-fl-studio-mobile-rack-x64',
   covers: ['plugins/generators/fl-studio-mobile-rack-fl-studio-mobile-rack-x64', 'plugins/window/generators-fl-studio-mobile-rack-fl-studio-mobile-rack-x64', 'plugins/param/generators-fl-studio-mobile-rack-fl-studio-mobile-rack-x64', 'plugins/audio/generators-fl-studio-mobile-rack-fl-studio-mobile-rack-x64', 'plugins/stop/generators-fl-studio-mobile-rack-fl-studio-mobile-rack-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "FL Studio Mobile Rack", kind: 'generators' });
   },

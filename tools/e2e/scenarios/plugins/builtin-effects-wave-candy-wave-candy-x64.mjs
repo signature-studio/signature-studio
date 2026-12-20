@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-wave-candy-wave-candy-x64',
   covers: ['plugins/effects/wave-candy-wave-candy-x64', 'plugins/window/effects-wave-candy-wave-candy-x64', 'plugins/param/effects-wave-candy-wave-candy-x64', 'plugins/audio/effects-wave-candy-wave-candy-x64', 'plugins/stop/effects-wave-candy-wave-candy-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Wave Candy", kind: 'effects' });
   },
