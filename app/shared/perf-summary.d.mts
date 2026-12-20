@@ -22,7 +22,7 @@ export interface SummaryRow {
   reason: string;
   seq: number;
   sid: string | null;
-  v: number;
+  v: number | null;
   kind: string | null;
   bundle: string | null;
   standIn: boolean;
@@ -41,7 +41,6 @@ export interface SummaryRow {
   inputCounts: { processed: number | null; answered: number | null; late: number | null; noAnswer: number } | null;
   listenerToPutP95Ms: number | null;
   listenerToPutN: number;
-  inputDefinition: 'event->rAF' | 'listener->put';
   underruns: number | null;
   audio: SummaryAudio | null;
   cores: number | null;
