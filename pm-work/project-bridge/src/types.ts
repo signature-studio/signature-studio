@@ -49,6 +49,22 @@ export interface PrRecord {
 
 export type WorkerFailureStage = "infra" | "agent" | "judge" | "diff-review" | "open-pr";
 
+export interface LiveBlockedDependent {
+  issueNumber: number;
+  nodeId: string | null;
+  isOpen: boolean;
+  isTask: boolean;
+  authorTrusted: boolean;
+  hasNeedsOwnerLabel: boolean;
+  /** Open blockers discovered on GitHub (native open blockedBy unioned with body-text blockers). */
+  openBlockedBy: number[];
+  /** Blocker issue numbers GitHub confirmed are CLOSED (always includes the closed trigger issue). */
+  closedBlockedBy?: number[];
+  /** True when returned by GitHub's native `blocking` connection on the closed issue. */
+  fromNativeBlocking: boolean;
+  failClosed?: boolean;
+}
+
 export type TransitionEvent =
   | {
       type: "issue.opened" | "issue.typed" | "issue.reopened";
@@ -58,7 +74,18 @@ export type TransitionEvent =
       nodeId?: string | null;
       killSwitch: boolean;
     }
-  | { type: "blocker.closed"; blockerNumber: number; killSwitch: boolean }
+  | {
+      type: "blocker.closed";
+      blockerNumber: number;
+      liveOpenBlockedBy?: number[];
+      liveClosedBlockedBy?: number[];
+      fromNativeBlocking: boolean;
+      hasNeedsOwnerLabel?: boolean;
+      isTask?: boolean;
+      authorTrusted?: boolean;
+      nodeId?: string | null;
+      killSwitch: boolean;
+    }
   | { type: "project.moved_to_ready"; senderTrusted: boolean; killSwitch: boolean }
   | { type: "operator.reset"; senderTrusted: boolean; killSwitch: boolean }
   | { type: "operator.sendback"; senderTrusted: boolean; killSwitch: boolean }
@@ -109,7 +136,13 @@ export type TransitionEvent =
       killSwitch: boolean;
     }
   | { type: "pr.closed_unmerged"; issueOpen: boolean; killSwitch: boolean }
-  | { type: "issue.closed"; stateReason: string | null; killSwitch: boolean }
+  | {
+      type: "issue.closed";
+      stateReason: string | null;
+      liveDependents?: LiveBlockedDependent[];
+      unblockRetryNeeded?: boolean;
+      killSwitch: boolean;
+    }
   | { type: "pm.decomposed"; prereqNumbers: number[]; killSwitch: boolean };
 
 export type TransitionEffect =

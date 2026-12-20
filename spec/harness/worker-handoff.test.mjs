@@ -17,6 +17,7 @@ import {
   analyzeMergeConflictHistory,
   buildHandoffMarkdown,
   buildWorkerOpenCodeConfig,
+  extractActiveCodeQlBlocked,
   extractFailedSummaries,
   extractFailureLogExcerpt,
   extractJudgeDiagnostics,
@@ -731,4 +732,69 @@ process.exit(0);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('worker-handoff: active harness-v3:codeql-blocked comment triggers handoff, blocks clean-merge/ci-rerun shortcuts, and clears after newer worker.pr_opened', () => {
+  const sha = '9'.repeat(40);
+  const prOpenedComment = {
+    user: { login: WORKER_BOT_LOGIN, type: 'Bot' },
+    created_at: '2026-12-19T15:00:00Z',
+    body: '<!-- harness-v3:report {"event":"worker.pr_opened","issue":2174,"attempt":1,"pr":2559} -->\nOpened PR #2559.',
+  };
+  const codeQlComment = {
+    user: { login: WORKER_BOT_LOGIN, type: 'Bot' },
+    created_at: '2026-12-19T15:48:30Z',
+    body: [
+      `<!-- harness-v3:codeql-blocked pr=#2559 sha=${sha} -->`,
+      'PR #2559 (`agent/issue-2174`) is `BLOCKED` by GitHub CodeQL ruleset.',
+      '',
+      'Blocking CodeQL alerts:',
+      '- `tools/e2e/scenarios/file/export-mp3.mjs:50` — **Improper code sanitization** (`js/bad-code-sanitization`, alert #280)',
+    ].join('\n'),
+  };
+  const comments = [prOpenedComment, codeQlComment];
+
+  const active = extractActiveCodeQlBlocked(comments);
+  assert.ok(active);
+  assert.equal(active.prNumber, 2559);
+  assert.equal(active.headSha, sha);
+  assert.equal(shouldGenerateHandoff(comments, []), true);
+  assert.equal(isCleanMergeEligible(comments, [], []), false);
+  assert.equal(isUpToDateMergeConflictRecovery(comments, [], [], sha), false);
+  assert.equal(
+    isCiRerunEligible(comments, [], [{ name: 'Tier-1 E2E (smoke-dpr1)', status: 'completed', conclusion: 'failure' }]),
+    false,
+  );
+
+  const md = buildHandoffMarkdown({ issueNumber: 2174, attempt: 2, tier: 'primary', reason: 'ci-failure', comments });
+  assert.match(md, /## Failure Summary from Previous Attempt\nPR #2559/);
+  assert.match(md, /js\/bad-code-sanitization/);
+  assert.match(md, /### CodeQL Ruleset Block on PR #2559/);
+
+  // Newer worker.pr_opened clears the prior CodeQL block, and headSha scoping ignores stale-SHA markers
+  const newSha = 'a'.repeat(40);
+  const afterFix = [
+    ...comments,
+    {
+      user: { login: WORKER_BOT_LOGIN, type: 'Bot' },
+      created_at: '2026-12-19T17:22:00Z',
+      body: '<!-- harness-v3:report {"event":"worker.pr_opened","issue":2174,"attempt":2,"pr":2559} -->\nUpdated PR #2559.',
+    },
+  ];
+  assert.equal(extractActiveCodeQlBlocked(afterFix), null);
+  assert.equal(extractActiveCodeQlBlocked(comments, newSha), null);
+
+  // CodeQL alert text is sanitized before entering .handoff.md (redacts secrets/tokens; built at runtime to avoid literal token)
+  const fakePat = `${'ghp'}_${'A'.repeat(36)}`;
+  const dirtyCodeQl = [
+    {
+      user: { login: WORKER_BOT_LOGIN, type: 'Bot' },
+      created_at: '2026-12-19T17:30:00Z',
+      body: `<!-- harness-v3:codeql-blocked pr=#2559 sha=${newSha} -->\nAlert echo: ${fakePat}`,
+    },
+  ];
+  const sanitized = extractActiveCodeQlBlocked(dirtyCodeQl, newSha);
+  assert.ok(sanitized);
+  assert.equal(sanitized.excerpt.includes(fakePat), false);
+  assert.match(sanitized.excerpt, /\[REDACTED_TOKEN\]/);
 });

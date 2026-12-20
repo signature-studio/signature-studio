@@ -106,6 +106,21 @@ export const parseAgentIssueNumber = (ref: unknown): number | null => {
   return /^[1-9]\d*$/.test(suffix) ? Number.parseInt(suffix, 10) : null;
 };
 
+export const parseBlockedByFromBody = (body: unknown): number[] => {
+  if (typeof body !== "string" || !body) return [];
+  const found = new Set<number>();
+  for (const match of body.matchAll(
+    /(?:blocked[ \t]+by|depends[ \t]+on)[ \t]*:?[ \t]*(#[1-9]\d*(?:[ \t,]+#[1-9]\d*)*)/gi,
+  )) {
+    const chunk = match[1] ?? "";
+    for (const numMatch of chunk.matchAll(/#([1-9]\d*)/g)) {
+      const n = Number(numMatch[1]);
+      if (Number.isInteger(n) && n > 0) found.add(n);
+    }
+  }
+  return [...found].sort((a, b) => a - b);
+};
+
 export const resolveDispatchMode = (raw: unknown): DispatchMode => {
   if (raw === undefined || raw === null || raw === "" || raw === "comment-router") {
     return DEFAULT_DISPATCH_MODE;

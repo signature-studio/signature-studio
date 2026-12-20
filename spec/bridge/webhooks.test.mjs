@@ -772,6 +772,30 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       }
       if (u.includes('/graphql')) {
         const q = String(JSON.parse(String(init?.body ?? '{}')).query ?? '');
+        if (q.includes('blocking(')) {
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  blocking: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        id: 'I_78',
+                        number: 78,
+                        state: 'OPEN',
+                        author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                        issueType: { name: 'Task' },
+                        labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                        blockedBy: { pageInfo: { hasNextPage: false }, nodes: [{ number: 77, state: 'CLOSED' }] },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
         if (q.includes('addProjectV2ItemById')) {
           return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_77' } } } });
         }
@@ -1694,6 +1718,627 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       assert.match(comments2507[0].body, /5\/5/);
       const remainingRetryRows = storage.sql.exec("SELECT k FROM kv_meta WHERE k = 'ce_redrive_retry:2507'").toArray();
       assert.equal(remainingRetryRows.length, 0, 'row must be deleted once escalation succeeds');
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
+  });
+
+  it('Bug 1 (#1453) & Bug 2 (#1443) E2E: issues.closed reconciles live blocking dependents (auto-reset former-Halted without needs-owner, keep needs-owner Halted) and codeql-blocked bounces worker once per SHA', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const storage = createMockDoStorage();
+    const doEnv = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      KILL_SWITCH_KV: ksKv,
+    };
+    const doInst = new BridgeStateDO({ storage }, doEnv);
+    const stub = wrapDoStub(doInst);
+    const env = {
+      ...doEnv,
+      GITHUB_WEBHOOK_SECRET: 'wh-unblock-codeql',
+      BRIDGE_STATE_DO: { idFromName: () => 'singleton', get: () => stub },
+    };
+
+    // Seed #2520 (Foundation), #2338 (Halted without needs-owner, stale blockedBy=[]), #2377 (Halted WITH needs-owner),
+    // and #2174 (InReview on PR #2559 for Bug 2).
+    await stub.fetch('https://do/seed', {
+      method: 'POST',
+      body: JSON.stringify({
+        issues: [
+          { issueNumber: 2520, nodeId: 'I_2520', state: 'Running', isTask: true, authorTrusted: true },
+          {
+            issueNumber: 2338,
+            nodeId: 'I_2338',
+            state: 'Halted',
+            isTask: true,
+            authorTrusted: true,
+            blockedBy: [],
+            haltedReason: 'identical_failure',
+          },
+          {
+            issueNumber: 2377,
+            nodeId: 'I_2377',
+            state: 'Halted',
+            isTask: true,
+            authorTrusted: true,
+            blockedBy: [2520],
+            haltedReason: 'identical_failure',
+          },
+          {
+            issueNumber: 2174,
+            nodeId: 'I_2174',
+            state: 'InReview',
+            isTask: true,
+            authorTrusted: true,
+            activePrNumber: 2559,
+            activePrSha: SHA40,
+          },
+        ],
+      }),
+    });
+    storage.sql.exec(
+      "UPDATE issues SET attempt_count = 10, substantive_failures = 8, consecutive_identical_failures = 4, model_tier = 'slow_used' WHERE issue_number = 2338",
+    );
+
+    const postedComments = [];
+    let codeQlHasAnnotations = false;
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_unblock_cql', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if (u.includes('/graphql')) {
+        const q = String(JSON.parse(String(init?.body ?? '{}')).query ?? '');
+        if (q.includes('blocking(')) {
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  blocking: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        id: 'I_2338',
+                        number: 2338,
+                        state: 'OPEN',
+                        author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                        issueType: { name: 'Task' },
+                        labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                        blockedBy: {
+                          pageInfo: { hasNextPage: false },
+                          nodes: [{ number: 2520, state: 'CLOSED' }],
+                        },
+                      },
+                      {
+                        id: 'I_2377',
+                        number: 2377,
+                        state: 'OPEN',
+                        author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                        issueType: { name: 'Task' },
+                        labels: { pageInfo: { hasNextPage: false }, nodes: [{ name: 'needs-owner' }] },
+                        blockedBy: {
+                          pageInfo: { hasNextPage: false },
+                          nodes: [{ number: 2520, state: 'CLOSED' }],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
+        if (q.includes('addProjectV2ItemById')) {
+          return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_1' } } } });
+        }
+        return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_1' } } } });
+      }
+      if (u.includes('/commits/') && u.includes('/check-runs')) {
+        const runs = [
+          { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+          ...(codeQlHasAnnotations
+            ? [
+                {
+                  id: 2,
+                  name: 'CodeQL',
+                  app: { slug: 'github-advanced-security' },
+                  status: 'completed',
+                  conclusion: 'success',
+                  output: { annotations_count: 1, title: '1 new alert' },
+                },
+              ]
+            : []),
+        ];
+        return Response.json({ total_count: runs.length, check_runs: runs });
+      }
+      if (u.includes('/pulls/2559/reviews')) {
+        return Response.json([{ id: 10, user: { login: BOT_LOGINS.review }, state: 'APPROVED', commit_id: SHA40 }]);
+      }
+      if ((init?.method ?? 'GET') === 'POST' && u.includes('/comments')) {
+        postedComments.push({ url: u, body: JSON.parse(String(init?.body ?? '{}')).body });
+      }
+      return Response.json({ id: 1 });
+    };
+
+    const send = async (event, payload, delivery) => {
+      const body = JSON.stringify(payload);
+      const res = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-unblock-codeql', body),
+            'x-github-event': event,
+            'x-github-delivery': delivery,
+          },
+          body,
+        }),
+        env,
+      );
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+
+    try {
+      // 1. Bug 1: F7 #2520 closes -> #2338 auto-resets & dispatches primary attempt 11; #2377 stays Halted!
+      const close2520 = await send(
+        'issues',
+        {
+          action: 'closed',
+          repository: REPO,
+          issue: {
+            number: 2520,
+            state: 'closed',
+            state_reason: 'completed',
+            node_id: 'I_2520',
+            user: { login: 'pycabbage' },
+            body: '',
+          },
+        },
+        'del-2520-close',
+      );
+      assert.equal(close2520.state, 'Done');
+      const rec2338 = (await (await stub.fetch('https://do/issue/2338')).json()).issue;
+      assert.equal(rec2338.state, 'Running');
+      assert.equal(rec2338.attemptCount, 11);
+      assert.equal(rec2338.modelTier, 'slow_used');
+      assert.equal(rec2338.haltedReason, null);
+      assert.deepEqual(rec2338.blockedBy, []);
+      assert.equal(
+        postedComments.some(
+          (c) =>
+            c.url.endsWith('/issues/2338/comments') &&
+            c.body.includes('"target":"worker"') &&
+            c.body.includes('"attempt":11') &&
+            c.body.includes('"model_tier":"primary"') &&
+            c.body.includes('"reason":"unblocked-retry"'),
+        ),
+        true,
+      );
+      const rec2377 = (await (await stub.fetch('https://do/issue/2377')).json()).issue;
+      assert.equal(rec2377.state, 'Halted');
+      assert.equal(
+        postedComments.some((c) => c.url.endsWith('/issues/2377/comments')),
+        false,
+      );
+
+      // 2. Bug 2 Timing 3: initial check_suite before CodeQL finishes claims check_suite.succeeded;
+      //    later CodeQL check_suite with annotations_count > 0 STILL triggers review-recheck via distinct key!
+      const suite1 = await send(
+        'check_suite',
+        {
+          action: 'completed',
+          repository: REPO,
+          check_suite: {
+            head_sha: SHA40,
+            conclusion: 'success',
+            head_branch: 'agent/issue-2174',
+            pull_requests: [{ number: 2559, head: { ref: 'agent/issue-2174' } }],
+          },
+        },
+        'del-2559-cs1',
+      );
+      assert.equal(suite1.effects, 1);
+      codeQlHasAnnotations = true;
+      const suite2 = await send(
+        'check_suite',
+        {
+          action: 'completed',
+          repository: REPO,
+          check_suite: {
+            head_sha: SHA40,
+            conclusion: 'success',
+            head_branch: 'agent/issue-2174',
+            pull_requests: [{ number: 2559, head: { ref: 'agent/issue-2174' } }],
+          },
+        },
+        'del-2559-cs2-codeql',
+      );
+      assert.equal(suite2.effects, 1);
+      assert.equal(
+        postedComments.filter((c) => c.url.endsWith('/issues/2559/comments') && c.body.includes('"review-recheck"'))
+          .length,
+        2,
+      );
+
+      // 3. Bug 2 bounce: oc-worker[bot] posts <!-- harness-v3:codeql-blocked --> -> transitions #2174 InReview -> Running
+      //    and dispatches worker (deduped strictly once per pr+sha; untrusted commenters ignored).
+      const untrustedBounce = normalizeWebhook(
+        'issue_comment',
+        {
+          action: 'created',
+          repository: REPO,
+          sender: { login: 'outsider', type: 'User' },
+          issue: { number: 2174, state: 'open' },
+          comment: { body: `<!-- harness-v3:codeql-blocked pr=#2559 sha=${SHA40} -->\nspoof` },
+        },
+        false,
+      );
+      assert.equal(untrustedBounce.kind, 'ignore');
+
+      const bouncePayload = {
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+        issue: { number: 2174, state: 'open' },
+        comment: {
+          body: `<!-- harness-v3:codeql-blocked pr=#2559 sha=${SHA40} -->\nPR #2559 is BLOCKED by CodeQL alert #280.`,
+        },
+      };
+      const bounce1 = await send('issue_comment', bouncePayload, 'del-2174-cql-1');
+      assert.equal(bounce1.duplicate, false);
+      assert.equal(bounce1.state, 'Running');
+      const rec2174 = (await (await stub.fetch('https://do/issue/2174')).json()).issue;
+      assert.equal(rec2174.state, 'Running');
+      assert.equal(rec2174.substantiveFailures, 1);
+      assert.equal(
+        postedComments.some(
+          (c) =>
+            c.url.endsWith('/issues/2174/comments') &&
+            c.body.includes('"target":"worker"') &&
+            c.body.includes('"reason":"ci-failure"'),
+        ),
+        true,
+      );
+
+      // Duplicate codeql-blocked comment on same PR+SHA is strictly idempotent
+      const bounce2 = await send('issue_comment', bouncePayload, 'del-2174-cql-2');
+      assert.equal(bounce2.duplicate, true);
+      assert.equal(bounce2.effects, 0);
+
+      // 4. Bug 1 fail-closed on GraphQL failure + durable DO alarm recovery & exhaustion escalation,
+      //    plus body-text-only dependents (both Halted and Backlog + needs-owner):
+      await stub.fetch('https://do/seed', {
+        method: 'POST',
+        body: JSON.stringify({
+          issues: [
+            { issueNumber: 2521, nodeId: 'I_2521', state: 'Running', isTask: true, authorTrusted: true },
+            { issueNumber: 2522, nodeId: 'I_2522', state: 'Running', isTask: true, authorTrusted: true },
+            { issueNumber: 2523, nodeId: 'I_2523', state: 'Running', isTask: true, authorTrusted: true },
+            {
+              issueNumber: 2399,
+              nodeId: 'I_2399',
+              state: 'Halted',
+              isTask: true,
+              authorTrusted: true,
+              blockedBy: [2521],
+              haltedReason: 'identical_failure',
+            },
+            {
+              issueNumber: 2398,
+              nodeId: 'I_2398',
+              state: 'Backlog',
+              isTask: true,
+              authorTrusted: true,
+              blockedBy: [2521],
+            },
+            {
+              issueNumber: 2397,
+              nodeId: 'I_2397',
+              state: 'Backlog',
+              isTask: true,
+              authorTrusted: true,
+              blockedBy: [2522],
+            },
+            {
+              issueNumber: 2396,
+              nodeId: 'I_2396',
+              state: 'Backlog',
+              isTask: true,
+              authorTrusted: true,
+              blockedBy: [2522],
+            },
+            {
+              issueNumber: 2394,
+              nodeId: 'I_2394',
+              state: 'Backlog',
+              isTask: true,
+              authorTrusted: true,
+              blockedBy: [2523],
+            },
+          ],
+        }),
+      });
+      let fail2521Graphql = true;
+      let fail2523Graphql = true;
+      const addedLabelsByIssue = new Map();
+      const prevHandler = globalThis.fetch;
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (method === 'POST' && /\/issues\/(\d+)\/labels$/.test(u)) {
+          const num = Number(u.match(/\/issues\/(\d+)\/labels$/)[1]);
+          const body = JSON.parse(String(init?.body ?? '{}'));
+          const list = addedLabelsByIssue.get(num) ?? [];
+          list.push(...(body.labels ?? []));
+          addedLabelsByIssue.set(num, list);
+          return Response.json([]);
+        }
+        if (method === 'GET' && /\/issues\/2523\/comments/.test(u)) {
+          return Response.json(postedComments.filter((c) => c.url.endsWith('/issues/2523/comments')));
+        }
+        if (u.includes('/graphql')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}'));
+          const q = String(parsed.query ?? '');
+          if (q.includes('blocking(') && parsed.variables?.num === 2521) {
+            if (fail2521Graphql) {
+              return Response.json({ errors: [{ message: 'transient graphql outage' }] });
+            }
+            return Response.json({
+              data: {
+                repository: {
+                  issue: {
+                    blocking: {
+                      pageInfo: { hasNextPage: false, endCursor: null },
+                      nodes: [
+                        {
+                          id: 'I_2399',
+                          number: 2399,
+                          state: 'OPEN',
+                          body: '',
+                          author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                          issueType: { name: 'Task' },
+                          labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                          blockedBy: {
+                            pageInfo: { hasNextPage: false },
+                            nodes: [{ number: 2521, state: 'CLOSED' }],
+                          },
+                        },
+                        {
+                          id: 'I_2395',
+                          number: 2395,
+                          state: 'OPEN',
+                          body: '',
+                          author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                          issueType: { name: 'Task' },
+                          labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                          blockedBy: {
+                            pageInfo: { hasNextPage: false },
+                            nodes: [{ number: 2521, state: 'CLOSED' }],
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            });
+          }
+          if (q.includes('blocking(') && parsed.variables?.num === 2523) {
+            if (fail2523Graphql) {
+              return Response.json({ errors: [{ message: 'persistent graphql outage' }] });
+            }
+            return Response.json({
+              data: {
+                repository: { issue: { blocking: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+              },
+            });
+          }
+          if (q.includes('blocking(') && parsed.variables?.num === 2522) {
+            return Response.json({
+              data: {
+                repository: { issue: { blocking: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+              },
+            });
+          }
+          if (q.includes('blockedBy(')) {
+            return Response.json({
+              data: {
+                repository: { issue: { blockedBy: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+              },
+            });
+          }
+        }
+        if (method === 'GET' && u.endsWith('/issues/2394')) {
+          return Response.json({
+            number: 2394,
+            node_id: 'I_2394',
+            state: 'open',
+            type: { name: 'Task' },
+            user: { login: BOT_LOGINS.worker },
+            labels: [],
+          });
+        }
+        if (method === 'GET' && u.endsWith('/issues/2398')) {
+          return Response.json({
+            number: 2398,
+            node_id: 'I_2398',
+            state: 'open',
+            type: { name: 'Task' },
+            user: { login: BOT_LOGINS.worker },
+            labels: [],
+          });
+        }
+        if (method === 'GET' && u.endsWith('/issues/2397')) {
+          return Response.json({
+            number: 2397,
+            node_id: 'I_2397',
+            state: 'open',
+            type: { name: 'Task' },
+            user: { login: BOT_LOGINS.worker },
+            labels: [{ name: 'needs-owner' }],
+          });
+        }
+        if (method === 'GET' && u.endsWith('/issues/2396')) {
+          return Response.json({
+            number: 2396,
+            node_id: 'I_2396',
+            state: 'open',
+            type: { name: 'Task' },
+            user: { login: BOT_LOGINS.worker },
+            labels: [],
+          });
+        }
+        return prevHandler(url, init);
+      };
+      // (a) GraphQL outage on #2521: BOTH Halted #2399 and SQL-only Backlog #2398 stay held with blockedBy=[2521],
+      //     and durable DO unblock_retry:2521 is scheduled; once GitHub recovers, DO alarm() unblocks & dispatches
+      //     #2399 (Halted->Running), #2398 (SQL-only Backlog->Running), and #2395 (unseeded native->Running)!
+      const close2521 = await send(
+        'issues',
+        {
+          action: 'closed',
+          repository: REPO,
+          issue: {
+            number: 2521,
+            state: 'closed',
+            state_reason: 'completed',
+            node_id: 'I_2521',
+            user: { login: 'pycabbage' },
+            body: '',
+          },
+        },
+        'del-2521-close-gql-err',
+      );
+      assert.equal(close2521.state, 'Done');
+      assert.equal((await (await stub.fetch('https://do/issue/2399')).json()).issue.state, 'Halted');
+      assert.deepEqual((await (await stub.fetch('https://do/issue/2399')).json()).issue.blockedBy, [2521]);
+      assert.equal((await (await stub.fetch('https://do/issue/2398')).json()).issue.state, 'Backlog');
+      assert.deepEqual((await (await stub.fetch('https://do/issue/2398')).json()).issue.blockedBy, [2521]);
+      assert.equal(
+        postedComments.some((c) => c.url.endsWith('/issues/2399/comments') || c.url.endsWith('/issues/2398/comments')),
+        false,
+      );
+      assert.equal(
+        storage.sql.exec("SELECT k FROM kv_meta WHERE k = 'unblock_retry:2521'").toArray().length,
+        1,
+        'transient GraphQL outage must persist durable unblock_retry row in DO',
+      );
+
+      // Recovery on DO alarm() after GitHub recovers
+      fail2521Graphql = false;
+      storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'unblock_retry:2521'");
+      await doInst.alarm();
+      assert.equal((await (await stub.fetch('https://do/issue/2399')).json()).issue.state, 'Running');
+      assert.equal((await (await stub.fetch('https://do/issue/2398')).json()).issue.state, 'Running');
+      assert.equal((await (await stub.fetch('https://do/issue/2395')).json()).issue.state, 'Running');
+      assert.equal(
+        postedComments.some(
+          (c) => c.url.endsWith('/issues/2399/comments') && c.body.includes('"reason":"unblocked-retry"'),
+        ),
+        true,
+      );
+      assert.equal(
+        postedComments.some((c) => c.url.endsWith('/issues/2398/comments') && c.body.includes('"reason":"unblocked"')),
+        true,
+      );
+      assert.equal(
+        postedComments.some((c) => c.url.endsWith('/issues/2395/comments') && c.body.includes('"reason":"unblocked"')),
+        true,
+      );
+      assert.equal(
+        storage.sql.exec("SELECT k FROM kv_meta WHERE k = 'unblock_retry:2521'").toArray().length,
+        0,
+        'recovered unblock_retry row must be acked',
+      );
+
+      // (b) Prolonged GraphQL outage on #2523 keeps retrying with capped backoff (L-117/L-119/L-126:
+      //     NO needs-owner halt, NO clearing blockedBy, posts at most one diagnostic comment on #2523),
+      //     and self-heals automatically once GitHub recovers!
+      const close2523 = await send(
+        'issues',
+        {
+          action: 'closed',
+          repository: REPO,
+          issue: {
+            number: 2523,
+            state: 'closed',
+            state_reason: 'completed',
+            node_id: 'I_2523',
+            user: { login: 'pycabbage' },
+            body: '',
+          },
+        },
+        'del-2523-close-gql-perm-err',
+      );
+      assert.equal(close2523.state, 'Done');
+      for (let i = 0; i < 6; i++) {
+        storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'unblock_retry:2523'");
+        await doInst.alarm();
+      }
+      const duringOutage2394 = (await (await stub.fetch('https://do/issue/2394')).json()).issue;
+      assert.equal(duringOutage2394.state, 'Backlog');
+      assert.deepEqual(duringOutage2394.blockedBy, [2523]);
+      assert.equal(addedLabelsByIssue.get(2394), undefined, 'L-117/L-126: must never apply needs-owner on retry cap');
+      const delayedNotes = postedComments.filter(
+        (c) =>
+          c.url.endsWith('/issues/2523/comments') &&
+          c.body.includes('<!-- harness-v3:unblock-retry-delayed blocker=#2523 -->') &&
+          c.body.includes('#2394'),
+      );
+      assert.equal(delayedNotes.length, 1, 'posts at most one deduplicated diagnostic comment during prolonged outage');
+      assert.equal(
+        storage.sql.exec("SELECT k FROM kv_meta WHERE k = 'unblock_retry:2523'").toArray().length,
+        1,
+        'unblock_retry row must remain durable until GitHub recovers',
+      );
+      // Once GitHub recovers, the next DO alarm tick self-heals #2394 automatically with zero operator action!
+      fail2523Graphql = false;
+      storage.sql.exec("UPDATE kv_meta SET v = json_set(v, '$.nextAttemptAt', 1) WHERE k = 'unblock_retry:2523'");
+      await doInst.alarm();
+      const healed2394 = (await (await stub.fetch('https://do/issue/2394')).json()).issue;
+      assert.equal(healed2394.state, 'Running');
+      assert.deepEqual(healed2394.blockedBy, []);
+      assert.equal(
+        postedComments.some((c) => c.url.endsWith('/issues/2394/comments') && c.body.includes('"reason":"unblocked"')),
+        true,
+      );
+      assert.equal(
+        storage.sql.exec("SELECT k FROM kv_meta WHERE k = 'unblock_retry:2523'").toArray().length,
+        0,
+        'self-healed unblock_retry row must be acked',
+      );
+      // (c) Body-text-only blockers on #2522: Backlog #2397 WITH needs-owner stays held; Backlog #2396 WITHOUT needs-owner launches!
+      const close2522 = await send(
+        'issues',
+        {
+          action: 'closed',
+          repository: REPO,
+          issue: {
+            number: 2522,
+            state: 'closed',
+            state_reason: 'completed',
+            node_id: 'I_2522',
+            user: { login: 'pycabbage' },
+            body: '',
+          },
+        },
+        'del-2522-close-body-only',
+      );
+      assert.equal(close2522.state, 'Done');
+      assert.equal((await (await stub.fetch('https://do/issue/2397')).json()).issue.state, 'Backlog');
+      assert.equal((await (await stub.fetch('https://do/issue/2396')).json()).issue.state, 'Running');
+      assert.equal(
+        postedComments.some((c) => c.url.endsWith('/issues/2397/comments')),
+        false,
+      );
+      assert.equal(
+        postedComments.some((c) => c.url.endsWith('/issues/2396/comments') && c.body.includes('"reason":"unblocked"')),
+        true,
+      );
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();

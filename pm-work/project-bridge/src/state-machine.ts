@@ -66,14 +66,14 @@ export const createInitialIssueRecord = (
   updatedAt: now,
 });
 
-const resetCycleCounters = (record: IssueRecord): IssueRecord => ({
+const resetCycleCounters = (record: IssueRecord, preserveSlowUsed = false): IssueRecord => ({
   ...record,
   substantiveFailures: 0,
   lastFailureSignature: null,
   consecutiveIdenticalFailures: 0,
   changesRequestedShas: [],
   decomposeRequestCount: 0,
-  modelTier: "primary",
+  modelTier: preserveSlowUsed && record.modelTier === "slow_used" ? "slow_used" : "primary",
   haltedReason: null,
 });
 
@@ -315,16 +315,47 @@ export const transition = (
     }
 
     case "blocker.closed": {
-      if (!base.blockedBy.includes(event.blockerNumber)) return { next: base, effects: [] };
-      const blockedBy = base.blockedBy.filter((n) => n !== event.blockerNumber);
-      const updated: IssueRecord = { ...base, blockedBy, updatedAt: now };
-      if (blockedBy.length > 0 || !updated.isTask || !updated.authorTrusted)
+      if (base.state === "Done") return { next: base, effects: [] };
+      if (!event.fromNativeBlocking && !base.blockedBy.includes(event.blockerNumber)) {
+        return { next: base, effects: [] };
+      }
+      const closedSet = new Set<number>([
+        event.blockerNumber,
+        ...(event.liveClosedBlockedBy ?? []),
+      ]);
+      const blockedBy = uniqueSorted([
+        ...base.blockedBy.filter((n) => !closedSet.has(n)),
+        ...(event.liveOpenBlockedBy ?? []).filter((n) => !closedSet.has(n)),
+      ]);
+      const updated: IssueRecord = {
+        ...base,
+        nodeId: event.nodeId ?? base.nodeId,
+        isTask: event.isTask ?? base.isTask,
+        authorTrusted: event.authorTrusted ?? base.authorTrusted,
+        blockedBy,
+        updatedAt: now,
+      };
+      // Fail-closed: never auto-launch Backlog or Halted tasks on blocker.closed unless live GitHub
+      // positively verified that the needs-owner label is absent (event.hasNeedsOwnerLabel === false).
+      if (
+        blockedBy.length > 0 ||
+        !updated.isTask ||
+        !updated.authorTrusted ||
+        updated.activePrNumber !== null ||
+        event.hasNeedsOwnerLabel !== false
+      ) {
         return { next: updated, effects: [] };
+      }
       if (updated.state === "Backlog" && updated.haltedReason === null) {
         return launchWorker(updated, "unblocked", now, event.killSwitch);
       }
-      if (updated.state === "Halted" && updated.haltedReason !== "needs_owner") {
-        return launchWorker(resetCycleCounters(updated), "unblocked-retry", now, event.killSwitch);
+      if (updated.state === "Halted") {
+        return launchWorker(
+          resetCycleCounters(updated, true),
+          "unblocked-retry",
+          now,
+          event.killSwitch,
+        );
       }
       return { next: updated, effects: [] };
     }

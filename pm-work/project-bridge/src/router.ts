@@ -14,10 +14,12 @@ import {
   fetchOpenBlockedBy,
   fetchPullReviews,
   ghRest,
+  hasCodeQlCheckAnnotations,
   hasOcPmApproval,
   inspectCommitChecks,
   isMissingIssueError,
   mintInstallationToken,
+  resolveLiveDependentsForClosedIssue,
   resolveProjectContentNode,
 } from "./github.ts";
 import { githubEffectsOnly, type ApplyEventResult, type SeedIssueInput } from "./issue-do.ts";
@@ -96,6 +98,48 @@ const executeWithOutbox = async (
   }
 };
 
+const enrichIssueClosedEvent = async (
+  doStub: DurableObjectStub,
+  getToken: () => Promise<string>,
+  issueNumber: number,
+  event: Extract<TransitionEvent, { type: "issue.closed" }>,
+): Promise<Extract<TransitionEvent, { type: "issue.closed" }>> => {
+  let sqlDeps: number[] = [];
+  let sqlDepsLookupFailed = false;
+  try {
+    const depRes = await doStub.fetch(`https://do/dependents/${issueNumber}`);
+    if (depRes.ok) {
+      const { issueNumbers = [] } = (await depRes.json()) as { issueNumbers?: number[] };
+      sqlDeps = Array.isArray(issueNumbers) ? issueNumbers : [];
+    } else {
+      sqlDepsLookupFailed = true;
+    }
+  } catch (err) {
+    console.error(`listDependents(#${issueNumber}) lookup failed:`, err);
+    sqlDepsLookupFailed = true;
+  }
+
+  try {
+    const token = await getToken();
+    const { dependents, incomplete } = await resolveLiveDependentsForClosedIssue(
+      token,
+      issueNumber,
+      sqlDeps,
+    );
+    return {
+      ...event,
+      liveDependents: dependents,
+      ...(incomplete || sqlDepsLookupFailed ? { unblockRetryNeeded: true } : {}),
+    };
+  } catch (err) {
+    console.error(
+      `fetchBlockingDependents(#${issueNumber}) failed; holding dependents and scheduling DO retry:`,
+      err,
+    );
+    return { ...event, unblockRetryNeeded: true };
+  }
+};
+
 /**
  * L-126 residual orphan-PR guard: when a verified oc-worker[bot] agent/issue-<N> PR is opened/reopened
  * after issue #N has already closed, close the orphan PR with an idempotent comment and keep #N Done.
@@ -138,10 +182,15 @@ const closeOrphanPrIfIssueClosed = async (
   await ghRest(token, "PATCH", `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${prNumber}`, {
     state: "closed",
   });
+  const closedEvent = await enrichIssueClosedEvent(doStub, async () => token, issueNumber, {
+    type: "issue.closed",
+    stateReason: liveIssue.state_reason ?? null,
+    killSwitch,
+  });
   const res = await applyDoEvent(
     doStub,
     issueNumber,
-    { type: "issue.closed", stateReason: liveIssue.state_reason ?? null, killSwitch },
+    closedEvent,
     `orphan-pr-close:${prNumber}:${issueNumber}`,
   );
   await executeWithOutbox(doStub, async () => token, env, res);
@@ -158,7 +207,12 @@ const inspectAgentPrGate = async (token: string, prNumber: number, headSha: stri
     truncated: runsResp.truncated,
     pmApproved,
   });
-  return { pmApproved, checks, allRequiredGreen: checks.state === "ready" };
+  return {
+    pmApproved,
+    checks,
+    allRequiredGreen: checks.state === "ready",
+    hasCodeQlAnnotations: hasCodeQlCheckAnnotations(runsResp.runs),
+  };
 };
 
 const queryCooldown = async (
@@ -392,12 +446,11 @@ app.post("/webhook", async (c) => {
         ignored: `check-suite:${gate.checks.state}:pm=${gate.pmApproved}`,
       });
     }
-    const result = await applyDoEvent(
-      doStub,
-      normalized.issueNumber,
-      ev,
-      `check-suite:${normalized.prNumber}:${normalized.headSha}:${ev.type}`,
-    );
+    const idempotencyKey =
+      ev.type === "check_suite.succeeded" && gate.hasCodeQlAnnotations
+        ? `check-suite:${normalized.prNumber}:${normalized.headSha}:codeql-annotations`
+        : `check-suite:${normalized.prNumber}:${normalized.headSha}:${ev.type}`;
+    const result = await applyDoEvent(doStub, normalized.issueNumber, ev, idempotencyKey);
     await executeWithOutbox(doStub, getToken, c.env, result);
     return c.json({
       ok: true,
@@ -611,6 +664,9 @@ app.post("/webhook", async (c) => {
       if (!isMissingIssueError(err)) throw err;
     }
     issueEvent = { ...issueEvent, issueOpen };
+  }
+  if (issueEvent.type === "issue.closed") {
+    issueEvent = await enrichIssueClosedEvent(doStub, getToken, normalized.issueNumber, issueEvent);
   }
   if (
     issueEvent.type === "issue.opened" ||

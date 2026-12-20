@@ -5,6 +5,7 @@ import {
   isTrustedOperator,
   isTrustedTaskAuthor,
   parseAgentIssueNumber,
+  parseBlockedByFromBody,
 } from "./config.ts";
 import { extractClientErrorFingerprint } from "./client-error.ts";
 import type { TransitionEvent } from "./types.ts";
@@ -112,26 +113,13 @@ export const verifyHmacSha256 = async (
   return crypto.subtle.verify("HMAC", key, sig, new TextEncoder().encode(rawBody));
 };
 
-export const parseBlockedByFromBody = (body: unknown): number[] => {
-  if (typeof body !== "string" || !body) return [];
-  const found = new Set<number>();
-  for (const match of body.matchAll(
-    /(?:blocked[ \t]+by|depends[ \t]+on)[ \t]*:?[ \t]*(#[1-9]\d*(?:[ \t,]+#[1-9]\d*)*)/gi,
-  )) {
-    const chunk = match[1] ?? "";
-    for (const numMatch of chunk.matchAll(/#([1-9]\d*)/g)) {
-      const n = Number(numMatch[1]);
-      if (Number.isInteger(n) && n > 0) found.add(n);
-    }
-  }
-  return [...found].sort((a, b) => a - b);
-};
-
 const isResetCommand = (body: string): boolean =>
   /(?:^|\s)@oc-bridge\s+reset(?:\s|$)/i.test(body.trim());
 
 const WORKER_REPORT_RE = /^<!-- harness-v3:report (\{[^\r\n]+\}) -->/;
 const RESTACK_CONFLICT_RE = /^<!--\s*harness-v3:restack-conflict\s+pr=#([1-9]\d*)\s*-->/i;
+const CODEQL_BLOCKED_RE =
+  /^<!--\s*harness-v3:codeql-blocked\s+pr=#([1-9]\d*)\s+sha=([0-9a-f]{40})\s*-->/i;
 const CLIENT_ERROR_DRAIN_RE = /^<!--\s*harness-v3:client-error-drain(?:\s+(rearm))?\s*-->/i;
 const WORKER_FAILURE_STAGES = new Set(["infra", "agent", "judge", "diff-review", "open-pr"]);
 const DEPENDABOT_FATAL_CONCLUSIONS = new Set([
@@ -326,6 +314,17 @@ export const normalizeWebhook = (
               ms: FSM_THRESHOLDS.mergeConflictCooldownMs,
             },
             event: { type: "pr.conflict", headSha: null, killSwitch },
+          };
+        }
+        const codeQlMatch = CODEQL_BLOCKED_RE.exec(body.trimStart());
+        if (codeQlMatch?.[1] && codeQlMatch[2]) {
+          const prNumber = Number.parseInt(codeQlMatch[1], 10);
+          const headSha = codeQlMatch[2].toLowerCase();
+          return {
+            kind: "issue-event",
+            issueNumber,
+            idempotencyKey: `codeql-blocked:${prNumber}:${headSha}`,
+            event: { type: "ci.failed", headSha, checkName: "CodeQL", killSwitch },
           };
         }
         const drainMatch = CLIENT_ERROR_DRAIN_RE.exec(body.trimStart());

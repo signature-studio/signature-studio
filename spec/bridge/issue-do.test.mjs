@@ -69,7 +69,43 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
 
     const closed = store.applyEvent(
       1,
-      { type: 'issue.closed', stateReason: 'completed', killSwitch: false },
+      {
+        type: 'issue.closed',
+        stateReason: 'completed',
+        killSwitch: false,
+        liveDependents: [
+          {
+            issueNumber: 2,
+            nodeId: null,
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [],
+            fromNativeBlocking: true,
+          },
+          {
+            issueNumber: 3,
+            nodeId: null,
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [99],
+            fromNativeBlocking: true,
+          },
+          {
+            issueNumber: 4,
+            nodeId: null,
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: true,
+            openBlockedBy: [],
+            fromNativeBlocking: true,
+          },
+        ],
+      },
       T0 + 1000,
     );
     assert.equal(closed.record.state, 'Done');
@@ -78,7 +114,7 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     assert.deepEqual(store.getIssue(2)?.blockedBy, []);
     assert.equal(store.getIssue(3)?.state, 'Backlog');
     assert.deepEqual(store.getIssue(3)?.blockedBy, [99]);
-    // needs_owner halted issue stays Halted even after blocker closes
+    // Halted issue still carrying needs-owner stays strictly Halted even after blocker closes
     assert.equal(store.getIssue(4)?.state, 'Halted');
     assert.equal(
       closed.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 2),
@@ -264,7 +300,23 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     assert.throws(() => {
       store.applyEvent(
         1,
-        { type: 'issue.closed', stateReason: 'completed', killSwitch: false },
+        {
+          type: 'issue.closed',
+          stateReason: 'completed',
+          killSwitch: false,
+          liveDependents: [
+            {
+              issueNumber: 2,
+              nodeId: null,
+              isOpen: true,
+              isTask: true,
+              authorTrusted: true,
+              hasNeedsOwnerLabel: false,
+              openBlockedBy: [],
+              fromNativeBlocking: true,
+            },
+          ],
+        },
         T0 + 500,
         'webhook:atomic-close-1',
       );
@@ -502,6 +554,422 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
       () =>
         store.enqueueClosedClientErrorRetry({ fingerprint: '', issueNumber: 0, stateReason: null, closedAt: null }, T0),
       /Invalid closed client-error retry payload/,
+    );
+  });
+
+  it('Bug 1 (#1453): issue.closed reconciles live GitHub blocking dependents atomically (auto-resets former-Halted without needs-owner, keeps needs-owner Halted)', () => {
+    const store = new BridgeSqlStore(createMemorySql());
+    store.seedIssues(
+      [
+        { issueNumber: 2520, state: 'Running', isTask: true, authorTrusted: true, blockedBy: [] },
+        // #2338: Halted with stale blockedBy=[] in DO (native blocked_by -> #2520 added after halt) and needs-owner cleared
+        {
+          issueNumber: 2338,
+          state: 'Halted',
+          isTask: true,
+          authorTrusted: true,
+          blockedBy: [],
+          haltedReason: 'identical_failure',
+        },
+        // #2377: Halted WITH needs-owner label still attached (even with blockedBy=[2520] in SQL!) -> MUST stay Halted
+        {
+          issueNumber: 2377,
+          state: 'Halted',
+          isTask: true,
+          authorTrusted: true,
+          blockedBy: [2520],
+          haltedReason: 'identical_failure',
+        },
+        // #2302: Halted WITHOUT needs-owner, still blocked by #2519 -> stays Halted with synced blockedBy=[2519]
+        {
+          issueNumber: 2302,
+          state: 'Halted',
+          isTask: true,
+          authorTrusted: true,
+          blockedBy: [],
+          haltedReason: 'substantive_cap',
+        },
+      ],
+      T0,
+    );
+    // Simulate #2338 having exhausted 10 attempts and single-shot slow_used prior to halt
+    const prior2338 = store.getIssue(2338);
+    store.upsertIssue({
+      ...prior2338,
+      attemptCount: 10,
+      substantiveFailures: 8,
+      consecutiveIdenticalFailures: 4,
+      modelTier: 'slow_used',
+    });
+
+    const closed = store.applyEvent(
+      2520,
+      {
+        type: 'issue.closed',
+        stateReason: 'completed',
+        killSwitch: false,
+        liveDependents: [
+          {
+            issueNumber: 2338,
+            nodeId: 'I_2338',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [],
+            fromNativeBlocking: true,
+          },
+          {
+            issueNumber: 2377,
+            nodeId: 'I_2377',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: true,
+            openBlockedBy: [],
+            fromNativeBlocking: true,
+          },
+          {
+            issueNumber: 2302,
+            nodeId: 'I_2302',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [2519],
+            fromNativeBlocking: true,
+          },
+          {
+            issueNumber: 2389,
+            nodeId: 'I_2389',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [],
+            fromNativeBlocking: true,
+          },
+        ],
+      },
+      T0 + 1000,
+    );
+
+    assert.equal(closed.record.state, 'Done');
+    assert.deepEqual(
+      closed.unblockedIssues.sort((a, b) => a - b),
+      [2338, 2377, 2389],
+    );
+
+    // #2338 auto-reset & dispatched with monotonic attemptCount=11 and slow_used preserved
+    const after2338 = store.getIssue(2338);
+    assert.equal(after2338?.state, 'Running');
+    assert.equal(after2338?.attemptCount, 11);
+    assert.equal(after2338?.substantiveFailures, 0);
+    assert.equal(after2338?.consecutiveIdenticalFailures, 0);
+    assert.equal(after2338?.haltedReason, null);
+    assert.equal(after2338?.modelTier, 'slow_used');
+    assert.deepEqual(after2338?.blockedBy, []);
+    assert.equal(
+      closed.effects.some(
+        (e) =>
+          e.kind === 'dispatch-worker' &&
+          e.issueNumber === 2338 &&
+          e.attempt === 11 &&
+          e.modelTier === 'primary' &&
+          e.reason === 'unblocked-retry',
+      ),
+      true,
+    );
+
+    // #2377 kept strictly Halted because needs-owner label is still present
+    const after2377 = store.getIssue(2377);
+    assert.equal(after2377?.state, 'Halted');
+    assert.equal(after2377?.haltedReason, 'identical_failure');
+    assert.equal(
+      closed.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 2377),
+      false,
+    );
+
+    // #2302 stays Halted and syncs remaining open blocker [2519]
+    const after2302 = store.getIssue(2302);
+    assert.equal(after2302?.state, 'Halted');
+    assert.deepEqual(after2302?.blockedBy, [2519]);
+    assert.equal(
+      closed.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 2302),
+      false,
+    );
+
+    // #2389 (unseeded native dependent) initialized & launched cleanly
+    const after2389 = store.getIssue(2389);
+    assert.equal(after2389?.state, 'Running');
+    assert.equal(
+      closed.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 2389 && e.reason === 'unblocked'),
+      true,
+    );
+
+    // Fail-closed SQL-only paths:
+    // (a) GraphQL outage (liveDependents omitted) or (c) body-text-only blocker (liveDependents: [])
+    //     MUST NEVER auto-relaunch Halted (identical_failure) tasks!
+    // (b) failClosed: true live sentinel on a SQL-tracked Backlog task MUST NOT unblock or launch it!
+    const storeFc = new BridgeSqlStore(createMemorySql());
+    storeFc.seedIssues(
+      [
+        { issueNumber: 3001, state: 'Running', isTask: true, authorTrusted: true },
+        { issueNumber: 3002, state: 'Running', isTask: true, authorTrusted: true },
+        {
+          issueNumber: 3010,
+          state: 'Halted',
+          isTask: true,
+          authorTrusted: true,
+          blockedBy: [3001],
+          haltedReason: 'identical_failure',
+        },
+        {
+          issueNumber: 3011,
+          state: 'Halted',
+          isTask: true,
+          authorTrusted: true,
+          blockedBy: [3002],
+          haltedReason: 'identical_failure',
+        },
+        {
+          issueNumber: 3012,
+          state: 'Backlog',
+          isTask: true,
+          authorTrusted: true,
+          blockedBy: [3002],
+        },
+        {
+          issueNumber: 3013,
+          state: 'Backlog',
+          isTask: true,
+          authorTrusted: true,
+          blockedBy: [3001],
+        },
+        {
+          issueNumber: 3014,
+          state: 'Backlog',
+          isTask: true,
+          authorTrusted: true,
+          blockedBy: [3002],
+        },
+      ],
+      T0,
+    );
+    // (a) GraphQL outage (no liveDependents + unblockRetryNeeded): BOTH Halted #3010 and Backlog #3013 stay held
+    //     with blockedBy=[3001] preserved intact and durable unblock_retry:3001 scheduled for DO alarm recovery!
+    const close3001 = storeFc.applyEvent(
+      3001,
+      { type: 'issue.closed', stateReason: 'completed', unblockRetryNeeded: true, killSwitch: false },
+      T0 + 2000,
+    );
+    assert.equal(storeFc.getIssue(3010)?.state, 'Halted');
+    assert.deepEqual(storeFc.getIssue(3010)?.blockedBy, [3001]);
+    assert.equal(storeFc.getIssue(3013)?.state, 'Backlog');
+    assert.deepEqual(storeFc.getIssue(3013)?.blockedBy, [3001]);
+    assert.equal(close3001.unblockRetryAt, T0 + 2000 + FSM_THRESHOLDS.outboxBaseRetryMs);
+    assert.deepEqual(storeFc.listDependents(3001), [3010, 3013]);
+    assert.equal(
+      close3001.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+    // Durable retry recovery once GitHub recovers: #3010 (Halted without needs-owner) & #3013 (Backlog) both unblock & launch
+    const due3001 = storeFc.listDueUnblockRetries(T0 + 2000 + FSM_THRESHOLDS.outboxBaseRetryMs);
+    assert.equal(due3001.length, 1);
+    assert.equal(due3001[0].closedIssue, 3001);
+    const recovered3001 = storeFc.retryUnblockDependents(
+      3001,
+      [
+        {
+          issueNumber: 3010,
+          nodeId: 'I_3010',
+          isOpen: true,
+          isTask: true,
+          authorTrusted: true,
+          hasNeedsOwnerLabel: false,
+          openBlockedBy: [],
+          closedBlockedBy: [3001],
+          fromNativeBlocking: false,
+        },
+        {
+          issueNumber: 3013,
+          nodeId: 'I_3013',
+          isOpen: true,
+          isTask: true,
+          authorTrusted: true,
+          hasNeedsOwnerLabel: false,
+          openBlockedBy: [],
+          closedBlockedBy: [3001],
+          fromNativeBlocking: false,
+        },
+      ],
+      false,
+      T0 + 2500,
+      0,
+    );
+    assert.equal(recovered3001.skipped, false);
+    assert.equal(storeFc.getIssue(3010)?.state, 'Running');
+    assert.equal(storeFc.getIssue(3013)?.state, 'Running');
+    assert.ok(recovered3001.outboxId);
+    storeFc.ackUnblockRetry(3001, due3001[0].nextAttemptAt);
+    assert.equal(storeFc.listDueUnblockRetries(T0 + 999_999).length, 0);
+
+    // (b) failClosed sentinel on #3012 + (c) body-only blockers on Halted #3011 & Backlog #3014 (absent from liveDependents)
+    const close3002 = storeFc.applyEvent(
+      3002,
+      {
+        type: 'issue.closed',
+        stateReason: 'completed',
+        killSwitch: false,
+        liveDependents: [
+          {
+            issueNumber: 3012,
+            nodeId: 'I_3012',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: true,
+            openBlockedBy: [3002],
+            fromNativeBlocking: true,
+            failClosed: true,
+          },
+        ],
+      },
+      T0 + 3000,
+    );
+    assert.equal(storeFc.getIssue(3011)?.state, 'Halted');
+    assert.deepEqual(storeFc.getIssue(3011)?.blockedBy, [3002]);
+    assert.equal(storeFc.getIssue(3012)?.state, 'Backlog');
+    assert.deepEqual(storeFc.getIssue(3012)?.blockedBy, [3002]);
+    assert.equal(storeFc.getIssue(3014)?.state, 'Backlog');
+    assert.deepEqual(storeFc.getIssue(3014)?.blockedBy, [3002]);
+    assert.equal(close3002.unblockRetryAt, T0 + 3000 + FSM_THRESHOLDS.outboxBaseRetryMs);
+    assert.equal(
+      close3002.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+
+    // Unblock retry backoff NEVER dead-letters/halts on a retry-count cap (L-117/L-119/L-126):
+    // caps exponential backoff at 15m, requests a single diagnostic comment at outboxMaxAttempts,
+    // keeps blockedBy intact until recovery, and purges malformed rows in getNextAlarmTime().
+    let cursorTs = T0 + 3000 + FSM_THRESHOLDS.outboxBaseRetryMs;
+    let notifyCount = 0;
+    for (let i = 1; i <= FSM_THRESHOLDS.outboxMaxAttempts + 3; i++) {
+      const dueRow = storeFc.listDueUnblockRetries(cursorTs).find((r) => r.closedIssue === 3002);
+      assert.ok(dueRow, `retry row must remain durable on attempt ${i}`);
+      const res = storeFc.failUnblockRetry(3002, cursorTs, dueRow.nextAttemptAt);
+      assert.ok((res.nextAttemptAt ?? 0) > cursorTs);
+      assert.ok((res.nextAttemptAt ?? 0) <= cursorTs + 15 * 60_000);
+      if (res.notifyDiagnostic) {
+        notifyCount++;
+        storeFc.markUnblockRetryNotified(3002, res.nextAttemptAt);
+      }
+      cursorTs = (res.nextAttemptAt ?? cursorTs) + 1;
+    }
+    assert.equal(notifyCount, 1, 'diagnostic notification triggers once at outboxMaxAttempts');
+    assert.deepEqual(storeFc.getIssue(3011)?.blockedBy, [3002]);
+    assert.deepEqual(storeFc.getIssue(3012)?.blockedBy, [3002]);
+    assert.deepEqual(storeFc.getIssue(3014)?.blockedBy, [3002]);
+    storeFc.ackUnblockRetry(3002);
+    assert.equal(
+      storeFc.listDueUnblockRetries(cursorTs + 999_999).find((r) => r.closedIssue === 3002),
+      undefined,
+    );
+    storeFc.setMeta('unblock_retry:bad', JSON.stringify({ closedIssue: 0 }));
+    storeFc.getNextAlarmTime();
+    assert.equal(storeFc.getMeta('unblock_retry:bad'), null);
+
+    // Missing liveDependents array on issue.closed also auto-schedules unblock_retry fail-closed
+    storeFc.seedIssues([{ issueNumber: 3009, state: 'Running', isTask: true, authorTrusted: true }], T0 + 3100);
+    const closeNoLive = storeFc.applyEvent(
+      3009,
+      { type: 'issue.closed', stateReason: 'completed', killSwitch: false },
+      T0 + 3150,
+    );
+    assert.equal(closeNoLive.unblockRetryAt, T0 + 3150 + FSM_THRESHOLDS.outboxBaseRetryMs);
+    storeFc.ackUnblockRetry(3009);
+
+    // Reopened blocker skips retryUnblockDependents safely
+    storeFc.applyEvent(
+      3002,
+      { type: 'issue.reopened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+      T0 + 3200,
+    );
+    const skippedReopened = storeFc.retryUnblockDependents(3002, [], false, T0 + 3300, 0);
+    assert.equal(skippedReopened.skipped, true);
+
+    // Mixed body-text + native blockers in DO:
+    // - #3020 has SQL body-text blocker [100] (still open) + native blocker #3003 -> closing #3003 preserves [100]
+    // - #3021 is unseeded, hydrated from live blocking with body-parsed blocker [100] -> hydrates Backlog [100], no launch
+    // - #3022 has body-parsed blocker [3001] (already Done in DO!) -> filtered out and launches cleanly
+    storeFc.seedIssues(
+      [
+        { issueNumber: 3003, state: 'Running', isTask: true, authorTrusted: true },
+        { issueNumber: 3020, state: 'Backlog', isTask: true, authorTrusted: true, blockedBy: [100] },
+      ],
+      T0 + 3500,
+    );
+    const close3003 = storeFc.applyEvent(
+      3003,
+      {
+        type: 'issue.closed',
+        stateReason: 'completed',
+        killSwitch: false,
+        liveDependents: [
+          {
+            issueNumber: 3020,
+            nodeId: 'I_3020',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [],
+            closedBlockedBy: [3003],
+            fromNativeBlocking: true,
+          },
+          {
+            issueNumber: 3021,
+            nodeId: 'I_3021',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [100],
+            closedBlockedBy: [3003],
+            fromNativeBlocking: true,
+          },
+          {
+            issueNumber: 3022,
+            nodeId: 'I_3022',
+            isOpen: true,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [3001], // #3001 is already Done in DO
+            closedBlockedBy: [3003],
+            fromNativeBlocking: true,
+          },
+        ],
+      },
+      T0 + 4000,
+    );
+    assert.equal(storeFc.getIssue(3020)?.state, 'Backlog');
+    assert.deepEqual(storeFc.getIssue(3020)?.blockedBy, [100]);
+    assert.equal(storeFc.getIssue(3021)?.state, 'Backlog');
+    assert.deepEqual(storeFc.getIssue(3021)?.blockedBy, [100]);
+    assert.equal(storeFc.getIssue(3022)?.state, 'Running');
+    assert.deepEqual(storeFc.getIssue(3022)?.blockedBy, []);
+    assert.equal(
+      close3003.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 3020),
+      false,
+    );
+    assert.equal(
+      close3003.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 3021),
+      false,
+    );
+    assert.equal(
+      close3003.effects.some((e) => e.kind === 'dispatch-worker' && e.issueNumber === 3022),
+      true,
     );
   });
 });

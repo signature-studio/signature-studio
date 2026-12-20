@@ -1,10 +1,19 @@
 import {
   BOT_LOGINS,
   BRIDGE_CONFIG,
+  FSM_THRESHOLDS,
   isNonBlockingCheckName,
+  isTrustedTaskAuthor,
+  parseBlockedByFromBody,
   resolveDispatchMode,
 } from "./config.ts";
-import type { DispatchMode, Env, ProjectStatus, TransitionEffect } from "./types.ts";
+import type {
+  DispatchMode,
+  Env,
+  LiveBlockedDependent,
+  ProjectStatus,
+  TransitionEffect,
+} from "./types.ts";
 
 const PKCS8_RSA_PREFIX = new Uint8Array([
   0x02, 0x01, 0x00, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
@@ -275,6 +284,11 @@ export interface CheckRunSummary {
   completed_at?: string | null;
   started_at?: string | null;
   app?: { slug?: string | null } | null;
+  output?: {
+    annotations_count?: number | null;
+    title?: string | null;
+    summary?: string | null;
+  } | null;
 }
 
 export interface PullReviewSummary {
@@ -343,6 +357,307 @@ export const fetchOpenBlockedBy = async (token: string, issueNumber: number): Pr
     throw new Error(`blockedBy pagination truncated for issue #${issueNumber}`);
   }
   return [...blockers].sort((a, b) => a - b);
+};
+
+const normalizeGraphqlActorLogin = (
+  author?: { __typename?: string | null; login?: string | null } | null,
+): string | null => {
+  if (!author?.login) return null;
+  if (author.__typename === "Bot" && !author.login.endsWith("[bot]")) {
+    return `${author.login}[bot]`;
+  }
+  return author.login;
+};
+
+interface BlockingNode {
+  id?: string | null;
+  number?: number;
+  state?: string | null;
+  body?: string | null;
+  author?: { __typename?: string | null; login?: string | null } | null;
+  issueType?: { name?: string | null } | null;
+  labels?: {
+    pageInfo?: { hasNextPage?: boolean };
+    nodes?: Array<{ name?: string | null } | null>;
+  } | null;
+  blockedBy?: {
+    pageInfo?: { hasNextPage?: boolean };
+    nodes?: Array<{ number?: number; state?: string | null } | null>;
+  } | null;
+}
+
+export const fetchBlockingDependents = async (
+  token: string,
+  closedIssueNumber: number,
+): Promise<LiveBlockedDependent[]> => {
+  const byNumber = new Map<number, LiveBlockedDependent>();
+  let cursor: string | null = null;
+  for (let page = 0; page < MAX_GRAPHQL_PAGES; page++) {
+    const data: {
+      repository?: {
+        issue?: {
+          blocking?: {
+            pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+            nodes?: Array<BlockingNode | null>;
+          };
+        };
+      };
+    } = await ghGraphql(
+      token,
+      `query($owner: String!, $repo: String!, $num: Int!, $cursor: String) {
+        repository(owner: $owner, name: $repo) {
+          issue(number: $num) {
+            blocking(first: 50, after: $cursor) {
+              pageInfo { hasNextPage endCursor }
+              nodes {
+                id
+                number
+                state
+                body
+                author { __typename login }
+                issueType { name }
+                labels(first: 100) {
+                  pageInfo { hasNextPage }
+                  nodes { name }
+                }
+                blockedBy(first: 50) {
+                  pageInfo { hasNextPage }
+                  nodes { number state }
+                }
+              }
+            }
+          }
+        }
+      }`,
+      { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, num: closedIssueNumber, cursor },
+    );
+    const conn = data.repository?.issue?.blocking;
+    if (!conn || !Array.isArray(conn.nodes) || typeof conn.pageInfo?.hasNextPage !== "boolean") {
+      throw new Error(`blocking connection missing for issue #${closedIssueNumber}`);
+    }
+    for (const node of conn.nodes) {
+      if (
+        !node ||
+        typeof node.number !== "number" ||
+        !Number.isInteger(node.number) ||
+        node.number <= 0 ||
+        node.number === closedIssueNumber
+      ) {
+        continue;
+      }
+      const isOpen = node.state?.toUpperCase() === "OPEN";
+      if (!isOpen) {
+        byNumber.set(node.number, {
+          issueNumber: node.number,
+          nodeId: typeof node.id === "string" ? node.id : null,
+          isOpen: false,
+          isTask: false,
+          authorTrusted: false,
+          hasNeedsOwnerLabel: false,
+          openBlockedBy: [],
+          closedBlockedBy: [closedIssueNumber],
+          fromNativeBlocking: true,
+        });
+        continue;
+      }
+      const labelNodes = node.labels?.nodes;
+      const labelsTruncated =
+        !Array.isArray(labelNodes) ||
+        node.labels?.pageInfo?.hasNextPage !== false ||
+        labelNodes.some((l) => !l || typeof l.name !== "string");
+      const hasNeedsOwnerLabel =
+        labelsTruncated ||
+        labelNodes.some(
+          (l) => l?.name?.toLowerCase() === BRIDGE_CONFIG.needsOwnerLabel.toLowerCase(),
+        );
+
+      let openNativeBlockedBy: number[] | null = null;
+      const closedBlockedSet = new Set<number>([closedIssueNumber]);
+      const bbConn = node.blockedBy;
+      const bbReadable =
+        bbConn &&
+        Array.isArray(bbConn.nodes) &&
+        bbConn.pageInfo?.hasNextPage === false &&
+        bbConn.nodes.every(
+          (b) => b && typeof b.number === "number" && Number.isInteger(b.number) && b.number > 0,
+        );
+      if (bbReadable) {
+        for (const b of bbConn.nodes!) {
+          if (b!.state?.toUpperCase() === "CLOSED") {
+            closedBlockedSet.add(b!.number!);
+          }
+        }
+        openNativeBlockedBy = bbConn
+          .nodes!.filter(
+            (b) => !closedBlockedSet.has(b!.number!) && b!.state?.toUpperCase() !== "CLOSED",
+          )
+          .map((b) => b!.number!);
+      } else {
+        try {
+          openNativeBlockedBy = (await fetchOpenBlockedBy(token, node.number)).filter(
+            (n) => !closedBlockedSet.has(n),
+          );
+        } catch {
+          // Fail closed: record sentinel so even SQL-tracked dependents are never unblocked/launched
+          // when their live native blocker list could not be fully verified.
+          byNumber.set(node.number, {
+            issueNumber: node.number,
+            nodeId: typeof node.id === "string" ? node.id : null,
+            isOpen: true,
+            isTask: node.issueType?.name === "Task",
+            authorTrusted: isTrustedTaskAuthor(normalizeGraphqlActorLogin(node.author)),
+            hasNeedsOwnerLabel: true,
+            openBlockedBy: [closedIssueNumber],
+            closedBlockedBy: [],
+            fromNativeBlocking: true,
+            failClosed: true,
+          });
+          continue;
+        }
+      }
+
+      const bodyBlockers = parseBlockedByFromBody(node.body).filter(
+        (n) => n !== node.number && !closedBlockedSet.has(n),
+      );
+      const openBlockedBy = [...new Set([...openNativeBlockedBy, ...bodyBlockers])].sort(
+        (a, b) => a - b,
+      );
+      const closedBlockedBy = [...closedBlockedSet].sort((a, b) => a - b);
+
+      byNumber.set(node.number, {
+        issueNumber: node.number,
+        nodeId: typeof node.id === "string" ? node.id : null,
+        isOpen: true,
+        isTask: node.issueType?.name === "Task",
+        authorTrusted: isTrustedTaskAuthor(normalizeGraphqlActorLogin(node.author)),
+        hasNeedsOwnerLabel,
+        openBlockedBy,
+        closedBlockedBy,
+        fromNativeBlocking: true,
+      });
+    }
+    if (!conn.pageInfo.hasNextPage) break;
+    if (!conn.pageInfo.endCursor || page + 1 >= MAX_GRAPHQL_PAGES) {
+      throw new Error(`blocking pagination truncated for issue #${closedIssueNumber}`);
+    }
+    cursor = conn.pageInfo.endCursor;
+  }
+  return [...byNumber.values()].sort((a, b) => a.issueNumber - b.issueNumber);
+};
+
+export const resolveLiveDependentsForClosedIssue = async (
+  token: string,
+  closedIssueNumber: number,
+  sqlDependentNumbers: readonly number[],
+): Promise<{ dependents: LiveBlockedDependent[]; incomplete: boolean }> => {
+  const dependents = await fetchBlockingDependents(token, closedIssueNumber);
+  let incomplete = dependents.some((d) => d.failClosed === true);
+  const seen = new Set(dependents.map((d) => d.issueNumber));
+  for (const depNum of sqlDependentNumbers) {
+    if (seen.has(depNum) || depNum === closedIssueNumber) continue;
+    seen.add(depNum);
+    try {
+      const [liveIssue, nativeOpen] = await Promise.all([
+        ghRest<{
+          node_id?: string | null;
+          state?: string;
+          pull_request?: unknown;
+          type?: { name?: string | null } | null;
+          user?: { login?: string | null } | null;
+          labels?: Array<{ name?: string | null } | string | null>;
+        }>(token, "GET", `/repos/${BRIDGE_CONFIG.repoFull}/issues/${depNum}`),
+        fetchOpenBlockedBy(token, depNum),
+      ]);
+      const isOpen = !liveIssue.pull_request && liveIssue.state?.toLowerCase() === "open";
+      const labels = Array.isArray(liveIssue.labels) ? liveIssue.labels : null;
+      const hasNeedsOwnerLabel =
+        !labels ||
+        labels.some((l) => {
+          const name = typeof l === "string" ? l : l?.name;
+          return (
+            typeof name !== "string" ||
+            name.toLowerCase() === BRIDGE_CONFIG.needsOwnerLabel.toLowerCase()
+          );
+        });
+      dependents.push({
+        issueNumber: depNum,
+        nodeId: typeof liveIssue.node_id === "string" ? liveIssue.node_id : null,
+        isOpen,
+        isTask: liveIssue.type?.name === "Task",
+        authorTrusted: isTrustedTaskAuthor(liveIssue.user?.login ?? null),
+        hasNeedsOwnerLabel,
+        openBlockedBy: nativeOpen.filter((n) => n !== closedIssueNumber),
+        closedBlockedBy: [closedIssueNumber],
+        fromNativeBlocking: false,
+      });
+    } catch (err) {
+      if (isMissingIssueError(err)) {
+        dependents.push({
+          issueNumber: depNum,
+          nodeId: null,
+          isOpen: false,
+          isTask: false,
+          authorTrusted: false,
+          hasNeedsOwnerLabel: false,
+          openBlockedBy: [],
+          closedBlockedBy: [closedIssueNumber],
+          fromNativeBlocking: false,
+        });
+        continue;
+      }
+      console.error(`verify SQL-only dependent #${depNum} failed; failing closed:`, err);
+      incomplete = true;
+      dependents.push({
+        issueNumber: depNum,
+        nodeId: null,
+        isOpen: true,
+        isTask: false,
+        authorTrusted: false,
+        hasNeedsOwnerLabel: true,
+        openBlockedBy: [closedIssueNumber],
+        closedBlockedBy: [],
+        fromNativeBlocking: false,
+        failClosed: true,
+      });
+    }
+  }
+  return { dependents, incomplete };
+};
+
+export const notifyUnblockRetryDelayed = async (
+  token: string,
+  closedIssueNumber: number,
+  pendingDependents: readonly number[],
+): Promise<void> => {
+  const marker = `<!-- harness-v3:unblock-retry-delayed blocker=#${closedIssueNumber} -->`;
+  let comments: { items: RestIssueComment[]; truncated: boolean };
+  try {
+    comments = await fetchAllIssueComments(token, closedIssueNumber);
+  } catch (err) {
+    if (isMissingIssueError(err)) return;
+    throw err;
+  }
+  const alreadyPosted = comments.items.some(
+    (c) => typeof c.body === "string" && c.body.includes(marker),
+  );
+  if (alreadyPosted) return;
+  const depList =
+    pendingDependents.length > 0
+      ? ` (SQL-tracked: ${pendingDependents.map((n) => `#${n}`).join(", ")})`
+      : "";
+  try {
+    await ghRest(
+      token,
+      "POST",
+      `/repos/${BRIDGE_CONFIG.repoFull}/issues/${closedIssueNumber}/comments`,
+      {
+        body: `${marker}\nLive dependent verification for closed blocker #${closedIssueNumber} is still failing after ${FSM_THRESHOLDS.outboxMaxAttempts} attempts${depList}; dependents remain held fail-closed and DO alarm will keep retrying with capped 15m backoff until GitHub recovers.`,
+      },
+      false,
+    );
+  } catch (err) {
+    if (!isMissingIssueError(err)) throw err;
+  }
 };
 
 export const fetchAllIssueComments = async (
@@ -471,6 +786,19 @@ const isLlmReviewCheckRun = (run: CheckRunSummary): boolean => {
   if (run.name !== BRIDGE_CONFIG.llmReviewCheckName) return false;
   const slug = run.app?.slug?.toLowerCase();
   return !slug || slug === "github-actions";
+};
+
+export const hasCodeQlCheckAnnotations = (runs: readonly CheckRunSummary[]): boolean => {
+  const deduped = latestCheckRunsByName(runs);
+  return deduped.some(
+    (r) =>
+      r.status?.toLowerCase() === "completed" &&
+      r.conclusion?.toLowerCase() === "success" &&
+      (r.app?.slug?.toLowerCase() === "github-advanced-security" ||
+        r.name?.trim().toLowerCase() === "codeql") &&
+      typeof r.output?.annotations_count === "number" &&
+      r.output.annotations_count > 0,
+  );
 };
 
 export const inspectCommitChecks = (
