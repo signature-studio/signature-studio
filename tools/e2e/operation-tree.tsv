@@ -332,8 +332,8 @@ topbar/tquickcontrolbar/tquickedittoolbar/splitter-1/drag	topbar/tquickcontrolba
 topbar/value/memory	topbar	action	Memory Usage(上段右の「N MB」)	topbar/value/memory	features/topbar.tsv	scenarios/topbar/memory-usage-value.mjs(ゲストのメモリの「 MB」の文字列。guestText。3 秒後にも、ゲストが K32 を呼び直し、「N MB」が新しい値に合う)	index
 topbar/value/cpu	topbar	action	CPU Load(左上の数字)	topbar/value/cpu	features/topbar.tsv	未実装: 単位の無い数字の読み方が未確定(過去調査メモは git 履歴に保存)	index
 topbar/value/fps	topbar	action	Frame Rate(右下。View FPS の時)	topbar/value/fps	features/topbar.tsv	未実装: 右クリック「Misc」→「View FPS」の項目の位置が未確定(過去調査メモは git 履歴に保存)	index
-topbar/value/tempo	topbar	action	テンポ(BPM)の表示(140.000 など)	topbar/value/tempo	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存；右クリック項目は実測済み)	index
-topbar/value/position	topbar	action	Song position の表示(B:S:T・M:S:CS)	topbar/value/position	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/value/tempo	topbar	action	テンポ(BPM)の表示(140.000 など)	topbar/value/tempo	features/topbar.tsv	scenarios/topbar/value-tempo.mjs (ウィンドウ一覧のパネル #8。ホイールで BPM の文字列と数字欄の画素の変化を照合し、逆操作で値と画素が戻ることを確認)	index
+topbar/value/position	topbar	action	Song position の表示(B:S:T・M:S:CS)	topbar/value/position	features/topbar.tsv	scenarios/topbar/value-position.mjs (ウィンドウ一覧のパネル #9。右クリックメニューで単位欄を M:S:CS に切り替えて B:S:T に戻し、Space で再生・停止して位置の数字欄の変化を確認)	index
 topbar/rclick/tempo	topbar	action	Tempo #1(テンポの右クリック)	topbar/rclick/tempo	features/topbar.tsv	scenarios/topbar/rclick-tempo.mjs (_value-menu.mjs: 部品の番号 8 の TQuickEditToolbarPanel。右クリックの点と項目は枠の割合。枠の画素の前後で判定)	index
 topbar/rclick/song-position	topbar	action	Song Position(位置の右クリック)	topbar/rclick/song-position	features/topbar.tsv	scenarios/topbar/rclick-song-position.mjs (_value-menu.mjs: 部品の番号 9 の TQuickEditToolbarPanel。右クリックの点と項目は枠の割合。枠の画素の前後で判定)	index
 topbar/rclick/pattern-selector	topbar	action	Pattern Selector(パターン番号の右クリック)	topbar/rclick/pattern-selector	features/topbar.tsv	scenarios/topbar/rclick-pattern-selector.mjs (_value-menu.mjs: 部品の番号 6 の TQuickEditToolbarPanel。右クリックの点と項目は枠の割合。枠の画素の前後で判定)	index
