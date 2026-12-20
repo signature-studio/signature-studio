@@ -338,6 +338,54 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     expect(outU8[hiBase + 400]! | (outU8[hiBase + 401]! << 8)).toBe(0x00e9);
   });
 
+  it('gives the page MIDI ports to the guest: counts, port tokens, input words up to max, and short and long output (AUD-01)', async () => {
+    const sent: Array<[number, number[]]> = [];
+    const queue = [
+      { token: 7, msg: 0x403c90 },
+      { token: 8, msg: 0x0040b0 },
+      { token: 7, msg: 0x00007f },
+    ];
+    const { rt, attachRefs } = makeRuntime({
+      midiPortCount: (dir) => (dir === 0 ? 2 : 1),
+      midiPort: (dir, index) => (dir === 0 ? 70 + index : 80 + index),
+      midiSend: (token, bytes) => sent.push([token, [...bytes]]),
+      midiTake: () => queue.splice(0),
+    });
+    const { memory } = await attachRefs(makeSharedMemModule());
+    const env = rt.imports.env as Record<string, (...a: unknown[]) => number>;
+
+    expect(env.ss_midi_host_count!(0)).toBe(2);
+    expect(env.ss_midi_host_count!(1)).toBe(1);
+    expect(env.ss_midi_host_port!(0, 1)).toBe(71);
+
+    // two words per message (the token, then the packed message); the host gave three, the guest takes at most max (two)
+    const buf = 1024;
+    expect(env.ss_js_midi_poll!(buf, 2)).toBe(2);
+    const dv = new DataView(memory.buffer);
+    expect([dv.getUint32(buf, true), dv.getUint32(buf + 4, true)]).toEqual([7, 0x403c90]);
+    expect([dv.getUint32(buf + 8, true), dv.getUint32(buf + 12, true)]).toEqual([8, 0x0040b0]);
+    expect(dv.getUint32(buf + 16, true)).toBe(0);
+
+    env.ss_midi_host_send!(70, 0x403c90, 3);
+    env.ss_midi_host_send!(70, 0x05c0, 2);
+    env.ss_midi_host_long_byte!(0x90);
+    env.ss_midi_host_long_byte!(0x01);
+    env.ss_midi_host_long_send!(70);
+    expect(sent).toEqual([
+      [70, [0x90, 0x3c, 0x40]],
+      [70, [0xc0, 0x05]],
+      [70, [0x90, 0x01]],
+    ]);
+
+    const none = makeRuntime();
+    const { memory: bare } = await none.attachRefs(makeSharedMemModule());
+    expect(bare.buffer.byteLength).toBe(2 * 65536);
+    const noEnv = none.rt.imports.env as Record<string, (...a: unknown[]) => number>;
+    expect(noEnv.ss_midi_host_count!(0)).toBe(0);
+    expect(noEnv.ss_midi_host_count!(1)).toBe(0);
+    expect(noEnv.ss_js_midi_poll!(buf, 2)).toBe(0);
+  });
+
   it('implements all audio SAB transport imports (ss_js_init, ss_js_publish, ss_js_consumed, ss_js_state)', async () => {
     const g = globalThis as unknown as {
       ssAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number };
