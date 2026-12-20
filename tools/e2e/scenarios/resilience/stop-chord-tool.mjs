@@ -1,16 +1,16 @@
 // resilience/stop-chord-tool: the demo song is opened, the Piano roll is opened with F7, its TOOLS menu's chord progression tool is opened and "Start creating" is pressed (the ordinary
-// way; no test hook stops the engine). Closed #1386 previously stopped the engine here; closed #1635 (not_planned) tracked re-scoping this stop-recovery scenario.
-// Expected: the stop is shown on the page (the engine's state is exited or error), and a reload brings the engine back to idle.
-// Marked 'new' (expectFail) until a replacement tracking Issue is filed: the counts of the page's exceptions and failed requests must be 0, and ok === true fails closed as a stale mark.
+// way; no test hook stops the engine).
+// Expected: the engine does not stop during the 30 s after the press (its state is not exited or error). When it does not stop, its state is engine-idle 3 s later
+// (the wait of r14-chord-progression-start). A stop is written to the notes with its reason (stopOf). Not checked: the recovery after a stop (a reload brings the engine back
+// to idle). Once #2718 is fixed no ordinary operation stops the engine, so that check cannot be made here. Marked '#2718' (expectFail) until the fix: ok === true fails closed as a stale mark.
 import fs from 'node:fs';
 import path from 'node:path';
 import { defineScenario } from '../../lib/scenario.mjs';
 import { startIfStopped } from '../../lib/resilience.mjs';
 import { dismissProblems, openProjectFile, sleep, waitProjectOpen, waitStable } from '../../lib/flow.mjs';
-import { openMenu, persist, windowTable } from '../../lib/common.mjs';
+import { openMenu, windowTable } from '../../lib/common.mjs';
 import { absoluteRect } from '../../lib/dump.mjs';
 import { allWindows, DEMO_PROJECT, press, stateName, waitUntil } from '../../lib/resilience.mjs';
-import { installToastWatch } from '../../lib/detect.mjs';
 import { stopOf } from '../../lib/stop.mjs';
 
 const PIANO_ROLL = 'TEventEditForm';
@@ -18,12 +18,14 @@ const CHORD_TOOL = 'TPRChordToolForm';
 const POPUP = 'TQuickPopupMenuWindow';
 const TOOLS_DOWNS = 5;
 const START_CREATING = { fx: 0.5, fy: 0.847 };
+const STOP_WINDOW_MS = 30000;
+const IDLE_WAIT_MS = 3000;
 
 export default defineScenario({
   id: 'resilience/stop-chord-tool',
-  covers: ['resilience/stop/state-shown', 'resilience/stop/reload-recovers'],
+  covers: [],
   displays: ['4k-dpr1'],
-  expectFail: 'new',
+  expectFail: '#2718',
   async run({ guest, page, cdp, repo, log }) {
     await startIfStopped(guest, page, log);
     const notes = [];
@@ -52,34 +54,21 @@ export default defineScenario({
       await guest.click(rect.x + START_CREATING.fx * rect.w, rect.y + START_CREATING.fy * rect.h);
       reached.startCreating = true;
     }
-    const stopped = await waitUntil(async () => { const s = await stateName(guest); return s === 'error' || s === 'exited'; }, 30000, 300);
-    const st = await guest.state().catch(() => null);
-    const shown = st ? (st.state === 'error' || st.state === 'exited') : false;
-    const statusText = await guest.ev('window.__app?.statusText ?? null').catch(() => null);
-    let engineStop = null;
+    const stopped = await waitUntil(async () => { const s = await stateName(guest); return s === 'error' || s === 'exited'; }, STOP_WINDOW_MS, 300);
+    let st = null, engineStop = null, idle = false;
     if (stopped) {
+      st = await guest.state().catch(() => null);
       const lines = await guest.ev('window.__app.engineLog()').catch(() => []);
       engineStop = stopOf(lines, st?.exit ?? null);
+    } else {
+      await sleep(IDLE_WAIT_MS);
+      idle = (await stateName(guest)) === 'engine-idle';
     }
-    // the reload right after the stop, and the reload 45 s after it (a load soon after a stop found the stopped engine's files still held: see startIfStopped)
-    let recoveredNow = false, recoveredLater = false;
-    if (stopped) {
-      const r = await persist(page, guest);
-      await installToastWatch(page);
-      recoveredNow = r.state === 'engine-idle';
-      if (!recoveredNow) {
-        await sleep(45000);
-        const r2 = await persist(page, guest);
-        await installToastWatch(page);
-        recoveredLater = r2.state === 'engine-idle';
-      }
-    }
-    const recovered = recoveredNow || recoveredLater;
     const reason = engineStop ? `${engineStop.exit?.reason ?? st?.state} ${engineStop.exit?.code ?? ''}: ${String(engineStop.message ?? '').slice(0, 160)}` : 'no stop';
-    notes.push(`reached ${JSON.stringify(reached)}; stopped ${stopped}, shown as ${st?.state ?? 'unreadable'} (page status "${String(statusText ?? '').slice(0, 80)}"), reload at once ${recoveredNow ? 'idle' : 'not idle'}, reload 45 s later ${stopped && !recoveredNow ? (recoveredLater ? 'idle' : 'not idle') : 'not needed'}; ${reason}`);
+    notes.push(`reached ${JSON.stringify(reached)}; stopped ${stopped}: ${reason}; engine-idle ${idle}`);
     return {
-      ok: stopped && shown && recovered, engineState: await stateName(guest), notes,
-      results: { reached, stopped, stateShown: st?.state ?? null, exit: st?.exit ?? null, statusText, engineStop, recoveredNow, recoveredLater, recovered },
+      ok: reached.startCreating === true && !stopped && idle, engineState: await stateName(guest), notes,
+      results: { reached, stopped, exit: st?.exit ?? null, engineStop, idle },
     };
   },
 });
