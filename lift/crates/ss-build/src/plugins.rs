@@ -2861,14 +2861,16 @@ mod tests {
     /// is in lift/plugins too, and not in the table. The Control Creator's .exe (Issue #1853) is too. LAMEenc_x64.dll (Issue #1512, the MP3 encoder) is too. SG_x64.dll (Issue #1826) is too. wavpackdll_x64.dll (Issue #2293) and elastique_x64.dll (Issue #2333) are too. oggio_x64.dll (Issue #2173) is too.
     /// Fruity Delay 3 (Issue #1694) is in lift/plugins and not in the table: its helper engine_x64.dll is VFX yes, so the table leaves the folder out.
     /// Tuner (Issue #1997) is too: its 本体 is in lift/plugins without the helper engine_x64.dll (a Non-Goal of that Issue), so the table leaves the folder out.
+    /// FL Studio Mobile Rack (Issue #2553) is too: its 本体 is a deferred DLL (inputs/vfx-deferred.tsv) that lift/plugins has, so the table leaves the folder out.
     fn first_wave_folder(guest: &str) -> bool {
-        const FIRST_WAVE: [&str; 15] = [
+        const FIRST_WAVE: [&str; 16] = [
             r"Plugins\Fruity\Effects\Fruity Balance",
             r"Plugins\Fruity\Effects\Fruity Filter",
             r"Plugins\Fruity\Effects\Fruity Delay 2",
             r"Plugins\Fruity\Effects\Fruity Delay 3",
             r"Plugins\Fruity\Generators\Sytrus",
             r"Plugins\Fruity\Effects\Tuner",
+            r"Plugins\Fruity\Generators\FL Studio Mobile Rack",
             r"Shared\Reverb_x64.dll",
             r"System\Tools\Plugin Manager\PluginManager.exe",
             r"System\Tools\Control Creator\ControlCreator.exe",
