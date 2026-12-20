@@ -4,6 +4,7 @@
  *     { extern int ss_hle_<name>(void); if (ss_hle_<name>()) return; }
  * ss_hle_<name>() returns 1 when the host did everything the function does - the same registers (R, X), flags (FL) and memory as the lifted body
  * leaves, so the function just returns - and 0 when it does not handle this call; it has not touched anything then and the lifted body runs.
+ * The one exception is a tap (see ss_hle_cpu_load_caption below): it always returns 0, so the lifted body runs, and it may change guest state for its own purpose.
  * Without --hle-entries the generated C has no guard, and this file's code is never called.
  *
  * The run has one mode: the host implementation runs where its conditions hold, the lifted body elsewhere. The statistics go to stderr at exit (native: also on SIGABRT).
@@ -33,5 +34,15 @@ int ss_hle_restart_fl(void);
 int ss_hle_gr32_alpha_scale(void);
 int ss_hle_gr32_fill_u32(void);
 int ss_hle_gr32_fill_pat16(void);
+
+/* Tap: f_6a2180 (the CPU Load caption update; rva 0x2a2180, entry cpu_load_caption in sigengine-hle-entries.txt).
+ * Definition of the tap mode:
+ *   - return value: always 0, so the lifted body of f_6a2180 runs after the tap; the tap is never a handler and is not counted in ss_hle_stats;
+ *   - side effect: when the history sample just written by f_11fb5c0 (the newest entry, checked against its call site) is valid, the tap sets the
+ *     CPU gauge's ValueText to the percentage of that sample through the guest setter at 0x7f31e0; nothing else is written, and the tap is a no-op otherwise;
+ *   - guest state: the tap saves and restores R, FL and the XMM registers around the setter call, so the lifted body sees the state it would see without the tap;
+ *   - ordering: the tap runs before the body. The body's own caption update, gated on a change of the gauge's quantized Position, runs after it and
+ *     may set ValueText again; that later write is the one that stays for this call. The strings the tap passes are static and never freed (see ss_hle.c). */
+int ss_hle_cpu_load_caption(void);
 
 #endif
