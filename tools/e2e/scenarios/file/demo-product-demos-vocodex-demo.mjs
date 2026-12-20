@@ -6,8 +6,10 @@ export default defineScenario({
   id: "file/demo-product-demos-vocodex-demo",
   covers: ["file/demo/product-demos-vocodex-demo"],
   displays: ['4k-dpr1'],
-  // found by the run of #1488: the engine stops (exit 134, SIGABRT: an indirect call to a non-function address) when the demo is opened (its engineStop has the report)
-  expectFail: 'new',
+  // Issue #2318: the SIGABRT (exit 134) that the former mark 'new' stood for does not reproduce on main (the open reaches engine-idle with the title changed, after File > New as well),
+  // so there is no mark: 'new' would be an unexpected pass.
+  // ownPage: a page of its own (the project open, no File > New first). File > New opens the trial window (Issue #1531), whose external requests are 404 in the test delivery and would count as this scenario's page errors.
+  ownPage: true,
   async run(ctx) {
     const r = await openDataFile(ctx, dataPath(ctx.repo, "Data\\Demo projects\\Product demos\\Vocodex demo.flp"));
     return {
