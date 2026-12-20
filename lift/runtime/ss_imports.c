@@ -30,7 +30,9 @@ void ss_imp_GetCurrentThreadId(void)
 #define SS_TLS_MAX_INDEXES 1088u
 #define SS_TLS_OUT_OF_INDEXES 0xFFFFFFFFu
 
-static uint32_t ss_tls_next_index;
+/* Index 0 is the implicit TLS slot of the .exe program: program_tls_attach (ss_realmod.c) writes gs:[0x58][0] for it, as Delphi .exe images read slot 0.
+ * The counter starts at 1, so no TlsAlloc and no DLL's slot (dll_tls_setup, ss_realmod.c) is handed that index. */
+static uint32_t ss_tls_next_index = 1;
 
 void ss_imp_TlsAlloc(void)
 {

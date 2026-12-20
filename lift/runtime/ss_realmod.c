@@ -29,6 +29,8 @@ extern int ss_vfs_guest_is_file(const char *api, uint64_t guest) __attribute__((
 #define RM_MAX 512u
 /* The executable sections of an image that are kept in its rm_t (Issue #2515: a plugin's indirect call tests its target against them, ss_realmod_code_contains). */
 #define RM_CODE_MAX 8u
+/* The TLS callbacks of a DLL that the runtime keeps (dll_tls_setup); a DLL with more of them stops the run by name (fail-closed). */
+#define DLL_TLS_CB_MAX 8u
 
 /* No real module unless the link brings its own ss_realmod_table and ss_realmod_count. */
 const ss_realmod_entry ss_realmod_table[] __attribute__((weak)) = { { NULL, 0 } };
@@ -62,6 +64,13 @@ typedef struct {
     uint32_t prog_runs;    /* count of launches of this program */
     uint64_t code[RM_CODE_MAX][2]; /* Issue #2515: [lo, hi) RVAs of the executable sections, read with the headers (read_code_sections) */
     unsigned ncode;        /* their count; above RM_CODE_MAX the sections are read from the image on each test (in_code_section) */
+    int dll_tls;           /* a DLL with a TLS directory: dll_tls_setup gave it a slot when its headers were read; the fields below are set then */
+    uint64_t dll_tls_idx;  /* the index that TlsAlloc gave the module (AddressOfIndex holds it) */
+    uint64_t dll_tls_start;/* VA of the raw template (StartAddressOfRawData) */
+    size_t dll_tls_raw;    /* the raw template's size */
+    size_t dll_tls_n;      /* the block's size: raw template + zero fill, rounded to 64 */
+    uint64_t dll_tls_cb[DLL_TLS_CB_MAX]; /* the TLS callbacks (AddressOfCallBacks), read and checked at the load (dll_tls_setup) */
+    unsigned dll_tls_ncb;
 } rm_t;
 
 static rm_t mods[RM_MAX];
@@ -303,6 +312,87 @@ static void read_code_sections(rm_t *m, uint64_t nt)
     }
 }
 
+/* Implicit TLS of a DLL of the table (Learn, PE format, "The .tls Section"), for every module with a TLS directory and not only a VST3 row (Issue #2774). The headers
+ * are read at the first LoadLibrary (read_headers); dll_tls_setup gives the module a slot (TlsAlloc) and writes its index to AddressOfIndex, before the first DllMain and the
+ * TLS callbacks. A thread's block is the raw template at StartAddressOfRawData followed by the zero fill: the first thread (ss_tls_values) and the thread that loads the
+ * module get it then, and a thread that starts later gets one for each such module (ss_realmod_thread_notify). A thread that was started before the load and is not the
+ * loader has no block: the runtime keeps no list of the live threads (a limitation, not decided). A link without TlsAlloc has no TLS slots (a harness). */
+extern uint64_t ss_tls_values[] __attribute__((weak));
+void ss_imp_TlsAlloc(void) __attribute__((weak));
+
+/* The block of the module in table tbl (the TLS slots of one thread): made once per table, from the template. */
+static void dll_tls_block(const rm_t *m, uint64_t *tbl)
+{
+    uint8_t *blk;
+
+    if (tbl[m->dll_tls_idx]) return;
+    blk = (uint8_t *)aligned_alloc(64u, m->dll_tls_n);
+    if (!blk) ss_stop("ss_realmod", "out of memory for a real module's TLS block");
+    memset(blk, 0, m->dll_tls_n);
+    if (m->dll_tls_raw > 0) memcpy(blk, (const void *)ss_addr(m->dll_tls_start, 1, 0), m->dll_tls_raw);
+    tbl[m->dll_tls_idx] = (uint64_t)(uintptr_t)blk;
+}
+
+/* The TLS directory of the image at base (its optional header is at opt): a slot, the index in AddressOfIndex, the template and the callbacks. Called for a DLL only. */
+static void dll_tls_setup(const char *api, int idx, uint64_t base, uint64_t opt)
+{
+    rm_t *m = &mods[idx];
+    uint32_t rva, sz, zero;
+    uint64_t tdir, start, end, idxva, cbs, *cur;
+    size_t n;
+
+    if (ss_ld(opt + 108, 4) <= 9u) return;
+    rva = (uint32_t)ss_ld(opt + 184, 4);
+    sz = (uint32_t)ss_ld(opt + 188, 4);
+    if (rva == 0u || sz < 0x28u) return;
+    if (rva > m->size || m->size - rva < 0x28u) ss_stop(api, "a real module's TLS directory lies outside its image");
+    tdir = base + rva;
+    start = ss_ld(tdir, 8);
+    end = ss_ld(tdir + 8, 8);
+    idxva = ss_ld(tdir + 16, 8);
+    cbs = ss_ld(tdir + 24, 8);
+    zero = (uint32_t)ss_ld(tdir + 32, 4);
+    if (end < start || start < base || end > base + m->size) ss_stop(api, "a real module's TLS template lies outside its image");
+    if (!ss_imp_TlsAlloc) ss_stop(api, "a real module has a TLS directory, and this runtime has no TlsAlloc");
+    ss_imp_TlsAlloc();
+    if ((uint32_t)R[0] == 0xFFFFFFFFu) ss_stop(api, "no TLS index is left for a real module");
+    m->dll_tls_idx = (uint32_t)R[0];
+    ss_st(idxva, 4, m->dll_tls_idx);
+    m->dll_tls_start = start;
+    m->dll_tls_raw = (size_t)(end - start);
+    n = m->dll_tls_raw + zero;
+    m->dll_tls_n = n ? (n + 63u) & ~(size_t)63u : 64u;
+    m->dll_tls_ncb = 0;
+    if (cbs) {
+        if (cbs < base || cbs >= base + m->size) ss_stop(api, "a real module's TLS callback array lies outside its image");
+        for (uint64_t at = cbs;; at += 8u) {
+            uint64_t cb;
+
+            if (at + 8u > base + m->size) ss_stop(api, "a real module's TLS callback array runs past its image");
+            cb = ss_ld(at, 8);
+            if (cb == 0) break;
+            if (m->dll_tls_ncb == DLL_TLS_CB_MAX) ss_stop(api, "a real module has more TLS callbacks than the runtime keeps");
+            if (cb < base || cb >= base + m->size) ss_stop(api, "a real module's TLS callback lies outside its image");
+            m->dll_tls_cb[m->dll_tls_ncb++] = cb;
+        }
+    }
+    m->dll_tls = 1;
+    fprintf(stderr, "fle: TLS of %s: index %llu, template %zu B + zero fill %u B\n", ss_realmod_table[idx].name, (unsigned long long)m->dll_tls_idx, m->dll_tls_raw, zero);
+    dll_tls_block(m, ss_tls_values);
+    cur = ss_thread_tls_values ? ss_thread_tls_values() : NULL;
+    if (cur && cur != ss_tls_values) dll_tls_block(m, cur);
+}
+
+/* The TLS callbacks of module idx (AddressOfCallBacks, read at the load by dll_tls_setup), called with (base, reason, NULL) in the order of the array (Learn, "TLS Callback Functions"). */
+static void dll_tls_callbacks(int idx, uint32_t reason)
+{
+    const rm_t *m = &mods[idx];
+    uint64_t base = ss_realmod_table[idx].base;
+
+    for (unsigned k = 0; k < m->dll_tls_ncb; k++)
+        (void)ss_call_guest(m->dll_tls_cb[k], base, reason, 0, 0);
+}
+
 /* The PE headers of the image that the harness mapped at the base: DOS and NT signatures, PE32+, entry point and export directory. 0 when the image is in memory, -1 when the link could not map it
  * (ss_realmod_map_image); the module's state is not changed then. */
 static int read_headers(const char *api, int idx)
@@ -330,6 +420,7 @@ static int read_headers(const char *api, int idx)
     read_code_sections(m, base + lfanew);
     if (m->program) program_capture_pristine(api, idx, base, lfanew, opt);
     m->headers = 1;
+    if (!m->program) dll_tls_setup(api, idx, base, opt);
     if (!m->program) {   /* Issue #2515: the span of the DLL images, the first test of an indirect call into a plugin (ss_dispatch.h) */
         if (base < ss_realmod_span_lo) ss_realmod_span_lo = base;
         if (base + m->size > ss_realmod_span_hi) ss_realmod_span_hi = base + m->size;
@@ -391,13 +482,8 @@ int ss_realmod_jmp_thunk(uint64_t va, uint64_t *target)
 
 /* DllMain(hinstDLL = base, reason, lpvReserved = NULL): lpvReserved is NULL for a dynamic load and for the call that follows a failed
  * load (Learn, DllMain). ss_call_guest needs R[4] to be the stack pointer of the running API, which it is inside LoadLibrary*. */
-/* Decision 0183 (wrp1, PROVISIONAL): the loader's work that precedes the first DllMain(DLL_PROCESS_ATTACH) of a module with a TLS directory (the TLS callbacks run first, Learn: PE format, "TLS Callback Functions").
- * The link defines ss_realmod_pre_attach (harness/two/wrp1_vst3.c, Issue #1326), which gets it called with the module's base and table index; the weak reference only keeps a link without that file building. */
-void ss_realmod_pre_attach(uint64_t base, int idx) __attribute__((weak));
-
-/* Decision 0200 (wrp3): the loader's per-thread work for a module with implicit TLS (the TLS block of the starting thread; the TLS callbacks with DLL_THREAD_ATTACH / DLL_THREAD_DETACH) is done by the link's
- * ss_realmod_pre_thread (harness/two/wrp1_vst3.c, Issue #1326), called in the context of the thread that starts (reason 2) or ends (reason 3), before the DllMain notifications and whatever the load state of the modules is
- * (a thread that started before the module was loaded also has a block: Learn, PE format, the .tls section, Windows Vista and later). */
+/* Decision 0200 (wrp3): the link's work for every thread that is not TLS (the PEB pointer of its TEB, harness/two/wrp1_vst3.c, Issue #1326), called by ss_realmod_thread_notify in the
+ * context of the thread that starts (reason 2) or ends (reason 3). The TLS of the modules is not the link's: see dll_tls_setup. The weak reference keeps a link without that file building. */
 void ss_realmod_pre_thread(uint32_t reason) __attribute__((weak));
 
 /* Issue #2515 (PIN-04): 1 when va is in an executable section of a real module that is a DLL (not a program) and whose PE headers were read, so that a call into it is a
@@ -594,16 +680,16 @@ static uint32_t call_dllmain(int idx, uint32_t reason, int *faulted)
     return (uint32_t)ss_plugin_call(ss_realmod_name(idx), mods[idx].entry, ss_realmod_table[idx].base, reason, 0, 0, faulted);
 }
 
-/* Issue #2515 (PIN-04): the loader's work before DllMain(DLL_PROCESS_ATTACH), the TLS callbacks (ss_realmod_pre_attach), runs under its own guard, as call_dllmain does.
+/* Issue #2515 (PIN-04): the loader's work before DllMain(DLL_PROCESS_ATTACH), the TLS callbacks (dll_tls_callbacks), runs under its own guard, as call_dllmain does.
  * A load inside a plugin call would otherwise leave a stop here to the guard of that call, and the module would stay ST_LOADING. 1 when that work stopped. */
 static int pre_attach_guarded(uint64_t base, int idx)
 {
     struct ss_plugin_guard g;
 
-    if (!ss_realmod_pre_attach) return 0;
+    if (!mods[idx].dll_tls_ncb) return 0;
     plugin_guard_enter(&g, ss_realmod_name(idx), base);
     if (_setjmp(g.jb) != 0) return 1;
-    ss_realmod_pre_attach(base, idx);
+    dll_tls_callbacks(idx, 1);
     ss_plugin_top = g.prev;
     return 0;
 }
@@ -664,20 +750,33 @@ static void program_tls_detach(void);
  * "The return value is ignored" is for THREAD notifications: it says the return value matters for DLL_PROCESS_ATTACH only). The virtual modules have no DllMain and receive nothing. */
 void ss_realmod_thread_notify(uint32_t reason)
 {
-    if (ss_realmod_pre_thread) ss_realmod_pre_thread(reason);
     int i;
 
+    if (ss_realmod_pre_thread) ss_realmod_pre_thread(reason);
     table_check("ss_realmod_thread_notify");
+    if (reason == 2 && ss_thread_tls_values) {
+        uint64_t *tbl = ss_thread_tls_values();
+
+        if (tbl)
+            for (i = 0; i < (int)ss_realmod_count; i++)
+                if (mods[i].dll_tls) dll_tls_block(&mods[i], tbl);   /* the block is made whatever the load state of the module (a module that is still loading gets one too) */
+    }
     if (reason == 2) {
         int ps, faulted;
         for (i = 0; i < (int)ss_realmod_count; i++)
-            if (mods[i].state == ST_LOADED && mods[i].headers) (void)call_dllmain(i, 2, &faulted);
+            if (mods[i].state == ST_LOADED && mods[i].headers) {
+                dll_tls_callbacks(i, 2);
+                (void)call_dllmain(i, 2, &faulted);
+            }
         ps = program_slot_running();
         if (ps >= 0) program_tls_attach(ps);
     } else {
         int faulted;
         for (i = (int)ss_realmod_count - 1; i >= 0; i--)
-            if (mods[i].state == ST_LOADED && mods[i].headers) (void)call_dllmain(i, 3, &faulted);
+            if (mods[i].state == ST_LOADED && mods[i].headers) {
+                dll_tls_callbacks(i, 3);
+                (void)call_dllmain(i, 3, &faulted);
+            }
         program_tls_detach();
     }
 }
