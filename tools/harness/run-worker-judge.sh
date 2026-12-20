@@ -80,9 +80,60 @@ main() {
     --spec "$task_spec" --issue-body-file "$task_spec" --strict 2>&1 | tee "$review_log" || review_rc=$?
   [ "$review_rc" -eq 0 ] || fail_judge "run-worker-judge: diff-review rejected (rc=$review_rc)"
 
+  # Auto-build app/dist before E2E accept runs when missing or stale (worker.yml runs `npm ci --prefix app`
+  # without build, so E2E accepts invoking tools/e2e/run.mjs directly otherwise fail immediately in wrangler).
+  # Strictly L-138 compliant: zero explicit non-zero exit/return; failures record judgeOk=false via fail_judge.
+  local invokes_e2e=0 accept_builds_app=0 cwd_rel="" seg="" seg_rest="$accept_cmd"
+  while :; do
+    if [[ "$seg_rest" == *"&&"* ]]; then
+      seg="${seg_rest%%&&*}"
+      seg_rest="${seg_rest#*&&}"
+    else
+      seg="$seg_rest"
+      seg_rest=""
+    fi
+    seg="${seg#"${seg%%[![:space:]]*}"}"
+    seg="${seg%"${seg##*[![:space:]]}"}"
+    if [[ "$seg" =~ ^cd[[:space:]]+([^[:space:]]+)$ ]]; then
+      cwd_rel="${BASH_REMATCH[1]}"
+    elif [[ "$seg" =~ ^node[[:space:]]+(\./)?tools/e2e/run\.mjs([[:space:]]|$) ]] \
+      || { [ "$cwd_rel" = "tools/e2e" ] && [[ "$seg" =~ ^node[[:space:]]+(\./)?run\.mjs([[:space:]]|$) ]]; }; then
+      invokes_e2e=1
+      break
+    elif [[ "$seg" =~ ^npm[[:space:]]+((--prefix[[:space:]]+app|--prefix=app)[[:space:]]+run[[:space:]]+build|run[[:space:]]+(--prefix[[:space:]]+app|--prefix=app)[[:space:]]+build|run[[:space:]]+build[[:space:]]+(--prefix[[:space:]]+app|--prefix=app))([[:space:]]+--([[:space:]]|$)|$) ]]; then
+      accept_builds_app=1
+    fi
+    [ -n "$seg_rest" ] || break
+  done
+
+  if [ "$invokes_e2e" -eq 1 ] && [ "$accept_builds_app" -eq 0 ] && [ -f app/package.json ] && [ ! -L app/package.json ]; then
+    local build_reason=""
+    if [ -L app/dist ] || [ ! -d app/dist ] || [ ! -f app/dist/index.html ]; then
+      build_reason="app/dist missing"
+    elif ! git diff --no-ext-diff --no-textconv --quiet "$base_ref"...HEAD -- app; then
+      build_reason="app/ changed vs base"
+    elif [ -n "$(git status --porcelain -- app)" ]; then
+      build_reason="app/ has uncommitted changes"
+    fi
+    if [ -n "$build_reason" ]; then
+      [ -L app/dist ] && rm -f app/dist || true
+      printf 'run-worker-judge: auto-building app/dist (%s): npm --prefix app run build\n' "$build_reason" | tee -a "$judge_log"
+      local build_rc=0
+      env -u GITHUB_OUTPUT -u TRUSTED_GITHUB_OUTPUT PATH="${ACCEPT_PATH:-$PATH}" \
+        npm --prefix app run build 2>&1 | tee -a "$judge_log" || build_rc=$?
+      if [ "$build_rc" -ne 0 ]; then
+        printf 'judge: app/dist auto-build failed (rc=%s)\n' "$build_rc" | tee -a "$judge_log"
+        fail_judge "run-worker-judge: auto-build app/dist failed (rc=$build_rc)"
+      fi
+      if [ "$(git rev-parse HEAD)" != "$expected_head" ]; then
+        fail_judge "run-worker-judge: HEAD changed during app/dist auto-build (expected $expected_head)"
+      fi
+    fi
+  fi
+
   judge_rc=0
   env -u GITHUB_OUTPUT -u TRUSTED_GITHUB_OUTPUT \
-    bash "$root_dir/guard/judge.sh" "$base_ref" "$task_accept" "$accept_log" 2>&1 | tee "$judge_log" || judge_rc=$?
+    bash "$root_dir/guard/judge.sh" "$base_ref" "$task_accept" "$accept_log" 2>&1 | tee -a "$judge_log" || judge_rc=$?
   [ "$judge_rc" -eq 0 ] || fail_judge "run-worker-judge: guard/judge.sh failed (rc=$judge_rc)"
 
   [ -n "${TRUSTED_SYS_PATH:-}" ] && export PATH="$TRUSTED_SYS_PATH"
