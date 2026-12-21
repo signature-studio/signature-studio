@@ -1,7 +1,7 @@
-// Unit tests for tools/e2e/lib/settings.mjs localized post-reload tab/panel lookup (unblocks #2303):
+// Unit tests for tools/e2e/lib/settings.mjs localized post-reload tab/panel lookup (Refs #2303):
 // verifies panelAtOnActiveSheet, goTab({ anyCaption, panelCount }), and languageRun pass when
 // post-reload captions are localized and pixels differ from English, and fail closed when pixels
-// are unchanged, panels are missing/off-screen, or the active sheet does not match General.
+// are unchanged, panels are missing/mismatched/off-screen, or the active sheet does not match General.
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseDump } from '../lib/dump.mjs';
@@ -144,7 +144,11 @@ test('panelAtOnActiveSheet resolves Language panel by recorded index across all 
 
   for (const [generalCaption, languageCaption] of locales) {
     const t = parseDump(makeSettingsDump({ activeTab: 'General', generalCaption, languageCaption }));
-    const found = panelAtOnActiveSheet(t, languageIndex, { sheetLid: 181, expectedCount: enPanels.length });
+    const found = panelAtOnActiveSheet(t, languageIndex, {
+      sheetLid: 181,
+      expectedCount: enPanels.length,
+      expectedSize: { w: 608, h: 149 },
+    });
     assert.ok(found, `expected localized Language panel for ${generalCaption}/${languageCaption}`);
     assert.equal(found.sheet.lid, 181);
     assert.equal(found.panel.lid, 188);
@@ -176,6 +180,20 @@ test('panelAtOnActiveSheet fails closed on invalid index, missing/ambiguous shee
   const zeroPanel = GENERAL_PANELS_EN.map((p) => (p.lid === 188 ? { ...p, w: 0, h: 0 } : p));
   const collapsed = parseDump(makeSettingsDump({ activeTab: 'General', generalPanels: zeroPanel }));
   assert.equal(panelAtOnActiveSheet(collapsed, 6, { sheetLid: 181, expectedCount: 9 }), null);
+
+  // Dimension check rejects a misidentified panel whose w/h does not match the recorded Language panel (608x149)
+  assert.equal(
+    panelAtOnActiveSheet(general, 6, { sheetLid: 181, expectedCount: 9, expectedSize: { w: 608, h: 171 } }),
+    null,
+  );
+  assert.equal(
+    panelAtOnActiveSheet(general, 6, { sheetLid: 181, expectedCount: 9, expectedSize: { w: 500, h: 149 } }),
+    null,
+  );
+  assert.ok(
+    panelAtOnActiveSheet(general, 6, { sheetLid: 181, expectedCount: 9, expectedSize: { w: 610, h: 147 } }),
+    'expected small <= 4 px rounding delta to be accepted',
+  );
 });
 
 test('goTab waits for localized General sheet by panel count, handles delayed/shifted tabs, and preserves strict English default', async () => {
@@ -248,6 +266,9 @@ function createLanguageMockCtx({
   const currentPanels = () => {
     if (!reloaded) return GENERAL_PANELS_EN;
     if (postReloadMode === 'missing-panel') return GENERAL_PANELS_EN.filter((p) => p.lid !== 188);
+    if (postReloadMode === 'wrong-panel-size') {
+      return GENERAL_PANELS_EN.map((p) => (p.lid === 188 ? { ...p, w: 608, h: 171 } : p));
+    }
     if (postReloadMode === 'offscreen-panel') {
       return GENERAL_PANELS_EN.map((p) => (p.lid === 188 ? { ...p, x: 2000, y: 2000 } : p));
     }
@@ -402,15 +423,20 @@ describe('languageRun post-reload localized lookup', { concurrency: true }, () =
     assert.equal(res.results.panelFoundAfterReload, true);
   });
 
-  test('fails closed when post-reload panel is missing, Settings fails to reopen, or panel is clipped off-screen', async () => {
-    const [missingPanel, reopenFail, offscreenFail] = await Promise.all([
+  test('fails closed when post-reload panel is missing, wrong-sized, Settings fails to reopen, or panel is clipped off-screen', async () => {
+    const [missingPanel, wrongSize, reopenFail, offscreenFail] = await Promise.all([
       languageRun(createLanguageMockCtx({ postReloadMode: 'missing-panel' }), 1),
+      languageRun(createLanguageMockCtx({ postReloadMode: 'wrong-panel-size' }), 1),
       languageRun(createLanguageMockCtx({ postReloadMode: 'reopen-fails' }), 1),
       languageRun(createLanguageMockCtx({ postReloadMode: 'offscreen-panel' }), 1),
     ]);
     assert.equal(missingPanel.ok, false);
     assert.equal(missingPanel.results.afterReloadDiffers, false);
     assert.equal(missingPanel.results.panelFoundAfterReload, false);
+
+    assert.equal(wrongSize.ok, false);
+    assert.equal(wrongSize.results.afterReloadDiffers, false);
+    assert.equal(wrongSize.results.panelFoundAfterReload, false);
 
     assert.equal(reopenFail.ok, false);
     assert.equal(reopenFail.results.afterReloadDiffers, false);

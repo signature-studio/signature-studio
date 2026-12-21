@@ -22,6 +22,7 @@ export const TAB_CLICK = {
   MIDI: (6 + 8) / 658, Audio: (54 + 8) / 658, General: (114 + 8) / 658, File: (186 + 8) / 658, Theme: (234 + 8) / 658,
   Project: (306 + 8) / 658, Info: (378 + 8) / 658, Debug: (438 + 8) / 658, Account: (498 + 8) / 658, About: (570 + 8) / 658,
 };
+const TAB_RATIOS = Object.values(TAB_CLICK).sort((a, b) => a - b);
 export const MIDI_TITLE = 'Settings - MIDI input / output devices';
 
 /** a place (guest px) inside a panel: the DPR 1 offset (dx, dy) from the panel's top-left, scaled by the settings window's size now (w) over its DPR 1 size */
@@ -122,10 +123,14 @@ export async function goTab(guest, name, { anyCaption = false, panelCount = null
   const c = place(r, ratio, 0.5);
   await guest.click(c.x, c.y);
   let sheet = await waitTable(guest, async (t) => matchSheet(t), anyCaption && panelCount !== null ? Math.min(ms, 2500) : ms);
-  // localized tab captions can shift a tab's x offset on TQuickSheetSelector; when panelCount is known, scan nearby slots
+  // localized tab captions can shift a tab's x offset on TQuickSheetSelector; when panelCount is known, probe measured TAB_CLICK offsets and adjacent midpoints (temporarily visiting neighboring tabs until panelCount matches)
   if (!sheet && anyCaption && panelCount !== null) {
-    const slots = Array.from({ length: 10 }, (_, i) => i).sort((a, b) => Math.abs((a + 0.5) / 10 - ratio) - Math.abs((b + 0.5) / 10 - ratio));
-    for (const slot of slots) {
+    const idx = TAB_RATIOS.indexOf(ratio);
+    const probes = TAB_RATIOS.filter((p) => p !== ratio);
+    if (idx > 0) probes.push((TAB_RATIOS[idx - 1] + ratio) / 2);
+    if (idx >= 0 && idx < TAB_RATIOS.length - 1) probes.push((ratio + TAB_RATIOS[idx + 1]) / 2);
+    probes.sort((a, b) => Math.abs(a - ratio) - Math.abs(b - ratio));
+    for (const probe of probes) {
       const tt = await windowTable(guest);
       sheet = matchSheet(tt);
       if (sheet) break;
@@ -133,7 +138,8 @@ export async function goTab(guest, name, { anyCaption = false, panelCount = null
       const ss = ww ? selectorIn(tt, ww.lid) : null;
       const rr = ss ? absoluteRect(tt, ss.lid) : null;
       if (!rr) break;
-      await guest.click(rr.x + ((slot + 0.5) * rr.w) / 10, rr.y + rr.h / 2);
+      const pt = place(rr, probe, 0.5);
+      await guest.click(pt.x, pt.y);
       sheet = await waitTable(guest, async (t) => matchSheet(t), Math.min(ms, 700));
       if (sheet) break;
     }
@@ -197,8 +203,8 @@ export async function panelOnPage(guest, page, title, s) {
   return p ? { panel: p, sheet, t, w } : null;
 }
 
-/** the panel at 0-based `index` on the sole visible settings sheet (matching `sheetLid` and `expectedCount` when given); null when missing or geometry is invalid */
-export function panelAtOnActiveSheet(t, index, { sheetLid = null, expectedCount = null } = {}) {
+/** the panel at 0-based `index` on the sole visible settings sheet (matching `sheetLid`, `expectedCount`, and `expectedSize` within `sizeTol` px when given); null when missing or geometry is invalid */
+export function panelAtOnActiveSheet(t, index, { sheetLid = null, expectedCount = null, expectedSize = null, sizeTol = 4 } = {}) {
   if (!Number.isInteger(index) || index < 0) return null;
   const w = settingsWin(t);
   if (!w) return null;
@@ -210,6 +216,7 @@ export function panelAtOnActiveSheet(t, index, { sheetLid = null, expectedCount 
   if (expectedCount !== null && panels.length !== expectedCount) return null;
   const panel = panels[index] ?? null;
   if (!panel || !panel.rect || panel.rect.w <= 0 || panel.rect.h <= 0) return null;
+  if (expectedSize !== null && (Math.abs(panel.rect.w - expectedSize.w) > sizeTol || Math.abs(panel.rect.h - expectedSize.h) > sizeTol)) return null;
   return { panel, sheet, t, w };
 }
 
@@ -382,9 +389,10 @@ export async function languageRun(ctx, index) {
     const open = (await s.popups()).length;
     const h1 = await hashVisiblePanel(g, (await panelOnPage(g, 'General', /^Language/, s))?.panel.rect ?? L);
     const w2 = await s.reopen();
-    // after reload the Settings tab and Language panel captions are localized, so locate General and the panel by recorded panel count/index
-    const sheet2 = w2 ? await goTab(g, 'General', { anyCaption: true, panelCount: prePanels.length }) : null;
-    const pn2 = sheet2 !== null ? panelAtOnActiveSheet(await windowTable(g), panelIndex, { sheetLid: sheet2, expectedCount: prePanels.length }) : null;
+    // after reload the Settings tab and Language panel captions are localized, so locate General and the panel by recorded panel count, index, and scaled dimensions
+    const expectedSize = w2 && w2.w > 0 && w2.h > 0 && pn.w.w > 0 && pn.w.h > 0 ? { w: L.w * (w2.w / pn.w.w), h: L.h * (w2.h / pn.w.h) } : null;
+    const sheet2 = expectedSize !== null ? await goTab(g, 'General', { anyCaption: true, panelCount: prePanels.length }) : null;
+    const pn2 = sheet2 !== null ? panelAtOnActiveSheet(await windowTable(g), panelIndex, { sheetLid: sheet2, expectedCount: prePanels.length, expectedSize }) : null;
     const h2 = pn2 ? await hashVisiblePanel(g, pn2.panel.rect) : null;
     const state = await engineState(g);
     const changed = h1 !== null && h1 !== h0;
