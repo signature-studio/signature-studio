@@ -1148,6 +1148,7 @@ static unsigned boot_sched_lines;
 static int boot_sched_paced = -1;
 static uint64_t boot_sched_next;
 static uint64_t boot_sched_waits, boot_sched_wait_us, boot_sched_mindt_skips;
+static uint64_t boot_sched_lowprio_turns, boot_sched_lowprio_gate_closed;
 
 static const char *boot_sched_state(const thr *t)
 {
@@ -1177,8 +1178,8 @@ static void boot_sched_note(double now_ms)
     for (i = 0; i < nthr && k + 64u < sizeof list; i++)
         k += (size_t)snprintf(list + k, sizeof list - k, " %u:%d:%s:%" PRIu64, i, (int)prio_of(i), boot_sched_state(&T[i]), T[i].slices);
     if (i < nthr) snprintf(list + k, sizeof list - k, " +%u more", nthr - i);
-    fprintf(stderr, "boot-sched: vclock %" PRIu64 " ms, audio %.1f ms, paced %d, running thread %u, waits %" PRIu64 " (%.1f ms real), min_dt skips %" PRIu64 "; threads index:priority:state:slices%s\n",
-            now / SS_TICKS_PER_MS, now_ms, paced, cur, boot_sched_waits, (double)boot_sched_wait_us / 1000.0, boot_sched_mindt_skips, list);
+    fprintf(stderr, "boot-sched: vclock %" PRIu64 " ms, audio %.1f ms, paced %d, running thread %u, waits %" PRIu64 " (%.1f ms real), min_dt skips %" PRIu64 ", low turns %" PRIu64 ", low gate closed %" PRIu64 "; threads index:priority:state:slices%s\n",
+            now / SS_TICKS_PER_MS, now_ms, paced, cur, boot_sched_waits, (double)boot_sched_wait_us / 1000.0, boot_sched_mindt_skips, boot_sched_lowprio_turns, boot_sched_lowprio_gate_closed, list);
 }
 
 static int schedule_ex(int slice)
@@ -1280,11 +1281,16 @@ static int schedule_ex(int slice)
                 }
                 low_prio_last_ms = now_ms;
                 low_prio_until_ms = now_ms + 2.0;
+                if (!boot_idle_seen) boot_sched_lowprio_turns++;
             }
             ablk_running = (o != 0 && !T[(unsigned)o].is_dwm && prio_of((unsigned)o) > 0);
             ablk_last_ms = now_ms;
             switch_to((unsigned)o);
             return 1;
+        }
+        if (!boot_idle_seen && slice && now_ms >= 0.0 && prio_of(cur) == 0 && o >= 0 && prio_of((unsigned)o) < 0 &&
+            now_ms - low_prio_last_ms < 50.0) {
+            boot_sched_lowprio_gate_closed++;
         }
         if (T[cur].state == T_READY && T[cur].suspend == 0) {
             T[cur].state = T_RUNNING;
