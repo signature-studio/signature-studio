@@ -13,7 +13,7 @@ bash tools/e2e/run.sh --area page --shard 1/2 --displays 4k-dpr1 --budget 40m > 
 node tools/e2e/run.mjs --list
 ```
 
-前提: `app/node_modules` と `app/dist`(`npm run build --prefix app`)、bundle(`lift/out-app/bundle/{raw,br}/ss-Oz`、`ss-build bundle`)。
+前提: `app/node_modules`(`npm ci --prefix app`)、bundle(`lift/out-app/bundle/{raw,br}/ss-Oz`、`ss-build bundle`)。`app/dist/index.html` が無いときは、`run.sh` が `npm --prefix app run build` を 1 回だけ行ってから E2E を起動する(build が失敗したら、その終了コードで止まる)。
 
 - stdout: 表示の行ごとに 1 行の JSON。stderr: 経過。終了コードは、全ての行が受け入れを満たしたときだけ 0(`--report-only` のときは、下の「判定の基準」の規則)。
 - 各シナリオの結果: `displays`(宣言の表示)・`ms`(開始から終了までのミリ秒)・`dprOk`(ページの DPR が行の表示と同じか。`4k-random` の行は null)・`expectStop`(停止の宣言)・`failLog`(判定で落ちたシナリオだけ。エンジンのログの、そのシナリオの開始から後の末尾 200 行。画像は無い)。
