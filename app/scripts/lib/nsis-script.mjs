@@ -185,36 +185,37 @@ function landingEntries(script) {
   return list;
 }
 
-// The entry of the OP_ASSIGNVAR that sets register regIdx as seen at entry n: the nearest one above n, searched up to the top of the
-// section that starts at secStart, with no distance limit. Opcodes that cannot write a register are passed over. null when an opcode between
-// the assignment and n may write a register, when a jump of the script lands on an entry after the assignment up to n (then the register
-// need not hold the assigned value on every path), when no assignment is found, or when the assignment is partial (a start or a length).
-// Jump targets of opcodes outside the table are not known, so each of their offsets counts as a target.
+// The entry of the OP_ASSIGNVAR that sets register regIdx as seen at entry n: { entry, stop }. The entry is the nearest assignment above n, searched
+// up to the top of the section that starts at secStart, with no distance limit. Opcodes that cannot write a register are passed over. The entry
+// is null when the assignment is not resolved, and stop then gives why: '<cls>-opcode:<number>' (an opcode between the assignment and n may write
+// a register; unknown-opcode:<number> for a number outside the table), 'jump-target:<entry>' (a jump of the script lands on an entry after the
+// assignment up to n, so the register need not hold the assigned value on every path), 'partial-assignment' (a start or a length), or
+// 'no-assignment'. Jump targets of opcodes outside the table are not known, so each of their offsets counts as a target.
 export function assignmentOf(script, n, secStart, regIdx) {
   for (let k = n - 1; k >= secStart; k--) {
     const w = script.words[k];
     if (w[0] === OP_ASSIGNVAR) {
       if (w[1] !== regIdx) continue;
-      if (w[3] !== 0 || w[4] !== 0) return null;
+      if (w[3] !== 0 || w[4] !== 0) return { entry: null, stop: 'partial-assignment' };
       const targets = landingEntries(script);
-      for (let t = k + 1; t <= n; t++) if (targets.has(t)) return null;
-      return k;
+      for (let t = k + 1; t <= n; t++) if (targets.has(t)) return { entry: null, stop: `jump-target:${t}` };
+      return { entry: k, stop: null };
     }
-    if (classifyOpcode(w[0]).cls !== 'a') return null;
+    const op = classifyOpcode(w[0]);
+    if (op.cls !== 'a') return { entry: null, stop: `${op.cls}-opcode:${op.number}` };
   }
-  return null;
+  return { entry: null, stop: 'no-assignment' };
 }
 
-// The entry of the assignment that sets the destination raw of entry n in section sec (see assignmentOf). null when raw is not a register or when
-// its assignment is unresolved (the caller tells the two apart by registerIndex).
+// The result of assignmentOf for the destination raw of entry n in section sec: { entry, stop }, both null when raw is not a register.
 export function registerAssignment(script, n, sec, raw) {
   const reg = registerIndex(raw);
-  return reg < 0 ? null : assignmentOf(script, n, sec.code, reg);
+  return reg < 0 ? { entry: null, stop: null } : assignmentOf(script, n, sec.code, reg);
 }
 
 const ABSOLUTE_TOKEN_RE = /^\$(?:INSTDIR|OUTDIR|_OUTDIR)(?:\\|$)/i;
 
-/** [entry number, full path, stream offset, section index] of the EXTRACTFILE entries of every section that the script puts under instdir (decision 0129). The sections run in order, so $OUTDIR and $_OUTDIR carry over from one section to the next: this assumes every earlier section runs. The section flags (sections().flags) are not checked, so a section the user may unselect is not modelled. A destination that is a register ($0..$9, $R0..$R9) takes the value of its registerAssignment, with $INSTDIR, $OUTDIR and $_OUTDIR expanded at that assignment (NSIS expands them when the string is assigned, not when the file is extracted); a relative value then goes under the $OUTDIR of the extraction. An unresolved register is not in the result, whatever its $OUTDIR: its value may be a path under instdir even when $OUTDIR is not. It throws (fail closed) when unresolved is null, and is pushed to unresolved ({ n, section, raw, dir }) otherwise. */
+/** [entry number, full path, stream offset, section index] of the EXTRACTFILE entries of every section that the script puts under instdir (decision 0129). The sections run in order, so $OUTDIR and $_OUTDIR carry over from one section to the next: this assumes every earlier section runs. The section flags (sections().flags) are not checked, so a section the user may unselect is not modelled. A destination that is a register ($0..$9, $R0..$R9) takes the value of its registerAssignment, with $INSTDIR, $OUTDIR and $_OUTDIR expanded at that assignment (NSIS expands them when the string is assigned, not when the file is extracted); a relative value then goes under the $OUTDIR of the extraction. An unresolved register is not in the result, whatever its $OUTDIR: its value may be a path under instdir even when $OUTDIR is not. It throws (fail closed) when unresolved is null, and is pushed to unresolved ({ n, section, raw, dir, reason }) otherwise, reason being the stop of assignmentOf. */
 export function installTree(script, instdir = DEFAULT_INSTDIR, unresolved = null) {
   let outdir = instdir,
     varOutdir = instdir;
@@ -234,13 +235,16 @@ export function installTree(script, instdir = DEFAULT_INSTDIR, unresolved = null
         assigned.set(n, sub(script.string(e[2])));
       } else if (op === EW_EXTRACTFILE) {
         const raw = script.string(e[2]);
-        const k = registerAssignment(script, n, sec, raw);
-        if (k === null && registerIndex(raw) >= 0) {
+        const a = registerAssignment(script, n, sec, raw);
+        if (a.stop !== null) {
           if (unresolved === null)
-            throw new Error(`セクション ${sec.i} の命令 ${n}: 登録変数 ${raw} の代入を解決できない（fail-closed）`);
-          unresolved.push({ n, section: sec.i, raw, dir: outdir });
+            throw new Error(
+              `セクション ${sec.i} の命令 ${n}: 登録変数 ${raw} の代入を解決できない（${a.stop}、fail-closed）`,
+            );
+          unresolved.push({ n, section: sec.i, raw, dir: outdir, reason: a.stop });
           continue;
         }
+        const k = a.entry;
         const rhs = k === null ? null : script.string(script.words[k][2]);
         const name = k === null ? sub(raw) : assigned.get(k);
         if (name.includes('$PLUGINSDIR') || name.includes('$TEMP')) continue;
