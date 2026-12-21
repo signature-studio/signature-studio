@@ -73,6 +73,8 @@ export async function storageInfo(): Promise<StorageInfo> {
 }
 
 const ICON = { directory: '\u{1F4C1}', file: '\u{1F4C4}' };
+/** how long a message of the status line stays on the screen after it was said (Issue #2865: a message never stays until the next one) */
+export const STATUS_SHOW_MS = 5000;
 
 export interface ExplorerHost {
   /** the window asked to be closed (Escape / the close button) */
@@ -96,6 +98,7 @@ export class Explorer {
   private readonly host: ExplorerHost;
   private readonly expanded = new Set<string>(['/']);
   private abort: AbortController | null = null;
+  private statusTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly dom: Record<string, HTMLElement> = {};
   private modalOpen = false;
   private navToken = 0;
@@ -561,6 +564,15 @@ export class Explorer {
     const s = this.dom.status!;
     s.textContent = text;
     s.dataset.error = error ? '1' : '0';
+    if (this.statusTimer !== null) clearTimeout(this.statusTimer);
+    this.statusTimer = setTimeout(() => this.clearStatus(), STATUS_SHOW_MS);
+  }
+
+  private clearStatus(): void {
+    this.statusTimer = null;
+    const s = this.dom.status!;
+    s.textContent = '';
+    s.dataset.error = '0';
   }
 
   private selectedEntries(): FsEntry[] {

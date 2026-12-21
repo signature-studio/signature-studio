@@ -1,7 +1,7 @@
 // The file manager's state rules (explorer.ts) without a page: the window is not built and the DOM is a minimal stand-in, so the listings and the tree are driven by hand.
 // A navigation, a tree drawing or a paste that a newer one has overtaken must not change what the window shows.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Explorer } from '../../src/files/explorer.ts';
+import { Explorer, STATUS_SHOW_MS } from '../../src/files/explorer.ts';
 import type { FsEntry, OpfsFs } from '../../src/files/opfs.ts';
 
 interface Fake {
@@ -57,6 +57,7 @@ interface Internals {
   dom: Record<string, Fake>;
   navigate(p: string): Promise<void>;
   paste(): Promise<void>;
+  say(text: string, error?: boolean): void;
   render(): void;
   renderButtons(): void;
   renderTree(): Promise<void>;
@@ -198,6 +199,34 @@ describe('refresh: a listing a newer navigation overtook keeps no selection', ()
     await older;
     expect(x.cwd).toBe('/b');
     expect(x.selected.size).toBe(0);
+  });
+});
+
+describe('say: the status line clears itself (a message does not stay on the screen)', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('clears the text and the error mark STATUS_SHOW_MS after the message', () => {
+    const x = explorer({});
+    x.say('Copied 2 items.', true);
+    expect(x.dom.status!.textContent).toBe('Copied 2 items.');
+    expect(x.dom.status!.dataset.error).toBe('1');
+    vi.advanceTimersByTime(STATUS_SHOW_MS - 1);
+    expect(x.dom.status!.textContent).toBe('Copied 2 items.');
+    vi.advanceTimersByTime(1);
+    expect(x.dom.status!.textContent).toBe('');
+    expect(x.dom.status!.dataset.error).toBe('0');
+  });
+
+  it('a newer message gets its own time: the older timer does not clear it early', () => {
+    const x = explorer({});
+    x.say('first');
+    vi.advanceTimersByTime(STATUS_SHOW_MS - 100);
+    x.say('second');
+    vi.advanceTimersByTime(STATUS_SHOW_MS - 100);
+    expect(x.dom.status!.textContent).toBe('second');
+    vi.advanceTimersByTime(100);
+    expect(x.dom.status!.textContent).toBe('');
   });
 });
 
