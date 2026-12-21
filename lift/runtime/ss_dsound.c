@@ -28,6 +28,7 @@
 #include "ss_sys.h"
 #include "ss_win.h"
 #include "ss_audio_ring.h"
+#include "ss_audio_transport.h"
 #include "ss_dsound.h"
 #include "ss_wall_ia2.h"
 
@@ -1839,14 +1840,22 @@ static void create(const char *api, int ds8)
     d->refs = 1;
     d->live = 1;
     d->ds8 = ds8;
-    /* S-ds-primary-default: the device format before any SetFormat is 44100 Hz, 16 bit, stereo PCM (Learn SetCooperativeLevel: under DSSCL_NORMAL the output is "the default 8-bit format"; the value is a choice) */
+    /* S-ds-primary-default: the device format before any SetFormat is the output's rate (ss_tp_sample_rate: the page's AudioContext rate, 44100 without a page), 16 bit, stereo PCM (Learn SetCooperativeLevel: under DSSCL_NORMAL the output is "the default 8-bit format"; the value is a choice) */
     d->fmt.tag = WAVE_FORMAT_PCM_;
     d->fmt.channels = 2;
-    d->fmt.rate = 44100;
+    d->fmt.rate = ss_tp_sample_rate();
     d->fmt.bits = 16;
     d->fmt.align = 4;
     d->fmt.raw_len = 18;
-    d->fmt.raw[0] = 1; d->fmt.raw[2] = 2; d->fmt.raw[4] = 0x44; d->fmt.raw[5] = 0xAC; d->fmt.raw[8] = 0x10; d->fmt.raw[9] = 0xB1; d->fmt.raw[12] = 4; d->fmt.raw[14] = 16;
+    d->fmt.raw[0] = 1; d->fmt.raw[2] = 2; d->fmt.raw[12] = 4; d->fmt.raw[14] = 16;
+    {   /* nSamplesPerSec and nAvgBytesPerSec of the WAVEFORMATEX, little endian */
+        unsigned q;
+
+        for (q = 0; q < 4; q++) {
+            d->fmt.raw[4 + q] = (uint8_t)(d->fmt.rate >> (8 * q));
+            d->fmt.raw[8 + q] = (uint8_t)((d->fmt.rate * d->fmt.align) >> (8 * q));
+        }
+    }
     devs[i] = d;
     ss_audio_ring_open(d->fmt.rate);
     ss_st(pp, 8, (uint64_t)(uintptr_t)d);

@@ -2416,6 +2416,7 @@ void ss_tp_capture_planar(float *l, float *r, uint32_t n) { (void)l; (void)r; (v
 void ss_tp_asio_wait(uint32_t lead, uint32_t ms) { (void)lead; (void)ms; abort(); }
 void ss_tp_asio_wake(uint32_t lead) { (void)lead; }
 void ss_tp_asio_input(uint32_t on) { (void)on; }
+uint32_t ss_tp_sample_rate(void) { return 44100u; }
 
 /* The input path (ss_input.c) without a window: the stubs answer "no window, no pointer change, no queue". */
 void ss_imp_SetCursor(void) { }
@@ -2725,6 +2726,7 @@ void ss_tp_capture_planar(float *l, float *r, uint32_t n)
 void ss_tp_asio_wait(uint32_t lead, uint32_t ms) { (void)lead; (void)ms; }
 void ss_tp_asio_wake(uint32_t lead) { (void)lead; }
 void ss_tp_asio_input(uint32_t on) { CHECK(input_calls < 4u); input_last[input_calls++] = on; }
+uint32_t ss_tp_sample_rate(void) { return 44100u; }
 uint64_t ss_thread_spawn(void (*body)(uint64_t), uint64_t arg) { (void)body; (void)arg; return 0; }
 uint64_t ss_thread_spawn_os(void (*body)(uint64_t), uint64_t arg, int *is_os_out) { (void)body; (void)arg; *is_os_out = 0; return 0x77u; }
 unsigned ss_thread_current(void) { return 0u; }
@@ -2799,6 +2801,67 @@ fn asio_input_stream_requests_the_microphone_and_delivers_captured_pcm() {
 fn asio_seed_puts_the_driver_stub_on_the_volume_at_its_registered_path() {
     run_asio_c_harness("seed", &format!("{C_ASIO_VOLUME_STUB}{C_ASIO_SEED_HARNESS}"));
 }
+
+/// Issue #2794: the device rate is the page's (ss_tp_sample_rate). With the page at 48000 the virtual ASIO driver starts at 48000, reports and accepts 48000 and refuses 44100.
+#[test]
+fn asio_device_rate_follows_the_page_rate() {
+    run_asio_c_harness("rate", &format!("{C_ASIO_VOLUME_STUB}{C_ASIO_RATE_HARNESS}"));
+}
+
+const C_ASIO_RATE_HARNESS: &str = r#"
+#include "ss_asio.c"
+
+#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK(%s) failed\n", #cond); exit(1); } } while (0)
+
+uint64_t R[16];
+static uint8_t xmm[32];
+static uint32_t opened_rate;
+
+void *ss_xmm_native_ptr(void) { return xmm; }
+static void set_xmm1(double v) { memset(xmm, 0, sizeof xmm); memcpy(xmm + 16, &v, 8); }
+
+uint32_t ss_tp_sample_rate(void) { return 48000u; }
+void ss_audio_ring_open(uint32_t rate) { opened_rate = rate; }
+void ss_stop(const char *api, const char *why) { fprintf(stderr, "%s: %s\n", api, why); abort(); }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+
+int main(void)
+{
+    uint64_t obj = 0;
+    uint32_t hr = 1;
+    double rate = 0.0;
+    asio_drv *d;
+
+    CHECK(ss_asio_cocreate((uint64_t)(uintptr_t)CLSID_SIGNATURE_STUDIO_ASIO, 0, 0, (uint64_t)(uintptr_t)CLSID_SIGNATURE_STUDIO_ASIO, (uint64_t)(uintptr_t)&obj, &hr) == 1);
+    CHECK(hr == HR_S_OK && obj != 0);
+    d = (asio_drv *)(uintptr_t)obj;
+    CHECK(d->sample_rate == 48000.0);
+
+    R[1] = obj;
+    R[2] = (uint64_t)(uintptr_t)&rate;
+    m_get_sample_rate();
+    CHECK(R[0] == ASE_OK && rate == 48000.0);
+
+    set_xmm1(48000.0);
+    m_can_sample_rate();
+    CHECK(R[0] == ASE_OK);
+    set_xmm1(44100.0);
+    m_can_sample_rate();
+    CHECK(R[0] == (uint32_t)ASE_NotPresent);
+
+    set_xmm1(44100.0);
+    m_set_sample_rate();
+    CHECK(R[0] == (uint32_t)ASE_NotPresent && d->sample_rate == 48000.0 && opened_rate == 0);
+    set_xmm1(48000.0);
+    m_set_sample_rate();
+    CHECK(R[0] == ASE_OK && d->sample_rate == 48000.0 && opened_rate == 48000u);
+    opened_rate = 0;
+    set_xmm1(0.0);
+    m_set_sample_rate();
+    CHECK(R[0] == ASE_OK && opened_rate == 48000u);
+    return 0;
+}
+"#;
 
 const C_ASIO_SEED_HARNESS: &str = r#"
 #include "ss_asio.c"
@@ -5054,6 +5117,7 @@ const C_GDI_TEXT_HARNESS: &str = r#"
 uint64_t R[16];
 
 static int g_expect_stop;
+static int g_trace;
 static jmp_buf g_stop_jmp;
 static char g_stop_api[64];
 static char g_stop_why[512];
@@ -5088,7 +5152,7 @@ void ss_set_last_error(uint32_t code)
 
 int ss_win_api_trace_on(void)
 {
-    return 0;
+    return g_trace;
 }
 
 static const char *seed_dir;
@@ -5316,11 +5380,12 @@ static uint64_t g_stk[16];
 
 /* Drawing (argv[8] onwards, #1728): call (text, eto, dt, dtex), x, y (or cchText for dt), the rectangle l,t,r,b or -, the options or the format (hex or
  * decimal), the bitmap W,H, the background mode, the text colour and the background colour (hex). The bitmap is filled with 0x808080 first; the output is the
- * pixels of the bitmap, one ROW line per image row (COLORREF 0x00BBGGRR in hex), and the return value of the call. */
+ * pixels of the bitmap, one ROW line per image row (COLORREF 0x00BBGGRR in hex), and the return value of the call. argv[17], when "trace", turns the window-API
+ * trace on (ss_win_api_trace_on; its lines go to stderr). */
 static void run_draw(void)
 {
     static uint8_t lf[SS_GDI_LOGFONTW_SIZE];
-    static uint16_t str[256];
+    static uint16_t str[512];
     static int32_t rc[4];
     static ss_rsurf view;
     uint64_t dc, bmp, screen;
@@ -5337,7 +5402,7 @@ static void run_draw(void)
     lf[20] = (uint8_t)atoi(g_argv[5]);
     lf[23] = (uint8_t)atoi(g_argv[6]);
     for (size_t k = 0; g_argv[2][k] && k < 31; k++) lf[28 + 2 * k] = (uint8_t)g_argv[2][k];
-    n = parse_units(g_argv[7], str, 256);
+    n = parse_units(g_argv[7], str, 512);
     dc = make_dc();
     select_font(dc, lf);
     sscanf(g_argv[13], "%d,%d", &w, &h);
@@ -5420,6 +5485,7 @@ int main(int argc, char **argv)
 {
     g_argv = argv;
     g_expect_stop = 1;
+    g_trace = argc > 17 && strcmp(argv[17], "trace") == 0;
     if (setjmp(g_stop_jmp) == 0) {
         if (argc == 9 && strcmp(argv[8], "stream") == 0) {
             streamed_fonts = 1;
@@ -5672,6 +5738,11 @@ fn gdi_text_args(seed: &Path, face: &str, height: i64, weight: i64, italic: u8, 
 
 /// Runs the harness with the given arguments and SS_MONITOR_DPR (decision 0212) as given, or unset for None.
 fn run_harness(bin: &Path, args: &[String], dpr: Option<&str>) -> String {
+    run_harness_streams(bin, args, dpr).0
+}
+
+/// Runs the harness as run_harness, and returns its stdout and its stderr (the window-API trace goes to stderr).
+fn run_harness_streams(bin: &Path, args: &[String], dpr: Option<&str>) -> (String, String) {
     let mut cmd = Command::new(bin);
     cmd.args(args).env_remove("SS_MONITOR_DPR");
     if let Some(v) = dpr {
@@ -5684,7 +5755,10 @@ fn run_harness(bin: &Path, args: &[String], dpr: Option<&str>) -> String {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
-    String::from_utf8_lossy(&run.stdout).into_owned()
+    (
+        String::from_utf8_lossy(&run.stdout).into_owned(),
+        String::from_utf8_lossy(&run.stderr).into_owned(),
+    )
 }
 
 fn run_gdi_text(bin: &Path, seed: &Path, face: &str, height: i64, weight: i64, italic: u8, text: &[u16]) -> String {
@@ -5920,6 +5994,16 @@ fn run_gdi_draw(
     run_harness(bin, &args, None)
 }
 
+/// A TextOutW drawing call of Arial -16 with the window-API trace on or off (argv[17]): the stdout and the stderr.
+fn run_gdi_draw_streams(bin: &Path, seed: &Path, text: &[u16], draw: &[String], trace: bool) -> (String, String) {
+    let mut args = gdi_text_args(seed, "Arial", -16, 0, 0, text);
+    args.extend(draw.iter().cloned());
+    if trace {
+        args.push("trace".to_string());
+    }
+    run_harness_streams(bin, &args, None)
+}
+
 /// The pixels of the bitmap of a drawing call, as [R, G, B] (the ROW lines hold COLORREF values 0x00BBGGRR).
 struct Bitmap {
     w: usize,
@@ -6038,6 +6122,51 @@ fn gdi_text_textout_bold_draws_the_bold_face() {
         (10.0 + x0, base - y1, 10.0 + x1, base - y0),
         "I in bold at 64 px",
     );
+}
+
+/// The window-API trace (#2735): a TextOutW call writes one window-api: line with the API, the hdc, the logical point, the count and the UTF-16 units. The trace
+/// changes no drawing (the same stdout with it off), and with it off nothing is written.
+#[test]
+fn gdi_text_textout_window_api_trace_names_the_call_and_its_units() {
+    let (_cleanup, bin, seed) = compile_and_gdi_text_seed("trace");
+    let text: Vec<u16> = "Hi!".encode_utf16().collect();
+    let draw = draw_args("text", (10, 5), "-", 0, (60, 30), 2, (0x000000, 0xFFFFFF));
+    let (off_out, off_err) = run_gdi_draw_streams(&bin, &seed, &text, &draw, false);
+    let (on_out, on_err) = run_gdi_draw_streams(&bin, &seed, &text, &draw, true);
+    assert!(
+        !on_out.contains("STOP "),
+        "TextOutW stopped with the trace on:\n{on_out}"
+    );
+    assert_eq!(on_out, off_out, "the trace changes no drawing");
+    assert!(
+        !off_err.contains("window-api:"),
+        "the trace is off, so nothing is written:\n{off_err}"
+    );
+    let lines: Vec<&str> = on_err.lines().filter(|l| l.contains("TextOutW")).collect();
+    assert_eq!(lines.len(), 1, "one TextOutW call gives one line:\n{on_err}");
+    assert!(lines[0].starts_with("window-api: TextOutW hdc=0x"), "{}", lines[0]);
+    assert!(lines[0].ends_with(" x=10 y=5 c=3 units=0048 0069 0021"), "{}", lines[0]);
+}
+
+/// The window-API trace shows the first 256 UTF-16 units of a longer string, and marks the line as cut.
+#[test]
+fn gdi_text_window_api_trace_cuts_the_units_at_256() {
+    let (_cleanup, bin, seed) = compile_and_gdi_text_seed("trace_cut");
+    let text: Vec<u16> = vec![0x49; 300];
+    let draw = draw_args("text", (0, 5), "-", 0, (2000, 20), 2, (0x000000, 0xFFFFFF));
+    let (out, err) = run_gdi_draw_streams(&bin, &seed, &text, &draw, true);
+    assert!(!out.contains("STOP "), "TextOutW stopped:\n{out}");
+    let lines: Vec<&str> = err.lines().filter(|l| l.contains("TextOutW")).collect();
+    assert_eq!(lines.len(), 1, "one TextOutW call gives one line:\n{err}");
+    assert!(lines[0].contains(" c=300 units="), "{}", lines[0]);
+    let units = lines[0].split_once("units=").expect("the units field").1;
+    let shown: Vec<&str> = units
+        .split_whitespace()
+        .take_while(|t| t.len() == 4 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect();
+    assert_eq!(shown.len(), 256, "{}", lines[0]);
+    assert!(shown.iter().all(|t| *t == "0049"), "{}", lines[0]);
+    assert!(lines[0].ends_with("truncated (256 of 300 units)"), "{}", lines[0]);
 }
 
 #[test]
@@ -8671,12 +8800,12 @@ void ss_imp_TextOutW(void)
 }
 
 /* ---- the script of the waits ---- */
-enum { OP_KEY, OP_CLICK, OP_HWCLICK, OP_NESTED, OP_DISABLED, OP_TIMER, OP_DRAG, OP_HWDRAG, OP_TITLE };
+enum { OP_KEY, OP_CLICK, OP_HWCLICK, OP_NESTED, OP_DISABLED, OP_TIMER, OP_DRAG, OP_HWDRAG, OP_TITLE, OP_FRAME };
 typedef struct {
     int op;
     int outer;      /* the target: 0 the newest window of the table (the box whose loop waits), 1 the first box of the call */
     uint32_t v;     /* OP_KEY: the virtual key; OP_CLICK / OP_HWCLICK / OP_DRAG / OP_HWDRAG: the button index of the press (0xFFFF: a client point outside the buttons); OP_DISABLED: 1 = disabled */
-    uint32_t type;  /* OP_NESTED: uType; OP_DRAG / OP_HWDRAG: the button index of the release (0xFFFF: a client point outside the buttons) */
+    uint32_t type;  /* OP_NESTED: uType; OP_FRAME: the number of buttons; OP_DRAG / OP_HWDRAG: the button index of the release (0xFFFF: a client point outside the buttons) */
 } step;
 static step script[16];
 static unsigned nscript, cur;
@@ -8729,6 +8858,19 @@ static void button_centre(unsigned i, int *x, int *y)
     }
     fprintf(stderr, "FAIL: button %u not drawn (%u buttons)\n", i, n);
     exit(1);
+}
+
+/* OP_FRAME: the top edge of the focus frame of the i-th button (3 pixels inside it) is drawn in the last paint when on is set, and no other button has one */
+static void check_frame(unsigned i, int on)
+{
+    int x, y, found = 0;
+    unsigned k;
+
+    button_centre(i, &x, &y);
+    for (k = 0; k < nfrects; k++) {
+        if (frects[k].l == x - 39 && frects[k].t == y - 10 && frects[k].r == x + 39 && frects[k].b == y - 9) found = 1;
+    }
+    CHECK(found == on);
 }
 
 static void wait_step(void)
@@ -8804,6 +8946,12 @@ static void wait_step(void)
         CHECK(ss_input_host_mouse(SS_IN_BDOWN, v.ox + x, v.oy + y, SS_IN_BTN_L));
         CHECK(ss_input_host_mouse(SS_IN_MOVE, v.ox + x2, v.oy + y2, 0));
         CHECK(ss_input_host_mouse(SS_IN_BUP, v.ox + x2, v.oy + y2, SS_IN_BTN_L));
+        break;
+    }
+    case OP_FRAME: {
+        unsigned k;
+
+        for (k = 0; k < s->type; k++) check_frame(k, k == s->v);
         break;
     }
     case OP_NESTED: {
@@ -9016,6 +9164,41 @@ static void suite_drag(void)
     set_script(hw_drag_click, 2);
     CHECK(call_box(0, 3 | (2u << 8), "t", "c") == 7);
     CHECK(cur == 2);
+}
+
+/* Issue #2518: Tab moves the focus to the next button (the last one goes to the first) and Space answers the focused button. The focus starts on the default
+ * button, and the paint frames the focused button (OP_FRAME, checked after each Tab). Enter answers the default button and Escape its answer, whichever button has the focus. */
+static void suite_keys(void)
+{
+    uint32_t kind, def, t, n;
+
+    for (kind = 0; kind < 7; kind++) {
+        n = exp_n[kind];
+        for (def = 0; def < n; def++) {
+            for (t = 0; t <= n; t++) {
+                step sc[8];
+                uint32_t k, focus = (def + t) % n;
+
+                for (k = 0; k < t; k++) sc[k] = (step){ .op = OP_KEY, .v = 0x09 };
+                sc[t] = (step){ .op = OP_FRAME, .v = focus, .type = n };
+                sc[t + 1] = (step){ .op = OP_KEY, .v = 0x20 };
+                set_script(sc, t + 2);
+                CHECK(call_box(0, kind | (def << 8), "t", "c") == exp_ids[kind][focus]);
+                CHECK(cur == t + 2);
+            }
+        }
+    }
+    {
+        static const step tab_tab_enter[3] = { { .op = OP_KEY, .v = 0x09 }, { .op = OP_KEY, .v = 0x09 }, { .op = OP_KEY, .v = 0x0D } };
+        static const step tab_esc[2] = { { .op = OP_KEY, .v = 0x09 }, { .op = OP_KEY, .v = 0x1B } };
+
+        set_script(tab_tab_enter, 3);
+        CHECK(call_box(0, 2, "t", "c") == 3);    /* MB_ABORTRETRYIGNORE: Enter answers the default Abort (IDABORT), not the focused Ignore */
+        CHECK(cur == 3);
+        set_script(tab_esc, 2);
+        CHECK(call_box(0, 3, "t", "c") == 2);    /* MB_YESNOCANCEL: after a Tab the focus is on No (IDNO 7); Escape still answers IDCANCEL (2) */
+        CHECK(cur == 2);
+    }
 }
 
 static void suite_owner(void)
@@ -9286,6 +9469,7 @@ int main(int argc, char **argv)
     else if (strcmp(suite, "nested") == 0) suite_nested();
     else if (strcmp(suite, "ansi") == 0) suite_ansi();
     else if (strcmp(suite, "focus") == 0) suite_focus();
+    else if (strcmp(suite, "keys") == 0) suite_keys();
     else if (strcmp(suite, "ownerdead") == 0) suite_ownerdead();
     else if (strcmp(suite, "outerpaint") == 0) suite_outerpaint();
     else if (strcmp(suite, "dispatchpaint") == 0) suite_dispatchpaint();
@@ -9436,6 +9620,11 @@ fn msgbox_modal_notice_from_an_os_worker_thread_is_not_stopped_and_leaves_the_ow
 #[test]
 fn msgbox_modal_box_from_an_os_worker_thread_stops_by_name() {
     run_msgbox_suite("osstop");
+}
+
+#[test]
+fn msgbox_modal_tab_moves_the_focus_and_space_answers_the_focused_button() {
+    run_msgbox_suite("keys");
 }
 
 /// Issue #2060: d3d8.dll (virtual module N = 47, ss_modules.c) for the LoadLibraryW of Fruity LSD (#2045). The harness links the
@@ -9592,7 +9781,8 @@ fn d3d8_module_loads_and_has_no_export() {
 /// The VST3 glue of harness/two/wrp1_vst3.c (Issue #1834): the rows of the module table keyed by ImageBase. The C harness
 /// maps two PE images at fixed addresses (native: guest address = host address), the base 0x8000000 and a second
 /// base 0x9000000, both of which the suite declares, and checks that each module gets only its own TLS slot, TLS block, TLS callbacks,
-/// IAT pseudo-VAs, ordinal table and address range.
+/// IAT pseudo-VAs, ordinal table and address range. The TLS is ss_realmod.c's for every real module (Issue #2774), so the harness links
+/// ss_realmod.c too: the rows are loaded by ss_realmod_load and notified by ss_realmod_thread_notify.
 const C_WRP1_VST3_HARNESS: &str = r#"
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -9600,6 +9790,11 @@ const C_WRP1_VST3_HARNESS: &str = r#"
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+
+#include "ss_realmod.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_dispatch.h"
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -9612,19 +9807,40 @@ const C_WRP1_VST3_HARNESS: &str = r#"
 #define OTHER_BASE UINT64_C(0x9000000)
 #define UNREGISTERED_BASE UINT64_C(0xa000000)
 #define IMAGE_SIZE 0x4000u
+#define CB_RVA 0x1400u
+#define ENTRY_RVA 0x1500u
 
 typedef struct { const char *dll; int ordinal; uint64_t va; } wrp1_ord_row;
 
-/* the answers of the runtime that the glue needs (the test links harness/two/wrp1_vst3.c alone) */
+/* the answers of the runtime that the glue needs (the test links harness/two/wrp1_vst3.c and runtime/ss_realmod.c) */
 uint64_t R[16];
-uint8_t ss_teb[4096];
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+/* the TLS slots of the first thread (ss_tls_values) and of the thread that cur_slots names; TlsAlloc starts at 1, index 0 is the .exe's slot (ss_imports.c) */
 uint64_t ss_tls_values[64];
 static uint64_t thread_slots[64];
-static uint64_t next_tls_index;
+static uint64_t *cur_slots = ss_tls_values;
+static uint64_t next_tls_index = 1;
 void ss_imp_TlsAlloc(void) { R[0] = next_tls_index++; }
-uint64_t *ss_thread_tls_values(void) { return thread_slots; }
+uint64_t *ss_thread_tls_values(void) { return cur_slots; }
 unsigned ss_thread_current(void) { return 0; }
 void __real_ss_imp_FormatMessageW(void) { R[0] = 0; }
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+void ss_set_last_error(uint32_t code) { (void)code; }
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
+int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api, why);
+    exit(1);
+}
 
 const struct { const char *dll; const char *name; uint64_t va; void (*fn)(void); } ss_resp_table[] = { { "kernel32.dll", "Foo", 0x7000, 0 } };
 const uint64_t ss_resp_count = 1;
@@ -9633,21 +9849,20 @@ const uint64_t ss_resp_count = 1;
 const wrp1_ord_row wrp1_ord_table[] = { { "kernel32.dll", 7, 0x6007 }, { "comctl.dll", 3, 0x6103 } };
 const unsigned wrp1_ord_count = 2;
 
-static struct { uint64_t va, rcx, rdx; } calls[32];
-static int ncalls;
-uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
-{
-    (void)r8; (void)r9;
-    CHECK(ncalls < 32);
-    calls[ncalls].va = va; calls[ncalls].rcx = rcx; calls[ncalls].rdx = rdx;
-    ncalls++;
-    return 0;
-}
+/* the real module table: the row of each VST3 module is a real module of the table (ss_realmod.c); the many suite maps the first seven */
+const ss_realmod_entry ss_realmod_table[] = {
+    { "serum.vst3", SERUM_BASE },
+    { "other.vst3", OTHER_BASE },
+    { "other1.vst3", OTHER_BASE + UINT64_C(0x100000) },
+    { "other2.vst3", OTHER_BASE + UINT64_C(0x200000) },
+    { "other3.vst3", OTHER_BASE + UINT64_C(0x300000) },
+    { "other4.vst3", OTHER_BASE + UINT64_C(0x400000) },
+    { "other5.vst3", OTHER_BASE + UINT64_C(0x500000) },
+};
+const uint64_t ss_realmod_count = 7;
 
 void wrp1_vst3_declare(uint64_t base, const wrp1_ord_row *ord, const unsigned *nord);
 void wrp1_after_image_load(uint64_t base, uint64_t size);
-void ss_realmod_pre_attach(uint64_t base, int idx);
-void ss_realmod_pre_thread(uint32_t reason);
 int wrp1_vst3_range(uint64_t a, uint64_t *base, uint64_t *size);
 int wrp1_vst3_virtualprotect(void);
 
@@ -9655,20 +9870,37 @@ static void put(uint8_t *p, uint64_t v, unsigned n) { memcpy(p, &v, n); }
 static uint64_t rd(uint64_t a) { uint64_t v; memcpy(&v, (const void *)(uintptr_t)a, 8); return v; }
 static uint32_t rd32(uint64_t a) { uint32_t v; memcpy(&v, (const void *)(uintptr_t)a, 4); return v; }
 
-/* A PE32+ image mapped at base. One code section at RVA 0x1000 holds the import directory (KERNEL32.dll: "Foo" by name and
+static struct { uint64_t va, rcx, rdx; } calls[64];
+static unsigned ncalls;
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)r8; (void)r9;
+    CHECK(ncalls < 64);
+    calls[ncalls].va = va; calls[ncalls].rcx = rcx; calls[ncalls].rdx = rdx;
+    ncalls++;
+    if (rdx == 1) CHECK(ss_tls_values[rd32(rcx + 0x1240)] != 0);   /* at DLL_PROCESS_ATTACH the slot of AddressOfIndex holds the block (Issue #2774) */
+    return 1;
+}
+
+/* A PE32+ DLL image mapped at base. One code section at RVA 0x1000 holds the import directory (KERNEL32.dll: "Foo" by name and
  * ordinal 7; COMCTL.dll: ordinal 3), and the TLS directory: a 16-byte template filled with fill, the index slot at 0x1240 and
- * one callback at cb_va. */
+ * one callback at cb_va. Its DllMain is at ENTRY_RVA. */
 static void build_image(uint64_t base, uint8_t fill, uint64_t cb_va)
 {
     void *p = mmap((void *)(uintptr_t)base, IMAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     uint8_t *m = (uint8_t *)(uintptr_t)base;
     uint32_t lfa = 0x80, dd = 0x80 + 24 + 112, sec = 0x80 + 24 + 0xf0;
     if (p != (void *)(uintptr_t)base) { fprintf(stderr, "mmap at %#llx failed\n", (unsigned long long)base); exit(1); }
+    put(m, 0x5a4d, 2);
     memcpy(m + 0x3c, &lfa, 4);
     memcpy(m + lfa, "PE\0\0", 4);
     put(m + lfa + 6, 1, 2);
     put(m + lfa + 20, 0xf0, 2);
+    put(m + lfa + 22, 0x2000, 2);   /* IMAGE_FILE_DLL: a real module that is not a program */
     put(m + lfa + 24, 0x20b, 2);
+    put(m + lfa + 24 + 16, ENTRY_RVA, 4);
+    put(m + lfa + 24 + 56, IMAGE_SIZE, 4);
+    put(m + lfa + 24 + 108, 16, 4);
     put(m + dd + 8, 0x1000, 4); put(m + dd + 12, 0x3c, 4);
     put(m + dd + 72, 0x1200, 4); put(m + dd + 76, 0x28, 4);
     memcpy(m + sec, ".text\0\0\0", 8);
@@ -9691,20 +9923,37 @@ static void build_image(uint64_t base, uint8_t fill, uint64_t cb_va)
     put(m + 0x1250, cb_va, 8);
 }
 
+/* the calls from call i on: the TLS callback of a row (CB_RVA) and its DllMain (ENTRY_RVA) with reason, the callback first */
+static void expect_call(unsigned i, uint64_t base, uint64_t rva, uint64_t reason)
+{
+    CHECK(i < ncalls);
+    CHECK(calls[i].va == base + rva && calls[i].rcx == base && calls[i].rdx == reason);
+}
+
+/* n rows from call at, each one's callback and DllMain; reversed = the rows in the reverse order (the thread detach) */
+static void expect_rows(unsigned at, const uint64_t *rows, unsigned n, uint64_t reason, int reversed)
+{
+    for (unsigned i = 0; i < n; i++) {
+        uint64_t base = rows[reversed ? n - 1 - i : i];
+        expect_call(at + 2 * i, base, CB_RVA, reason);
+        expect_call(at + 2 * i + 1, base, ENTRY_RVA, reason);
+    }
+}
+
 static void suite_glue(void)
 {
     static const wrp1_ord_row ord2[] = { { "comctl.dll", 3, 0x6203 } };
     static const unsigned nord2 = 1;
+    const uint64_t rows[] = { SERUM_BASE, OTHER_BASE };
     uint64_t idx1, idx2;
 
     wrp1_after_image_load(UNREGISTERED_BASE, IMAGE_SIZE);
-    ss_realmod_pre_attach(UNREGISTERED_BASE, 2);
     CHECK(ncalls == 0);
 
     wrp1_vst3_declare(SERUM_BASE, wrp1_ord_table, &wrp1_ord_count);
     wrp1_vst3_declare(OTHER_BASE, ord2, &nord2);
-    build_image(SERUM_BASE, 0x11, SERUM_BASE + 0x1400);
-    build_image(OTHER_BASE, 0x22, OTHER_BASE + 0x1400);
+    build_image(SERUM_BASE, 0x11, SERUM_BASE + CB_RVA);
+    build_image(OTHER_BASE, 0x22, OTHER_BASE + CB_RVA);
     wrp1_after_image_load(SERUM_BASE, IMAGE_SIZE);
     wrp1_after_image_load(OTHER_BASE, IMAGE_SIZE);
 
@@ -9715,32 +9964,29 @@ static void suite_glue(void)
     CHECK(rd(OTHER_BASE + 0x1148) == UINT64_C(0x8000000000000007));
     CHECK(rd(OTHER_BASE + 0x1160) == 0x6203);
 
+    CHECK(ss_realmod_load("LoadLibraryW", 0) == SERUM_BASE);
+    CHECK(ss_realmod_load("LoadLibraryW", 1) == OTHER_BASE);
+
     idx1 = rd32(SERUM_BASE + 0x1240);
     idx2 = rd32(OTHER_BASE + 0x1240);
     CHECK(idx1 != idx2);
     CHECK(ss_tls_values[idx1] != 0 && ss_tls_values[idx2] != 0 && ss_tls_values[idx1] != ss_tls_values[idx2]);
     CHECK(((const uint8_t *)(uintptr_t)ss_tls_values[idx1])[15] == 0x11);
     CHECK(((const uint8_t *)(uintptr_t)ss_tls_values[idx2])[15] == 0x22);
+    CHECK(ncalls == 4);
+    expect_rows(0, rows, 2, 1, 0);
 
-    ss_realmod_pre_attach(SERUM_BASE, 0);
-    ss_realmod_pre_attach(OTHER_BASE, 1);
-    ss_realmod_pre_attach(UNREGISTERED_BASE, 2);
-    CHECK(ncalls == 2);
-    CHECK(calls[0].va == SERUM_BASE + 0x1400 && calls[0].rcx == SERUM_BASE && calls[0].rdx == 1);
-    CHECK(calls[1].va == OTHER_BASE + 0x1400 && calls[1].rcx == OTHER_BASE && calls[1].rdx == 1);
-
-    ss_realmod_pre_thread(2);
+    cur_slots = thread_slots;
+    ss_realmod_thread_notify(2);
     CHECK(thread_slots[idx1] != 0 && thread_slots[idx2] != 0 && thread_slots[idx1] != thread_slots[idx2]);
     CHECK(((const uint8_t *)(uintptr_t)thread_slots[idx1])[15] == 0x11);
     CHECK(((const uint8_t *)(uintptr_t)thread_slots[idx2])[15] == 0x22);
-    CHECK(ncalls == 4);
-    CHECK(calls[2].va == SERUM_BASE + 0x1400 && calls[2].rcx == SERUM_BASE && calls[2].rdx == 2);
-    CHECK(calls[3].va == OTHER_BASE + 0x1400 && calls[3].rcx == OTHER_BASE && calls[3].rdx == 2);
+    CHECK(ncalls == 8);
+    expect_rows(4, rows, 2, 2, 0);
 
-    ss_realmod_pre_thread(3);
-    CHECK(ncalls == 6);
-    CHECK(calls[4].va == SERUM_BASE + 0x1400 && calls[4].rcx == SERUM_BASE && calls[4].rdx == 3);
-    CHECK(calls[5].va == OTHER_BASE + 0x1400 && calls[5].rcx == OTHER_BASE && calls[5].rdx == 3);
+    ss_realmod_thread_notify(3);
+    CHECK(ncalls == 12);
+    expect_rows(8, rows, 2, 3, 1);
 }
 
 static void suite_range(void)
@@ -9779,19 +10025,21 @@ static void suite_many(void)
     enum { N = 6 };
     static wrp1_ord_row ords[N][1];
     static const unsigned nord = 1;
-    uint64_t base[N], idx[N], b = 0, s = 0;
+    uint64_t base[N], rows[N + 1], idx[N], b = 0, s = 0;
     uint32_t old = 0;
 
+    rows[0] = SERUM_BASE;
     wrp1_vst3_declare(SERUM_BASE, wrp1_ord_table, &wrp1_ord_count);
     for (uint64_t k = 0; k < N; k++) {
         base[k] = OTHER_BASE + k * UINT64_C(0x100000);
+        rows[k + 1] = base[k];
         ords[k][0].dll = "comctl.dll";
         ords[k][0].ordinal = 3;
         ords[k][0].va = 0x6300 + k * 0x100;
         wrp1_vst3_declare(base[k], ords[k], &nord);
     }
-    build_image(SERUM_BASE, 0x11, SERUM_BASE + 0x1400);
-    for (uint64_t k = 0; k < N; k++) build_image(base[k], (uint8_t)(0x30 + k), base[k] + 0x1400);
+    build_image(SERUM_BASE, 0x11, SERUM_BASE + CB_RVA);
+    for (uint64_t k = 0; k < N; k++) build_image(base[k], (uint8_t)(0x30 + k), base[k] + CB_RVA);
     wrp1_after_image_load(SERUM_BASE, IMAGE_SIZE);
     for (uint64_t k = 0; k < N; k++) wrp1_after_image_load(base[k], IMAGE_SIZE);
 
@@ -9800,34 +10048,31 @@ static void suite_many(void)
         CHECK(rd(base[k] + 0x1140) == 0x7000);
         CHECK(rd(base[k] + 0x1148) == UINT64_C(0x8000000000000007));
         CHECK(rd(base[k] + 0x1160) == 0x6300 + k * 0x100);
-        idx[k] = rd32(base[k] + 0x1240);
-        CHECK(ss_tls_values[idx[k]] != 0);
-        CHECK(((const uint8_t *)(uintptr_t)ss_tls_values[idx[k]])[15] == 0x30 + k);
         CHECK(wrp1_vst3_range(base[k] + IMAGE_SIZE - 1, &b, &s) == 1 && b == base[k] && s == IMAGE_SIZE);
     }
     CHECK(wrp1_vst3_range(base[N - 1] + IMAGE_SIZE, &b, &s) == 0);
 
-    ss_realmod_pre_attach(SERUM_BASE, 0);
-    for (uint64_t k = 0; k < N; k++) ss_realmod_pre_attach(base[k], (int)k + 1);
-    CHECK(ncalls == N + 1);
-    CHECK(calls[0].va == SERUM_BASE + 0x1400 && calls[0].rcx == SERUM_BASE && calls[0].rdx == 1);
-    for (uint64_t k = 0; k < N; k++)
-        CHECK(calls[k + 1].va == base[k] + 0x1400 && calls[k + 1].rcx == base[k] && calls[k + 1].rdx == 1);
-
-    ss_realmod_pre_thread(2);
+    for (unsigned k = 0; k <= N; k++) CHECK(ss_realmod_load("LoadLibraryW", (int)k) == rows[k]);
+    for (uint64_t k = 0; k < N; k++) {
+        idx[k] = rd32(base[k] + 0x1240);
+        CHECK(ss_tls_values[idx[k]] != 0);
+        CHECK(((const uint8_t *)(uintptr_t)ss_tls_values[idx[k]])[15] == 0x30 + k);
+    }
     CHECK(ncalls == 2 * (N + 1));
-    CHECK(calls[N + 1].va == SERUM_BASE + 0x1400 && calls[N + 1].rcx == SERUM_BASE && calls[N + 1].rdx == 2);
+    expect_rows(0, rows, N + 1, 1, 0);
+
+    cur_slots = thread_slots;
+    ss_realmod_thread_notify(2);
+    CHECK(ncalls == 4 * (N + 1));
     for (uint64_t k = 0; k < N; k++) {
         CHECK(thread_slots[idx[k]] != 0);
         CHECK(((const uint8_t *)(uintptr_t)thread_slots[idx[k]])[15] == 0x30 + k);
-        CHECK(calls[N + 2 + k].va == base[k] + 0x1400 && calls[N + 2 + k].rcx == base[k] && calls[N + 2 + k].rdx == 2);
     }
+    expect_rows(2 * (N + 1), rows, N + 1, 2, 0);
 
-    ss_realmod_pre_thread(3);
-    CHECK(ncalls == 3 * (N + 1));
-    CHECK(calls[2 * (N + 1)].va == SERUM_BASE + 0x1400 && calls[2 * (N + 1)].rdx == 3);
-    for (uint64_t k = 0; k < N; k++)
-        CHECK(calls[2 * (N + 1) + 1 + k].va == base[k] + 0x1400 && calls[2 * (N + 1) + 1 + k].rdx == 3);
+    ss_realmod_thread_notify(3);
+    CHECK(ncalls == 6 * (N + 1));
+    expect_rows(4 * (N + 1), rows, N + 1, 3, 1);
 
     R[1] = base[N - 1] + 0x1000; R[2] = 0x100; R[8] = 0x40; R[9] = (uint64_t)(uintptr_t)&old;
     CHECK(wrp1_vst3_virtualprotect() == 1);
@@ -9859,10 +10104,11 @@ fn run_wrp1_vst3_suite(suite: &str) {
 
     fs::write(&c_path, C_WRP1_VST3_HARNESS).expect("write C VST3 glue harness");
 
+    /* -O0 as the real-module harnesses: at -O2 the weak default ss_realmod_count (0, runtime/ss_realmod.c) is folded in that unit, and the table of this harness is not seen */
     let compile = Command::new("cc")
         .args([
             "-std=gnu11",
-            "-O2",
+            "-O0",
             "-Wall",
             "-Wextra",
             "-Werror",
@@ -9873,6 +10119,7 @@ fn run_wrp1_vst3_suite(suite: &str) {
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .arg(harness_dir.join("wrp1_vst3.c"))
+        .arg(runtime_dir.join("ss_realmod.c"))
         .arg("-o")
         .arg(&bin_path)
         .output()
@@ -10880,7 +11127,7 @@ fn plugin_dispatch_isolates_an_indirect_call_to_zero_inside_a_plugin_entered_by_
 }
 
 /// PIN-04 (Issue #2515): a load inside a plugin call whose TLS callback stops. The first plugin's DllMain loads a second module (a nested LoadLibraryW), and the
-/// second module's TLS callback (ss_realmod_pre_attach) stops. The stop ends that attach only: the nested load answers NULL with ERROR_DLL_INIT_FAILED, DllMain of
+/// second module's TLS callback (its TLS directory, ss_realmod.c dll_tls_callbacks) stops. The stop ends that attach only: the nested load answers NULL with ERROR_DLL_INIT_FAILED, DllMain of
 /// the second module is not called, the second module is not left loading, and the first plugin's DllMain returns normally. A later load attaches the module.
 const C_PLUGIN_NESTED_LOAD_HARNESS: &str = r#"
 #define _GNU_SOURCE
@@ -10920,6 +11167,10 @@ const uint64_t ss_dispatch_count = 0;
 const ss_realmod_entry ss_realmod_table[] = { { "outer_plugin.dll", OUTER_BASE }, { "inner_plugin.dll", INNER_BASE } };
 const uint64_t ss_realmod_count = 2;
 
+uint64_t ss_tls_values[64];
+static uint64_t next_tls_index;
+void ss_imp_TlsAlloc(void) { R[0] = next_tls_index++; }
+
 static uint32_t last_error;
 static int inner_tls_faults = 1, outer_guard_seen, inner_tls_calls, inner_dllmain_calls;
 static uint64_t nested_result = 1;
@@ -10950,7 +11201,7 @@ uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uin
     }
     if (va == INNER_TLS_VA) {
         inner_tls_calls++;
-        if (inner_tls_faults) ss_stop("ss_realmod_pre_attach", "the TLS callback of the inner plugin stops");
+        if (inner_tls_faults) ss_stop("dll_tls_callbacks", "the TLS callback of the inner plugin stops");
         return 0;
     }
     if (va == INNER_DLLMAIN_VA) {
@@ -10959,12 +11210,6 @@ uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uin
     }
     fprintf(stderr, "UNEXPECTED ss_call_guest(%#llx)\n", (unsigned long long)va);
     abort();
-}
-
-void ss_realmod_pre_attach(uint64_t base, int idx)
-{
-    (void)idx;
-    if (base == INNER_BASE) (void)ss_call_guest(INNER_TLS_VA, base, 1, 0, 0);
 }
 
 static void put(uint8_t *b, size_t at, unsigned n, uint64_t v)
@@ -10988,6 +11233,16 @@ static void map_dll(uint64_t base, uint64_t entry_rva)
     memcpy(img + 0x80 + 24 + 240, ".text\0\0\0", 8);
     put(img, 0x80 + 24 + 240 + 8, 4, 0x1000);
     put(img, 0x80 + 24 + 240 + 36, 4, 0x60000020);
+    if (base == INNER_BASE) {   /* the TLS directory (data directory 9): an empty template and one callback, AddressOfIndex at +0x830 */
+        put(img, 0x80 + 24 + 108, 4, 16);
+        put(img, 0x80 + 24 + 184, 4, 0x800);
+        put(img, 0x80 + 24 + 188, 4, 0x28);
+        put(img, 0x800, 8, base + 0x900);
+        put(img, 0x808, 8, base + 0x900);
+        put(img, 0x810, 8, base + 0x830);
+        put(img, 0x818, 8, base + 0x840);
+        put(img, 0x840, 8, INNER_TLS_VA);
+    }
 }
 
 int main(void)
@@ -11021,6 +11276,489 @@ fn plugin_nested_load_whose_tls_callback_stops_is_a_failed_attach_and_a_later_lo
         &["ss_realmod.c"],
         "-O0",
         &["-Wl,--unresolved-symbols=ignore-all"],
+    );
+}
+
+/// Issue #2774: the implicit TLS of a real module that is not a VST3 row (ss_realmod.c, dll_tls_setup). Three modules of the table: two DLLs with a TLS directory (a
+/// 16-byte template with a fill, a 0x20-byte zero fill, one callback) and one DLL without one. No wrp1 unit is linked, so no module is declared. The "load" suite
+/// checks, at the DllMain(DLL_PROCESS_ATTACH) of each module, that the slot of ss_tls_values holds the template and the zero fill, that AddressOfIndex holds the index
+/// TlsAlloc gave the module, and that the TLS callback runs before DllMain. The "thread" suite checks the blocks of a thread that starts after the loads (each module's
+/// block, made at the notification), and the order of the callbacks and DllMain notifications: attach in table order, detach in reverse.
+const C_REALMOD_DLL_TLS_HARNESS: &str = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include "ss_runtime.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_dispatch.h"
+#include "ss_callback.h"
+#include "ss_realmod.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define A_BASE UINT64_C(0x8000000)
+#define B_BASE UINT64_C(0x9000000)
+#define P_BASE UINT64_C(0xa000000)
+#define IMAGE_SIZE 0x2000u
+#define DLLMAIN_OFF 0x100u
+#define CB_OFF 0x400u
+#define TPL_OFF 0x900u
+#define TLS_RAW 16u
+#define TLS_ZERO 0x20u
+#define TLS_DIR_OFF 0x920u
+#define IDX_OFF 0x960u
+#define CBS_OFF 0x980u
+
+uint64_t R[16];
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+
+const ss_realmod_entry ss_realmod_table[] = { { "tls_a.dll", A_BASE }, { "tls_b.dll", B_BASE }, { "plain.dll", P_BASE } };
+const uint64_t ss_realmod_count = 3;
+
+/* the TLS slots: the first thread's table (ss_tls_values) and the running thread's table (ss_thread_tls_values) */
+uint64_t ss_tls_values[64];
+static uint64_t next_tls_index, last_alloc;
+static uint64_t thread_a[64], thread_b[64];
+static uint64_t *cur_slots;
+void ss_imp_TlsAlloc(void) { last_alloc = next_tls_index++; R[0] = last_alloc; }
+uint64_t *ss_thread_tls_values(void) { return cur_slots; }
+
+static struct { uint64_t va; uint64_t reason; } ev[64];
+static int nev;
+
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+void ss_set_last_error(uint32_t code) { (void)code; }
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
+int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api, why);
+    exit(1);
+}
+
+static void put(uint8_t *b, size_t at, unsigned n, uint64_t v)
+{
+    memcpy(b + at, &v, n);
+}
+
+static uint32_t rd32(uint64_t a)
+{
+    uint32_t v;
+    memcpy(&v, (const void *)(uintptr_t)a, 4);
+    return v;
+}
+
+/* a DLL at base: its DllMain at DLLMAIN_OFF; with tls, a TLS directory whose template is fill (TLS_RAW bytes), one callback at CB_OFF, the index slot at IDX_OFF */
+static void map_module(uint64_t base, uint8_t fill, int tls)
+{
+    uint8_t *img = mmap((void *)(uintptr_t)base, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    CHECK(img == (void *)(uintptr_t)base);
+    put(img, 0, 2, 0x5a4d);
+    put(img, 0x3c, 4, 0x80);
+    memcpy(img + 0x80, "PE\0\0", 4);
+    put(img, 0x80 + 22, 2, 0x2000);
+    put(img, 0x80 + 24, 2, 0x20b);
+    put(img, 0x80 + 24 + 16, 4, DLLMAIN_OFF);
+    put(img, 0x80 + 24 + 56, 4, IMAGE_SIZE);
+    put(img, 0x80 + 6, 2, 1);
+    put(img, 0x80 + 20, 2, 240);
+    memcpy(img + 0x80 + 24 + 240, ".text\0\0\0", 8);
+    put(img, 0x80 + 24 + 240 + 8, 4, 0x1000);
+    put(img, 0x80 + 24 + 240 + 36, 4, 0x60000020);
+    if (tls) {
+        put(img, 0x80 + 24 + 108, 4, 16);
+        put(img, 0x80 + 24 + 184, 4, TLS_DIR_OFF);
+        put(img, 0x80 + 24 + 188, 4, 0x28);
+        put(img, TLS_DIR_OFF, 8, base + TPL_OFF);
+        put(img, TLS_DIR_OFF + 8, 8, base + TPL_OFF + TLS_RAW);
+        put(img, TLS_DIR_OFF + 16, 8, base + IDX_OFF);
+        put(img, TLS_DIR_OFF + 24, 8, base + CBS_OFF);
+        put(img, TLS_DIR_OFF + 32, 4, TLS_ZERO);
+        memset(img + TPL_OFF, fill, TLS_RAW);
+        put(img, CBS_OFF, 8, base + CB_OFF);
+    }
+}
+
+/* the block of the module at base in table tbl holds the template (its first and last byte) and the zero fill, and the slot of AddressOfIndex names it */
+static void check_block(uint64_t base, const uint64_t *tbl, uint8_t fill, uint32_t idx)
+{
+    const uint8_t *blk;
+
+    CHECK(idx < next_tls_index && tbl[idx] != 0);
+    blk = (const uint8_t *)(uintptr_t)tbl[idx];
+    CHECK(blk[0] == fill && blk[TLS_RAW - 1] == fill);
+    CHECK(blk[TLS_RAW] == 0 && blk[TLS_RAW + TLS_ZERO - 1] == 0);
+    (void)base;
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    uint64_t base = va >= A_BASE && va < A_BASE + 0x10000 ? A_BASE : va >= B_BASE && va < B_BASE + 0x10000 ? B_BASE : P_BASE;
+
+    (void)r8; (void)r9;
+    CHECK(nev < 64);
+    ev[nev].va = va;
+    ev[nev].reason = rdx;
+    nev++;
+    CHECK(rcx == base);
+    if (va == base + DLLMAIN_OFF || va == base + CB_OFF) {
+        uint8_t fill = base == A_BASE ? 0x11 : 0x22;
+        if (base != P_BASE && rdx == 1) {   /* attach: before the callback and before DllMain, the first thread's slot holds the block */
+            uint32_t idx = rd32(base + IDX_OFF);
+            CHECK(idx == last_alloc);
+            check_block(base, ss_tls_values, fill, idx);
+        }
+    }
+    return 1;
+}
+
+static void expect(int i, uint64_t va, uint64_t reason)
+{
+    CHECK(i < nev);
+    CHECK(ev[i].va == va && ev[i].reason == reason);
+}
+
+static void load_all(void)
+{
+    CHECK(ss_realmod_load("LoadLibraryW", 0) == A_BASE);
+    CHECK(ss_realmod_load("LoadLibraryW", 1) == B_BASE);
+    CHECK(ss_realmod_load("LoadLibraryW", 2) == P_BASE);
+    CHECK(ss_realmod_loaded(0) == 1 && ss_realmod_loaded(1) == 1 && ss_realmod_loaded(2) == 1);
+}
+
+static void suite_load(void)
+{
+    uint32_t ia, ib;
+
+    map_module(A_BASE, 0x11, 1);
+    map_module(B_BASE, 0x22, 1);
+    map_module(P_BASE, 0x33, 0);
+    cur_slots = thread_a;
+    load_all();
+
+    CHECK(nev == 5);
+    expect(0, A_BASE + CB_OFF, 1);
+    expect(1, A_BASE + DLLMAIN_OFF, 1);
+    expect(2, B_BASE + CB_OFF, 1);
+    expect(3, B_BASE + DLLMAIN_OFF, 1);
+    expect(4, P_BASE + DLLMAIN_OFF, 1);
+
+    ia = rd32(A_BASE + IDX_OFF);
+    ib = rd32(B_BASE + IDX_OFF);
+    CHECK(ia != ib);
+    check_block(A_BASE, ss_tls_values, 0x11, ia);
+    check_block(B_BASE, ss_tls_values, 0x22, ib);
+    check_block(A_BASE, thread_a, 0x11, ia);
+    check_block(B_BASE, thread_a, 0x22, ib);
+    CHECK(thread_a[ia] != ss_tls_values[ia] && thread_a[ib] != ss_tls_values[ib]);
+    CHECK(rd32(P_BASE + IDX_OFF) == 0);
+}
+
+static void suite_thread(void)
+{
+    uint32_t ia, ib;
+
+    map_module(A_BASE, 0x11, 1);
+    map_module(B_BASE, 0x22, 1);
+    map_module(P_BASE, 0x33, 0);
+    cur_slots = thread_a;
+    load_all();
+    ia = rd32(A_BASE + IDX_OFF);
+    ib = rd32(B_BASE + IDX_OFF);
+
+    nev = 0;
+    cur_slots = thread_b;
+    ss_realmod_thread_notify(2);
+    check_block(A_BASE, thread_b, 0x11, ia);
+    check_block(B_BASE, thread_b, 0x22, ib);
+    CHECK(thread_b[ia] != ss_tls_values[ia] && thread_b[ib] != ss_tls_values[ib]);
+    CHECK(nev == 5);
+    expect(0, A_BASE + CB_OFF, 2);
+    expect(1, A_BASE + DLLMAIN_OFF, 2);
+    expect(2, B_BASE + CB_OFF, 2);
+    expect(3, B_BASE + DLLMAIN_OFF, 2);
+    expect(4, P_BASE + DLLMAIN_OFF, 2);
+
+    nev = 0;
+    ss_realmod_thread_notify(3);
+    CHECK(nev == 5);
+    expect(0, P_BASE + DLLMAIN_OFF, 3);
+    expect(1, B_BASE + CB_OFF, 3);
+    expect(2, B_BASE + DLLMAIN_OFF, 3);
+    expect(3, A_BASE + CB_OFF, 3);
+    expect(4, A_BASE + DLLMAIN_OFF, 3);
+}
+
+int main(int argc, char **argv)
+{
+    const char *suite = argc > 1 ? argv[1] : "";
+
+    if (strcmp(suite, "load") == 0) suite_load();
+    else if (strcmp(suite, "thread") == 0) suite_thread();
+    else {
+        fprintf(stderr, "unknown suite `%s`\n", suite);
+        return 2;
+    }
+    return 0;
+}
+"#;
+
+/// Issue #2774: the TLS of a real module that is not a VST3 row is set up when it loads and is seen by its DllMain (see C_REALMOD_DLL_TLS_HARNESS).
+#[test]
+fn real_module_tls_is_set_up_at_load_for_a_module_that_is_not_a_vst3_row() {
+    run_linked_c_harness_full(
+        "realmod_dll_tls_load",
+        C_REALMOD_DLL_TLS_HARNESS,
+        &["ss_realmod.c"],
+        "-O0",
+        &[],
+        &["-Wl,--unresolved-symbols=ignore-all"],
+        &["load"],
+    );
+}
+
+/// Issue #2774: a thread that starts after the loads gets each TLS module's block, and the TLS callbacks run with each DllMain notification (attach in table order, detach in reverse).
+#[test]
+fn real_module_tls_blocks_and_callbacks_follow_thread_start_and_end() {
+    run_linked_c_harness_full(
+        "realmod_dll_tls_thread",
+        C_REALMOD_DLL_TLS_HARNESS,
+        &["ss_realmod.c"],
+        "-O0",
+        &[],
+        &["-Wl,--unresolved-symbols=ignore-all"],
+        &["thread"],
+    );
+}
+
+/// Issue #2774 (review): the TLS slots of the real modules come from the runtime's own TlsAlloc (ss_imports.c), which keeps index 0 for the .exe program's
+/// implicit slot (program_tls_attach writes tbl[0]). Three DLLs with a TLS directory are loaded through the link (ss_realmod.c dll_tls_setup) with the real allocator.
+/// The "index" suite checks that the first TlsAlloc answers 1, that no DLL gets index 0, that tbl[0] holds no DLL block after the loads and after a thread starts,
+/// and that the block of each DLL is in the slot its AddressOfIndex names at DllMain(DLL_PROCESS_ATTACH).
+const C_REALMOD_TLS_INDEX_HARNESS: &str = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include "ss_runtime.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_dispatch.h"
+#include "ss_callback.h"
+#include "ss_imports.h"
+#include "ss_realmod.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define A_BASE UINT64_C(0x8000000)
+#define B_BASE UINT64_C(0x9000000)
+#define C_BASE UINT64_C(0xa000000)
+#define IMAGE_SIZE 0x2000u
+#define DLLMAIN_OFF 0x100u
+#define CB_OFF 0x400u
+#define TPL_OFF 0x900u
+#define TLS_RAW 16u
+#define TLS_ZERO 0x20u
+#define TLS_DIR_OFF 0x920u
+#define IDX_OFF 0x960u
+#define CBS_OFF 0x980u
+#define TLS_MAX 1088u
+
+uint64_t R[16];
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+
+const ss_realmod_entry ss_realmod_table[] = { { "tls_a.dll", A_BASE }, { "tls_b.dll", B_BASE }, { "tls_c.dll", C_BASE } };
+const uint64_t ss_realmod_count = 3;
+
+static uint64_t thread_b[TLS_MAX];
+static uint64_t *cur_slots;
+uint64_t *ss_thread_tls_values(void) { return cur_slots; }
+
+static struct { uint64_t va; uint64_t reason; } ev[64];
+static int nev;
+
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
+int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api, why);
+    exit(1);
+}
+
+static uint64_t fill_of(uint64_t base)
+{
+    return base == A_BASE ? 0x11 : base == B_BASE ? 0x22 : 0x33;
+}
+
+static void put(uint8_t *b, size_t at, unsigned n, uint64_t v)
+{
+    memcpy(b + at, &v, n);
+}
+
+static uint32_t rd32(uint64_t a)
+{
+    uint32_t v;
+    memcpy(&v, (const void *)(uintptr_t)a, 4);
+    return v;
+}
+
+/* a DLL with a TLS directory at base: the template is filled with fill (TLS_RAW bytes), one callback, the index slot at IDX_OFF */
+static void map_module(uint64_t base)
+{
+    uint8_t *img = mmap((void *)(uintptr_t)base, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    CHECK(img == (void *)(uintptr_t)base);
+    put(img, 0, 2, 0x5a4d);
+    put(img, 0x3c, 4, 0x80);
+    memcpy(img + 0x80, "PE\0\0", 4);
+    put(img, 0x80 + 22, 2, 0x2000);
+    put(img, 0x80 + 24, 2, 0x20b);
+    put(img, 0x80 + 24 + 16, 4, DLLMAIN_OFF);
+    put(img, 0x80 + 24 + 56, 4, IMAGE_SIZE);
+    put(img, 0x80 + 6, 2, 1);
+    put(img, 0x80 + 20, 2, 240);
+    memcpy(img + 0x80 + 24 + 240, ".text\0\0\0", 8);
+    put(img, 0x80 + 24 + 240 + 8, 4, 0x1000);
+    put(img, 0x80 + 24 + 240 + 36, 4, 0x60000020);
+    put(img, 0x80 + 24 + 108, 4, 16);
+    put(img, 0x80 + 24 + 184, 4, TLS_DIR_OFF);
+    put(img, 0x80 + 24 + 188, 4, 0x28);
+    put(img, TLS_DIR_OFF, 8, base + TPL_OFF);
+    put(img, TLS_DIR_OFF + 8, 8, base + TPL_OFF + TLS_RAW);
+    put(img, TLS_DIR_OFF + 16, 8, base + IDX_OFF);
+    put(img, TLS_DIR_OFF + 24, 8, base + CBS_OFF);
+    put(img, TLS_DIR_OFF + 32, 4, TLS_ZERO);
+    memset(img + TPL_OFF, (int)fill_of(base), TLS_RAW);
+    put(img, CBS_OFF, 8, base + CB_OFF);
+}
+
+/* the block of a module in table tbl: its index is in range and not 0, the template and the zero fill are in it */
+static void check_block(const uint64_t *tbl, uint32_t idx, uint8_t fill)
+{
+    const uint8_t *blk;
+
+    CHECK(idx != 0 && idx < TLS_MAX && tbl[idx] != 0);
+    blk = (const uint8_t *)(uintptr_t)tbl[idx];
+    CHECK(blk[0] == fill && blk[TLS_RAW - 1] == fill);
+    CHECK(blk[TLS_RAW] == 0 && blk[TLS_RAW + TLS_ZERO - 1] == 0);
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    uint64_t base = va >= A_BASE && va < A_BASE + 0x10000 ? A_BASE : va >= B_BASE && va < B_BASE + 0x10000 ? B_BASE : C_BASE;
+
+    (void)r8; (void)r9;
+    CHECK(nev < 64);
+    ev[nev].va = va;
+    ev[nev].reason = rdx;
+    nev++;
+    CHECK(rcx == base);
+    if ((va == base + DLLMAIN_OFF || va == base + CB_OFF) && rdx == 1) {
+        uint32_t idx = rd32(base + IDX_OFF);
+        check_block(ss_tls_values, idx, (uint8_t)fill_of(base));
+    }
+    return 1;
+}
+
+static void suite_index(void)
+{
+    uint32_t ia, ib, ic;
+
+    map_module(A_BASE);
+    map_module(B_BASE);
+    map_module(C_BASE);
+
+    ss_imp_TlsAlloc();
+    CHECK(R[0] == 1);
+    CHECK(ss_realmod_load("LoadLibraryW", 0) == A_BASE);
+    CHECK(ss_realmod_load("LoadLibraryW", 1) == B_BASE);
+    CHECK(ss_realmod_load("LoadLibraryW", 2) == C_BASE);
+    CHECK(nev == 6);
+
+    ia = rd32(A_BASE + IDX_OFF);
+    ib = rd32(B_BASE + IDX_OFF);
+    ic = rd32(C_BASE + IDX_OFF);
+    CHECK(ia != 0 && ib != 0 && ic != 0);
+    CHECK(ia != ib && ib != ic && ia != ic);
+    CHECK(ss_tls_values[0] == 0);
+    check_block(ss_tls_values, ia, 0x11);
+    check_block(ss_tls_values, ib, 0x22);
+    check_block(ss_tls_values, ic, 0x33);
+
+    nev = 0;
+    cur_slots = thread_b;
+    ss_realmod_thread_notify(2);
+    CHECK(thread_b[0] == 0);
+    check_block(thread_b, ia, 0x11);
+    check_block(thread_b, ib, 0x22);
+    check_block(thread_b, ic, 0x33);
+    CHECK(nev == 6);
+
+    nev = 0;
+    ss_realmod_thread_notify(3);
+    CHECK(nev == 6);
+}
+
+int main(int argc, char **argv)
+{
+    const char *suite = argc > 1 ? argv[1] : "";
+
+    if (strcmp(suite, "index") == 0) suite_index();
+    else {
+        fprintf(stderr, "unknown suite `%s`\n", suite);
+        return 2;
+    }
+    return 0;
+}
+"#;
+
+/// Issue #2774 (review): the allocator keeps index 0 for the .exe's implicit slot, so a DLL with a TLS directory never gets it (see C_REALMOD_TLS_INDEX_HARNESS).
+#[test]
+fn real_module_tls_index_zero_is_kept_for_the_exe_slot() {
+    run_linked_c_harness_full(
+        "realmod_tls_index_zero",
+        C_REALMOD_TLS_INDEX_HARNESS,
+        &["ss_realmod.c", "ss_imports.c"],
+        "-O0",
+        &[],
+        &["-Wl,--unresolved-symbols=ignore-all"],
+        &["index"],
     );
 }
 
@@ -12917,7 +13655,9 @@ uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uin
     return (int)(cb_n - 1) == cb_stop_call ? 0 : 1;
 }
 
-void ss_audio_ring_open(uint32_t rate) { (void)rate; }
+static uint32_t opened_rate;
+uint32_t ss_tp_sample_rate(void) { return 48000u; }
+void ss_audio_ring_open(uint32_t rate) { opened_rate = rate; }
 void ss_audio_ring_set_state(uint32_t state) { (void)state; }
 uint64_t ss_audio_consumed(void) { return 0; }
 void ss_audio_clock_start(void) {}
@@ -13012,6 +13752,11 @@ int main(int argc, char **argv)
     route_waits = 0;
     notices = 0;
     a = create_obj(g_usb);
+    /* Issue #2794: the primary format is the page's rate (48000 here), its WAVEFORMATEX bytes agree, and the output ring opens at it */
+    CHECK(opened_rate == 48000u);
+    CHECK(((ds_dev *)(uintptr_t)a)->fmt.rate == 48000u && ((ds_dev *)(uintptr_t)a)->fmt.channels == 2);
+    CHECK(((ds_dev *)(uintptr_t)a)->fmt.raw[4] == 0x80 && ((ds_dev *)(uintptr_t)a)->fmt.raw[5] == 0xBB);
+    CHECK(((ds_dev *)(uintptr_t)a)->fmt.raw[8] == 0x00 && ((ds_dev *)(uintptr_t)a)->fmt.raw[9] == 0xEE && ((ds_dev *)(uintptr_t)a)->fmt.raw[10] == 0x02);
     CHECK(route_calls == 1 && memcmp(route_last, g_usb, 16) == 0);
     CHECK(route_waits == 1 && !route_pending);
     CHECK(owners == 1 && notices == 0);
@@ -13514,6 +14259,255 @@ fn gl_command_ring_two_threads_200k_records_arrive_in_order() {
 #[test]
 fn gl_command_ring_consumer_close_releases_a_blocked_producer() {
     run_gl_command_ring_suite("closed");
+}
+
+const C_GL_STATE_HARNESS: &str = r#"
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "ss_gl_ring.h"
+#include "ss_gl_state.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define STATE_BYTES(nkeys, dcap) ((uint32_t)(offsetof(ss_gl_state_t, keys) + (nkeys) * sizeof(ss_gl_state_key_t) + (dcap)))
+#define RING_CAP 512u
+
+typedef struct {
+    unsigned char c;
+    uint32_t n;
+} want_t;
+
+static void put_bytes(ss_gl_state_t *s, uint32_t kind, uint32_t id, unsigned char c, uint32_t n, int code)
+{
+    unsigned char v[128];
+
+    memset(v, c, n);
+    CHECK(ss_gl_state_put(s, kind, id, v, n) == code);
+}
+
+/* Replays the ledger into a ring and takes the records back: each one is n bytes of c, in the order given, and nothing follows. */
+static void check_replay(ss_gl_state_t *s, const want_t *want, uint32_t count)
+{
+    static uint64_t mem[(SS_GL_RING_DATA_OFFSET + RING_CAP) / 8u];
+    unsigned char buf[128];
+    ss_gl_ring_t *r = ss_gl_ring_init(mem, RING_CAP);
+    uint32_t i, j, len = 0;
+
+    CHECK(r != NULL);
+    CHECK(ss_gl_state_replay(s, r) == SS_GL_RING_OK);
+    for (i = 0; i < count; i++) {
+        CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1);
+        CHECK(len == want[i].n);
+        for (j = 0; j < len; j++) CHECK(buf[j] == want[i].c);
+    }
+    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 0);
+}
+
+static void init_rejects_bad_arguments(void)
+{
+    static uint64_t mem[256u / 8u];
+    const uint32_t head = STATE_BYTES(4u, 0u);
+
+    CHECK(ss_gl_state_init(NULL, 256u, 4u) == NULL);
+    CHECK(ss_gl_state_init(mem, 256u, 0u) == NULL);
+    CHECK(ss_gl_state_init((unsigned char *)mem + 4, 128u, 4u) == NULL);
+    CHECK(ss_gl_state_init(mem, 0u, 4u) == NULL);
+    CHECK(ss_gl_state_init(mem, head - 1u, 4u) == NULL);
+    CHECK(ss_gl_state_init(mem, head, 4u) == NULL);
+    CHECK(ss_gl_state_init(mem, 256u, 1000u) == NULL);
+    CHECK(ss_gl_state_init(mem, head + 1u, 4u) != NULL);
+}
+
+static void order_and_drop(void)
+{
+    static uint64_t mem[(STATE_BYTES(4u, 100u) + 7u) / 8u];
+    ss_gl_state_t *s = ss_gl_state_init(mem, STATE_BYTES(4u, 100u), 4u);
+    const want_t abc[] = {{'a', 2}, {'b', 2}, {'c', 2}};
+    const want_t dbc[] = {{'d', 2}, {'b', 2}, {'c', 2}};
+    const want_t ebc[] = {{'e', 7}, {'b', 2}, {'c', 2}};
+    const want_t ebf[] = {{'e', 7}, {'b', 2}, {'f', 1}};
+    const want_t ef[] = {{'e', 7}, {'f', 1}};
+    const want_t efg[] = {{'e', 7}, {'f', 1}, {'g', 3}};
+    const want_t fg[] = {{'f', 1}, {'g', 3}};
+    const want_t fg0[] = {{'f', 1}, {'g', 3}, {0, 0}};
+
+    CHECK(s != NULL);
+    put_bytes(s, 1, 1, 'a', 2, SS_GL_STATE_OK);
+    put_bytes(s, 1, 2, 'b', 2, SS_GL_STATE_OK);
+    put_bytes(s, 2, 1, 'c', 2, SS_GL_STATE_OK);
+    check_replay(s, abc, 3);
+
+    put_bytes(s, 1, 1, 'd', 2, SS_GL_STATE_OK);
+    check_replay(s, dbc, 3);
+    put_bytes(s, 1, 1, 'e', 7, SS_GL_STATE_OK);
+    check_replay(s, ebc, 3);
+    put_bytes(s, 2, 1, 'f', 1, SS_GL_STATE_OK);
+    check_replay(s, ebf, 3);
+
+    ss_gl_state_drop(s, 1, 2);
+    ss_gl_state_drop(s, 9, 9);
+    check_replay(s, ef, 2);
+    put_bytes(s, 1, 2, 'g', 3, SS_GL_STATE_OK);
+    check_replay(s, efg, 3);
+    ss_gl_state_drop(s, 1, 1);
+    check_replay(s, fg, 2);
+    put_bytes(s, 3, 0, 0, 0, SS_GL_STATE_OK);
+    check_replay(s, fg0, 3);
+
+    ss_gl_state_drop(s, 1, 2);
+    ss_gl_state_drop(s, 2, 1);
+    ss_gl_state_drop(s, 3, 0);
+    check_replay(s, NULL, 0);
+}
+
+static void repack_and_refuse(void)
+{
+    static uint64_t mem[(STATE_BYTES(3u, 100u) + 7u) / 8u];
+    static uint64_t small[(STATE_BYTES(2u, 100u) + 7u) / 8u];
+    ss_gl_state_t *s = ss_gl_state_init(mem, STATE_BYTES(3u, 100u), 3u);
+    ss_gl_state_t *t = ss_gl_state_init(small, STATE_BYTES(2u, 100u), 2u);
+    const want_t xbz[] = {{'x', 20}, {'b', 40}, {'z', 40}};
+    const want_t ybz[] = {{'y', 20}, {'b', 40}, {'z', 40}};
+    const want_t ywz[] = {{'y', 20}, {'w', 40}, {'z', 40}};
+    const want_t yvz[] = {{'y', 20}, {'v', 40}, {'z', 40}};
+    const want_t ad[] = {{'a', 10}, {'d', 11}};
+    uint32_t k;
+
+    CHECK(s != NULL && t != NULL);
+    put_bytes(s, 1, 1, 'a', 40, SS_GL_STATE_OK);
+    put_bytes(s, 1, 2, 'b', 40, SS_GL_STATE_OK);
+    for (k = 0; k < 10u; k++) put_bytes(s, 1, 1, (unsigned char)('c' + k), 40, SS_GL_STATE_OK);
+    put_bytes(s, 1, 1, 'x', 20, SS_GL_STATE_OK);
+    put_bytes(s, 1, 3, 'z', 40, SS_GL_STATE_OK);
+    check_replay(s, xbz, 3);
+
+    put_bytes(s, 1, 4, 'q', 1, SS_GL_STATE_FULL);
+    put_bytes(s, 1, 1, 'y', 21, SS_GL_STATE_FULL);
+    put_bytes(s, 1, 1, 'y', 100, SS_GL_STATE_FULL);
+    put_bytes(s, 1, 2, 'w', 101, SS_GL_STATE_TOO_LARGE);
+    check_replay(s, xbz, 3);
+
+    put_bytes(s, 1, 1, 'y', 20, SS_GL_STATE_OK);
+    check_replay(s, ybz, 3);
+    put_bytes(s, 1, 2, 'w', 20, SS_GL_STATE_OK);
+    put_bytes(s, 1, 2, 'v', 40, SS_GL_STATE_OK);
+    check_replay(s, yvz, 3);
+    put_bytes(s, 1, 2, 'w', 40, SS_GL_STATE_OK);
+    check_replay(s, ywz, 3);
+
+    put_bytes(t, 1, 1, 'a', 10, SS_GL_STATE_OK);
+    put_bytes(t, 1, 2, 'b', 10, SS_GL_STATE_OK);
+    put_bytes(t, 1, 3, 'c', 1, SS_GL_STATE_FULL);
+    put_bytes(t, 1, 2, 'd', 11, SS_GL_STATE_OK);
+    check_replay(t, ad, 2);
+}
+
+static void replay_stops_at_the_first_failure(void)
+{
+    static uint64_t mem[(STATE_BYTES(3u, 100u) + 7u) / 8u];
+    static uint64_t small[(SS_GL_RING_DATA_OFFSET + 64u) / 8u];
+    ss_gl_state_t *s = ss_gl_state_init(mem, STATE_BYTES(3u, 100u), 3u);
+    ss_gl_ring_t *r = ss_gl_ring_init(small, 64u);
+    unsigned char buf[64];
+    uint32_t len = 0;
+
+    CHECK(s != NULL && r != NULL);
+    put_bytes(s, 1, 1, 'a', 4, SS_GL_STATE_OK);
+    put_bytes(s, 1, 2, 'b', 40, SS_GL_STATE_OK);
+    put_bytes(s, 1, 3, 'c', 4, SS_GL_STATE_OK);
+    CHECK(ss_gl_state_replay(s, r) == SS_GL_RING_TOO_LARGE);
+    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1 && len == 4u && memcmp(buf, "aaaa", 4u) == 0);
+    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 0);
+}
+
+int main(int argc, char **argv)
+{
+    const char *suite = argc > 1 ? argv[1] : "";
+
+    alarm(120);
+    if (strcmp(suite, "init") == 0) init_rejects_bad_arguments();
+    else if (strcmp(suite, "order") == 0) order_and_drop();
+    else if (strcmp(suite, "repack") == 0) repack_and_refuse();
+    else if (strcmp(suite, "replay") == 0) replay_stops_at_the_first_failure();
+    else {
+        fprintf(stderr, "unknown suite: %s\n", suite);
+        return 2;
+    }
+    return 0;
+}
+"#;
+
+fn run_gl_state_suite(suite: &str) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let runtime = root.join("lift/runtime");
+    let base = root.join(format!(".tmp-gl-state-{}-{suite}", std::process::id()));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_GL_STATE_HARNESS).expect("write GL state ledger C harness");
+
+    let compile = Command::new("cc")
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(format!("-I{}", runtime.display()))
+        .arg(&c_path)
+        .arg(runtime.join("ss_gl_ring.c"))
+        .arg(runtime.join("ss_gl_state.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile the GL state ledger test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .arg(suite)
+        .output()
+        .expect("run compiled GL state ledger test");
+
+    assert!(
+        run.status.success(),
+        "GL state ledger test `{suite}` failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn gl_state_init_rejects_bad_arguments() {
+    run_gl_state_suite("init");
+}
+
+#[test]
+fn gl_state_replays_in_first_put_order_and_a_drop_keeps_the_rest() {
+    run_gl_state_suite("order");
+}
+
+#[test]
+fn gl_state_repacks_on_overwrite_and_refuses_what_does_not_fit() {
+    run_gl_state_suite("repack");
+}
+
+#[test]
+fn gl_state_replay_stops_at_the_first_failure() {
+    run_gl_state_suite("replay");
 }
 
 const C_CPU_LOAD_CAPTION_HARNESS: &str = r#"

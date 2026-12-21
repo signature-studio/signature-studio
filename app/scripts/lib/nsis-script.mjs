@@ -1,6 +1,14 @@
 // The script of an NSIS installer (its instructions, sections and strings) and the files it puts under $INSTDIR: the same reading as
 // tools/nsis_script_dump.py (Script, string, entries_of_section) and lift/harness/seeds/gen_install_tree.py (walk), for the entries of FL Studio's installer.
-import { entrySize, parseBlocks, readHeader } from './nsis.mjs';
+import {
+  EW_CREATEDIR,
+  EW_EXTRACTFILE,
+  OP_ASSIGNVAR,
+  classifyOpcode,
+  entrySize,
+  parseBlocks,
+  readHeader,
+} from './nsis.mjs';
 
 const BUILTIN = [...Array(10).keys()]
   .map((i) => `$${i}`)
@@ -63,9 +71,6 @@ const CSIDL = new Map([
   [0x0e, 'MYVIDEO'],
 ]);
 const hex2 = (v) => `0x${v.toString(16).padStart(2, '0')}`;
-const OP_CREATEDIR = 11,
-  OP_EXTRACTFILE = 20,
-  OP_ASSIGNVAR = 27;
 const DEFAULT_INSTDIR = 'C:\\Program Files\\Image-Line\\FL Studio 21';
 
 export class Script {
@@ -157,29 +162,117 @@ export class Script {
   }
 }
 
-/** [entry number, guest path, stream offset] of the EXTRACTFILE entries of the section 0 that the script puts under instdir (decision 0129) */
-export function installTree(script, instdir = DEFAULT_INSTDIR) {
-  const sec0 = script.sections().find((s) => s.i === 0);
-  const first = sec0.code,
-    size = sec0.codeSize;
+// The register index of a destination name: 0..9 for $0..$9, 10..19 for $R0..$R9, -1 for any other name.
+export function registerIndex(name) {
+  const m = /^\$(?:([0-9])|R([0-9]))$/.exec(name);
+  if (!m) return -1;
+  return m[1] !== undefined ? Number(m[1]) : 10 + Number(m[2]);
+}
+
+const landingCache = new WeakMap();
+
+// Every operand of an unclassified opcode is a potential jump target, even outside the extraction's section.
+function landingEntries(script) {
+  let list = landingCache.get(script);
+  if (list === undefined) {
+    list = new Set();
+    for (const [op, ...operands] of script.words) {
+      if (classifyOpcode(op).cls !== 'unknown') continue;
+      for (const t of operands) if (t > 0 && t < script.words.length) list.add(t);
+    }
+    landingCache.set(script, list);
+  }
+  return list;
+}
+
+// The entry of the OP_ASSIGNVAR that sets register regIdx as seen at entry n: the nearest one above n, searched up to the top of the
+// section that starts at secStart, with no distance limit. Opcodes that cannot write a register are passed over. null when an opcode between
+// the assignment and n may write a register, when a jump of the script lands on an entry after the assignment up to n (then the register
+// need not hold the assigned value on every path), when no assignment is found, or when the assignment is partial (a start or a length).
+// Jump targets of opcodes outside the table are not known, so each of their offsets counts as a target.
+export function assignmentOf(script, n, secStart, regIdx) {
+  for (let k = n - 1; k >= secStart; k--) {
+    const w = script.words[k];
+    if (w[0] === OP_ASSIGNVAR) {
+      if (w[1] !== regIdx) continue;
+      if (w[3] !== 0 || w[4] !== 0) return null;
+      const targets = landingEntries(script);
+      for (let t = k + 1; t <= n; t++) if (targets.has(t)) return null;
+      return k;
+    }
+    if (classifyOpcode(w[0]).cls !== 'a') return null;
+  }
+  return null;
+}
+
+// The entry of the assignment that sets the destination raw of entry n in section sec (see assignmentOf). null when raw is not a register or when
+// its assignment is unresolved (the caller tells the two apart by registerIndex).
+export function registerAssignment(script, n, sec, raw) {
+  const reg = registerIndex(raw);
+  return reg < 0 ? null : assignmentOf(script, n, sec.code, reg);
+}
+
+const ABSOLUTE_TOKEN_RE = /^\$(?:INSTDIR|OUTDIR|_OUTDIR)(?:\\|$)/i;
+
+/** [entry number, full path, stream offset, section index] of the EXTRACTFILE entries of every section that the script puts under instdir (decision 0129). The sections run in order, so $OUTDIR and $_OUTDIR carry over from one section to the next: this assumes every earlier section runs. The section flags (sections().flags) are not checked, so a section the user may unselect is not modelled. A destination that is a register ($0..$9, $R0..$R9) takes the value of its registerAssignment, with $INSTDIR, $OUTDIR and $_OUTDIR expanded at that assignment (NSIS expands them when the string is assigned, not when the file is extracted); a relative value then goes under the $OUTDIR of the extraction. An unresolved register is not in the result, whatever its $OUTDIR: its value may be a path under instdir even when $OUTDIR is not. It throws (fail closed) when unresolved is null, and is pushed to unresolved ({ n, section, raw, dir }) otherwise. */
+export function installTree(script, instdir = DEFAULT_INSTDIR, unresolved = null) {
   let outdir = instdir,
     varOutdir = instdir;
   const sub = (s) => s.split('$_OUTDIR').join(varOutdir).split('$INSTDIR').join(instdir).split('$OUTDIR').join(outdir);
+  const assigned = new Map();
   const rows = [];
-  for (let n = first; n < first + size; n++) {
-    const e = script.words[n];
-    const op = e[0];
-    if (op === OP_CREATEDIR) {
-      const p = sub(script.string(e[1]));
-      if (e[2] === 1) outdir = p;
-    } else if (op === OP_ASSIGNVAR && e[1] === 31) {
-      if (script.string(e[2]) === '$OUTDIR') varOutdir = outdir;
-    } else if (op === OP_EXTRACTFILE) {
-      const name = sub(script.string(e[2]));
-      if (name.includes('$PLUGINSDIR') || name.includes('$TEMP')) continue;
-      const p = name.includes('\\') && name.includes(':') ? name : `${outdir.replace(/\\+$/, '')}\\${name}`;
-      if (p.toLowerCase().startsWith(instdir.toLowerCase() + '\\')) rows.push([n, p, e[3] >>> 0]);
+  for (const sec of script.sections()) {
+    for (let n = sec.code; n < sec.code + sec.codeSize; n++) {
+      const e = script.words[n];
+      const op = e[0];
+      if (op === EW_CREATEDIR) {
+        const p = sub(script.string(e[1]));
+        if (e[2] === 1) outdir = p;
+      } else if (op === OP_ASSIGNVAR && e[1] === 31) {
+        if (script.string(e[2]) === '$OUTDIR') varOutdir = outdir;
+      } else if (op === OP_ASSIGNVAR) {
+        assigned.set(n, sub(script.string(e[2])));
+      } else if (op === EW_EXTRACTFILE) {
+        const raw = script.string(e[2]);
+        const k = registerAssignment(script, n, sec, raw);
+        if (k === null && registerIndex(raw) >= 0) {
+          if (unresolved === null)
+            throw new Error(`セクション ${sec.i} の命令 ${n}: 登録変数 ${raw} の代入を解決できない（fail-closed）`);
+          unresolved.push({ n, section: sec.i, raw, dir: outdir });
+          continue;
+        }
+        const rhs = k === null ? null : script.string(script.words[k][2]);
+        const name = k === null ? sub(raw) : assigned.get(k);
+        if (name.includes('$PLUGINSDIR') || name.includes('$TEMP')) continue;
+        const absolute = (name.includes('\\') && name.includes(':')) || (rhs !== null && ABSOLUTE_TOKEN_RE.test(rhs));
+        const rel = rhs === null ? name : name.replace(/^\\+/, '');
+        const p = absolute ? name : `${outdir.replace(/\\+$/, '')}\\${rel}`;
+        if (p.toLowerCase().startsWith(instdir.toLowerCase() + '\\')) rows.push([n, p, e[3] >>> 0, sec.i]);
+      }
     }
   }
   return rows;
+}
+
+/** A case-insensitive guest that occurs in multiple sections must have identical bytes in every occurrence. */
+export function assertSameBytesAcrossSections(files, read) {
+  const byPath = new Map();
+  for (const [guest, off, section] of files) {
+    const key = guest.toLowerCase();
+    let group = byPath.get(key);
+    if (!group) {
+      group = { guest, section, multiSection: false, offsets: new Set() };
+      byPath.set(key, group);
+    }
+    group.multiSection ||= group.section !== section;
+    group.offsets.add(off);
+  }
+  for (const { guest, multiSection, offsets } of byPath.values()) {
+    if (!multiSection || offsets.size < 2) continue;
+    const [first, ...rest] = offsets;
+    const bytes = read(first);
+    if (rest.some((off) => !bytes.equals(read(off)))) {
+      throw new Error(`複数のセクションに内容の違う同じ guest がある: ${JSON.stringify(guest)}`);
+    }
+  }
 }

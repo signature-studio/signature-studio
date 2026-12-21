@@ -8763,6 +8763,21 @@ void ss_win_host_destroy(uint64_t h)
     R[4] = sv[2];
 }
 
+/* Issue #2518: InvalidateRect of a host window over its whole client area (the box repaints when the focused button moves), called by the box (the registers of the caller are kept). */
+void ss_win_host_invalidate(uint64_t h)
+{
+    uint64_t sv[4] = { R[0], R[1], R[2], R[8] };
+
+    R[1] = h;
+    R[2] = 0;
+    R[8] = 0;
+    ss_imp_InvalidateRect();
+    R[0] = sv[0];
+    R[1] = sv[1];
+    R[2] = sv[2];
+    R[8] = sv[3];
+}
+
 /* Issue #2566: the window text of a host window (the box's caption: a message box's window text is its caption, and the window table lists it as the title). The text is copied as CreateWindowExW copies lpWindowName,
  * at most SS_WIN_TEXT_CAP units; a host that is not live is left as it is. */
 void ss_win_host_set_text(uint64_t h, const uint16_t *s)

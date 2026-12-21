@@ -91,8 +91,8 @@ const NSIS_TOKENS = new Map([
 ]);
 const NSIS_TOKEN_RE = /(\$(?:INSTDIR|TEMP|PLUGINSDIR|R[0-9]|[0-9])(?![0-9A-Za-z_]))/g;
 
-// 合成の NSIS: files の順に、SetOutPath($INSTDIR\dir)・任意の前置 assignVar・ExtractFile(name) を並べる。
-function nsisInstaller(files) {
+// 合成の NSIS: files の順に、SetOutPath($INSTDIR\dir)・任意の前置 assignVar・任意の betweenOps(数値の命令)・ExtractFile(name) を並べる。extraSections は Section 1 以降の files の列。
+function nsisInstaller(files, { extraSections = [] } = {}) {
   const units = [0];
   const str = (s) => {
     const at = units.length;
@@ -106,25 +106,35 @@ function nsisInstaller(files) {
   const entries = [];
   const streams = [];
   let streamOff = 0;
-  for (const f of files) {
-    entries.push([11, str(f.dir === '' ? '$INSTDIR' : `$INSTDIR\\${f.dir}`), 1, 0, 0, 0, 0]);
+  const pushFile = (f) => {
+    entries.push([11, str(f.outPath ?? (f.dir === '' ? '$INSTDIR' : `$INSTDIR\\${f.dir}`)), 1, 0, 0, 0, 0]);
     if (f.assignVar) entries.push([27, f.assignVar[0], str(f.assignVar[1]), 0, 0, 0, 0]);
+    if (f.betweenOps) entries.push(...f.betweenOps);
     entries.push([20, 1, str(f.name), streamOff, 0, 0, 0]);
     const w = Buffer.alloc(4);
     w.writeUInt32LE(f.data.length, 0);
     streams.push(Buffer.concat([w, f.data]));
     streamOff += 4 + f.data.length;
+  };
+  for (const f of files) pushFile(f);
+  const secDefs = [{ code: 0, size: entries.length }];
+  for (const secFiles of extraSections) {
+    const start = entries.length;
+    for (const f of secFiles) pushFile(f);
+    secDefs.push({ code: start, size: entries.length - start });
   }
-  const N = entries.length, secOff = 68, entOff = secOff + 32, strOff = entOff + 28 * N;
+  const N = entries.length, secOff = 68, entOff = secOff + 32 * secDefs.length, strOff = entOff + 28 * N;
   const strEnd = strOff + units.length * 2;
   const hdr = Buffer.alloc(strEnd);
-  const blocks = [[0, 0], [secOff, 1], [entOff, N], [strOff, units.length], [strEnd, 0], [strEnd, 0], [strEnd, 0], [strEnd, 0]];
+  const blocks = [[0, 0], [secOff, secDefs.length], [entOff, N], [strOff, units.length], [strEnd, 0], [strEnd, 0], [strEnd, 0], [strEnd, 0]];
   blocks.forEach(([o, n], i) => {
     hdr.writeUInt32LE(o, 4 + 8 * i);
     hdr.writeUInt32LE(n, 8 + 8 * i);
   });
-  hdr.writeInt32LE(0, secOff + 12);
-  hdr.writeInt32LE(N, secOff + 16);
+  secDefs.forEach((s, i) => {
+    hdr.writeInt32LE(s.code, secOff + 32 * i + 12);
+    hdr.writeInt32LE(s.size, secOff + 32 * i + 16);
+  });
   entries.forEach((e, i) => e.forEach((v, k) => hdr.writeInt32LE(v, entOff + 28 * i + 4 * k)));
   units.forEach((u, i) => hdr.writeUInt16LE(u, strOff + 2 * i));
   const comp = lzmaLiterals(hdr);
@@ -285,8 +295,8 @@ try {
   ok('CLI --all: RESIDUALS.tsv に 7 列見出しと未展開 EXTRACTFILE 2 件(bytes/sha256 付き)を機械出力し生 opcode ヒストグラムを標準出力する', [
     residualsLines[0],
     residualsLines.length,
-    residualsLines.some((l) => l.includes(`section0-temp-or-pluginsdir\t$PLUGINSDIR\\tmp.dll\t`) && l.endsWith(`\t3\t${tmpSha}`)),
-    residualsLines.some((l) => l.includes(`section0-temp-or-pluginsdir\t$0 -> $TEMP\\bootstrap.exe\t`) && l.endsWith(`\t3\t${tmpSha}`)),
+    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$PLUGINSDIR\\tmp.dll\t`) && l.endsWith(`\t3\t${tmpSha}`)),
+    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$0 -> $TEMP\\bootstrap.exe\t`) && l.endsWith(`\t3\t${tmpSha}`)),
     allRun.stdout.includes('opcodes: 11:14,20:14,27:1'),
   ], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256', 3, true, true, true]);
 
@@ -310,6 +320,144 @@ try {
     const colRun = spawnSync(process.execPath, [TOOL, colInst, colOut, '--all'], { encoding: 'utf8' });
     ok(`CLI --all (${label}): 終了コード 1 で何も書かない`, [colRun.status, fs.existsSync(colOut)], [1, false]);
   }
+
+  // 4. 登録変数の宛先(installTree が解決する): 接頭辞・--file・--all・seed の一覧は、解決済みの guest で選ぶ
+  const regInst = path.join(T, 'reg.exe');
+  fs.writeFileSync(regInst, nsisInstaller([{ dir: '', name: '$0', assignVar: [0, '$INSTDIR\\Data\\Reg\\x.dll'], data: Buffer.from('reg dll') }]));
+  const regPrefixOut = path.join(T, 'reg-prefix');
+  const regPrefix = spawnSync(process.execPath, [TOOL, regInst, regPrefixOut, 'Data\\Reg\\'], { encoding: 'utf8' });
+  ok('CLI 登録変数: 接頭辞 Data\\Reg\\ に、解決した $0 の行が一致し、終了コード 0 で中身を書く', [
+    regPrefix.status,
+    regPrefix.stderr.includes('警告'),
+    fs.readFileSync(path.join(regPrefixOut, 'Data/Reg/x.dll'), 'utf8'),
+  ], [0, false, 'reg dll']);
+  const regFileOut = path.join(T, 'reg-file');
+  const regFile = spawnSync(process.execPath, [TOOL, regInst, regFileOut, '--file', 'Data\\Reg\\x.dll'], { encoding: 'utf8' });
+  ok('CLI 登録変数: --file の完全なパスも、解決した guest で一致する', [regFile.status, fs.readFileSync(path.join(regFileOut, 'Data/Reg/x.dll'), 'utf8')], [0, 'reg dll']);
+  const regAllOut = path.join(T, 'reg-all');
+  const regAll = spawnSync(process.execPath, [TOOL, regInst, regAllOut, '--all'], { encoding: 'utf8' });
+  ok('CLI 登録変数: --all は解決した guest で書き、RESIDUALS.tsv に残さない', [
+    regAll.status,
+    fs.existsSync(path.join(regAllOut, 'Data/Reg/x.dll')),
+    fs.readFileSync(path.join(regAllOut, 'RESIDUALS.tsv'), 'utf8').trimEnd().split('\n').length,
+  ], [0, true, 1]);
+
+  // app/scripts/extract-installer.mjs の --seed も、同じ installTree を読むので、解決した guest で引く
+  const { Installer } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis.mjs')).href);
+  const { Script, installTree } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis-script.mjs')).href);
+  const regReader = new Installer(regInst);
+  let regGuest;
+  try {
+    regGuest = installTree(new Script(regReader))[0][1];
+  } finally {
+    regReader.close();
+  }
+  ok('installTree(既定の $INSTDIR): 登録変数の行は、解決した絶対パスになる', regGuest.endsWith('\\Data\\Reg\\x.dll'), true);
+  const seedTsv = path.join(T, 'seed.tsv');
+  fs.writeFileSync(seedTsv, `${regGuest}\tdata/x.dll\t${sha256(Buffer.from('reg dll'))}\n`);
+  const emptyTsv = path.join(T, 'empty.tsv');
+  fs.writeFileSync(emptyTsv, '');
+  const noPlugins = path.join(T, 'no-plugins');
+  fs.mkdirSync(noPlugins);
+  const hostRoot = path.join(T, 'host');
+  const seedRun = spawnSync(process.execPath, [path.join(ROOT, 'app/scripts/extract-installer.mjs'), regInst, hostRoot, '--dlls', emptyTsv, '--seed', seedTsv, '--plugins', noPlugins, '--external', noPlugins], { encoding: 'utf8' });
+  ok('extract-installer --seed: 登録変数の行を解決した guest で引き、SHA-256 を検査して書く', [seedRun.status, fs.readFileSync(path.join(hostRoot, 'data', 'x.dll'), 'utf8')], [0, 'reg dll']);
+
+  // 4b. 未解決の登録変数(宛先が名前不明)は、要求された範囲に入るときだけ止める。無関係な未解決では全体を止めない
+  const scopeInst = path.join(T, 'scope.exe');
+  fs.writeFileSync(scopeInst, nsisInstaller([
+    { dir: 'Data\\Reg', name: 'x.dll', data: Buffer.from('reg dll') },
+    { dir: 'Other', name: '$0', betweenOps: [[99, 0, 0, 0, 0, 0, 0]], data: Buffer.from('other') },
+  ]));
+  const scopeReader = new Installer(scopeInst);
+  let scopeGuest;
+  try {
+    scopeGuest = installTree(new Script(scopeReader), undefined, []).find(([, p]) => p.endsWith('\\Data\\Reg\\x.dll'))[1];
+  } finally {
+    scopeReader.close();
+  }
+  const scopeTsv = path.join(T, 'scope-seed.tsv');
+  fs.writeFileSync(scopeTsv, `${scopeGuest}\tdata/x.dll\t${sha256(Buffer.from('reg dll'))}\n`);
+  const scopeHost = path.join(T, 'scope-host');
+  const scopeSeed = spawnSync(process.execPath, [path.join(ROOT, 'app/scripts/extract-installer.mjs'), scopeInst, scopeHost, '--dlls', emptyTsv, '--seed', scopeTsv, '--plugins', noPlugins, '--external', noPlugins], { encoding: 'utf8' });
+  ok('extract-installer --seed: 無関係な未解決の登録変数があっても、要求された seed は書く', [scopeSeed.status, fs.readFileSync(path.join(scopeHost, 'data', 'x.dll'), 'utf8')], [0, 'reg dll']);
+  const missingTsv = path.join(T, 'scope-missing.tsv');
+  fs.writeFileSync(missingTsv, `${scopeGuest.replace(/Data\\Reg\\x\.dll$/, 'Other\\y.dll')}\tdata/y.dll\t${sha256(Buffer.from('other'))}\n`);
+  const scopeMissing = spawnSync(process.execPath, [path.join(ROOT, 'app/scripts/extract-installer.mjs'), scopeInst, path.join(T, 'scope-missing-host'), '--dlls', emptyTsv, '--seed', missingTsv, '--plugins', noPlugins, '--external', noPlugins], { encoding: 'utf8' });
+  ok('extract-installer --seed: 要求された guest が未解決の宛先の中かもしれないときは、終了コード 2 で、その旨を出す', [scopeMissing.status, scopeMissing.stderr.includes('未解決')], [2, true]);
+
+  const scopePrefixOut = path.join(T, 'scope-prefix');
+  const scopePrefix = spawnSync(process.execPath, [TOOL, scopeInst, scopePrefixOut, 'Data\\Reg\\'], { encoding: 'utf8' });
+  ok('CLI 接頭辞: 宛先が確定しない未解決の登録変数(宛先 Other\\ の $0)があれば、接頭辞 Data\\Reg\\ と無関係でも、終了コード 1 で何も書かない', [scopePrefix.status, fs.existsSync(scopePrefixOut)], [1, false]);
+  const scopeHitOut = path.join(T, 'scope-hit');
+  const scopeHit = spawnSync(process.execPath, [TOOL, scopeInst, scopeHitOut, 'Other\\'], { encoding: 'utf8' });
+  ok('CLI 接頭辞: 未解決の宛先 Other\\ に入り得る接頭辞 Other\\ は、終了コード 1 で何も書かない', [scopeHit.status, fs.existsSync(scopeHitOut)], [1, false]);
+
+  // レビュー指摘の再現: $OUTDIR(Shared)の下の未解決の $0 の値は、要求の接頭辞(Plugins\Fruity\Effects\)の下かもしれない。宛先が確定しないので範囲に関係なく止める
+  const hiddenInst = path.join(T, 'hidden-prefix.exe');
+  fs.writeFileSync(hiddenInst, nsisInstaller([
+    { dir: 'Shared', name: '$0', assignVar: [0, '$INSTDIR\\Plugins\\Fruity\\Effects\\X.dll'], betweenOps: [[99, 0, 0, 0, 0, 0, 0]], data: Buffer.from('x dll') },
+  ]));
+  const hiddenOut = path.join(T, 'hidden-prefix-out');
+  const hiddenRun = spawnSync(process.execPath, [TOOL, hiddenInst, hiddenOut, 'Plugins\\Fruity\\Effects\\'], { encoding: 'utf8' });
+  ok('CLI 接頭辞: 未解決の $0 の値が要求の接頭辞の下かもしれないなら、終了コード 1 で何も書かない', [hiddenRun.status, fs.existsSync(hiddenOut)], [1, false]);
+
+  // 出力先が $INSTDIR の外の未解決も、値が $INSTDIR 配下かもしれないので、--all と接頭辞のどちらも止める
+  const outsideInst = path.join(T, 'scope-outside.exe');
+  fs.writeFileSync(outsideInst, nsisInstaller([
+    { dir: 'Data\\Reg', name: 'x.dll', data: Buffer.from('reg dll') },
+    { outPath: 'D:\\Elsewhere\\Out', name: '$0', data: Buffer.from('outside') },
+  ]));
+  const outsideOut = path.join(T, 'scope-outside-all');
+  const outsideRun = spawnSync(process.execPath, [TOOL, outsideInst, outsideOut, '--all'], { encoding: 'utf8' });
+  ok('CLI --all: $INSTDIR の外の未解決も、宛先が確定しないので終了コード 1 で何も書かない', [outsideRun.status, fs.existsSync(outsideOut)], [1, false]);
+  const outsidePrefixOut = path.join(T, 'scope-outside-prefix');
+  const outsidePrefixRun = spawnSync(process.execPath, [TOOL, outsideInst, outsidePrefixOut, 'Data\\Reg\\'], { encoding: 'utf8' });
+  ok('CLI 接頭辞: $INSTDIR の外の未解決があれば、接頭辞 Data\\Reg\\ の物があっても終了コード 1 で何も書かない', [outsidePrefixRun.status, fs.existsSync(outsidePrefixOut)], [1, false]);
+  const scopeAllOut = path.join(T, 'scope-all-inside');
+  const scopeAll = spawnSync(process.execPath, [TOOL, scopeInst, scopeAllOut, '--all'], { encoding: 'utf8' });
+  ok('CLI --all: $INSTDIR 配下の未解決は、終了コード 1 で何も書かない', [scopeAll.status, fs.existsSync(scopeAllOut)], [1, false]);
+
+  // 5. セクションを跨ぐ同じ guest: 内容が違えば --all と接頭辞モードは 1 で終わり何も書かない。内容が同じなら書く。選ばない guest の衝突では止めない
+  const crossSections = (secondBytes, extra = []) =>
+    nsisInstaller([{ dir: 'Shared', name: 'a.dll', data: Buffer.from('root') }, ...extra], {
+      extraSections: [[{ dir: 'shared', name: 'A.dll', data: Buffer.from(secondBytes) }]],
+    });
+  const diffInst = path.join(T, 'cross-diff.exe');
+  fs.writeFileSync(diffInst, crossSections('other'));
+  const diffAll = path.join(T, 'cross-diff-all');
+  const diffAllRun = spawnSync(process.execPath, [TOOL, diffInst, diffAll, '--all'], { encoding: 'utf8' });
+  ok('CLI --all: 2 つのセクションに内容の違う同じ guest があれば、終了コード 1 で何も書かない', [diffAllRun.status, fs.existsSync(diffAll)], [1, false]);
+  const diffPrefix = path.join(T, 'cross-diff-prefix');
+  const diffPrefixRun = spawnSync(process.execPath, [TOOL, diffInst, diffPrefix, 'Shared\\'], { encoding: 'utf8' });
+  ok('CLI 接頭辞: 選んだ guest が内容の違う 2 つのセクションにあれば、終了コード 1 で何も書かない', [diffPrefixRun.status, fs.existsSync(diffPrefix)], [1, false]);
+  const sameInst = path.join(T, 'cross-same.exe');
+  fs.writeFileSync(sameInst, crossSections('root'));
+  const sameAll = path.join(T, 'cross-same-all');
+  const sameRun = spawnSync(process.execPath, [TOOL, sameInst, sameAll, '--all'], { encoding: 'utf8' });
+  ok('CLI --all: 2 つのセクションの同じ guest が同じ内容なら、終了コード 0 で書く', [sameRun.status, fs.readFileSync(path.join(sameAll, 'shared/A.dll'), 'utf8')], [0, 'root']);
+  const unselectedInst = path.join(T, 'cross-unselected.exe');
+  fs.writeFileSync(unselectedInst, crossSections('other', [{ dir: 'Data', name: 'b.dat', data: Buffer.from('b') }]));
+  const unselectedOut = path.join(T, 'cross-unselected-out');
+  const unselectedRun = spawnSync(process.execPath, [TOOL, unselectedInst, unselectedOut, 'Data\\'], { encoding: 'utf8' });
+  ok('CLI 接頭辞: 選ばない guest(Shared\\a.dll)の衝突では止めず、Data\\ の物を書く', [unselectedRun.status, fs.readFileSync(path.join(unselectedOut, 'Data/b.dat'), 'utf8')], [0, 'b']);
+
+  const collisionTsv = path.join(T, 'collision.tsv');
+  const collisionGuest = regGuest.replace(/Data\\Reg\\x\.dll$/, 'Shared\\a.dll');
+  const runSeed = (file, target, want) => {
+    fs.writeFileSync(collisionTsv, `${collisionGuest}\tdata/a.dll\t${sha256(Buffer.from(want))}\n`);
+    return spawnSync(process.execPath, [path.join(ROOT, 'app/scripts/extract-installer.mjs'), file, target, '--dlls', emptyTsv, '--seed', collisionTsv, '--plugins', noPlugins], { encoding: 'utf8' });
+  };
+  const diffSeed = path.join(T, 'cross-diff-seed');
+  // 後のセクションが seed の SHA-256 と一致していても、衝突を見逃さない。
+  const diffSeedRun = runSeed(diffInst, diffSeed, 'other');
+  ok('extract-installer --seed: 選んだ guest がセクション間で衝突すれば、終了コード 2 で何も書かない', [diffSeedRun.status, fs.existsSync(diffSeed), diffSeedRun.stderr.includes('複数のセクションに内容の違う同じ guest')], [2, false, true]);
+  const sameSeed = path.join(T, 'cross-same-seed');
+  const sameSeedRun = runSeed(sameInst, sameSeed, 'root');
+  ok('extract-installer --seed: セクション間で内容が一致すれば、SHA-256 を検査して書く', [sameSeedRun.status, fs.readFileSync(path.join(sameSeed, 'data/a.dll'), 'utf8')], [0, 'root']);
+  const inventoryOut = path.join(T, 'collision-inventory.tsv');
+  const diffInventoryRun = spawnSync(process.execPath, [path.join(ROOT, 'tools/installer-files.mjs'), diffInst, inventoryOut], { encoding: 'utf8' });
+  ok('installer-files: セクション間で内容が違えば表を書かない', [diffInventoryRun.status, fs.existsSync(inventoryOut), diffInventoryRun.stderr.includes('複数のセクションに内容の違う同じ guest')], [1, false, true]);
 } finally {
   fs.rmSync(T, { recursive: true, force: true });
 }

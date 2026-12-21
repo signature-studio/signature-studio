@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { onAudioMessage, setAsioStatsReader, stopAudioReport } from '../../src/audio/worker-hook.ts';
 import { AUDIO } from '../../src/audio/install.ts';
 import { PageAudio } from '../../src/audio/page-audio.ts';
-import { DATA_OFFSET, W } from '../../src/audio/ring-layout.ts';
+import { DATA_OFFSET, IN_W, IN_WORDS, W, WORDS } from '../../src/audio/ring-layout.ts';
 
 // install.ts imports the worklet with ?url, which vitest's node environment resolves like vite does; the module is loaded for AUDIO only.
 describe('audio wiring (decision 0175): the constants and the messages between the page, the Worker and the engine', () => {
@@ -19,6 +19,22 @@ describe('audio wiring (decision 0175): the constants and the messages between t
     expect(m.dataOffset).toBe(DATA_OFFSET);
     expect(m.reportMs).toBe(500);
     expect('leadMs' in m).toBe(false); // the lead is the engine's own constant (60 ms), not a message
+  });
+
+  it('the init message carries the output rate, and the ring and the input ring are made at that rate; the Worker hook keeps it for the engine', () => {
+    const a = new PageAudio({ sampleRate: 48000, capFrames: 4096, workletUrl: '/w.js' });
+    const m = a.initMessage();
+    expect(m.sampleRate).toBe(48000);
+    expect(new Int32Array(a.sab, 0, WORDS)[W.RATE]).toBe(m.sampleRate);
+    expect(new Int32Array(a.inSab, 0, IN_WORDS)[IN_W.RATE]).toBe(m.sampleRate);
+    const scope: { ssAudioSab?: { sampleRate?: number }; postMessage(m: unknown): void } = { postMessage() {} };
+    try {
+      expect(onAudioMessage(m, scope as never)).toBe(true);
+      expect(scope.ssAudioSab?.sampleRate).toBe(48000);
+      expect(new PageAudio({ workletUrl: '/w.js' }).initMessage().sampleRate).toBe(AUDIO.sampleRate);
+    } finally {
+      stopAudioReport();
+    }
   });
 
   it("the Worker hook sets globalThis.ssAudioSab for the engine's EM_JS and ignores every other message", () => {

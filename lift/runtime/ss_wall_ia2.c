@@ -117,7 +117,7 @@ int ss_ia2_path_absent(const uint16_t *u, size_t n)
  * Learn (MessageBox, hWnd): the owner window is disabled while the box is shown and enabled again when it closes; a NULL hWnd is left as it is, and so is a window that is already disabled.
  * Issue #2566 (S-msgbox-host; S-msgbox-look: CHOICES WITHOUT A SOURCE for the look, the page gives no layout): the box is a host window of ss_win.c (ss_win_host_create), owned by hWnd, with no guest window procedure and the caption as its window text (the window table lists it as the title). Its frame, caption,
  * text (one line per "\n", not wrapped) and buttons are drawn with the GDI of ss_gdi.c. The box waits in the cooperative loop of ss_win_drag_next_msg / ss_win_drag_dispatch, so the audio and the other threads go on: a message of another
- * window is dispatched as it is. The answer: a left click on a button (the press and the release on the same button, as a push button answers; a release elsewhere answers nothing), Enter = the default button, Escape = IDCANCEL, else IDNO, else IDOK (a type with none of the three ignores Escape). The box has the keyboard focus while it is shown, and the window that had it gets it back when the box closes. The Tab / Space focus and the MB_HELP button are not modelled (Issue #2518).
+ * window is dispatched as it is. The answer: a left click on a button (the press and the release on the same button, as a push button answers; a release elsewhere answers nothing), Enter = the default button, Escape = IDCANCEL, else IDNO, else IDOK (a type with none of the three ignores Escape). The box has the keyboard focus while it is shown, and the window that had it gets it back when the box closes. Tab moves the focus to the next button (after the last one, the first; the page gives no rule) and Space answers the focused button, which starts on the default button (Issue #2518). Tab and Space are key-down messages only, so Alt+Tab and Alt+Space stay with the system. The focused button has a 1-pixel frame inside its edge (a CHOICE: the page gives no look). The MB_HELP button is not modelled.
  * An OS worker thread (ss_is_os_worker: an audio thread that ss_thread_spawn_os made a pthread) cannot make the box: the window table belongs to the owner thread, and ss_win_check_thread would stop the run there.
  * So a guest's MessageBox stops by name, as every other window call of a second thread does (no answer is made without a box), and the engine's notice (ss_msgbox_notice) is written to stderr instead.
  * The last error is not touched. */
@@ -155,6 +155,8 @@ static void msg_ascii(char *out, size_t cap, uint64_t p)
 #define MB_WM_LBUTTONUP 0x0202u
 #define MB_VK_RETURN 0x0Du
 #define MB_VK_ESCAPE 0x1Bu
+#define MB_VK_TAB 0x09u
+#define MB_VK_SPACE 0x20u
 #define MB_BRUSH_WHITE 0u     /* GetStockObject: WHITE_BRUSH */
 #define MB_BRUSH_LTGRAY 1u    /* LTGRAY_BRUSH */
 #define MB_BRUSH_BLACK 4u     /* BLACK_BRUSH */
@@ -170,7 +172,7 @@ static const uint8_t mb_btn[7][3] = { { 1, 0, 0 }, { 1, 2, 0 }, { 3, 4, 5 }, { 6
 static const uint8_t mb_nbtn[7] = { 1, 2, 3, 3, 2, 2, 3 };
 
 typedef struct {
-    uint32_t kind, def, nlines, h;
+    uint32_t kind, def, focus, nlines, h;
     uint32_t ls[MB_LINES_MAX], ln[MB_LINES_MAX];    /* line k is the units [ls[k], ls[k] + ln[k]) of the text */
 } mb_box;
 
@@ -224,6 +226,7 @@ static void mb_layout(mb_box *b, uint32_t kind, uint32_t def, const uint16_t *te
 
     b->kind = kind;
     b->def = def;
+    b->focus = def;
     b->nlines = 0;
     for (;;) {
         if (text[i] == '\n' || text[i] == 0) {
@@ -281,6 +284,15 @@ static void mb_fill(uint64_t dc, uint64_t hbr, int l, int t, int r, int bt)
     ss_imp_FillRect();
 }
 
+/* the 1-pixel frame of the rectangle [l, t, r, bt): four fills of the brush */
+static void mb_frame(uint64_t dc, uint64_t hbr, int l, int t, int r, int bt)
+{
+    mb_fill(dc, hbr, l, t, r, t + 1);
+    mb_fill(dc, hbr, l, bt - 1, r, bt);
+    mb_fill(dc, hbr, l, t, l + 1, bt);
+    mb_fill(dc, hbr, r - 1, t, r, bt);
+}
+
 static void mb_text(uint64_t dc, int x, int y, const uint16_t *s, size_t n)
 {
     static uint64_t frame[8];
@@ -334,6 +346,7 @@ static void mb_paint(const char *api, uint64_t host, const mb_box *b, const uint
 
         mb_fill(dc, black, bx - 1, by - 1, bx + MB_BTN_W + 1, by + MB_BTN_H + 1);
         mb_fill(dc, ltgray, bx, by, bx + MB_BTN_W, by + MB_BTN_H);
+        if (i == b->focus) mb_frame(dc, black, bx + 3, by + 3, bx + MB_BTN_W - 3, by + MB_BTN_H - 3);
         mb_text(dc, bx + (MB_BTN_W - (int)n * MB_CHAR_W) / 2, by + (MB_BTN_H - 14) / 2, u, n);
     }
     R[1] = host;
@@ -368,12 +381,12 @@ static int mb_live(uint64_t h)
 
 /* The modal loop: the host window of the box is made, the box is activated and takes the keyboard focus (the focus it replaces is kept for the exit), the owner is disabled (when it is a window that is enabled), and
  * the messages are retrieved cooperatively until a button is chosen. Messages of other windows go to ss_win_drag_dispatch as they are. A quit (WM_QUIT), or the loss of the host (a guest procedure that runs in the loop
- * destroyed the owner, and the host with it), ends the box with the Escape answer (or the default button). A button is pressed by a WM_LBUTTONDOWN on it (pressed) and answered by the WM_LBUTTONUP on the same button only. On exit the owner is enabled, the host is destroyed and the focus goes back to the window that had it when it is still
+ * destroyed the owner, and the host with it), ends the box with the Escape answer (or the default button). A button is pressed by a WM_LBUTTONDOWN on it (pressed) and answered by the WM_LBUTTONUP on the same button only. Tab moves the focus (a repaint, ss_win_host_invalidate) and Space answers the focused button (Issue #2518). On exit the owner is enabled, the host is destroyed and the focus goes back to the window that had it when it is still
  * live. The state is local to the call: a box may be shown inside another (a message of the outer box's loop may run a guest window procedure that calls MessageBox). A WM_PAINT goes to ss_win_drag_dispatch, whichever window it is for:
  * a host window is painted by its own box (mb_paint_host), so an outer box that has not been painted yet is painted by the nested loop too. */
 static uint32_t mb_run(const char *api, uint64_t owner, mb_view *view)
 {
-    const mb_box *b = &view->b;
+    mb_box *b = &view->b;
     ss_win_view ov;
     uint64_t host, disabled = 0, prev;
     uint32_t answer = mb_escape_id(b->kind), pressed = 0;
@@ -407,6 +420,11 @@ static uint32_t mb_run(const char *api, uint64_t owner, mb_view *view)
             id = mb_btn[b->kind][b->def];
         } else if ((m.msg == MB_WM_KEYDOWN || m.msg == MB_WM_SYSKEYDOWN) && (m.wp & 0xFFFFu) == MB_VK_ESCAPE) {
             id = mb_escape_id(b->kind);
+        } else if (m.msg == MB_WM_KEYDOWN && (m.wp & 0xFFFFu) == MB_VK_TAB) {
+            b->focus = (b->focus + 1) % mb_nbtn[b->kind];
+            ss_win_host_invalidate(host);
+        } else if (m.msg == MB_WM_KEYDOWN && (m.wp & 0xFFFFu) == MB_VK_SPACE) {
+            id = mb_btn[b->kind][b->focus];
         }
         if (id != 0) {
             answer = id;

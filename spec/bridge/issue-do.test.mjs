@@ -1008,12 +1008,16 @@ describe('BridgeSqlStore & BridgeStateDO (SQLite)', () => {
     assert.equal(store2.getIssue(2662)?.consecutiveInfraFailures, 0);
     assert.equal(store2.getMeta('infra_streak:2662'), null);
 
-    // New HaltedReason ('infra_loop') is accepted by seedIssues
+    // New HaltedReason values ('spec_invalid', 'infra_loop') are accepted by seedIssues
     const seeded = store2.seedIssues(
-      [{ issueNumber: 2665, state: 'Halted', isTask: true, authorTrusted: true, haltedReason: 'infra_loop' }],
+      [
+        { issueNumber: 2664, state: 'Halted', isTask: true, authorTrusted: true, haltedReason: 'spec_invalid' },
+        { issueNumber: 2665, state: 'Halted', isTask: true, authorTrusted: true, haltedReason: 'infra_loop' },
+      ],
       T0 + 4000,
     );
-    assert.deepEqual(seeded, { inserted: 1, skipped: 0 });
+    assert.deepEqual(seeded, { inserted: 2, skipped: 0 });
+    assert.equal(store2.getIssue(2664)?.haltedReason, 'spec_invalid');
     assert.equal(store2.getIssue(2665)?.haltedReason, 'infra_loop');
   });
 });
