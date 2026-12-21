@@ -1,6 +1,7 @@
 // visual/theme-dedzii-light-edge-probe: a diagnosis, not a judgement (Issue #2423): ok is always true. The Settings window (F10) under the three light themes
 // (Dedzii Light, Light pear, Light tangerine) and under a control (DEDZII, the dark sibling of Dedzii Light). No theme's edge is recorded as passing in the repository
 // (the theme edges all carry expectFail 'new' or #2074), so the control's own sharp value in the notes shows whether it passes.
+// The layer words of the Settings window's describe line (layered, glass(...), region(...)) are in the notes too (Issue #2832): desk-gl.ts skips the contrast frame for such a window.
 // The 12 luminances of the top side are in the notes, from the outside (index 0) to the inside (index 11): index 4-5 are the 2 device px above the top edge,
 // index 6-9 the 4 device px below it. The frame of sideReading (index 4 to 9 that differ from both plateaus by more than 8) is written by index.
 // After each run, the top-level windows (other than the Settings window) that cross the 6 device px above the top edge (index 0-5, over the window's width) are listed
@@ -73,6 +74,24 @@ function ownerOf(closed, open, settingsOpen) {
   return '判定不能';
 }
 
+/** the layer words of a window's describe line (ss_desk describe, between the style and the alpha), or null when the line is not read */
+async function layerWords(guest, lid) {
+  try {
+    const text = await guest.ev('window.__app.deskDumpBase64(false).then((d) => d.windows)');
+    const line = String(typeof text === 'string' ? text : text?.windows ?? '').split('\n').find((l) => l.startsWith(`lid ${lid} at `));
+    const m = line && /style 0x[0-9a-f]+(.*?) alpha \d+ key /.exec(line);
+    return m ? m[1].trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function layersNote(words) {
+  if (words === null) return 'not read (no describe line for the Settings window)';
+  const skipped = /layered|glass\(|region\(/.test(words);
+  return `"${words || 'none'}"; the contrast frame of desk-gl.ts (mode 4) ${skipped ? 'is skipped for this window' : 'is not skipped by these words'}`;
+}
+
 async function measure(ctx, theme) {
   const did = await ensure(ctx, { theme });
   const w = await openWindow(ctx.guest, 'tmidiform');
@@ -82,12 +101,13 @@ async function measure(ctx, theme) {
     const pic = await picture(ctx.guest);
     const wins = await ctx.guest.windows();
     w.lid = wins.find((x) => isSettings(x, w))?.lid;
+    const layers = await layerWords(ctx.guest, w.lid);
     const raw = sideProfile(pic, w.rect, 'top');
     const left = sideProfile(pic, w.rect, 'left');
     const idx = raw ? frameIndices(raw) : [];
     const e = edgeReadings(pic, w.rect);
     m = {
-      did, cls: w.cls, rect: rounded(w.rect), dpr: await currentDpr(ctx.guest),
+      did, cls: w.cls, rect: rounded(w.rect), dpr: await currentDpr(ctx.guest), layers,
       top: roundProfile(raw), reading: e.sides.top, frameIndices: idx, placement: raw ? placement(idx) : 'no outside to read',
       left: roundProfile(left), outerLines: { top: outerLine(raw), left: outerLine(left) },
       sides: e.sides, windows: wins.length, crossers: bandCrossers(wins, w),
@@ -155,6 +175,7 @@ function notesOf(label, name, m) {
       ? `${label} top judgement: contrast ${r.contrast}, frame ${r.frame}, band ${r.band}, sharp ${r.sharp} (criteria: |contrast| >= ${EDGE_MIN_CONTRAST}, frame <= 2, band <= 2)`
       : `${label} top judgement: not measured`,
     `${label} top frame at index ${m.frameIndices.join(', ') || '-'}: ${m.placement}`,
+    `${label} Settings window layer words (describe line): ${layersNote(m.layers)}`,
     ...bandNotes(label, 'top', m.rect, m.crossers, m.windows),
     ...closedNotes(label, m),
   ];
