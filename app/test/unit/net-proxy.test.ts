@@ -1,6 +1,7 @@
 import { Script } from 'node:vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  ALLOWED_HOST_SUFFIXES,
   NET_MAX_RESP_BYTES,
   WV2_BRIDGE_PATH,
   WV2_HOST_COOKIE,
@@ -318,6 +319,43 @@ describe('POST /_net WinINet HTTP relay', () => {
 });
 
 describe('same-origin /_wv2/ reverse proxy and bridge', () => {
+  it('tests for the optional backoffice parent callback before calling it on frame load', async () => {
+    const script = `if (parent != self) {
+      window.onload = function () {
+        if (typeof parent.iframeLoaded() !== 'undefined') {
+          parent.iframeLoaded();
+        }
+      };
+    }`;
+    const fetcher = async () =>
+      new Response(script, { headers: { 'Content-Type': 'application/javascript', ETag: '"upstream"' } });
+    const base = 'https://app.example/_wv2/';
+    const path = '/common/backoffice/build/app-assets-unified-a1b2c3.js';
+    const res = await handleWv2Proxy(new Request(`${base}static.${ALLOWED_HOST_SUFFIXES[0]}${path}`), fetcher);
+    const body = await res.text();
+    expect(res.headers.get('ETag')).toBeNull();
+    const load = (parent: object) => {
+      const window: { onload?: () => void } = {};
+      new Script(body).runInNewContext({ parent, self: window, window });
+      window.onload!();
+    };
+    expect(() => load({})).not.toThrow();
+    expect(() => load({ iframeLoaded: true })).not.toThrow();
+    const iframeLoaded = vi.fn(() => 'loaded');
+    load({ iframeLoaded });
+    expect(iframeLoaded).toHaveBeenCalledTimes(1);
+    expect(() =>
+      load({
+        iframeLoaded: () => {
+          throw new Error('callback failed');
+        },
+      }),
+    ).toThrow('callback failed');
+
+    const unrelated = await handleWv2Proxy(new Request(`${base}static.${ALLOWED_HOST_SUFFIXES[0]}/other.js`), fetcher);
+    expect(await unrelated.text()).toBe(script);
+  });
+
   it('rewrites HTML URLs, injects /_wv2-bridge.js, strips X-Frame-Options/CF cookies, and preserves COEP+CORP', async () => {
     let seenCookie: string | null = null;
     const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {

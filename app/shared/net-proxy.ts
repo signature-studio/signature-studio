@@ -13,12 +13,14 @@ export const WV2_HOST_COOKIE = '__wv2_host';
 
 export const NET_MAX_REQ_BYTES = 16 * 1024 * 1024; // 16 MiB upload cap
 export const NET_MAX_RESP_BYTES = 64 * 1024 * 1024; // 64 MiB download cap (FL Cloud audio packs)
-export const WV2_MAX_REWRITE_BYTES = 16 * 1024 * 1024; // 16 MiB: the largest HTML or CSS body the WebView2 proxy rewrites (DLV-11)
+export const WV2_MAX_REWRITE_BYTES = 16 * 1024 * 1024; // 16 MiB: largest body the WebView2 proxy rewrites (DLV-11)
 const MAX_REDIRECTS = 5;
+const WV2_PRIMARY_HOST_SUFFIX = 'image-line.com';
+const BACKOFFICE_ASSET = /^\/common\/backoffice\/build\/app-assets-unified-[a-f0-9]+\.js$/;
 
 /** Strict host suffix allowlist derived from FLEngine_x64.dll network & WebView2 endpoints. */
 export const ALLOWED_HOST_SUFFIXES: readonly string[] = [
-  'image-line.com',
+  WV2_PRIMARY_HOST_SUFFIX,
   'flstudio.com',
   'flcloud.com',
   'producercloud.com',
@@ -1807,7 +1809,7 @@ const WV2_RETRY_STATUS = new Set([502, 503, 504]);
  */
 const WV2_ATTEMPT_TIMEOUT_MS = 12000;
 
-/** The body of an upstream HTML or CSS document as text, or null when it is over WV2_MAX_REWRITE_BYTES (DLV-11). */
+/** The upstream body as text, or null when it is over WV2_MAX_REWRITE_BYTES (DLV-11). */
 async function readRewritableText(upstream: Response): Promise<string | null> {
   const chunks: Uint8Array[] = [];
   const total = await readCappedBody(upstream.body, WV2_MAX_REWRITE_BYTES, (chunk) => {
@@ -1964,6 +1966,26 @@ async function proxyWv2Request(request: Request, fetcher: FetchLike): Promise<Re
     const rawCss = await readRewritableText(upstream);
     if (rawCss === null) return relayError(502, 'upstream WebView2 stylesheet is over the rewrite size cap');
     const rewritten = rewriteWv2Css(rawCss, parsed.host);
+    return new Response(rewritten, { status: upstream.status, headers: outHeaders });
+  }
+  if (
+    upstream.status === 200 &&
+    /^(?:text|application)\/(?:java|ecma)script(?:\s*;|$)/.test(ct) &&
+    parsed.host === `static.${WV2_PRIMARY_HOST_SUFFIX}` &&
+    BACKOFFICE_ASSET.test(parsed.url.pathname)
+  ) {
+    const script = await readRewritableText(upstream);
+    if (script === null) return relayError(502, 'upstream WebView2 script is over the rewrite size cap');
+    // The upstream onload handler calls the optional callback inside typeof, before checking it.
+    // Check the property instead, so the app can host the frame without that callback.
+    const rewritten = script.replace(
+      /\btypeof\s+parent\.iframeLoaded\(\)\s*!==\s*(['"])undefined\1/,
+      'typeof parent.iframeLoaded === "function"',
+    );
+    if (rewritten !== script) {
+      outHeaders.delete('ETag');
+      outHeaders.delete('Last-Modified');
+    }
     return new Response(rewritten, { status: upstream.status, headers: outHeaders });
   }
   return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
