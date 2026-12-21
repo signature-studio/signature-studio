@@ -1339,4 +1339,48 @@ describe('same-origin /_wv2/ trust boundary (ADR-012 Stage 1: WEB-09, DLV-11)', 
       expect(res.status).toBe(200);
     },
   );
+
+  it.each(['text/html; charset=utf-8', 'text/css'])(
+    'refuses an upstream %s body one byte over the cap with 502 (DLV-11)',
+    async (type) => {
+      const body = 'a'.repeat(WV2_MAX_REWRITE_BYTES + 1);
+      const res = await handleWv2Proxy(
+        new Request(url),
+        vi.fn(async () => new Response(body, { status: 200, headers: { 'Content-Type': type } })),
+      );
+      expect(res.status).toBe(502);
+      expect(await res.text()).toContain('rewrite size cap');
+    },
+  );
+
+  it('fixes the rewrite cap at 16 MiB', () => {
+    expect(WV2_MAX_REWRITE_BYTES).toBe(16 * 1024 * 1024);
+  });
+
+  it('lets a request whose Sec-Fetch-Site is none through when it is not a top-level document', async () => {
+    const fetcher = vi.fn(async () => page());
+    const headers = { 'Sec-Fetch-Site': 'none', 'Sec-Fetch-Dest': 'empty' };
+    const res = await handleWv2Proxy(new Request(url, { headers }), fetcher);
+    expect(res.status).toBe(200);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['POST', 'PUT', 'PATCH', 'DELETE'])(
+    'applies the same Sec-Fetch-Site judgement to a state-changing %s: cross-site is refused before anything is fetched',
+    async (method) => {
+      const fetcher = vi.fn(async () => page());
+      const headers = { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Dest': 'empty' };
+      const res = await handleWv2Proxy(new Request(url, { method, body: 'x', headers }), fetcher);
+      expect(res.status).toBe(403);
+      expect(fetcher).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['POST', 'PUT', 'PATCH', 'DELETE'])('lets a same-origin %s through', async (method) => {
+    const fetcher = vi.fn(async () => page());
+    const headers = { 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Dest': 'empty', Origin: 'https://app.example' };
+    const res = await handleWv2Proxy(new Request(url, { method, body: 'x', headers }), fetcher);
+    expect(res.status).toBe(200);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
 });
