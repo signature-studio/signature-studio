@@ -92,7 +92,7 @@ const NSIS_TOKENS = new Map([
 const NSIS_TOKEN_RE = /(\$(?:INSTDIR|TEMP|PLUGINSDIR|R[0-9]|[0-9])(?![0-9A-Za-z_]))/g;
 
 // 合成の NSIS: files の順に、SetOutPath($INSTDIR\dir)・任意の前置 assignVar・任意の betweenOps(数値の命令)・ExtractFile(name) を並べる。extraSections は Section 1 以降の files の列。
-function nsisInstaller(files, { extraSections = [] } = {}) {
+function nsisInstaller(files, { extraSections = [], outsideOps = [] } = {}) {
   const units = [0];
   const str = (s) => {
     const at = units.length;
@@ -123,6 +123,7 @@ function nsisInstaller(files, { extraSections = [] } = {}) {
     for (const f of secFiles) pushFile(f);
     secDefs.push({ code: start, size: entries.length - start });
   }
+  for (const fn of outsideOps) entries.push(fn(str, entries.length));
   const N = entries.length, secOff = 68, entOff = secOff + 32 * secDefs.length, strOff = entOff + 28 * N;
   const strEnd = strOff + units.length * 2;
   const hdr = Buffer.alloc(strEnd);
@@ -191,10 +192,10 @@ const FILES = [
     { guest: 'Shared\\b.png', off: 1 },
   ]);
   ok('selectAll: 危険なパス・未解決 NSIS 変数・予約済みメタデータ名衝突は落ちる', [
-    'Artwork\\..\\x', 'Artwork\\C:x', '$0', 'MANIFEST.tsv', 'manifest.tsv\\nested.bin', 'RESIDUALS.tsv', 'residuals.tsv\\nested.bin',
+    'Artwork\\..\\x', 'Artwork\\C:x', '$0', 'MANIFEST.tsv', 'manifest.tsv\\nested.bin', 'RESIDUALS.tsv', 'residuals.tsv\\nested.bin', 'OPCODES.tsv', 'opcodes.tsv\\nested.bin',
   ].map((g) => {
     try { m.selectAll([[g, 1]]); return 'accepted'; } catch { return 'threw'; }
-  }), ['threw', 'threw', 'threw', 'threw', 'threw', 'threw', 'threw']);
+  }), ['threw', 'threw', 'threw', 'threw', 'threw', 'threw', 'threw', 'threw', 'threw']);
 }
 
 // 2. 合成のインストーラを、ツールで読む(CLI)
@@ -275,12 +276,13 @@ try {
   const allRun = spawnSync(process.execPath, [TOOL, allInst, allOut, '--all'], { encoding: 'utf8' });
   ok('CLI --all: Section 0 の $INSTDIR ファイルを展開し終了コード 0', allRun.status, 0);
   const allListed = fs.readdirSync(allOut, { recursive: true }).filter((f) => fs.statSync(path.join(allOut, f)).isFile()).sort();
-  ok('CLI --all: $PLUGINSDIR と $TEMP 宛 $0 を除く全 11 件と MANIFEST.tsv・RESIDUALS.tsv を書く', allListed, [
+  ok('CLI --all: $PLUGINSDIR と $TEMP 宛 $0 を除く全 11 件と MANIFEST.tsv・OPCODES.tsv・RESIDUALS.tsv を書く', allListed, [
     'Artwork/Themes/Ash.flstheme',
     'Data/Patches/$100 Bill.wav',
     'Data/System/Empty.flp',
     'Data/System/Sub/deep.txt',
     'MANIFEST.tsv',
+    'OPCODES.tsv',
     'Plugins/Fruity/Effects/DUP.dll',
     'Plugins/Fruity/Effects/Fruity Balance_x64.dll',
     'Plugins/Fruity/Effects/Readme.txt',
@@ -290,15 +292,16 @@ try {
     'RESIDUALS.tsv',
     'Shared/Artwork/x.png',
   ].sort());
-  const residualsLines = fs.readFileSync(path.join(allOut, 'RESIDUALS.tsv'), 'utf8').trimEnd().split('\n');
+  const residualsLines = fs.readFileSync(path.join(allOut, 'RESIDUALS.tsv'), 'utf8').replace(/\n$/, '').split('\n');
   const tmpSha = sha256(Buffer.from('tmp'));
-  ok('CLI --all: RESIDUALS.tsv に 7 列見出しと未展開 EXTRACTFILE 2 件(bytes/sha256 付き)を機械出力し生 opcode ヒストグラムを標準出力する', [
+  ok('CLI --all: RESIDUALS.tsv に 8 列見出しと未展開 EXTRACTFILE 2 件(bytes/sha256 付き、window は空)を機械出力し生 opcode ヒストグラムを標準出力する', [
     residualsLines[0],
     residualsLines.length,
-    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$PLUGINSDIR\\tmp.dll\t`) && l.endsWith(`\t3\t${tmpSha}`)),
-    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$0 -> $TEMP\\bootstrap.exe\t`) && l.endsWith(`\t3\t${tmpSha}`)),
+    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$PLUGINSDIR\\tmp.dll\t`) && l.endsWith(`\t3\t${tmpSha}\t`)),
+    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$0 -> $TEMP\\bootstrap.exe\t`) && l.endsWith(`\t3\t${tmpSha}\t`)),
     allRun.stdout.includes('opcodes: 11:14,20:14,27:1'),
-  ], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256', 3, true, true, true]);
+    fs.readFileSync(path.join(allOut, 'OPCODES.tsv'), 'utf8'),
+  ], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256\twindow', 3, true, true, true, 'opcode\tcount\n11\t14\n20\t14\n27\t1\n']);
 
   const allMixed = spawnSync(process.execPath, [TOOL, allInst, path.join(T, 'all-mix'), '--all', 'Artwork\\'], { encoding: 'utf8' });
   ok('CLI --all: 他引数との混在は終了コード 64 で何も書かない', [allMixed.status, fs.existsSync(path.join(T, 'all-mix'))], [64, false]);
@@ -313,6 +316,8 @@ try {
     ['MANIFEST ネスト衝突', { dir: 'manifest.tsv', name: 'nested.bin', data: Buffer.from('x') }],
     ['RESIDUALS ルート衝突', { dir: '', name: 'RESIDUALS.tsv', data: Buffer.from('x') }],
     ['RESIDUALS ネスト衝突', { dir: 'residuals.tsv', name: 'nested.bin', data: Buffer.from('x') }],
+    ['OPCODES ルート衝突', { dir: '', name: 'OPCODES.tsv', data: Buffer.from('x') }],
+    ['OPCODES ネスト衝突', { dir: 'opcodes.tsv', name: 'nested.bin', data: Buffer.from('x') }],
   ]) {
     const colInst = path.join(T, `${label}.exe`);
     const colOut = path.join(T, `out-${label}`);
@@ -362,6 +367,35 @@ try {
   const hostRoot = path.join(T, 'host');
   const seedRun = spawnSync(process.execPath, [path.join(ROOT, 'app/scripts/extract-installer.mjs'), regInst, hostRoot, '--dlls', emptyTsv, '--seed', seedTsv, '--plugins', noPlugins, '--external', noPlugins], { encoding: 'utf8' });
   ok('extract-installer --seed: 登録変数の行を解決した guest で引き、SHA-256 を検査して書く', [seedRun.status, fs.readFileSync(path.join(hostRoot, 'data', 'x.dll'), 'utf8')], [0, 'reg dll']);
+
+  // 4a. 節の外の未解決の登録変数(installTree は節だけを読むので落ちない)。残余の window は代入から当該命令まで。OPCODES.tsv は未知の番号も数える
+  const winInst = path.join(T, 'window.exe');
+  fs.writeFileSync(winInst, nsisInstaller([{ dir: 'Data', name: 'a.dat', data: Buffer.from('dat') }], {
+    outsideOps: [
+      (str) => [27, 0, str('x.bin'), 0, 0, 0, 0],
+      () => [99, 0, 0, 0, 0, 0, 0],
+      (str) => [20, 1, str('$0'), 0, 0, 0, 0],
+    ],
+  }));
+  const winOut = path.join(T, 'window-out');
+  const winRun = spawnSync(process.execPath, [TOOL, winInst, winOut, '--all'], { encoding: 'utf8' });
+  ok('CLI --all: 節の外の未解決の $0 は終了コード 0 で残余に書き、OPCODES.tsv は未知の番号 99 も数える', [winRun.status, fs.readFileSync(path.join(winOut, 'OPCODES.tsv'), 'utf8')], [0, 'opcode\tcount\n11\t1\n20\t2\n27\t1\n99\t1\n']);
+  const winReader = new Installer(winInst);
+  let winWords;
+  try {
+    winWords = new Script(winReader).words;
+  } finally {
+    winReader.close();
+  }
+  const winRows = fs.readFileSync(path.join(winOut, 'RESIDUALS.tsv'), 'utf8').replace(/\n$/, '').split('\n').slice(1).map((l) => l.split('\t'));
+  const winWant = [2, 3, 4].map((k) => `${k}:${winWords[k].join(',')}`).join(';');
+  ok('CLI --all: 残余の window は、同じ登録変数の代入(命令 2)から当該命令(4)までの生の整数', [
+    winRows.length,
+    winRows[0].slice(0, 7),
+    winRows[0][7] === winWant,
+    winRows[0][7].startsWith('2:27,0,'),
+    winRows[0][7].includes(';3:99,0,0,0,0,0,0;'),
+  ], [1, ['4', 'outside-section', 'outside-section', '$0', '0', '3', sha256(Buffer.from('dat'))], true, true, true]);
 
   // 4b. 未解決の登録変数(宛先が名前不明)は、要求された範囲に入るときだけ止める。無関係な未解決では全体を止めない
   const scopeInst = path.join(T, 'scope.exe');

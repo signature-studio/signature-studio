@@ -346,15 +346,41 @@ try {
       ],
     );
     const rText = m.residualsTsv(residuals);
-    ok('residualsTsv: 7 列見出しで会社名や Program Files を伏せている', [rText.split('\n')[0], /Image-Line|Program Files/.test(rText)], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256', false]);
+    ok('residualsTsv: 8 列見出し(window を含む)で会社名や Program Files を伏せている', [rText.split('\n')[0], /Image-Line|Program Files/.test(rText)], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256\twindow', false]);
+    ok('residualsTsv: 未解決の登録変数の行以外は window 列が空(節の外の残余も、解決した登録変数は空)', residuals.filter((r) => r.reason !== 'unresolved-register').map((r) => r.window), ['', '', '', '', '']);
     ok('residualsTsv: 解決済み $0 -> $TEMP(セクション 0 と 1 の両方)と非 section0 対象を記録する', [
       rText.includes('$0 -> $TEMP\\bootstrap.exe'),
       rText.includes('section:1\ttemp-or-pluginsdir\t$0 -> $TEMP\\sec1.exe\t'),
       rText.includes('<progfiles>\\<vendor>\\ASIO\\asio.dll'),
     ], [true, true, true]);
     ok('formatOpcodeHistogram: 全スクリプト命令の生 opcode 番号ヒストグラムを返す', m.formatOpcodeHistogram(sc), '11:6,20:6,27:2,99:2');
+    ok('opcodesTsv: 見出し opcode・count の次に、番号順の 2 列(OPCODES.tsv)', m.opcodesTsv(sc), 'opcode\tcount\n11\t6\n20\t6\n27\t2\n99\t2\n');
+    ok('RESERVED_TOP_NAMES: OPCODES.tsv は予約済みのトップ名(--from-dir の走査で除く)', [m.RESERVED_TOP_NAMES.has('opcodes.tsv'), m.RESERVED_TOP_NAMES.has('residuals.tsv')], [true, true]);
   } finally {
     resInst.close();
+  }
+
+  // 残余の window: 節の中の未解決の登録変数は、代入(あれば)から当該命令まで、代入が無ければ節の先頭から当該命令まで。未知の命令 99 を挟んでもよい
+  const winSec = path.join(T, 'window-section.exe');
+  fs.writeFileSync(
+    winSec,
+    nsisInstaller([
+      { dir: 'Data', name: '$0', assignVar: [0, 'a.bin'], betweenOps: [[99, 0, 0, 0, 0, 0, 0]], data: Buffer.from('a') },
+      { dir: '', name: '$1', data: Buffer.from('b') },
+    ]),
+  );
+  const winSecInst = new Installer(winSec);
+  try {
+    const sc = new Script(winSecInst);
+    const rows = m.collectResidualExtracts(sc, new Set(), (off) => streamFile(winSecInst, sc.info.dataStart, off)).map((r) => [r.entry, r.reason, r.window]);
+    const span = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i).map((k) => `${k}:${sc.words[k].join(',')}`).join(';');
+    ok('collectResidualExtracts: 節の中の未解決の登録変数の window は、代入から当該命令まで(代入が無ければ節の先頭から)', rows, [
+      [3, 'unresolved-register', span(1, 3)],
+      [5, 'unresolved-register', span(0, 5)],
+    ]);
+    ok('collectResidualExtracts: 代入から当該命令までの window は、代入(27)と未知の命令(99)を含み、当該命令(20)で終わる', [rows[0][2].startsWith('1:27,0,'), rows[0][2].includes(';2:99,0,0,0,0,0,0;'), rows[0][2].split(';').at(-1).startsWith('3:20,1,')], [true, true, true]);
+  } finally {
+    winSecInst.close();
   }
 
   const cli = spawnSync(process.execPath, [TOOL], { encoding: 'utf8' });

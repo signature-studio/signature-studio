@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // tools/installer-files.mjs INSTALLER OUT.tsv
 // tools/installer-files.mjs --from-dir DIR OUT.tsv
-// FL Studio のインストーラ(NSIS)または展開済みディレクトリ(MANIFEST.tsv)から、全セクションの $INSTDIR 配下ファイルの表を作る（未展開の OP_EXTRACTFILE 残余は collectResidualExtracts / RESIDUALS.tsv で機械出力する。指示一覧 L-033・L-127）。
+// FL Studio のインストーラ(NSIS)または展開済みディレクトリ(MANIFEST.tsv)から、全セクションの $INSTDIR 配下ファイルの表を作る（未展開の OP_EXTRACTFILE 残余は collectResidualExtracts / RESIDUALS.tsv で機械出力する。未解決の登録変数の残余は window 列に、代入から当該命令までの生の命令列を持つ。指示一覧 L-033・L-127）。
 // 読みは app/scripts/extract-installer.mjs と同じ(lib/nsis.mjs と lib/nsis-script.mjs)。インストーラは読むだけで、app/ は変えない。
 // 表(TAB 区切り): 先頭は # で始まる方針のコメント、次が見出し、残りが行。列は guest(インストール先からの相対パス)・bytes(展開後の大きさ)・sha256(展開後)・kind(dll・exe・other)・imports。
 // L-127 により全行で bytes と sha256 を計算する。imports は dll・exe・pyd の PE が import する DLL の名前(小文字、; 区切り)。
@@ -11,17 +11,18 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { EW_EXTRACTFILE, Installer, streamFile } from '../app/scripts/lib/nsis.mjs';
+import { EW_EXTRACTFILE, Installer, OP_ASSIGNVAR, streamFile } from '../app/scripts/lib/nsis.mjs';
 import { Script, assertSameBytesAcrossSections, installTree, registerAssignment, registerIndex } from '../app/scripts/lib/nsis-script.mjs';
 
 const ROOT = 'install';
 const NOTE = '# 全セクションの $INSTDIR 配下ファイル(接頭辞を外した相対パス)。L-127 により全行で bytes と sha256 を計算する。imports は dll・exe・pyd が import する DLL の名前(小文字、; 区切り)';
 const HEADER = ['guest', 'bytes', 'sha256', 'kind', 'imports'];
-const RESIDUAL_HEADER = ['entry', 'location', 'reason', 'target', 'offset', 'bytes', 'sha256'];
+const RESIDUAL_HEADER = ['entry', 'location', 'reason', 'target', 'offset', 'bytes', 'sha256', 'window'];
+const OPCODE_HEADER = ['opcode', 'count'];
 // Note: app/scripts/lib/nsis-script.mjs Script.string() decodes both NSIS u===3 variable tokens and literal '$' into text,
 // so NSIS_VAR_RE matches known NSIS register/variable token syntax while allowing literal filenames such as '$100 Bill.wav'.
 const NSIS_VAR_RE = /\$(?:(?:[0-9]|R[0-9]|v[0-9]+|CMDLINE|INSTDIR|OUTDIR|EXEDIR|LANGUAGE|TEMP|PLUGINSDIR|EXEPATH|EXEFILE|HWNDPARENT|_CLICK|_OUTDIR|WINDIR|SYSDIR|SMPROGRAMS|SMSTARTUP|DESKTOP|STARTMENU|QUICKLAUNCH|DOCUMENTS|FONTS|TEMPLATES|APPDATA|LOCALAPPDATA|PROFILE|USERAPPDATA|COMMONPROGRAMDATA)(?![0-9A-Za-z_])|(?:PROGRAMFILES|COMMONFILES)(?:32|64)?(?:\{[^}]*\}|(?![0-9A-Za-z_]))|(?:SH|LANG)\([^)]*\))/i;
-export const RESERVED_TOP_NAMES = new Set(['manifest.tsv', 'residuals.tsv']);
+export const RESERVED_TOP_NAMES = new Set(['manifest.tsv', 'residuals.tsv', 'opcodes.tsv']);
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
 
 export function kindOf(guest) {
@@ -73,8 +74,25 @@ function sanitizeResidualString(s) {
     .replace(/Program Files(?: \(x86\))?/gi, '<progfiles>');
 }
 
+// The window of the register destination of entry n: the instructions from the nearest earlier OP_ASSIGNVAR of register regIdx
+// (or from floor when there is none) up to n, inclusive. Each one is "entry:raw ints" (the opcode and the six operands), joined by ';'.
+function instructionWindow(script, n, floor, regIdx) {
+  let from = floor;
+  for (let k = n - 1; k >= floor; k--) {
+    if (script.words[k][0] === OP_ASSIGNVAR && script.words[k][1] === regIdx) {
+      from = k;
+      break;
+    }
+  }
+  const items = [];
+  for (let k = from; k <= n; k++) items.push(`${k}:${script.words[k].join(',')}`);
+  return items.join(';');
+}
+
 // Machine-derived inventory of every EW_EXTRACTFILE not extracted by
 // inspectInstallTree across all sections and outside-section code, with exact bytes & sha256 when read is supplied.
+// The window (see instructionWindow) is set only for a register destination that is unresolved: in a section, the register
+// has no assignment; outside every section, nothing is resolved, so the window starts at entry 0 when there is no assignment.
 export function collectResidualExtracts(script, includedEntryNums, read = null) {
   const secs = script.sections();
   const sectionOf = (n) => secs.find((x) => x.codeSize > 0 && n >= x.code && n < x.code + x.codeSize);
@@ -85,6 +103,7 @@ export function collectResidualExtracts(script, includedEntryNums, read = null) 
     const sec = sectionOf(n);
     const location = sec ? `section:${sec.i}` : 'outside-section';
     const rawName = safeScriptString(script, w[2]);
+    const reg = registerIndex(rawName);
     let reason = 'outside-section';
     let target = rawName;
     if (sec) {
@@ -92,12 +111,14 @@ export function collectResidualExtracts(script, includedEntryNums, read = null) 
       const k = registerAssignment(script, n, sec, rawName);
       const rhs = k === null ? null : script.string(script.words[k][2]);
       const value = rhs ?? rawName;
-      if (k === null && registerIndex(rawName) >= 0) reason = 'unresolved-register';
+      if (k === null && reg >= 0) reason = 'unresolved-register';
       else if (value.includes('$TEMP') || value.includes('$PLUGINSDIR')) {
         reason = 'temp-or-pluginsdir';
         if (rhs !== null) target = `${rawName} -> ${rhs}`;
       }
     }
+    const unresolved = reg >= 0 && (!sec || reason === 'unresolved-register');
+    const windowText = unresolved ? instructionWindow(script, n, sec ? sec.code : 0, reg) : '';
     const off = w[3] >>> 0;
     let bytes = '';
     let digest = '';
@@ -106,27 +127,37 @@ export function collectResidualExtracts(script, includedEntryNums, read = null) 
       bytes = String(data.length);
       digest = sha256(data);
     }
-    out.push({ entry: n, location, reason, target: sanitizeResidualString(target), offset: String(off), bytes, sha256: digest });
+    out.push({ entry: n, location, reason, target: sanitizeResidualString(target), offset: String(off), bytes, sha256: digest, window: sanitizeResidualString(windowText) });
   }
   return out;
 }
 
-// Raw numeric opcode frequency summary across script.words (no hardcoded opcode names beyond 11/20/27),
-// giving follow-up Task 1 the exact opcode distribution observed in the real installer.
-export function formatOpcodeHistogram(script) {
+// The raw opcode counts across script.words, in the order of the opcode number: [opcode, count][] (no opcode names).
+function opcodeCounts(script) {
   const counts = new Map();
   for (const w of script.words) {
     const op = w[0];
     counts.set(op, (counts.get(op) ?? 0) + 1);
   }
-  return [...counts.entries()]
-    .sort((a, b) => a[0] - b[0])
+  return [...counts.entries()].sort((a, b) => a[0] - b[0]);
+}
+
+// Raw numeric opcode frequency summary across script.words (no hardcoded opcode names beyond 11/20/27),
+// giving follow-up Task 1 the exact opcode distribution observed in the real installer.
+export function formatOpcodeHistogram(script) {
+  return opcodeCounts(script)
     .map(([op, count]) => `${op}:${count}`)
     .join(',');
 }
 
+export function opcodesTsv(script) {
+  return [OPCODE_HEADER, ...opcodeCounts(script).map(([op, count]) => [String(op), String(count)])]
+    .map((cols) => `${cols.join('\t')}\n`)
+    .join('');
+}
+
 export function residualsTsv(rows) {
-  return [RESIDUAL_HEADER, ...rows.map((r) => [String(r.entry), r.location, r.reason, r.target, r.offset, r.bytes, r.sha256])]
+  return [RESIDUAL_HEADER, ...rows.map((r) => [String(r.entry), r.location, r.reason, r.target, r.offset, r.bytes, r.sha256, r.window])]
     .map((cols) => `${cols.join('\t')}\n`)
     .join('');
 }
@@ -197,7 +228,7 @@ function walkDirFiles(rootDir) {
       if (st.isDirectory()) {
         walk(full, [...relParts, ent.name]);
       } else {
-        if (relParts.length === 0 && (ent.name === 'MANIFEST.tsv' || ent.name === 'RESIDUALS.tsv')) continue;
+        if (relParts.length === 0 && (ent.name === 'MANIFEST.tsv' || ent.name === 'RESIDUALS.tsv' || ent.name === 'OPCODES.tsv')) continue;
         const guest = [...relParts, ent.name].join('\\');
         const key = guest.toLowerCase();
         if (diskByKey.has(key)) throw new Error(`inventory --from-dir: 大文字小文字違いの重複: ${guest}`);
