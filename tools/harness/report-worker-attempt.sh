@@ -110,8 +110,11 @@ else
   elif [ "$worker_stage" = "export" ]; then
     stage="open-pr"
   fi
+  if [ "$stage" = "spec" ] && { [ ! -s "$art_dir/spec-error.txt" ] || [ -L "$art_dir/spec-error.txt" ]; }; then
+    stage="infra"
+  fi
   case "$stage" in
-    infra|agent|judge|diff-review|open-pr) ;;
+    infra|spec|agent|judge|diff-review|open-pr) ;;
     *) stage="agent" ;;
   esac
 fi
@@ -124,7 +127,9 @@ diag_text=""
 sig=""
 if [ "$event" = "worker.failed" ]; then
   diag_src=""
-  if [ "$stage" = "diff-review" ] && [ -s "$art_dir/diff-review.md" ] && [ ! -L "$art_dir/diff-review.md" ]; then
+  if [ "$stage" = "spec" ] && [ -s "$art_dir/spec-error.txt" ] && [ ! -L "$art_dir/spec-error.txt" ]; then
+    diag_src="$art_dir/spec-error.txt"
+  elif [ "$stage" = "diff-review" ] && [ -s "$art_dir/diff-review.md" ] && [ ! -L "$art_dir/diff-review.md" ]; then
     diag_src="$art_dir/diff-review.md"
   elif [ "$stage" = "judge" ] && [ -s "$art_dir/judge.txt" ] && [ ! -L "$art_dir/judge.txt" ]; then
     diag_src="$art_dir/judge.txt"

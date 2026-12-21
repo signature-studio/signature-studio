@@ -123,6 +123,7 @@ const CODEQL_BLOCKED_RE =
 const CLIENT_ERROR_DRAIN_RE = /^<!--\s*harness-v3:client-error-drain(?:\s+(rearm))?\s*-->/i;
 const WORKER_FAILURE_STAGES = new Set<string>([
   "infra",
+  "spec",
   "agent",
   "judge",
   "diff-review",
