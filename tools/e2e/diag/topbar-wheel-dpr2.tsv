@@ -1,0 +1,9 @@
+scenario	verdict	picture	opened	menu	hits	first	final	ht	captured	ptr	final_is_part	window_match
+topbar/wheel-twpcontrol-2	no effect	unchanged	none	none	0	未確認(hit 行なし)	未確認(hit 行なし)	未確認(hit 行なし)	未確認(hit 行なし)	未確認(hit 行なし)	照合不可	照合不可; lid 51 TWPControl 0,164 731x1996（窓一覧）; under the centre IFRAME webview2
+topbar/wheel-tquickedittoolbarpanel	no effect	unchanged	none	none	3	0x7f9900d8	0x7f9900d8	1	0	1894,40	照合不可	lid 54 TQuickEditToolbarPanel 1722,0 344x82; ptr inside the part rect; HWND と lid の対応はログに無い
+topbar/wheel-tquickedittoolbarpanel-2	no effect	unchanged	none	none	3	0x7f990118	0x7f990118	1	0	2042,122	照合不可	lid 70 TQuickEditToolbarPanel 1870,82 344x82; ptr inside the part rect; HWND と lid の対応はログに無い
+topbar/wheel-tquickedittoolbarpanel-7	effect	changed (moves by itself)	none	none	3	0x7f99012c	0x7f99012c	1	0	2222,40	照合不可	lid 75 TQuickEditToolbarPanel 2066,0 312x82; ptr inside the part rect; HWND と lid の対応はログに無い
+topbar/wheel-tquickedittoolbarpanel-9	no effect	unchanged	none	none	3	0x7f990134	0x7f990134	1	0	1130,40	照合不可	lid 77 TQuickEditToolbarPanel 994,0 272x82; ptr inside the part rect; HWND と lid の対応はログに無い
+topbar/wheel-tquickedittoolbarpanel-10	no effect	unchanged	none	none	3	0x7f99013c	0x7f99013c	1	0	302,40	照合不可	lid 78 TQuickEditToolbarPanel 2,0 600x82; ptr inside the part rect; HWND と lid の対応はログに無い
+topbar/wheel-tquickedittoolbarpanel-12	no effect	unchanged	none	none	3	0x7f990144	0x7f990144	1	0	1626,40	照合不可	lid 81 TQuickEditToolbarPanel 1530,0 192x80; ptr inside the part rect; HWND と lid の対応はログに無い
+topbar/wheel-tquickedittoolbarpanel-3	effect	changed	none	none	3	0x7f99011c	0x7f99011c	1	0	1156,122	照合不可	lid 71 TQuickEditToolbarPanel 1064,82 184x82; ptr inside the part rect; HWND と lid の対応はログに無い
