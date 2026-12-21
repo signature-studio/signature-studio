@@ -32,6 +32,7 @@ import { DeskGate, PRESENTER_NONE, PRESENTER_SCENE } from './desk-link.ts';
 import { RingReader } from '../input/ring.ts';
 import { IN, SC, isPointerMove, type RawInput } from '../input/events.ts';
 import {
+  EarlyInputs,
   giveToDriver,
   injectionsOf,
   InlineAnswers,
@@ -388,11 +389,17 @@ let lastLagLog = -1e9;
 let hzWanted: number | null = null;
 let activeHz = 60;
 const movePaceMs = (): number => Math.max(2, Math.min(8, Math.floor(1000 / Math.max(60, activeHz))));
-// the engine instance exists only once run() has instantiated the wasm, so the driver is made at the first idle or the first input
+const NO_INPUT_EXPORTS = 'this engine build has no input exports (it was built before decision 0136)';
+// the engine instance exists only once run() has instantiated the wasm, and the driver is made with it: the input the page sends before that waits in `early` (onInput), and the driver takes it when it is made
+const early = new EarlyInputs((seq, reason) => post({ t: 'input-dropped', seq, reason }));
 function ensureDriver(): IdleDriver | null {
   if (driver || !fruity) return driver;
   const input = fruity.inputApi;
-  if (!input) return null;
+  if (!input) {
+    if (fruity.instance)
+      for (const x of early.take()) post({ t: 'input-dropped', seq: x.seq, reason: NO_INPUT_EXPORTS });
+    return null;
+  }
   // a MessageChannel turn has no nested-timer clamp (setTimeout nested more than 5 deep waits at least 4 ms); one bounce is pending at a time
   const turns = new MessageChannel();
   let bounce: (() => void) | null = null;
@@ -463,22 +470,20 @@ function ensureDriver(): IdleDriver | null {
     { maxLeadMs: 1, maxLagMs: 50 },
   );
   if (hzWanted !== null) driver.setHz(hzWanted);
+  for (const x of early.take()) submitInOrder(driver, x.ev, x.seq, x.tPage, x.seq);
   return driver;
 }
 
 function onInput(seq: number, tPage: number, ev: import('../input/events.ts').RawInput): void {
   // counted first: the page takes the ring again once this is handled (RingWriter.push). A record it writes meanwhile is newer and stays behind in the ring (giveToDriver stops at it)
   ring?.messageHandled();
-  ensureDriver();
-  if (!driver) {
-    post({
-      t: 'input-dropped',
-      seq,
-      reason: 'this engine build has no input exports (it was built before decision 0136)',
-    });
+  const d = ensureDriver();
+  if (d) {
+    submitInOrder(d, ev, seq, tPage, seq);
     return;
   }
-  submitInOrder(driver, ev, seq, tPage, seq);
+  if (fruity?.instance) post({ t: 'input-dropped', seq, reason: NO_INPUT_EXPORTS });
+  else early.hold(ev, seq, tPage);
 }
 // an input the Worker queues itself (a message: the ring refused the event when the page sent it; the exit request): the ring's records the page wrote before it are given to the driver first, those
 // below `below`. The page writes no record after a message until the Worker has handled it (RingWriter.push), so the ring holds none newer than it: no scheduler point or idle takes one ahead of it (#2040)

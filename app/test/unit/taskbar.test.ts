@@ -172,10 +172,12 @@ describe('the syscmd event on the IdleDriver road (decision 0272: the same road 
     r.idle(2);
     expect(r.calls.filter((c) => c.startsWith('syscmd'))).toEqual(['syscmd 6 f120']);
   });
-  it('is dropped before the first idle, like every input', () => {
+  it('waits in the queue before the first idle, and is given at it, like every input', () => {
     const r = rig(true);
-    expect(r.d.submit(press, 1, 0)).toBe('dropped');
+    expect(r.d.submit(press, 1, 0)).toBe('queued');
     expect(r.calls).toEqual([]);
+    r.idle(1);
+    expect(r.calls.filter((c) => c.startsWith('syscmd'))).toEqual(['syscmd 6 f120']);
   });
   it('a build without the export refuses it (the engine did not take it) and the engine is not resumed for it', () => {
     const r = rig(false);

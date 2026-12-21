@@ -36,8 +36,8 @@ export function engineState(c: EngineClockState, now: number): EngineStateText {
   if (c.firstIdleAt === null)
     return {
       state: 'starting',
-      text: `Engine: starting (${secs(now - c.startedAt)}) - input is ignored until its first idle`,
-      inputAccepted: false,
+      text: `Engine: starting (${secs(now - c.startedAt)}) - input waits for its first idle`,
+      inputAccepted: true,
     };
   const idleNow = c.lastResumeAt === null || (c.lastIdleAt !== null && c.lastIdleAt >= c.lastResumeAt);
   if (idleNow) return { state: 'idle', text: 'Engine: waiting for input (idle)', inputAccepted: true };

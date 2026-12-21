@@ -90,13 +90,25 @@ const down = (x: number, y: number): RawInput => ({ k: 'mouse', kind: IN.BDOWN, 
 const kd: RawInput = { k: 'key', kind: IN.KDOWN, vk: 0xd, scan: 0x1c, ext: 0 };
 
 describe("IdleDriver: the engine's idle in wall-clock mode", () => {
-  it('drops input that arrives before the first idle (S-input-before-idle) and says so', () => {
+  it('input that arrives before the first idle waits in the queue; the first idle gives it to the engine, in order', () => {
     const r = rig();
-    expect(r.d.submit(move(1, 1), 1, 0)).toBe('dropped');
-    expect(r.d.stats.droppedBeforeIdle).toBe(1);
-    expect(r.dropped).toEqual([[1, expect.stringContaining('first idle')]]);
+    expect(r.d.submit(move(1, 1), 1, 0)).toBe('queued');
+    expect(r.d.submit(kd, 2, 0)).toBe('queued');
     expect(r.calls).toEqual([]);
     expect(r.d.ready).toBe(false);
+    r.idle(1, 36_000_000_000, 0);
+    expect(r.calls.filter((c) => !c.startsWith('clock'))).toEqual(['mouse 1 1 1 0', 'key 5 d 1c 0']);
+    expect(r.dropped).toEqual([]);
+    expect(r.d.ready).toBe(true);
+  });
+
+  it('input around the first idle reaches the engine: before it at that idle, after it at the next one', () => {
+    const r = rig();
+    r.d.submit(move(1, 1), 1, 0);
+    r.idle(1, 36_000_000_000, 0);
+    expect(r.d.submit(move(2, 2), 2, 0)).toBe('queued');
+    r.idle(2, 36_000_001_000, 0);
+    expect(r.calls.filter((c) => !c.startsWith('clock'))).toEqual(['mouse 1 1 1 0', 'mouse 1 2 2 0']);
   });
 
   it('at an idle with a deadline it waits (real time = virtual time at rate 1) and resumes the engine at the deadline, in ticks', () => {

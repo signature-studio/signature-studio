@@ -1,7 +1,8 @@
 // The order of the page's input between the input ring and the engine (decisions 0141, 0223, 0280). The ring holds the records in the order the page wrote them, and the IdleDriver's queue (what the Worker
 // took from the ring and has not given the engine) is always older than the ring. While the engine runs, its scheduler points take the records (takeAtPoll: the runtime queues them itself, but not while
 // the driver's queue holds input); at the engine's idle the Worker takes the rest (giveToDriver, takeAtIdle) and hands it to the IdleDriver as one batch. Each function keeps the order of the records it takes, and a pointer move
-// that waits for the next input of its target is held in a MoveMerger, which is the oldest thing taken and goes first. No DOM, no wasm: the functions take the ring and a sink (test/unit/worker-input.test.ts).
+// that waits for the next input of its target is held in a MoveMerger, which is the oldest thing taken and goes first. An input the page sends before the driver exists waits in EarlyInputs, in the same order.
+// No DOM, no wasm: the functions take the ring and a sink (test/unit/worker-input.test.ts).
 import { isPointerMove, sameMoveTarget, type DetachedRaw, type MouseRaw, type RawInput } from '../input/events.ts';
 import { takenAtSchedulerPoint, type RingRecord } from '../input/ring.ts';
 import type { IdleDriver, Injected } from './idle-driver.ts';
@@ -145,6 +146,44 @@ export function submitAfterRing(
 ): ReturnType<IdleDriver['submit']> {
   giveToDriver(ring, merger, merged, d, below);
   return d.submit(ev, seq, tPage);
+}
+
+/** an input held by EarlyInputs: the page's sequence number, the event time and the event */
+export interface HeldInput {
+  ev: RawInput;
+  seq: number;
+  tPage: number;
+}
+
+/**
+ * The page's inputs that came before the engine's driver exists. The driver is made with the engine's input exports, which exist once the engine's wasm is instantiated (run()), so a message
+ * of the start-up has nowhere to go yet. They are kept here in the order the page sent them, and the Worker gives them to the driver when it makes it (ensureDriver), ahead of the ring's records
+ * behind them. As in the driver's queue, a move of the same target as the last one replaces it (reported as merged), and at most `max` are kept: the rest is reported dropped.
+ */
+export class EarlyInputs {
+  private readonly list: HeldInput[] = [];
+  private readonly dropped: (seq: number, reason: string) => void;
+  private readonly max: number;
+
+  constructor(dropped: (seq: number, reason: string) => void, max = 256) {
+    this.dropped = dropped;
+    this.max = max;
+  }
+
+  hold(ev: RawInput, seq: number, tPage: number): void {
+    const last = this.list[this.list.length - 1];
+    if (last && sameMoveTarget(last.ev, ev)) {
+      this.dropped(last.seq, 'merged into a later move');
+      this.list[this.list.length - 1] = { ev, seq, tPage };
+    } else if (this.list.length >= this.max) {
+      this.dropped(seq, `the input queue is full (${this.max})`);
+    } else this.list.push({ ev, seq, tPage });
+  }
+
+  /** the held inputs, in the order the page sent them; the list is emptied */
+  take(): HeldInput[] {
+    return this.list.splice(0);
+  }
 }
 
 /** the inputs the runtime took inline at a scheduler point, as the engine accepted them: a move merged from several page records answers with each of its numbers */

@@ -10,7 +10,7 @@
 //         its clock ahead of the wall clock, decision 0147's slices) is kept up to `maxLeadMs`, so the long-run speed is 1.000; a larger one is cut the same way, so a wait never exceeds the virtual distance to the deadline by more than that.
 //     the engine is then resumed with that deadline in ticks (> 0 = "move the clock there");
 //   - an input that arrives while the engine is idle is given at once and cancels the timer.
-// Input that arrives before the first idle is DROPPED and counted (S-input-before-idle: what the user pointed at was the start-up picture, not the screen the click would reach a minute later).
+// Input that arrives before the first idle waits in the queue like input that arrives while the engine is busy: the first idle gives it to the engine, in order, so the start-up does not swallow the keys and clicks the person made during it.
 // Input that arrives while the engine is busy (the Worker's event loop turns at thread switches too) is queued, consecutive moves of one target merged (S-move-merge, like the engine's own S-mousemove-coalesce; a detached window's moves merge per window), at most `maxQueue`.
 // Nothing here touches the DOM or the wasm module: the engine's exports and the clock are passed in, so the state machine is tested without a browser (test/unit/idle-driver.test.ts).
 import { sameMoveTarget, type DetachedRaw, type RawInput, type TextRaw } from '../input/events.ts';
@@ -64,7 +64,6 @@ export interface DriverStats {
   injected: number;
   rejected: number;
   dropped: number;
-  droppedBeforeIdle: number;
   merged: number;
   overflow: number;
   idleCount: number;
@@ -88,7 +87,6 @@ export const newDriverStats = (): DriverStats => ({
   injected: 0,
   rejected: 0,
   dropped: 0,
-  droppedBeforeIdle: 0,
   merged: 0,
   overflow: 0,
   idleCount: 0,
@@ -171,10 +169,6 @@ export class IdleDriver {
 
   /** a raw event from the page */
   submit(ev: RawInput, seq: number, tPage: number): 'dropped' | 'applied' | 'queued' {
-    if (!this.started) {
-      this.dropBeforeIdle(seq);
-      return 'dropped';
-    }
     if (this.idle) {
       this.turnStart = this.host.now();
       this.apply([{ ev, seq, tPage }]);
@@ -189,21 +183,11 @@ export class IdleDriver {
    */
   submitBatch(list: readonly { ev: RawInput; seq: number; tPage: number }[]): void {
     if (list.length === 0) return;
-    if (!this.started) {
-      for (const it of list) this.dropBeforeIdle(it.seq);
-      return;
-    }
     for (const it of list) this.enqueue(it.ev, it.seq, it.tPage);
     if (this.idle) {
       this.turnStart = this.host.now();
       this.apply(this.queue.splice(0));
     }
-  }
-
-  private dropBeforeIdle(seq: number): void {
-    this.stats.dropped++;
-    this.stats.droppedBeforeIdle++;
-    this.hooks.dropped?.(seq, 'the engine has not reached its first idle: input is dropped');
   }
 
   /** input that the engine is busy with waits here (its own order; a move of the same target as the last one replaces it) */
