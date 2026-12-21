@@ -245,3 +245,34 @@ export default defineScenario({
 - 「消えない表示」は、`#status`・`#audio-status`・`#taskbar` を除く `role=status`・`role=alert`・`aria-live` の要素で数える。
 - `wrangler dev --local` は br の本体を gzip に変換して返す(観測)。そのため `Content-Encoding` は Worker を直接呼んだ応答で確かめる。
 - 一時ファイルは `.tmp-e2e-*` に置き、終わると消す。Chromium の本体は Playwright の既定の場所(リポジトリの外)に入る。
+
+## 設定の値の位置(settings、#2903)
+
+診断 `settings/diag-value-controls-places`(`tools/e2e/scenarios/settings/`)は、ウィンドウ一覧に出ない 2 つの操作の位置を画素から求める。ok は開始時と終了時のエンジン待機(`engine-idle`)だけで決まり、位置は `notes` と `results`(`autosave`・`output`)に出る。位置は DPR 1 のウィンドウ内の offset(dx, dy)と大きさ(w, h)で書き、DPR 2 ではウィンドウの大きさに比例させる。`ownPage` で動き、共有ページの表示デバイスを残さない。
+
+- File > Backup の Autosave: 節の画素から、同じ幅の上下 2 本の横線(14〜28 px(DPR 1)離れ、両端に縦の辺)を持つ最初のフレームを操作部とする。その中心を押し、出たウィンドウの数を数える。2 項目以上の一覧が 1 つ出たときだけ、それを Autosave の一覧と見なして高さから項目数を出す。Escape で閉じる。値は変えない。フレームが無いときは押さず、未測定とする。
+- Audio > Input / output の Output device: 項目を順に選ぶ。選んだ後、行の下で変わった画素の最大の連結領域が横長の帯(幅 4 項目以上・高さ 2 項目以下、DPR 1)なら、その項目で Buffer length スライダーが現れたとする。文字は読めないので、項目の名前は決めない。
+- 終わりに Output device を開始時の項目へ戻す。行の画素が開始時と同じで、残りの差が雑音の上限(DPR 1 で 150 px、DPR 2 は面積比で換算)未満の項目を戻し先とする。Autosave は値を変えないので戻さない。
+
+この節の値は、まだ CI の実行で測っていない。`tools/e2e/run.mjs` は配信用の `wrangler dev --local` を起動するため、ローカルでは実行しない(L-112・L-132)。次の CI の実行で `settings/diag-value-controls-places` の notes と results を読み、下の表へ書き写す。`--shots DIR` を付けると、シナリオの画像として `autosave-popup.png`・`audio-io-before.png`・`slider-item-N.png` が出る(`end.png` は run.mjs が毎回書く)。
+
+| 操作 | DPR 1 の位置(dx, dy, w, h) | 項目数 | DPR 2 で同じ位置が押せたか |
+|---|---|---|---|
+| Autosave(File > Backup の操作部) | 未測定 | 未測定 | 未測定 |
+| Output device(Audio > Input / output の一覧)の押す点 | 未測定(ウィンドウ内の dx・dy は notes の `Output device press at DPR 1 offset` から書く。パネル内では dx 100、dy 40) | 未測定 | 未測定 |
+| Buffer length スライダー(Browser Audio Output の項目) | 未測定 | 未測定(項目の番号) | 未測定 |
+
+未測定の内容:
+
+- Autosave のフレームの位置、押した後のポップアップの数と高さ、項目数。
+- Output device の項目数と、Browser Audio Output の項目の番号。文字は画素から読めないため、番号はスライダーが現れた項目でしか決まらない。
+- Buffer length スライダーの左端・右端・y(DPR 1 の dx・dy・w・h)と、DPR 2 での位置。
+- 出力デバイスを開始時の項目へ戻せたか。
+
+判定の仮定(CI で確かめる):
+
+- フレームの条件(`BOX`: 幅 100 px 以上、高さ 14〜28 px)、帯の条件(`STRIP`: 幅 4 項目以上、高さ 2 項目以下)、雑音の上限(`CHANGED_MIN_PX`)。フレームや帯が見つからないときは、その値を未測定と書き、推測の座標では押さない。
+- Autosave の操作部は、上から最初のフレームを Autosave の一覧と見なす。押して 2 項目以上の一覧が出なければ項目数は未測定とする。ただし、押した先が Autosave の一覧ではなく別の操作だった場合は、その操作が働いた可能性を否定できない(identity は画素からは確かめていない)。
+- Output device の行は、パネル内の dy 28〜53(DPR 1、`OUTPUT_ROW`)の帯とみなす。画素から求めていない仮定である。行の外で文字が変わると、デバイス名の変化を Buffer length スライダーと誤って判定しうる。押す点(dy 40)は帯の中にある。
+
+DPR 2 で同じ位置が押せたかは、`4k-dpr2` の run の結果(notes)を見て書く。`features/*.tsv` の行は変えていない(#2799 の担当)。
