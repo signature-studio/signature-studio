@@ -4,7 +4,7 @@
 // SHA-256 of a rectangle), the engine's log lines (the theme file the engine opens), the guest's memory text (Debug, Info). Nothing is read by OCR.
 import { absoluteRect, subtree, rootOf } from './dump.mjs';
 import { windowTable, openLids, newWindows, closeNew, pixelHashRegion, guestText, waitTable, persist, picture } from './common.mjs';
-import { regionHash } from './picture.mjs';
+import { clipRect, regionHash } from './picture.mjs';
 import { sleep } from './flow.mjs';
 import { place } from './layout.mjs';
 
@@ -73,6 +73,13 @@ export function rectOf(w) {
 /** the picture hash of the settings window (guest px rectangle) */
 export const hashWin = (guest, w) => pixelHashRegion(guest, rectOf(w));
 
+/** the picture hash of a panel rectangle when it overlaps the picture; null when empty or completely off-screen */
+async function hashVisiblePanel(guest, rect) {
+  if (!rect || rect.w <= 0 || rect.h <= 0) return null;
+  const pic = await picture(guest);
+  return clipRect(pic, rect) !== null ? regionHash(pic, rect) : null;
+}
+
 /** the settings window's session: F10 opens it; close() removes it (and its drop-downs) so the next scenario starts with nothing open */
 export async function openSettings(guest) {
   const base = await openLids(guest);
@@ -92,18 +99,45 @@ export async function settingsOpened(guest, ms = 12000) {
 }
 
 /** the tab of a page is clicked (the selector's tab place); waits until its sheet is the visible one; returns the sheet's lid or null */
-export async function goTab(guest, name) {
+export async function goTab(guest, name, { anyCaption = false, panelCount = null, ms = 8000 } = {}) {
+  const ratio = TAB_CLICK[name];
+  if (ratio === undefined) return null;
   const t0 = await windowTable(guest);
   const w = settingsWin(t0);
   const sel = w ? selectorIn(t0, w.lid) : null;
   if (!sel) return null;
   const r = absoluteRect(t0, sel.lid);
-  const c = place(r, TAB_CLICK[name], 0.5);
-  await guest.click(c.x, c.y);
-  const sheet = await waitTable(guest, async (t) => {
+  if (!r) return null;
+  const prev = visibleSheets(t0, w.lid);
+  const prevLid = prev.length === 1 ? prev[0].lid : null;
+  const matchSheet = (t) => {
     const ww = settingsWin(t);
-    return ww ? sheetNamed(t, ww.lid, name) : null;
-  }, 8000);
+    if (!ww) return null;
+    if (!anyCaption) return sheetNamed(t, ww.lid, name);
+    const vis = visibleSheets(t, ww.lid);
+    if (vis.length !== 1) return null;
+    if (panelCount !== null) return panelsOf(t, vis[0].lid).length === panelCount ? vis[0] : null;
+    return prevLid === null || vis[0].lid !== prevLid ? vis[0] : null;
+  };
+  const c = place(r, ratio, 0.5);
+  await guest.click(c.x, c.y);
+  let sheet = await waitTable(guest, async (t) => matchSheet(t), anyCaption && panelCount !== null ? Math.min(ms, 2500) : ms);
+  // localized tab captions can shift a tab's x offset on TQuickSheetSelector; when panelCount is known, scan nearby slots
+  if (!sheet && anyCaption && panelCount !== null) {
+    const slots = Array.from({ length: 10 }, (_, i) => i).sort((a, b) => Math.abs((a + 0.5) / 10 - ratio) - Math.abs((b + 0.5) / 10 - ratio));
+    for (const slot of slots) {
+      const tt = await windowTable(guest);
+      sheet = matchSheet(tt);
+      if (sheet) break;
+      const ww = settingsWin(tt);
+      const ss = ww ? selectorIn(tt, ww.lid) : null;
+      const rr = ss ? absoluteRect(tt, ss.lid) : null;
+      if (!rr) break;
+      await guest.click(rr.x + ((slot + 0.5) * rr.w) / 10, rr.y + rr.h / 2);
+      sheet = await waitTable(guest, async (t) => matchSheet(t), Math.min(ms, 700));
+      if (sheet) break;
+    }
+  }
   await sleep(400);
   return sheet ? sheet.lid : null;
 }
@@ -161,6 +195,22 @@ export async function panelOnPage(guest, page, title, s) {
   if (!sheet) return null;
   const p = panelNamed(t, sheet.lid, title);
   return p ? { panel: p, sheet, t, w } : null;
+}
+
+/** the panel at 0-based `index` on the sole visible settings sheet (matching `sheetLid` and `expectedCount` when given); null when missing or geometry is invalid */
+export function panelAtOnActiveSheet(t, index, { sheetLid = null, expectedCount = null } = {}) {
+  if (!Number.isInteger(index) || index < 0) return null;
+  const w = settingsWin(t);
+  if (!w) return null;
+  const vis = visibleSheets(t, w.lid);
+  if (vis.length !== 1) return null;
+  const sheet = vis[0];
+  if (sheetLid !== null && sheet.lid !== sheetLid) return null;
+  const panels = panelsOf(t, sheet.lid);
+  if (expectedCount !== null && panels.length !== expectedCount) return null;
+  const panel = panels[index] ?? null;
+  if (!panel || !panel.rect || panel.rect.w <= 0 || panel.rect.h <= 0) return null;
+  return { panel, sheet, t, w };
 }
 
 /** the popup (a TQuickPopupMenuWindow) that appeared since the base, or null */
@@ -310,8 +360,11 @@ export async function languageRun(ctx, index) {
     await goTab(g, 'General');
     const pn = await panelOnPage(g, 'General', /^Language/, s);
     if (!pn) return { ok: false, engineState: await engineState(g), notes: ['no Language panel on General'], results: {} };
+    const prePanels = panelsOf(pn.t, pn.sheet.lid);
+    const panelIndex = prePanels.findIndex((p) => p.lid === pn.panel.lid);
     const L = pn.panel.rect;
-    const h0 = await pixelHashRegion(g, L);
+    const h0 = panelIndex >= 0 ? await hashVisiblePanel(g, L) : null;
+    if (h0 === null) return { ok: false, engineState: await engineState(g), notes: ['Language panel index or visible rectangle invalid on General'], results: {} };
     const open0 = inPanel(L, pn.w, 60, 30);
     await g.click(open0.x, open0.y);
     await sleep(900);
@@ -320,21 +373,24 @@ export async function languageRun(ctx, index) {
     const at = itemPlace(pop, index, 8);
     await g.click(at.x, at.y);
     await sleep(1200);
-    // the change of the language stops the engine (a known defect): the display is then not judged, and the stop is written to the results
+    // confirm the engine remains idle after choosing a language before judging the panel and reloading
     const stoppedState = await engineState(g);
     if (stoppedState !== 'engine-idle') {
       return { ok: false, engineState: stoppedState, notes: [`item ${index}: the engine is ${stoppedState} after the choice; the panel is not judged`], results: { index, stopped: true, changed: null, afterReloadDiffers: null } };
     }
     await goTab(g, 'General');
     const open = (await s.popups()).length;
-    const h1 = await pixelHashRegion(g, (await panelOnPage(g, 'General', /^Language/, s))?.panel.rect ?? L);
-    await s.reopen();
-    await goTab(g, 'General');
-    const pn2 = await panelOnPage(g, 'General', /^Language/, s);
-    const h2 = pn2 ? await pixelHashRegion(g, pn2.panel.rect) : null;
+    const h1 = await hashVisiblePanel(g, (await panelOnPage(g, 'General', /^Language/, s))?.panel.rect ?? L);
+    const w2 = await s.reopen();
+    // after reload the Settings tab and Language panel captions are localized, so locate General and the panel by recorded panel count/index
+    const sheet2 = w2 ? await goTab(g, 'General', { anyCaption: true, panelCount: prePanels.length }) : null;
+    const pn2 = sheet2 !== null ? panelAtOnActiveSheet(await windowTable(g), panelIndex, { sheetLid: sheet2, expectedCount: prePanels.length }) : null;
+    const h2 = pn2 ? await hashVisiblePanel(g, pn2.panel.rect) : null;
     const state = await engineState(g);
-    const ok = open === 0 && h1 !== h0 && h2 !== null && h2 !== h0 && state === 'engine-idle';
-    return { ok, engineState: state, notes: [`item ${index}: drop-down closed ${open === 0}; panel changed ${h1 !== h0}; after reload the panel is drawn and differs from English ${h2 !== null && h2 !== h0}`], results: { index, stopped: false, popupsAfter: open, changed: h1 !== h0, afterReloadDiffers: h2 !== h0 } };
+    const changed = h1 !== null && h1 !== h0;
+    const afterReloadDiffers = h2 !== null && h2 !== h0;
+    const ok = open === 0 && changed && afterReloadDiffers && state === 'engine-idle';
+    return { ok, engineState: state, notes: [`item ${index}: drop-down closed ${open === 0}; panel changed ${changed}; after reload the panel is drawn and differs from English ${afterReloadDiffers}`], results: { index, stopped: false, popupsAfter: open, changed, afterReloadDiffers, panelIndex, panelFoundAfterReload: pn2 !== null } };
   });
 }
 
