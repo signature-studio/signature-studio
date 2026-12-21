@@ -342,12 +342,12 @@ topbar/click/precount	topbar	action	Precount(点灯)	topbar/click/precount	featu
 topbar/click/loop-record	topbar	action	Loop record(点灯)	topbar/click/loop-record	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
 topbar/click/blend-record	topbar	action	Blend record(点灯)	topbar/click/blend-record	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
 topbar/click/start-on-input	topbar	action	Start on input(点灯)	topbar/click/start-on-input	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
-topbar/click/view-pl	topbar	action	View pl(ウィンドウの切り替え)	topbar/click/view-pl	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
-topbar/click/view-pr	topbar	action	View pr(ウィンドウの切り替え)	topbar/click/view-pr	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
-topbar/click/view-ss	topbar	action	View ss(ウィンドウの切り替え)	topbar/click/view-ss	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
-topbar/click/view-fx	topbar	action	View fx(ウィンドウの切り替え)	topbar/click/view-fx	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
-topbar/click/view-sb	topbar	action	View sb(ウィンドウの切り替え)	topbar/click/view-sb	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
-topbar/click/view-projpicker	topbar	action	View projpicker(ウィンドウの切り替え)	topbar/click/view-projpicker	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/click/view-pl	topbar	action	View pl(ウィンドウの切り替え)	topbar/click/view-pl	features/topbar.tsv	scenarios/topbar/click-view-pl.mjs (下段の 4 番目のアイコンを画素から特定。TEventEditForm の題名 Playlist の有無で開閉を見る。前に開いていれば 1 回目で前に出るので、閉じてから判定する)	index
+topbar/click/view-pr	topbar	action	View pr(ウィンドウの切り替え)	topbar/click/view-pr	features/topbar.tsv	scenarios/topbar/click-view-pr.mjs (下段の 3 番目のアイコンを画素から特定。TEventEditForm の題名 Piano roll の有無で開閉を見る)	index
+topbar/click/view-ss	topbar	action	View ss(ウィンドウの切り替え)	topbar/click/view-ss	features/topbar.tsv	scenarios/topbar/click-view-ss.mjs (下段の 2 番目のアイコンを画素から特定。TStepSeqForm の有無で開閉を見る。前に開いていれば 1 回目で前に出るので、閉じてから判定する)	index
+topbar/click/view-fx	topbar	action	View fx(ウィンドウの切り替え)	topbar/click/view-fx	features/topbar.tsv	scenarios/topbar/click-view-fx.mjs (下段の 5 番目のアイコンを画素から特定。TFXForm の有無で開閉を見る。前に開いていれば 1 回目で前に出るので、閉じてから判定する)	index
+topbar/click/view-sb	topbar	action	View sb(ウィンドウの切り替え)	topbar/click/view-sb	features/topbar.tsv	scenarios/topbar/click-view-sb.mjs (下段の 1 番目のアイコンを画素から特定。ウィンドウ一覧の子ウィンドウ TSampleListForm の有無で開閉を見る)	index
+topbar/click/view-projpicker	topbar	action	View projpicker(ウィンドウの切り替え)	topbar/click/view-projpicker	features/topbar.tsv	scenarios/topbar/click-view-projpicker.mjs (下段の 7 番目のアイコンを画素から特定。左クリックで点に TQuickPopupMenuWindow が出る。Escape で閉じる)	index
 topbar/click/view-plugpicker	topbar	action	View plugpicker(ウィンドウの切り替え)	topbar/click/view-plugpicker	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
 topbar/click/view-tt	topbar	action	View tt(ウィンドウの切り替え)	topbar/click/view-tt	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
 topbar/click/view-kb	topbar	action	View kb(ウィンドウの切り替え)	topbar/click/view-kb	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
