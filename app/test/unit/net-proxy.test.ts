@@ -318,6 +318,30 @@ describe('POST /_net WinINet HTTP relay', () => {
 });
 
 describe('same-origin /_wv2/ reverse proxy and bridge', () => {
+  it.each([
+    ['https://app.example/_wv2/sounds.flcloud.com/', 'https://sounds.flcloud.com'],
+    ['https://outside.example/_wv2/sounds.flcloud.com/', 'https://api.flcloud.com'],
+    ['https://app.example/_wv2/outside.example/', 'https://api.flcloud.com'],
+  ])('translates the API write origin only from a same-origin, allowlisted referrer (%s)', async (referer, origin) => {
+    const body = JSON.stringify({ preview: true });
+    const fetcher = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      expect(url).toBe('https://api.flcloud.com/preview');
+      expect(init?.method).toBe('POST');
+      expect(headers.get('Origin')).toBe(origin);
+      expect(headers.get('Referer')).toBe(`${origin}/`);
+      expect(new TextDecoder().decode(init?.body as ArrayBuffer)).toBe(body);
+      return Response.json({ success: true });
+    });
+    const request = new Request('https://app.example/_wv2/api.flcloud.com/preview', {
+      method: 'POST',
+      headers: { Origin: 'https://app.example', Referer: referer, 'Sec-Fetch-Site': 'same-origin' },
+      body,
+    });
+    expect(await (await handleWv2Proxy(request, fetcher)).json()).toEqual({ success: true });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
   it('rewrites HTML URLs, injects /_wv2-bridge.js, strips X-Frame-Options/CF cookies, and preserves COEP+CORP', async () => {
     let seenCookie: string | null = null;
     const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -750,6 +774,7 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
     const windowListeners = new Map<string, ((ev: unknown) => void)[]>();
     let navigateHandler: ((ev: Record<string, unknown>) => void) | null = null;
     const fetchCalls: string[] = [];
+    const fetchOptions: (RequestInit | undefined)[] = [];
     let fetchImpl: (url: string) => Promise<Response> = async (url) => {
       fetchCalls.push(url);
       return new Response('ok', { status: 200 });
@@ -849,8 +874,9 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
         list.push(fn);
         windowListeners.set(type, list);
       },
-      fetch: (input: string | URL | Request) => {
+      fetch: (input: string | URL | Request, init?: RequestInit) => {
         const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        fetchOptions.push(init);
         return fetchImpl(u);
       },
     };
@@ -988,7 +1014,7 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
     expect(mockForm.attrs.action).toBe('/_wv2/sounds.cloud.image-line.com/fl-studio-grid');
 
     // 5. All *.image-line.com fetches rewrite to /_wv2/<host>/...
-    const patchedFetch = sandboxWindow.fetch as (input: string) => Promise<Response>;
+    const patchedFetch = sandboxWindow.fetch as typeof fetch;
     await patchedFetch('https://unleash-edge.cloud.image-line.com/api/frontend');
     await patchedFetch('https://image-line.com/api/time');
     await patchedFetch('https://search.cloud.image-line.com/v2/sounds');
@@ -997,6 +1023,11 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
       '/_wv2/image-line.com/api/time',
       '/_wv2/search.cloud.image-line.com/v2/sounds',
     ]);
+    expect(fetchOptions).toEqual([undefined, undefined, undefined]);
+    const post = { method: 'POST', body: '{"preview":true}', credentials: 'include' } as const;
+    await patchedFetch('https://api.flcloud.com/preview', post);
+    expect(fetchCalls.at(-1)).toBe('/_wv2/api.flcloud.com/preview');
+    expect(fetchOptions.at(-1)).toEqual({ ...post, referrer: 'https://app.example/_wv2/sounds.cloud.image-line.com/' });
 
     // 6. Real fetch, Response.json(), and ReadableStreamDefaultReader.read() TypeErrors while alive MUST still reject
     fetchImpl = async () => {

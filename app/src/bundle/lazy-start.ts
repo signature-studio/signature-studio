@@ -3,14 +3,20 @@
 // - the smallest files are admitted at once, up to STARTUP_BURST_BYTES (the burst);
 // - the files after them are paced: the bytes admitted beyond the burst spread over STARTUP_WINDOW_MS (one more burst's worth per window);
 // - a file whose share would reach the end of the window, and every file behind it, waits for the first idle (no timer releases it).
+// The Browser preview modules go first in the part of the queue that waits for idle.
 // The first idle releases every wait, and nothing is paced after it. Fewer than two bursts start before the first idle.
 // If the engine never reaches its first idle, the files that wait are not fetched in the background (an engine read fetches them on demand).
 // A file's size counts in full, including a stored copy that is hashed instead of fetched: the hash costs about as much CPU and I/O as the transfer.
 const STARTUP_BURST_BYTES = 1 << 20;
 const STARTUP_WINDOW_MS = 10_000;
 
-type Sized = { ref: { size: number } };
+type Sized = { ref: { size: number; path: string } };
 type WaitForTurn<T> = (item: T) => Promise<void> | undefined;
+// Browser's 5 s preview watchdog includes the first reads of these PE images and WASM modules.
+// Fetch only the runtime images, not the unrelocated copies under seed/. LoadLibrary still maps and instantiates them on demand.
+const PREVIEW_IMAGE = /^(?:oggio\.oggio_x64|elastique_x64)\.[0-9a-f]+\.(?:dll|wasm)$/i;
+const shareOf = (bytes: number): number =>
+  (Math.max(0, bytes - STARTUP_BURST_BYTES) / STARTUP_BURST_BYTES) * STARTUP_WINDOW_MS;
 
 /** Call startEngine(), then begin() with the queue in its order and the wait for each file's turn. `firstIdle` resolves at the engine's first idle. */
 export function startEngineWithLazy<T extends Sized>(
@@ -22,18 +28,31 @@ export function startEngineWithLazy<T extends Sized>(
   startEngine();
   if (items.length === 0) return Promise.resolve();
   const startedAt = performance.now();
+  const preview: T[] = [];
+  const regular: T[] = [];
+  for (const item of items) (PREVIEW_IMAGE.test(item.ref.path) ? preview : regular).push(item);
   const burst = new Set<T>();
   let burstBytes = 0;
-  for (const item of items.toSorted((a, b) => a.ref.size - b.ref.size)) {
+  for (const item of regular.toSorted((a, b) => a.ref.size - b.ref.size)) {
     if (burstBytes + item.ref.size > STARTUP_BURST_BYTES) break;
     burst.add(item);
     burstBytes += item.ref.size;
   }
-  const ordered = [...burst, ...items.filter((item) => !burst.has(item))];
+  const rest = regular.filter((item) => !burst.has(item));
+  let startupCount = 0;
+  let startupBytes = burstBytes;
+  for (const item of rest) {
+    startupBytes += item.ref.size;
+    if (shareOf(startupBytes) >= STARTUP_WINDOW_MS) break;
+    startupCount++;
+  }
+  const idleOnly = new Set(preview.length > 0 ? [...preview, ...rest.slice(startupCount)] : []);
+  const ordered = [...burst, ...rest.slice(0, startupCount), ...preview, ...rest.slice(startupCount)];
   let admittedBytes = 0;
   return begin(ordered, (item) => {
+    if (idleOnly.has(item)) return firstIdle;
     admittedBytes += item.ref.size;
-    const share = (Math.max(0, admittedBytes - STARTUP_BURST_BYTES) / STARTUP_BURST_BYTES) * STARTUP_WINDOW_MS;
+    const share = shareOf(admittedBytes);
     if (share >= STARTUP_WINDOW_MS) return firstIdle;
     const delay = share - (performance.now() - startedAt);
     if (delay <= 0) return undefined;

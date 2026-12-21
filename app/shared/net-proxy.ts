@@ -1525,16 +1525,15 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
     var patchedFetch = function fetch(input, init) {
       var raw = typeof input === 'string' ? input : input instanceof URL ? input.href : (input && typeof input === 'object' && typeof input.url === 'string' ? input.url : '');
       if (isDisallowedExternal(raw)) return Promise.resolve(new Response(null, { status: 204 }));
-      var p;
-      if (typeof input === 'string') p = origFetch.call(window, rewriteUrl(input), init);
-      else if (input instanceof URL) p = origFetch.call(window, rewriteUrl(input.href), init);
-      else if (input && typeof input === 'object' && typeof input.url === 'string') {
-        var next = rewriteUrl(input.url);
-        p = next !== input.url ? origFetch.call(window, new Request(next, input), init) : origFetch.call(window, input, init);
-      } else {
-        p = origFetch.call(window, input, init);
+      var next = rewriteUrl(raw);
+      var method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+      if (hostPrefix && method !== 'GET' && method !== 'HEAD' && (next.startsWith(prefix) || next.startsWith(window.location.origin + prefix))) {
+        // History exposes the upstream path without /_wv2/<host>/. Preserve the initiating face for API writes without forwarding its path or query.
+        init = Object.assign({}, init, { referrer: window.location.origin + hostPrefix + '/' });
       }
-      return suppressUnloadTypeError(p);
+      if (typeof input === 'string' || input instanceof URL) input = next;
+      else if (raw && next !== raw) input = new Request(new URL(next, window.location.origin), input);
+      return suppressUnloadTypeError(origFetch.call(window, input, init));
     };
     try {
       Object.defineProperty(patchedFetch, 'toString', {
@@ -1840,6 +1839,20 @@ export async function handleWv2Proxy(request: Request, fetcher: FetchLike = fetc
   const method = request.method.toUpperCase();
   if (!ALLOWED_METHODS.has(method)) return relayError(405, 'method not allowed');
 
+  // A same-origin proxy fetch reports the app's Origin, not the upstream document's. When the bridge supplies a proxied referrer, translate that source
+  // rather than claiming the API's own origin. The referrer is only used after the request origin and destination have passed the checks above.
+  let sourceOrigin = parsed.url.origin;
+  const referer = request.headers.get('Referer');
+  if (origin && referer && method !== 'GET' && method !== 'HEAD') {
+    try {
+      const ref = new URL(referer);
+      if (ref.origin === reqUrl.origin) {
+        sourceOrigin = parseWv2ProxyPath(ref.pathname, '')?.url.origin ?? sourceOrigin;
+      }
+    } catch {
+      /* Not a proxied document. */
+    }
+  }
   const upHeaders = new Headers();
   request.headers.forEach((v, k) => {
     const lk = k.toLowerCase();
@@ -1852,8 +1865,8 @@ export async function handleWv2Proxy(request: Request, fetcher: FetchLike = fetc
     }
     upHeaders.set(lk, v);
   });
-  upHeaders.set('Origin', parsed.url.origin);
-  upHeaders.set('Referer', `${parsed.url.origin}/`);
+  upHeaders.set('Origin', sourceOrigin);
+  upHeaders.set('Referer', `${sourceOrigin}/`);
   if (!upHeaders.has('user-agent')) {
     upHeaders.set('user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Edg/131.0.0.0');
   }
