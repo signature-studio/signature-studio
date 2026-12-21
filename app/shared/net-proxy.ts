@@ -1820,6 +1820,9 @@ async function readRewritableText(upstream: Response): Promise<string | null> {
   return text + decoder.decode();
 }
 
+/** Bot-detection helper paths (upstream path) that a WebView2 page requests. The upstream answers them with 404, so they are closed with 204 and never sent upstream. */
+const WV2_CLOSED_UPSTREAM_PREFIXES: readonly string[] = ['/cdn-cgi/challenge-platform/', '/cdn-cgi/beacon/'];
+
 /**
  * Handles same-origin WebView2 reverse proxy requests (`/_wv2/<host>/<path>?<query>`). A top-level document is refused, and so is a request from another site (WEB-09).
  * Every response carries WV2_FRAME_CSP, refusals included, because the content is read as a frame (ADR-012 Stage 1).
@@ -1848,6 +1851,9 @@ async function proxyWv2Request(request: Request, fetcher: FetchLike): Promise<Re
 
   const method = request.method.toUpperCase();
   if (!ALLOWED_METHODS.has(method)) return relayError(405, 'method not allowed');
+  if (WV2_CLOSED_UPSTREAM_PREFIXES.some((prefix) => parsed.url.pathname.startsWith(prefix))) {
+    return new Response(null, { status: 204, headers: baseRelayHeaders() });
+  }
 
   const upHeaders = new Headers();
   request.headers.forEach((v, k) => {
