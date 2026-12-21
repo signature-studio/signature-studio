@@ -86,22 +86,20 @@ function isShownChain(byId, lid) {
 
 function findPlaylistUnder(table, workspaceLid, byId) {
   const descendants = subtree(table, workspaceLid);
-  const candidates = [];
   for (const c of descendants) {
     if (c.cls !== PLAYLIST_CLASS || c.w < 1 || c.h < 1 || !isShownChain(byId, c.lid)) continue;
     const cap =
       (table.children ?? []).find((k) => k.parent === c.lid && k.cls === CAPTION_CLASS && k.vis && k.h > 0) ?? null;
     const label = c.text || cap?.text || '';
-    if (/^Piano roll/i.test(label)) continue;
-    candidates.push({ win: c, cap, label });
+    if (/^Playlist/i.test(label)) return { win: c, cap, label };
   }
-  return candidates.find((x) => /^Playlist/i.test(x.label)) ?? candidates[0] ?? null;
+  return null;
 }
 
 /**
  * guest px point inside the scrollable Playlist grid (`TEventEditForm`) docked under `workspaceLid` (clipped to `workspaceRect`),
- * scaling past Pattern Picker + Track Headers (280 px at DPR 1) and caption/toolbar/ruler (60 px at DPR 1), and avoiding higher-z-order
- * visible sibling windows (such as Mixer `TFXForm`) at the target X. Returns null when no visible Playlist intersects `workspaceRect`.
+ * scaling past Pattern Picker + Track Headers (280 px at DPR 1) and caption/toolbar/ruler (60 px at DPR 1) and staying inside
+ * the upper track grid (up to 180 px below the ruler at DPR 1). Returns null when no visible Playlist intersects `workspaceRect`.
  */
 export function playlistGridPoint(table, workspaceLid, workspaceRect, dpr = 1) {
   if (!table || !workspaceRect || workspaceRect.w < 1 || workspaceRect.h < 1) return null;
@@ -126,21 +124,8 @@ export function playlistGridPoint(table, workspaceLid, workspaceRect, dpr = 1) {
   const gx1 = clipRight - PLAYLIST_SCROLLBAR_PX1 * scale;
   const x = gx0 < gx1 ? (gx0 + gx1) / 2 : clipLeft + (clipRight - clipLeft) * 0.75;
 
-  let gy0 = Math.max(clipTop, plRect.y + PLAYLIST_GRID_TOP_Y1 * scale);
-  let gy1 = clipBottom - PLAYLIST_SCROLLBAR_PX1 * scale;
-  const children = table.children ?? [];
-  const plIdx = children.findIndex((c) => c.lid === pl.win.lid);
-  if (plIdx >= 0 && gy0 < gy1) {
-    const own = new Set([pl.win.lid, ...subtree(table, pl.win.lid).map((c) => c.lid)]);
-    for (let i = plIdx + 1; i < children.length; i++) {
-      const c = children[i];
-      if (own.has(c.lid) || c.w < 1 || c.h < 1 || !isShownChain(byId, c.lid)) continue;
-      const or = absoluteRect(table, c.lid);
-      if (!or || x < or.x || x >= or.x + or.w) continue;
-      if (or.y > gy0 && or.y < gy1 && or.y - 4 > gy0) gy1 = Math.min(gy1, or.y - 4);
-      else if (or.y + or.h > gy0 && or.y + or.h + 4 < gy1) gy0 = Math.max(gy0, or.y + or.h + 4);
-    }
-  }
+  const gy0 = Math.max(clipTop, plRect.y + PLAYLIST_GRID_TOP_Y1 * scale);
+  const gy1 = clipBottom - PLAYLIST_SCROLLBAR_PX1 * scale;
   const y = gy0 < gy1 ? Math.min((gy0 + gy1) / 2, gy0 + PLAYLIST_TARGET_DY1 * scale) : clipTop + (clipBottom - clipTop) * 0.5;
   return { x, y };
 }

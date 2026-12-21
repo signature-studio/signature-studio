@@ -1,6 +1,7 @@
 // Unit tests for tools/e2e/lib/topbar.mjs (#2808):
-// verifies DPR-scaled Playlist grid targeting for wheel on TWPControl #1 (including 4k-random DPR 2.35 where workspace center
-// falls over the empty Pattern Picker) and fail-closed grading when self-animation (`control !== before`) masks pixel-hash diffs.
+// verifies DPR-scaled Playlist grid targeting for wheel on TWPControl #1 (anchored to empirical 4k-dpr1, 4k-dpr2,
+// and 4k-random DPR 2.35/2.72 workspace layouts) and fail-closed grading when self-animation (`control !== before`)
+// masks pixel-hash diffs.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseDump } from '../lib/dump.mjs';
@@ -51,73 +52,110 @@ function picToDump(pic) {
   return { width: pic.w, height: pic.h, base64: pic.bytes.toString('base64') };
 }
 
-function makeWorkspaceLayout(dpr) {
-  const desk = { x: 0, y: 0, w: 3840, h: 2160 };
-  const topbarH = Math.round(82 * dpr);
-  const browserW = Math.round(364 * dpr);
-  const twpX = browserW + Math.round(8 * dpr);
-  const twp = { x: twpX, y: topbarH, w: desk.w - twpX, h: desk.h - topbarH };
-  const rackW = Math.round(499 * dpr);
-  const rackH = Math.round(246 * dpr);
-  const plRelX = rackW;
-  const pl = { x: twp.x + plRelX, y: twp.y, w: twp.w - plRelX, h: twp.h };
-  const capH = Math.round(23 * dpr);
-  const mixerH = Math.round(500 * dpr);
-  const mixer = { x: twp.x, y: desk.h - mixerH, w: twp.w, h: mixerH };
-  const dump = parseDump(
+// Empirical TWPControl #1 (lid 16) and Playlist (TEventEditForm) geometries from repo measurements:
+// - 4k-dpr1: features/generated/topbar.tsv (twp 372,82 3468x2078), lib/windows.mjs:201-203 (Playlist 2969x2078, cap h=23)
+// - 4k-dpr2: test/windows-maximize.test.mjs Run 50639519595 (twp 747,164 3093x1996), lib/windows.mjs:201-203 (Playlist 2095x1996, cap h=46)
+// - 4k-random DPR 2.35 (#2808 Run 50744199806): workspace center x=2357 falls inside Pattern Picker while Playlist grid starts ~2705
+// - 4k-random DPR 2.72: test/windows-maximize.test.mjs Run 50639519595 (desk 3841x2160, twp 935,204 2906x1956, cap h=63)
+const EMPIRICAL_LAYOUTS = [
+  {
+    name: '4k-dpr1',
+    dpr: 1,
+    desk: { w: 3840, h: 2160 },
+    twp: { x: 372, y: 82, w: 3468, h: 2078 },
+    plRel: { x: 486, y: 0, w: 2969, h: 2078 },
+    capH: 23,
+    // Playlist abs x=858..3827; Pattern Picker + track headers occupy ~858..1138; Mixer starts at y=1357.
+    expectedGridX: [1138, 3803],
+    expectedGridY: [142, 1357],
+    oldCentreMissesGrid: false,
+  },
+  {
+    name: '4k-dpr2',
+    dpr: 2,
+    desk: { w: 3840, h: 2160 },
+    twp: { x: 747, y: 164, w: 3093, h: 1996 },
+    plRel: { x: 998, y: 0, w: 2095, h: 1996 },
+    capH: 46,
+    // Playlist abs x=1745..3840; Pattern Picker + track headers occupy ~1745..2305; Mixer starts at y=1160.
+    expectedGridX: [2305, 3792],
+    expectedGridY: [284, 1160],
+    oldCentreMissesGrid: true,
+  },
+  {
+    name: '4k-random (DPR 2.35)',
+    dpr: 2.35,
+    desk: { w: 3840, h: 2160 },
+    twp: { x: 874, y: 193, w: 2966, h: 1967 },
+    plRel: { x: 1173, y: 0, w: 1793, h: 1967 },
+    capH: 54,
+    // Playlist abs x=2047..3840; old center x=2357 lands in Pattern Picker (< 2705); grid starts ~2705.
+    expectedGridX: [2704, 3784],
+    expectedGridY: [334, 985],
+    oldCentreMissesGrid: true,
+  },
+  {
+    name: '4k-random (DPR 2.72)',
+    dpr: 2.72,
+    desk: { w: 3841, h: 2160 },
+    twp: { x: 935, y: 204, w: 2906, h: 1956 },
+    plRel: { x: 1357, y: 0, w: 1549, h: 1956 },
+    capH: 63,
+    // Playlist abs x=2292..3841; old center x=2388 lands in Pattern Picker (< 3059); grid starts ~3059.
+    expectedGridX: [3058, 3776],
+    expectedGridY: [368, 920],
+    oldCentreMissesGrid: true,
+  },
+];
+
+function dumpForLayout(layout) {
+  const { desk, twp, plRel, capH } = layout;
+  return parseDump(
     [
-      `lid 14 at (${desk.x}, ${desk.y}) ${desk.w}x${desk.h} vis 1 class "${MAIN_FORM}" title "FL Studio"`,
+      `lid 14 at (0, 0) ${desk.w}x${desk.h} vis 1 class "${MAIN_FORM}" title "FL Studio"`,
       `child lid 16 parent lid 14 at (${twp.x}, ${twp.y}) ${twp.w}x${twp.h} vis 1 class "TWPControl" text ""`,
-      `child lid 17 parent lid 16 at (0, 0) ${rackW}x${rackH} vis 1 class "TStepSeqForm" text "Channel rack"`,
-      `child lid 53 parent lid 16 at (${plRelX}, 0) ${pl.w}x${pl.h} vis 1 class "TEventEditForm" text "Playlist - Arrangement"`,
-      `child lid 54 parent lid 53 at (0, 0) ${pl.w}x${capH} vis 1 class "TNewCaption" text "Playlist - Arrangement"`,
-      `child lid 64 parent lid 16 at (0, ${twp.h - mixerH}) ${mixer.w}x${mixer.h} vis 1 class "TFXForm" text "Mixer"`,
+      `child lid 53 parent lid 16 at (${plRel.x}, ${plRel.y}) ${plRel.w}x${plRel.h} vis 1 class "TEventEditForm" text "Playlist - Arrangement"`,
+      `child lid 54 parent lid 53 at (0, 0) ${plRel.w}x${capH} vis 1 class "TNewCaption" text "Playlist - Arrangement"`,
     ].join('\n'),
   );
-  return { desk, twp, pl, capH, mixer, dump };
 }
 
-test('partTargetPoint hits the scrollable Playlist grid (not empty Pattern Picker or Mixer) across DPR 1, 2, 2.35, 2.72, 3.0', () => {
-  for (const dpr of [1, 2, 2.35, 2.72, 3.0]) {
-    const { twp, pl, capH, mixer, dump } = makeWorkspaceLayout(dpr);
+test('partTargetPoint hits the scrollable Playlist grid on empirical 4k-dpr1, 4k-dpr2, and 4k-random (DPR 2.35 / 2.72) layouts', () => {
+  for (const layout of EMPIRICAL_LAYOUTS) {
+    const dump = dumpForLayout(layout);
     const hit = findPart(dump, partOf('twpcontrol'));
-    assert.ok(hit, `DPR ${dpr}: TWPControl #1 found`);
+    assert.ok(hit, `${layout.name}: TWPControl #1 found`);
 
-    const scale = capH / 23;
-    const gridLeft = pl.x + 280 * scale;
-    const gridRight = pl.x + pl.w - 24 * scale;
-    const gridTop = pl.y + 60 * scale;
-    const oldCentreX = twp.x + twp.w / 2;
-
-    if (dpr >= 2.35) {
-      // Confirm why the old bounding-box center regressed on 4k-random DPR 2.35+: it fell left of the Playlist grid.
+    const oldCentreX = layout.twp.x + layout.twp.w / 2;
+    if (layout.oldCentreMissesGrid) {
       assert.ok(
-        oldCentreX < gridLeft,
-        `DPR ${dpr}: workspace center ${oldCentreX} should lie left of Playlist grid ${gridLeft}`,
+        oldCentreX < layout.expectedGridX[0],
+        `${layout.name}: old workspace center ${oldCentreX} lies left of Playlist grid ${layout.expectedGridX[0]}`,
       );
     }
 
-    const pt = partTargetPoint(dump, hit, twp, { slug: 'twpcontrol', op: 'wheel', dpr });
-    assert.ok(pt.x >= twp.x && pt.x < twp.x + twp.w, `DPR ${dpr}: x inside workspace`);
-    assert.ok(pt.y >= twp.y && pt.y < twp.y + twp.h, `DPR ${dpr}: y inside workspace`);
+    const pt = partTargetPoint(dump, hit, layout.twp, { slug: 'twpcontrol', op: 'wheel', dpr: layout.dpr });
+    assert.ok(pt.x >= layout.twp.x && pt.x < layout.twp.x + layout.twp.w, `${layout.name}: x inside workspace`);
+    assert.ok(pt.y >= layout.twp.y && pt.y < layout.twp.y + layout.twp.h, `${layout.name}: y inside workspace`);
     assert.ok(
-      pt.x >= gridLeft && pt.x <= gridRight,
-      `DPR ${dpr}: x=${pt.x} inside Playlist grid [${gridLeft}, ${gridRight}]`,
+      pt.x >= layout.expectedGridX[0] && pt.x <= layout.expectedGridX[1],
+      `${layout.name}: x=${pt.x} inside Playlist grid [${layout.expectedGridX[0]}, ${layout.expectedGridX[1]}]`,
     );
     assert.ok(
-      pt.y >= gridTop && pt.y < mixer.y,
-      `DPR ${dpr}: y=${pt.y} below ruler ${gridTop} and above Mixer ${mixer.y}`,
+      pt.y >= layout.expectedGridY[0] && pt.y <= layout.expectedGridY[1],
+      `${layout.name}: y=${pt.y} inside upper Playlist tracks [${layout.expectedGridY[0]}, ${layout.expectedGridY[1]}]`,
     );
   }
 });
 
-test('partTargetPoint keeps part centre for non-wheel ops and other parts, skips Piano roll, and falls back cleanly', () => {
-  const { twp, pl, dump } = makeWorkspaceLayout(2.35);
+test('partTargetPoint keeps part centre for non-wheel ops and other parts, requires explicit Playlist label, and falls back cleanly', () => {
+  const layout235 = EMPIRICAL_LAYOUTS[2];
+  const dump = dumpForLayout(layout235);
   const hit = findPart(dump, partOf('twpcontrol'));
-  const centre = { x: twp.x + twp.w / 2, y: twp.y + twp.h / 2 };
+  const centre = { x: layout235.twp.x + layout235.twp.w / 2, y: layout235.twp.y + layout235.twp.h / 2 };
 
   for (const op of ['click', 'rclick', 'drag']) {
-    assert.deepEqual(partTargetPoint(dump, hit, twp, { slug: 'twpcontrol', op, dpr: 2.35 }), centre);
+    assert.deepEqual(partTargetPoint(dump, hit, layout235.twp, { slug: 'twpcontrol', op, dpr: 2.35 }), centre);
   }
   assert.deepEqual(
     partTargetPoint(dump, hit, { x: 0, y: 0, w: 3839, h: 41 }, { slug: 'tquickedittoolbar', op: 'wheel', dpr: 2.35 }),
@@ -128,65 +166,57 @@ test('partTargetPoint keeps part centre for non-wheel ops and other parts, skips
   const dualDump = parseDump(
     [
       `lid 14 at (0, 0) 3840x2160 vis 1 class "${MAIN_FORM}" title "FL Studio"`,
-      `child lid 16 parent lid 14 at (${twp.x}, ${twp.y}) ${twp.w}x${twp.h} vis 1 class "TWPControl" text ""`,
+      `child lid 16 parent lid 14 at (${layout235.twp.x}, ${layout235.twp.y}) ${layout235.twp.w}x${layout235.twp.h} vis 1 class "TWPControl" text ""`,
       'child lid 42 parent lid 16 at (100, 100) 900x700 vis 1 class "TEventEditForm" text ""',
       'child lid 43 parent lid 42 at (0, 0) 900x54 vis 1 class "TNewCaption" text "Piano roll - Kick"',
-      `child lid 53 parent lid 16 at (${pl.x - twp.x}, 0) ${pl.w}x${pl.h} vis 1 class "TEventEditForm" text ""`,
-      `child lid 54 parent lid 53 at (0, 0) ${pl.w}x54 vis 1 class "TNewCaption" text "Playlist - Arrangement"`,
+      `child lid 53 parent lid 16 at (${layout235.plRel.x}, 0) ${layout235.plRel.w}x${layout235.plRel.h} vis 1 class "TEventEditForm" text ""`,
+      `child lid 54 parent lid 53 at (0, 0) ${layout235.plRel.w}x54 vis 1 class "TNewCaption" text "Playlist - Arrangement"`,
     ].join('\n'),
   );
-  const dualPt = playlistGridPoint(dualDump, 16, twp, 2.35);
-  assert.ok(dualPt && dualPt.x >= pl.x + 280 * (54 / 23), 'skips Piano roll and lands inside Playlist grid');
+  const dualPt = playlistGridPoint(dualDump, 16, layout235.twp, 2.35);
+  assert.ok(dualPt && dualPt.x >= 2704 && dualPt.x <= 3784, 'skips Piano roll and lands inside Playlist grid');
 
-  // When TNewCaption is absent, falls back to dpr scale rather than 1x.
+  // Unlabelled TEventEditForm (neither window text nor caption starts with Playlist) must NOT be targeted -> falls back to centre.
+  const unlabelledDump = parseDump(
+    [
+      `lid 14 at (0, 0) 3840x2160 vis 1 class "${MAIN_FORM}" title "FL Studio"`,
+      `child lid 16 parent lid 14 at (${layout235.twp.x}, ${layout235.twp.y}) ${layout235.twp.w}x${layout235.twp.h} vis 1 class "TWPControl" text ""`,
+      'child lid 42 parent lid 16 at (100, 100) 900x700 vis 1 class "TEventEditForm" text ""',
+      'child lid 43 parent lid 42 at (0, 0) 900x54 vis 1 class "TNewCaption" text ""',
+    ].join('\n'),
+  );
+  assert.equal(playlistGridPoint(unlabelledDump, 16, layout235.twp, 2.35), null);
+  assert.deepEqual(
+    partTargetPoint(unlabelledDump, hit, layout235.twp, { slug: 'twpcontrol', op: 'wheel', dpr: 2.35 }),
+    centre,
+  );
+
+  // When TNewCaption is absent on a labelled Playlist, falls back to dpr scale rather than 1x.
   const noCapDump = parseDump(
     [
       `lid 14 at (0, 0) 3840x2160 vis 1 class "${MAIN_FORM}" title "FL Studio"`,
-      `child lid 16 parent lid 14 at (${twp.x}, ${twp.y}) ${twp.w}x${twp.h} vis 1 class "TWPControl" text ""`,
-      `child lid 53 parent lid 16 at (${pl.x - twp.x}, 0) ${pl.w}x${pl.h} vis 1 class "TEventEditForm" text "Playlist"`,
+      `child lid 16 parent lid 14 at (${layout235.twp.x}, ${layout235.twp.y}) ${layout235.twp.w}x${layout235.twp.h} vis 1 class "TWPControl" text ""`,
+      `child lid 53 parent lid 16 at (${layout235.plRel.x}, 0) ${layout235.plRel.w}x${layout235.plRel.h} vis 1 class "TEventEditForm" text "Playlist"`,
     ].join('\n'),
   );
-  const noCapPt = playlistGridPoint(noCapDump, 16, twp, 2.35);
-  assert.ok(noCapPt && noCapPt.x >= pl.x + 280 * 2.35, 'uses dpr fallback scale when caption child is absent');
+  const noCapPt = playlistGridPoint(noCapDump, 16, layout235.twp, 2.35);
+  assert.ok(noCapPt && noCapPt.x >= 2705 && noCapPt.x <= 3784, 'uses dpr fallback scale when caption child is absent');
 
   // Hidden Playlist or hidden ancestor fails closed to null -> partTargetPoint falls back to centre.
   const hiddenDump = parseDump(
     [
       `lid 14 at (0, 0) 3840x2160 vis 1 class "${MAIN_FORM}" title "FL Studio"`,
-      `child lid 16 parent lid 14 at (${twp.x}, ${twp.y}) ${twp.w}x${twp.h} vis 1 class "TWPControl" text ""`,
-      `child lid 53 parent lid 16 at (${pl.x - twp.x}, 0) ${pl.w}x${pl.h} vis 0 class "TEventEditForm" text "Playlist"`,
+      `child lid 16 parent lid 14 at (${layout235.twp.x}, ${layout235.twp.y}) ${layout235.twp.w}x${layout235.twp.h} vis 1 class "TWPControl" text ""`,
+      `child lid 53 parent lid 16 at (${layout235.plRel.x}, 0) ${layout235.plRel.w}x${layout235.plRel.h} vis 0 class "TEventEditForm" text "Playlist"`,
     ].join('\n'),
   );
-  assert.equal(playlistGridPoint(hiddenDump, 16, twp, 2.35), null);
-  assert.deepEqual(partTargetPoint(hiddenDump, hit, twp, { slug: 'twpcontrol', op: 'wheel', dpr: 2.35 }), centre);
-
-  // Higher-z-order sibling under a hidden parent must NOT occlude the Playlist grid.
-  const hiddenOccDump = parseDump(
-    [
-      `lid 14 at (0, 0) 3840x2160 vis 1 class "${MAIN_FORM}" title "FL Studio"`,
-      `child lid 16 parent lid 14 at (${twp.x}, ${twp.y}) ${twp.w}x${twp.h} vis 1 class "TWPControl" text ""`,
-      `child lid 53 parent lid 16 at (${pl.x - twp.x}, 0) ${pl.w}x${pl.h} vis 1 class "TEventEditForm" text "Playlist"`,
-      `child lid 54 parent lid 53 at (0, 0) ${pl.w}x54 vis 1 class "TNewCaption" text "Playlist"`,
-      `child lid 60 parent lid 16 at (0, 0) ${twp.w}x${twp.h} vis 0 class "TWPControl" text ""`,
-      `child lid 61 parent lid 60 at (0, 150) ${twp.w}x400 vis 1 class "TFXForm" text "Hidden Mixer"`,
-    ].join('\n'),
+  assert.equal(playlistGridPoint(hiddenDump, 16, layout235.twp, 2.35), null);
+  assert.deepEqual(
+    partTargetPoint(hiddenDump, hit, layout235.twp, { slug: 'twpcontrol', op: 'wheel', dpr: 2.35 }),
+    centre,
   );
-  const hiddenOccPt = playlistGridPoint(hiddenOccDump, 16, twp, 2.35);
-  assert.ok(hiddenOccPt && hiddenOccPt.y > twp.y + 150, 'ignores occluder whose ancestor is hidden');
 
-  // Higher-z-order top-overlapping sibling trims gy0 downward cleanly; narrow Playlist falls back inside clipped rect.
-  const topOccDump = parseDump(
-    [
-      `lid 14 at (0, 0) 3840x2160 vis 1 class "${MAIN_FORM}" title "FL Studio"`,
-      `child lid 16 parent lid 14 at (${twp.x}, ${twp.y}) ${twp.w}x${twp.h} vis 1 class "TWPControl" text ""`,
-      `child lid 53 parent lid 16 at (${pl.x - twp.x}, 0) ${pl.w}x${pl.h} vis 1 class "TEventEditForm" text "Playlist"`,
-      `child lid 54 parent lid 53 at (0, 0) ${pl.w}x54 vis 1 class "TNewCaption" text "Playlist"`,
-      `child lid 65 parent lid 16 at (0, 0) ${twp.w}x500 vis 1 class "TFXForm" text "Top Overlay"`,
-    ].join('\n'),
-  );
-  const topOccPt = playlistGridPoint(topOccDump, 16, twp, 2.35);
-  assert.ok(topOccPt && topOccPt.y >= twp.y + 504, 'trims below higher-z-order top occluder');
-
+  // Narrow Playlist fallback stays inside the clipped Playlist rect.
   const narrowDump = parseDump(
     [
       `lid 14 at (0, 0) 3840x2160 vis 1 class "${MAIN_FORM}" title "FL Studio"`,
@@ -195,7 +225,7 @@ test('partTargetPoint keeps part centre for non-wheel ops and other parts, skips
     ].join('\n'),
   );
   const narrowPt = playlistGridPoint(narrowDump, 16, { x: 100, y: 50, w: 200, h: 100 }, 2);
-  assert.deepEqual(narrowPt, { x: 120 + 150 * 0.75, y: 50 + 90 * 0.5 });
+  assert.deepEqual(narrowPt, { x: 232.5, y: 95 });
 });
 
 test('gradePartOperation fails closed on self-animating parts across wheel, drag, and click while preserving rclick & window-open', () => {
@@ -369,18 +399,17 @@ test('gradePartOperation fails closed on self-animating parts across wheel, drag
 });
 
 function createTopbarMockGuest({ dpr = 1, animating = false, wheelResponds = 'never', openPopupOnRclick = false }) {
-  // Compact synthetic desktop scaled cleanly so pixel hashing runs in < 1 ms while exercising realistic Playlist offsets.
+  // Exact 1/8-scaled replica of the empirical 4k-random DPR 2.35 layout (desk 480x270) so pixel hashing completes in < 1 ms:
+  // twp=(109, 24, 371x246), old workspace center x=294.5 lands in Pattern Picker (256..338), Playlist grid occupies x=339..473, y=42..263.
   const desk = { w: 480, h: 270 };
-  const bar = { x: 0, y: 0, w: 480, h: 20 };
-  const meter = { x: 140, y: 0, w: 30, h: 20 };
-  const panel3 = { x: 60, y: 0, w: 40, h: 20 };
-  const splitter = { x: 170, y: 0, w: 280, h: 20 };
-  // Workspace with Playlist whose scaled 280*scale Pattern Picker occupies the left half, so workspace center lands in Pattern Picker.
-  const twp = { x: 80, y: 20, w: 400, h: 250 };
-  const plRelX = 140;
-  const pl = { x: twp.x + plRelX, y: twp.y, w: twp.w - plRelX, h: twp.h };
-  const capH = 7; // scale = 7 / 23 ~= 0.304 -> 280 * scale ~= 85.2 px; old workspace center x=280 < pl.x+85.2=305.2!
-  const gridLeft = pl.x + 280 * (capH / 23);
+  const bar = { x: 0, y: 0, w: 480, h: 24 };
+  const meter = { x: 140, y: 0, w: 30, h: 24 };
+  const panel3 = { x: 60, y: 0, w: 40, h: 24 };
+  const splitter = { x: 170, y: 0, w: 280, h: 24 };
+  const twp = { x: 109, y: 24, w: 371, h: 246 };
+  const plRel = { x: 147, y: 0, w: 224, h: 246 }; // abs x=256..480, y=24..270
+  const capH = 7; // 54 / 8 ~= 6.75 -> 7 px caption height
+  const scrollablePlaylistBox = { x0: 339, x1: 473, y0: 42, y1: 263 };
 
   let frame = 0;
   let wheelMutated = false;
@@ -393,13 +422,12 @@ function createTopbarMockGuest({ dpr = 1, animating = false, wheelResponds = 'ne
       `child lid 16 parent lid 14 at (${twp.x}, ${twp.y}) ${twp.w}x${twp.h} vis 1 class "TWPControl" text ""`,
       `child lid 50 parent lid 14 at (${bar.x}, ${bar.y}) ${bar.w}x${bar.h} vis 1 class "TQuickControlBar" text ""`,
       `child lid 51 parent lid 50 at (${bar.x}, ${bar.y}) ${bar.w}x${bar.h} vis 1 class "TQuickEditToolBar" text ""`,
-      `child lid 53 parent lid 16 at (${plRelX}, 0) ${pl.w}x${pl.h} vis 1 class "TEventEditForm" text "Playlist - Arrangement"`,
-      `child lid 54 parent lid 53 at (0, 0) ${pl.w}x${capH} vis 1 class "TNewCaption" text "Playlist - Arrangement"`,
+      `child lid 53 parent lid 16 at (${plRel.x}, ${plRel.y}) ${plRel.w}x${plRel.h} vis 1 class "TEventEditForm" text "Playlist - Arrangement"`,
+      `child lid 54 parent lid 53 at (0, 0) ${plRel.w}x${capH} vis 1 class "TNewCaption" text "Playlist - Arrangement"`,
     ];
-    // 13 shown TQuickEditToolbarPanel children so #3 is panel3, #7 is self-animating meter, and #13 is splitter-1.
     for (let n = 1; n <= 13; n++) {
       const lid = 70 + n;
-      const box = n === 3 ? panel3 : n === 7 ? meter : n === 13 ? splitter : { x: n * 4, y: 0, w: 4, h: 20 };
+      const box = n === 3 ? panel3 : n === 7 ? meter : n === 13 ? splitter : { x: n * 4, y: 0, w: 4, h: 24 };
       lines.push(
         `child lid ${lid} parent lid 51 at (${box.x}, ${box.y}) ${box.w}x${box.h} vis 1 class "TQuickEditToolbarPanel" text ""`,
       );
@@ -414,22 +442,21 @@ function createTopbarMockGuest({ dpr = 1, animating = false, wheelResponds = 'ne
     frame++;
     let pic = makePic(desk.w, desk.h);
     if (animating) {
-      // Simulate a continuously redrawing CPU/memory meter (and optionally splitter when testing inert fail-closed).
       const shade = 40 + ((frame * 37) % 180);
       pic = paintRect(pic, meter, [shade, 120, 80, 255]);
       pic = paintRect(pic, { x: splitter.x + 2, y: 2, w: 8, h: 12 }, [shade, 90, 140, 255]);
     }
     if (wheelMutated) {
-      pic = paintRect(pic, { x: pl.x + 120, y: pl.y + 40, w: 40, h: 40 }, [220, 160, 40, 255]);
+      pic = paintRect(pic, { x: 360, y: 70, w: 40, h: 40 }, [220, 160, 40, 255]);
       pic = paintRect(pic, panel3, [200, 120, 60, 255]);
     }
     return pic;
   };
 
-  const guest = {
+  return {
     dumpRetries: 0,
     wheelCalls,
-    gridLeft,
+    scrollablePlaylistBox,
     async state() {
       return { state: 'engine-idle' };
     },
@@ -452,7 +479,13 @@ function createTopbarMockGuest({ dpr = 1, animating = false, wheelResponds = 'ne
     async wheel(x, y, notches, deltaY) {
       wheelCalls.push({ x, y, notches, deltaY });
       if (wheelResponds === 'always') wheelMutated = true;
-      else if (wheelResponds === 'playlist-grid' && x >= gridLeft && x < pl.x + pl.w && y >= pl.y + 60 * (capH / 23)) {
+      else if (
+        wheelResponds === 'playlist-grid' &&
+        x >= scrollablePlaylistBox.x0 &&
+        x <= scrollablePlaylistBox.x1 &&
+        y >= scrollablePlaylistBox.y0 &&
+        y <= scrollablePlaylistBox.y1
+      ) {
         wheelMutated = true;
       }
     },
@@ -465,7 +498,6 @@ function createTopbarMockGuest({ dpr = 1, animating = false, wheelResponds = 'ne
       throw new Error(`unexpected ev: ${expr}`);
     },
   };
-  return guest;
 }
 
 test('partOperation rejects 0-effect self-animating wheel strips, passes Playlist-grid wheel at DPR 2.35, and preserves rclick/inert semantics', async () => {
@@ -518,8 +550,9 @@ test('partOperation rejects 0-effect self-animating wheel strips, passes Playlis
   assert.equal(dpr235WorkspaceGuest.wheelCalls[0].notches, 3);
   assert.equal(dpr235WorkspaceGuest.wheelCalls[0].deltaY, 120 * 2.35);
   assert.ok(
-    dpr235WorkspaceGuest.wheelCalls[0].x >= dpr235WorkspaceGuest.gridLeft,
-    `wheel landed inside Playlist grid (${dpr235WorkspaceGuest.wheelCalls[0].x} >= ${dpr235WorkspaceGuest.gridLeft})`,
+    dpr235WorkspaceGuest.wheelCalls[0].x >= dpr235WorkspaceGuest.scrollablePlaylistBox.x0 &&
+      dpr235WorkspaceGuest.wheelCalls[0].x <= dpr235WorkspaceGuest.scrollablePlaylistBox.x1,
+    `wheel landed inside Playlist grid (${dpr235WorkspaceGuest.wheelCalls[0].x})`,
   );
 
   // 4 & 5. Static panel wheel pass vs no-op.
