@@ -5054,6 +5054,7 @@ const C_GDI_TEXT_HARNESS: &str = r#"
 uint64_t R[16];
 
 static int g_expect_stop;
+static int g_trace;
 static jmp_buf g_stop_jmp;
 static char g_stop_api[64];
 static char g_stop_why[512];
@@ -5088,7 +5089,7 @@ void ss_set_last_error(uint32_t code)
 
 int ss_win_api_trace_on(void)
 {
-    return 0;
+    return g_trace;
 }
 
 static const char *seed_dir;
@@ -5316,11 +5317,12 @@ static uint64_t g_stk[16];
 
 /* Drawing (argv[8] onwards, #1728): call (text, eto, dt, dtex), x, y (or cchText for dt), the rectangle l,t,r,b or -, the options or the format (hex or
  * decimal), the bitmap W,H, the background mode, the text colour and the background colour (hex). The bitmap is filled with 0x808080 first; the output is the
- * pixels of the bitmap, one ROW line per image row (COLORREF 0x00BBGGRR in hex), and the return value of the call. */
+ * pixels of the bitmap, one ROW line per image row (COLORREF 0x00BBGGRR in hex), and the return value of the call. argv[17], when "trace", turns the window-API
+ * trace on (ss_win_api_trace_on; its lines go to stderr). */
 static void run_draw(void)
 {
     static uint8_t lf[SS_GDI_LOGFONTW_SIZE];
-    static uint16_t str[256];
+    static uint16_t str[512];
     static int32_t rc[4];
     static ss_rsurf view;
     uint64_t dc, bmp, screen;
@@ -5337,7 +5339,7 @@ static void run_draw(void)
     lf[20] = (uint8_t)atoi(g_argv[5]);
     lf[23] = (uint8_t)atoi(g_argv[6]);
     for (size_t k = 0; g_argv[2][k] && k < 31; k++) lf[28 + 2 * k] = (uint8_t)g_argv[2][k];
-    n = parse_units(g_argv[7], str, 256);
+    n = parse_units(g_argv[7], str, 512);
     dc = make_dc();
     select_font(dc, lf);
     sscanf(g_argv[13], "%d,%d", &w, &h);
@@ -5420,6 +5422,7 @@ int main(int argc, char **argv)
 {
     g_argv = argv;
     g_expect_stop = 1;
+    g_trace = argc > 17 && strcmp(argv[17], "trace") == 0;
     if (setjmp(g_stop_jmp) == 0) {
         if (argc == 9 && strcmp(argv[8], "stream") == 0) {
             streamed_fonts = 1;
@@ -5672,6 +5675,11 @@ fn gdi_text_args(seed: &Path, face: &str, height: i64, weight: i64, italic: u8, 
 
 /// Runs the harness with the given arguments and SS_MONITOR_DPR (decision 0212) as given, or unset for None.
 fn run_harness(bin: &Path, args: &[String], dpr: Option<&str>) -> String {
+    run_harness_streams(bin, args, dpr).0
+}
+
+/// Runs the harness as run_harness, and returns its stdout and its stderr (the window-API trace goes to stderr).
+fn run_harness_streams(bin: &Path, args: &[String], dpr: Option<&str>) -> (String, String) {
     let mut cmd = Command::new(bin);
     cmd.args(args).env_remove("SS_MONITOR_DPR");
     if let Some(v) = dpr {
@@ -5684,7 +5692,10 @@ fn run_harness(bin: &Path, args: &[String], dpr: Option<&str>) -> String {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
-    String::from_utf8_lossy(&run.stdout).into_owned()
+    (
+        String::from_utf8_lossy(&run.stdout).into_owned(),
+        String::from_utf8_lossy(&run.stderr).into_owned(),
+    )
 }
 
 fn run_gdi_text(bin: &Path, seed: &Path, face: &str, height: i64, weight: i64, italic: u8, text: &[u16]) -> String {
@@ -5920,6 +5931,16 @@ fn run_gdi_draw(
     run_harness(bin, &args, None)
 }
 
+/// A TextOutW drawing call of Arial -16 with the window-API trace on or off (argv[17]): the stdout and the stderr.
+fn run_gdi_draw_streams(bin: &Path, seed: &Path, text: &[u16], draw: &[String], trace: bool) -> (String, String) {
+    let mut args = gdi_text_args(seed, "Arial", -16, 0, 0, text);
+    args.extend(draw.iter().cloned());
+    if trace {
+        args.push("trace".to_string());
+    }
+    run_harness_streams(bin, &args, None)
+}
+
 /// The pixels of the bitmap of a drawing call, as [R, G, B] (the ROW lines hold COLORREF values 0x00BBGGRR).
 struct Bitmap {
     w: usize,
@@ -6038,6 +6059,51 @@ fn gdi_text_textout_bold_draws_the_bold_face() {
         (10.0 + x0, base - y1, 10.0 + x1, base - y0),
         "I in bold at 64 px",
     );
+}
+
+/// The window-API trace (#2735): a TextOutW call writes one window-api: line with the API, the hdc, the logical point, the count and the UTF-16 units. The trace
+/// changes no drawing (the same stdout with it off), and with it off nothing is written.
+#[test]
+fn gdi_text_textout_window_api_trace_names_the_call_and_its_units() {
+    let (_cleanup, bin, seed) = compile_and_gdi_text_seed("trace");
+    let text: Vec<u16> = "Hi!".encode_utf16().collect();
+    let draw = draw_args("text", (10, 5), "-", 0, (60, 30), 2, (0x000000, 0xFFFFFF));
+    let (off_out, off_err) = run_gdi_draw_streams(&bin, &seed, &text, &draw, false);
+    let (on_out, on_err) = run_gdi_draw_streams(&bin, &seed, &text, &draw, true);
+    assert!(
+        !on_out.contains("STOP "),
+        "TextOutW stopped with the trace on:\n{on_out}"
+    );
+    assert_eq!(on_out, off_out, "the trace changes no drawing");
+    assert!(
+        !off_err.contains("window-api:"),
+        "the trace is off, so nothing is written:\n{off_err}"
+    );
+    let lines: Vec<&str> = on_err.lines().filter(|l| l.contains("TextOutW")).collect();
+    assert_eq!(lines.len(), 1, "one TextOutW call gives one line:\n{on_err}");
+    assert!(lines[0].starts_with("window-api: TextOutW hdc=0x"), "{}", lines[0]);
+    assert!(lines[0].ends_with(" x=10 y=5 c=3 units=0048 0069 0021"), "{}", lines[0]);
+}
+
+/// The window-API trace shows the first 256 UTF-16 units of a longer string, and marks the line as cut.
+#[test]
+fn gdi_text_window_api_trace_cuts_the_units_at_256() {
+    let (_cleanup, bin, seed) = compile_and_gdi_text_seed("trace_cut");
+    let text: Vec<u16> = vec![0x49; 300];
+    let draw = draw_args("text", (0, 5), "-", 0, (2000, 20), 2, (0x000000, 0xFFFFFF));
+    let (out, err) = run_gdi_draw_streams(&bin, &seed, &text, &draw, true);
+    assert!(!out.contains("STOP "), "TextOutW stopped:\n{out}");
+    let lines: Vec<&str> = err.lines().filter(|l| l.contains("TextOutW")).collect();
+    assert_eq!(lines.len(), 1, "one TextOutW call gives one line:\n{err}");
+    assert!(lines[0].contains(" c=300 units="), "{}", lines[0]);
+    let units = lines[0].split_once("units=").expect("the units field").1;
+    let shown: Vec<&str> = units
+        .split_whitespace()
+        .take_while(|t| t.len() == 4 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect();
+    assert_eq!(shown.len(), 256, "{}", lines[0]);
+    assert!(shown.iter().all(|t| *t == "0049"), "{}", lines[0]);
+    assert!(lines[0].ends_with("truncated (256 of 300 units)"), "{}", lines[0]);
 }
 
 #[test]
