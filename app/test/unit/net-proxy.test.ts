@@ -1467,3 +1467,62 @@ describe('same-origin /_wv2/ trust boundary (ADR-012 Stage 1: WEB-09, DLV-11)', 
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('same-origin /_wv2/ bot-detection helper paths', () => {
+  it.each(['/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1', '/cdn-cgi/beacon/performance'])(
+    'answers %s with 204 and never calls upstream',
+    async (upstreamPath) => {
+      const fetcher = vi.fn(
+        async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('upstream 404', { status: 404 }),
+      );
+      const res = await handleWv2Proxy(
+        new Request(`https://app.example/_wv2/sounds.cloud.image-line.com${upstreamPath}`, {
+          method: 'POST',
+          body: '{}',
+        }),
+        fetcher,
+      );
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(res.status).toBe(204);
+      expect(await res.text()).toBe('');
+      expect(res.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
+      expect(res.headers.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
+      expect(res.headers.get('Content-Security-Policy')).toContain("frame-ancestors 'self'");
+    },
+  );
+
+  it('refuses a cross-site request to a helper path with 403 before the 204 answer', async () => {
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('ok'));
+    const res = await handleWv2Proxy(
+      new Request('https://app.example/_wv2/sounds.cloud.image-line.com/cdn-cgi/beacon/performance', {
+        method: 'POST',
+        body: '{}',
+        headers: { 'Sec-Fetch-Site': 'cross-site' },
+      }),
+      fetcher,
+    );
+    expect(res.status).toBe(403);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('still passes other /cdn-cgi/ paths and other /_wv2/ paths to upstream', async () => {
+    for (const upstreamPath of [
+      '/cdn-cgi/access/certs',
+      '/cdn-cgi/challenge-platform',
+      '/cdn-cgi/beaconx/',
+      '/fl-studio',
+    ]) {
+      const fetcher = vi.fn(
+        async (_input: RequestInfo | URL, _init?: RequestInit) =>
+          new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } }),
+      );
+      const res = await handleWv2Proxy(
+        new Request(`https://app.example/_wv2/sounds.cloud.image-line.com${upstreamPath}`),
+        fetcher,
+      );
+      expect(fetcher, upstreamPath).toHaveBeenCalledTimes(1);
+      expect(fetcher.mock.calls[0]![0], upstreamPath).toBe(`https://sounds.cloud.image-line.com${upstreamPath}`);
+      expect(res.status, upstreamPath).toBe(200);
+    }
+  });
+});
