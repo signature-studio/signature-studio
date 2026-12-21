@@ -137,6 +137,10 @@ describe('backingSize: the guest gets the physical dimensions of the browser win
       c: 0,
     });
   });
+
+  it('does not route a horizontal wheel to the detached HWND (the runtime takes MOVE..WHEEL only)', () => {
+    expect(routeDetached(0x7f990524, { k: 'mouse', kind: IN.HWHEEL, x: 10, y: 20, data: 120 })).toBeNull();
+  });
 });
 
 describe('mountFullWindowCanvas: the window holds one canvas and nothing else (L-106)', () => {

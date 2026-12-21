@@ -202,6 +202,10 @@ describe('WheelAccumulator', () => {
     expect(new WheelAccumulator().add(100, 0, 0)).toBe(-120);
     expect(new WheelAccumulator().add(-100, 0, 0)).toBe(120);
   });
+  it('deltaX is not flipped: 100 px to the right is a notch to the right, +120 (WM_MOUSEHWHEEL)', () => {
+    expect(new WheelAccumulator().add(100, 0, 0, 1)).toBe(120);
+    expect(new WheelAccumulator().add(-100, 0, 0, 1)).toBe(-120);
+  });
   it('lines and pages', () => {
     expect(new WheelAccumulator().add(1, 1, 0)).toBe(-120);
     expect(new WheelAccumulator().add(-2, 1, 0)).toBe(240);
