@@ -22,7 +22,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Installer, extractFiles, parseBlocks, readHeader, streamFile } from './lib/nsis.mjs';
-import { Script, installTree } from './lib/nsis-script.mjs';
+import { Script, assertSameBytesAcrossSections, installTree } from './lib/nsis-script.mjs';
 import { pluginRows } from './lib/plugin-rows.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -92,6 +92,23 @@ function main(argv) {
     const { hdr, info } = readHeader(inst);
     const entries = extractFiles(hdr, parseBlocks(hdr).blocks);
     const ds = info.dataStart;
+    const seedRows = [...rows(seed), ...extra.seed]
+      .filter((r) => r.length >= 3 && r[1] !== '-')
+      .map(([guest, host, want]) => [guest, host.startsWith(LAZY_FILE) ? host.slice(LAZY_FILE.length) : host, want]);
+    const installerGuests = new Set(
+      seedRows.filter(([, rel]) => !rel.startsWith(REPO_ROWS)).map(([guest]) => guest.toLowerCase()),
+    );
+    const unresolved = [];
+    const seedFiles = installTree(new Script(inst), undefined, unresolved)
+      .filter(([, guest]) => installerGuests.has(guest.toLowerCase()))
+      .map(([, guest, off, section]) => [guest, off, section]);
+    try {
+      assertSameBytesAcrossSections(seedFiles, (off) => streamFile(inst, ds, off));
+    } catch (e) {
+      console.error(`extract_fl: ${e.message}`);
+      return 2;
+    }
+    const tree = new Map(seedFiles.map(([guest, off]) => [guest.toLowerCase(), off]));
     for (const [name, rel, want] of [...rows(dlls), ...extra.extract]) {
       const cands = [
         ...new Set(entries.filter(([, n]) => n.toLowerCase().endsWith(name.toLowerCase())).map(([, , off]) => off)),
@@ -122,20 +139,17 @@ function main(argv) {
       place(path.join(root, e.host), data);
       written.set(e.host, e.sha256);
     }
-    const tree = new Map();
-    for (const [, p, off] of installTree(new Script(inst))) tree.set(p.toLowerCase(), off);
     let n = 0;
-    for (const r of [...rows(seed), ...extra.seed]) {
-      if (r.length < 3 || r[1] === '-') continue;
-      const [guest, host, want] = r;
-      const rel = host.startsWith(LAZY_FILE) ? host.slice(LAZY_FILE.length) : host;
+    for (const [guest, rel, want] of seedRows) {
       let data;
       if (rel.startsWith(REPO_ROWS)) {
         data = fs.readFileSync(path.join(ROOT, rel));
       } else {
         const off = tree.get(guest.toLowerCase());
         if (off === undefined) {
-          console.error(`extract_fl: seed row ${guest} is not in the install tree of the NSIS script`);
+          const why =
+            unresolved.length > 0 ? `（未解決の登録変数の宛先 ${unresolved.length} 件があり、その中かもしれない）` : '';
+          console.error(`extract_fl: seed row ${guest} is not in the install tree of the NSIS script${why}`);
           return 2;
         }
         data = streamFile(inst, ds, off);

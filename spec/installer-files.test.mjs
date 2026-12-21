@@ -139,9 +139,9 @@ function nsisInstaller(files, { extraSections = [], extraRawOps = [], outsideOps
   let streamOff = 0;
   const pushFile = (f) => {
     const outPath = f.outPath !== undefined ? f.outPath : f.dir === '' ? '$INSTDIR' : `$INSTDIR\\${f.dir}`;
-    entries.push([11, str(outPath), 1, 0, 0, 0, 0]);
+    if (!f.noOutPath) entries.push([11, str(outPath), 1, 0, 0, 0, 0]);
     if (f.assignVar) entries.push([27, f.assignVar[0], str(f.assignVar[1]), 0, 0, 0, 0]);
-    if (f.betweenOps) for (const op of f.betweenOps) entries.push(op);
+    if (f.betweenOps) for (const op of f.betweenOps) entries.push(typeof op === 'function' ? op(str, entries.length) : op);
     entries.push([20, 1, str(f.name), streamOff, 0, 0, 0]);
     const w = Buffer.alloc(4);
     w.writeUInt32LE(f.data.length, 0);
@@ -156,7 +156,7 @@ function nsisInstaller(files, { extraSections = [], extraRawOps = [], outsideOps
     for (const f of secFiles) pushFile(f);
     secDefs.push({ code: start, size: entries.length - start });
   }
-  for (const fn of outsideOps) entries.push(fn(str));
+  for (const fn of outsideOps) entries.push(fn(str, entries.length));
   const N = entries.length, secOff = 68, entOff = secOff + 32 * secDefs.length, strOff = entOff + 28 * N;
   const strEnd = strOff + units.length * 2;
   const hdr = Buffer.alloc(strEnd);
@@ -317,7 +317,12 @@ try {
       ],
       {
         extraRawOps: [() => [99, 0, 0, 0, 0, 0, 0]],
-        extraSections: [[{ outPath: 'C:\\Program Files\\Image-Line\\ASIO', name: 'C:\\Program Files\\Image-Line\\ASIO\\asio.dll', data: Buffer.from('asio') }]],
+        extraSections: [
+          [
+            { outPath: 'C:\\Program Files\\Image-Line\\ASIO', name: 'C:\\Program Files\\Image-Line\\ASIO\\asio.dll', data: Buffer.from('asio') },
+            { dir: '', name: '$0', assignVar: [0, '$TEMP\\sec1.exe'], data: Buffer.from('sec1') },
+          ],
+        ],
         outsideOps: [() => [99, 0, 0, 0, 0, 0, 0]],
       },
     ),
@@ -327,25 +332,27 @@ try {
   const resInst = new Installer(resInstPath);
   try {
     const sc = new Script(resInst);
-    const { includedEntryNums, skippedTargets } = m.inspectInstallTree(sc, 'install');
-    const residuals = m.collectResidualExtracts(sc, includedEntryNums, skippedTargets, (off) => streamFile(resInst, sc.info.dataStart, off));
+    const { includedEntryNums } = m.inspectInstallTree(sc, 'install');
+    const residuals = m.collectResidualExtracts(sc, includedEntryNums, (off) => streamFile(resInst, sc.info.dataStart, off));
     ok(
-      'collectResidualExtracts: すべての未展開 OP_EXTRACTFILE を分類・bytes・sha256 付きで機械列挙する',
+      'collectResidualExtracts: すべての未展開 OP_EXTRACTFILE を分類・bytes・sha256 付きで機械列挙する(セクション 1 以上の $0 -> $TEMP も同じ分類)',
       residuals.map((r) => [r.location, r.reason, r.bytes, r.sha256]),
       [
-        ['section:0', 'section0-temp-or-pluginsdir', '3', sha256(Buffer.from('tmp'))],
-        ['section:0', 'section0-temp-or-pluginsdir', '3', sha256(Buffer.from('hlp'))],
-        ['section:0', 'section0-non-instdir', '2', sha256(Buffer.from('sh'))],
-        ['section:1', 'non-section0-extract', '4', sha256(Buffer.from('asio'))],
+        ['section:0', 'temp-or-pluginsdir', '3', sha256(Buffer.from('tmp'))],
+        ['section:0', 'temp-or-pluginsdir', '3', sha256(Buffer.from('hlp'))],
+        ['section:0', 'non-instdir', '2', sha256(Buffer.from('sh'))],
+        ['section:1', 'non-instdir', '4', sha256(Buffer.from('asio'))],
+        ['section:1', 'temp-or-pluginsdir', '4', sha256(Buffer.from('sec1'))],
       ],
     );
     const rText = m.residualsTsv(residuals);
     ok('residualsTsv: 7 列見出しで会社名や Program Files を伏せている', [rText.split('\n')[0], /Image-Line|Program Files/.test(rText)], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256', false]);
-    ok('residualsTsv: 解決済み $0 -> $TEMP と非 section0 対象を記録する', [
+    ok('residualsTsv: 解決済み $0 -> $TEMP(セクション 0 と 1 の両方)と非 section0 対象を記録する', [
       rText.includes('$0 -> $TEMP\\bootstrap.exe'),
+      rText.includes('section:1\ttemp-or-pluginsdir\t$0 -> $TEMP\\sec1.exe\t'),
       rText.includes('<progfiles>\\<vendor>\\ASIO\\asio.dll'),
-    ], [true, true]);
-    ok('formatOpcodeHistogram: 全スクリプト命令の生 opcode 番号ヒストグラムを返す', m.formatOpcodeHistogram(sc), '11:5,20:5,27:1,99:2');
+    ], [true, true, true]);
+    ok('formatOpcodeHistogram: 全スクリプト命令の生 opcode 番号ヒストグラムを返す', m.formatOpcodeHistogram(sc), '11:6,20:6,27:2,99:2');
   } finally {
     resInst.close();
   }
@@ -360,7 +367,156 @@ try {
   fs.rmSync(T, { recursive: true, force: true });
 }
 
-// 4. buildInventory(依存の注入): 全行を読み、同じ guest は後の物、入力の順に依らない
+// 4. 登録変数($0 等)の解決: 代入は抽出と同じセクションの中で最も近い物を採る(距離の上限は無い)。間の命令が代入でなければ書き得るとして打ち切り、未解決は落ちる
+{
+  const R = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-fi-reg-'));
+  let seq = 0;
+  // 合成のインストーラを表のツールで読む。guests は書けた表の guest の列(書けなければ null)
+  const readGuests = (files, opts) => {
+    const id = seq++;
+    const inst = path.join(R, `case-${id}.exe`);
+    const out = path.join(R, `case-${id}.tsv`);
+    fs.writeFileSync(inst, nsisInstaller(files, opts));
+    const run = spawnSync(process.execPath, [TOOL, inst, out], { encoding: 'utf8' });
+    const guests = fs.existsSync(out)
+      ? fs.readFileSync(out, 'utf8').split('\n').filter((l) => l !== '' && !l.startsWith('#')).slice(1).map((l) => l.split('\t')[0])
+      : null;
+    return { failed: run.status !== 0, guests };
+  };
+  const unrelated = (str) => [27, 1, str('unrelated'), 0, 0, 0, 0];
+  const overwrite = (str) => [27, 0, str('second.bin'), 0, 0, 0, 0];
+  try {
+    const far = readGuests([{ dir: 'Data\\Far', name: '$0', assignVar: [0, 'far.bin'], betweenOps: Array.from({ length: 5 }, () => unrelated), data: Buffer.from('far') }]);
+    ok('(a) 代入と抽出の間に、別の登録変数への代入を 5 個挟んでも、代入の値で解決する', far, { failed: false, guests: ['Data\\Far\\far.bin'] });
+
+    // 登録変数を書かない命令(OP_CREATEDIR。出力先は変えない)を 5 個挟む。分類 a の命令は打ち切りの対象ではない
+    const createDirOnly = (i) => (str) => [11, str(`$INSTDIR\\Misc${i}`), 0, 0, 0, 0, 0];
+    const farCreateDir = readGuests([{ dir: 'Data\\FarDir', name: '$0', assignVar: [0, 'fardir.bin'], betweenOps: [0, 1, 2, 3, 4].map(createDirOnly), data: Buffer.from('fardir') }]);
+    ok('(a) 代入と抽出の間に、登録変数を書かない命令(OP_CREATEDIR を 5 個)を挟んでも、代入の値で解決する', farCreateDir, { failed: false, guests: ['Data\\FarDir\\fardir.bin'] });
+
+    // 出力先が $INSTDIR の外でも、値は $INSTDIR 配下かもしれない。出力先を問わず未解決で落ち、表を作らない
+    const unresolvedOutside = readGuests([{ outPath: 'D:\\Elsewhere\\Out', name: '$0', assignVar: [0, '$INSTDIR\\Data\\Hidden\\x.dll'], betweenOps: [[99, 0, 0, 0, 0, 0, 0]], data: Buffer.from('hidden') }]);
+    ok('(c) 出力先が $INSTDIR の外でも、間に同じ変数を書き得る命令(番号 99)があれば、未解決で非 0 終了し表を作らない', unresolvedOutside, { failed: true, guests: null });
+    const noAssignOutside = readGuests([{ outPath: 'D:\\Elsewhere\\Out', name: '$0', data: Buffer.from('none') }]);
+    ok('(c) 出力先が $INSTDIR の外で、代入の無い登録変数も、未解決で非 0 終了し表を作らない', noAssignOutside, { failed: true, guests: null });
+
+    const over = readGuests([{ dir: 'Data\\Over', name: '$0', assignVar: [0, 'first.bin'], betweenOps: [overwrite], data: Buffer.from('over') }]);
+    ok('(b) 後の代入が前の代入を上書きする(近い方の値で解決する)', over, { failed: false, guests: ['Data\\Over\\second.bin'] });
+
+    const unknownWriter = readGuests([{ dir: 'Data\\Blocked', name: '$0', assignVar: [0, 'blocked.bin'], betweenOps: [[99, 0, 0, 0, 0, 0, 0]], data: Buffer.from('blocked') }]);
+    ok('(c) 代入と抽出の間に、同じ変数を書き得る命令(番号 99)があれば、未解決で非 0 終了し出力を作らない', unknownWriter, { failed: true, guests: null });
+
+    // nsis.mjs の分類表: 11(EW_CREATEDIR)は $OUTDIR を変え得るが登録変数を書かない。
+    const createDirBetween = readGuests([{ dir: 'Data\\Blocked', name: '$0', assignVar: [0, 'blocked.bin'], betweenOps: [[11, 0, 0, 0, 0, 0, 0]], data: Buffer.from('blocked') }]);
+    ok('(c) OP_CREATEDIR(11) は登録変数を書かない(分類 a)ので、間にあっても打ち切らず解決する', createDirBetween, { failed: false, guests: ['Data\\Blocked\\blocked.bin'] });
+
+    for (const opcode of [5, 6, 12, 14, 15, 17, 18, 19]) {
+      const unverified = readGuests([{ dir: 'Data\\Blocked', name: '$0', assignVar: [0, 'blocked.bin'], betweenOps: [[opcode, 0, 0, 0, 0, 0, 0]], data: Buffer.from('blocked') }]);
+      ok(`(c) 未確認の番号 ${opcode} は飛び先候補が区間外でも、登録変数を書き得るので未解決で落ちる`, unverified, { failed: true, guests: null });
+    }
+
+    const branchInside = readGuests([{ dir: 'Data\\Inside', name: '$0', assignVar: [0, 'in.bin'], betweenOps: [(str, at) => [2, at + 1, 0, 0, 0, 0, 0]], data: Buffer.from('in') }]);
+    ok('(c) 代入と抽出の間の未知命令(2)の飛び先候補が抽出の位置なら、未解決で落ちる', branchInside, { failed: true, guests: null });
+
+    // 代入より前の分岐が、代入の後から抽出までの位置へ飛ぶ(直線の列では見えない)。飛ばない対照の場合は解決する
+    const branchFromBefore = (landOn, op = 2, slot = 1) => {
+      const pre = [op, 0, 0, 0, 0, 0, 0];
+      return readGuests([
+        { dir: '', name: 'Pre.dat', betweenOps: [pre], data: Buffer.from('pre') },
+        {
+          dir: 'Data\\Jump',
+          name: '$0',
+          assignVar: [0, 'jumped.bin'],
+          betweenOps: [
+            unrelated,
+            (str, at) => {
+              if (landOn) pre[slot] = at + 1;
+              return unrelated(str);
+            },
+          ],
+          data: Buffer.from('jump'),
+        },
+      ]);
+    };
+    ok('(c) 代入より前の分岐が、代入の後から抽出までの位置へ飛べば、未解決で落ちる', branchFromBefore(true), { failed: true, guests: null });
+    ok('(c) 対照: 同じ分岐が飛び先を代入の前に持つなら、解決する', branchFromBefore(false), { failed: false, guests: ['Data\\Jump\\jumped.bin', 'Pre.dat'] });
+
+    // 表に無い番号は飛び先のオペランドが分からないので、6 個のどれが飛び先でも落ちる
+    ok('(c) 代入より前の未知の番号(28)の飛び先が、代入の後から抽出までの位置なら、未解決で落ちる', branchFromBefore(true, 28), { failed: true, guests: null });
+    ok('(c) 未知の番号(22)の飛び先が、操作数の最後(6 番目)にあっても、未解決で落ちる', branchFromBefore(true, 22, 6), { failed: true, guests: null });
+    ok('(c) 未確認の番号(14)も最後のオペランドを飛び先候補として扱う', branchFromBefore(true, 14, 6), { failed: true, guests: null });
+    ok('(c) 対照: 未知の番号(22)の飛び先が代入の前なら、解決する', branchFromBefore(false, 22), { failed: false, guests: ['Data\\Jump\\jumped.bin', 'Pre.dat'] });
+
+    // 代入と抽出の区間の外の分岐が、区間の中の抽出の位置へ飛ぶ場合も同じく落ちる
+    const branchFromOutside = (landOn) => {
+      let extractAt = -1;
+      return readGuests(
+        [
+          {
+            dir: 'Data\\Outside',
+            name: '$0',
+            assignVar: [0, 'out.bin'],
+            betweenOps: [
+              unrelated,
+              (str, at) => {
+                extractAt = at + 1;
+                return unrelated(str);
+              },
+            ],
+            data: Buffer.from('out'),
+          },
+        ],
+        { outsideOps: [() => [2, landOn ? extractAt : 0, 0, 0, 0, 0, 0]] },
+      );
+    };
+    ok('(c) 区間の外の分岐が抽出の位置へ飛べば、未解決で落ちる', branchFromOutside(true), { failed: true, guests: null });
+    ok('(c) 対照: 区間の外の分岐が飛ばなければ、解決する', branchFromOutside(false), { failed: false, guests: ['Data\\Outside\\out.bin'] });
+
+    const secOne = readGuests([{ dir: '', name: 'Root.bin', data: Buffer.from('root') }], {
+      extraSections: [
+        [
+          { dir: 'Sec1', name: '$0', assignVar: [0, 'sec1.bin'], data: Buffer.from('s1') },
+          { dir: 'Sec1', name: 'plain.dat', data: Buffer.from('p') },
+          { dir: '', name: '$PLUGINSDIR\\skip.dll', data: Buffer.from('skip') },
+          { outPath: 'D:\\Elsewhere\\Out', name: 'outside.dat', data: Buffer.from('out') },
+        ],
+      ],
+    });
+    ok('(d) 非 Section 0: セクション 1 の抽出命令も宛先を導出する(同じ規則。$INSTDIR 外と $PLUGINSDIR は含めない)', secOne, {
+      failed: false,
+      guests: ['Root.bin', 'Sec1\\plain.dat', 'Sec1\\sec1.bin'],
+    });
+
+    // セクション 0 の末尾の代入と、セクション 1 の先頭の抽出($0 宛。SetOutPath 無し)。境界を越えれば 'a.bin' に解決してしまう
+    const crossSection = readGuests([{ dir: '', name: 'Root.bin', data: Buffer.from('root') }], {
+      extraRawOps: [(str) => [27, 0, str('a.bin'), 0, 0, 0, 0]],
+      extraSections: [[{ dir: '', name: '$0', noOutPath: true, data: Buffer.from('b') }]],
+    });
+    ok('(e) 代入は抽出と同じセクションの中だけを見る(セクション 0 末尾の代入は、セクション 1 先頭の $0 を解決しない)', crossSection, { failed: true, guests: null });
+
+    const outsideOutDir = readGuests([{ outPath: 'D:\\Elsewhere\\Out', name: '$0', assignVar: [0, '$INSTDIR\\Help\\guide2.txt'], data: Buffer.from('g2') }]);
+    ok('(f) 出力先が $INSTDIR の外でも、$INSTDIR 配下を指す代入は解決して表に出す(解決後に判定する)', outsideOutDir, { failed: false, guests: ['Help\\guide2.txt'] });
+
+    const outsideTemp = readGuests([{ outPath: 'D:\\Elsewhere\\Out', name: '$0', assignVar: [0, '$TEMP\\x.exe'], data: Buffer.from('t') }]);
+    ok('(f) 出力先が $INSTDIR の外で、代入が $TEMP を指せば、表には出さない(RESIDUALS.tsv へ回る)', outsideTemp, { failed: false, guests: [] });
+
+    const outsideRelative = readGuests([{ outPath: 'D:\\Elsewhere\\Out', name: '$0', assignVar: [0, 'rel.bin'], data: Buffer.from('r') }]);
+    ok('(f) 出力先が $INSTDIR の外で、代入が相対名なら、出力先の下になり $INSTDIR 配下には出さない', outsideRelative, { failed: false, guests: [] });
+
+    // 代入の値の $OUTDIR は代入の時点の出力先で展開する。代入と抽出の間で SetOutPath が変わっても、A 配下の x.dll になる(B 配下にしない)
+    const setOutPathB = (str) => [11, str('$INSTDIR\\Data\\B'), 1, 0, 0, 0, 0];
+    const outdirAtAssign = readGuests([{ dir: 'Data\\A', name: '$0', assignVar: [0, '$OUTDIR\\x.dll'], betweenOps: [setOutPathB], data: Buffer.from('x') }]);
+    ok('(f) 代入の $OUTDIR は代入の時点の出力先で展開する(間の SetOutPath で変わっても、A 配下の x.dll に解決する)', outdirAtAssign, { failed: false, guests: ['Data\\A\\x.dll'] });
+
+    // 相対名は抽出の時点の出力先の下に入る(NSIS の抽出の規則)。代入時の出力先ではない
+    const relativeAtExtract = readGuests([{ dir: 'Data\\A', name: '$0', assignVar: [0, 'rel.bin'], betweenOps: [setOutPathB], data: Buffer.from('r') }]);
+    ok('(f) 代入が相対名なら、抽出の時点の出力先(B)の下に入る', relativeAtExtract, { failed: false, guests: ['Data\\B\\rel.bin'] });
+  } finally {
+    fs.rmSync(R, { recursive: true, force: true });
+  }
+}
+
+// 5. buildInventory(依存の注入): 全行を読み、同じ guest は後の物、入力の順に依らない
 {
   const bufs = new Map([[1, fakePe(['KERNEL32.dll', 'OpenGL32.dll'])], [2, Buffer.from('dup-old')], [3, Buffer.from('dup-new')], [4, Buffer.from('font')], [5, Buffer.from('template')]]);
   const calls = [];
