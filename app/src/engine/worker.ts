@@ -47,6 +47,7 @@ import { openRegState, type RegState } from './regstore.ts';
 import { MidiDevices } from './midi-devices.ts';
 import { recentAfterOpen, recentListOf } from './recent.ts';
 import { readGuestText } from './guest-text.ts';
+import { frameRateLabel, putGuestFrameRate, readFrameRateCaption } from './guest-frame-rate.ts';
 import { setAsioStatsReader, stopAudioReport, type AsioStatsSnapshot } from '../audio/worker-hook.ts'; // decision 0175: listens for { cmd: 'audio-init' } (the page sends it)
 
 declare const self: DedicatedWorkerGlobalScope;
@@ -143,6 +144,9 @@ async function handle(m: ToWorker): Promise<void> {
       activeHz = m.hz;
       ensureDriver()?.setHz(m.hz);
       break; // Issue #1402: the engine is paced at the page's rate from its next idle
+    case 'frame-rate':
+      if (fpsLabel && Number.isInteger(m.fps) && m.fps >= 0 && m.fps <= 9999) measuredFps = m.fps;
+      break;
     case 'pack-stored':
       await packStored(m.which, m.location);
       break;
@@ -411,7 +415,15 @@ function ensureDriver(): IdleDriver | null {
   driver = new IdleDriver(
     input,
     {
-      deliver: (code) => fruity?.deliver(code) ?? false,
+      deliver: (code) => {
+        // Refresh the sample before each resume while View FPS is enabled:
+        // the guest's paint callback can replace the counter during its turn.
+        if (fpsLabel && measuredFps !== null) {
+          const memory = frameRateMemory();
+          if (memory && frameRateLabel(memory)) putGuestFrameRate(memory, measuredFps);
+        }
+        return fruity?.deliver(code) ?? false;
+      },
       now: () => nowAbs(),
       setTimer: (fn, ms) => deadlineWait(fn, ms),
       clearTimer: (h) => cancelDeadlineWait(h as DeadlineWait),
@@ -731,6 +743,31 @@ function reportIdle(n: number, nowTicks: number, nextTicks: number, busyMs: numb
   });
 }
 
+let fpsMemory: DataView | null = null;
+let fpsLabel = 0;
+let fpsCaption: string | null = null;
+let measuredFps: number | null = null;
+
+function frameRateMemory(): DataView | null {
+  const buf = curMemory()?.buffer;
+  if (!buf) return null;
+  if (fpsMemory?.buffer !== buf) fpsMemory = new DataView(buf);
+  return fpsMemory;
+}
+
+function pollFrameRateLabel(): void {
+  const memory = frameRateMemory();
+  if (!memory) return;
+  const label = frameRateLabel(memory);
+  const caption = readFrameRateCaption(memory, label);
+  if (Boolean(label) !== Boolean(fpsLabel) || caption !== fpsCaption) {
+    post({ t: 'frame-rate-label', enabled: label !== 0, caption });
+  }
+  if (!label) measuredFps = null;
+  fpsLabel = label;
+  fpsCaption = caption;
+}
+
 // the engine is waiting: then let the driver decide (give queued input, or wait for the engine's next deadline). The picture is not composed here (C-2): the render Worker asks for it (onRender 'want'), and its own frame loop
 // is not held back by the engine's business, which is what the idle used to do with a compose every 20 ms while nothing moved
 function onEngineIdle(n: number, nowTicks: number, nextTicks: number): void {
@@ -749,6 +786,7 @@ function onEngineIdle(n: number, nowTicks: number, nextTicks: number): void {
   sendDeskReady();
   serviceRenderWant();
   pollSavedFiles();
+  pollFrameRateLabel();
   ensureDriver();
   drainRing(); // the page's input waits in the ring: it is queued now, in order, and given to the engine by onIdle below
   if (driver) driver.onIdle(n, nowTicks, nextTicks);

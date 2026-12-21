@@ -81,6 +81,7 @@ export type ToWorker =
   | { cmd: 'window-api-trace'; on: boolean }
   /** Issue #1402: the rate the page measured for requestAnimationFrame (24..1000); the engine is paced at it from its next idle (IdleDriver.setHz) */
   | { cmd: 'hz'; hz: number }
+  | { cmd: 'frame-rate'; fps: number }
   /** Issue #1816: a pack that the engine started from as bytes is stored in the OPFS now: from here the engine reads that stored copy (worker.ts packStored) */
   | { cmd: 'pack-stored'; which: 'seed' | 'dll'; location: StoredPackLocation }
   /** Issue #1362 / Multi-WebView2 isolation: the page's face for controller `id` has loaded the document of the navigation that the engine asked for */
@@ -212,6 +213,7 @@ export type FromWorker =
     }
   | { t: 'desk-dump-error'; message: string }
   | { t: 'guest-text'; memBytes: number; best: GuestTextBest | null; near: GuestTextNear[] }
+  | { t: 'frame-rate-label'; enabled: boolean; caption: string | null }
   /** decision 0223: what the operating system says that is not a picture: the cursor SetCursor chose (low 32 bits of the handle, standard cursor identifier, module cursor) and the title of the foreground (active) window; sent when it changed */
   | {
       t: 'osstate';

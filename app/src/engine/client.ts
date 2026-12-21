@@ -85,6 +85,7 @@ export interface ClientEvents {
   openUrl?(url: string): void;
   /** Issue #1848: the guest took this refresh rate for its DwmFlush pace; it does not change after this */
   dwmLatched?(hz: number): void;
+  frameRateLabel?(enabled: boolean, caption: string | null): void;
   /** #1389: the engine's Copy: the text to write to the operating system's clipboard */
   clipboardWrite?(text: string): void;
   /** #1389: the engine's Paste asks for the operating system's clipboard text; answer with EngineClient.clipboardAnswer(id, text | null) */
@@ -161,6 +162,9 @@ export class EngineClient {
   /** Issue #1402: the page's measured rate of requestAnimationFrame; the engine is paced at it from its next idle */
   setHz(hz: number): void {
     this.worker?.postMessage({ cmd: 'hz', hz } satisfies ToWorker);
+  }
+  setFrameRate(fps: number): void {
+    this.send({ cmd: 'frame-rate', fps });
   }
   /** Issue #1816: a pack the engine started from as bytes is stored now; the engine reads the stored copy from here on */
   packStored(which: 'seed' | 'dll', location: StoredPackLocation): void {
@@ -523,6 +527,9 @@ export class EngineClient {
         f?.(m);
         break;
       }
+      case 'frame-rate-label':
+        this.events.frameRateLabel?.(m.enabled, m.caption);
+        break;
       case 'osstate':
         this.events.osstate?.(m);
         break;
