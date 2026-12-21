@@ -546,10 +546,10 @@ const clock = (o: Partial<EngineClockState> = {}): EngineClockState => ({
 });
 
 describe('engineState: waiting / computing / starting / stopped', () => {
-  it('not started, then starting: input is not accepted until the first idle', () => {
+  it('not started, then starting: input is accepted from the start, and waits for the first idle', () => {
     expect(engineState(clock(), 0)).toMatchObject({ state: 'not-started', inputAccepted: false });
     const s = engineState(clock({ startedAt: 1000 }), 13_000);
-    expect(s).toMatchObject({ state: 'starting', inputAccepted: false });
+    expect(s).toMatchObject({ state: 'starting', inputAccepted: true });
     expect(s.text).toContain('12 s');
   });
   it('idle: the engine called its idle and has not been resumed since', () => {

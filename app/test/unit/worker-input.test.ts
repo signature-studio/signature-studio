@@ -3,6 +3,7 @@ import { IN, type RawInput } from '../../src/input/events.ts';
 import { newRingBuffer, RingReader, RingWriter } from '../../src/input/ring.ts';
 import { IdleDriver, type EngineInput } from '../../src/engine/idle-driver.ts';
 import {
+  EarlyInputs,
   giveToDriver,
   InlineAnswers,
   injectionsOf,
@@ -373,9 +374,21 @@ describe('MergedMoves: the numbers merged into a move are answered with it, once
 });
 
 describe('IdleDriver.submitBatch', () => {
-  it('before the first idle the batch is dropped, each input counted', () => {
+  it('before the first idle the batch waits in the queue; the first idle gives all of it, in order', () => {
+    const calls: string[] = [];
     const dropped: [number, string][] = [];
-    const engine: EngineInput = { mouse: () => 1, key: () => 1, clockTo: () => {}, text: () => 1 };
+    const engine: EngineInput = {
+      mouse: (k) => {
+        calls.push(`mouse ${k}`);
+        return 1;
+      },
+      key: (k) => {
+        calls.push(`key ${k}`);
+        return 1;
+      },
+      clockTo: () => {},
+      text: () => 1,
+    };
     const d = new IdleDriver(
       engine,
       { deliver: () => true, now: () => 0, setTimer: () => null, clearTimer: () => {} },
@@ -385,8 +398,11 @@ describe('IdleDriver.submitBatch', () => {
       { ev: move(1), seq: 1, tPage: 0 },
       { ev: key(2), seq: 2, tPage: 0 },
     ]);
-    expect(d.stats.droppedBeforeIdle).toBe(2);
-    expect(dropped.map((x) => x[0])).toEqual([1, 2]);
+    expect(d.queued).toBe(2);
+    expect(calls).toEqual([]);
+    d.onIdle(1, 0, 0);
+    expect(calls).toEqual(['mouse 1', 'key 5']);
+    expect(dropped).toEqual([]);
   });
 
   it('while the engine runs the batch is queued behind what is queued; the next idle gives all of it', () => {
@@ -456,5 +472,61 @@ describe('IdleDriver.submitBatch', () => {
     expect(delivered).toEqual([0]);
     expect(d.isIdle).toBe(false);
     expect(d.queued).toBe(0);
+  });
+});
+
+describe('the input the page sends before the engine is instantiated (EarlyInputs)', () => {
+  it('a message held before the driver exists reaches the engine at its first idle, after the ring records before it and before the ones after it', () => {
+    const s = sim();
+    const dropped: [number, string][] = [];
+    const early = new EarlyInputs((seq, reason) => dropped.push([seq, reason]));
+    s.write(1, key(1)); // written to the ring while the engine is not instantiated
+    early.hold(key(2), 2, 2); // the ring refused the next one (full), so it came by message
+    s.write(3, key(3)); // the page writes the ring again once the message is handled
+    // the Worker makes the driver: the held inputs go to it in order (ensureDriver), each with the ring's records before it
+    for (const x of early.take()) s.submit(x.ev, x.seq);
+    expect(s.d.queued).toBe(2);
+    expect(s.log).toEqual([]);
+    s.idle();
+    expect(s.log).toEqual(['key:1', 'key:2', 'key:3']);
+    expect(dropped).toEqual([]);
+  });
+
+  it('a click held before the driver exists is not lost behind a flood of moves: consecutive moves of one target replace each other (reported merged)', () => {
+    const s = sim();
+    const dropped: [number, string][] = [];
+    const early = new EarlyInputs((seq, reason) => dropped.push([seq, reason]));
+    early.hold(move(1), 1, 1);
+    early.hold(move(2), 2, 2);
+    early.hold(move(3), 3, 3);
+    early.hold(down(4), 4, 4);
+    for (const x of early.take()) s.submit(x.ev, x.seq);
+    s.idle();
+    expect(s.log).toEqual(['mouse:3', 'mouse:4']);
+    expect(dropped).toEqual([
+      [1, 'merged into a later move'],
+      [2, 'merged into a later move'],
+    ]);
+  });
+});
+
+describe('EarlyInputs', () => {
+  it('keeps the order the page sent, and takes them out once', () => {
+    const early = new EarlyInputs(() => {});
+    early.hold(key(1), 1, 0);
+    early.hold(move(2), 2, 0);
+    early.hold(down(3), 3, 0);
+    expect(early.take().map((x) => x.seq)).toEqual([1, 2, 3]);
+    expect(early.take()).toEqual([]);
+  });
+
+  it('keeps at most `max`: the input beyond it is reported dropped, and the ones kept stay', () => {
+    const dropped: [number, string][] = [];
+    const early = new EarlyInputs((seq, reason) => dropped.push([seq, reason]), 2);
+    early.hold(key(1), 1, 0);
+    early.hold(key(2), 2, 0);
+    early.hold(down(3), 3, 0);
+    expect(dropped).toEqual([[3, 'the input queue is full (2)']]);
+    expect(early.take().map((x) => x.seq)).toEqual([1, 2]);
   });
 });

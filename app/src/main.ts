@@ -768,7 +768,7 @@ function followRoom(room: Room): void {
     }
     return;
   }
-  if (!inputEnabled()) return; // before the first idle: followRoom runs again at the first idle
+  if (clock.firstIdleAt === null || !inputEnabled()) return; // before the first idle: followRoom runs again at the first idle (inputEnabled: the engine has ended, failed, or takes no input)
   sendRaw({ k: 'display', kind: IN.DISPLAY, width: g.width, height: g.height }, 'room', undefined, false);
   rec.sent = true;
   app.screen.asked = { width: g.width, height: g.height, env: screenEnv(g.width, g.height, room.dpr) };
@@ -815,13 +815,14 @@ const clock: EngineClockState = {
   error: false,
   cycles: [],
 };
-let engineHasInput = false;
+// whether the engine build takes input: known at its first idle (caps.input). Until then the input is sent on: the engine Worker keeps it for the engine (worker.ts EarlyInputs, idle-driver.ts)
+let engineHasInput = true;
 /** WEB-05: the person has pressed a key, a button or typed text in the engine since it started (asksBeforeLeaving) */
 let personEdited = false;
 const TIME_ORIGIN = performance.timeOrigin; // constant for the document: read once (see input/pointer.ts)
 const nowAbs = (): number => TIME_ORIGIN + performance.now();
 const inputEnabled = (): boolean =>
-  engineHasInput && clock.firstIdleAt !== null && clock.ended === null && app.error === null;
+  clock.startedAt !== null && engineHasInput && clock.ended === null && app.error === null;
 
 let inputSeq = 0;
 let lastInput: { desc: string; at: number; screen: { x: number; y: number } | null } | null = null;
