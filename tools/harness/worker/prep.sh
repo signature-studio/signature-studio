@@ -20,10 +20,11 @@ harness_dir=$(cd "$script_dir/.." && pwd)
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
 
 abort_prep() {
-  echo "$1" >&2
+  local msg=$1 stage=${2:-infra}
+  echo "$msg" >&2
   mkdir -p "$RUNNER_TEMP/out"
   if [[ "${ISSUE:-}" =~ ^[1-9][0-9]*$ ]]; then
-    printf '{"issue":%s,"stage":"infra","agentOk":false,"judgeOk":false,"exportOk":false}\n' "$ISSUE" > "$RUNNER_TEMP/out/meta.json"
+    printf '{"issue":%s,"stage":"%s","agentOk":false,"judgeOk":false,"exportOk":false}\n' "$ISSUE" "$stage" > "$RUNNER_TEMP/out/meta.json"
   fi
   printf 'ok=false\n' >> "$GITHUB_OUTPUT"
   exit 0
@@ -34,6 +35,7 @@ abort_prep() {
 case "$MODEL_TIER" in primary|slow) ;; *) abort_prep "prep: invalid MODEL_TIER: $MODEL_TIER" ;; esac
 
 mkdir -p "$RUNNER_TEMP/out"
+rm -f "$RUNNER_TEMP/out/spec-error.txt"
 gh api "repos/$GH_REPO/issues/$ISSUE" > "$RUNNER_TEMP/issue.json"
 issue_state=$(jq -r '(.state // "") | ascii_downcase' "$RUNNER_TEMP/issue.json")
 if [ "$issue_state" != "open" ]; then
@@ -65,9 +67,14 @@ test -f "$node_bin" && test ! -L "$node_bin" || abort_prep "prep: unable to reso
 node_sha=$(sha256sum "$node_bin" | awk '{print $1}')
 
 if awk '{ gsub(/\r/, ""); if ($0 ~ /^```accept[ \t]*$/) f = 1 } END { exit !f }' "$RUNNER_TEMP/task.md"; then
-  if ! node "$harness_dir/task-accept.mjs" < "$RUNNER_TEMP/task.md" > "$RUNNER_TEMP/task-accept.md"; then
-    abort_prep "prep: task accept specification rejected by allowlist"
+  if ! node "$harness_dir/task-accept.mjs" < "$RUNNER_TEMP/task.md" > "$RUNNER_TEMP/task-accept.md" 2> "$RUNNER_TEMP/out/spec-error.txt"; then
+    [ ! -s "$RUNNER_TEMP/out/spec-error.txt" ] || cat "$RUNNER_TEMP/out/spec-error.txt" >&2 || true
+    if [ ! -s "$RUNNER_TEMP/out/spec-error.txt" ]; then
+      printf 'prep: task accept specification rejected by allowlist\n' > "$RUNNER_TEMP/out/spec-error.txt"
+    fi
+    abort_prep "prep: task accept specification rejected by allowlist" "spec"
   fi
+  rm -f "$RUNNER_TEMP/out/spec-error.txt"
 else
   : > "$RUNNER_TEMP/task-accept.md"
 fi

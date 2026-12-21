@@ -2375,6 +2375,7 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
           },
           { issueNumber: 2253, nodeId: 'I_2253', state: 'Running', isTask: true, authorTrusted: true },
           { issueNumber: 2254, nodeId: 'I_2254', state: 'Running', isTask: true, authorTrusted: true },
+          { issueNumber: 2662, nodeId: 'I_2662', state: 'Running', isTask: true, authorTrusted: true },
           { issueNumber: 2663, nodeId: 'I_2663', state: 'Ready', isTask: true, authorTrusted: true },
         ],
       }),
@@ -2629,6 +2630,33 @@ describe('webhooks.ts, cron.ts, routing & architectural invariants', () => {
       assert.equal(rec2663.haltedReason, 'infra_loop');
       assert.equal(rec2663.consecutiveInfraFailures, FSM_THRESHOLDS.maxIdenticalInfraFailures);
       assert.deepEqual(addedLabels.get(2663), ['needs-owner']);
+
+      // 6. worker.failed(stage=spec) on #2662 halts immediately with spec_invalid + needs-owner (0 retries)
+      const specRes = await send(
+        'issue_comment',
+        {
+          action: 'created',
+          repository: REPO,
+          sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+          issue: { number: 2662, state: 'open' },
+          comment: {
+            body: `<!-- harness-v3:report ${JSON.stringify({
+              event: 'worker.failed',
+              issue: 2662,
+              attempt: 1,
+              idempotency_key: 'worker:2662:1',
+              run_id: 9002,
+              stage: 'spec',
+              signature: 'bbbbbbbbbbbbbbbb',
+            })} -->`,
+          },
+        },
+        'del-spec-2662',
+      );
+      assert.equal(specRes.state, 'Halted');
+      const rec2662 = (await (await stub.fetch('https://do/issue/2662')).json()).issue;
+      assert.equal(rec2662.haltedReason, 'spec_invalid');
+      assert.deepEqual(addedLabels.get(2662), ['needs-owner']);
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();

@@ -9,6 +9,7 @@ export type HaltedReason =
   | "substantive_cap"
   | "cr_pingpong"
   | "needs_owner"
+  | "spec_invalid"
   | "infra_loop"
   | null;
 
@@ -50,7 +51,7 @@ export interface PrRecord {
   updatedAt: number;
 }
 
-export type WorkerFailureStage = "infra" | "agent" | "judge" | "diff-review" | "open-pr";
+export type WorkerFailureStage = "infra" | "spec" | "agent" | "judge" | "diff-review" | "open-pr";
 
 export interface QueuedAgentPrRef {
   prNumber: number;
