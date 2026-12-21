@@ -63,6 +63,38 @@ sgit() {
     git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null "$@"
 }
 
+upstream_re='(status|http|code)[^0-9a-z]{0,12}(401|429|5[0-9][0-9])\b|rate[ -]?limit|ProviderAuthError|ECONNRESET|ETIMEDOUT|EAI_AGAIN'
+
+# Short sanitized single-line-per-entry text (ANSI/control chars, runner paths, and common tokens stripped, capped in bytes).
+sanitize_excerpt() {
+  sed -E \
+    -e 's/\x1b\[[0-9;?]*[ -\/]*[@-~]//g' \
+    -e 's/[[:cntrl:]]//g' \
+    -e 's#(/home/runner|/tmp|/opt|/github)/[^[:space:]"'"'"'`)]*#<path>#g' \
+    -e 's/(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})/<redacted>/g' |
+    awk 'NF' | head -c "$1" | iconv -c -f UTF-8 -t UTF-8 || true
+}
+
+stderr_tail() {
+  if [ ! -L "$RUNNER_TEMP/stderr.log" ] && [ -f "$RUNNER_TEMP/stderr.log" ] && [ -s "$RUNNER_TEMP/stderr.log" ]; then
+    tail -n 20 "$RUNNER_TEMP/stderr.log" 2>/dev/null | sanitize_excerpt "${1:-400}"
+  fi
+}
+
+# Worker's own stop reason: `## Blocked` / `## Conclusion`-style section if present, else the last non-empty lines.
+report_excerpt() {
+  awk '
+    /^#+[[:space:]]/ { insec = (tolower($0) ~ /blocked|conclusion|summary|result|stop|結論|まとめ|ブロック|停止/); if (insec) { sec = ""; found = 1 } }
+    insec { sec = sec $0 "\n" }
+    NF { n++; tail[n % 8] = $0 }
+    END {
+      if (found) { printf "%s", sec; exit }
+      for (i = n - 7; i <= n; i++) if (i > 0) print tail[i % 8]
+    }
+  ' "$1" | sanitize_excerpt 400
+}
+
+rc=0
 ran=0
 op_pid=""
 diag_ok=0
@@ -71,6 +103,7 @@ cleanup() {
   export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   if [ -n "$op_pid" ]; then
     kill -KILL -- "-$op_pid" 2>/dev/null || true
+    [ "$rc" = "0" ] && rc="interrupted"
   fi
   rm -rf .opencode .handoff.md "$HOME/.opencode/bin"
   if [ "$ran" = "1" ]; then
@@ -78,10 +111,15 @@ cleanup() {
     # agent-diag.txt is trusted only when written below after opencode exited (never a worker-planted file).
     if [ "$diag_ok" != "1" ]; then
       rm -f "$out_dir/agent-diag.txt"
-      if [ "$agent_ok" != "true" ] && [ -s "$RUNNER_TEMP/stderr.log" ]; then
-        upstream_line=$(tail -n 20 "$RUNNER_TEMP/stderr.log" 2>/dev/null | grep -aiE '(status|http|code)[^0-9a-z]{0,12}(401|429|5[0-9][0-9])\b|rate[ -]?limit|ProviderAuthError|ECONNRESET|ETIMEDOUT|EAI_AGAIN' | tail -n 1 || true)
+      if [ "$agent_ok" != "true" ] && [ ! -L "$RUNNER_TEMP/stderr.log" ] && [ -f "$RUNNER_TEMP/stderr.log" ] && [ -s "$RUNNER_TEMP/stderr.log" ]; then
+        upstream_line=$(tail -n 20 "$RUNNER_TEMP/stderr.log" 2>/dev/null | grep -aiE "$upstream_re" | tail -n 1 || true)
         if [ -n "$upstream_line" ]; then
-          printf 'run-worker: upstream/runner error in opencode stderr\n%s\n' "$(printf '%s\n' "$upstream_line" | sed -e 's/\x1b\[[0-9;?]*[ -\/]*[@-~]//g' -e 's/[[:cntrl:]]//g' -e 's#\(/home/runner\|/tmp\|/opt\|/github\)/[^[:space:]"'"'"'`)]*#<path>#g' | head -c 200)" > "$out_dir/agent-diag.txt" || true
+          printf 'run-worker: upstream/runner error in opencode stderr (opencode exited %s)\n%s\n' "$rc" "$(printf '%s\n' "$upstream_line" | sanitize_excerpt 200)" > "$out_dir/agent-diag.txt" || true
+        else
+          fallback_tail=$(stderr_tail 400 || true)
+          if [ -n "$fallback_tail" ]; then
+            printf 'run-worker: opencode exited abnormally (%s); stderr tail:\n%s\n' "$rc" "$fallback_tail" > "$out_dir/agent-diag.txt" || true
+          fi
         fi
       fi
     fi
@@ -115,6 +153,7 @@ prompt_file="$RUNNER_TEMP/prompt.md"
 } > "$prompt_file"
 
 before_sha=$(sgit rev-parse HEAD)
+rc=0
 ran=1
 rm -f "$out_dir/meta.json" "$out_dir/agent-diag.txt"
 printf '{"issue":%s,"stage":"agent","tier":"%s","attempt":%s,"agentOk":false}\n' "$ISSUE" "$tier" "$attempt" > "$out_dir/meta.json"
@@ -128,7 +167,7 @@ done < <(compgen -e | grep -E '^(GITHUB|ACTIONS)_|^GH_TOKEN$' || true)
 
 setsid env "${scrub_args[@]}" "$opencode_bin" run --agent worker < "$prompt_file" > "$out_dir/report.md" 2> "$RUNNER_TEMP/stderr.log" &
 op_pid=$!
-wait "$op_pid"
+wait "$op_pid" || rc=$?
 kill -KILL -- "-$op_pid" 2>/dev/null || true
 op_pid=""
 
@@ -136,41 +175,43 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 rm -rf .opencode .handoff.md "$HOME/.opencode/bin"
 rm -f "$out_dir/agent-diag.txt"
 
-# Short sanitized single-line-per-entry text (ANSI/control chars and runner paths stripped, capped in bytes).
-sanitize_excerpt() {
-  sed -e 's/\x1b\[[0-9;?]*[ -\/]*[@-~]//g' -e 's/[[:cntrl:]]//g' \
-    -e 's#\(/home/runner\|/tmp\|/opt\|/github\)/[^[:space:]"'"'"'`)]*#<path>#g' |
-    awk 'NF' | head -c "$1" | iconv -c -f UTF-8 -t UTF-8 || true
-}
+stderr_summary=""
+if [ "$rc" -ne 0 ]; then
+  stderr_summary=$(stderr_tail 400)
+  echo "run-worker: opencode exited non-zero (rc=$rc)" >&2
+  if [ -n "$stderr_summary" ]; then
+    printf 'run-worker: opencode stderr tail (sanitized):\n%s\n' "$stderr_summary" >&2
+  else
+    echo "run-worker: opencode stderr was empty" >&2
+  fi
+fi
 
-# Worker's own stop reason: `## Blocked` / `## Conclusion`-style section if present, else the last non-empty lines.
-report_excerpt() {
-  awk '
-    /^#+[[:space:]]/ { insec = (tolower($0) ~ /blocked|conclusion|summary|result|stop|結論|まとめ|ブロック|停止/); if (insec) { sec = ""; found = 1 } }
-    insec { sec = sec $0 "\n" }
-    NF { n++; tail[n % 8] = $0 }
-    END {
-      if (found) { printf "%s", sec; exit }
-      for (i = n - 7; i <= n; i++) if (i > 0) print tail[i % 8]
-    }
-  ' "$1" | sanitize_excerpt 400
-}
-
-head_now=$(sgit rev-parse HEAD)
-dirty=$(sgit status --porcelain)
+head_now=$(sgit rev-parse HEAD) || fail_agent "run-worker: failed to read HEAD after opencode (exit=$rc)"
+dirty=$(sgit status --porcelain) || fail_agent "run-worker: failed to read git status after opencode (exit=$rc)"
+report="$out_dir/report.md"
+diag="$out_dir/agent-diag.txt"
 if [ "$head_now" = "$before_sha" ]; then
-  if [ -z "$dirty" ] && [ "$allow_unchanged" = "true" ]; then
+  if [ "$rc" -eq 0 ] && [ -z "$dirty" ] && [ "$allow_unchanged" = "true" ]; then
     echo "run-worker: opencode verified existing PR diff with clean tree (ci-rerun eligible); proceeding to judge"
   else
     # Zero new commits: stage stays agent and the signature stays fixed (report-worker-attempt.sh never hashes
     # agent-diag.txt), so the L-134 halts work as before. agent-diag.txt (category line + sanitized evidence) is
     # display-only context for the report comment and pm:decompose.
-    report="$out_dir/report.md"
-    diag="$out_dir/agent-diag.txt"
-    upstream_re='(status|http|code)[^0-9a-z]{0,12}(401|429|5[0-9][0-9])\b|rate[ -]?limit|ProviderAuthError|ECONNRESET|ETIMEDOUT|EAI_AGAIN'
     rm -f "$diag"
-    if line=$(tail -n 20 "$RUNNER_TEMP/stderr.log" 2>/dev/null | grep -aiE "$upstream_re" | tail -n 1); then
-      printf 'run-worker: upstream/runner error in opencode stderr with zero new commits (opencode exited 0)\n%s\n' "$(printf '%s\n' "$line" | sanitize_excerpt 200)" > "$diag"
+    if [ ! -L "$RUNNER_TEMP/stderr.log" ] && [ -f "$RUNNER_TEMP/stderr.log" ] && \
+       line=$(tail -n 20 "$RUNNER_TEMP/stderr.log" 2>/dev/null | grep -aiE "$upstream_re" | tail -n 1); then
+      printf 'run-worker: upstream/runner error in opencode stderr with zero new commits (opencode exited %s)\n%s\n' "$rc" "$(printf '%s\n' "$line" | sanitize_excerpt 200)" > "$diag"
+    elif [ "$rc" -ne 0 ]; then
+      if [ -n "$stderr_summary" ]; then
+        printf 'run-worker: opencode exited non-zero (%s) with zero new commits; stderr tail:\n%s\n' "$rc" "$stderr_summary" > "$diag"
+      elif [ -n "$dirty" ]; then
+        printf 'run-worker: opencode exited non-zero (%s) with dirty working tree and zero new commits\n%s uncommitted path(s)\n' "$rc" "$(printf '%s\n' "$dirty" | wc -l)" > "$diag"
+      elif [ ! -L "$report" ] && [ -f "$report" ] && [ "$(wc -c < "$report")" -ge 64 ]; then
+        { printf 'run-worker: opencode exited non-zero (%s) with zero new commits (empty stderr); report excerpt:\n' "$rc"
+          report_excerpt "$report"; } > "$diag" || true
+      else
+        printf 'run-worker: opencode exited non-zero (%s) with zero new commits (empty stderr and empty report.md)\n' "$rc" > "$diag"
+      fi
     elif [ -n "$dirty" ]; then
       printf 'run-worker: dirty working tree with zero new commits (opencode exited 0)\n%s uncommitted path(s)\n' "$(printf '%s\n' "$dirty" | wc -l)" > "$diag"
     elif [ -L "$report" ] || [ ! -f "$report" ] || [ "$(wc -c < "$report")" -lt 64 ]; then
@@ -181,7 +222,22 @@ if [ "$head_now" = "$before_sha" ]; then
     fi
     diag_ok=1
     cat "$diag" >&2
-    fail_agent "run-worker: opencode exited (0) with zero new commits; recording structured failure"
+    fail_agent "run-worker: opencode exited ($rc) with zero new commits; recording structured failure"
+  fi
+elif [ "$rc" -ne 0 ]; then
+  if [ -z "$dirty" ]; then
+    # Clean commit(s) exist (e.g. #2497 run 50584705637): preserve the work so mechanical judge verifies it.
+    echo "run-worker: opencode exited ($rc) after creating clean commit(s); proceeding to judge" >&2
+  else
+    rm -f "$diag"
+    if [ -n "$stderr_summary" ]; then
+      printf 'run-worker: opencode exited non-zero (%s) with dirty working tree (%s uncommitted path(s)); stderr tail:\n%s\n' "$rc" "$(printf '%s\n' "$dirty" | wc -l)" "$stderr_summary" > "$diag"
+    else
+      printf 'run-worker: opencode exited non-zero (%s) with dirty working tree (%s uncommitted path(s), empty stderr)\n' "$rc" "$(printf '%s\n' "$dirty" | wc -l)" > "$diag"
+    fi
+    diag_ok=1
+    cat "$diag" >&2
+    fail_agent "run-worker: opencode exited ($rc) with dirty working tree; recording structured failure"
   fi
 fi
 
