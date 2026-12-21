@@ -1,22 +1,28 @@
 /* Direct3D 11 and DXGI stand-in objects (Issue #2635; ss_d3d.h). This environment has no display adapter and nothing is drawn (drawing is phase 2 of Issue #2535), so the creation calls succeed and hand out
- * COM objects that are real in one respect only: IUnknown works (QueryInterface answers the interfaces the object implements, E_NOINTERFACE and NULL for the others; AddRef and Release count). Every other method
- * answers E_NOTIMPL (0x80004001; Learn "COM Error Codes") and does nothing; the first call of each name is printed by ss_warn.
+ * COM objects that are real in part only: IUnknown works (QueryInterface answers the interfaces the object implements, E_NOINTERFACE and NULL for the others; AddRef and Release count). The methods that are answered
+ * are the rows of d3d_methods, each with the result of its Learn page: a method without an HRESULT result answers the default of its type (a FLOAT result is in xmm0), a creation or getting method hands out a stand-in
+ * (a resource stand-in answers IUnknown only), and Present and GetDeviceRemovedReason answer S_OK. Every other method answers E_NOTIMPL (0x80004001; Learn "COM Error Codes") and does nothing; the first call of each
+ * name is printed by ss_warn.
  *
  * The objects are made as ss_dsound.c makes its own: a host allocation whose first 8 bytes are the vtable pointer; the vtable slots are pseudo-VAs of a range of their own (SS_D3D_SLOT_BASE + SS_D3D_SLOT_STEP * method id)
  * that the guest's own `call [reg+disp]` leaves in ss_dispatch_miss, which asks ss_win_try_thunk (ss_win.c), and that asks ss_d3d_try_slot. The vtables have the slots of the interfaces in the order of the SDK headers
  * (the names and the GUIDs are those of wine's IDL, which follows them: the inherited methods first). The HRESULTs are the values of the Learn pages that name them. */
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "ss_runtime.h"
 #include "ss_env.h"
+#include "ss_sse.h"
 #include "ss_d3d.h"
 
 #define HR_OK                  0x00000000u
+#define HR_FALSE               0x00000001u   /* S_FALSE: a creation with a NULL out pointer is the validation pass (Learn "ID3D11Device::CreateBuffer") */
 #define HR_NOTIMPL             0x80004001u   /* E_NOTIMPL */
 #define HR_NOINTERFACE         0x80004002u   /* E_NOINTERFACE */
 #define HR_POINTER             0x80004003u   /* E_POINTER: IUnknown::QueryInterface with ppvObject NULL (Learn) */
 #define HR_INVALIDARG          0x80070057u   /* E_INVALIDARG */
+#define HR_INVALID_CALL        0x887A0001u   /* DXGI_ERROR_INVALID_CALL: IDXGIFactory::CreateSwapChain with a NULL ppSwapChain (Learn) */
 #define HR_OUTOFMEMORY         0x8007000Eu   /* E_OUTOFMEMORY */
 #define D3D_FEATURE_LEVEL_11_0 0x0000B000u   /* Learn D3D_FEATURE_LEVEL: D3D_FEATURE_LEVEL_11_0 = 0xb000 */
 
@@ -132,17 +138,37 @@ static const char *const names_factory[] = {
     "IDXGIFactory2::RegisterOcclusionStatusEvent", "IDXGIFactory2::UnregisterOcclusionStatus",
     "IDXGIFactory2::CreateSwapChainForComposition"
 };
+
+/* the resources (ID3D11Buffer, ID3D11Texture1D/2D/3D: IUnknown, ID3D11DeviceChild, ID3D11Resource, and the GetDesc of the kind) and the views (ID3D11View: IUnknown, ID3D11DeviceChild, GetResource, and GetDesc) */
+#define NAMES_RESOURCE "IUnknown::QueryInterface", "IUnknown::AddRef", "IUnknown::Release", \
+    "ID3D11DeviceChild::GetDevice", "ID3D11DeviceChild::GetPrivateData", "ID3D11DeviceChild::SetPrivateData", \
+    "ID3D11DeviceChild::SetPrivateDataInterface", "ID3D11Resource::GetType", "ID3D11Resource::SetEvictionPriority", \
+    "ID3D11Resource::GetEvictionPriority"
+#define NAMES_VIEW "IUnknown::QueryInterface", "IUnknown::AddRef", "IUnknown::Release", \
+    "ID3D11DeviceChild::GetDevice", "ID3D11DeviceChild::GetPrivateData", "ID3D11DeviceChild::SetPrivateData", \
+    "ID3D11DeviceChild::SetPrivateDataInterface", "ID3D11View::GetResource"
+static const char *const names_buffer[] = { NAMES_RESOURCE, "ID3D11Buffer::GetDesc" };
+static const char *const names_texture1d[] = { NAMES_RESOURCE, "ID3D11Texture1D::GetDesc" };
+static const char *const names_texture2d[] = { NAMES_RESOURCE, "ID3D11Texture2D::GetDesc" };
+static const char *const names_texture3d[] = { NAMES_RESOURCE, "ID3D11Texture3D::GetDesc" };
+static const char *const names_srv[] = { NAMES_VIEW, "ID3D11ShaderResourceView::GetDesc" };
+static const char *const names_rtv[] = { NAMES_VIEW, "ID3D11RenderTargetView::GetDesc" };
+static const char *const names_dsv[] = { NAMES_VIEW, "ID3D11DepthStencilView::GetDesc" };
+
 static const uint8_t *const iids_device[]    = { IID_ID3D11Device_, NULL };
 static const uint8_t *const iids_context[]   = { IID_ID3D11DeviceChild_, IID_ID3D11DeviceContext_, NULL };
 static const uint8_t *const iids_swapchain[] = { IID_IDXGIObject_, IID_IDXGIDeviceSubObject_, IID_IDXGISwapChain_, NULL };
 static const uint8_t *const iids_factory[]   = { IID_IDXGIObject_, IID_IDXGIFactory_, IID_IDXGIFactory1_, IID_IDXGIFactory2_, NULL };
+static const uint8_t *const iids_none[]      = { NULL };
 
 /* ---- the kinds of object: each has one vtable, the interfaces its QueryInterface answers (besides IUnknown), and its method names in vtable order ---- */
-enum { K_DEVICE, K_CONTEXT, K_SWAPCHAIN, K_FACTORY, K_COUNT };
-static const uint8_t *const *const kind_iids[K_COUNT] = { iids_device, iids_context, iids_swapchain, iids_factory };
-static const char *const *const kind_names[K_COUNT] = { names_device, names_context, names_swapchain, names_factory };
-static const unsigned kind_slots[K_COUNT] = { NAMES_OF(names_device), NAMES_OF(names_context), NAMES_OF(names_swapchain), NAMES_OF(names_factory) };
-_Static_assert(VT_MAX >= NAMES_OF(names_device) && VT_MAX >= NAMES_OF(names_context) && VT_MAX >= NAMES_OF(names_swapchain) && VT_MAX >= NAMES_OF(names_factory), "a vtable is larger than VT_MAX");
+enum { K_DEVICE, K_CONTEXT, K_SWAPCHAIN, K_FACTORY, K_BUFFER, K_TEXTURE1D, K_TEXTURE2D, K_TEXTURE3D, K_SRV, K_RTV, K_DSV, K_COUNT };
+static const uint8_t *const *const kind_iids[K_COUNT] = { iids_device, iids_context, iids_swapchain, iids_factory, iids_none, iids_none, iids_none, iids_none, iids_none, iids_none, iids_none };
+static const char *const *const kind_names[K_COUNT] = { names_device, names_context, names_swapchain, names_factory, names_buffer, names_texture1d, names_texture2d, names_texture3d, names_srv, names_rtv, names_dsv };
+static const unsigned kind_slots[K_COUNT] = { NAMES_OF(names_device), NAMES_OF(names_context), NAMES_OF(names_swapchain), NAMES_OF(names_factory), NAMES_OF(names_buffer), NAMES_OF(names_texture1d), NAMES_OF(names_texture2d), NAMES_OF(names_texture3d), NAMES_OF(names_srv), NAMES_OF(names_rtv), NAMES_OF(names_dsv) };
+_Static_assert(VT_MAX >= NAMES_OF(names_device) && VT_MAX >= NAMES_OF(names_context) && VT_MAX >= NAMES_OF(names_swapchain) && VT_MAX >= NAMES_OF(names_factory)
+    && VT_MAX >= NAMES_OF(names_buffer) && VT_MAX >= NAMES_OF(names_texture1d) && VT_MAX >= NAMES_OF(names_texture2d) && VT_MAX >= NAMES_OF(names_texture3d)
+    && VT_MAX >= NAMES_OF(names_srv) && VT_MAX >= NAMES_OF(names_rtv) && VT_MAX >= NAMES_OF(names_dsv), "a vtable is larger than VT_MAX");
 
 /* The method id of slot 0 of a kind: the slots of all kinds are numbered one after the other (the pseudo-VA of id k is SS_D3D_SLOT_BASE + SS_D3D_SLOT_STEP * k). */
 static unsigned kind_base(unsigned kind)
@@ -153,15 +179,66 @@ static unsigned kind_base(unsigned kind)
     return b;
 }
 
-typedef struct {
+/* ---- the methods that are answered: the name (as in the tables above), the operation, and the result (OP_VALUE: the value; OP_CREATE: the kind of the object handed out, and null_out: the result when its out pointer is NULL).
+ * A method that is not listed answers E_NOTIMPL. ---- */
+enum d3d_op { OP_QI, OP_ADDREF, OP_RELEASE, OP_VALUE, OP_FLOAT_ZERO, OP_CREATE, OP_IMMEDIATE_CONTEXT };
+
+struct d3d_method {
+    const char *name;
+    enum d3d_op op;
+    uint32_t value;
+    uint32_t null_out;
+};
+
+static const struct d3d_method d3d_methods[] = {
+    { "IUnknown::QueryInterface", OP_QI, 0, 0 },
+    { "IUnknown::AddRef", OP_ADDREF, 0, 0 },
+    { "IUnknown::Release", OP_RELEASE, 0, 0 },
+    { "ID3D11Device::CreateBuffer", OP_CREATE, K_BUFFER, HR_FALSE },
+    { "ID3D11Device::CreateTexture1D", OP_CREATE, K_TEXTURE1D, HR_FALSE },
+    { "ID3D11Device::CreateTexture2D", OP_CREATE, K_TEXTURE2D, HR_FALSE },
+    { "ID3D11Device::CreateTexture3D", OP_CREATE, K_TEXTURE3D, HR_FALSE },
+    { "ID3D11Device::CreateShaderResourceView", OP_CREATE, K_SRV, HR_FALSE },
+    { "ID3D11Device::CreateRenderTargetView", OP_CREATE, K_RTV, HR_FALSE },
+    { "ID3D11Device::CreateDepthStencilView", OP_CREATE, K_DSV, HR_FALSE },
+    { "ID3D11Device::GetFeatureLevel", OP_VALUE, D3D_FEATURE_LEVEL_11_0, 0 },
+    { "ID3D11Device::GetCreationFlags", OP_VALUE, 0, 0 },
+    { "ID3D11Device::GetExceptionMode", OP_VALUE, 0, 0 },
+    { "ID3D11Device::GetDeviceRemovedReason", OP_VALUE, HR_OK, 0 },
+    { "ID3D11Device::GetImmediateContext", OP_IMMEDIATE_CONTEXT, 0, 0 },
+    { "ID3D11DeviceContext::GetType", OP_VALUE, 0, 0 },              /* D3D11_DEVICE_CONTEXT_IMMEDIATE (Learn); no deferred context is made */
+    { "ID3D11DeviceContext::GetContextFlags", OP_VALUE, 0, 0 },
+    { "ID3D11DeviceContext::GetResourceMinLOD", OP_FLOAT_ZERO, 0, 0 },
+    { "IDXGIFactory::CreateSwapChain", OP_CREATE, K_SWAPCHAIN, HR_INVALID_CALL },
+    { "IDXGIFactory1::IsCurrent", OP_VALUE, 1, 0 },
+    { "IDXGIFactory2::IsWindowedStereoEnabled", OP_VALUE, 0, 0 },
+    { "IDXGISwapChain::Present", OP_VALUE, HR_OK, 0 },
+    { "IDXGISwapChain::GetBuffer", OP_CREATE, K_TEXTURE2D, HR_INVALIDARG },      /* the riid is not compared, as in CreateDXGIFactory */
+};
+
+/* a device and its immediate context point to each other while both live: the device holds one reference to the context (`immediate`), and the context
+ * points back to its device (`device`). The end of either one clears the other's pointer (obj_release, obj_destroy), so no call reaches a freed object */
+typedef struct d3d_obj {
     uint64_t vtbl;           /* first: the guest reads it */
     uint32_t refs;
     unsigned kind;
+    struct d3d_obj *immediate;   /* a device: its immediate context, of which the device holds one reference */
+    struct d3d_obj *device;      /* a context: its device, while the device lives */
 } d3d_obj;
 
 static d3d_obj *objs[MAX_OBJ];
 static uint64_t vt[K_COUNT][VT_MAX];
+static const struct d3d_method *method_of[K_COUNT][VT_MAX];   /* NULL: the slot answers E_NOTIMPL */
 static int vt_ready;
+
+static const struct d3d_method *find_method(const char *name)
+{
+    unsigned i;
+
+    for (i = 0; i < NAMES_OF(d3d_methods); i++)
+        if (strcmp(d3d_methods[i].name, name) == 0) return &d3d_methods[i];
+    return NULL;
+}
 
 static void vt_init(void)
 {
@@ -169,7 +246,10 @@ static void vt_init(void)
 
     if (vt_ready) return;
     for (k = 0; k < K_COUNT; k++)
-        for (i = 0; i < kind_slots[k]; i++) vt[k][i] = SS_D3D_SLOT_BASE + SS_D3D_SLOT_STEP * (uint64_t)(kind_base(k) + i);
+        for (i = 0; i < kind_slots[k]; i++) {
+            vt[k][i] = SS_D3D_SLOT_BASE + SS_D3D_SLOT_STEP * (uint64_t)(kind_base(k) + i);
+            method_of[k][i] = find_method(kind_names[k][i]);
+        }
     vt_ready = 1;
 }
 
@@ -229,13 +309,33 @@ static d3d_obj *obj_new(const char *api, unsigned kind)
     return o;
 }
 
+/* the end of an object: a context that ends (the guest released it too often, while its device lives) is cleared from its device's `immediate` */
 static void obj_destroy(d3d_obj *o)
 {
     unsigned i;
 
+    if (o->device) o->device->immediate = NULL;
     for (i = 0; i < MAX_OBJ; i++)
         if (objs[i] == o) objs[i] = NULL;
     free(o);
+}
+
+/* the last Release ends the object. A device lets go of its immediate context (the one reference it holds) and clears the context's `device` first */
+static uint32_t obj_release(d3d_obj *o)
+{
+    uint32_t refs = --o->refs;
+
+    if (refs == 0) {
+        d3d_obj *ctx = o->immediate;
+
+        if (ctx) {
+            o->immediate = NULL;
+            ctx->device = NULL;
+            obj_release(ctx);
+        }
+        obj_destroy(o);
+    }
+    return refs;
 }
 
 /* IUnknown::QueryInterface(this rcx, riid rdx, ppvObject r8): a stand-in answers the IIDs of its interfaces and IUnknown with the same pointer; any other IID gets E_NOINTERFACE and NULL (Learn) */
@@ -262,7 +362,7 @@ static void m_qi(unsigned kind, const char *name)
     R[0] = HR_NOINTERFACE;
 }
 
-/* IUnknown::AddRef and Release return the new count (Learn); the last Release ends the object */
+/* IUnknown::AddRef and Release return the new count (Learn) */
 static void m_addref(unsigned kind, const char *name)
 {
     d3d_obj *o = this_obj(kind, name);
@@ -274,9 +374,52 @@ static void m_release(unsigned kind, const char *name)
 {
     d3d_obj *o = this_obj(kind, name);
 
-    o->refs--;
-    R[0] = o->refs;
-    if (o->refs == 0) obj_destroy(o);
+    R[0] = obj_release(o);
+}
+
+/* a method whose result is an HRESULT or a value of another type (in R[0]): the value */
+static void m_value(unsigned kind, const char *name, uint32_t value)
+{
+    this_obj(kind, name);
+    R[0] = value;
+}
+
+/* a FLOAT result is in xmm0: ID3D11DeviceContext::GetResourceMinLOD answers 0.0 */
+static void m_float_zero(unsigned kind, const char *name)
+{
+    this_obj(kind, name);
+    X[0].f32[0] = 0.0f;
+}
+
+/* ID3D11Device::GetImmediateContext (void; ppImmediateContext is rdx): the context of the device, one reference more. A device whose context the guest
+ * released too often has none left, and the call is a stop by name (the stand-in cannot hand out a freed object) */
+static void m_immediate_context(unsigned kind, const char *name)
+{
+    d3d_obj *dev = this_obj(kind, name);
+
+    if (R[2] == 0) return;
+    if (!dev->immediate) ss_stop(name, "the immediate context was released more often than the device holds it");
+    dev->immediate->refs++;
+    ss_st(R[2], 8, (uint64_t)(uintptr_t)dev->immediate);
+}
+
+/* one stand-in of `kind` with one reference, written to the out pointer `out` (not NULL) */
+static uint32_t hand_out(const char *api, unsigned kind, uint64_t out)
+{
+    d3d_obj *o = obj_new(api, kind);
+
+    if (!o) return HR_OUTOFMEMORY;
+    ss_st(out, 8, (uint64_t)(uintptr_t)o);
+    return HR_OK;
+}
+
+/* a creation or getting method: its out pointer is the fourth argument (r9). A NULL one gets no object, and the result is the method's null_out: S_FALSE for
+ * the validation pass of ID3D11Device::Create* (Learn "ID3D11Device::CreateBuffer"), DXGI_ERROR_INVALID_CALL for IDXGIFactory::CreateSwapChain (Learn), and
+ * E_INVALIDARG for IDXGISwapChain::GetBuffer (Learn names no NULL result; E_INVALIDARG is the result of CreateDXGIFactory's NULL out pointer too) */
+static void m_create(unsigned kind, const char *name, const struct d3d_method *m)
+{
+    this_obj(kind, name);
+    R[0] = R[9] == 0 ? m->null_out : hand_out(name, m->value, R[9]);
 }
 
 /* every other method: nothing is done, E_NOTIMPL is the result (drawing and the rest are phase 2 of Issue #2535) */
@@ -287,77 +430,89 @@ static void m_notimpl(unsigned kind, const char *name)
     R[0] = HR_NOTIMPL;
 }
 
-/* One creation call: makes the objects whose out pointers are given (a NULL out pointer gets no object: an optional out parameter), then writes the feature level when one is given. */
-struct want {
-    unsigned kind;
-    uint64_t out;
-};
-
-static uint32_t make_objects(const char *api, const struct want *w, unsigned n, uint64_t feature_level)
-{
-    d3d_obj *made[3] = { NULL, NULL, NULL };
-    unsigned i, j;
-
-    for (i = 0; i < n; i++) {
-        if (w[i].out == 0) continue;
-        made[i] = obj_new(api, w[i].kind);
-        if (!made[i]) {
-            for (j = 0; j < i; j++)
-                if (made[j]) obj_destroy(made[j]);
-            return HR_OUTOFMEMORY;
-        }
-    }
-    for (i = 0; i < n; i++)
-        if (made[i]) ss_st(w[i].out, 8, (uint64_t)(uintptr_t)made[i]);
-    if (feature_level) ss_st(feature_level, 4, D3D_FEATURE_LEVEL_11_0);
-    return HR_OK;
-}
-
 /* the method slots: a pseudo-VA of the range is a slot of one of the kinds (ss_win_try_thunk asks this first when the guest calls through a vtable) */
 int ss_d3d_try_slot(uint64_t va)
 {
     unsigned id, kind, idx;
     const char *name;
+    const struct d3d_method *m;
 
+    vt_init();
     if (va < SS_D3D_SLOT_BASE || va - SS_D3D_SLOT_BASE >= SS_D3D_SLOT_STEP * (uint64_t)kind_base(K_COUNT) || (va - SS_D3D_SLOT_BASE) % SS_D3D_SLOT_STEP != 0) return 0;
     id = (unsigned)((va - SS_D3D_SLOT_BASE) / SS_D3D_SLOT_STEP);
     kind = 0;
     while (id >= kind_base(kind + 1)) kind++;
     idx = id - kind_base(kind);
     name = kind_names[kind][idx];
-    switch (idx) {
-    case 0: m_qi(kind, name); break;
-    case 1: m_addref(kind, name); break;
-    case 2: m_release(kind, name); break;
-    default: m_notimpl(kind, name); break;
+    m = method_of[kind][idx];
+    if (!m) {
+        m_notimpl(kind, name);
+        return 1;
+    }
+    switch (m->op) {
+    case OP_QI: m_qi(kind, name); break;
+    case OP_ADDREF: m_addref(kind, name); break;
+    case OP_RELEASE: m_release(kind, name); break;
+    case OP_VALUE: m_value(kind, name, m->value); break;
+    case OP_FLOAT_ZERO: m_float_zero(kind, name); break;
+    case OP_CREATE: m_create(kind, name, m); break;
+    case OP_IMMEDIATE_CONTEXT: m_immediate_context(kind, name); break;
     }
     return 1;
+}
+
+/* D3D11CreateDevice and D3D11CreateDeviceAndSwapChain (sc_out is 0 for the first). The device makes its immediate context and holds one reference to it, so the context lives as long as the device. Each out
+ * pointer that is given gets its object (the context one reference more); a NULL one gets none, and a device that nobody is given is released at once. */
+static uint32_t make_device(const char *api, uint64_t sc_out, uint64_t dev_out, uint64_t ctx_out, uint64_t feature_level)
+{
+    d3d_obj *dev, *sc;
+
+    dev = obj_new(api, K_DEVICE);
+    if (!dev) return HR_OUTOFMEMORY;
+    dev->immediate = obj_new(api, K_CONTEXT);
+    if (!dev->immediate) {
+        obj_release(dev);
+        return HR_OUTOFMEMORY;
+    }
+    dev->immediate->device = dev;
+    if (sc_out) {
+        sc = obj_new(api, K_SWAPCHAIN);
+        if (!sc) {
+            obj_release(dev);
+            return HR_OUTOFMEMORY;
+        }
+        ss_st(sc_out, 8, (uint64_t)(uintptr_t)sc);
+    }
+    if (ctx_out) {
+        dev->immediate->refs++;
+        ss_st(ctx_out, 8, (uint64_t)(uintptr_t)dev->immediate);
+    }
+    if (dev_out) ss_st(dev_out, 8, (uint64_t)(uintptr_t)dev);
+    else obj_release(dev);
+    if (feature_level) ss_st(feature_level, 4, D3D_FEATURE_LEVEL_11_0);
+    return HR_OK;
 }
 
 /* d3d11.dll!D3D11CreateDevice(rcx pAdapter, rdx DriverType, r8 Software, r9 Flags, [5] pFeatureLevels, [6] FeatureLevels, [7] SDKVersion, [8] ppDevice, [9] pFeatureLevel, [10] ppImmediateContext) */
 void ss_imp_D3D11CreateDevice(void)
 {
     static const char api[] = "D3D11CreateDevice";
-    const struct want w[] = { { K_DEVICE, ss_arg(8) }, { K_CONTEXT, ss_arg(10) } };
 
-    R[0] = make_objects(api, w, 2, ss_arg(9));
+    R[0] = make_device(api, 0, ss_arg(8), ss_arg(10), ss_arg(9));
 }
 
 /* d3d11.dll!D3D11CreateDeviceAndSwapChain: the same first four, then [5] pFeatureLevels, [6] FeatureLevels, [7] SDKVersion, [8] pSwapChainDesc (not read), [9] ppSwapChain, [10] ppDevice, [11] pFeatureLevel, [12] ppImmediateContext */
 void ss_imp_D3D11CreateDeviceAndSwapChain(void)
 {
     static const char api[] = "D3D11CreateDeviceAndSwapChain";
-    const struct want w[] = { { K_SWAPCHAIN, ss_arg(9) }, { K_DEVICE, ss_arg(10) }, { K_CONTEXT, ss_arg(12) } };
 
-    R[0] = make_objects(api, w, 3, ss_arg(11));
+    R[0] = make_device(api, ss_arg(9), ss_arg(10), ss_arg(12), ss_arg(11));
 }
 
 /* dxgi.dll!CreateDXGIFactory(rcx riid, rdx ppFactory): the riid is not compared; the factory answers the IIDs of IDXGIFactory and its bases through QueryInterface */
 static void create_factory(const char *api, uint64_t out)
 {
-    const struct want w[] = { { K_FACTORY, out } };
-
-    R[0] = out == 0 ? HR_INVALIDARG : make_objects(api, w, 1, 0);
+    R[0] = out == 0 ? HR_INVALIDARG : hand_out(api, K_FACTORY, out);
 }
 
 void ss_imp_CreateDXGIFactory(void)
