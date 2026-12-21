@@ -1661,7 +1661,7 @@ fn endpoint() -> Result<(), String> {
 const EXTRACT_MANIFEST: &str = "lift/out-app/host/extract-manifest.sha256";
 
 /// Where the FL files come from: the installer (there is no manifest) or the host folder, whose files all match the manifest.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum FlSource {
     Installer,
     Extracted,
@@ -1730,7 +1730,8 @@ fn extra_modules_step(group: &str) -> Step {
 
 /// The extraction. A plugin row that names an external module needs its installer (the extract stage runs before `external` in the
 /// harness, so the installers are made ready here, fail-closed), then its module is taken out before the FL installer's extraction.
-/// The modules of the restored additional groups (EXTRA_GROUPS) are taken out too (Issue #1866).
+/// The modules of the restored additional groups (EXTRA_GROUPS) are taken out too (Issue #1866). From the host folder (FlSource::Extracted) the
+/// external modules are then placed in it, since the FL installer's extraction that places them is not run (place_external_modules).
 fn extract() -> Result<(), String> {
     plugins::generate(false)?;
     let source = fl_source(&format!("{OUT_APP_DIR}/host"), EXTRACT_MANIFEST)?;
@@ -1745,7 +1746,76 @@ fn extract() -> Result<(), String> {
     for step in &extract_steps(external_modules, &groups, source) {
         run(step)?;
     }
+    if external_modules && source == FlSource::Extracted {
+        place_external_modules(
+            &plugins::read_plugins()?,
+            plugins::EXTERNAL_MODULES_DIR,
+            &format!("{OUT_APP_DIR}/host"),
+        )?;
+    }
     Ok(())
+}
+
+/// The external modules of the rows `dlls` (Issue #1838, #2814) into the host tree `host`, each at its host file (Dll::host_file), for the
+/// extraction that the host folder replaces (FlSource::Extracted). A module is the file of its name (any depth, any case) under `modules` whose
+/// size and SHA-256 are the row's, as extract-installer.mjs takes it. Every module is found before any is placed: a row without its file is an
+/// error, and nothing is placed. The file is written as `<host file>.part` and renamed. EXTRACT_MANIFEST is not written here.
+fn place_external_modules(dlls: &[plugins::Dll], modules: &str, host: &str) -> Result<(), String> {
+    let mut placed = Vec::new();
+    for d in dlls.iter().filter(|d| d.is_external()) {
+        let mut sized = Vec::new();
+        for path in files_named(Path::new(modules), &d.installer_name())? {
+            if fs::metadata(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .len()
+                == d.size
+            {
+                sized.push(path.display().to_string());
+            }
+        }
+        let digests = sha256_files(&sized)?;
+        let Some(i) = digests.iter().position(|got| *got == d.sha256) else {
+            return Err(format!(
+                "{modules}: no file named {} has {} bytes and SHA-256 {} (the plugin row of {})",
+                d.installer_name(),
+                d.size,
+                d.sha256,
+                d.key
+            ));
+        };
+        placed.push((sized[i].clone(), Path::new(host).join(d.host_file())));
+    }
+    for (src, dest) in &placed {
+        if let Some(dir) = dest.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let part = format!("{}.part", dest.display());
+        fs::copy(src, &part).map_err(|e| format!("{part}: {e}"))?;
+        fs::rename(&part, dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    }
+    Ok(())
+}
+
+/// The files named `name` (lower case) under `dir`, at any depth. A `dir` that is not there has none.
+fn files_named(dir: &Path, name: &str) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    if !dir.is_dir() {
+        return Ok(found);
+    }
+    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = entry.path();
+        if entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .is_dir()
+        {
+            found.extend(files_named(&path, name)?);
+        } else if entry.file_name().to_string_lossy().to_lowercase() == name {
+            found.push(path);
+        }
+    }
+    Ok(found)
 }
 
 /// Whether the FL files come from the installer (no manifest at `manifest`) or from `host`, whose files the manifest lists with their SHA-256.
@@ -1841,8 +1911,9 @@ mod tests {
     use super::{
         blend2d_fetch_with, build_stats_json, bundle_plan_steps, engine_plan_lines, external_in, external_names,
         external_steps, extra_modules_step, extract_json_string_field, extract_steps, fl_source, lines,
-        maintenance_command, manifest_r2_allowlist, percent_decode, plan, plugins, prune_obj_cache, seed_step,
-        stage_lines, stale_r2_keys, upload_steps, FlSource, Maintenance, Step, EXTRA_GROUPS,
+        maintenance_command, manifest_r2_allowlist, percent_decode, place_external_modules, plan, plugins,
+        prune_obj_cache, seed_step, stage_lines, stale_r2_keys, upload_steps, FlSource, Maintenance, Step,
+        EXTRA_GROUPS,
     };
     use std::cell::Cell;
     use std::collections::BTreeSet;
@@ -1855,6 +1926,9 @@ mod tests {
     const EMPTY: &[u8] = b"";
     const EMPTY_SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     const BAD: &[u8] = b"not the tarball";
+    /// An external module's file in the tests: its SHA-256 is that of `printf 'an external module\n'`.
+    const MODULE: &[u8] = b"an external module\n";
+    const MODULE_SHA: &str = "8babaf75a81d690f3df84316ba2cbc9574219f46a5459bf9d2b02658a61f0629";
 
     /// A directory `.tmp-ss-build-<name>` in the repository root, removed when the test ends.
     struct Scratch(PathBuf);
@@ -2108,6 +2182,83 @@ mod tests {
         assert!(fl_source(&dir.path("host"), &dir.path("extract-manifest.sha256")).is_err());
         fs::write(dir.path("extract-manifest.sha256"), "not-a-digest  Plugins/a.dll\n").expect("a bad line");
         assert!(fl_source(&dir.path("host"), &dir.path("extract-manifest.sha256")).is_err());
+    }
+
+    /// The external module row (Issue #1838) of a plugin.tsv text: its key, its file in Common Files\VST3, its SHA-256 and its size.
+    fn external_row(key: &str, file: &str, sha: &str, size: u64) -> Vec<plugins::Dll> {
+        let text = format!(
+            "key\tguest\trole\tsha256\tsize\thook\targs\tomit\n{key}\tVST3\\{file}\t本体\t{sha}\t{size}\tnone\t\t-\n"
+        );
+        plugins::parse_plugin("ott", &text).expect("an external module row")
+    }
+
+    /// Issue #2814: from a restored host folder the external module is placed at its host file, taken from the file of its name (in any case, at
+    /// any depth) whose size and SHA-256 are the row's. The other files of that name, of another size or another SHA-256, are not taken.
+    #[test]
+    fn an_external_module_is_placed_at_its_host_file_from_the_host_folder() {
+        let dir = Scratch::new("external-place");
+        fs::create_dir_all(dir.path("modules/other")).expect("modules");
+        fs::create_dir_all(dir.path("modules/a")).expect("modules");
+        fs::create_dir_all(dir.path("modules/VST3/deep")).expect("modules");
+        fs::write(dir.path("modules/other/OTT.vst3"), EMPTY).expect("another size");
+        fs::write(dir.path("modules/a/ott.vst3"), b"AN EXTERNAL MODULE\n").expect("another SHA-256");
+        fs::write(dir.path("modules/VST3/deep/OTT.vst3"), MODULE).expect("the module");
+        let dlls = external_row("effects.ott.ott.dll", "OTT.vst3", MODULE_SHA, MODULE.len() as u64);
+        place_external_modules(&dlls, &dir.path("modules"), &dir.path("host")).expect("placed");
+        let host = Path::new(&dir.path("host")).join(dlls[0].host_file());
+        assert_eq!(
+            host,
+            Path::new(&dir.path("host")).join("lift/out-plugins/effects.ott.ott.dll")
+        );
+        assert_eq!(fs::read(&host).expect("the placed module"), MODULE);
+        assert!(!Path::new(&format!("{}.part", host.display())).exists());
+    }
+
+    /// Issue #2814: a row whose module is missing, of another SHA-256 or of another size stops the placement, and nothing is placed, not even for
+    /// the row whose module is there.
+    #[test]
+    fn an_external_module_without_its_file_stops_and_places_nothing() {
+        let dir = Scratch::new("external-missing");
+        fs::create_dir_all(dir.path("modules")).expect("modules");
+        fs::write(dir.path("modules/ott.vst3"), MODULE).expect("the module");
+        let there = external_row("effects.ott.ott.dll", "OTT.vst3", MODULE_SHA, MODULE.len() as u64);
+        let cases = [
+            (
+                "the module is missing",
+                external_row("effects.ott.vital.dll", "Vital.vst3", MODULE_SHA, 19),
+            ),
+            (
+                "the SHA-256 differs",
+                external_row("effects.ott.vital.dll", "OTT.vst3", EMPTY_SHA, 19),
+            ),
+            (
+                "the size differs",
+                external_row("effects.ott.vital.dll", "OTT.vst3", MODULE_SHA, 20),
+            ),
+        ];
+        for (what, missing) in cases {
+            let mut dlls = there.clone();
+            dlls.extend(missing);
+            let err = place_external_modules(&dlls, &dir.path("modules"), &dir.path("host")).unwrap_err();
+            assert!(
+                err.contains("no file named") && err.contains("effects.ott.vital.dll"),
+                "{what}: {err}"
+            );
+            assert!(!Path::new(&dir.path("host")).exists(), "{what}: nothing is placed");
+        }
+    }
+
+    /// Issue #2814: without an external module's row nothing is placed, and the host folder is not made.
+    #[test]
+    fn no_external_row_places_nothing() {
+        let dir = Scratch::new("external-none");
+        let fl = plugins::parse_plugin(
+            "x",
+            &format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\nflm.dll\tPlugins\\Fruity\\Generators\\FL Studio Mobile\\Installed\\DLL\\FLMManagedBridge_x64.dll\t補助\t{EMPTY_SHA}\t10\tnone\t\t-\n"),
+        )
+        .expect("the FL row");
+        place_external_modules(&fl, &dir.path("modules"), &dir.path("host")).expect("nothing to place");
+        assert!(!Path::new(&dir.path("host")).exists());
     }
 
     #[test]
