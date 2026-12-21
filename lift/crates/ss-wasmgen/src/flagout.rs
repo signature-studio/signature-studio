@@ -238,7 +238,7 @@ pub fn summary(f: &Fun, cfg: &Cfg, fx: &mut Fx, env: &mut Env) -> Out {
                 }
             }
             Term::Ret => add_ret(&mut at_ret, &st),
-            Term::Trap => {}
+            Term::Trap(_) => {}
             Term::Tail(t) => match (env.callee)(*t, fx) {
                 Out::Unknown => return Out::Unknown,
                 Out::Never => {}

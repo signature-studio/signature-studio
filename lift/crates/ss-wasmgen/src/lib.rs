@@ -1384,6 +1384,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         x87_st: if c_mode { 1 } else { 0 },
         progress_addr: 0,
         gs_ld: if c_mode { 1 } else { 0 },
+        trap_stop: if c_mode { 1 } else { 0 },
         ti_helper: 0,
         fast_ind_leaves: &[],
         ti_limit: 0,
@@ -1837,6 +1838,19 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
             FuncType {
                 params: vec![Ty::I64],
                 results: vec![Ty::I64],
+            },
+        )
+    } else {
+        0
+    };
+    // Not only when a trap is present: a VEX trap is known only while lowering. The engine exports the name in every build (gen_tables fixed list), so a separate module resolves it too.
+    let trap_stop = if c_mode {
+        module.import_func(
+            "c",
+            "ss_trap_stop",
+            FuncType {
+                params: vec![Ty::I64, Ty::I32],
+                results: vec![],
             },
         )
     } else {
@@ -2430,6 +2444,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         x87_st,
         progress_addr: conf.hybrid_progress.unwrap_or(0),
         gs_ld,
+        trap_stop,
         ti_helper,
         fast_ind_leaves: &fast_ind_leaves,
         ti_limit,

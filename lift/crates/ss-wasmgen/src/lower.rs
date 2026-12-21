@@ -4,7 +4,7 @@
 use crate::cfg::Cfg;
 use crate::flags::{self, opsize0, Def, FlagInfo, Kind, Src};
 use crate::fx::*;
-use crate::ir::{Fun, Term};
+use crate::ir::{Fun, Term, TrapKind};
 use crate::wasm::{Body, Code, Ty};
 use iced_x86::{ConditionCode, Instruction, Mnemonic, OpKind, Register};
 use std::collections::{HashMap, HashSet};
@@ -103,6 +103,8 @@ pub struct Ctx<'a> {
     pub progress_addr: u32,
     /// Hybrid: function index of `c.ss_hyb_gs_ld8(off) -> i64` (the C path's answer for `mov r64, gs:[off]`; 0 = the TEB is read as memory at `opts.teb`)
     pub gs_ld: u32,
+    /// Hybrid: function index of `c.ss_trap_stop(va, kind)` (the stop line of a guest trap); 0 = the module imports none and a trap is a bare `unreachable`
+    pub trap_stop: u32,
     /// Decision 0285: function index of the shared helper of the typed indirect call (rsp, rcx, rdx, r8, r9, rax, target) -> (done, rax); 0 = the module has none (the dispatch of the C path is the only way)
     pub ti_helper: u32,
     /// Pure 2-insn `lea eax, [rcx*2 + disp]; ret` leaf targets in this module `(va, disp)` safe to evaluate inline when landing == hook == 0 and progress < limit.
@@ -2242,7 +2244,7 @@ impl<'a> L<'a> {
             }
             // the machine runs the SSE2 path: this path is never entered; if it is, the run stops here
             self.stats.trapped_vex += 1;
-            self.c.unreachable();
+            self.trap_stop(va, TrapKind::Vex);
             return Ok(());
         }
         if self.cx.gs_ld != 0 && i.memory_segment() == Register::GS {
@@ -8340,7 +8342,7 @@ impl<'a> L<'a> {
             let is_term = k + 1 == n
                 && matches!(
                     self.f.blocks[b].term,
-                    Term::Jcc { .. } | Term::Jcz { .. } | Term::Ret | Term::Switch { .. } | Term::Trap
+                    Term::Jcc { .. } | Term::Jcz { .. } | Term::Ret | Term::Switch { .. } | Term::Trap(_)
                 )
                 || (k + 1 == n && i.mnemonic() == Mnemonic::Jmp);
             if is_term {
@@ -8392,6 +8394,16 @@ impl<'a> L<'a> {
         }
     }
 
+    /// A guest trap at `va`: `c.ss_trap_stop(va, kind)` names the instruction and stops the run before the `unreachable` of the trap (without the C path it is the trap alone).
+    fn trap_stop(&mut self, va: u64, kind: TrapKind) {
+        if self.cx.trap_stop != 0 {
+            self.c.i64_const(va as i64);
+            self.c.i32_const(kind as i32);
+            self.c.call(self.cx.trap_stop);
+        }
+        self.c.unreachable();
+    }
+
     fn terminator(&mut self, b: usize) -> R<()> {
         let term = self.f.blocks[b].term.clone();
         self.xsite = None;
@@ -8404,8 +8416,9 @@ impl<'a> L<'a> {
                 self.emit_return();
                 Ok(())
             }
-            Term::Trap => {
-                self.c.unreachable();
+            Term::Trap(kind) => {
+                let va = *self.f.blocks[b].insns.last().unwrap();
+                self.trap_stop(va, kind);
                 Ok(())
             }
             Term::Unsup(e) => {

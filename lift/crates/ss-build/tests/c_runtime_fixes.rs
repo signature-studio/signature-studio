@@ -14639,3 +14639,112 @@ fn cpu_load_caption_uses_the_newest_guest_history_sample() {
     assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
     assert!(Command::new(bin).status().expect("run CPU Load test harness").success());
 }
+
+/// ss_env.c is not linked: its ss_stop and ss_stop_process_end are the stubs of this harness, with the stop line of the real ones. As the real ss_stop, the stub
+/// hands a stop to ss_plugin_guard_fault (ss_realmod.c) before the abort; in `plugin` mode that guard is a longjmp back to a plugin call (the call returns 0).
+const C_TRAP_STOP_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+uint64_t R[16];
+
+void ss_trap_stop(uint64_t va, uint32_t kind);
+
+static jmp_buf plugin_call;
+static int plugin_call_active;
+static uint32_t trap_kind;
+
+void ss_plugin_guard_fault(const char *api)
+{
+    if (!plugin_call_active) return;
+    fprintf(stderr, "fle: plugin fault isolated (%s)\n", api);
+    longjmp(plugin_call, 1);
+}
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "fle: %s: %s\n", api, why);
+    ss_plugin_guard_fault(api);
+    abort();
+}
+
+void ss_stop_process_end(const char *api, const char *why)
+{
+    fprintf(stderr, "fle: %s: %s\n", api, why);
+    abort();
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 3) return 2;
+    trap_kind = (uint32_t)atoi(argv[1]);
+    if (strcmp(argv[2], "plugin") == 0) {
+        plugin_call_active = 1;
+        if (setjmp(plugin_call) != 0) {
+            printf("harness: the plugin call returned 0 and the run goes on\n");
+            return 0;
+        }
+    }
+    ss_trap_stop(UINT64_C(0x401234), trap_kind);
+    return 0;
+}
+"#;
+
+/// Issue #2842: the stop of a guest trap names the VA and the class of the trap on stderr, then stops the run (an abort), for each class the lowering passes.
+/// A trap inside a plugin call stops the run too: the guard of the call (ss_plugin_guard_fault) is not run, so the call does not return 0.
+#[test]
+fn guest_trap_stop_names_the_va_and_class_then_aborts() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let runtime = root.join("lift/runtime");
+    let base = root.join(format!(".tmp-guest-trap-stop-{}", std::process::id()));
+    let c = base.with_extension("c");
+    let bin = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c.clone(), bin.clone()]);
+    fs::write(&c, C_TRAP_STOP_HARNESS).expect("write the guest trap harness");
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+        ])
+        .arg("-I")
+        .arg(&runtime)
+        .arg(&c)
+        .arg(runtime.join("ss_trap.c"))
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("compile the guest trap harness");
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    for mode in ["direct", "plugin"] {
+        for (kind, class) in [(0, "interrupt"), (1, "exception"), (2, "vex")] {
+            let run = Command::new(&bin)
+                .arg(kind.to_string())
+                .arg(mode)
+                .output()
+                .expect("run the guest trap harness");
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            assert!(!run.status.success(), "{mode} {class}: the run did not stop: {stderr}");
+            assert!(
+                !stderr.contains("plugin fault isolated") && !stdout.contains("the plugin call returned"),
+                "{mode} {class}: a plugin call isolated the trap: {stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("fle: guest trap at 0x401234 ({class})\n")),
+                "{mode} {class}: {stderr}"
+            );
+            assert!(
+                stderr.contains("fle: guest trap: the run stops at the trapping instruction named above\n"),
+                "{mode} {class}: {stderr}"
+            );
+        }
+    }
+}
