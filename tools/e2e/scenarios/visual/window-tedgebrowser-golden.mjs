@@ -1,6 +1,6 @@
 // visual/window-tedgebrowser-golden: the Browser panel (TEdgeBrowser, the web view of the Browser): its picture is the golden of the window (window.tsv).
-// Known (Issue #1533 run, 2026-11-27): the Browser panel's web view is black in this run (the Default look's black), and the golden's cells differ in every cell (100 %).
-// The web view's picture is not a value the golden can hold (cause not checked). new: a measured value that does not fit the judge (the README's rule for new).
+// The web view of the Browser panel is the desk colour #05070a (RGB 5, 7, 10), not pure black: the area of a WebView2 controller takes SS_DESK_BACKGROUND (Issue #1483, L-080).
+// The golden of tedgebrowser@dpr1 was recorded before #1483 (pure black); window.tsv and window.cells.tsv were refreshed for it (every cell is 05070a).
 import { defineScenario } from '../../lib/scenario.mjs';
 import { windowGolden } from '../../lib/visual.mjs';
 
@@ -8,6 +8,6 @@ export default defineScenario({
   id: 'visual/window-tedgebrowser-golden',
   covers: ['visual/window/tedgebrowser'],
   displays: ['4k-dpr1'],
-  expectFail: 'new',
+  expectFail: null,
   run: (ctx) => windowGolden(ctx, "tedgebrowser"),
 });
