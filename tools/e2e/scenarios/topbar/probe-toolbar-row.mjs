@@ -15,9 +15,13 @@ const KNOWN = [
   { name: 'Metronome', ...PLACE.metronome },
 ];
 const TOL = 8;
+/** Largest channel difference from the background that still counts as background in a gap (a few levels of noise; the thinnest divider line is about 22). */
+const BG_TOL = 8;
 const SETTLE_MS = 500;
 
 const hex = (c) => `#${c.toString(16).padStart(6, '0')}`;
+/** The largest channel difference between two colours (0xRRGGBB). */
+const levels = (a, b) => Math.max(Math.abs((a >> 16) - (b >> 16)), Math.abs(((a >> 8) & 255) - ((b >> 8) & 255)), Math.abs((a & 255) - (b & 255)));
 
 /** One vote per solid column, not one vote per pixel. The coordinates being checked do not participate in the vote. */
 function readBand(pic) {
@@ -37,12 +41,13 @@ function readBand(pic) {
   return { columns, background, support };
 }
 
-/** Runs of non-background columns, with the bounding box of the non-background pixels in each run. */
+/** Runs of non-background columns, with the bounding box of the non-background pixels in each run. A pixel within BG_TOL of the background is background, so noise in a gap does not join two controls. */
 function blocksOf(columns, background) {
   if (background === null) return [];
+  const far = (c) => levels(c, background) > BG_TOL;
   const marks = columns.map((col) => {
-    const first = col.findIndex((c) => c !== background);
-    return first < 0 ? null : { first, last: col.findLastIndex((c) => c !== background) };
+    const first = col.findIndex(far);
+    return first < 0 ? null : { first, last: col.findLastIndex(far) };
   });
   const blocks = [];
   for (let i = 0; i < marks.length;) {
@@ -116,6 +121,7 @@ export default defineScenario({
       const nearest = blocks.reduce((a, b) => (a === null || Math.hypot(b.cx - k.x, b.cy - k.y) < Math.hypot(a.cx - k.x, a.cy - k.y) ? b : a), null);
       return { ...k, hits, nearest };
     });
+    const edge = blocks.filter((b) => b.x1 === BAND.x + BAND.w - 1);
     const rows = [];
     for (const b of blocks) {
       const r = await pressBlock(guest, { x: b.cx, y: b.cy });
@@ -128,6 +134,7 @@ export default defineScenario({
     const notes = [
       `picture ${pic.w} x ${pic.h}; band x ${BAND.x}-${BAND.x + BAND.w - 1}, y ${BAND.y}-${BAND.y + BAND.h - 1}; background ${background === null ? 'undetermined (no solid columns)' : `${hex(background)} (${support} solid columns)`}`,
       `blocks ${blocks.length}: ${blocks.map((b) => `#${b.n} x ${b.x0}-${b.x1} (w ${b.w}) centre ${b.cx},${b.cy}`).join('; ') || 'none'}`,
+      ...edge.map((b) => `block #${b.n} reaches the band's right edge (x ${b.x1}): it may continue past the band, so its centre (${b.cx},${b.cy}) may be off`),
       ...known.map((k) => (k.hits.length
         ? `${k.name} (${k.x},${k.y}): within ${TOL} px of block #${k.hits.map((b) => b.n).join(', #')}`
         : `${k.name} (${k.x},${k.y}): no block centre within ${TOL} px (nearest ${k.nearest ? `#${k.nearest.n} (${k.nearest.cx},${k.nearest.cy}) ${Math.abs(k.nearest.cx - k.x)},${Math.abs(k.nearest.cy - k.y)} px apart` : 'none'})`)),
