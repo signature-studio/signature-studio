@@ -1,8 +1,8 @@
-// visual/diag-tmidiform-top-frame-frac-dpr: a diagnosis, not a judgement (Issue #2681): ok is always true. The Settings window (F10) under the default theme at the fractional
-// ratios 1.25, 1.5, 1.75, 2.06 and 2.07 (the existing diagnoses record DPR 1 only). Each ratio is one line of notes: the 12 luminances of the top side (index 0 outside
-// to index 11 inside), the frame (index 4 to 9 that differ from both plateaus by more than 8) and its placement, the edgeReadings judgement of the top side, and the
-// top-level windows (other than the Settings window) that cross the 6 device px above the top edge, in drawing order (1 = bottom).
-// The reading is the one of visual/theme-dedzii-light-edge-probe. The ratios are measurement inputs (L-053): they are not a product or a magnification table.
+// visual/diag-tmidiform-top-frame-frac-dpr: diagnostic only (#2681, #2831).
+// Use the same before/after capture and edgeReadings as dprEdge. Record all four profiles to distinguish
+// low plateau contrast from a wide frame or blur, the frame indices of each profile after opening and their placement (as #2681 recorded them),
+// and list windows crossing the outer band of the top side.
+// The ratios are measurement inputs (L-053), not a product magnification table.
 import { defineScenario } from '../../lib/scenario.mjs';
 import { closeNew, picture } from '../../lib/common.mjs';
 import { sleep } from '../../lib/flow.mjs';
@@ -32,41 +32,59 @@ function frameIndices(p) {
 
 function placement(idx) {
   if (idx.length === 0) return 'none (no index 4 to 9 differs from both plateaus)';
-  if (idx.every((i) => i <= 5)) return 'outside the window (index 4-5: the 2 px above the top edge)';
-  if (idx.every((i) => i >= 6)) return 'inside the window (index 6-9: the 4 px below the top edge)';
+  if (idx.every((i) => i <= 5)) return 'outside the window (index 4-5: the 2 px before the edge)';
+  if (idx.every((i) => i >= 6)) return 'inside the window (index 6-9: the 4 px after the edge)';
   return 'both outside (index 4-5) and inside (index 6-9)';
 }
 
 async function measure(ctx, value) {
   const { guest } = ctx;
   const got = await setDpr(ctx, value);
+  const before = await picture(guest);
   const w = await openWindow(guest, 'tmidiform');
   try {
     await sleep(1500);
     const pic = await picture(guest);
     const wins = await guest.windows();
-    const raw = sideProfile(pic, w.rect, 'top');
-    const idx = raw ? frameIndices(raw) : [];
-    const e = edgeReadings(pic, w.rect);
+    const e = edgeReadings(pic, w.rect, before);
+    const sameSize = before.w === pic.w && before.h === pic.h;
+    const sides = Object.fromEntries(Object.entries(e.sides).map(([side, reading]) => {
+      const open = sideProfile(pic, w.rect, side);
+      const frames = open ? frameIndices(open) : [];
+      return [side, {
+        before: sameSize ? sideProfile(before, w.rect, side) : null,
+        open,
+        outer: open && median(open.slice(0, 4)),
+        inner: open && median(open.slice(8, 12)),
+        frames,
+        where: open ? placement(frames) : null,
+        reading,
+      }];
+    }));
     return {
       asked: value, dpr: dprKey(got), cls: w.cls, rect: rounded(w.rect), column: Math.round(w.rect.x + w.rect.w / 2),
-      top: raw ? raw.map((v) => Math.round(v)) : null, frameIndices: idx, placement: raw ? placement(idx) : 'no outside to read',
-      reading: e.sides.top, windows: wins.length, crossers: bandCrossers(wins, w),
+      measured: e.measured, sharp: e.sharp, sides, windows: wins.length, crossers: bandCrossers(wins, w),
     };
   } finally {
     await closeNew(guest, w.base);
   }
 }
 
-function noteOf(m) {
-  const top = m.top ? `[${m.top.join(', ')}]` : 'null (no outside to read)';
-  const r = m.reading;
-  const judged = r.measured ? `contrast ${r.contrast}, frame ${r.frame}, band ${r.band}, sharp ${r.sharp}` : 'not measured';
+function notesOf(m) {
   const band = `y ${m.rect.y - BAND_PX} to ${m.rect.y - 1}`;
   const crossing = m.crossers.length
     ? m.crossers.map((x) => `lid ${x.lid} ${x.cls} rect (x ${x.x}, y ${x.y}, w ${x.w}, h ${x.h}), drawn ${x.order} of ${m.windows} (1 = bottom), covers column x ${m.column}: ${x.samples ? 'yes' : 'no'}`).join('; ')
     : 'none';
-  return `ratio ${m.dpr} (asked ${m.asked}); ${m.cls} ${JSON.stringify(m.rect)}; top 12 luminances (index 0 outside to index 11 inside): ${top}; frame at index ${m.frameIndices.join(', ') || '-'}: ${m.placement}; top judgement: ${judged}; windows crossing the top outer band (${band}): ${crossing}`;
+  const profile = (p) => p ? `[${p.map(Math.round).join(', ')}]` : 'unavailable';
+  const lines = Object.entries(m.sides).map(([side, { before, open, outer, inner, frames, where, reading: r }]) =>
+    r.measured
+      ? `${side}: before ${profile(before)}; open ${profile(open)}; outer ${Math.round(outer)}, inner ${Math.round(inner)}, contrast ${r.contrast}, frame ${r.frame}, band ${r.band}, sharp ${r.sharp}; frame at index ${frames.join(', ') || '-'}: ${where}`
+      : `${side}: not measured (profile outside picture)`);
+  return [
+    `ratio ${m.dpr} (asked ${m.asked}); ${m.cls} ${JSON.stringify(m.rect)}; ${m.measured}/4 measured, sharp ${m.sharp}; profiles run from outside to inside`,
+    ...lines,
+    `windows crossing the top outer band (${band}): ${crossing}`,
+  ];
 }
 
 async function run(ctx) {
@@ -77,7 +95,7 @@ async function run(ctx) {
       try {
         const m = await measure(ctx, value);
         ratios.push(m);
-        notes.push(noteOf(m));
+        notes.push(...notesOf(m));
       } catch (err) {
         const message = String(err?.message ?? err);
         ratios.push({ asked: value, error: message });
