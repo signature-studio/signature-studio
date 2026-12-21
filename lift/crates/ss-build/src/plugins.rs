@@ -3008,6 +3008,54 @@ mod tests {
         assert_eq!(wave_rows(&state).unwrap().len(), without.len());
     }
 
+    /// Issue #2649: the seven FFmpeg DLLs of Shared\ffmpeg\x64\ are the first wave's, and ILVideo_x64.dll is not (Issue #2195). A copy of lift/plugins
+    /// with a folder `ffmpeg` of the seven rows, each with the installer's SHA-256 and size, passes the second wave's check and adds the seven DLLs.
+    #[test]
+    fn the_ffmpeg_dlls_are_the_first_waves() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-wave2-ffmpeg");
+        let _scratch = Scratch::new(root);
+        let tool = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tools/plugin-layout/wave2-plugins.mjs"
+        );
+        let table = format!("{root}/table");
+        assert!(Command::new("node")
+            .args([tool, table.as_str()])
+            .status()
+            .expect("node")
+            .success());
+        let wave = read_rows_from(&table).unwrap();
+        let ffmpeg: Vec<(String, (u64, String))> = installer()
+            .into_iter()
+            .filter(|(g, _)| g.starts_with("Shared\\ffmpeg\\x64\\") && g.to_lowercase().ends_with(".dll"))
+            .filter(|(g, _)| !g.ends_with("ILVideo_x64.dll"))
+            .collect();
+        assert_eq!(ffmpeg.len(), 7, "the FFmpeg closure's DLLs without ILVideo_x64.dll");
+        for (guest, _) in &ffmpeg {
+            assert!(first_wave_folder(guest), "{guest}: the first wave's");
+        }
+        assert!(!first_wave_folder(r"Shared\ffmpeg\x64\ILVideo_x64.dll"));
+        let state = format!("{root}/state");
+        copy_dir(Path::new(plugins_dir()), Path::new(&state));
+        write_wave_folders(&table, &state);
+        let without = second_wave_dlls(&state, &wave).unwrap();
+        let mut tsv = PLUGIN_HEADER.to_string();
+        for (guest, (size, sha)) in &ffmpeg {
+            let file = guest.rsplit('\\').next().unwrap().to_lowercase();
+            tsv.push_str(&format!("ffmpeg.{file}\t{guest}\t補助\t{sha}\t{size}\tnone\t\t-\n"));
+        }
+        fs::create_dir_all(format!("{state}/ffmpeg")).unwrap();
+        fs::write(format!("{state}/ffmpeg/plugin.tsv"), tsv).unwrap();
+        let with = second_wave_dlls(&state, &wave).unwrap();
+        assert_eq!(with.len(), without.len() + 7);
+        assert_eq!(
+            with.iter()
+                .filter(|d| d.guest.starts_with("Shared\\ffmpeg\\x64\\"))
+                .count(),
+            7
+        );
+    }
+
     /// The rows of a plugins folder that the second wave counts: an external module's row (Issue #1838) is not a row of the table, and the table
     /// is not out of date for it, so it is left out.
     fn wave_rows(dir: &str) -> Result<Vec<Dll>, String> {
@@ -3047,8 +3095,9 @@ mod tests {
     /// is in lift/plugins too, and not in the table. The Control Creator's .exe (Issue #1853) is too. LAMEenc_x64.dll (Issue #1512, the MP3 encoder) is too. SG_x64.dll (Issue #1826) is too. wavpackdll_x64.dll (Issue #2293) and elastique_x64.dll (Issue #2333) are too. oggio_x64.dll (Issue #2173) is too.
     /// Fruity Delay 3 (Issue #1694) is in lift/plugins and not in the table: its helper engine_x64.dll is VFX yes, so the table leaves the folder out.
     /// FL Studio Mobile Rack (Issue #2553) is too: its 本体 is a deferred DLL (inputs/vfx-deferred.tsv) that lift/plugins has, so the table leaves the folder out.
+    /// The seven FFmpeg DLLs of Shared\ffmpeg\x64\ (Issue #2649: lift/plugins/ffmpeg has them, and the second wave's check stops without them) are too, except ILVideo_x64.dll, which #2195 registers when its synthesized module replaces it.
     fn first_wave_folder(guest: &str) -> bool {
-        const FIRST_WAVE: [&str; 15] = [
+        const FIRST_WAVE: [&str; 22] = [
             r"Plugins\Fruity\Effects\Fruity Balance",
             r"Plugins\Fruity\Effects\Fruity Filter",
             r"Plugins\Fruity\Effects\Fruity Delay 2",
@@ -3064,6 +3113,13 @@ mod tests {
             r"Shared\wavpackdll_x64.dll",
             r"Shared\ILSvg_x64.dll",
             r"Shared\SG_x64.dll",
+            r"Shared\ffmpeg\x64\avcodec-58.dll",
+            r"Shared\ffmpeg\x64\avformat-58.dll",
+            r"Shared\ffmpeg\x64\avutil-56.dll",
+            r"Shared\ffmpeg\x64\swresample-3.dll",
+            r"Shared\ffmpeg\x64\swscale-5.dll",
+            r"Shared\ffmpeg\x64\avdevice-58.dll",
+            r"Shared\ffmpeg\x64\avfilter-7.dll",
         ];
         let folder = guest.split('\\').take(4).collect::<Vec<&str>>().join("\\");
         FIRST_WAVE.iter().any(|f| f.eq_ignore_ascii_case(&folder))
