@@ -1269,10 +1269,12 @@ describe('same-origin /_wv2/ trust boundary (ADR-012 Stage 1: WEB-09, DLV-11)', 
   it.each([
     ['a same-origin top-level navigation', { 'Sec-Fetch-Dest': 'document', 'Sec-Fetch-Site': 'same-origin' }],
     ['a typed or bookmarked navigation', { 'Sec-Fetch-Dest': 'document', 'Sec-Fetch-Site': 'none' }],
+    ['an upper-cased document destination', { 'Sec-Fetch-Dest': 'DOCUMENT', 'Sec-Fetch-Site': 'same-origin' }],
   ])('refuses %s to /_wv2/ with 403, so the page never runs as a top-level document of the app', async (_label, h) => {
     const fetcher = vi.fn(async () => page());
     const res = await handleWv2Proxy(new Request(url, { headers: h }), fetcher);
     expect(res.status).toBe(403);
+    expect(res.headers.get('Content-Security-Policy')).toContain("frame-ancestors 'self'");
     expect(fetcher).not.toHaveBeenCalled();
   });
 
@@ -1289,6 +1291,87 @@ describe('same-origin /_wv2/ trust boundary (ADR-012 Stage 1: WEB-09, DLV-11)', 
       vi.fn(async () => page()),
     );
     expect(bare.status).toBe(200);
+  });
+
+  it('lets an iframe navigation through and gives its response the frame CSP', async () => {
+    const headers = { 'Sec-Fetch-Dest': 'iframe', 'Sec-Fetch-Site': 'same-origin' };
+    const res = await handleWv2Proxy(
+      new Request(url, { headers }),
+      vi.fn(async () => page()),
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Security-Policy')).toContain("frame-ancestors 'self'");
+  });
+
+  it.each([
+    ['a stylesheet', 'text/css', 'a{}'],
+    ['a plain-text document', 'text/plain; charset=utf-8', 'text'],
+    ['an SVG document that can carry script', 'image/svg+xml', '<svg xmlns="http://www.w3.org/2000/svg"></svg>'],
+    ['an XHTML document', 'application/xhtml+xml', '<html xmlns="http://www.w3.org/1999/xhtml"></html>'],
+    ['a binary asset', 'application/octet-stream', 'bin'],
+  ])('gives the frame CSP to %s read as a frame, not only to HTML (ADR-012 Stage 1)', async (_label, type, body) => {
+    const headers = { 'Sec-Fetch-Dest': 'iframe', 'Sec-Fetch-Site': 'same-origin' };
+    const fetcher = vi.fn(async () => new Response(body, { status: 200, headers: { 'Content-Type': type } }));
+    const res = await handleWv2Proxy(new Request(url, { headers }), fetcher);
+    expect(res.status).toBe(200);
+    const csp = res.headers.get('Content-Security-Policy') ?? '';
+    expect(csp).toContain("frame-ancestors 'self'");
+    expect(csp).toContain("object-src 'none'");
+  });
+
+  it('replaces an upstream Content-Security-Policy with the frame CSP instead of keeping a looser one', async () => {
+    const fetcher = vi.fn(
+      async () =>
+        new Response('text', {
+          status: 200,
+          headers: { 'Content-Type': 'text/plain', 'Content-Security-Policy': 'default-src *; frame-ancestors *' },
+        }),
+    );
+    const res = await handleWv2Proxy(new Request(url), fetcher);
+    const csp = res.headers.get('Content-Security-Policy') ?? '';
+    expect(csp).not.toContain('*');
+    expect(csp).toContain("frame-ancestors 'self'");
+  });
+
+  it('gives the frame CSP to a redirect and to a HEAD response as well', async () => {
+    const redirect = await handleWv2Proxy(
+      new Request(url),
+      vi.fn(
+        async () =>
+          new Response(null, {
+            status: 302,
+            headers: { Location: 'https://sounds.cloud.image-line.com/fl-studio-grid' },
+          }),
+      ),
+    );
+    expect(redirect.status).toBe(302);
+    expect(redirect.headers.get('Location')).toBe('/_wv2/sounds.cloud.image-line.com/fl-studio-grid');
+    expect(redirect.headers.get('Content-Security-Policy')).toContain("frame-ancestors 'self'");
+
+    const head = await handleWv2Proxy(
+      new Request(url, { method: 'HEAD' }),
+      vi.fn(async () => page()),
+    );
+    expect(head.status).toBe(200);
+    expect(head.headers.get('Content-Security-Policy')).toContain("frame-ancestors 'self'");
+  });
+
+  it('gives the frame CSP to a refused cross-site request and a relay error too', async () => {
+    const refused = await handleWv2Proxy(
+      new Request(url, { headers: { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Dest': 'iframe' } }),
+      vi.fn(async () => page()),
+    );
+    expect(refused.status).toBe(403);
+    expect(refused.headers.get('Content-Security-Policy')).toContain("frame-ancestors 'self'");
+
+    const relayFailure = await handleWv2Proxy(
+      new Request(url),
+      vi.fn(async () => {
+        throw new TypeError('fetch failed');
+      }),
+    );
+    expect(relayFailure.status).toBe(502);
+    expect(relayFailure.headers.get('Content-Security-Policy')).toContain("frame-ancestors 'self'");
   });
 
   it('gives the rewritten document a frame CSP that restricts base-uri and form-action to the app', async () => {

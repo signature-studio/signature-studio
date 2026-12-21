@@ -1820,8 +1820,17 @@ async function readRewritableText(upstream: Response): Promise<string | null> {
   return text + decoder.decode();
 }
 
-/** Handles same-origin WebView2 reverse proxy requests (`/_wv2/<host>/<path>?<query>`). A top-level document is refused, and so is a request from another site (WEB-09). */
+/**
+ * Handles same-origin WebView2 reverse proxy requests (`/_wv2/<host>/<path>?<query>`). A top-level document is refused, and so is a request from another site (WEB-09).
+ * Every response carries WV2_FRAME_CSP, refusals included, because the content is read as a frame (ADR-012 Stage 1).
+ */
 export async function handleWv2Proxy(request: Request, fetcher: FetchLike = fetch): Promise<Response> {
+  const res = await proxyWv2Request(request, fetcher);
+  res.headers.set('Content-Security-Policy', WV2_FRAME_CSP);
+  return res;
+}
+
+async function proxyWv2Request(request: Request, fetcher: FetchLike): Promise<Response> {
   const reqUrl = new URL(request.url);
   const parsed = parseWv2ProxyPath(reqUrl.pathname, reqUrl.search);
   if (!parsed) return relayError(403, 'disallowed WebView2 proxy target');
@@ -1948,7 +1957,6 @@ export async function handleWv2Proxy(request: Request, fetcher: FetchLike = fetc
       'Set-Cookie',
       `${WV2_HOST_COOKIE}=${parsed.host}; Path=/; HttpOnly; SameSite=Lax${isHttps ? '; Secure' : ''}`,
     );
-    outHeaders.set('Content-Security-Policy', WV2_FRAME_CSP);
     outHeaders.set('Cache-Control', 'private, no-store');
     return new Response(rewritten, { status: upstream.status, headers: outHeaders });
   }
