@@ -1,7 +1,6 @@
 // The page's side of the engine's file dialogs (decision 0193, fpick1, PROVISIONAL). The engine's File > Open / Export call the Windows common item dialog (IFileOpenDialog / IFileSaveDialog); the runtime model
-// (lift/runtime/ss_filedlg.c) suspends the engine in Show() and asks the page: the PERSON at the page chooses a file of their computer (or names a file to save), the Worker reads the
-// chosen File into the engine's memory and puts it on the engine's virtual volume at a guest path decided here. Nothing is uploaded: the bytes go from the File to the Worker's memory and nowhere else.
-// This module holds no DOM: the request / answer shapes, the guest-path rules (the same rules as the volume's, lift/runtime/ss_vfs.c put_name_ok) and the plans for Open and Save. src/ui/filedlg.ts is the view.
+// (lift/runtime/ss_filedlg.c) suspends the engine in Show() and asks the page: the PERSON at the page chooses a file of the browser's storage (OPFS) or names a file to save, and the Worker registers its OPFS metadata with the engine. The engine streams the bytes from OPFS; nothing is uploaded.
+// This module holds no DOM: the request / answer shapes and the guest-path rules (the same rules as the volume's, lift/runtime/ss_vfs.c put_name_ok). src/ui/filedlg.ts is the view.
 
 /** what the engine asked (lift/runtime/ss_filedlg.c browser_picker writes it as JSON) */
 export interface FileDlgRequest {
@@ -27,32 +26,19 @@ export type FileDlgRole = 'R' | 'E' | 'S' | 'D';
 export interface FileDlgItem {
   role: FileDlgRole;
   path: string;
-  file?: File;
+  /** The user's file on OPFS (its size and time are the engine's metadata) or the selected Save destination. */
+  opfs?: { path: string; size: number; modified: number };
+  /** The OPFS picker selected an existing file as the Save target. */
+  replace?: true;
 }
 /** typeIndex (decision 0216): the file type the person picked in the page's window, 1-based; an older bundle ignores it */
 export type FileDlgAnswer = { ok: false; reason?: string } | { ok: true; items: FileDlgItem[]; typeIndex?: number };
 
-/** a file the person chose, as the page knows it (File.name, File.size, webkitRelativePath for a folder) */
-export interface PickedFile {
-  name: string;
-  size: number;
-  relativePath?: string;
-}
-
 export const FOS_PICKFOLDERS = 0x20;
 export const FOS_ALLOWMULTISELECT = 0x200;
 
-/** the volume refuses a file over 256 MiB (ss_vfs.c MAX_FILE_BYTES) */
-export const MAX_FILE_BYTES = 256 * 1024 * 1024;
-/** S-fpick1-total: the engine's WebAssembly memory is at most 4 GiB (#1382; 2 GiB before) and the engine itself uses about 1 GiB; what the person puts on the volume is limited to 384 MiB in all */
-export const MAX_TOTAL_BYTES = 384 * 1024 * 1024;
-export const MAX_FILES = 512;
 export const MAX_PATH_UNITS = 259;
 export const MAX_COMPONENT = 255;
-/** S-fpick1-open-folder: where a chosen file is put (a file picker tells the page the name and not the folder). The engine finds the samples of a project next to the FLP (decision 0178 section 8) */
-export const OPEN_FOLDER = 'C:\\Users\\user\\Downloads';
-/** the folder the virtual profile has since decision 0188 (S-exp1-vfs-documents) */
-export const SAVE_FOLDER = 'C:\\Users\\user\\Documents';
 
 const DEVICE = /^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])$/i;
 // eslint-disable-next-line no-control-regex
@@ -97,17 +83,6 @@ export function isValidGuestPath(p: string): boolean {
   return p.slice(3).split('\\').every(isValidComponent);
 }
 
-/** folder + relative path ('a/b/c.wav' or 'c.wav') -> a guest path with every component sanitised; null when the result is too long */
-export function guestPathFor(folder: string, relative: string): string | null {
-  const parts = relative
-    .split(/[\\/]/)
-    .filter((x) => x !== '' && x !== '.')
-    .map(sanitizeComponent);
-  if (parts.length === 0) return null;
-  const p = `${folder.replace(/\\+$/, '')}\\${parts.join('\\')}`;
-  return isValidGuestPath(p) ? p : null;
-}
-
 /** "*.flp;*.zip" -> ['.flp', '.zip'] ('*.*' and '*' -> []) */
 export function extensionsOfSpec(spec: string | null): string[] {
   if (!spec) return [];
@@ -117,123 +92,6 @@ export function extensionsOfSpec(spec: string | null): string[] {
     if (m) out.push((m[1] as string).toLowerCase());
   }
   return out;
-}
-
-/** the value of the file input's `accept` attribute for the file type the engine selected ('' = no restriction) */
-export function acceptFor(req: FileDlgRequest): string {
-  const f = req.filters[req.filterIndex - 1];
-  return extensionsOfSpec(f?.[1] ?? null).join(',');
-}
-
-const extOf = (name: string): string => {
-  const i = name.lastIndexOf('.');
-  return i > 0 ? name.slice(i).toLowerCase() : '';
-};
-
-export type Plan<T> = { ok: true; value: T } | { ok: false; reason: string };
-
-/** Open, one file: put at OPEN_FOLDER\<name>. */
-export function planOpenFile(
-  req: FileDlgRequest,
-  file: PickedFile,
-): Plan<{ items: { role: FileDlgRole; path: string }[] }> {
-  if (req.save) return { ok: false, reason: 'this is a Save dialog' };
-  if (req.options & FOS_PICKFOLDERS)
-    return {
-      ok: false,
-      reason: 'the engine asked for a folder of its virtual volume: there is none to choose from on this computer',
-    };
-  if (file.size > MAX_FILE_BYTES)
-    return {
-      ok: false,
-      reason: `${file.name} is ${(file.size / 1048576).toFixed(0)} MiB; the engine's virtual volume takes files up to ${MAX_FILE_BYTES / 1048576} MiB`,
-    };
-  const path = guestPathFor(OPEN_FOLDER, file.name);
-  if (path === null) return { ok: false, reason: `${file.name}: the name cannot be given to the engine's volume` };
-  return { ok: true, value: { items: [{ role: 'R', path }] } };
-}
-
-/**
- * Open, a project folder (showDirectoryPicker / <input webkitdirectory>): every file is put at OPEN_FOLDER\<folder>\<relative path>; the dialog's result is the project file (the first file whose extension is in the
- * engine's selected type, else in any type the engine offers; ties by name), the others are extra files (the samples of the project, found next to it).
- */
-export function planOpenFolder(
-  req: FileDlgRequest,
-  files: PickedFile[],
-): Plan<{ items: { role: FileDlgRole; path: string; index: number }[]; resultIndex: number }> {
-  if (req.save) return { ok: false, reason: 'this is a Save dialog' };
-  if (files.length === 0) return { ok: false, reason: 'the folder holds no files' };
-  if (files.length > MAX_FILES)
-    return { ok: false, reason: `the folder holds ${files.length} files; at most ${MAX_FILES} are taken` };
-  let total = 0;
-  for (const f of files) {
-    if (f.size > MAX_FILE_BYTES)
-      return {
-        ok: false,
-        reason: `${f.relativePath ?? f.name} is ${(f.size / 1048576).toFixed(0)} MiB; the engine's virtual volume takes files up to ${MAX_FILE_BYTES / 1048576} MiB`,
-      };
-    total += f.size;
-  }
-  if (total > MAX_TOTAL_BYTES)
-    return {
-      ok: false,
-      reason: `the folder holds ${(total / 1048576).toFixed(0)} MiB; at most ${MAX_TOTAL_BYTES / 1048576} MiB are taken`,
-    };
-  const selected = extensionsOfSpec(req.filters[req.filterIndex - 1]?.[1] ?? null);
-  const any = req.filters.flatMap((f) => extensionsOfSpec(f[1]));
-  const keyOf = (f: PickedFile): string => f.relativePath ?? f.name;
-  const depthOf = (f: PickedFile): number => keyOf(f).split('/').length;
-  const pick = (exts: string[]): number => {
-    if (exts.length === 0) return -1;
-    let best = -1;
-    files.forEach((f, i) => {
-      if (!exts.includes(extOf(f.name))) return;
-      const b = files[best];
-      if (b === undefined || depthOf(f) < depthOf(b) || (depthOf(f) === depthOf(b) && keyOf(f) < keyOf(b))) best = i;
-    });
-    return best;
-  };
-  // the FLP itself first (a folder of a project holds the FLP and its samples; an .mid among the samples must not win over it)
-  let resultIndex = pick(['.flp']);
-  if (resultIndex < 0) resultIndex = pick(selected);
-  if (resultIndex < 0) resultIndex = pick(any);
-  if (resultIndex < 0) return { ok: false, reason: 'the folder holds no file of a type the engine opens here' };
-  const items: { role: FileDlgRole; path: string; index: number }[] = [];
-  for (let i = 0; i < files.length; i++) {
-    const f = files[i] as PickedFile;
-    const path = guestPathFor(OPEN_FOLDER, f.relativePath ?? f.name);
-    if (path === null) {
-      if (i === resultIndex)
-        return { ok: false, reason: `${f.relativePath ?? f.name}: the name cannot be given to the engine's volume` };
-      continue; // a sample whose path does not fit is left out; the engine then reports the sample as missing, as it would for a deleted one
-    }
-    items.push({ role: i === resultIndex ? 'R' : 'E', path, index: i });
-  }
-  return { ok: true, value: { items, resultIndex } };
-}
-
-/** Save: the name the person typed (or the engine's suggestion) -> the guest path of the target and the name the download gets */
-export function planSave(req: FileDlgRequest, typed: string): Plan<{ path: string; name: string }> {
-  if (!req.save) return { ok: false, reason: 'this is an Open dialog' };
-  let name = sanitizeComponent(typed.trim() === '' ? 'Untitled' : typed.trim());
-  if (!name.includes('.') && req.defaultExt) {
-    const e = req.defaultExt.replace(/^\./, '');
-    if (e !== '') name = sanitizeComponent(`${name}.${e}`);
-  }
-  const folder =
-    req.folder !== null && /^[Cc]:\\/.test(req.folder) && isValidGuestPath(req.folder.replace(/\\+$/, '') + '\\x')
-      ? req.folder.replace(/\\+$/, '')
-      : SAVE_FOLDER;
-  const path = guestPathFor(folder, name);
-  if (path === null) return { ok: false, reason: `${name}: the name is too long for the engine's volume` };
-  return { ok: true, value: { path, name } };
-}
-
-/** the suggestion shown in the Save box: the engine's file name (without a folder), else 'Untitled' */
-export function suggestedSaveName(req: FileDlgRequest): string {
-  const raw = (req.fileName ?? '').split(/[\\/]/).pop() ?? '';
-  const base = raw.trim() === '' ? 'Untitled' : raw.trim();
-  return !base.includes('.') && req.defaultExt ? `${base}.${req.defaultExt.replace(/^\./, '')}` : base;
 }
 
 /** one line for the page: what the engine offers */

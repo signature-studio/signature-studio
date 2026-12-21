@@ -162,7 +162,7 @@ describe('UsageCounter', () => {
       });
       u.fail(new Error(`${n} broke`));
     }
-    for (const n of names) u.engineAnswer([{ path: `Demo projects/${n}`, file: { size: 5 } }]);
+    for (const n of names) u.engineAnswer([{ path: `Demo projects/${n}`, opfs: { size: 5 } }]);
     u.c.pick.folder++;
     u.c.drop.folders++;
     u.c.engine.open++;
@@ -250,7 +250,7 @@ describe('the beacon block', () => {
 
 // Issue #1380: what kind of answer the engine's dialogs were given (counts only: no name, no path)
 describe("the answers of the engine's file dialogs (Issue #1380)", () => {
-  const sized = (path: string, size: number): { path: string; file: { size: number } } => ({ path, file: { size } });
+  const sized = (path: string, size: number): { path: string; opfs: { size: number } } => ({ path, opfs: { size } });
   it('counts a Demo projects folder (any letter case), a .flp file, and the bytes of the files by bucket; an answer without a file (Save) counts no bytes', () => {
     const u = new UsageCounter();
     u.engineAnswer([
@@ -259,7 +259,7 @@ describe("the answers of the engine's file dialogs (Issue #1380)", () => {
     ]);
     u.engineAnswer([sized('C:\\Users\\user\\Downloads\\Projects\\song.flp', 0)]);
     u.engineAnswer([{ path: 'C:\\Users\\user\\Downloads\\out.wav' }]);
-    u.engineAnswer([{ path: 'C:\\Users\\user\\Demo projects backup\\x.wav', file: { size: 1 } }]);
+    u.engineAnswer([{ path: 'C:\\Users\\user\\Demo projects backup\\x.wav', opfs: { size: 1 } }]);
     expect(u.snapshot()?.engine).toMatchObject({
       answeredUnderDemo: 1,
       answeredFlp: 2,

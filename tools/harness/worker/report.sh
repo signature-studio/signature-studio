@@ -46,7 +46,36 @@ if [ "$issue_state" = "closed" ]; then
   exit 0
 fi
 
+# Trusted live Merge Queue check (never inferred from worker-writable meta.json):
+# when open-pr did not push a fresh commit and the same-repo PR on agent/issue-<N> is
+# currently enrolled in GitHub Merge Queue, pass verified live metadata so
+# report-worker-attempt.sh returns BridgeStateDO cleanly to InReview instead of spinning.
+pr_pushed_ok="false"
+if [ -f "$dl_dir/pr/open-pr.json" ] && [ ! -L "$dl_dir/pr/open-pr.json" ]; then
+  if jq -e --argjson n "$ISSUE" '.issue == $n and .ok == true' "$dl_dir/pr/open-pr.json" >/dev/null 2>&1; then
+    pr_pushed_ok="true"
+  fi
+fi
+
+queued_pr=""
+queued_sha=""
+queued_state=""
+queued_pos=""
+if [ "$pr_pushed_ok" != "true" ]; then
+  mq_json=$(node "$script_dir/mq-guard.mjs" "$GH_REPO" "$ISSUE" || printf '{"queued":false}')
+  if jq -e '.queued == true and (.pr | type) == "number" and .pr > 0 and (.headSha | type) == "string" and (.headSha | test("^[0-9a-f]{40}$"))' <<<"$mq_json" >/dev/null 2>&1; then
+    queued_pr=$(jq -r '.pr | tostring' <<<"$mq_json")
+    queued_sha=$(jq -r '.headSha' <<<"$mq_json")
+    queued_state=$(jq -r '.mqState // "UNKNOWN"' <<<"$mq_json")
+    queued_pos=$(jq -r 'if .position == null then "" else (.position | tostring) end' <<<"$mq_json")
+  fi
+fi
+
 ARTIFACT_DIR="$art_dir" \
   PR_ARTIFACT_DIR="$dl_dir/pr" \
   REVIEW_ARTIFACT_DIR="$dl_dir/review" \
+  QUEUED_PR_NUMBER="$queued_pr" \
+  QUEUED_PR_SHA="$queued_sha" \
+  QUEUED_PR_STATE="$queued_state" \
+  QUEUED_PR_POSITION="$queued_pos" \
   bash "$harness_dir/report-worker-attempt.sh"

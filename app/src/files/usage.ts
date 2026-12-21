@@ -133,16 +133,16 @@ export class UsageCounter {
     c.writtenMiB = Math.floor(this.bytes / 1048576);
   }
   /**
-   * Issue #1380: an answer the engine's dialog was given (the items the window answered with: role, guest path, and the File for an item that has bytes; a Save answer has none). Counts only: the answer is under a Demo projects
+   * Issue #1380: an answer the engine's dialog was given (the items the window answered with: role, guest path, and the OPFS entry of an item that has bytes; a Save answer has none). Counts only: the answer is under a Demo projects
    * folder, is a .flp file, and the bytes of its files fall into a bucket. Names and paths are read here and never kept.
    */
-  engineAnswer(items: readonly { path: string; file?: { size: number } | undefined }[]): void {
+  engineAnswer(items: readonly { path: string; opfs?: { size: number } | undefined }[]): void {
     const e = this.c.engine;
     if (items.some((i) => i.path.split(/[\\/]/).some((seg) => seg.toLowerCase() === 'demo projects')))
       e.answeredUnderDemo++;
     if (items.some((i) => i.path.toLowerCase().endsWith('.flp'))) e.answeredFlp++;
-    const withBytes = items.filter((i) => i.file !== undefined);
-    if (withBytes.length > 0) e.answeredBytes[answerBucket(withBytes.reduce((n, i) => n + (i.file?.size ?? 0), 0))]++;
+    const withBytes = items.filter((i) => i.opfs !== undefined);
+    if (withBytes.length > 0) e.answeredBytes[answerBucket(withBytes.reduce((n, i) => n + (i.opfs?.size ?? 0), 0))]++;
   }
   storage(usage: number | null, quota: number | null, persisted: boolean | null): void {
     const s = this.c.storage;

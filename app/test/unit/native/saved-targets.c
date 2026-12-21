@@ -1,6 +1,6 @@
-/* The watch list of the file dialogs (ss_filedlg.c: saved_track, saved_track_opened, ss_filedlg_saved_poll), run natively by app/test/unit/saved-targets.test.ts. ss_filedlg.c is included, so browser_picker
- * runs as Show runs it: the page's answer comes from ss_filedlg_host_pick (its R bytes are the block the volume takes). The volume is the double below, with the contract of ss_vfs.h (ss_vfs.c needs the
- * Rust path parser, which a native test does not link). The stubs stop by name where this test does not reach. */
+/* The watch list of the file dialogs (ss_filedlg.c: saved_track, ss_filedlg_saved_poll), run natively by app/test/unit/saved-targets.test.ts. ss_filedlg.c is included, so browser_picker runs as Show runs it:
+ * the page's answer comes from ss_filedlg_host_pick (a file the page chose is registered on the volume by its OPFS metadata only). The volume is the double below, with the contract of ss_vfs.h (ss_vfs.c needs
+ * the Rust path parser, which a native test does not link). The stubs stop by name where this test does not reach. */
 #include "ss_filedlg.c"
 
 #define CHECK(cond) do { \
@@ -51,9 +51,9 @@ void ss_imp_GetFileAttributesW(void)
     ss_stop("GetFileAttributesW", "not used by this test");
 }
 
-/* the volume double: a file by its UTF-16 path (case-insensitive), with its bytes and its last-write time; a put takes the block over and moves the time on, as ss_vfs_put_file does */
+/* the volume double: a file by its UTF-16 path (case-insensitive), with its size and its last-write time; a registration or a write moves the time on, as ss_vfs_put_host_file and a finished write do */
 #define VOL_MAX 8
-static struct { uint16_t *path; uint8_t *data; uint64_t size, wt; } vol[VOL_MAX];
+static struct { uint16_t *path; uint64_t size, wt; } vol[VOL_MAX];
 static unsigned nvol;
 static uint64_t vol_clock;
 
@@ -63,18 +63,26 @@ int ss_vfs_make_dirs(const uint16_t *wdir)
     return 0;
 }
 
-int ss_vfs_put_file(const uint16_t *wpath, uint8_t *data, uint64_t size)
+static unsigned vol_find(const uint16_t *wpath)
 {
     unsigned i;
 
     for (i = 0; i < nvol && ss_w_icmp(vol[i].path, ss_w_len(vol[i].path), wpath, ss_w_len(wpath)) != 0; i++) {}
+    return i;
+}
+
+int ss_vfs_put_host_file(const uint16_t *wpath, unsigned file, uint64_t size, uint32_t attrs, uint64_t filetime)
+{
+    unsigned i = vol_find(wpath);
+
+    (void)file;
+    (void)attrs;
+    (void)filetime;
     if (i == nvol) {
         CHECK(nvol < VOL_MAX);
         vol[i].path = wdup(wpath, ss_w_len(wpath));
         nvol++;
     }
-    free(vol[i].data);
-    vol[i].data = data;
     vol[i].size = size;
     vol[i].wt = ++vol_clock * UINT64_C(10000000);
     return 0;
@@ -82,15 +90,14 @@ int ss_vfs_put_file(const uint16_t *wpath, uint8_t *data, uint64_t size)
 
 int ss_vfs_file_state(const uint16_t *wpath, uint64_t *size, unsigned *opens, uint64_t *wt, const uint8_t **data)
 {
-    unsigned i;
+    unsigned i = vol_find(wpath);
 
-    for (i = 0; i < nvol && ss_w_icmp(vol[i].path, ss_w_len(vol[i].path), wpath, ss_w_len(wpath)) != 0; i++) {}
     if (i == nvol) return 0;
     *size = vol[i].size;
     *opens = 0;
     *wt = vol[i].wt;
-    *data = vol[i].data;
-    return 1;
+    if (data != NULL) *data = NULL;
+    return 2;
 }
 
 uint16_t ss_w_fold(uint16_t c)
@@ -146,39 +153,28 @@ const char *ss_filedlg_host_pick(const char *request_json)
     return next_answer;
 }
 
-/* the person picks `path` with the dialog (role R: a file the volume takes, with `bytes`; role S: a Save target, no bytes) */
-static int pick(char role, const char *path, const char *bytes)
+/* the person picks `path` with the dialog (role R: a file the volume takes, of `size` bytes; role S: a Save target) */
+static int pick(char role, const char *path, unsigned wire_id, unsigned long long size)
 {
     ss_filedlg_request rq;
     uint16_t **paths = NULL;
     unsigned n = 0;
-    char *block = NULL;
-    size_t len = bytes != NULL ? strlen(bytes) : 0;
     char line[1024];
     int ok;
 
-    if (role == 'R') {
-        block = malloc(len > 0 ? len : 1);
-        CHECK(block != NULL);
-        memcpy(block, bytes, len);
-    }
-    snprintf(line, sizeof line, "OK\n%c\t%llu\t%llu\t%s\n", role, (unsigned long long)(uintptr_t)block, (unsigned long long)len, path);
+    snprintf(line, sizeof line, "OK\n%c\t%u\t%llu\t0\t%s\n", role, wire_id, size, path);
     next_answer = strdup(line);
     memset(&rq, 0, sizeof rq);
     ok = browser_picker(&rq, &paths, &n);
     return ok && n == 1;
 }
 
-/* the engine writes the file: the volume takes the new bytes (a write that has finished, no handle open) */
+/* the engine writes the file: the volume has the new size (a write that has finished, no handle open) */
 static void engine_writes(const char *path, const char *bytes)
 {
-    size_t len = strlen(bytes);
-    uint8_t *data = malloc(len);
     uint16_t *w = wdup_utf8(path);
 
-    CHECK(data != NULL);
-    memcpy(data, bytes, len);
-    CHECK(ss_vfs_put_file(w, data, len) == 0);
+    CHECK(ss_vfs_put_host_file(w, 1, strlen(bytes), 0x20, 0) == 0);
     free(w);
 }
 
@@ -197,7 +193,7 @@ static void test_opening_lists_nothing(void)
 {
     int i;
 
-    CHECK(pick('R', PROJECT, "project as it was saved"));
+    CHECK(pick('R', PROJECT, 1, strlen("project as it was saved")));
     for (i = 0; i < 4; i++) CHECK(ss_filedlg_saved_poll() == NULL);
 }
 
@@ -216,7 +212,7 @@ static void test_reopening_is_a_baseline_again(void)
 {
     int i;
 
-    CHECK(pick('R', PROJECT, "project reopened"));
+    CHECK(pick('R', PROJECT, 1, strlen("project reopened")));
     for (i = 0; i < 4; i++) CHECK(ss_filedlg_saved_poll() == NULL);
     engine_writes(PROJECT, "saved again after the reopening");
     CHECK(ss_filedlg_saved_poll() == NULL);
@@ -227,7 +223,7 @@ static void test_opened_file_that_is_not_a_project_is_not_watched(void)
 {
     int i;
 
-    CHECK(pick('R', SAMPLE, "wav bytes"));
+    CHECK(pick('R', SAMPLE, 1, strlen("wav bytes")));
     engine_writes(SAMPLE, "a write to a sample");
     for (i = 0; i < 4; i++) CHECK(ss_filedlg_saved_poll() == NULL);
 }
@@ -236,7 +232,7 @@ static void test_save_target_is_listed_as_before(void)
 {
     const char *bytes = "exported project";
 
-    CHECK(pick('S', EXPORT, NULL));
+    CHECK(pick('S', EXPORT, 0, 0));
     engine_writes(EXPORT, bytes);
     CHECK(ss_filedlg_saved_poll() == NULL);
     CHECK(listed("\\Projects\\Export.flp", strlen(bytes)));
@@ -250,7 +246,7 @@ static void test_new_project_written_without_a_dialog_is_listed_once(void)
     uint16_t *w = wdup_utf8(NEWPROJECT);
     int i;
 
-    CHECK(ss_vfs_put_file(w, NULL, 0) == 0);
+    CHECK(ss_vfs_put_host_file(w, 1, 0, 0x20, 0) == 0);
     ss_filedlg_saved_write_open(w);
     free(w);
     for (i = 0; i < 4; i++) CHECK(ss_filedlg_saved_poll() == NULL);
@@ -276,6 +272,22 @@ static void test_write_open_without_a_write_lists_nothing(void)
     for (i = 0; i < 4; i++) CHECK(ss_filedlg_saved_poll() == NULL);
 }
 
+static void test_existing_save_target_is_mounted_without_early_completion(void)
+{
+    uint64_t size, wt;
+    unsigned opens;
+    uint16_t *path = wdup_utf8(EXPORT);
+
+    CHECK(pick('S', EXPORT, 1, 31));
+    CHECK(ss_vfs_file_state(path, &size, &opens, &wt, NULL) == 2 && size == 31 && opens == 0);
+    CHECK(ss_filedlg_saved_poll() == NULL);
+    CHECK(ss_filedlg_saved_poll() == NULL);
+    engine_writes(EXPORT, "replacement");
+    CHECK(ss_filedlg_saved_poll() == NULL);
+    CHECK(listed("\\Projects\\Export.flp", strlen("replacement")));
+    free(path);
+}
+
 int main(void)
 {
     test_opening_lists_nothing();
@@ -285,6 +297,7 @@ int main(void)
     test_save_target_is_listed_as_before();
     test_new_project_written_without_a_dialog_is_listed_once();
     test_write_open_without_a_write_lists_nothing();
+    test_existing_save_target_is_mounted_without_early_completion();
     printf("ok\n");
     return 0;
 }

@@ -517,21 +517,6 @@ export async function wheelCase({ guest, page }, deltaY) {
   return { ok: n >= 3 && before.hash !== after.hash, engineState: await stateOf(guest), notes: [`wheel deltaY ${deltaY} x3 over the Piano roll at ${pr.x},${pr.y} (from the other end of its range): records wheel ${delta} processed ${n}; the Piano roll's picture ${before.hash === after.hash ? 'unchanged' : 'changed'}`] };
 }
 
-/** a horizontal wheel (deltaX) over the Piano roll: the engine should be given it and the view moves; the page sends no horizontal wheel (keymap and pointer.ts read deltaY only) */
-export async function wheelHorizontal({ guest, page }) {
-  const pr = await pianoRollCentre(guest);
-  if (!pr) return fail(guest, ['no Piano roll window (F7)']);
-  const before = await snap(guest, pr.rect);
-  const mark = await markSeq(page);
-  await wheelAt(guest, pr.x, pr.y, 2, -120, 0);
-  await settle(page, 8000);
-  await sleep(1000);
-  const after = await snap(guest, pr.rect);
-  const recs = await recordsSince(page, mark);
-  const wheels = recs.filter((r) => r.desc.startsWith('wheel ')).length;
-  return { ok: wheels >= 2 && before.hash !== after.hash, engineState: await stateOf(guest), notes: [`horizontal wheel (deltaX -120) x2 over the Piano roll: wheel records ${wheels}; the picture ${before.hash === after.hash ? 'unchanged' : 'changed'}`] };
-}
-
 /** the pointer over the File drop-down's items: the moves reach the engine and the drop-down's picture changes (the highlight follows the pointer) */
 export async function hoverMenu({ guest, page }) {
   const base = lidsOf(await windowTable(guest));

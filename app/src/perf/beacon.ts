@@ -101,7 +101,7 @@ export interface BeaconPayload {
   display: DisplaySnapshot | null;
   /** decision 0192: the engine's rate against the screen's rAF rate; null when the display meter was not running */
   hz: HzInfo | null;
-  /** decision 0212 (additive, still version 3): which display the page asked for and what the engine uses (fit / fit-device / fixed / legacy, the guest's screen, the DPI told, the room, the device pixel ratio); null when the page has not decided yet */
+  /** decision 0212 (additive, still version 3): which display the page asked for and what the engine uses (fit, the guest's screen, the DPI told, the room, the device pixel ratio); null when the page has not decided yet */
   guestScreen: GuestScreenInfo | null;
   /** decision 0216: what the page counted about its file manager and the engine's file dialogs (counts and failure codes only, no names); absent until Files was used. Still beacon version 3: optional block, like engine.exit.message */
   files?: FilesUsage;

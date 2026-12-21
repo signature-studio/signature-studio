@@ -1,7 +1,7 @@
 id	kind	name	expected	how
 audio/output/worklet-loaded	output	出力のワークレット(ss-out)が読み込まれる	nodeReady が trueで、error が無い	detail().nodeReady, error
 audio/output/context-running	output	最初の操作の後、AudioContext が動く	ctxState が running、status が running	detail().ctxState, status
-audio/output/sample-rate	output	出力の標本レートが設定の値と一致する	context と ring の rate が設定の値と同じ	audio.opts.sampleRate, ctx.sampleRate, counters().rate
+audio/output/sample-rate	output	出力の標本レートが実機の AudioContext とゲストのリングで一致する	有効な ctx.sampleRate に対し、ゲストが書き込んだ出力リング W.RATE と入力リング IN_W.RATE が一致し、出力が稼働してフレームを公開している	ctx.sampleRate, counters().rate/state/publishes/publishedFrames, inHeader[IN_W.RATE]
 audio/output/device-playing	output	再生の操作で、出力の装置が playing になる	トランスポートが動き、deviceState が playing	detail().deviceState と時刻表示の画素
 audio/output/keeps-after-stop	output	停止の後も出力はクォンタムを取り続け、トランスポートは止まる	停止の後もクォンタムが増え、欠けが 0、トランスポートの表示は動かない	quanta の差・underrunQuanta の差・時刻表示の画素
 audio/output/quanta-while-open	output	出力を開いている間、クォンタムを取り続ける	クォンタム(開いている + 再生中の合計)が増える	detail().quantaWhileOpen + quantaWhilePlaying
@@ -12,7 +12,7 @@ audio/output/resume-after-stop	output	停止の後の開始で、また音が出
 audio/transport/play	transport	Space で再生が始まる	再生のクォンタム(playing)が増える	quantaWhilePlaying の差
 audio/transport/stop	transport	Space で停止し、再生のクォンタムが止まる	停止の後の playing の差が 0	quantaWhilePlaying の差
 audio/transport/pause-resume	transport	停止して、もう一度開始すると再開する	停止中は playing が増えず、再開後は増える	quantaWhilePlaying の差
-audio/transport/record-toggle	transport	録音ボタンで録音の待機が切り替わる	録音ボタンの画素が一度目の操作で変わる(二度目で戻らない: マーク new)	pixelHashRegion(録音のボタン)
+audio/transport/record-toggle	transport	録音ボタンで録音の待機が切り替わる	初回録音方式ダイアログ応答を含め、一度目のクリックで録音ボタンの画素が変化し(>1 RGB 差)、二度目で初期状態の ±1 RGB 以内に戻る	regionHash と maxRgbDelta(録音ボタン)・初回録音ダイアログ閉鎖確認
 audio/transport/record-play	transport	録音を待機にして Space を押すと再生が始まる	再生のクォンタムが増える	quantaWhilePlaying の差
 audio/transport/count-in-toggle	transport	カウントインのボタンで状態が変わる	ボタンの画素が変わり、二回目で戻る	pixelHashRegion(カウントインのボタン)
 audio/transport/count-in-clicks	transport	カウントイン(録音の前の拍)が音になる	録音待機で Space の後、4 秒以内に非無音になる	nonSilentQuanta の増え

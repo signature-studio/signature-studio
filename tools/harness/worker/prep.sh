@@ -39,6 +39,14 @@ issue_state=$(jq -r '(.state // "") | ascii_downcase' "$RUNNER_TEMP/issue.json")
 if [ "$issue_state" != "open" ]; then
   abort_prep "prep: issue #$ISSUE is ${issue_state:-unknown} (not open); failing fast before setup"
 fi
+
+mq_json=$(node "$script_dir/mq-guard.mjs" "$GH_REPO" "$ISSUE" || printf '{"queued":false}')
+if jq -e '.queued == true and (.pr | type) == "number" and .pr > 0' <<<"$mq_json" >/dev/null 2>&1; then
+  mq_pr=$(jq -r '.pr | tostring' <<<"$mq_json")
+  mq_state=$(jq -r '.mqState // "UNKNOWN"' <<<"$mq_json")
+  mq_pos=$(jq -r 'if .position == null then "?" else (.position | tostring) end' <<<"$mq_json")
+  abort_prep "prep: PR #${mq_pr} on agent/issue-${ISSUE} is already queued in Merge Queue (state=${mq_state}, position=${mq_pos}); failing fast before setup"
+fi
 jq -r '.body // ""' "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/task.md"
 
 node "$script_dir/route.mjs" "$RUNNER_TEMP/issue.json" --github-output >/dev/null || \

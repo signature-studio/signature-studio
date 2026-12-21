@@ -5,8 +5,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { sleep } from './flow.mjs';
-import { pixelHashRegion, openMenu, windowTable, picture } from './common.mjs';
+import { closeNew, newWindows, openLids, openMenu, picture, pixelHashRegion, POPUP, waitGone, waitTable, windowTable } from './common.mjs';
 import { absoluteRect, subtree } from './dump.mjs';
+import { clipRect, regionHash } from './picture.mjs';
 import { armExpression, takeExpression, pcmReport } from '../../p3-audio-probe/waveform.mjs';
 
 export const PLACE = {
@@ -105,6 +106,134 @@ export const clickAt = (guest, p) => guest.click(p.x, p.y);
 export const NEUTRAL = { x: 1900, y: 2100 };
 export async function rest(guest) { await guest.move(await guest.pointAt(NEUTRAL.x, NEUTRAL.y)); await sleep(200); }
 
+/** the maximum per-channel 8-bit RGB delta between two pictures of the same size over `rect` */
+export function maxRgbDelta(a, b, rect) {
+  if (a.w !== b.w || a.h !== b.h) throw new Error('incomparable picture frames');
+  const bounds = clipRect(a, rect);
+  if (!bounds) throw new Error('rectangle outside picture bounds');
+  const [x0, y0, x1, y1] = bounds;
+  let delta = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const i = y * a.stride + 4 * x;
+      const j = y * b.stride + 4 * x;
+      for (let c = 0; c < 3; c++) {
+        const d = Math.abs(a.bytes[i + c] - b.bytes[j + c]);
+        if (d > delta) delta = d;
+      }
+    }
+  }
+  return delta;
+}
+
+/**
+ * Returns true when a top-level window opened by clicking PLACE.record is FL Studio's native
+ * recording prompt ("What would you like to record?"), verified by explicit recording-prompt
+ * caption or exact prompt title (never by an unverified popup class or generic dialog checkbox).
+ */
+export function isRecordPromptWindow(dlg, kids = []) {
+  if (!dlg || typeof dlg !== 'object') return false;
+  if (/what would you like to record/i.test(String(dlg.title ?? ''))) return true;
+  return kids.some((c) => c.vis && /what would you like to record|notes\s+and\s+automation/i.test(String(c.text ?? '')));
+}
+
+/**
+ * Selects how to answer FL Studio's native first-click "What would you like to record?" prompt
+ * without baking default registry overrides (RMC\PopupRec). Prefers the explicit "Notes and automation"
+ * caption (option 3) so recording arms cleanly without launching Edison or requiring microphone input,
+ * and falls back only to the 3rd structured leaf option row inside a caption/title-verified prompt.
+ * Returns null (fail-closed) when neither a verified caption nor structured option rows are present.
+ */
+export function pickRecordDialogTarget(dlg, kids = []) {
+  if (!isRecordPromptWindow(dlg, kids)) return null;
+  const visible = kids.filter((c) => c.vis && Array.isArray(c.rect) && c.rect[2] > 0 && c.rect[3] > 0);
+  const byNotes = visible.find((c) => /notes\s+and\s+automation/i.test(c.text));
+  if (byNotes) {
+    return { kind: 'click', x: byNotes.rect[0] + byNotes.rect[2] / 2, y: byNotes.rect[1] + byNotes.rect[3] / 2, by: 'caption:Notes and automation' };
+  }
+  const candidateRows = visible.filter(
+    (c) => c.cls !== 'TNewCaption'
+      && !/what would you like to record|don'?t\s+ask|nothing|cancel/i.test(c.text)
+      && c.rect[3] >= 16
+      && c.rect[3] <= dlg.h * 0.35
+      && c.rect[2] >= dlg.w * 0.4,
+  );
+  const parentIds = new Set(visible.map((c) => c.parent));
+  const optionRows = candidateRows
+    .filter((c) => !parentIds.has(c.lid))
+    .sort((a, b) => a.rect[1] - b.rect[1]);
+  if (optionRows.length >= 4) {
+    const r = optionRows[2].rect;
+    return { kind: 'click', x: r[0] + r[2] / 2, y: r[1] + r[3] / 2, by: 'child-row-3' };
+  }
+  return null;
+}
+
+/** clicks the transport Record button and answers FL Studio's native first-click recording prompt if it opens */
+export async function clickRecord(guest) {
+  const base = await openLids(guest);
+  await clickAt(guest, PLACE.record);
+  await rest(guest);
+  const prompted = await waitTable(guest, async (t) => {
+    const fresh = t.top.filter((w) => !base.has(w.lid));
+    return fresh.length > 0 ? { table: t, fresh } : null;
+  }, 1200);
+  if (!prompted) {
+    const stray = await newWindows(guest, base);
+    if (stray.others.length === 0 && stray.pops.length === 0) {
+      return { dialogShown: false, dialogClosed: true, dialogCls: null, dialogTitle: null, answeredBy: null };
+    }
+    const first = stray.others[0] ?? stray.pops[0];
+    await closeNew(guest, base);
+    await rest(guest);
+    await sleep(500);
+    return { dialogShown: true, dialogClosed: false, dialogCls: first.cls, dialogTitle: first.title, answeredBy: 'late-unanswered-dialog' };
+  }
+  const others = prompted.fresh.filter((w) => w.cls !== POPUP);
+  const pops = prompted.fresh.filter((w) => w.cls === POPUP).sort((a, b) => a.lid - b.lid);
+  const candidates = [...others, ...pops];
+  let dlg = null;
+  let target = null;
+  for (const w of candidates) {
+    const kids = childrenReport(prompted.table, w.lid);
+    const t = pickRecordDialogTarget(w, kids);
+    if (t) {
+      dlg = w;
+      target = t;
+      break;
+    }
+  }
+  if (!dlg || !target) {
+    const first = candidates[0];
+    await closeNew(guest, base);
+    await rest(guest);
+    await sleep(500);
+    return { dialogShown: true, dialogClosed: false, dialogCls: first.cls, dialogTitle: first.title, answeredBy: 'unrecognized-dialog' };
+  }
+  await guest.click(target.x, target.y);
+  const gone = await waitGone(guest, [dlg.lid], 3000);
+  const after = await newWindows(guest, base);
+  const clean = gone && after.others.length === 0 && after.pops.length === 0;
+  if (!clean) await closeNew(guest, base);
+  await rest(guest);
+  await sleep(500);
+  return { dialogShown: true, dialogClosed: clean, dialogCls: dlg.cls, dialogTitle: dlg.title, answeredBy: target.by };
+}
+
+/** evaluates record-button toggle: requires a real pixel change (> 1 RGB level), restoration within 1 LSB, and clean dialog closure */
+export function evaluateRecordToggle(before, toggled, after, rect, dialog = { dialogShown: false, dialogClosed: true }) {
+  const hashChanged = regionHash(before, rect) !== regionHash(toggled, rect);
+  const exactRestored = regionHash(before, rect) === regionHash(after, rect);
+  const toggleDelta = maxRgbDelta(before, toggled, rect);
+  const restoreDelta = maxRgbDelta(before, after, rect);
+  // CI run 50358647310 measured toggleDelta=201 and restoreDelta=1 (zz-record-button-toggle) / 0 (wide):
+  // require > 1 RGB level to count as toggled and <= 1 RGB level to count as restored (tighter than prior ok: c.changed).
+  const changed = hashChanged && toggleDelta > 1;
+  const restored = restoreDelta <= 1;
+  const dialogOk = !dialog.dialogShown || dialog.dialogClosed === true;
+  return { ok: changed && restored && dialogOk, changed, restored, exactRestored, toggleDelta, restoreDelta, dialogOk };
+}
+
 /** the picture region of a place changes after the click (its hash), then the click is undone (the control is back as it was); the pointer rests away from the control at each read */
 export async function clickChangesPicture(guest, p, r = 14) {
   await rest(guest);
@@ -162,16 +291,40 @@ export async function windowWithMouse(guest, ms, hz) {
   return { ...diff(a, b), mouse: m };
 }
 
+/** reads the active AudioContext sample rate from the page; throws if no valid rate is active */
+export async function activeSampleRate(guest) {
+  const rate = await guest.ev('(() => { const a = window.__app.audio; const r = a && a.ctx ? a.ctx.sampleRate : null; return typeof r === "number" && Number.isFinite(r) && r > 0 ? r : null; })()');
+  if (rate === null) throw new Error('the page has no active AudioContext sampleRate');
+  return rate;
+}
+
+/** number of frames spanning `sec` seconds at `rate` Hz */
+export function framesForSeconds(rate, sec) {
+  if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) throw new Error(`invalid sample rate: ${rate}`);
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec <= 0) throw new Error(`invalid duration: ${sec}`);
+  return Math.floor(rate * sec);
+}
+
+/** 100 ms onset debounce window in frames at `rate` Hz (4410 at 44.1 kHz, 4800 at 48 kHz) */
+export function onsetDebounceFrames(rate) {
+  if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) throw new Error(`invalid sample rate: ${rate}`);
+  return Math.max(1, Math.round(rate * 0.1));
+}
+
 // the in-page reads of a capture: the level (peak and rms of both channels), the onsets (the mono envelope crosses 0.3 of the capture's peak, at least 100 ms after the last onset), the frames and the NaN count
-const takeLevelExpression = (index) => `(() => { const a = window.__app.audio; if (!a || a.captures.length <= ${index}) return null; const c = a.captures.splice(${index}, 1)[0]; const f = c.frames; const n = f.length / 2; const env = new Float32Array(n); let pk = 0, ss = 0, cnt = 0, nan = 0; for (let i = 0; i < n; i++) { const l = f[2 * i], r = f[2 * i + 1]; if (!Number.isFinite(l) || !Number.isFinite(r)) { nan++; env[i] = 0; continue; } const al = Math.abs(l), ar = Math.abs(r); if (al > pk) pk = al; if (ar > pk) pk = ar; ss += l * l + r * r; cnt += 2; env[i] = Math.max(al, ar); } let onsets = 0, last = -1e9; const th = 0.3 * pk; for (let i = 1; i < n; i++) { if (env[i] > th && env[i - 1] <= th && i - last >= 4410) { onsets++; last = i; } } return { valid: c.valid, frames: n, validFrames: c.validFrames, peak: pk, rms: cnt ? Math.sqrt(ss / cnt) : 0, nan, onsets }; })()`;
+export const takeLevelExpression = (index, rate) => {
+  const debounce = onsetDebounceFrames(rate);
+  return `(() => { const a = window.__app.audio; if (!a || a.captures.length <= ${index}) return null; const c = a.captures.splice(${index}, 1)[0]; const f = c.frames; const n = f.length / 2; const env = new Float32Array(n); let pk = 0, ss = 0, cnt = 0, nan = 0; for (let i = 0; i < n; i++) { const l = f[2 * i], r = f[2 * i + 1]; if (!Number.isFinite(l) || !Number.isFinite(r)) { nan++; env[i] = 0; continue; } const al = Math.abs(l), ar = Math.abs(r); if (al > pk) pk = al; if (ar > pk) pk = ar; ss += l * l + r * r; cnt += 2; env[i] = Math.max(al, ar); } let onsets = 0, last = -1e9; const th = 0.3 * pk; for (let i = 1; i < n; i++) { if (env[i] > th && env[i - 1] <= th && i - last >= ${debounce}) { onsets++; last = i; } } return { valid: c.valid, frames: n, validFrames: c.validFrames, peak: pk, rms: cnt ? Math.sqrt(ss / cnt) : 0, nan, onsets }; })()`;
+};
 
 /** a capture of `sec` seconds of the output (armed now; it starts at the first sound): { valid, frames, peak, rms, nan, onsets }, or null when it did not complete in time */
 export async function captureLevel(guest, sec) {
-  const frames = Math.floor(44100 * sec);
+  const rate = await activeSampleRate(guest);
+  const frames = framesForSeconds(rate, sec);
   const index = await guest.ev(`(() => { const a = window.__app.audio; const i = a.captures.length; a.armCapture(${frames}, true); return i; })()`);
   const t0 = Date.now();
   while (Date.now() - t0 < sec * 1000 + 12000) {
-    const r = await guest.ev(takeLevelExpression(index)).catch(() => null);
+    const r = await guest.ev(takeLevelExpression(index, rate)).catch(() => null);
     if (r !== null) return r;
     await sleep(250);
   }
@@ -242,7 +395,8 @@ export async function kickSteps(guest) {
 /** the output's left and right levels over `sec` seconds (the rms of each channel; the capture of the output as armCapture gives it) */
 const takeStereoExpression = (index) => `(() => { const a = window.__app.audio; if (!a || a.captures.length <= ${index}) return null; const c = a.captures.splice(${index}, 1)[0]; const f = c.frames; const n = f.length / 2; let sl = 0, sr = 0, nan = 0; for (let i = 0; i < n; i++) { const l = f[2 * i], r = f[2 * i + 1]; if (!Number.isFinite(l) || !Number.isFinite(r)) { nan++; continue; } sl += l * l; sr += r * r; } return { valid: c.valid, frames: n, nan, rmsL: Math.sqrt(sl / n), rmsR: Math.sqrt(sr / n) }; })()`;
 export async function captureStereo(guest, sec = 2) {
-  const frames = Math.floor(44100 * sec);
+  const rate = await activeSampleRate(guest);
+  const frames = framesForSeconds(rate, sec);
   const index = await guest.ev(`(() => { const a = window.__app.audio; const i = a.captures.length; a.armCapture(${frames}, true); return i; })()`);
   const t0 = Date.now();
   while (Date.now() - t0 < sec * 1000 + 12000) {
@@ -256,15 +410,19 @@ export async function captureStereo(guest, sec = 2) {
 export const balanceOf = (c) => (c && c.rmsL + c.rmsR > 0 ? (c.rmsL - c.rmsR) / (c.rmsL + c.rmsR) : null);
 
 // the clicks of a capture: each onset (the mono envelope crosses 0.3 of the capture's peak, at least 100 ms after the last onset) with its time (s) and its peak (the envelope's maximum in the next 100 ms)
-const takeClicksExpression = (index) => `(() => { const a = window.__app.audio; if (!a || a.captures.length <= ${index}) return null; const c = a.captures.splice(${index}, 1)[0]; const f = c.frames; const n = f.length / 2; const env = new Float32Array(n); let pk = 0; for (let i = 0; i < n; i++) { const e = Math.max(Math.abs(f[2 * i]), Math.abs(f[2 * i + 1])); env[i] = e; if (e > pk) pk = e; } const th = 0.3 * pk; const out = []; let last = -1e9; for (let i = 1; i < n; i++) { if (env[i] > th && env[i - 1] <= th && i - last >= 4410) { let m = 0; for (let j = i; j < Math.min(n, i + 4410); j++) if (env[j] > m) m = env[j]; out.push({ t: i / 44100, peak: m }); last = i; } } return { valid: c.valid, clicks: out }; })()`;
+export const takeClicksExpression = (index, rate) => {
+  const debounce = onsetDebounceFrames(rate);
+  return `(() => { const a = window.__app.audio; if (!a || a.captures.length <= ${index}) return null; const c = a.captures.splice(${index}, 1)[0]; const f = c.frames; const n = f.length / 2; const env = new Float32Array(n); let pk = 0; for (let i = 0; i < n; i++) { const e = Math.max(Math.abs(f[2 * i]), Math.abs(f[2 * i + 1])); env[i] = e; if (e > pk) pk = e; } const th = 0.3 * pk; const out = []; let last = -1e9; for (let i = 1; i < n; i++) { if (env[i] > th && env[i - 1] <= th && i - last >= ${debounce}) { let m = 0; for (let j = i; j < Math.min(n, i + ${debounce}); j++) if (env[j] > m) m = env[j]; out.push({ t: i / ${rate}, peak: m }); last = i; } } return { valid: c.valid, clicks: out }; })()`;
+};
 
 /** the clicks of the output over `sec` seconds (armed now, as captureLevel): { valid, clicks: [{ t, peak }] }, or null when it did not complete in time */
 export async function clickPeaks(guest, sec) {
-  const frames = Math.floor(44100 * sec);
+  const rate = await activeSampleRate(guest);
+  const frames = framesForSeconds(rate, sec);
   const index = await guest.ev(`(() => { const a = window.__app.audio; const i = a.captures.length; a.armCapture(${frames}, true); return i; })()`);
   const t0 = Date.now();
   while (Date.now() - t0 < sec * 1000 + 12000) {
-    const r = await guest.ev(takeClicksExpression(index)).catch(() => null);
+    const r = await guest.ev(takeClicksExpression(index, rate)).catch(() => null);
     if (r !== null) return r;
     await sleep(250);
   }
@@ -446,6 +604,64 @@ const FILL_MIN = 128;
 const SILENT_MAX = 2;   // non-silent quanta a silent window may still show (a click that is still ringing at its start)
 const SOUND_MIN = 20;   // non-silent quanta in a window that counts as sound
 
+/** Mirrors IN_W.RATE in app/src/audio/ring-layout.ts (verified in tools/e2e/test/audio-helpers.test.mjs). */
+export const IN_W_RATE = 3;
+
+const SAMPLE_RATE_READ_EXPR = `(() => {
+  const a = window.__app.audio;
+  if (!a) return null;
+  const c = a.counters();
+  const d = a.detail();
+  const inRate = a.inHeader ? Atomics.load(a.inHeader, ${IN_W_RATE}) : null;
+  return {
+    context: a.ctx ? a.ctx.sampleRate : null,
+    ring: c ? c.rate : null,
+    inRing: inRate,
+    deviceState: d ? d.deviceState : null,
+    ringState: c ? c.state : null,
+    publishes: c ? c.publishes : null,
+    publishedFrames: c ? (c.publishedFrames >>> 0) : null,
+  };
+})()`;
+
+/**
+ * Verifies that the browser AudioContext has a valid sample rate, the guest opened and published
+ * to the output ring at that exact rate (guest-written W.RATE via ss_js_state, ringState >= 1,
+ * publishes > 0, publishedFrames > 0), and the page-configured input ring header word IN_W.RATE
+ * (in inSab passed via initMessage()) agrees with the active context rate.
+ */
+export function evaluateSampleRate(r) {
+  if (!r || typeof r !== 'object') {
+    return {
+      ok: false,
+      results: { contextRate: null, ringRate: null, inputRingRate: null, deviceState: null, ringState: null, publishes: null, publishedFrames: null },
+      notes: ['the page has no audio output'],
+    };
+  }
+  const validRate = typeof r.context === 'number' && Number.isFinite(r.context) && r.context >= 8000 && r.context <= 384000;
+  const ringMatches = r.ring === r.context;
+  const inputMatches = r.inRing === r.context;
+  const guestActive = typeof r.ringState === 'number' && r.ringState >= 1
+    && typeof r.publishes === 'number' && r.publishes > 0
+    && typeof r.publishedFrames === 'number' && r.publishedFrames > 0;
+  const ok = validRate && ringMatches && inputMatches && guestActive;
+  return {
+    ok,
+    results: {
+      contextRate: r.context,
+      ringRate: r.ring,
+      inputRingRate: r.inRing,
+      deviceState: r.deviceState,
+      ringState: r.ringState,
+      publishes: r.publishes,
+      publishedFrames: r.publishedFrames,
+    },
+    notes: [
+      `context ${r.context}, ring ${r.ring}, inRing ${r.inRing ?? 'missing'}, device ${r.deviceState ?? 'unknown'} (state ${r.ringState}, publishes ${r.publishes}, publishedFrames ${r.publishedFrames})`,
+    ],
+  };
+}
+
 /** the checks of the audio scenarios: each takes the guest and its parameters, and returns { ok, notes, results } */
 export const CHECKS = {
   async 'worklet-loaded'(guest) {
@@ -459,9 +675,12 @@ export const CHECKS = {
   },
 
   async 'sample-rate'(guest) {
-    const r = await guest.ev('(() => { const a = window.__app.audio; return { configured: a.opts.sampleRate, ring: a.counters().rate, context: a.ctx ? a.ctx.sampleRate : null }; })()');
-    const ok = r.context === r.configured && r.ring === r.configured;
-    return { ok, results: { configuredRate: r.configured, contextRate: r.context, ringRate: r.ring }, notes: [`configured ${r.configured}, context ${r.context}, ring ${r.ring}`] };
+    let reading = null;
+    await waitUntil(async () => {
+      reading = await guest.ev(SAMPLE_RATE_READ_EXPR);
+      return Boolean(reading && reading.context > 0 && reading.ringState >= 1 && reading.publishes > 0 && reading.publishedFrames > 0);
+    }, 5000, 200);
+    return evaluateSampleRate(reading);
   },
 
   async 'device-playing'(guest, { cycles = 1 } = {}) {
@@ -622,18 +841,43 @@ export const CHECKS = {
   },
 
   async 'record-toggle'(guest, { r = 14 } = {}) {
-    const c = await clickChangesPicture(guest, PLACE.record, r);
-    return { ok: c.changed, results: { changed: c.changed, restored: c.restored }, notes: [`record button picture changed on the click ${c.changed}, restored by the second ${c.restored}`] };
+    const rect = boxAt(PLACE.record, r);
+    await rest(guest);
+    const before = await picture(guest);
+    const first = await clickRecord(guest);
+    const toggled = await picture(guest);
+    const second = await clickRecord(guest);
+    const after = await picture(guest);
+    const ev = evaluateRecordToggle(before, toggled, after, rect, first);
+    const ok = ev.ok && (!second.dialogShown || second.dialogClosed === true);
+    return {
+      ok,
+      results: {
+        changed: ev.changed,
+        restored: ev.restored,
+        exactRestored: ev.exactRestored,
+        toggleDelta: ev.toggleDelta,
+        restoreDelta: ev.restoreDelta,
+        dialogShown: first.dialogShown,
+        dialogClosed: first.dialogClosed,
+        dialogCls: first.dialogCls,
+        dialogTitle: first.dialogTitle,
+        answeredBy: first.answeredBy,
+        secondDialogShown: second.dialogShown,
+        secondDialogClosed: second.dialogClosed,
+      },
+      notes: [
+        `record button picture changed on the click ${ev.changed}, restored by the second ${ev.restored} (max RGB deltas: ${ev.toggleDelta}, ${ev.restoreDelta}${first.dialogShown ? `; prompt ${first.dialogCls} closed ${first.dialogClosed} via ${first.answeredBy}` : ''})`,
+      ],
+    };
   },
 
   async 'record-play'(guest) {
-    await clickAt(guest, PLACE.record);
-    await rest(guest);
+    await clickRecord(guest);
     await playStart(guest, 0);
     const running = await isPlaying(guest);
     await playStop(guest);
-    await clickAt(guest, PLACE.record);
-    await rest(guest);
+    await clickRecord(guest);
     return { ok: running, results: { transport: running }, notes: [`record armed, Space: transport ${running}`] };
   },
 
@@ -646,14 +890,12 @@ export const CHECKS = {
     await soundOn(guest);
     await playStop(guest);
     await clickAt(guest, PLACE.countIn);
-    await clickAt(guest, PLACE.record);
-    await rest(guest);
-    await sleep(500);
+    await clickRecord(guest);
     const a = await snap(guest);
     await space(guest);
     const rose = await waitUntil(async () => (await snap(guest)).n - a.n > SOUND_MIN, 4000, 200);
     await playStop(guest);
-    await clickAt(guest, PLACE.record);
+    await clickRecord(guest);
     await clickAt(guest, PLACE.countIn);
     await rest(guest);
     return { ok: rose, results: { soundDuringCountIn: rose }, notes: [`count-in on, record armed, Space: sound ${rose ? 'within 4 s' : 'not within 4 s'}`] };

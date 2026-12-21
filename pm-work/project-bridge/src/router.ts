@@ -13,6 +13,7 @@ import {
   fetchCommitCheckRuns,
   fetchOpenBlockedBy,
   fetchPullReviews,
+  fetchQueuedAgentPr,
   ghRest,
   hasCodeQlCheckAnnotations,
   hasOcPmApproval,
@@ -72,6 +73,16 @@ const executeWithOutbox = async (
             })
             .catch(() => {});
         }
+      },
+      onQueuedPrDetected: async (issueNumber, queued) => {
+        const eqRes = await applyDoEvent(doStub, issueNumber, {
+          type: "pr.enqueued",
+          prNumber: queued.prNumber,
+          headSha: queued.headSha,
+        });
+        await executeWithOutbox(doStub, getToken, env, eqRes).catch((err) => {
+          console.error(`queued-pr status sync #${issueNumber} failed; left in outbox:`, err);
+        });
       },
     });
     // Always ack unconditionally on full success so a dropped progress RPC never leaves a stale outbox row.
@@ -665,6 +676,22 @@ app.post("/webhook", async (c) => {
     }
     issueEvent = { ...issueEvent, issueOpen };
   }
+  if (issueEvent.type === "worker.failed" && issueEvent.stage === "open-pr") {
+    try {
+      const queued = await fetchQueuedAgentPr(await getToken(), normalized.issueNumber);
+      if (queued) {
+        issueEvent = {
+          ...issueEvent,
+          queuedPr: { prNumber: queued.prNumber, headSha: queued.headSha },
+        };
+      }
+    } catch (err) {
+      console.error(
+        `fetchQueuedAgentPr(#${normalized.issueNumber}) failed on worker.failed(open-pr); proceeding:`,
+        err,
+      );
+    }
+  }
   if (issueEvent.type === "issue.closed") {
     issueEvent = await enrichIssueClosedEvent(doStub, getToken, normalized.issueNumber, issueEvent);
   }
@@ -739,13 +766,30 @@ app.post("/internal/report", async (c) => {
   if (!parsed) {
     return c.json({ ok: false, error: "invalid report payload" }, 400);
   }
-  const result = await applyDoEvent(
-    doStub,
-    parsed.issueNumber,
-    parsed.event,
-    parsed.idempotencyKey,
-  );
-  await executeWithOutbox(doStub, () => mintInstallationToken(c.env), c.env, result);
+  let cachedToken: string | null = null;
+  const getToken = async (): Promise<string> => {
+    cachedToken ??= await mintInstallationToken(c.env);
+    return cachedToken;
+  };
+  let reportEvent = parsed.event;
+  if (reportEvent.type === "worker.failed" && reportEvent.stage === "open-pr") {
+    try {
+      const queued = await fetchQueuedAgentPr(await getToken(), parsed.issueNumber);
+      if (queued) {
+        reportEvent = {
+          ...reportEvent,
+          queuedPr: { prNumber: queued.prNumber, headSha: queued.headSha },
+        };
+      }
+    } catch (err) {
+      console.error(
+        `fetchQueuedAgentPr(#${parsed.issueNumber}) failed on /internal/report worker.failed(open-pr); proceeding:`,
+        err,
+      );
+    }
+  }
+  const result = await applyDoEvent(doStub, parsed.issueNumber, reportEvent, parsed.idempotencyKey);
+  await executeWithOutbox(doStub, getToken, c.env, result);
   return c.json({
     ok: true,
     duplicate: result.duplicate,

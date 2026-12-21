@@ -6,7 +6,7 @@ export default defineScenario({
   id: 'plugins/position-generators-3x-osc-3x-osc-x64',
   covers: ['plugins/window/generators-3x-osc-3x-osc-x64'],
   displays: ['4k-dpr1', '4k-random'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     const ins = await insertFromDatabase(guest, "3x Osc");
     if (!ins.ok) return { ok: false, engineState: (await guest.state())?.state ?? null, notes: ins.notes, results: ins.results };

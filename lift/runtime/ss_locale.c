@@ -802,6 +802,13 @@ void ss_imp_MultiByteToWideChar(void)
     R[0] = (uint64_t)count;
 }
 
+int64_t ss_acp_to_wide(const uint8_t *src, size_t n, uint16_t *dst)
+{
+    uint32_t cp = ss_emulated_locale.acp;
+
+    return ss_mb_to_wide("MultiByteToWideChar", src, n, dst, cp == SS_CP_UTF8, cp == SS_CP_1252, 1);
+}
+
 static int64_t ss_wide_to_mb(const char *api, const uint16_t *src, size_t n, uint8_t *dst, int utf8, int err_invalid, uint8_t defb, int *used)
 {
     size_t i = 0;

@@ -21,6 +21,7 @@
  *     indices can reach), and the destination rows do not touch the frame;
  *   - 1 <= W, H < 2^20; rows < 2^16 (not the y1 < y0 path); each row at most 2^16 pixels; |pitch| * (H+1) < 2^31 (so the 32-bit product of the guest does not wrap).
  * Anything else: the lifted body runs. */
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,7 @@
 #endif
 
 #include "ss_hle.h"
+#include "ss_callback.h"
 #include "ss_realmod.h"
 #include "ss_runtime.h"
 #include "ss_sse.h"
@@ -385,6 +387,76 @@ int ss_hle_trace_plugin_database(void) {
     uint64_t database = settings ? ss_ld(settings + 0x110u, 8) : 0;
     if (database) ss_vfs_note_plugin_database(database);
     /* Only the log is affected; the lifted handler still opens the Browser. */
+    return 0;
+}
+
+/* The caption strings of ss_hle_cpu_load_caption: a Delphi UnicodeString header (codepage, element size, refcount -1, length) and the text,
+ * one for each percentage 0..100. They are static, so they outlive the call; the guest never frees them (refcount -1) and the gauge may keep the pointer. */
+typedef struct {
+    uint32_t padding;
+    uint16_t codepage, element_size;
+    int32_t refcount;
+    uint32_t length;
+    uint16_t text[5];
+} ss_hle_caption;
+static ss_hle_caption g_cpu_caption[101];
+
+/* f_11fb5c0 puts min(load, 1) * chartHeight into CPU Load History and advances
+ * its ring cursor before calling f_6a2180. The native caption update earlier
+ * in that routine is gated on a change in the gauge's quantized Position;
+ * in particular it never sets ValueText if Position stays at its initial 0.
+ * Read the sample just written and use the existing CPU gauge's ValueText
+ * setter, independent of Position. Do not change the history or its timing.
+ * This is a tap (ss_hle.h): it returns 0 and the lifted body runs after it. */
+int ss_hle_cpu_load_caption(void) {
+    const uint64_t history_slot = 0x193fbb0u, toolbar_slot = 0x16ba6d0u;
+    if (ss_ld(R[4], 8) != 0x11fb7b5u || ss_ld(0x15dff90u, 8) != history_slot ||
+        ss_ld(0x15e2eb8u, 8) != toolbar_slot || ss_ld(0x15e4528u, 8) != 0x193fb78u ||
+        ss_ld(0x15e1ed8u, 8) != 0x193fbb8u) return 0;
+
+    const uint64_t history = R[1];
+    const uint32_t count = (uint32_t)R[2], next = ld32(0x193fb78u);
+    if (history < 0x10008u || history != ss_ld(history_slot, 8) || !count || next >= count ||
+        !addr_ok(history, (uint64_t)count * 4) || ss_ld(history - 8, 8) != count) return 0;
+
+    const uint32_t last = next ? next - 1 : count - 1;
+    uint32_t sample_bits = ld32(history + (uint64_t)last * 4), height_bits = ld32(0x193fbb8u);
+    float sample, height;
+    memcpy(&sample, &sample_bits, sizeof sample);
+    memcpy(&height, &height_bits, sizeof height);
+    if (!(isfinite(height) && height > 0.0f && sample >= 0.0f && sample <= height)) return 0;
+
+    const uint64_t toolbar = ss_ld(toolbar_slot, 8);
+    if (toolbar < 0x10000u || !addr_ok(toolbar, 0x810) || ss_ld(toolbar, 8) != 0xdc66a8u) return 0;
+    const uint64_t gauge = ss_ld(toolbar + 0x808u, 8);
+    if (gauge < 0x10000u || !addr_ok(gauge, 0x3b8) || ss_ld(gauge, 8) != 0x7c6e60u) return 0;
+
+    const unsigned pct = (unsigned)((double)sample * 100.0 / height + 0.5);
+    if (pct > 100) return 0;
+    ss_hle_caption *caption = &g_cpu_caption[pct];
+    unsigned n = 0;
+    if (pct >= 100) caption->text[n++] = '1';
+    if (pct >= 10) caption->text[n++] = '0' + pct / 10 % 10;
+    caption->text[n++] = '0' + pct % 10;
+    caption->text[n++] = '%';
+    caption->text[n] = 0;
+    caption->codepage = 1200;
+    caption->element_size = 2;
+    caption->refcount = -1;
+    caption->length = n;
+
+    // Keep the inputs and flags as they were for the history function, which
+    // still runs normally after this tap. The setter performs its own no-op check.
+    uint64_t regs[16];
+    ss_eflags flags = FL;
+    unsigned char volatile_xmm[6 * 16];
+    void *xmm = ss_xmm_state_ptr();
+    memcpy(regs, R, sizeof regs);
+    if (xmm) memcpy(volatile_xmm, xmm, sizeof volatile_xmm);
+    ss_call_guest(0x7f31e0u, gauge, (uintptr_t)caption->text, 0, 0);
+    if (xmm) memcpy(xmm, volatile_xmm, sizeof volatile_xmm);
+    memcpy(R, regs, sizeof regs);
+    FL = flags;
     return 0;
 }
 

@@ -827,16 +827,112 @@ export async function pianoUndo(guest) {
   });
 }
 
-/** Redo is Edit > #1 (menus/item/edit-1): Ctrl+Y and Ctrl+Shift+Z did not redo a note on the Piano roll */
-async function editRedo(guest) {
-  await guest.focusDesktop();
-  await openMenu(guest, 'Edit');
-  await guest.key('ArrowDown', 'ArrowDown', 0x28);
-  await sleep(150);
-  await guest.key('Enter', 'Enter', 0x0d);
+/**
+ * Finds the vertical highlight band [firstRow, lastRow] (relative to popRect.y) painted inside a popup menu
+ * after pressing ArrowDown (scanlines where at least 25% of the popup width changed by > 4 RGB levels).
+ * When Row 0 (Undo) is enabled, ArrowDown #1 highlights Row 0 directly under the top border (firstRow < bandH * 0.7).
+ * When Row 0 is disabled and skipped, ArrowDown #1 lands on Row 1 (firstRow >= bandH * 0.7).
+ */
+export function menuHighlightBand(before, after, popRect) {
+  const c = clipRect(before, popRect);
+  if (c === null || before.w !== after.w || before.h !== after.h) return null;
+  const [x0, y0, x1, y1] = c;
+  const minChanged = Math.max(8, Math.floor((x1 - x0) * 0.25));
+  let firstRow = -1;
+  let lastRow = -1;
+  for (let y = y0; y < y1; y++) {
+    let diff = 0;
+    for (let x = x0; x < x1; x++) {
+      const i = y * before.stride + 4 * x;
+      const j = y * after.stride + 4 * x;
+      const d = Math.max(
+        Math.abs(before.bytes[i] - after.bytes[j]),
+        Math.abs(before.bytes[i + 1] - after.bytes[j + 1]),
+        Math.abs(before.bytes[i + 2] - after.bytes[j + 2]),
+      );
+      if (d > 4) diff++;
+    }
+    if (diff >= minChanged) {
+      const rel = y - y0;
+      if (firstRow < 0) firstRow = rel;
+      lastRow = rel;
+    }
+  }
+  if (firstRow < 0) return null;
+  const bandH = lastRow - firstRow + 1;
+  return { firstRow, lastRow, bandH, atTop: firstRow < bandH * 0.7 };
 }
 
-/** Ctrl+Z takes the added note back, Edit > #1 does it again: the grid is the picture with the note once more */
+/**
+ * Decides whether Edit > ArrowDown #1 landed on an enabled Undo item (requiring a second ArrowDown
+ * to select Redo) or already landed on Redo because Row 0 (Undo) was disabled and skipped.
+ * Fails closed if the menu highlight band could not be observed.
+ */
+export function needsSecondDownForRedo(band) {
+  if (!band || typeof band.atTop !== 'boolean') {
+    throw new Error('cannot determine Edit > Redo position without a menu highlight band');
+  }
+  return band.atTop;
+}
+
+async function editMenuPopup(guest, base) {
+  return waitTable(guest, async (t) => {
+    const pops = t.top.filter((w) => !base.has(w.lid) && w.cls === POPUP).sort((a, b) => a.lid - b.lid);
+    return pops.length ? pops[pops.length - 1] : null;
+  }, 2000);
+}
+
+/**
+ * Invokes Edit > Redo (Ctrl+Y and Ctrl+Shift+Z do not redo a note on the Piano roll).
+ * FL Studio's Edit drop-down (TQuickPopupMenuWindow) renders disabled items in place and ArrowDown skips them:
+ * on shared pages with prior undo history (e.g. after windows/piano-note-delete), ArrowDown #1 highlights Row 0
+ * ("Undo ...") so Redo is #2; on standalone pages with empty undo history, ArrowDown #1 skips disabled Row 0 and
+ * lands directly on Row 1 ("Redo ..."). Fails closed if the Edit drop-down or highlight cannot be read.
+ */
+export async function editRedo(guest) {
+  const base = await openLids(guest);
+  await guest.focusDesktop();
+  await openMenu(guest, 'Edit');
+  const pop = await editMenuPopup(guest, base);
+  if (!pop) throw new Error('the Edit drop-down (TQuickPopupMenuWindow) did not open');
+  await sleep(150);
+  const beforeDown = await picture(guest);
+  await guest.key('ArrowDown', 'ArrowDown', 0x28);
+  let band = null;
+  for (let i = 0; i < 5; i++) {
+    await sleep(150);
+    band = menuHighlightBand(beforeDown, await picture(guest), pop);
+    if (band !== null) break;
+  }
+  if (band === null) {
+    await guest.escape();
+    await waitGone(guest, [pop.lid], 3000);
+    throw new Error('the Edit drop-down highlight did not appear after ArrowDown');
+  }
+  const extraDown = needsSecondDownForRedo(band);
+  let secondBand = null;
+  if (extraDown) {
+    await guest.key('ArrowDown', 'ArrowDown', 0x28);
+    const maxRow1Start = band.lastRow + Math.ceil(band.bandH * 0.6);
+    for (let i = 0; i < 5; i++) {
+      await sleep(150);
+      const cur = menuHighlightBand(beforeDown, await picture(guest), pop);
+      if (cur !== null && cur.firstRow > band.firstRow) {
+        secondBand = cur;
+        break;
+      }
+    }
+    if (secondBand === null || secondBand.firstRow > maxRow1Start) {
+      await guest.escape();
+      await waitGone(guest, [pop.lid], 3000);
+      throw new Error(`Edit > Redo row did not highlight after second ArrowDown (row0=${band.firstRow}..${band.lastRow}, next=${secondBand ? `${secondBand.firstRow}..${secondBand.lastRow}` : 'none'})`);
+    }
+  }
+  await guest.key('Enter', 'Enter', 0x0d);
+  return { downs: extraDown ? 2 : 1, band, secondBand };
+}
+
+/** Ctrl+Z takes the added note back, Edit > Redo does it again: the grid is the picture with the note once more */
 export async function pianoRedo(guest) {
   return withRoll(guest, async (r) => {
     const g = noteGrid(r);
@@ -845,7 +941,7 @@ export async function pianoRedo(guest) {
     await guest.ctrl('KeyZ', 'z', 90);
     await sleep(800);
     const undone = await gridPicture(guest, r);
-    await editRedo(guest);
+    const redo = await editRedo(guest);
     await sleep(800);
     const redone = await gridPicture(guest, r);
     const n = changedCount(before, added, g);
@@ -853,7 +949,11 @@ export async function pianoRedo(guest) {
     const again = changedCount(undone, redone, g);
     const same = changedCount(added, redone, g);
     const ok = n >= NOTE_MIN_PX && back < NOTE_MIN_PX && again >= NOTE_MIN_PX && same < NOTE_MIN_PX;
-    return done(ok, { at: NOTE_AT.redo, added: n, back, again, same }, [`redo: note added ${n} px, undone left ${back} px, redone changed ${again} px, differs from the note's picture by ${same} px`]);
+    return done(
+      ok,
+      { at: NOTE_AT.redo, added: n, back, again, same, redoDowns: redo.downs },
+      [`redo: note added ${n} px, undone left ${back} px, redone changed ${again} px (Edit Down x${redo.downs}), differs from the note's picture by ${same} px`],
+    );
   });
 }
 

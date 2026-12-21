@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-directwave-directwave-x64',
   covers: ['plugins/generators/directwave-directwave-x64', 'plugins/window/generators-directwave-directwave-x64', 'plugins/param/generators-directwave-directwave-x64', 'plugins/audio/generators-directwave-directwave-x64', 'plugins/stop/generators-directwave-directwave-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "DirectWave", kind: 'generators' });
   },

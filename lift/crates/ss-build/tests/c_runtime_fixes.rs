@@ -2291,6 +2291,37 @@ fn winmm_midi_devices_open_send_and_close_with_handle_checks() {
     );
 }
 
+/// The ASIO harnesses link no volume: ss_vfs_put_file records what the seed puts on it (the stub's path, size and first bytes).
+const C_ASIO_VOLUME_STUB: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint16_t seeded_path[128];
+static size_t seeded_len;
+static uint64_t seeded_size;
+static uint8_t seeded_head[2];
+static int seeded_calls;
+
+int ss_vfs_put_file(const uint16_t *wpath, uint8_t *data, uint64_t size)
+{
+    size_t i = 0;
+    while (wpath[i] != 0 && i < 127) {
+        seeded_path[i] = wpath[i];
+        i++;
+    }
+    seeded_path[i] = 0;
+    seeded_len = i;
+    seeded_size = size;
+    seeded_head[0] = data[0];
+    seeded_head[1] = data[1];
+    seeded_calls++;
+    free(data);
+    return 0;
+}
+"#;
+
 const C_ASIO_CLOCK_HARNESS: &str = r#"
 #include "ss_input.c"
 #include "ss_asio.c"
@@ -2649,7 +2680,7 @@ fn vmem_arena_reserves_host_blocks_on_demand_and_releases_them() {
 
 #[test]
 fn asio_block_timestamps_match_parameter_input_clock() {
-    run_asio_c_harness("clock", C_ASIO_CLOCK_HARNESS);
+    run_asio_c_harness("clock", &format!("{C_ASIO_VOLUME_STUB}{C_ASIO_CLOCK_HARNESS}"));
 }
 
 const C_ASIO_INPUT_HARNESS: &str = r#"
@@ -2759,8 +2790,43 @@ int main(void)
 
 #[test]
 fn asio_input_stream_requests_the_microphone_and_delivers_captured_pcm() {
-    run_asio_c_harness("input", C_ASIO_INPUT_HARNESS);
+    run_asio_c_harness("input", &format!("{C_ASIO_VOLUME_STUB}{C_ASIO_INPUT_HARNESS}"));
 }
+
+/// Issue #2250 (review): the seed puts the driver's stub (a 64-byte file that starts with MZ) on the volume at SS_ASIO_DLL_PATH, the path the registry names.
+#[test]
+fn asio_seed_puts_the_driver_stub_on_the_volume_at_its_registered_path() {
+    run_asio_c_harness("seed", &format!("{C_ASIO_VOLUME_STUB}{C_ASIO_SEED_HARNESS}"));
+}
+
+const C_ASIO_SEED_HARNESS: &str = r#"
+#include "ss_asio.c"
+
+#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK(%s) failed\n", #cond); exit(1); } } while (0)
+
+uint64_t R[16];
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
+}
+
+int main(void)
+{
+    static const char path[] = SS_ASIO_DLL_PATH;
+    size_t i;
+
+    ss_asio_seed_environment();
+    CHECK(seeded_calls == 1);
+    CHECK(seeded_len == strlen(path));
+    for (i = 0; i < seeded_len; i++) CHECK(seeded_path[i] == (uint16_t)(unsigned char)path[i]);
+    CHECK(seeded_size == 64u);
+    CHECK(seeded_head[0] == 'M' && seeded_head[1] == 'Z');
+    ss_asio_seed_environment();
+    CHECK(seeded_calls == 1);
+    return 0;
+}
+"#;
 
 fn run_memdc_caps_suite(dpr: Option<&str>, want_dpi: &str) {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
@@ -2827,13 +2893,15 @@ fn memdc_get_device_caps_answers_dpi_and_bitmap_caps() {
     run_memdc_caps_suite(Some("20000"), "192");
 }
 
-/// The save and the replay of the user's files (ss_vfs.c kept_file, ss_vfs_restore_*). The path normalizer of ss-rt-rust
+/// The save of the user's files (ss_vfs.c kept_file). The path normalizer of ss-rt-rust
 /// (ss_rt_path_parse) and the wildcard matcher are reduced to what the absolute paths of this test need.
 const C_VFS_PERSIST_HARNESS: &str = r#"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "ss_runtime.h"
 #include "ss_env.h"
@@ -3155,15 +3223,6 @@ static void call_mkdir(const char *path)
     CHECK(R[0] == 1u);
 }
 
-static uint32_t call_attrs(const char *path)
-{
-    uint16_t w[260];
-    to_utf16(path, w, 260u);
-    R[1] = (uint64_t)(uintptr_t)w;
-    ss_imp_GetFileAttributesW();
-    return (uint32_t)R[0];
-}
-
 static int state_of(const char *path, uint64_t *size, unsigned *opens, const uint8_t **data)
 {
     uint16_t w[260];
@@ -3182,7 +3241,7 @@ static void fill_pcm(uint8_t *pcm, size_t n)
     }
 }
 
-static void test_vfs_save_and_replay(void)
+static void test_vfs_save(void)
 {
     static const char dir_proj[] = "C:\\Users\\user\\Projects";
     static const char dir_samples[] = "C:\\Users\\user\\Projects\\Samples";
@@ -3192,10 +3251,7 @@ static void test_vfs_save_and_replay(void)
     uint8_t pcm[PCM_BYTES];
     uint16_t w[260];
     const saved_rec *r;
-    uint64_t h, size = 0;
-    unsigned opens = 0;
-    const uint8_t *data = NULL;
-    size_t i;
+    uint64_t h;
 
     fill_pcm(pcm, sizeof pcm);
     to_utf16("C:\\Users\\user", w, 260u);
@@ -3238,47 +3294,6 @@ static void test_vfs_save_and_replay(void)
     CHECK(r != NULL);
     CHECK(r->size == 0);
     CHECK(find_rec(OP_FILE_DEL, f_empty) == NULL);
-
-    /* Session 2: the folder is gone; the saved records are put back in their order before the guest runs. */
-    to_utf16(dir_proj, w, 260u);
-    ss_vfs_restore_drop(w, strlen(dir_proj));
-    CHECK(state_of(f_empty, &size, &opens, &data) == 0);
-    for (i = 0; i < g_nrecs; i++) {
-        const saved_rec *s = &g_recs[i];
-        uint8_t *copy = NULL;
-        if (s->op == OP_DIR_MAKE) {
-            ss_vfs_restore_mkdir(s->path, s->plen);
-        } else if (s->op == OP_FILE_PUT) {
-            if (s->size) {
-                copy = malloc((size_t)s->size);
-                CHECK(copy != NULL);
-                memcpy(copy, s->data, (size_t)s->size);
-            }
-            ss_vfs_restore_put(s->path, s->plen, copy, s->size);
-        } else {
-            ss_vfs_restore_drop(s->path, s->plen);
-        }
-    }
-
-    /* The empty file, the empty truncated file and the folders are back; the PCM bytes are the bytes that were saved. */
-    CHECK(state_of(f_empty, &size, &opens, &data) == 1);
-    CHECK(size == 0 && opens == 0);
-    CHECK(state_of(f_trunc, &size, &opens, &data) == 1);
-    CHECK(size == 0 && opens == 0);
-    CHECK(state_of(f_take, &size, &opens, &data) == 1);
-    CHECK(size == PCM_BYTES && opens == 0);
-    CHECK(memcmp(data, pcm, PCM_BYTES) == 0);
-    CHECK((call_attrs(dir_proj) & ATTR_DIR_BIT) != 0u);
-    CHECK((call_attrs(dir_samples) & ATTR_DIR_BIT) != 0u);
-
-    /* The replayed empty file opens like any other file and holds no bytes. */
-    h = call_create_file(f_empty, GENERIC_READ_, FILE_SHARE_READ_, OPEN_EXISTING_);
-    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
-    CHECK(state_of(f_empty, &size, &opens, &data) == 1);
-    CHECK(size == 0 && opens == 1);
-    call_close(h);
-    CHECK(state_of(f_empty, &size, &opens, &data) == 1);
-    CHECK(opens == 0);
 }
 
 static void make_dirs(const char *path)
@@ -3309,6 +3324,874 @@ static void list_folder(const char *dir)
     R[2] = (uint64_t)(uintptr_t)data;
     ss_imp_FindFirstFileW();
     CHECK(R[0] != 0xFFFFFFFFFFFFFFFFu);
+}
+
+/* Issue #2250: a streamed user file keeps its bytes in the host store. The host store is a sparse temporary file, so the offsets past 256 MiB cost no memory. */
+#define MIB_ (UINT64_C(1) << 20)
+static int host_fd = -1;
+static int host_refuse_writes;
+static int host_partial_write;
+static int host_writes_ok = -1;   /* -1: no limit; else the writes that still succeed before the next one fails */
+static int host_refuse_close;
+static int host_reads_left = -1;   /* -1: no limit; else the reads that still succeed before the next one fails */
+
+static int host_close_commit;
+static unsigned host_commits;   /* the closes that publish (commit) a staged file: the host keeps the old bytes of every other save */
+static int host_close_fn(void *ctx, unsigned file, int commit)
+{
+    (void)ctx;
+    (void)file;
+    host_close_commit = commit;
+    if (commit) host_commits++;
+    return !host_refuse_close;
+}
+
+static int host_read_fn(void *ctx, unsigned file, uint64_t off, void *dst, size_t n)
+{
+    size_t got = 0;
+    (void)ctx;
+    (void)file;
+    if (host_reads_left == 0) return 0;
+    if (host_reads_left > 0) host_reads_left--;
+    while (got < n) {
+        ssize_t r = pread(host_fd, (uint8_t *)dst + got, n - got, (off_t)(off + got));
+        if (r <= 0) return 0;
+        got += (size_t)r;
+    }
+    return 1;
+}
+
+static int host_write_fn(void *ctx, unsigned file, uint64_t off, const void *src, size_t n, int replace)
+{
+    size_t done = 0;
+    (void)ctx;
+    (void)file;
+    (void)replace;
+    if (host_refuse_writes) return 0;
+    if (host_writes_ok == 0) return 0;
+    if (host_writes_ok > 0) host_writes_ok--;
+    if (host_partial_write) {
+        CHECK(n > 1 && pwrite(host_fd, src, 1, (off_t)off) == 1);
+        return 0;
+    }
+    while (done < n) {
+        ssize_t w = pwrite(host_fd, (const uint8_t *)src + done, n - done, (off_t)(off + done));
+        if (w <= 0) return 0;
+        done += (size_t)w;
+    }
+    return 1;
+}
+
+static int host_truncate_fn(void *ctx, unsigned file, uint64_t size)
+{
+    (void)ctx;
+    (void)file;
+    return ftruncate(host_fd, (off_t)size) == 0;
+}
+
+static int host_open_fn(void *ctx, unsigned file, uint64_t *size)
+{
+    struct stat st;
+    (void)ctx;
+    (void)file;
+    if (fstat(host_fd, &st) != 0) return 0;
+    *size = (uint64_t)st.st_size;
+    return 1;
+}
+
+static uint64_t call_seek(uint64_t h, uint64_t dist, uint32_t method)
+{
+    uint64_t np = 0;
+    R[1] = h;
+    R[2] = dist;
+    R[8] = (uint64_t)(uintptr_t)&np;
+    R[9] = method;
+    ss_imp_SetFilePointerEx();
+    CHECK(R[0] == 1u);
+    return np;
+}
+
+static uint32_t call_read(uint64_t h, uint8_t *buf, uint32_t n)
+{
+    uint32_t got = 0;
+    memset(g_stack, 0, sizeof g_stack);
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)buf;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = n;
+    R[9] = (uint64_t)(uintptr_t)&got;
+    ss_imp_ReadFile();
+    CHECK(R[0] == 1u);
+    return got;
+}
+
+static void test_host_stream(void)
+{
+    static const char path[] = "C:\\Users\\user\\big.flp";
+    const uint64_t big = UINT64_C(300) * MIB_;
+    const uint64_t at = UINT64_C(260) * MIB_;
+    /* no .open here: this suite keeps every file id in the one host file (host_fd), so its size is not the size of each file */
+    ss_vfs_host_io io = { .read = host_read_fn, .write = host_write_fn, .truncate = host_truncate_fn, .close = host_close_fn };
+    uint16_t w[260];
+    uint8_t seed[16], got[16], back[8];
+    static const uint8_t out[8] = { 'S', 'S', 'W', 'R', 'I', 'T', 'E', '!' };
+    uint32_t written = 0xFFu;
+    struct stat st;
+    FILE *tmp = tmpfile();
+    uint64_t h;
+    unsigned i;
+
+    CHECK(tmp != NULL);
+    host_fd = fileno(tmp);
+    CHECK(ftruncate(host_fd, (off_t)big) == 0);
+    for (i = 0; i < sizeof seed; i++) seed[i] = (uint8_t)(0xA0u + i);
+    CHECK(pwrite(host_fd, seed, sizeof seed, (off_t)at) == (ssize_t)sizeof seed);
+
+    ss_vfs_host_set_io(&io, NULL);
+    to_utf16(path, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 0, big, 0x20u, SS_VFS_CLOCK_START) == 0);
+    CHECK(ss_vfs_put_host_file(w, 0, big, 0x20u, SS_VFS_CLOCK_START) == 0);
+    CHECK(ss_vfs_put_host_file(w, 1, big, 0x20u, SS_VFS_CLOCK_START) == 7);
+
+    h = call_create_file(path, GENERIC_READ_ | GENERIC_WRITE_, FILE_SHARE_READ_, OPEN_EXISTING_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    CHECK(call_seek(h, 0u, 2u) == big);
+    CHECK(call_seek(h, at, 0u) == at);
+
+    CHECK(call_read(h, got, sizeof got) == sizeof got);
+    CHECK(memcmp(got, seed, sizeof got) == 0);
+
+    CHECK(call_seek(h, at + 20u * MIB_, 0u) == at + 20u * MIB_);
+    call_write(h, out, sizeof out);
+    CHECK(pread(host_fd, back, sizeof back, (off_t)(at + 20u * MIB_)) == (ssize_t)sizeof back);
+    CHECK(memcmp(back, out, sizeof back) == 0);
+
+    host_refuse_writes = 1;
+    CHECK(call_seek(h, 0u, 0u) == 0u);
+    memset(g_stack, 0, sizeof g_stack);
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)out;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = sizeof out;
+    R[9] = (uint64_t)(uintptr_t)&written;
+    ss_imp_WriteFile();
+    CHECK(R[0] == 0u);
+    CHECK(written == 0u);
+    CHECK(g_last_err == 29u);
+    R[1] = h;
+    ss_imp_FlushFileBuffers();   /* a flush after a refused write does not report the transfer as complete */
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 29u);
+    {
+        uint64_t size;
+        unsigned opens;
+        const uint8_t *data = seed;
+        CHECK(state_of(path, &size, &opens, &data) == 3);
+        CHECK(opens == 1 && data == NULL);
+    }
+    host_refuse_writes = 0;
+
+    CHECK(call_seek(h, UINT64_C(290) * MIB_, 0u) == UINT64_C(290) * MIB_);
+    CHECK(ss_vfs_file_set_end("SetEndOfFile", h) == 1);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)(UINT64_C(290) * MIB_));
+    CHECK(call_seek(h, 0u, 2u) == UINT64_C(290) * MIB_);
+
+    {
+        const void *node;
+        uint32_t attrs;
+        uint64_t ct, mt, wt, sz;
+        CHECK(ss_vfs_file_stat("GetFileType", h, &node, &attrs, &ct, &mt, &wt, &sz) == 1);
+        CHECK(sz == UINT64_C(290) * MIB_);
+    }
+
+    R[1] = h;
+    ss_imp_CloseHandle();   /* a handle that reported a write error is not committed as complete */
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 29u);
+    {
+        uint64_t size;
+        unsigned opens;
+        const uint8_t *data = seed;
+        CHECK(state_of(path, &size, &opens, &data) == 3);
+        CHECK(size == UINT64_C(290) * MIB_ && opens == 0 && data == NULL);
+        CHECK(ss_vfs_peek_file(w, &data, &size) == 0);
+        CHECK(ss_vfs_path_read(w, at, got, sizeof got, &size) == 1);
+        CHECK(memcmp(got, seed, sizeof got) == 0);
+    }
+    h = call_create_file(path, GENERIC_WRITE_, 0, OPEN_EXISTING_);
+    R[1] = h;
+    ss_imp_CloseHandle();   /* a write-open that writes nothing does not make the refused write whole */
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 29u);
+    h = call_create_file(path, GENERIC_WRITE_, 0, OPEN_EXISTING_);
+    CHECK(call_seek(h, UINT64_C(20) * MIB_, 0u) == UINT64_C(20) * MIB_);
+    call_write(h, out, sizeof out);   /* a write elsewhere does not cover the refused bytes at 0 */
+    R[1] = h;
+    ss_imp_CloseHandle();
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 29u);
+    h = call_create_file(path, GENERIC_WRITE_, 0, OPEN_EXISTING_);
+    call_write(h, out, sizeof out);   /* the refused bytes written again: the file is whole */
+    call_close(h);
+    {
+        uint64_t size, wt;
+        unsigned opens;
+        CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2);
+        CHECK(opens == 0);
+    }
+    /* a failed close leaves the whole file unknown: a reopen that writes the whole content and sets its end is acknowledged, and so is its close */
+    {
+        static const char small[] = "C:\\Users\\user\\close.flp";
+        static uint8_t body[64];
+        uint64_t size = 0, wt = 0;
+        unsigned opens = 0;
+        for (i = 0; i < sizeof body; i++) body[i] = (uint8_t)(0x40u + i);
+        to_utf16(small, w, 260u);
+        CHECK(ss_vfs_put_host_file(w, 1000u, sizeof body, 0x20u, SS_VFS_CLOCK_START) == 0);
+        host_refuse_close = 1;
+        h = call_create_file(small, GENERIC_WRITE_, 0, OPEN_EXISTING_);
+        R[1] = h;
+        ss_imp_CloseHandle();
+        CHECK(R[0] == 0u);
+        CHECK(g_last_err == 29u);
+        CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 3 && size == sizeof body);
+        host_refuse_close = 0;
+        h = call_create_file(small, GENERIC_WRITE_, 0, OPEN_EXISTING_);
+        call_write(h, body, sizeof body);
+        CHECK(call_seek(h, sizeof body, 0u) == sizeof body);
+        CHECK(ss_vfs_file_set_end("SetEndOfFile", h) == 1);
+        call_close(h);
+        CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == sizeof body && opens == 0);
+        CHECK(pread(host_fd, back, sizeof back, 0) == (ssize_t)sizeof back && memcmp(back, body, sizeof back) == 0);
+    }
+    for (i = 1; i <= 600; i++) {
+        char name[120];
+        uint64_t size, wt;
+        unsigned opens;
+        snprintf(name, sizeof name, "C:\\Users\\user\\samples\\%u.wav", i);
+        to_utf16(name, w, 260u);
+        CHECK(ss_vfs_put_host_file(w, i, big, 0x20u, SS_VFS_CLOCK_START) == 0);
+        CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2);
+        CHECK(size == big && opens == 0);
+    }
+    fclose(tmp);
+}
+
+/* Issue #2250 (review): a CREATE_ALWAYS open of a streamed file keeps its old host bytes until the last close. A written save replaces them (the close cuts the old tail);
+ * a refused write leaves the error at the close, and the old bytes stay on the host. */
+static void test_host_truncate(void)
+{
+    static const char path[] = "C:\\Users\\user\\win.ini";
+    static const char path2[] = "C:\\Users\\user\\prefs.ini";
+    static const uint8_t out[8] = { 'S', 'S', 'W', 'R', 'I', 'T', 'E', '!' };
+    uint8_t old[64], back[64];
+    ss_vfs_host_io io = { .read = host_read_fn, .write = host_write_fn, .truncate = host_truncate_fn, .close = host_close_fn, .open = host_open_fn };
+    uint16_t w[260];
+    struct stat st;
+    FILE *tmp = tmpfile();
+    uint64_t h, size, wt;
+    unsigned opens, i;
+    uint32_t written = 0xFFu;
+
+    CHECK(tmp != NULL);
+    host_fd = fileno(tmp);
+    for (i = 0; i < sizeof old; i++) old[i] = (uint8_t)(0x41u + (i % 26u));
+    CHECK(pwrite(host_fd, old, sizeof old, 0) == (ssize_t)sizeof old);
+
+    ss_vfs_host_set_io(&io, NULL);
+    to_utf16(path, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 0, sizeof old, 0x20u, SS_VFS_CLOCK_START) == 0);
+    h = call_create_file(path, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof old);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == 0 && opens == 1);
+    {
+        unsigned commits = host_commits;
+        call_write(h, out, sizeof out);
+        R[1] = h;
+        ss_imp_FlushFileBuffers();
+        CHECK(R[0] == 1u && host_commits == commits);   /* a flush keeps the save staged: only the last close publishes it */
+        call_close(h);
+        CHECK(host_commits == commits + 1);
+    }
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof out);
+    CHECK(pread(host_fd, back, sizeof out, 0) == (ssize_t)sizeof out && memcmp(back, out, sizeof out) == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == sizeof out && opens == 0);
+
+    CHECK(ftruncate(host_fd, (off_t)sizeof old) == 0);
+    CHECK(pwrite(host_fd, old, sizeof old, 0) == (ssize_t)sizeof old);
+    to_utf16(path2, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 1, sizeof old, 0x20u, SS_VFS_CLOCK_START) == 0);
+    host_refuse_writes = 1;
+    h = call_create_file(path2, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    memset(g_stack, 0, sizeof g_stack);
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)out;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = sizeof out;
+    R[9] = (uint64_t)(uintptr_t)&written;
+    ss_imp_WriteFile();
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 29u);
+    R[1] = h;
+    ss_imp_CloseHandle();
+    host_refuse_writes = 0;
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 29u);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof old);
+    CHECK(pread(host_fd, back, sizeof back, 0) == (ssize_t)sizeof back && memcmp(back, old, sizeof back) == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 3 && opens == 0);
+    h = call_create_file(path2, GENERIC_WRITE_, 0, OPEN_EXISTING_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_write(h, out, sizeof out);
+    call_close(h);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof out);
+    CHECK(pread(host_fd, back, sizeof out, 0) == (ssize_t)sizeof out && memcmp(back, out, sizeof out) == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == sizeof out && opens == 0);
+    fclose(tmp);
+}
+
+/* Issue #2250 (review): a host that stages a save (write and truncate) changes the committed bytes (host_fd) only at a close with commit. */
+static FILE *staged_stage_file;
+static int staged_stage_live;
+static int staged_refuse_flush;
+static unsigned staged_publishes;
+
+static int staged_start(int empty)
+{
+    struct stat st;
+    uint8_t buf[4096];
+    off_t at = 0;
+    int fd = fileno(staged_stage_file);
+    if (staged_stage_live && !empty) return 1;
+    if (ftruncate(fd, 0) != 0) return 0;
+    if (!empty) {
+        CHECK(fstat(host_fd, &st) == 0);
+        while (at < st.st_size) {
+            ssize_t r = pread(host_fd, buf, sizeof buf, at);
+            if (r <= 0 || pwrite(fd, buf, (size_t)r, at) != r) return 0;
+            at += r;
+        }
+    }
+    staged_stage_live = 1;
+    return 1;
+}
+
+static int staged_read_fn(void *ctx, unsigned file, uint64_t off, void *dst, size_t n)
+{
+    int fd = staged_stage_live ? fileno(staged_stage_file) : host_fd;
+    size_t got = 0;
+    (void)ctx;
+    (void)file;
+    while (got < n) {
+        ssize_t r = pread(fd, (uint8_t *)dst + got, n - got, (off_t)(off + got));
+        if (r <= 0) return 0;
+        got += (size_t)r;
+    }
+    return 1;
+}
+
+static int staged_write_fn(void *ctx, unsigned file, uint64_t off, const void *src, size_t n, int replace)
+{
+    size_t done = 0;
+    (void)ctx;
+    (void)file;
+    if (host_refuse_writes) return 0;
+    if (!staged_start(replace)) return 0;
+    while (done < n) {
+        ssize_t w = pwrite(fileno(staged_stage_file), (const uint8_t *)src + done, n - done, (off_t)(off + done));
+        if (w <= 0) return 0;
+        done += (size_t)w;
+    }
+    return 1;
+}
+
+static int staged_truncate_fn(void *ctx, unsigned file, uint64_t size)
+{
+    (void)ctx;
+    (void)file;
+    if (!staged_start(size == 0)) return 0;
+    return ftruncate(fileno(staged_stage_file), (off_t)size) == 0;
+}
+
+static int staged_flush_fn(void *ctx, unsigned file)
+{
+    (void)ctx;
+    (void)file;
+    return !staged_refuse_flush;
+}
+
+static int staged_close_fn(void *ctx, unsigned file, int commit)
+{
+    struct stat st;
+    uint8_t buf[4096];
+    off_t at = 0;
+    (void)ctx;
+    (void)file;
+    if (!staged_stage_live) return 1;
+    if (commit) {
+        CHECK(fstat(fileno(staged_stage_file), &st) == 0);
+        CHECK(ftruncate(host_fd, st.st_size) == 0);
+        while (at < st.st_size) {
+            ssize_t r = pread(fileno(staged_stage_file), buf, sizeof buf, at);
+            if (r <= 0 || pwrite(host_fd, buf, (size_t)r, at) != r) return 0;
+            at += r;
+        }
+        staged_publishes++;
+    }
+    staged_stage_live = 0;
+    return 1;
+}
+
+static void test_host_staged_save(void)
+{
+    static const char path[] = "C:\\Users\\user\\staged.ini";
+    static const uint8_t out[8] = { 'S', 'S', 'W', 'R', 'I', 'T', 'E', '!' };
+    uint8_t old[64], back[64];
+    ss_vfs_host_io io = { .read = staged_read_fn, .write = staged_write_fn, .truncate = staged_truncate_fn, .flush = staged_flush_fn, .close = staged_close_fn };
+    uint16_t w[260];
+    struct stat st;
+    FILE *tmp = tmpfile();
+    uint64_t h, size, wt;
+    unsigned opens, i, publishes;
+    uint32_t written = 0xFFu;
+
+    CHECK(tmp != NULL);
+    host_fd = fileno(tmp);
+    staged_stage_file = tmpfile();
+    CHECK(staged_stage_file != NULL);
+    for (i = 0; i < sizeof old; i++) old[i] = (uint8_t)(0x41u + (i % 26u));
+    CHECK(pwrite(host_fd, old, sizeof old, 0) == (ssize_t)sizeof old);
+
+    ss_vfs_host_set_io(&io, NULL);
+    to_utf16(path, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 0, sizeof old, 0x20u, SS_VFS_CLOCK_START) == 0);
+
+    /* the truncating open and the flush leave the committed bytes alone */
+    h = call_create_file(path, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    R[1] = h;
+    ss_imp_FlushFileBuffers();
+    CHECK(R[0] == 1u);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof old);
+    CHECK(pread(host_fd, back, sizeof back, 0) == (ssize_t)sizeof back && memcmp(back, old, sizeof back) == 0);
+
+    /* the first write after the flush starts the stage empty (replace), and a refused write after it keeps the save unpublished */
+    call_write(h, out, 4);
+    CHECK(staged_stage_live && fstat(fileno(staged_stage_file), &st) == 0 && st.st_size == 4);
+    host_refuse_writes = 1;
+    memset(g_stack, 0, sizeof g_stack);
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)out;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = sizeof out;
+    R[9] = (uint64_t)(uintptr_t)&written;
+    ss_imp_WriteFile();
+    host_refuse_writes = 0;
+    CHECK(R[0] == 0u && g_last_err == 29u);
+    publishes = staged_publishes;
+    R[1] = h;
+    ss_imp_CloseHandle();
+    CHECK(R[0] == 0u && g_last_err == 29u);
+    CHECK(staged_publishes == publishes);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof old);
+    CHECK(pread(host_fd, back, sizeof back, 0) == (ssize_t)sizeof back && memcmp(back, old, sizeof back) == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 3 && opens == 0);
+
+    /* a save that is written and flushed is published by its last close */
+    h = call_create_file(path, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_write(h, out, sizeof out);
+    R[1] = h;
+    ss_imp_FlushFileBuffers();
+    CHECK(R[0] == 1u);
+    publishes = staged_publishes;
+    call_close(h);
+    CHECK(staged_publishes == publishes + 1);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof out);
+    CHECK(pread(host_fd, back, sizeof out, 0) == (ssize_t)sizeof out && memcmp(back, out, sizeof out) == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == sizeof out && opens == 0);
+
+    /* a truncating open that writes nothing publishes the empty file */
+    h = call_create_file(path, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_close(h);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == 0 && opens == 0);
+    fclose(staged_stage_file);
+    fclose(tmp);
+}
+
+/* Issue #2250 (review): a CREATE_ALWAYS save whose commit fails keeps its pending truncation. The save's close cut its stage to the 8 written bytes and was refused, so the
+ * host keeps the 64 old bytes; a rewrite of the 8 bytes then starts from the old bytes and must cut them at its close, not publish the old tail past 8. */
+static void test_host_staged_failed_cut(void)
+{
+    static const char path[] = "C:\\Users\\user\\cut.ini";
+    static const uint8_t out[8] = { 'S', 'S', 'W', 'R', 'I', 'T', 'E', '!' };
+    uint8_t old[64], back[64];
+    ss_vfs_host_io io = { .read = staged_read_fn, .write = staged_write_fn, .truncate = staged_truncate_fn, .flush = staged_flush_fn, .close = staged_close_fn };
+    uint16_t w[260];
+    struct stat st;
+    FILE *tmp = tmpfile();
+    uint64_t h, size, wt;
+    unsigned opens, i;
+
+    CHECK(tmp != NULL);
+    host_fd = fileno(tmp);
+    staged_stage_file = tmpfile();
+    CHECK(staged_stage_file != NULL);
+    for (i = 0; i < sizeof old; i++) old[i] = (uint8_t)(0x41u + (i % 26u));
+    CHECK(pwrite(host_fd, old, sizeof old, 0) == (ssize_t)sizeof old);
+
+    ss_vfs_host_set_io(&io, NULL);
+    to_utf16(path, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 0, sizeof old, 0x20u, SS_VFS_CLOCK_START) == 0);
+
+    h = call_create_file(path, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_write(h, out, sizeof out);
+    staged_refuse_flush = 1;
+    R[1] = h;
+    ss_imp_CloseHandle();
+    staged_refuse_flush = 0;
+    CHECK(R[0] == 0u && g_last_err == 29u);
+    CHECK(staged_stage_live == 0);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof old);
+    CHECK(pread(host_fd, back, sizeof back, 0) == (ssize_t)sizeof back && memcmp(back, old, sizeof back) == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 3 && opens == 0);
+
+    h = call_create_file(path, GENERIC_WRITE_, 0, OPEN_EXISTING_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_write(h, out, sizeof out);
+    call_close(h);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof out);
+    CHECK(pread(host_fd, back, sizeof out, 0) == (ssize_t)sizeof out && memcmp(back, out, sizeof out) == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == sizeof out && opens == 0);
+    fclose(staged_stage_file);
+    fclose(tmp);
+}
+
+/* Issue #2250 (review): a CopyFileW onto a streamed file keeps its old host bytes until the copy is written: a refused write leaves the error (ERROR_WRITE_FAULT, 29)
+ * and the old bytes on the host; a copy that is written replaces them, and the host file ends at the copied size. */
+static uint64_t call_copy_file(const char *from, const char *to)
+{
+    uint16_t a[260], b[260];
+    to_utf16(from, a, 260u);
+    to_utf16(to, b, 260u);
+    R[1] = (uint64_t)(uintptr_t)a;
+    R[2] = (uint64_t)(uintptr_t)b;
+    R[8] = 0;
+    ss_imp_CopyFileW();
+    return R[0];
+}
+
+static void test_host_copy(void)
+{
+    static const char src[] = "C:\\Users\\user\\copy-src.bin";
+    static const char path[] = "C:\\Users\\user\\copy-dst.bin";
+    static const uint8_t out[8] = { 'S', 'S', 'C', 'O', 'P', 'I', 'E', 'D' };
+    uint8_t old[64], back[64];
+    ss_vfs_host_io io = { .read = host_read_fn, .write = host_write_fn, .truncate = host_truncate_fn, .close = host_close_fn, .open = host_open_fn };
+    uint16_t w[260];
+    struct stat st;
+    FILE *tmp = tmpfile();
+    uint64_t h, size, wt;
+    unsigned opens, i;
+
+    CHECK(tmp != NULL);
+    host_fd = fileno(tmp);
+    for (i = 0; i < sizeof old; i++) old[i] = (uint8_t)(0x41u + (i % 26u));
+    CHECK(pwrite(host_fd, old, sizeof old, 0) == (ssize_t)sizeof old);
+
+    ss_vfs_host_set_io(&io, NULL);
+    to_utf16(path, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 0, sizeof old, 0x20u, SS_VFS_CLOCK_START) == 0);
+    h = call_create_file(src, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_write(h, out, sizeof out);
+    call_close(h);
+
+    host_refuse_writes = 1;
+    CHECK(call_copy_file(src, path) == 0u);
+    CHECK(g_last_err == 29u);
+    host_refuse_writes = 0;
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof old);
+    CHECK(pread(host_fd, back, sizeof back, 0) == (ssize_t)sizeof back && memcmp(back, old, sizeof back) == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 3 && size == sizeof old && opens == 0);
+
+    {
+        unsigned commits = host_commits;
+        host_partial_write = 1;
+        CHECK(call_copy_file(src, path) == 0u && g_last_err == 29u);
+        host_partial_write = 0;
+        CHECK(host_commits == commits);   /* a failed copy is closed without commit: the host keeps the file's previous bytes (the fake writes in place, so its bytes are not checked here) */
+    }
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 3 && size == sizeof old && opens == 0);
+
+    CHECK(call_copy_file(src, path) == 1u);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof out);
+    CHECK(pread(host_fd, back, sizeof out, 0) == (ssize_t)sizeof out && memcmp(back, out, sizeof out) == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == sizeof out && opens == 0);
+    fclose(tmp);
+}
+
+/* Issue #2250 (review): a CopyFileW from a streamed file onto a resident file keeps the destination's bytes when the source read fails in the middle (ERROR_WRITE_FAULT, 29);
+ * a copy that is whole replaces them. */
+static void test_host_copy_resident(void)
+{
+    static const char src[] = "C:\\Users\\user\\rcopy-src.bin";
+    static const char path[] = "C:\\Users\\user\\rcopy-dst.bin";
+    static uint8_t big[96 * 1024];
+    uint8_t old[64], back[64];
+    ss_vfs_host_io io = { .read = host_read_fn, .write = host_write_fn, .truncate = host_truncate_fn, .close = host_close_fn, .open = host_open_fn };
+    uint16_t w[260];
+    FILE *tmp = tmpfile();
+    uint64_t h, size, wt;
+    unsigned opens, i;
+
+    CHECK(tmp != NULL);
+    host_fd = fileno(tmp);
+    for (i = 0; i < sizeof big; i++) big[i] = (uint8_t)(0x61u + (i % 26u));
+    for (i = 0; i < sizeof old; i++) old[i] = (uint8_t)(0x41u + (i % 26u));
+    CHECK(pwrite(host_fd, big, sizeof big, 0) == (ssize_t)sizeof big);
+
+    ss_vfs_host_set_io(&io, NULL);
+    to_utf16(src, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 0, sizeof big, 0x20u, SS_VFS_CLOCK_START) == 0);
+    to_utf16(path, w, 260u);
+    h = call_create_file(path, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_write(h, old, sizeof old);
+    call_close(h);
+
+    host_reads_left = 1;
+    CHECK(call_copy_file(src, path) == 0u && g_last_err == 29u);
+    host_reads_left = -1;
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 1 && size == sizeof old && opens == 0);
+    h = call_create_file(path, GENERIC_READ_, 0, OPEN_EXISTING_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    CHECK(call_read(h, back, sizeof back) == sizeof back && memcmp(back, old, sizeof back) == 0);
+    call_close(h);
+
+    CHECK(call_copy_file(src, path) == 1u);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 1 && size == sizeof big && opens == 0);
+    h = call_create_file(path, GENERIC_READ_, 0, OPEN_EXISTING_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    CHECK(call_read(h, back, sizeof back) == sizeof back && memcmp(back, big, sizeof back) == 0);
+    call_close(h);
+    fclose(tmp);
+}
+
+/* Issue #2250 (review): the replace flag of a host write starts the stage empty. The first write of a truncating save and the first chunk of a CopyFileW onto a streamed file
+ * set it; the writes that continue the save, and the writes of an OPEN_EXISTING file, leave it clear, so the host keeps the bytes that the save does not write. */
+static int host_replace_log[16];
+static unsigned host_replace_n;
+static int host_replace_write_fn(void *ctx, unsigned file, uint64_t off, const void *src, size_t n, int replace)
+{
+    if (host_replace_n < 16) host_replace_log[host_replace_n] = replace;
+    host_replace_n++;
+    return host_write_fn(ctx, file, off, src, n, replace);
+}
+
+static void test_host_replace_flags(void)
+{
+    static const char src[] = "C:\\Users\\user\\rep-src.bin";
+    static const char path[] = "C:\\Users\\user\\rep-dst.bin";
+    static const uint8_t out[8] = { 'S', 'S', 'R', 'E', 'P', 'L', 'A', 'C' };
+    enum { old_len = 200 * 1024, src_len = 150 * 1024 };
+    uint8_t *old = malloc(old_len), *body = malloc(src_len);
+    ss_vfs_host_io io = { .read = host_read_fn, .write = host_replace_write_fn, .truncate = host_truncate_fn, .close = host_close_fn, .open = host_open_fn };
+    uint16_t w[260];
+    struct stat st;
+    FILE *tmp = tmpfile();
+    uint64_t h, size, wt;
+    unsigned opens, i;
+
+    CHECK(tmp != NULL && old != NULL && body != NULL);
+    host_fd = fileno(tmp);
+    for (i = 0; i < old_len; i++) old[i] = (uint8_t)(0x41u + (i % 26u));
+    for (i = 0; i < src_len; i++) body[i] = (uint8_t)(0x61u + (i % 26u));
+    CHECK(pwrite(host_fd, old, old_len, 0) == (ssize_t)old_len);
+
+    ss_vfs_host_set_io(&io, NULL);
+    to_utf16(path, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 0, old_len, 0x20u, SS_VFS_CLOCK_START) == 0);
+    h = call_create_file(src, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_write(h, body, src_len);
+    call_close(h);
+
+    host_replace_n = 0;
+    CHECK(call_copy_file(src, path) == 1u);
+    CHECK(host_replace_n == 3 && host_replace_log[0] == 1 && host_replace_log[1] == 0 && host_replace_log[2] == 0);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)src_len);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == src_len && opens == 0);
+
+    host_replace_n = 0;
+    h = call_create_file(path, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_write(h, out, sizeof out);
+    call_write(h, out, sizeof out);
+    call_close(h);
+    CHECK(host_replace_n == 2 && host_replace_log[0] == 1 && host_replace_log[1] == 0);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)(2 * sizeof out));
+
+    host_replace_n = 0;
+    h = call_create_file(path, GENERIC_WRITE_, 0, OPEN_EXISTING_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_write(h, out, 4);
+    call_close(h);
+    CHECK(host_replace_n == 1 && host_replace_log[0] == 0);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)(2 * sizeof out));
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == 2 * sizeof out && opens == 0);
+    fclose(tmp);
+    free(old);
+    free(body);
+}
+
+static unsigned host_flushes;
+static int host_flush_count_fn(void *ctx, unsigned file)
+{
+    (void)ctx;
+    (void)file;
+    host_flushes++;
+    return 1;
+}
+
+static int host_move_stub_fn(void *ctx, unsigned file, const uint16_t *path, size_t len)
+{
+    (void)ctx;
+    (void)file;
+    (void)path;
+    (void)len;
+    return 1;
+}
+
+/* Issue #2250 (review): a streamed file that a CopyFileW or a MoveFileW has placed keeps no pending commit: a read-only open and close of it flush and commit nothing */
+static void test_host_dirty_after_copy_move(void)
+{
+    static const char src[] = "C:\\Users\\user\\dirty-src.bin";
+    static const char dst[] = "C:\\Users\\user\\dirty-dst.bin";
+    static const char mv_from[] = "C:\\Users\\user\\dirty-mv-from.bin";
+    static const char mv_to[] = "C:\\Users\\user\\dirty-mv-to.bin";
+    static const uint8_t out[8] = { 'S', 'S', 'D', 'I', 'R', 'T', 'Y', '!' };
+    ss_vfs_host_io io = { .read = host_read_fn, .write = host_write_fn, .truncate = host_truncate_fn, .flush = host_flush_count_fn, .close = host_close_fn, .open = host_open_fn, .move = host_move_stub_fn };
+    uint16_t w[260], wm[260];
+    uint16_t a[260], b[260];
+    struct stat st;
+    FILE *tmp = tmpfile();
+    uint64_t h;
+    unsigned commits, flushes;
+
+    CHECK(tmp != NULL);
+    host_fd = fileno(tmp);
+    CHECK(pwrite(host_fd, "OLDOLDOLD", 9, 0) == 9);
+
+    ss_vfs_host_set_io(&io, NULL);
+    to_utf16(dst, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 0, 9, 0x20u, SS_VFS_CLOCK_START) == 0);
+    h = call_create_file(src, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_write(h, out, sizeof out);
+    call_close(h);
+    CHECK(call_copy_file(src, dst) == 1u);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof out);
+
+    commits = host_commits;
+    flushes = host_flushes;
+    h = call_create_file(dst, GENERIC_READ_, 0, OPEN_EXISTING_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_close(h);
+    CHECK(host_commits == commits && host_flushes == flushes);
+
+    to_utf16(mv_from, wm, 260u);
+    CHECK(ss_vfs_put_host_file(wm, 1, sizeof out, 0x20u, SS_VFS_CLOCK_START) == 0);
+    to_utf16(mv_from, a, 260u);
+    to_utf16(mv_to, b, 260u);
+    R[1] = (uint64_t)(uintptr_t)a;
+    R[2] = (uint64_t)(uintptr_t)b;
+    ss_imp_MoveFileW();
+    CHECK(R[0] == 1u);
+
+    commits = host_commits;
+    flushes = host_flushes;
+    h = call_create_file(mv_to, GENERIC_READ_, 0, OPEN_EXISTING_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_close(h);
+    CHECK(host_commits == commits && host_flushes == flushes);
+    fclose(tmp);
+}
+
+/* Issue #2250 (review): a CopyFileW that fails in the middle, after a pending truncation (a refused CREATE_ALWAYS save), keeps the truncation: the logical size is the part
+ * written, a reopen does not expose the old host bytes past it, and a copy that is written cuts them. */
+static void test_host_copy_pending_cut(void)
+{
+    static const char src[] = "C:\\Users\\user\\cut-src.bin";
+    static const char path[] = "C:\\Users\\user\\cut-dst.bin";
+    static const uint8_t out[8] = { 'S', 'S', 'C', 'U', 'T', 'O', 'U', 'T' };
+    enum { old_len = 300 * 1024, body_len = 200 * 1024, chunk_len = 64 * 1024 };
+    uint8_t *old = malloc(old_len), *body = malloc(body_len), *back = malloc(body_len);
+    ss_vfs_host_io io = { .read = host_read_fn, .write = host_write_fn, .truncate = host_truncate_fn, .close = host_close_fn, .open = host_open_fn };
+    uint16_t w[260];
+    struct stat st;
+    FILE *tmp = tmpfile();
+    uint64_t h, size, wt;
+    unsigned opens, i;
+    uint32_t written = 0;
+
+    CHECK(tmp != NULL && old != NULL && body != NULL && back != NULL);
+    host_fd = fileno(tmp);
+    for (i = 0; i < old_len; i++) old[i] = (uint8_t)(0x41u + (i % 26u));
+    for (i = 0; i < body_len; i++) body[i] = (uint8_t)(0x61u + (i % 26u));
+    CHECK(pwrite(host_fd, old, old_len, 0) == (ssize_t)old_len);
+
+    ss_vfs_host_set_io(&io, NULL);
+    to_utf16(path, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 0, old_len, 0x20u, SS_VFS_CLOCK_START) == 0);
+    host_refuse_writes = 1;
+    h = call_create_file(path, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    memset(g_stack, 0, sizeof g_stack);
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)out;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = sizeof out;
+    R[9] = (uint64_t)(uintptr_t)&written;
+    ss_imp_WriteFile();
+    CHECK(R[0] == 0u && g_last_err == 29u);
+    R[1] = h;
+    ss_imp_CloseHandle();
+    host_refuse_writes = 0;
+    CHECK(R[0] == 0u && g_last_err == 29u);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 3 && opens == 0);
+
+    h = call_create_file(src, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_write(h, body, body_len);
+    call_close(h);
+
+    host_writes_ok = 1;
+    CHECK(call_copy_file(src, path) == 0u && g_last_err == 29u);
+    host_writes_ok = -1;
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 3 && size == chunk_len && opens == 0);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)old_len);
+
+    h = call_create_file(path, GENERIC_WRITE_, 0, OPEN_EXISTING_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 3 && size == chunk_len && opens == 1);
+    R[1] = h;
+    ss_imp_CloseHandle();
+    CHECK(R[0] == 0u && g_last_err == 29u);
+
+    CHECK(call_copy_file(src, path) == 1u);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)body_len);
+    CHECK(pread(host_fd, back, body_len, 0) == (ssize_t)body_len && memcmp(back, body, body_len) == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == body_len && opens == 0);
+    fclose(tmp);
+    free(old);
+    free(body);
+    free(back);
 }
 
 /* Issue #2253: a listing under Plugin database\Installed writes its names sorted (enum-dir-entries), though they are created in another order. */
@@ -3528,6 +4411,337 @@ static void test_version_info_frees_the_path_once(void)
     CHECK(R[0] == 0 && g_last_err == 123u);
 }
 
+static int g_host_moves;
+static int g_host_trees;
+static size_t g_records_at_create;
+static size_t g_records_at_move;
+
+/* the host store of this suite: a file whose name ends in host.flp is streamed (its id + 1 is 1), any other file stays resident */
+static int host_name(const uint16_t *p, size_t n)
+{
+    static const char name[] = "host.flp";
+    size_t i, k = sizeof name - 1;
+    for (i = 0; i + k <= n; i++) {
+        size_t j = 0;
+        while (j < k && p[i + j] == (uint16_t)(unsigned char)name[j]) j++;
+        if (j == k) return 1;
+    }
+    return 0;
+}
+
+static int host_create_named(void *ctx, const uint16_t *path, size_t len)
+{
+    (void)ctx;
+    g_records_at_create = g_nrecs;
+    return host_name(path, len);
+}
+
+static int host_move_one(void *ctx, unsigned file, const uint16_t *path, size_t len)
+{
+    (void)ctx;
+    (void)file;
+    (void)path;
+    (void)len;
+    g_host_moves++;
+    return 1;
+}
+
+static int host_move_many(void *ctx, const uint16_t *old, size_t old_len, const uint16_t *path, size_t len)
+{
+    (void)ctx;
+    (void)old;
+    (void)old_len;
+    (void)path;
+    (void)len;
+    g_host_trees++;
+    g_records_at_move = g_nrecs;
+    return 1;
+}
+
+static uint64_t call_move(const char *from, const char *to)
+{
+    uint16_t a[260], b[260];
+    to_utf16(from, a, 260u);
+    to_utf16(to, b, 260u);
+    R[1] = (uint64_t)(uintptr_t)a;
+    R[2] = (uint64_t)(uintptr_t)b;
+    ss_imp_MoveFileW();
+    return R[0];
+}
+
+/* Issue #2250 (review): a moved tree with a streamed file leaves its old path with no record that removes the streamed file (its bytes are not in the journal),
+ * and a file created at the old path afterwards keeps its record list clean */
+static void test_host_move(void)
+{
+    static const char proj_host[] = "C:\\Users\\user\\Proj\\host.flp";
+    static const char new_host[] = "C:\\Users\\user\\New\\host.flp";
+    static const char tree[] = "C:\\Users\\user\\Tree";
+    static const char nested[] = "C:\\Users\\user\\Tree\\Nested";
+    static const char tree_host[] = "C:\\Users\\user\\Tree\\Nested\\host.flp";
+    static const char tree_res[] = "C:\\Users\\user\\Tree\\res.wav";
+    static const char moved[] = "C:\\Users\\user\\Moved";
+    static const char moved_host[] = "C:\\Users\\user\\Moved\\Nested\\host.flp";
+    static const uint8_t four[4] = { 1, 2, 3, 4 };
+    ss_vfs_host_io io = { .create = host_create_named, .move = host_move_one, .move_tree = host_move_many, .close = host_close_fn };
+    uint64_t h;
+
+    ss_vfs_host_set_io(&io, NULL);
+    make_dirs("C:\\Users\\user");
+    call_mkdir("C:\\Users\\user\\Proj");
+    call_mkdir("C:\\Users\\user\\New");
+    call_mkdir(tree);
+    call_mkdir(nested);
+    h = call_create_file(proj_host, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_close(h);
+    h = call_create_file(tree_res, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_write(h, four, sizeof four);
+    call_close(h);
+    h = call_create_file(tree_host, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_close(h);
+
+    CHECK(call_move(proj_host, new_host) == 1u);
+    CHECK(g_host_moves == 1);
+    CHECK(find_rec(OP_FILE_DEL, proj_host) == NULL);
+    h = call_create_file(proj_host, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_close(h);
+    CHECK(find_rec(OP_FILE_DEL, proj_host) == NULL);
+
+    CHECK(call_move(tree, moved) == 1u);
+    CHECK(g_host_trees == 1);
+    CHECK(find_rec(OP_FILE_DEL, tree) == NULL);
+    CHECK(find_rec(OP_DIR_MAKE, tree) != NULL && find_rec(OP_DIR_MAKE, tree) < g_recs + g_records_at_move);
+    CHECK(find_rec(OP_DIR_MAKE, nested) != NULL && find_rec(OP_DIR_MAKE, nested) < g_recs + g_records_at_move);
+    CHECK(find_rec(OP_DIR_MAKE, moved) != NULL);
+    CHECK(find_rec(OP_DIR_MAKE, "C:\\Users\\user\\Moved\\Nested") != NULL);
+    CHECK(find_rec(OP_FILE_DEL, tree_host) == NULL);
+    CHECK(find_rec(OP_FILE_DEL, tree_res) == NULL);
+    CHECK(find_rec(OP_FILE_DEL, moved_host) == NULL);
+    call_mkdir(tree);
+    call_mkdir(nested);
+    h = call_create_file(tree_host, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != 0xFFFFFFFFFFFFFFFFu);
+    call_close(h);
+    CHECK(find_rec(OP_FILE_DEL, tree_host) == NULL);
+    {
+        uint64_t size;
+        unsigned opens;
+        const uint8_t *data;
+        CHECK(state_of(new_host, &size, &opens, &data) == 2);
+        CHECK(state_of(moved_host, &size, &opens, &data) == 2);
+        CHECK(state_of(tree_host, &size, &opens, &data) == 2);
+        CHECK(state_of(proj_host, &size, &opens, &data) == 2);
+    }
+}
+
+/* These VFS records must be issued before the subsequent host create, so the
+ * Worker can drain both the delete and mkdir before it opens the new file. */
+static void test_host_folder_reuse(void)
+{
+    static const char folder[] = "C:\\Users\\user\\Old";
+    static const char moved[] = "C:\\Users\\user\\Moved";
+    static const char path[] = "C:\\Users\\user\\Old\\host.flp";
+    ss_vfs_host_io io = { .create = host_create_named, .close = host_close_fn };
+    uint16_t w[260];
+    uint64_t h;
+
+    ss_vfs_host_set_io(&io, NULL);
+    make_dirs("C:\\Users\\user");
+    call_mkdir(folder);
+    to_utf16(folder, w, 260u);
+    R[1] = (uint64_t)(uintptr_t)w;
+    ss_imp_RemoveDirectoryW();
+    CHECK(R[0] == 1u);
+    call_mkdir(folder);
+    h = call_create_file(path, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_close(h);
+    CHECK(g_records_at_create == 3);
+    CHECK(&g_recs[1] == find_rec(OP_FILE_DEL, folder));
+    CHECK(&g_recs[2] == find_rec(OP_DIR_MAKE, folder));
+
+    /* A non-host move can also leave the old name free for a streamed file. */
+    call_mkdir("C:\\Users\\user\\Plain");
+    call_mkdir("C:\\Users\\user\\Plain\\Nested");
+    CHECK(call_move("C:\\Users\\user\\Plain", moved) == 1u);
+    call_mkdir("C:\\Users\\user\\Plain");
+    h = call_create_file("C:\\Users\\user\\Plain\\host.flp", GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_close(h);
+    CHECK(g_records_at_create == 9);
+    CHECK(&g_recs[5] == find_rec(OP_FILE_DEL, "C:\\Users\\user\\Plain"));
+    CHECK(&g_recs[7] == find_rec(OP_DIR_MAKE, "C:\\Users\\user\\Moved\\Nested"));
+    CHECK(&g_recs[8] == find_rec(OP_DIR_MAKE, "C:\\Users\\user\\Plain"));
+}
+
+#define FILE_SHARE_WRITE_ 2u
+
+/* Issue #2250 (review): a refused write on a streamed user file is reported by the close of each handle, not only by the last close */
+static void test_host_close_after_refused_write(void)
+{
+    static const char path[] = "C:\\Users\\user\\close.flp";
+    static const uint8_t out[8] = { 'S', 'S', 'W', 'R', 'I', 'T', 'E', '!' };
+    ss_vfs_host_io io = { .read = host_read_fn, .write = host_write_fn, .truncate = host_truncate_fn, .close = host_close_fn, .open = host_open_fn };
+    uint16_t w[260];
+    uint32_t written = 0xFFu;
+    FILE *tmp = tmpfile();
+    uint64_t hw, hr;
+
+    CHECK(tmp != NULL);
+    host_fd = fileno(tmp);
+    CHECK(ftruncate(host_fd, (off_t)(UINT64_C(4) * MIB_)) == 0);
+    ss_vfs_host_set_io(&io, NULL);
+    to_utf16(path, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 0, UINT64_C(4) * MIB_, 0x20u, SS_VFS_CLOCK_START) == 0);
+
+    hw = call_create_file(path, GENERIC_READ_ | GENERIC_WRITE_, FILE_SHARE_READ_ | FILE_SHARE_WRITE_, OPEN_EXISTING_);
+    hr = call_create_file(path, GENERIC_READ_, FILE_SHARE_READ_ | FILE_SHARE_WRITE_, OPEN_EXISTING_);
+    CHECK(hw != SS_INVALID_HANDLE_VALUE);
+    CHECK(hr != SS_INVALID_HANDLE_VALUE);
+
+    host_refuse_writes = 1;
+    memset(g_stack, 0, sizeof g_stack);
+    R[1] = hw;
+    R[2] = (uint64_t)(uintptr_t)out;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = sizeof out;
+    R[9] = (uint64_t)(uintptr_t)&written;
+    ss_imp_WriteFile();
+    CHECK(R[0] == 0u);
+    CHECK(written == 0u);
+    host_refuse_writes = 0;
+
+    R[1] = hr;
+    ss_imp_CloseHandle();
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 29u);
+    R[1] = hw;
+    ss_imp_CloseHandle();
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 29u);
+}
+
+/* Issue #2250 (review): a CREATE_ALWAYS save of a streamed file whose write is refused leaves the file empty with its truncation pending (the host keeps the old bytes).
+ * A reopen (the host's open is wired, as in the page) keeps the logical size at zero; the next save's close then cuts the old bytes past the new size. */
+static void test_host_reopen_after_refused_truncate(void)
+{
+    static const char path[] = "C:\\Users\\user\\reopen.ini";
+    static const uint8_t out[10] = { 'R', 'E', 'W', 'R', 'I', 'T', 'E', 'D', '!', '\n' };
+    ss_vfs_host_io io = { .read = host_read_fn, .write = host_write_fn, .truncate = host_truncate_fn, .close = host_close_fn, .open = host_open_fn };
+    uint8_t old[100], back[100];
+    uint16_t w[260];
+    struct stat st;
+    FILE *tmp = tmpfile();
+    uint64_t h, size, wt;
+    unsigned opens, i;
+    uint32_t written = 0xFFu;
+
+    CHECK(tmp != NULL);
+    host_fd = fileno(tmp);
+    for (i = 0; i < sizeof old; i++) old[i] = (uint8_t)(0x41u + (i % 26u));
+    CHECK(pwrite(host_fd, old, sizeof old, 0) == (ssize_t)sizeof old);
+    ss_vfs_host_set_io(&io, NULL);
+    to_utf16(path, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 0, sizeof old, 0x20u, SS_VFS_CLOCK_START) == 0);
+
+    h = call_create_file(path, GENERIC_WRITE_, 0, CREATE_ALWAYS_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    host_refuse_writes = 1;
+    memset(g_stack, 0, sizeof g_stack);
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)out;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = sizeof out;
+    R[9] = (uint64_t)(uintptr_t)&written;
+    ss_imp_WriteFile();
+    CHECK(R[0] == 0u);
+    host_refuse_writes = 0;
+    R[1] = h;
+    ss_imp_CloseHandle();
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 29u);
+    CHECK(host_close_commit == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 3 && size == 0 && opens == 0);
+
+    h = call_create_file(path, GENERIC_WRITE_, 0, OPEN_EXISTING_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 3 && size == 0 && opens == 1);
+    call_write(h, out, sizeof out);
+    call_close(h);
+    CHECK(host_close_commit == 1);
+    CHECK(fstat(host_fd, &st) == 0 && st.st_size == (off_t)sizeof out);
+    CHECK(pread(host_fd, back, sizeof out, 0) == (ssize_t)sizeof out && memcmp(back, out, sizeof out) == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == sizeof out && opens == 0);
+    fclose(tmp);
+}
+
+static unsigned host_removes;
+static int host_remove_fn(void *ctx, unsigned file)
+{
+    (void)ctx;
+    (void)file;
+    host_removes++;
+    return 1;
+}
+
+static uint64_t call_create_file_delete_on_close(const char *path, uint32_t share)
+{
+    uint16_t w[260];
+    to_utf16(path, w, 260u);
+    memset(g_stack, 0, sizeof g_stack);
+    g_stack[5] = OPEN_EXISTING_;
+    g_stack[6] = ATTR_NORMAL_ | 0x04000000u;   /* FILE_FLAG_DELETE_ON_CLOSE */
+    R[1] = (uint64_t)(uintptr_t)w;
+    R[2] = GENERIC_READ_;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = share;
+    R[9] = 0;
+    ss_imp_CreateFileW();
+    return R[0];
+}
+
+/* Issue #2250 (review): a streamed user file opened with FILE_FLAG_DELETE_ON_CLOSE is removed from the host store at its last close: not at the close of
+ * that handle while another handle is open, and at the close of the only handle. */
+static void test_host_delete_on_close(void)
+{
+    static const char path[] = "C:\\Users\\user\\delete.flp";
+    ss_vfs_host_io io = { .read = host_read_fn, .write = host_write_fn, .truncate = host_truncate_fn, .close = host_close_fn, .open = host_open_fn, .remove = host_remove_fn };
+    const uint32_t share = FILE_SHARE_READ_ | FILE_SHARE_WRITE_ | 4u;
+    uint16_t w[260];
+    uint64_t ha, hd, size, wt;
+    unsigned opens;
+    FILE *tmp = tmpfile();
+
+    CHECK(tmp != NULL);
+    host_fd = fileno(tmp);
+    CHECK(ftruncate(host_fd, (off_t)4096) == 0);
+    ss_vfs_host_set_io(&io, NULL);
+    to_utf16(path, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 0, 4096, 0x20u, SS_VFS_CLOCK_START) == 0);
+
+    ha = call_create_file(path, GENERIC_READ_, share, OPEN_EXISTING_);
+    hd = call_create_file_delete_on_close(path, share);
+    CHECK(ha != SS_INVALID_HANDLE_VALUE && hd != SS_INVALID_HANDLE_VALUE);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && opens == 2);
+    call_close(hd);
+    CHECK(host_removes == 0);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && opens == 1);
+    call_close(ha);
+    CHECK(host_removes == 1);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 0);
+
+    CHECK(ss_vfs_put_host_file(w, 0, 4096, 0x20u, SS_VFS_CLOCK_START) == 0);
+    hd = call_create_file_delete_on_close(path, share);
+    CHECK(hd != SS_INVALID_HANDLE_VALUE);
+    call_close(hd);
+    CHECK(host_removes == 2);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 0);
+    fclose(tmp);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "watch") == 0) {
@@ -3538,6 +4752,14 @@ int main(int argc, char **argv)
         test_version_info_frees_the_path_once();
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "host-reopen") == 0) {
+        test_host_reopen_after_refused_truncate();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "host-close") == 0) {
+        test_host_close_after_refused_write();
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "listing") == 0) {
         test_listing_entries();
         return 0;
@@ -3546,16 +4768,64 @@ int main(int argc, char **argv)
         test_plugin_database_reopen();
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "host-move") == 0) {
+        test_host_move();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "host-folder-reuse") == 0) {
+        test_host_folder_reuse();
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "lazy-state") == 0) {
         test_lazy_state();
         return 0;
     }
-    test_vfs_save_and_replay();
+    if (argc > 1 && strcmp(argv[1], "host") == 0) {
+        test_host_stream();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "host-trunc") == 0) {
+        test_host_truncate();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "host-staged") == 0) {
+        test_host_staged_save();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "host-staged-cut") == 0) {
+        test_host_staged_failed_cut();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "host-copy") == 0) {
+        test_host_copy();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "host-copy-cut") == 0) {
+        test_host_copy_pending_cut();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "host-copy-resident") == 0) {
+        test_host_copy_resident();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "host-replace") == 0) {
+        test_host_replace_flags();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "host-dirty") == 0) {
+        test_host_dirty_after_copy_move();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "host-delete") == 0) {
+        test_host_delete_on_close();
+        return 0;
+    }
+    test_vfs_save();
     return 0;
 }
 "#;
 
-/// Compiles ss_vfs.c with C_VFS_PERSIST_HARNESS and runs its suite (`persist` or `listing`); returns the suite's stderr.
+/// Compiles ss_vfs.c with C_VFS_PERSIST_HARNESS and runs its suite (`persist`, `listing`, `lazy-state` or `host`); returns the suite's stderr.
 fn run_vfs_suite(suite: &str) -> String {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
     let pid = std::process::id();
@@ -3612,7 +4882,7 @@ fn run_vfs_suite(suite: &str) -> String {
 }
 
 #[test]
-fn vfs_empty_files_directories_and_pcm_survive_save_and_replay() {
+fn vfs_empty_files_directories_and_pcm_are_saved() {
     run_vfs_suite("persist");
 }
 
@@ -3632,6 +4902,100 @@ fn vfs_lazy_state_reports_a_large_lazy_file_without_reading_its_bytes() {
 #[test]
 fn vfs_version_info_frees_the_path_once_for_a_missing_or_invalid_name() {
     run_vfs_suite("version");
+}
+
+/// Issue #2250: a streamed user file (ss_vfs_put_host_file) has no bytes in the volume. A file of 300 MiB is put; a read and a write at offsets past 256 MiB, a refused write
+/// (ERROR_WRITE_FAULT, no byte counted) and a SetEndOfFile reach the host store, and the size seen by the guest follows them.
+#[test]
+fn vfs_streamed_user_file_reads_and_writes_past_256_mib() {
+    run_vfs_suite("host");
+}
+
+/// Issue #2250 (review): a streamed user file that is moved, alone or in a folder that holds it, leaves no journal record that removes it at the old path,
+/// and a file created at that path afterwards is not removed by the replay.
+#[test]
+fn vfs_moved_streamed_user_files_leave_no_removal_at_the_old_path() {
+    run_vfs_suite("host-move");
+}
+
+#[test]
+fn vfs_folder_removal_and_resident_move_record_changes_before_streamed_create() {
+    run_vfs_suite("host-folder-reuse");
+}
+
+/// Issue #2250 (review): a CREATE_ALWAYS open of a streamed file keeps its old bytes until the last close: a written save replaces them at the close, and a refused
+/// write leaves the error at the close and the old bytes on the host (the in-place decision of ss_vfs.c host_cut_old).
+#[test]
+fn vfs_streamed_user_file_create_always_keeps_old_bytes_until_close() {
+    run_vfs_suite("host-trunc");
+}
+
+/// Issue #2250 (review): a host that stages a save changes the committed bytes only at the close with commit: a flush does not cut them, a refused write keeps them
+/// through the close, and a truncating open that writes nothing publishes the empty file.
+#[test]
+fn vfs_streamed_save_keeps_committed_bytes_until_its_commit_close() {
+    run_vfs_suite("host-staged");
+}
+
+/// Issue #2250 (review): a CREATE_ALWAYS save whose flush is refused keeps its pending truncation: the rewrite that follows cuts the old bytes past its size at
+/// its close, so the committed file ends at the rewrite's size and no old tail is left on the host.
+#[test]
+fn vfs_failed_create_always_save_keeps_its_pending_cut_for_the_rewrite() {
+    run_vfs_suite("host-staged-cut");
+}
+
+/// Issue #2250 (review): a CopyFileW onto a streamed user file keeps its old bytes until the copy is written: a refused write leaves ERROR_WRITE_FAULT and the old
+/// bytes on the host (the copy does not truncate first), and a written copy replaces them and ends at the copied size (host_cut_old).
+#[test]
+fn vfs_copy_file_onto_a_streamed_user_file_keeps_old_bytes_until_written() {
+    run_vfs_suite("host-copy");
+}
+
+/// Issue #2250 (review): a CopyFileW that fails after a pending truncation keeps the truncation (the logical size is the part written), so a reopen does not expose
+/// the old host bytes past it, and a copy that is written cuts them.
+#[test]
+fn vfs_copy_file_failing_after_a_pending_truncation_keeps_the_cut() {
+    run_vfs_suite("host-copy-cut");
+}
+
+/// Issue #2250 (review): a CopyFileW from a streamed user file onto a resident file keeps the destination's bytes when the source read fails in the middle
+/// (ERROR_WRITE_FAULT), and a copy that is whole replaces them.
+#[test]
+fn vfs_copy_file_from_a_streamed_file_onto_a_resident_file_keeps_old_bytes_until_whole() {
+    run_vfs_suite("host-copy-resident");
+}
+
+/// Issue #2250 (review): the replace flag of a host write starts the stage empty: the first write of a truncating save and the first chunk of a CopyFileW onto a
+/// streamed file set it; the writes that continue a save, and the writes of an OPEN_EXISTING file, leave it clear.
+#[test]
+fn vfs_host_write_replace_flag_starts_the_stage_only_for_a_truncating_save() {
+    run_vfs_suite("host-replace");
+}
+
+/// Issue #2250 (review): a streamed file that a CopyFileW or a MoveFileW has placed keeps no pending commit: a read-only open and close of it flush and commit nothing.
+#[test]
+fn vfs_copy_and_move_leave_a_streamed_file_clean_for_a_later_read_only_close() {
+    run_vfs_suite("host-dirty");
+}
+
+/// Issue #2250 (review): after a refused write, the CloseHandle of each handle on a streamed user file fails (ERROR_WRITE_FAULT), not only the last one.
+#[test]
+fn vfs_close_of_each_handle_reports_a_refused_write_on_a_streamed_user_file() {
+    run_vfs_suite("host-close");
+}
+
+/// Issue #2250 (review): with the host's open wired, a reopen of a streamed file whose CREATE_ALWAYS save was refused keeps the logical size at zero (the truncation is
+/// still pending), so the old host bytes past the rewritten size are cut and the file ends at the new size.
+#[test]
+fn vfs_reopen_after_a_refused_truncating_save_cuts_the_old_bytes() {
+    run_vfs_suite("host-reopen");
+}
+
+/// Issue #2250 (review): a streamed user file opened with FILE_FLAG_DELETE_ON_CLOSE is removed from the host store at its last close, not at the close of a handle
+/// while another one is open, and the single handle that opened it removes it at its close.
+#[test]
+fn vfs_delete_on_close_removes_a_streamed_user_file_at_its_last_close() {
+    run_vfs_suite("host-delete");
 }
 
 /// Issue #2253: a listing writes `enum-dir` (the count and the request), and under Plugin database\Installed also `enum-dir-entries` (the count and
@@ -3739,8 +5103,8 @@ static const struct { const char *guest; const char *host; } seed_files[] = {
     { "msyh.ttc", "NotoSansCJKsc-subset-msyh.ttc" },
 };
 
-/* The volume of this harness: the eight substitute files of the seed, by their guest names (ss_vfs.h, ss_vfs_peek_file). */
-int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size)
+/* The volume of this harness: the eight substitute files of the seed, by their guest names. */
+static int seed_font_bytes(const uint16_t *wpath, const uint8_t **data, uint64_t *size)
 {
     static const char dir[] = "C:\\Windows\\Fonts\\";
     static uint8_t *cache[8];
@@ -3776,6 +5140,39 @@ int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size
         return 1;
     }
     return 0;
+}
+
+static int streamed_fonts, font_reads, font_frees;
+static void *font_buffer;
+
+int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size)
+{
+    return !streamed_fonts && seed_font_bytes(wpath, data, size);
+}
+
+int ss_vfs_path_read(const uint16_t *wpath, uint64_t off, void *dst, size_t len, uint64_t *size)
+{
+    const uint8_t *data;
+    if (!streamed_fonts || !seed_font_bytes(wpath, &data, size)) return 0;
+    if (dst) {
+        if (off != 0 || len != *size || font_buffer) abort();
+        memcpy(dst, data, len);
+        font_buffer = dst;
+        font_reads++;
+    }
+    return 1;
+}
+
+/* The harness compiler redirects free; count only the buffer handed to path_read. */
+#undef free
+extern void free(void *p);
+void gdi_test_free(void *p)
+{
+    if (p && p == font_buffer) {
+        font_frees++;
+        font_buffer = NULL;
+    }
+    free(p);
 }
 
 static void put_i32(uint8_t *p, int32_t v)
@@ -4023,7 +5420,13 @@ int main(int argc, char **argv)
     g_argv = argv;
     g_expect_stop = 1;
     if (setjmp(g_stop_jmp) == 0) {
-        if (argc > 8) run_draw();
+        if (argc == 9 && strcmp(argv[8], "stream") == 0) {
+            streamed_fonts = 1;
+            run_case();
+            run_case();
+            if (font_reads != 6 || font_frees != font_reads || font_buffer) abort();
+            puts("STREAM RELEASED");
+        } else if (argc > 8) run_draw();
         else run_case();
     } else {
         printf("STOP api=%s why=%s\n", g_stop_api, g_stop_why);
@@ -4320,6 +5723,7 @@ fn compile_gdi_text_harness(tag: &str) -> (TempFiles, PathBuf) {
             "-Wno-attributes",
             "-Wno-deprecated-declarations",
             "-Wno-maybe-uninitialized",
+            "-Dfree=gdi_test_free",
         ])
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
@@ -4338,6 +5742,17 @@ fn compile_gdi_text_harness(tag: &str) -> (TempFiles, PathBuf) {
         String::from_utf8_lossy(&compile.stderr),
     );
     (cleanup, bin_path)
+}
+
+#[test]
+fn gdi_text_releases_streamed_font_after_each_call() {
+    let seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harness/seeds/os-fonts");
+    let (_cleanup, bin) = compile_gdi_text_harness("streamed");
+    let mut args = gdi_text_args(&seed, "Arial", -12, 400, 0, &[0x41]);
+    args.push("stream".into());
+    let out = run_harness(&bin, &args, None);
+    assert!(out.contains("STREAM RELEASED"), "{out}");
+    assert_eq!(out.lines().filter(|line| line.starts_with("TM ")).count(), 2);
 }
 
 #[test]
@@ -6890,6 +8305,1038 @@ fn defwindowproc_answers_wm_nccreate_and_wm_create_with_a_null_lparam() {
     run_defwndproc_suite("nullparam");
 }
 
+/// Issue #2566 (S-msgbox-host): user32!MessageBoxW and user32!MessageBoxA show a modal box of the engine's own (ss_wall_ia2.c; the host window is
+/// ss_win_host_create in ss_win.c) and answer from its clicks and keys. The harness links ss_win.c, ss_class.c, ss_input.c, ss_cursor.c, ss_locale.c and ss_wall_ia2.c
+/// (the clicks of suite_inputclick go through ss_input.c; the ANSI text of MessageBoxA is converted by ss_locale.c). The GDI of the box
+/// (GetDC, FillRect, TextOutW, ReleaseDC) and the message queue of the one thread are recorded or scripted here, so each suite checks the drawn text and
+/// buttons, the answer ID, and the disabled state of the owner.
+const C_MSGBOX_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_callback.h"
+#include "ss_dispatch.h"
+#include "ss_modules.h"
+#include "ss_class.h"
+#include "ss_thread.h"
+#include "ss_win.h"
+#include "ss_wall_ia2.h"
+#include "ss_input.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+
+/* a suite that expects the run to stop (suite_osstop) runs the call in a child process and ends it there with 0 */
+static int g_expect_stop;
+
+void ss_stop(const char *api, const char *why)
+{
+    if (g_expect_stop) {
+        fprintf(stderr, "stopped as expected: ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+        _exit(0);
+    }
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
+}
+
+unsigned ss_callback_depth(void)
+{
+    return 0;
+}
+
+/* the virtual clock of the input path (ss_input.c clk): not advanced, since no timer or hover is due here, and each box is a new window (no double click) */
+uint64_t ss_sys_clock_ticks(void)
+{
+    return 0;
+}
+
+/* ss_input.c wakes the thread of a queued input event: the scripted wait of this harness has no thread to wake */
+void ss_thread_wake_check(void)
+{
+}
+
+const uint64_t ss_dispatch_count = 0;
+const ss_fn_entry ss_dispatch_table[1] = { { 0 } };
+
+/* The windows of this harness are host windows (wndproc 0), so no guest window procedure runs in them, except a window that is given one
+ * (SetWindowLongPtrW, suite_outerpaint). The guest calls are: the procedure of a scripted WM_TIMER (suite_ownerdead) destroys the window in
+ * g_destroy_in_guest, as a guest procedure may do; the first message to g_nest_proc shows a nested box (suite_outerpaint). */
+static uint64_t g_destroy_in_guest, g_nest_proc;
+static int g_nest_pending;
+static void nest_from_guest(void);
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)r8;
+    (void)r9;
+    if (rdx == 0x000Fu) {   /* WM_PAINT: a guest procedure paints and validates its update region (BeginPaint, EndPaint); the stub only validates */
+        R[1] = rcx;
+        R[2] = 0;
+        ss_imp_ValidateRect();
+    }
+    if (g_nest_pending && va == g_nest_proc) {
+        g_nest_pending = 0;
+        nest_from_guest();
+    }
+    if (g_destroy_in_guest != 0) {
+        R[1] = g_destroy_in_guest;
+        g_destroy_in_guest = 0;
+        ss_imp_DestroyWindow();
+    }
+    return 0;
+}
+
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+int ss_w_icmp(const uint16_t *a, size_t an, const uint16_t *b, size_t bn)
+{
+    size_t i, n = an < bn ? an : bn;
+
+    for (i = 0; i < n; i++) {
+        uint16_t x = ss_w_fold(a[i]), y = ss_w_fold(b[i]);
+
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return an < bn ? -1 : (an > bn ? 1 : 0);
+}
+
+/* The message queue of the one thread: a FIFO of posted messages. The wait stub below is the cooperative scheduler's job here: when the queue is empty it posts the next scripted input. */
+static ss_tqueue g_q;
+static ss_tmsg mq[32];
+static unsigned mq_n;
+
+unsigned ss_thread_current(void)
+{
+    return 0;
+}
+
+ss_tqueue *ss_thread_queue(unsigned idx, int create)
+{
+    (void)idx;
+    (void)create;
+    return &g_q;
+}
+
+int ss_thread_post(unsigned idx, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp)
+{
+    (void)idx;
+    CHECK(mq_n < 32u);
+    memset(&mq[mq_n], 0, sizeof mq[0]);
+    mq[mq_n].hwnd = hwnd;
+    mq[mq_n].msg = msg;
+    mq[mq_n].wp = wp;
+    mq[mq_n].lp = lp;
+    mq_n++;
+    return 1;
+}
+
+void ss_thread_queue_lock(void)
+{
+}
+
+void ss_thread_queue_unlock(void)
+{
+}
+
+int ss_thread_queue_find(const ss_tqueue *q, uint64_t fhwnd, uint32_t fmin, uint32_t fmax)
+{
+    (void)q;
+    (void)fhwnd;
+    (void)fmin;
+    (void)fmax;
+    return mq_n ? 0 : -1;
+}
+
+ss_tmsg ss_thread_queue_remove(ss_tqueue *q, int pos)
+{
+    ss_tmsg m = mq[pos];
+
+    (void)q;
+    memmove(&mq[pos], &mq[pos + 1], (mq_n - (unsigned)pos - 1u) * sizeof mq[0]);
+    mq_n--;
+    return m;
+}
+
+/* the message another thread sent to a window of this thread (the sent queue of ss_thread.c): one, handed out by the next retrieval of ss_win_process_sent */
+static ss_sent g_sent;
+static int g_sent_pending;
+
+ss_sent *ss_thread_dequeue_sent(unsigned idx)
+{
+    (void)idx;
+    if (!g_sent_pending) return NULL;
+    g_sent_pending = 0;
+    return &g_sent;
+}
+
+/* ---- the GDI of the box: the rectangles and the strings it draws are recorded; a paint starts with GetDC ---- */
+#define REC_MAX 32
+#define REC_TEXT 64
+static struct { int l, t, r, b; uint64_t hbr; } frects[REC_MAX];
+static unsigned nfrects;
+static char texts[REC_MAX][REC_TEXT];
+static uint16_t units[REC_MAX][REC_TEXT];
+static unsigned ntexts;
+static unsigned npaints;
+
+void ss_imp_GetDC(void)
+{
+    nfrects = 0;
+    ntexts = 0;
+    npaints++;
+    R[0] = 0xD0000u + R[1];
+}
+
+/* ReleaseDC ends a paint (R[1] is the window painted): the texts it drew are kept per window, the last paint of a window is the one checked */
+#define SNAP_MAX 256
+static struct { uint64_t host; unsigned n; char texts[REC_MAX][REC_TEXT]; } snaps[SNAP_MAX];
+static unsigned nsnaps;
+
+void ss_imp_ReleaseDC(void)
+{
+    CHECK(nsnaps < SNAP_MAX);
+    snaps[nsnaps].host = R[1];
+    snaps[nsnaps].n = ntexts;
+    memcpy(snaps[nsnaps].texts, texts, sizeof texts);
+    nsnaps++;
+    R[0] = 1;
+}
+
+/* the index in snaps of the last paint of `host`, -1 when it was never painted */
+static int last_snap(uint64_t host)
+{
+    int k;
+
+    for (k = (int)nsnaps - 1; k >= 0; k--) if (snaps[k].host == host) return k;
+    return -1;
+}
+
+void ss_imp_GetStockObject(void)
+{
+    R[0] = 0x7000u + R[1];
+}
+
+void ss_imp_FillRect(void)
+{
+    CHECK(nfrects < REC_MAX);
+    frects[nfrects].l = (int32_t)ss_ld(R[2], 4);
+    frects[nfrects].t = (int32_t)ss_ld(R[2] + 4, 4);
+    frects[nfrects].r = (int32_t)ss_ld(R[2] + 8, 4);
+    frects[nfrects].b = (int32_t)ss_ld(R[2] + 12, 4);
+    frects[nfrects].hbr = R[8];
+    nfrects++;
+    R[0] = 1;
+}
+
+void ss_imp_TextOutW(void)
+{
+    size_t n = (size_t)ss_arg(5), j;
+    const uint16_t *s = (const uint16_t *)(uintptr_t)R[9];
+
+    CHECK(ntexts < REC_MAX && n < REC_TEXT);
+    for (j = 0; j < n; j++) {
+        texts[ntexts][j] = (char)s[j];
+        units[ntexts][j] = s[j];
+    }
+    texts[ntexts][n] = 0;
+    ntexts++;
+    R[0] = 1;
+}
+
+/* ---- the script of the waits ---- */
+enum { OP_KEY, OP_CLICK, OP_HWCLICK, OP_NESTED, OP_DISABLED, OP_TIMER, OP_DRAG, OP_HWDRAG, OP_TITLE };
+typedef struct {
+    int op;
+    int outer;      /* the target: 0 the newest window of the table (the box whose loop waits), 1 the first box of the call */
+    uint32_t v;     /* OP_KEY: the virtual key; OP_CLICK / OP_HWCLICK / OP_DRAG / OP_HWDRAG: the button index of the press (0xFFFF: a client point outside the buttons); OP_DISABLED: 1 = disabled */
+    uint32_t type;  /* OP_NESTED: uType; OP_DRAG / OP_HWDRAG: the button index of the release (0xFFFF: a client point outside the buttons) */
+} step;
+static step script[16];
+static unsigned nscript, cur;
+static uint64_t g_outer, g_owner, g_nested;
+static const char *g_title_want;
+uint64_t ss_win_input_key_target(unsigned *thread);
+
+static uint64_t newest(void)
+{
+    return SS_WIN_HANDLE_BASE + (uint64_t)SS_WIN_HANDLE_STEP * ss_win_count();
+}
+
+/* the painter of the windows that are not a box's (the owners of the suites): it paints nothing, and the paint is validated */
+static void no_paint(const char *api, uint64_t h, void *ctx)
+{
+    (void)api;
+    (void)h;
+    (void)ctx;
+}
+
+/* the painter of suite_dispatchpaint: counts the paints it is asked for */
+static unsigned g_counted_paints;
+static void count_paint(const char *api, uint64_t h, void *ctx)
+{
+    (void)api;
+    (void)h;
+    (void)ctx;
+    g_counted_paints++;
+}
+
+static void post(uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp)
+{
+    (void)ss_thread_post(0, h, msg, wp, lp);
+}
+
+/* the centre of the i-th button of the last paint: the buttons are the rectangles of the box that are SS_MB_BTN_W wide, in the order of the paint */
+static void button_centre(unsigned i, int *x, int *y)
+{
+    unsigned k, n = 0;
+
+    for (k = 0; k < nfrects; k++) {
+        if (frects[k].r - frects[k].l == 84) {
+            if (n == i) {
+                *x = frects[k].l + 42;
+                *y = frects[k].t + 13;
+                return;
+            }
+            n++;
+        }
+    }
+    fprintf(stderr, "FAIL: button %u not drawn (%u buttons)\n", i, n);
+    exit(1);
+}
+
+static void wait_step(void)
+{
+    step *s;
+    uint64_t target;
+
+    if (g_outer == 0) g_outer = newest();
+    CHECK(cur < nscript);
+    s = &script[cur++];
+    target = s->outer ? g_outer : newest();
+    switch (s->op) {
+    case OP_KEY: {
+        unsigned thr = 0;
+        uint64_t routed = ss_win_input_key_target(&thr);
+
+        CHECK(routed == target);    /* the key goes to the box through the key routing of ss_win.c, not straight to it */
+        post(routed, 0x0100u, s->v, 0);
+        break;
+    }
+    case OP_TIMER:
+        post(g_owner, SS_WM_TIMER, 1, 0x1000u);    /* a non-zero procedure: its dispatch runs guest code (ss_call_guest) */
+        break;
+    case OP_TITLE: {
+        ss_win_view v;
+        size_t n = strlen(g_title_want), k;
+
+        CHECK(ss_win_get(target, &v) == 1 && v.text_len == n);    /* the box's window text is its caption, as the window table lists it */
+        for (k = 0; k < n; k++) CHECK(v.text[k] == (uint16_t)g_title_want[k]);
+        break;
+    }
+    case OP_CLICK: {
+        int x = 1, y = 1;
+        uint64_t lp;
+
+        if (s->v != 0xFFFFu) button_centre(s->v, &x, &y);
+        lp = ((uint64_t)(uint16_t)y << 16) | (uint16_t)x;
+        post(target, 0x0201u, 0, lp);    /* a click is a press and a release on the same point */
+        post(target, 0x0202u, 0, lp);
+        break;
+    }
+    case OP_DRAG: {
+        /* a press on the button v and a release on the button rel: the release is not on the button of the press, so it answers nothing */
+        int x = 1, y = 1, x2 = 1, y2 = 1;
+
+        if (s->v != 0xFFFFu) button_centre(s->v, &x, &y);
+        if (s->type != 0xFFFFu) button_centre(s->type, &x2, &y2);
+        post(target, 0x0201u, 0, ((uint64_t)(uint16_t)y << 16) | (uint16_t)x);
+        post(target, 0x0202u, 0, ((uint64_t)(uint16_t)y2 << 16) | (uint16_t)x2);
+        break;
+    }
+    case OP_HWCLICK: {
+        /* the press and the release are fed to ss_input.c as the host feeds them, at the screen point of the button (the client origin of the box + the client point) */
+        int x = 1, y = 1;
+        ss_win_iview v;
+
+        if (s->v != 0xFFFFu) button_centre(s->v, &x, &y);
+        CHECK(ss_win_input_view(g_outer, &v));
+        CHECK(ss_input_host_mouse(SS_IN_MOVE, v.ox + x, v.oy + y, 0));
+        CHECK(ss_input_host_mouse(SS_IN_BDOWN, v.ox + x, v.oy + y, SS_IN_BTN_L));
+        CHECK(ss_input_host_mouse(SS_IN_BUP, v.ox + x, v.oy + y, SS_IN_BTN_L));
+        break;
+    }
+    case OP_HWDRAG: {
+        /* the same as OP_HWCLICK with the pointer moved to the button rel while the button is held */
+        int x = 1, y = 1, x2 = 1, y2 = 1;
+        ss_win_iview v;
+
+        if (s->v != 0xFFFFu) button_centre(s->v, &x, &y);
+        if (s->type != 0xFFFFu) button_centre(s->type, &x2, &y2);
+        CHECK(ss_win_input_view(g_outer, &v));
+        CHECK(ss_input_host_mouse(SS_IN_MOVE, v.ox + x, v.oy + y, 0));
+        CHECK(ss_input_host_mouse(SS_IN_BDOWN, v.ox + x, v.oy + y, SS_IN_BTN_L));
+        CHECK(ss_input_host_mouse(SS_IN_MOVE, v.ox + x2, v.oy + y2, 0));
+        CHECK(ss_input_host_mouse(SS_IN_BUP, v.ox + x2, v.oy + y2, SS_IN_BTN_L));
+        break;
+    }
+    case OP_NESTED: {
+        static uint16_t nt[4] = { 'n', 0 }, nc[4] = { 'c', 0 };
+
+        R[1] = s->outer ? g_outer : 0;
+        R[2] = (uint64_t)(uintptr_t)nt;
+        R[8] = (uint64_t)(uintptr_t)nc;
+        R[9] = s->type;
+        ss_imp_MessageBoxW();
+        g_nested = R[0];
+        break;
+    }
+    case OP_DISABLED: {
+        ss_win_view v;
+        uint64_t w = s->outer ? g_outer : g_owner;
+
+        CHECK(ss_win_get(w, &v) == 1);
+        CHECK(((v.style & 0x08000000u) != 0) == (s->v != 0));
+        break;
+    }
+    }
+}
+
+void ss_thread_wait_message(const char *api, int kind, uint64_t fhwnd, uint32_t fmin, uint32_t fmax)
+{
+    (void)api;
+    (void)kind;
+    (void)fhwnd;
+    (void)fmin;
+    (void)fmax;
+    wait_step();
+}
+
+static void set_script(const step *s, unsigned n)
+{
+    memcpy(script, s, n * sizeof script[0]);
+    nscript = n;
+    cur = 0;
+}
+
+static void wstr(uint16_t *out, const char *s)
+{
+    size_t i;
+
+    for (i = 0; s[i]; i++) out[i] = (uint16_t)s[i];
+    out[i] = 0;
+}
+
+/* the guest stack of the import: the box's windows are destroyed through ShowWindow, which writes below R[4] */
+static _Alignas(16) uint64_t gstack[512];
+
+static uint64_t call_box(uint64_t owner, uint32_t type, const char *text, const char *cap)
+{
+    static uint16_t wt[64], wc[64];
+
+    wstr(wt, text);
+    wstr(wc, cap);
+    g_outer = 0;
+    R[4] = (uint64_t)(uintptr_t)&gstack[256];
+    R[1] = owner;
+    R[2] = (uint64_t)(uintptr_t)wt;
+    R[8] = (uint64_t)(uintptr_t)wc;
+    R[9] = type;
+    ss_imp_MessageBoxW();
+    return R[0];
+}
+
+/* SetWindowLongPtrW(h, GWLP_WNDPROC, proc): the window gets a guest procedure, so its messages reach ss_call_guest */
+static void set_wndproc(uint64_t h, uint64_t proc)
+{
+    R[1] = h;
+    R[2] = 0xFFFFFFFCu;     /* GWLP_WNDPROC (-4) */
+    R[8] = proc;
+    ss_imp_SetWindowLongPtrW();
+}
+
+/* the nested box of suite_outerpaint, shown from the guest procedure with no owner: the outer box is the newest window of the table when the
+ * procedure runs (it is created before the activation that calls the procedure) */
+static void nest_from_guest(void)
+{
+    static uint16_t nt[4] = { 'n', 0 }, nc[4] = { 'c', 0 };
+    uint64_t sv = R[4];
+
+    g_outer = newest();
+    R[4] = (uint64_t)(uintptr_t)&gstack[384];
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)nt;
+    R[8] = (uint64_t)(uintptr_t)nc;
+    R[9] = 0;
+    ss_imp_MessageBoxW();
+    g_nested = R[0];
+    R[4] = sv;
+}
+
+static const uint32_t exp_ids[7][3] = { { 1, 0, 0 }, { 1, 2, 0 }, { 3, 4, 5 }, { 6, 7, 2 }, { 6, 7, 0 }, { 4, 2, 0 }, { 2, 10, 11 } };
+static const char *const exp_labels[7][3] = {
+    { "OK", NULL, NULL }, { "OK", "Cancel", NULL }, { "Abort", "Retry", "Ignore" }, { "Yes", "No", "Cancel" },
+    { "Yes", "No", NULL }, { "Retry", "Cancel", NULL }, { "Cancel", "Try Again", "Continue" },
+};
+static const uint32_t exp_n[7] = { 1, 2, 3, 3, 2, 2, 3 };
+static const uint32_t exp_esc[7] = { 1, 2, 0, 2, 7, 2, 2 };
+
+static void suite_buttons(void)
+{
+    uint32_t kind, def, k;
+
+    for (kind = 0; kind < 7; kind++) {
+        for (def = 0; def < 4; def++) {
+            static const step enter[1] = { { OP_KEY, 0, 0x0D, 0 } };
+            uint32_t d = def >= exp_n[kind] ? 0u : def;
+            uint64_t ret;
+
+            set_script(enter, 1);
+            ret = call_box(0, kind | (def << 8), "t", "c");
+            CHECK(ret == exp_ids[kind][d]);
+            CHECK(cur == 1);
+            CHECK(ntexts == 2u + exp_n[kind]);
+            CHECK(strcmp(texts[0], "c") == 0 && strcmp(texts[1], "t") == 0);
+            for (k = 0; k < exp_n[kind]; k++) CHECK(strcmp(texts[2 + k], exp_labels[kind][k]) == 0);
+        }
+    }
+}
+
+static void suite_clicks(void)
+{
+    uint32_t kind, i;
+
+    for (kind = 0; kind < 7; kind++) {
+        for (i = 0; i < exp_n[kind]; i++) {
+            static step click[1] = { { OP_CLICK, 0, 0, 0 } };
+            uint64_t ret;
+
+            click[0].v = i;
+            set_script(click, 1);
+            ret = call_box(0, kind, "t", "c");
+            CHECK(ret == exp_ids[kind][i]);
+        }
+        if (exp_esc[kind] != 0) {
+            static const step esc[1] = { { OP_KEY, 0, 0x1B, 0 } };
+            set_script(esc, 1);
+            CHECK(call_box(0, kind, "t", "c") == exp_esc[kind]);
+        }
+    }
+    {
+        /* a click on the caption answers nothing; the Escape of a type with no Cancel, No or OK is ignored: Enter answers */
+        static const step caption_then_enter[2] = { { OP_CLICK, 0, 0xFFFF, 0 }, { OP_KEY, 0, 0x0D, 0 } };
+        static const step esc_then_enter[2] = { { OP_KEY, 0, 0x1B, 0 }, { OP_KEY, 0, 0x0D, 0 } };
+
+        set_script(caption_then_enter, 2);
+        CHECK(call_box(0, 1, "t", "c") == 1);
+        CHECK(cur == 2);
+        set_script(esc_then_enter, 2);
+        CHECK(call_box(0, 2, "t", "c") == 3);
+        CHECK(cur == 2);
+    }
+}
+
+/* A press and a release on each button through the input path (ss_input.c: the hit test is sent to the host window, which answers HTCLIENT by its
+ * default processing, so the release reaches the box as WM_LBUTTONUP). The answer is the button's ID, and a press on the caption answers nothing. */
+static void suite_inputclick(void)
+{
+    uint32_t kind, i;
+
+    for (kind = 0; kind < 7; kind++) {
+        for (i = 0; i < exp_n[kind]; i++) {
+            static step click[1] = { { OP_HWCLICK, 0, 0, 0 } };
+
+            click[0].v = i;
+            set_script(click, 1);
+            CHECK(call_box(0, kind, "t", "c") == exp_ids[kind][i]);
+            CHECK(cur == 1);
+        }
+    }
+    {
+        static const step caption_then_enter[2] = { { OP_HWCLICK, 0, 0xFFFF, 0 }, { OP_KEY, 0, 0x0D, 0 } };
+
+        set_script(caption_then_enter, 2);
+        CHECK(call_box(0, 1, "t", "c") == 1);
+        CHECK(cur == 2);
+    }
+}
+
+/* A press on one button and a release on another answers nothing: the box keeps waiting, and Enter or a click that presses and releases on one button answers then.
+ * MB_YESNOCANCEL (type 3) with the default Cancel (MB_DEFBUTTON3, ID 2): a box that answered the release would return Yes (6) or No (7), not the default. */
+static void suite_drag(void)
+{
+    static const step drag_enter[2] = { { .op = OP_DRAG, .v = 0, .type = 1 }, { .op = OP_KEY, .v = 0x0D } };
+    static const step drag_click[2] = { { .op = OP_DRAG, .v = 0, .type = 1 }, { .op = OP_CLICK, .v = 1 } };
+    static const step drag_back_click[2] = { { .op = OP_DRAG, .v = 1, .type = 0 }, { .op = OP_CLICK, .v = 0 } };
+    static const step drag_outside_enter[2] = { { .op = OP_DRAG, .v = 0, .type = 0xFFFF }, { .op = OP_KEY, .v = 0x0D } };
+    static const step hw_drag_enter[2] = { { .op = OP_HWDRAG, .v = 0, .type = 1 }, { .op = OP_KEY, .v = 0x0D } };
+    static const step hw_drag_click[2] = { { .op = OP_HWDRAG, .v = 0, .type = 1 }, { .op = OP_HWCLICK, .v = 1 } };
+
+    set_script(drag_enter, 2);
+    CHECK(call_box(0, 3 | (2u << 8), "t", "c") == 2);
+    CHECK(cur == 2);
+    set_script(drag_click, 2);
+    CHECK(call_box(0, 3 | (2u << 8), "t", "c") == 7);
+    CHECK(cur == 2);
+    set_script(drag_back_click, 2);
+    CHECK(call_box(0, 3 | (2u << 8), "t", "c") == 6);
+    CHECK(cur == 2);
+    set_script(drag_outside_enter, 2);
+    CHECK(call_box(0, 3 | (2u << 8), "t", "c") == 2);
+    CHECK(cur == 2);
+    set_script(hw_drag_enter, 2);
+    CHECK(call_box(0, 3 | (2u << 8), "t", "c") == 2);
+    CHECK(cur == 2);
+    set_script(hw_drag_click, 2);
+    CHECK(call_box(0, 3 | (2u << 8), "t", "c") == 7);
+    CHECK(cur == 2);
+}
+
+static void suite_owner(void)
+{
+    static const step check_then_enter[2] = { { OP_DISABLED, 0, 1, 0 }, { OP_KEY, 0, 0x0D, 0 } };
+    static const step enter[1] = { { OP_KEY, 0, 0x0D, 0 } };
+    ss_win_view v;
+
+    g_owner = ss_win_host_create("test", 0, 0, 0, 100, 100, no_paint, NULL);
+    CHECK(ss_win_get(g_owner, &v) == 1 && (v.style & 0x08000000u) == 0u);
+
+    set_script(check_then_enter, 2);
+    CHECK(call_box(g_owner, 0, "t", "c") == 1);
+    CHECK(ss_win_get(g_owner, &v) == 1 && (v.style & 0x08000000u) == 0u);
+
+    set_script(enter, 1);
+    CHECK(call_box(0, 0, "t", "c") == 1);
+
+    ss_win_host_enable(g_owner, 0);
+    CHECK(ss_win_get(g_owner, &v) == 1 && (v.style & 0x08000000u) != 0u);
+    set_script(check_then_enter, 2);
+    CHECK(call_box(g_owner, 0, "t", "c") == 1);
+    CHECK(ss_win_get(g_owner, &v) == 1 && (v.style & 0x08000000u) != 0u);
+}
+
+static void suite_title(void)
+{
+    static const step title_then_enter[2] = { { OP_TITLE, 0, 0, 0 }, { OP_KEY, 0, 0x0D, 0 } };
+
+    g_title_want = "Language change";
+    set_script(title_then_enter, 2);
+    CHECK(call_box(0, 0, "t", "Language change") == 1);
+}
+
+static void suite_nested(void)
+{
+    static step outer[7];
+    ss_win_view v;
+
+    g_owner = ss_win_host_create("test", 0, 0, 0, 100, 100, no_paint, NULL);
+    outer[0] = (step){ OP_DISABLED, 0, 1, 0 };
+    outer[1] = (step){ OP_NESTED, 1, 0, 4u };
+    outer[2] = (step){ OP_DISABLED, 1, 1, 0 };
+    outer[3] = (step){ OP_KEY, 0, 0x1B, 0 };
+    outer[4] = (step){ OP_DISABLED, 1, 0, 0 };
+    outer[5] = (step){ OP_DISABLED, 0, 1, 0 };
+    outer[6] = (step){ OP_KEY, 1, 0x0D, 0 };
+    set_script(outer, 7);
+    CHECK(call_box(g_owner, 0, "t", "c") == 1);
+    CHECK(cur == 7);
+    CHECK(g_nested == 7u);
+    CHECK(ss_win_get(g_owner, &v) == 1 && (v.style & 0x08000000u) == 0u);
+}
+
+static void suite_ansi(void)
+{
+    static const step enter[1] = { { OP_KEY, 0, 0x0D, 0 } };
+    uint64_t ret;
+
+    set_script(enter, 1);
+    g_outer = 0;
+    R[4] = (uint64_t)(uintptr_t)&gstack[256];
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)"A\nB";
+    R[8] = (uint64_t)(uintptr_t)"Cap";
+    R[9] = 0;
+    ss_imp_MessageBoxA();
+    ret = R[0];
+    CHECK(ret == 1);
+    CHECK(ntexts == 4u);
+    CHECK(strcmp(texts[0], "Cap") == 0 && strcmp(texts[1], "A") == 0 && strcmp(texts[2], "B") == 0 && strcmp(texts[3], "OK") == 0);
+
+    /* CP_ACP is CP1252 (ss_emulated_locale.acp): 0x80 is U+20AC and 0xE9 is U+00E9, the units that are drawn (not the bytes as Latin-1 units) */
+    set_script(enter, 1);
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)"\x80\xE9";
+    R[8] = (uint64_t)(uintptr_t)"Cap";
+    R[9] = 0;
+    ss_imp_MessageBoxA();
+    ret = R[0];
+    CHECK(ret == 1);
+    CHECK(ntexts == 3u);
+    CHECK(units[1][0] == 0x20ACu && units[1][1] == 0x00E9u);
+}
+
+/* the window with the keyboard focus of the one thread (GetFocus), 0 when none */
+static uint64_t focus_now(void)
+{
+    ss_imp_GetFocus();
+    return R[0];
+}
+
+/* A window of the thread has the focus when the box is shown: the Enter key must reach the box (OP_KEY checks the routing), and the focus goes back to that
+ * window when the box closes, both when it is an unowned window and when it is the owner. */
+static void suite_focus(void)
+{
+    static const step enter[1] = { { OP_KEY, 0, 0x0D, 0 } };
+    uint64_t other;
+
+    other = ss_win_host_create("test", 0, 300, 300, 100, 100, no_paint, NULL);
+    ss_win_host_focus("test", other);
+    CHECK(focus_now() == other);
+    set_script(enter, 1);
+    CHECK(call_box(0, 0, "t", "c") == 1);
+    CHECK(cur == 1);
+    CHECK(focus_now() == other);
+
+    g_owner = ss_win_host_create("test", 0, 0, 0, 100, 100, no_paint, NULL);
+    ss_win_host_focus("test", g_owner);
+    CHECK(focus_now() == g_owner);
+    set_script(enter, 1);
+    CHECK(call_box(g_owner, 0, "t", "c") == 1);
+    CHECK(cur == 1);
+    CHECK(focus_now() == g_owner);
+}
+
+/* The owner is destroyed by a guest procedure that runs in the box's loop (a dispatched WM_TIMER): the owned host goes with it, and the box ends with
+ * the Escape answer (IDCANCEL of OK / Cancel) instead of waiting for a message of a window that is gone. */
+static void suite_ownerdead(void)
+{
+    static const step timer[1] = { { OP_TIMER, 0, 0, 0 } };
+    ss_win_view v;
+
+    g_owner = ss_win_host_create("test", 0, 0, 0, 100, 100, no_paint, NULL);
+    g_destroy_in_guest = g_owner;
+    set_script(timer, 1);
+    CHECK(call_box(g_owner, 1, "t", "c") == 2);
+    CHECK(cur == 1);
+    CHECK(g_destroy_in_guest == 0);
+    CHECK(ss_win_get(g_owner, &v) == 1 && !v.live);
+    CHECK(ss_win_get(g_outer, &v) == 1 && !v.live);
+}
+
+/* The owner of the box is a window with a guest procedure, and it is the active window. The activation of the box sends it a message, and the
+ * procedure shows a nested box before the outer box has been painted (its first WM_PAINT is still pending). The nested loop retrieves that paint:
+ * the outer box must be painted there by its own painter, not only validated, so its last paint draws the caption, the text and the button. */
+static void suite_outerpaint(void)
+{
+    static const step answers[2] = { { OP_KEY, 0, 0x0D, 0 }, { OP_KEY, 1, 0x0D, 0 } };
+    uint64_t owner;
+    int k;
+
+    owner = ss_win_host_create("test", 0, 0, 0, 100, 100, no_paint, NULL);
+    set_wndproc(owner, 0x400000u);
+    ss_win_host_focus("test", owner);
+    g_nest_proc = 0x400000u;
+    g_nest_pending = 1;
+    set_script(answers, 2);
+    CHECK(call_box(0, 0, "t", "c") == 1);
+    CHECK(g_nest_pending == 0);
+    CHECK(cur == 2);
+    CHECK(g_nested == 1u);
+    k = last_snap(g_outer);
+    CHECK(k >= 0);
+    CHECK(snaps[k].n == 3u);
+    CHECK(strcmp(snaps[k].texts[0], "c") == 0 && strcmp(snaps[k].texts[1], "t") == 0 && strcmp(snaps[k].texts[2], "OK") == 0);
+}
+
+/* A WM_PAINT that a guest's own message pump retrieves (DispatchMessage) goes to the window's painter, and the window is validated: it is not
+ * retrieved again (the same message would come back on every retrieval). */
+static void suite_dispatchpaint(void)
+{
+    uint8_t msg[64];
+    uint64_t h, hv;
+    uint32_t mv = SS_WM_PAINT;
+
+    h = ss_win_host_create("test", 0, 0, 0, 100, 100, count_paint, NULL);
+    CHECK(ss_win_has_paint(0) == 1);
+    memset(msg, 0, sizeof msg);
+    hv = h;
+    memcpy(msg + SS_MSG_OFF_HWND, &hv, sizeof hv);
+    memcpy(msg + SS_MSG_OFF_MESSAGE, &mv, sizeof mv);
+    R[1] = (uint64_t)(uintptr_t)msg;
+    ss_imp_DispatchMessageW();
+    CHECK(g_counted_paints == 1u);
+    CHECK(ss_win_has_paint(0) == 0);
+}
+
+/* A host window has no guest procedure, and every way of sending it a message reaches call_wndproc: SendMessageW answers it as DefWindowProcW does
+ * (HTCLIENT for WM_NCHITTEST inside the window, the painter for WM_PAINT). The owner's procedure can send it one (GetFocus gives the box while it is shown). */
+static void suite_sendmsg(void)
+{
+    uint64_t h = ss_win_host_create("test", 0, 0, 0, 100, 100, count_paint, NULL);
+
+    R[1] = h;
+    R[2] = SS_WM_NCHITTEST;
+    R[8] = 0;
+    R[9] = (50u << 16) | 50u;
+    ss_imp_SendMessageW();
+    CHECK(R[0] == (uint64_t)SS_HTCLIENT);
+
+    g_counted_paints = 0;
+    R[1] = h;
+    R[2] = SS_WM_PAINT;
+    R[8] = 0;
+    R[9] = 0;
+    ss_imp_SendMessageW();
+    CHECK(g_counted_paints == 1u);
+    CHECK(ss_win_has_paint(0) == 0);
+}
+
+/* The message another thread sent to the box's host window is answered in the receiving thread (ss_win_process_sent, the retrieval of the drag loop):
+ * the result is the default processing's answer, and the sender is woken. */
+static void suite_sentmsg(void)
+{
+    uint64_t h = ss_win_host_create("test", 0, 0, 0, 100, 100, no_paint, NULL);
+
+    memset(&g_sent, 0, sizeof g_sent);
+    g_sent.hwnd = h;
+    g_sent.msg = SS_WM_NCHITTEST;
+    g_sent.lp = (50u << 16) | 50u;
+    g_sent_pending = 1;
+    ss_win_process_sent("test");
+    CHECK(g_sent_pending == 0);
+    CHECK(g_sent.done == 1);
+    CHECK(g_sent.result == (uint64_t)SS_HTCLIENT);
+}
+
+/* an OS worker thread (ss_is_os_worker) gives the engine's notice: no window is made, nothing stops, and the owner thread (the first one to make a window) is still the main thread */
+static void *os_thread_notice(void *arg)
+{
+    (void)arg;
+    ss_is_os_worker = 1;
+    ss_msgbox_notice("The selected audio output could not be used.");
+    ss_is_os_worker = 0;
+    return NULL;
+}
+
+static void suite_osnotice(void)
+{
+    static const step enter[1] = { { OP_KEY, 0, 0x0D, 0 } };
+    pthread_t t;
+
+    CHECK(ss_win_count() == 0);
+    CHECK(pthread_create(&t, NULL, os_thread_notice, NULL) == 0);
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(ss_win_count() == 0);
+    set_script(enter, 1);
+    CHECK(call_box(0, 0, "t", "c") == 1);
+}
+
+/* a guest's MessageBox on an OS worker thread stops by name (the child process ends with 0 at the stop, see ss_stop) */
+static void suite_osstop(void)
+{
+    int st = 0;
+    pid_t pid = fork();
+
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        g_expect_stop = 1;
+        ss_is_os_worker = 1;
+        (void)call_box(0, 0, "t", "c");
+        _exit(3);
+    }
+    CHECK(waitpid(pid, &st, 0) == pid);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
+int main(int argc, char **argv)
+{
+    const char *suite = argc > 1 ? argv[1] : "";
+
+    if (strcmp(suite, "buttons") == 0) suite_buttons();
+    else if (strcmp(suite, "clicks") == 0) suite_clicks();
+    else if (strcmp(suite, "inputclick") == 0) suite_inputclick();
+    else if (strcmp(suite, "drag") == 0) suite_drag();
+    else if (strcmp(suite, "owner") == 0) suite_owner();
+    else if (strcmp(suite, "nested") == 0) suite_nested();
+    else if (strcmp(suite, "ansi") == 0) suite_ansi();
+    else if (strcmp(suite, "focus") == 0) suite_focus();
+    else if (strcmp(suite, "ownerdead") == 0) suite_ownerdead();
+    else if (strcmp(suite, "outerpaint") == 0) suite_outerpaint();
+    else if (strcmp(suite, "dispatchpaint") == 0) suite_dispatchpaint();
+    else if (strcmp(suite, "sendmsg") == 0) suite_sendmsg();
+    else if (strcmp(suite, "sentmsg") == 0) suite_sentmsg();
+    else if (strcmp(suite, "osnotice") == 0) suite_osnotice();
+    else if (strcmp(suite, "osstop") == 0) suite_osstop();
+    else if (strcmp(suite, "title") == 0) suite_title();
+    else {
+        fprintf(stderr, "unknown suite `%s`\n", suite);
+        return 2;
+    }
+    return 0;
+}
+"#;
+
+fn run_msgbox_suite(suite: &str) {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let base = env::temp_dir().join(format!("ss_msgbox_{}_{suite}", std::process::id()));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_MSGBOX_HARNESS).expect("write C message box harness");
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+            // ss_win.c compares an int with a size_t at two lines (356, 8083); the product build does not pass -Wextra.
+            "-Wno-sign-compare",
+            "-pthread",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_win.c"))
+        .arg(runtime_dir.join("ss_class.c"))
+        .arg(runtime_dir.join("ss_input.c"))
+        .arg(runtime_dir.join("ss_cursor.c"))
+        .arg(runtime_dir.join("ss_locale.c"))
+        .arg(runtime_dir.join("ss_wall_ia2.c"))
+        .arg("-lm")
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile message box test");
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .arg(suite)
+        .output()
+        .expect("run compiled message box test");
+    assert!(
+        run.status.success(),
+        "message box `{suite}` test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn msgbox_modal_seven_button_sets_draw_their_labels_and_enter_answers_the_default() {
+    run_msgbox_suite("buttons");
+}
+
+#[test]
+fn msgbox_modal_click_on_a_button_and_escape_answer_the_button_id() {
+    run_msgbox_suite("clicks");
+}
+
+#[test]
+fn msgbox_modal_press_and_release_through_the_input_path_answer_the_button() {
+    run_msgbox_suite("inputclick");
+}
+
+#[test]
+fn msgbox_modal_press_and_release_on_different_buttons_answer_nothing_until_enter_or_a_matching_click() {
+    run_msgbox_suite("drag");
+}
+
+#[test]
+fn msgbox_modal_window_text_is_the_caption_the_window_table_lists() {
+    run_msgbox_suite("title");
+}
+
+#[test]
+fn msgbox_modal_owner_is_disabled_while_the_box_is_shown_and_restored_after() {
+    run_msgbox_suite("owner");
+}
+
+#[test]
+fn msgbox_modal_nested_box_keeps_the_outer_answer_and_the_owner_states() {
+    run_msgbox_suite("nested");
+}
+
+#[test]
+fn msgbox_modal_ansi_form_draws_the_split_text_and_answers_enter() {
+    run_msgbox_suite("ansi");
+}
+
+#[test]
+fn msgbox_modal_takes_the_keyboard_focus_and_gives_it_back_when_it_closes() {
+    run_msgbox_suite("focus");
+}
+
+#[test]
+fn msgbox_modal_owner_destroyed_during_the_loop_ends_the_box_with_escape() {
+    run_msgbox_suite("ownerdead");
+}
+
+#[test]
+fn msgbox_modal_outer_box_is_painted_by_a_nested_loop_before_its_first_paint() {
+    run_msgbox_suite("outerpaint");
+}
+
+#[test]
+fn msgbox_modal_paint_retrieved_by_dispatch_message_is_painted_and_validated() {
+    run_msgbox_suite("dispatchpaint");
+}
+
+#[test]
+fn msgbox_modal_sendmessage_to_the_host_window_gets_its_default_processing() {
+    run_msgbox_suite("sendmsg");
+}
+
+#[test]
+fn msgbox_modal_sent_message_to_the_host_window_is_answered_by_its_default_processing() {
+    run_msgbox_suite("sentmsg");
+}
+
+#[test]
+fn msgbox_modal_notice_from_an_os_worker_thread_is_not_stopped_and_leaves_the_owner_alone() {
+    run_msgbox_suite("osnotice");
+}
+
+#[test]
+fn msgbox_modal_box_from_an_os_worker_thread_stops_by_name() {
+    run_msgbox_suite("osstop");
+}
+
 /// Issue #2060: d3d8.dll (virtual module N = 47, ss_modules.c) for the LoadLibraryW of Fruity LSD (#2045). The harness links the
 /// loader and the module table only. The module loads, and again to the same handle; it has no export row, so GetProcAddress
 /// gives NULL and 127. propsys.dll stays absent.
@@ -7674,17 +10121,15 @@ void ss_imp_ILVideo_LoadBitmap(void)
 }
 
 /* the volume holds one file: the unlifted DLL, which is not a module this build can run */
-int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size)
+int ss_vfs_guest_is_file(const char *api, uint64_t guest)
 {
-    static const uint8_t image[2] = { 'M', 'Z' };
+    const uint16_t *wpath = (const uint16_t *)(uintptr_t)guest;
     size_t i;
+    (void)api;
     g_peek_calls++;
     for (i = 0; unlifted_path[i]; i++)
         if (wpath[i] != (uint8_t)unlifted_path[i]) return 0;
-    if (wpath[i] != 0) return 0;
-    *data = image;
-    *size = sizeof image;
-    return 1;
+    return wpath[i] == 0;
 }
 
 static void to_utf16(const char *s, uint16_t *buf, size_t cap)
@@ -10968,4 +13413,134 @@ fn gl_command_ring_two_threads_200k_records_arrive_in_order() {
 #[test]
 fn gl_command_ring_consumer_close_releases_a_blocked_producer() {
     run_gl_command_ring_suite("closed");
+}
+
+const C_CPU_LOAD_CAPTION_HARNESS: &str = r#"
+#include <assert.h>
+#include <math.h>
+#include <sys/mman.h>
+#include "ss_runtime.h"
+#include "ss_callback.h"
+#include "ss_hle.h"
+
+uint64_t R[16];
+ss_eflags FL;
+static uint64_t toolbar[0x810 / 8], gauge[0x3b8 / 8];
+static uint8_t xmm[16 * 16];
+static unsigned calls;
+static const char *expected;
+static uint64_t stored;
+
+void *ss_xmm_native_ptr(void) { return xmm; }
+
+uint64_t ss_call_guest(uint64_t va, uint64_t target, uint64_t text, uint64_t r8, uint64_t r9) {
+    assert(va == 0x7f31e0 && target == (uintptr_t)gauge && !r8 && !r9);
+    assert(ss_ld(text - 12, 2) == 1200 && ss_ld(text - 10, 2) == 2);
+    assert(ss_ld(text - 8, 4) == UINT32_MAX);
+    assert(ss_ld(text - 4, 4) == strlen(expected));
+    for (size_t i = 0; i <= strlen(expected); i++) assert(ss_ld(text + i * 2, 2) == (unsigned char)expected[i]);
+    stored = text;
+    calls++;
+    R[0] = R[1] = R[2] = 0;
+    FL.zf = 0;
+    xmm[32] = 0;
+    return 0;
+}
+
+static void __attribute__((noinline)) scribble_stack(void) {
+    volatile unsigned char junk[4096];
+    memset((void *)junk, 0x5a, sizeof junk);
+}
+
+static void check(const char *caption, unsigned expected_calls) {
+    expected = caption;
+    unsigned before = calls;
+    uint64_t regs[16];
+    memcpy(regs, R, sizeof regs);
+    FL.zf = 1;
+    xmm[32] = 37;
+    assert(ss_hle_cpu_load_caption() == 0);
+    assert(calls - before == expected_calls);
+    assert(memcmp(regs, R, sizeof regs) == 0 && FL.zf == 1 && xmm[32] == 37);
+    if (expected_calls) {
+        scribble_stack();
+        for (size_t i = 0; i <= strlen(caption); i++) assert(ss_ld(stored + i * 2, 2) == (unsigned char)caption[i]);
+    }
+}
+
+int main(void) {
+    void *base = (void *)0x015df000;
+    const size_t size = 0x01940000 - (uintptr_t)base;
+    assert(mmap(base, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == base);
+    const uint64_t ring = 0x193fbc8;
+    uint64_t ret = 0x11fb7b5;
+    R[4] = (uintptr_t)&ret;
+    R[1] = ring;
+    R[2] = 3;
+    ss_st(0x15dff90, 8, 0x193fbb0);
+    ss_st(0x15e2eb8, 8, 0x16ba6d0);
+    ss_st(0x15e4528, 8, 0x193fb78);
+    ss_st(0x15e1ed8, 8, 0x193fbb8);
+    ss_st(0x16ba6d0, 8, (uintptr_t)toolbar);
+    toolbar[0] = 0xdc66a8;
+    toolbar[0x808 / 8] = (uintptr_t)gauge;
+    gauge[0] = 0x7c6e60;
+    ss_st(ring - 8, 8, 3);
+
+    const float height = 20.0f, samples[] = {0.006f, 7.6f, 20.0f};
+    memcpy((void *)0x193fbb8, &height, sizeof height);
+    memcpy((void *)(uintptr_t)ring, samples, sizeof samples);
+    ss_st(0x193fbb0, 8, 0);
+    check(NULL, 0); // no history written
+    ss_st(0x193fbb0, 8, ring);
+
+    ss_st(0x193fb78, 4, 1);
+    check("0%", 1); // real sub-percent sample, even though Position is unchanged
+    ss_st(0x193fb78, 4, 2);
+    check("38%", 1);
+    ss_st(0x193fb78, 4, 0);
+    check("100%", 1); // wrapped cursor: use the newest entry, not the first
+    assert(memcmp((void *)(uintptr_t)ring, samples, sizeof samples) == 0);
+    assert(gauge[0x398 / 8] == 0);
+
+    ss_st(0x193fb78, 4, 3);
+    check(NULL, 0); // invalid cursor
+    ss_st(0x193fb78, 4, 1);
+    const float bad = NAN;
+    memcpy((void *)(uintptr_t)ring, &bad, sizeof bad);
+    check(NULL, 0); // invalid measurement
+    ret = 0x6817fd;
+    memcpy((void *)(uintptr_t)ring, samples, sizeof samples);
+    check(NULL, 0); // another caller of the history utility must not set the caption
+    assert(munmap(base, size) == 0);
+}
+"#;
+
+#[test]
+fn cpu_load_caption_uses_the_newest_guest_history_sample() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let runtime = root.join("lift/runtime");
+    let base = root.join(format!(".tmp-cpu-load-caption-{}", std::process::id()));
+    let c = base.with_extension("c");
+    let bin = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c.clone(), bin.clone()]);
+    fs::write(&c, C_CPU_LOAD_CAPTION_HARNESS).expect("write CPU Load test harness");
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-Wl,--gc-sections",
+        ])
+        .arg("-I")
+        .arg(&runtime)
+        .arg(&c)
+        .arg(runtime.join("ss_hle.c"))
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("compile CPU Load test harness");
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    assert!(Command::new(bin).status().expect("run CPU Load test harness").success());
 }

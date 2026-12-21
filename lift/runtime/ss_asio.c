@@ -35,7 +35,6 @@ void ss_imp_CreateEventW(void) __attribute__((weak));
 void ss_imp_ResetEvent(void) __attribute__((weak));
 void ss_imp_CloseHandle(void) __attribute__((weak));
 int ss_event_host_set(uint64_t h) __attribute__((weak));
-void ss_vfs_restore_put(const uint16_t *w, size_t n, uint8_t *data, uint64_t size) __attribute__((weak));
 void ss_imp_RegCreateKeyExW(void) __attribute__((weak));
 void ss_imp_RegSetValueExW(void) __attribute__((weak));
 void ss_imp_RegCloseKey(void) __attribute__((weak));
@@ -1176,7 +1175,7 @@ void ss_asio_seed_environment(void)
     if (seeded) return;
     seeded = 1;
 
-    if (ss_vfs_restore_put) {
+    {
         static const char dll_path[] = SS_ASIO_DLL_PATH;
         uint16_t wp[128];
         size_t i, n = strlen(dll_path);
@@ -1186,7 +1185,8 @@ void ss_asio_seed_environment(void)
             stub[0] = 'M';
             stub[1] = 'Z';
             for (i = 0; i < n; i++) wp[i] = (uint16_t)(unsigned char)dll_path[i];
-            ss_vfs_restore_put(wp, n, stub, 64u);
+            wp[n] = 0;
+            (void)ss_vfs_put_file(wp, stub, 64u);
         }
     }
 

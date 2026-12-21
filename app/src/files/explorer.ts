@@ -808,7 +808,11 @@ export class Explorer {
         name = existing;
       }
       this.finished = true;
-      sel.done({ paths: [joinPath(this.cwd, name)], filterIndex: this.filterIndex });
+      sel.done({
+        paths: [joinPath(this.cwd, name)],
+        filterIndex: this.filterIndex,
+        ...(existing !== null ? { replace: true } : {}),
+      });
     } catch (e) {
       fail(describeError(e));
     }

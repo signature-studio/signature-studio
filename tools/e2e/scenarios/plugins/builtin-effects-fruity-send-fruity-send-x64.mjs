@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-fruity-send-fruity-send-x64',
   covers: ['plugins/effects/fruity-send-fruity-send-x64', 'plugins/window/effects-fruity-send-fruity-send-x64', 'plugins/param/effects-fruity-send-fruity-send-x64', 'plugins/audio/effects-fruity-send-fruity-send-x64', 'plugins/stop/effects-fruity-send-fruity-send-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Fruity Send", kind: 'effects' });
   },

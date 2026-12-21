@@ -12,8 +12,7 @@ export const SCREEN_MAX = { width: 7680, height: 4320 } as const;
 /** the device pixel ratio as the engine reads it, ratio x 10000 (lift/runtime/ss_screen.h: SS_SCREEN_DPR_MIN_E4..SS_SCREEN_DPR_MAX_E4; outside them the engine uses SS_SCREEN_DPR_DEFAULT_E4, 100%) */
 export const DPR_E4 = { min: 2500, max: 50000, def: 10000 } as const;
 
-/** what the beacon says about the display (decision 0212): the guest's screen, whether the engine reported it, the room and the device pixel ratio. `mode`, `source`, `dpi` and `follow` are the fields of beacon version 3 (the
- *  server still accepts the other values of records stored earlier); the page has one mode: fit, from the default, the DPI of the ratio the engine started with (null outside 96 to 384), following the room live. */
+/** what the beacon says about the display (decision 0212): the guest's screen, whether the engine reported it, the room and the device pixel ratio. `mode`, `source`, `dpi` and `follow` are the fields of beacon version 3; the page has one mode: fit, from the default, the DPI of the ratio the engine started with (null outside 96 to 384), following the room live. */
 export interface GuestScreenInfo {
   mode: 'fit';
   source: 'default';

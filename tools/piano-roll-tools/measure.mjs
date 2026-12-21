@@ -13,7 +13,7 @@
 //     Its drop-down is the new top-level TQuickPopupMenuWindow.
 //   - the item: reached by Down presses (TOOL_ITEMS: the number of presses, the first item is 1 press), then Enter.
 //   - "Start creating" (chord progression only): a button that the window table does not list. Its centre is START_CREATING, a fraction of the tool window's rectangle (the window is found by its class).
-//   - riff machine: the item first opens a Warning box (TMsgForm; the guest's text is read with window.__app.guestText; the presets need Sytrus); Enter closes it (as a user does), and then the
+//   - riff machine: the item first opens a Warning box (TMsgForm, or the empty-class host window of a MessageBoxW box; the guest's text is read with window.__app.guestText; the presets need Sytrus); Enter closes it (as a user does), and then the
 //     window "Piano roll - riff machine" (TPRScoreCreatorForm) is the tool window.
 //   - riff machine's Accept (#1430): the window has no place for it in the table and no fixed position in the code. searchAccept presses the centres of a grid over the window's rectangle (ACCEPT_GRID: the search's steps, not a place), one by one, each held down and released.
 //     For each press: the window's rectangle is read while the button is held (pressedAt: the press changed the look of the window) and after the release (closed: the window is no longer in the table).
@@ -43,6 +43,8 @@ const PIANO_ROLL_CAPTION = 'Piano roll';
 const MENU_BAR_CLASS = 'TNewMenu';
 const POPUP_CLASS = 'TQuickPopupMenuWindow';
 const WARNING_CLASS = 'TMsgForm';
+// a MessageBoxW box of the engine (lift/runtime/ss_wall_ia2.c, Issue #2566) is a host window of ss_win.c with no class: the window table lists it with an empty class
+const HOST_BOX_CLASS = '';
 const KEY_ESCAPE = 27, KEY_ENTER = 13, KEY_DOWN = 40, KEY_F7 = 118;
 // the label TOOLS in the menu bar, as fractions of the bar's rectangle (the 7th of its 8 labels)
 const TOOLS_LABEL = { fx: 0.819, fy: 0.45 };
@@ -335,7 +337,7 @@ async function runOnce(bundleDir, tool, dpr, { logFile, shotDir }) {
         steps.push(`${item.downs} Down, Enter`);
         await sleep(ACTION_WAIT_MS);
         let afterItem = await wins();
-        const warnings = afterItem.filter((w) => w.cls === WARNING_CLASS && !w.child && !beforeItem.includes(w.lid));
+        const warnings = afterItem.filter((w) => (w.cls === WARNING_CLASS || w.cls === HOST_BOX_CLASS) && !w.child && !beforeItem.includes(w.lid));
         for (const w of warnings) await closeWarning(w, first);
         if (warnings.length) afterItem = await wins();
         return { beforeItem, afterItem };
@@ -381,7 +383,7 @@ async function runOnce(bundleDir, tool, dpr, { logFile, shotDir }) {
           if (!closed) {
             const extra = list.filter((w) => !w.child && !topBefore.includes(w.lid));
             for (const w of extra) {
-              if (w.cls === WARNING_CLASS) { search.warnings++; res.warnings.push(`${w.text || WARNING_CLASS}: (after a press of the search; its text not read)`); await press(KEY_ENTER, 'Enter'); }
+              if (w.cls === WARNING_CLASS || w.cls === HOST_BOX_CLASS) { search.warnings++; res.warnings.push(`${w.text || WARNING_CLASS}: (after a press of the search; its text not read)`); await press(KEY_ENTER, 'Enter'); }
               else { search.popups++; await press(KEY_ESCAPE, 'Escape'); }
               await sleep(400);
             }

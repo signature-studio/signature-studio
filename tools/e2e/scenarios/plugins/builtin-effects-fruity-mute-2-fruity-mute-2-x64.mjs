@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-effects-fruity-mute-2-fruity-mute-2-x64',
   covers: ['plugins/effects/fruity-mute-2-fruity-mute-2-x64', 'plugins/window/effects-fruity-mute-2-fruity-mute-2-x64', 'plugins/param/effects-fruity-mute-2-fruity-mute-2-x64', 'plugins/audio/effects-fruity-mute-2-fruity-mute-2-x64', 'plugins/stop/effects-fruity-mute-2-fruity-mute-2-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "Fruity Mute 2", kind: 'effects' });
   },

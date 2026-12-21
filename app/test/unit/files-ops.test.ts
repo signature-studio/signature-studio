@@ -13,7 +13,6 @@ import {
   roomProblem,
   scanFolder,
 } from '../../src/files/ops.ts';
-import { MAX_FILES } from '../../src/engine/filedlg.ts';
 import { readZipDirectory, ZIP_LIMITS, ZipLimitError } from '../../src/files/zip-read.ts';
 
 /** the stand-in's listing gives bare entries; a real one gives each file's handle, which OpfsFs reads the size through */
@@ -227,24 +226,14 @@ describe('the name-conflict question (Resolver)', () => {
 });
 
 describe('scanFolder (the engine folder dialog)', () => {
-  it('stops listing once the volume cannot take a further file', async () => {
+  it('reads only metadata for every file in a folder with more than 512 entries', async () => {
     const { root, fs } = fsWith();
-    for (let i = 0; i < MAX_FILES + 88; i++)
-      await root.getFileHandle(`f${String(i).padStart(4, '0')}`, { create: true });
-    const fit = await scanFolder(fs, '/');
-    expect(fit.items.length).toBe(MAX_FILES - 1);
-    expect(fit.stopped).toBe(true);
-    expect(fit.seen).toBe(MAX_FILES - 1);
-  });
-
-  it('reads the sizes of the files it looks at, not of the whole folder', async () => {
-    const { root, fs } = fsWith();
-    for (let i = 0; i < MAX_FILES + 2000; i++)
-      await root.getFileHandle(`f${String(i).padStart(5, '0')}`, { create: true });
+    for (let i = 0; i < 600; i++) await root.getFileHandle(`f${i}`, { create: true });
     const reads = [...root.files.values()].map((f) => vi.spyOn(f, 'getFile'));
     const fit = await scanFolder(fs, '/');
-    expect(fit.items.length).toBe(MAX_FILES - 1);
-    expect(reads.reduce((n, s) => n + s.mock.calls.length, 0)).toBeLessThanOrEqual(MAX_FILES - 1 + 32);
+    expect(fit.items).toHaveLength(600);
+    expect(fit.seen).toBe(600);
+    expect(reads.reduce((n, s) => n + s.mock.calls.length, 0)).toBe(600);
   });
 
   it('lists a folder that fits whole, without stopping', async () => {
@@ -252,7 +241,6 @@ describe('scanFolder (the engine folder dialog)', () => {
     await root.getFileHandle('only.wav', { create: true });
     const fit = await scanFolder(fs, '/');
     expect(fit.items.map((i) => i.opfs)).toEqual(['/only.wav']);
-    expect(fit.stopped).toBe(false);
     expect(fit.left).toBe(0);
   });
 });

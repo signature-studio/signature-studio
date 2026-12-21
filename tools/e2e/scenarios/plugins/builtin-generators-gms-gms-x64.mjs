@@ -5,7 +5,7 @@ import { pluginSteps } from '../../lib/plugins.mjs';
 export default defineScenario({
   id: 'plugins/builtin-generators-gms-gms-x64',
   covers: ['plugins/generators/gms-gms-x64', 'plugins/window/generators-gms-gms-x64', 'plugins/param/generators-gms-gms-x64', 'plugins/audio/generators-gms-gms-x64', 'plugins/stop/generators-gms-gms-x64'],
-  expectFail: '#1953',
+  expectFail: '#2521',
   async run({ guest }) {
     return pluginSteps(guest, { name: "GMS", kind: 'generators' });
   },
