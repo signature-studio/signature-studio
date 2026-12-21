@@ -1,0 +1,3 @@
+# Issue #2539: EasyFLAC_x64.dll（インストーラの Shared フォルダの FLAC の DLL、394,240 B）。FLAC の書き出しが読む補助。Plugin database の本体の行は無い。キーは素の名前で、固定モジュールに同じ名前は無い（lift/harness/b2d2/modules.tsv）。hook: none（Delphi の実行環境は無く、import は kernel32.dll だけ: inputs/installer-files.tsv）。omit: -（setjmp エントリは自動検出、#1370）。SizeOfImage 413,696 B（0x65000）は、sha256 が一致する実物（展開済みの Shared\EasyFLAC_x64.dll）の PE 任意ヘッダから計測した。tools/plugin-layout/image-sizes.mjs は補助の行を出さないので（inputs/plugin-classes.tsv は本体だけ）、SG_x64.dll などの他の補助の行と同じく実物から計測して inputs/plugin-image-sizes.tsv に記録した。構築時は ss-build が実物の値を読み、基底表の大きさと照合する。
+key	guest	role	sha256	size	hook	args	omit
+easyflac_x64.dll	Shared\EasyFLAC_x64.dll	補助	cd2d670f29381613d496be517d7e90bfcb5c3aae9ee3bf43ccffdf84612bfd69	394240	none	--pdata	-
