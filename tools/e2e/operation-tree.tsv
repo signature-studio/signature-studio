@@ -355,7 +355,7 @@ topbar/command/undo	topbar	action	Undo(直前の操作を戻す)	topbar/command/
 topbar/command/save-as	topbar	action	Save as(保存のウィンドウ)	topbar/command/save-as	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
 topbar/command/render	topbar	action	Render(レンダリングのウィンドウ)	topbar/command/render	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
 topbar/command/edit-audio	topbar	action	Edit audio(音声の編集のウィンドウ)	topbar/command/edit-audio	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
-topbar/hint/tooltip	topbar	action	ヒントバー(マウスを部品に止めた時の文字)	topbar/hint/tooltip	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/hint/tooltip	topbar	action	ヒントバー(マウスを部品に止めた時の文字)	topbar/hint/tooltip	features/topbar.tsv	scenarios/topbar/hint-tooltip.mjs (ウィンドウ一覧のパネル #9(Song position)の中心に止める。ヒントの「Song position」をゲストのメモリの文字列として読み、表示の前後で出現箇所の数が変わることを見る(実測 10 → 14)。ヒント枠の画素の変化も確かめる)	index
 context-menu/channel-rack	root	context-menu	Channel rack				index
 context-menu/channel-rack/open	context-menu/channel-rack	action	right-click Channel rack	windows/popup/right-click-channel-rack	TStepSeqForm lid 17, offset 20,60 in its rectangle	drop-down lid 170 at 392,142 162x344	index
 context-menu/mixer	root	context-menu	Mixer				index
