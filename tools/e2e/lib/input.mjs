@@ -12,9 +12,6 @@ import { guestText, windowTable, menuBarRect, menuLabelPlace, POPUP, MAIN_FORM }
 import { absoluteRect, parseDump, rootOf } from './dump.mjs';
 import { decodePicture, regionHash } from './picture.mjs';
 
-export const WS_THICKFRAME = 0x00040000;
-export const WS_MAXIMIZE = 0x01000000;
-export const WS_MINIMIZE = 0x20000000;
 export const EDGE_CSS = { N: 'ns-resize', S: 'ns-resize', E: 'ew-resize', W: 'ew-resize', NE: 'nesw-resize', SW: 'nesw-resize', NW: 'nwse-resize', SE: 'nwse-resize' };
 // the Piano roll's grid as fractions of its rectangle: where the pointer is put in turn (tools/cursor/measure.mjs PENCIL_POINTS)
 export const PENCIL_POINTS = [[0.5, 0.5], [0.3, 0.5], [0.7, 0.5], [0.5, 0.75], [0.3, 0.75], [0.7, 0.75], [0.5, 0.3], [0.8, 0.9]];
@@ -342,14 +339,6 @@ export function edgePoint(r, dir) {
   const x = dir.includes('W') ? r.x + 2 : dir.includes('E') ? r.x + r.w - 3 : r.x + Math.floor(r.w / 2);
   const y = dir.includes('N') ? r.y + 2 : dir.includes('S') ? r.y + r.h - 3 : r.y + Math.floor(r.h / 2);
   return { x, y };
-}
-
-/** the sizable windows of a desk (WS_THICKFRAME, not maximised or minimised, visible): the Piano roll first */
-export function sizableWindows(desk) {
-  return windowsOf(desk.table).filter((w) => {
-    const st = desk.styles.get(w.lid);
-    return st !== undefined && (st & WS_THICKFRAME) !== 0 && (st & (WS_MAXIMIZE | WS_MINIMIZE)) === 0 && w.vis !== false && w.rect && w.rect.w >= 150 && w.rect.h >= 150;
-  }).sort((a, b) => Number(isPianoRoll(b)) - Number(isPianoRoll(a)));
 }
 
 // ---- clipboard -----------------------------------------------------------------------------------------------------
@@ -1296,39 +1285,72 @@ export async function hintCase({ guest, page }, mode, side = 'left') {
 
 // ---- the cursor ----------------------------------------------------------------------------------------------------
 
-/** the pointer over the rename box (a text field): the cursor is the I-beam ('text') */
-export async function cursorText({ guest, page }) {
-  const r = await openRename(guest);
-  const cands = r.fresh.filter((w) => w.rect && w.rect.w > 20 && w.rect.h > 8);
-  if (cands.length === 0) { await closeFresh(guest, r.base); return fail(guest, ['no box after F2']); }
-  // the box must be the window on top at the point (a box under another window gets that window's cursor): the point is one where the table has the box on top
-  const t = await windowTable(guest);
-  const spots = (b) => [[0.5, 0.5], [0.25, 0.5], [0.75, 0.5], [0.5, 0.25], [0.5, 0.75]].map(([fx, fy]) => ({ x: Math.floor(b.rect.x + b.rect.w * fx), y: Math.floor(b.rect.y + b.rect.h * fy) }));
-  let box = null, pt = null;
-  for (const b of cands) {
-    const on = spots(b).find((p) => topmostAt(t, p.x, p.y) === b.lid);
-    if (on) { box = b; pt = on; break; }
+/** true when the engine trace shows TQuickEdit (hwnd, lid) chose IDC_IBEAM (32513) as its final SetCursor inside a WM_SETCURSOR span */
+export function fieldChoseIbeam(lines, hwnd, lid) {
+  if (!hwnd || hwnd === '0' || hwnd === '0x0') return false;
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].includes(`wndproc: in input ${hwnd} lid=${lid} cls="TQuickEdit" `) || !lines[i].includes(' WM_SETCURSOR ')) continue;
+    const end = lines.findIndex((line, j) => j > i && line.includes(`wndproc: out input ${hwnd} lid=${lid} `) && line.includes(' WM_SETCURSOR '));
+    if (end <= i) continue;
+    const setLines = lines.slice(i + 1, end).filter((line) => line.includes('window-api: SetCursor '));
+    if (setLines.length > 0 && setLines[setLines.length - 1].includes(' idc=32513 ')) return true;
   }
-  if (!box) { box = cands[0]; pt = spots(box)[0]; }
-  const top = topmostAt(t, pt.x, pt.y);
-  const css = await cursorAt(guest, page, pt.x, pt.y);
-  await closeFresh(guest, r.base);
-  return { ok: css === 'text', engineState: await stateOf(guest), notes: [`the pointer over the box (${box.cls}, ${box.rect.w}x${box.rect.h}) at ${pt.x},${pt.y}${top === box.lid ? ' (the box is on top there)' : ` (the box is not on top there: window ${top} is)`}: cursor ${css}`] };
+  return false;
 }
 
-/** the window the table has on top at a guest point: a top-level window other than the main form (the last listed), else the last visible child that holds the point, else the main form (0: none) */
-function topmostAt(t, x, y) {
-  const holds = (q) => q && x >= q.x && x < q.x + q.w && y >= q.y && y < q.y + q.h;
-  const tops = t.top.filter((w) => w.cls !== MAIN_FORM && holds(w));
-  if (tops.length > 0) return tops[tops.length - 1].lid;
-  let hit = null;
-  for (const c of t.children) if (c.vis && holds(absoluteRect(t, c.lid))) hit = c.lid;
-  if (hit !== null) return hit;
-  const main = t.top.find((w) => w.cls === MAIN_FORM && holds(w));
-  return main ? main.lid : 0;
+/** true when the cursor at a window edge matches its direction (L-061: exact CSS sizing cursor, or a guest picture cursor distinct from the window's interior cursor) */
+export function edgeCursorMatches(dir, css, pic, interiorCss) {
+  return css === EDGE_CSS[dir] || (pic !== null && Boolean(interiorCss) && css !== interiorCss);
 }
 
-/** the window edges of a sizable window: the cursor over each edge (2 px inside) is the resize cursor of its direction (the window must be on top there) */
+/** move the pointer to a guest point while window-API trace is on, returning the settled cursor, the matching move hit, and trailing trace lines */
+async function moveAndTrace(guest, page, x, y) {
+  const from = await guest.ev('window.__app.engineCount()');
+  await cursorAt(guest, page, x, y);
+  const settled = await settle(page);
+  const css = await deskCursor(page);
+  const { lines } = await guest.ev(`window.__app.engineLogSince(${Number(from)})`);
+  const at = lines.map(parseHit).findLastIndex((r) => r?.what === 'move' && r.x === x && r.y === y);
+  const hit = at >= 0 ? parseHit(lines[at]) : null;
+  return { settled, css, hit, cursorTrace: at >= 0 ? lines.slice(at + 1) : [] };
+}
+
+/** the pointer over the channel rename box (TNameEditForm > TQuickEdit): the engine routes WM_SETCURSOR to the edit field, the field selects IDC_IBEAM (32513), #desktop shows 'text', and dismissing the box exposes the underlying target */
+export async function cursorText({ guest, page }) {
+  const { base, fresh } = await openRename(guest);
+  let closed = false;
+  try {
+    const table = await windowTable(guest);
+    const form = fresh.find((w) => w.cls === 'TNameEditForm');
+    const field = fresh.find((w) => w.cls === 'TQuickEdit' && w.rect && rootOf(table, w.lid)?.lid === form?.lid);
+    if (!form || !field) return fail(guest, ['no rename text field after F2']);
+    const { x, y, w, h } = field.rect;
+    const px = x + Math.floor(w / 2), py = y + Math.floor(h / 2);
+    await traceOn(guest);
+    try {
+      const { hit, css, settled, cursorTrace: lines } = await moveAndTrace(guest, page, px, py);
+      const choseIbeam = hit?.ht === 1 && fieldChoseIbeam(lines, hit.final, field.lid);
+      closed = (await closeFresh(guest, base)).length === 0;
+      // Repeat at the exact same desktop point after dismissing the field. Move away first so the
+      // return is a new mouse event, not a read of the last cursor from the now-closed window.
+      await guest.move(await guest.pointAt(px >= 12 ? px - 12 : px + 12, py));
+      const under = await moveAndTrace(guest, page, px, py);
+      const exposed = closed && under.settled && under.hit && hitWindowed(under.hit) && under.hit.final !== hit?.final && under.css !== 'text';
+      const describe = (value) => (typeof value === 'string' && value.startsWith('image-set(') ? 'guest cursor picture' : value);
+      return {
+        ok: settled && choseIbeam && css === 'text' && Boolean(exposed),
+        engineState: await stateOf(guest),
+        notes: [`rename field lid ${field.lid} at ${px},${py}: hit ${hit?.final ?? 'none'}, field chose IDC_IBEAM ${choseIbeam}, cursor ${describe(css)}; after Escape: hit ${under.hit?.final ?? 'none'}, cursor ${describe(under.css)}, underlying target exposed ${Boolean(exposed)}`],
+      };
+    } finally {
+      await guest.ev('window.__app.windowApiTrace(false)');
+    }
+  } finally {
+    if (!closed) await closeFresh(guest, base);
+  }
+}
+
+/** the window edges of a resizable window (Settings, TMIDIForm): the cursor over each edge (2 px inside) is the resize cursor of its direction, distinct from the window's interior cursor (L-061), and the window must be on top there */
 export async function cursorEdges({ guest, page }, dirs) {
   const base = lidsOf(await windowTable(guest));
   const resizable = (desk) => windowsOf(desk.table).filter((x) => x.cls === 'TMIDIForm' && x.vis !== false && x.rect && x.rect.w >= 150 && x.rect.h >= 150);
@@ -1347,18 +1369,29 @@ export async function cursorEdges({ guest, page }, dirs) {
   const w = cands[0];
   const root = rootOf(desk.table, w.lid)?.lid ?? 0;
   const rows = [];
-  const measure = async (dir, requested) => {
-    const p = edgePoint(w.rect, dir);
-    const covered = topLidAt(desk.table.top, p.x, p.y) !== root;
-    const css = await cursorAt(guest, page, p.x, p.y);
-    const pic = css.startsWith('image-set(') ? (await appCursor(page)).picture : null;
-    const id = pic ? `picture ${createHash('sha1').update(css).digest('hex').slice(0, 8)}` : css;
-    rows.push({ dir, at: `${p.x},${p.y}`, css: id, expected: EDGE_CSS[dir], covered, requested, match: css === EDGE_CSS[dir] || pic !== null });
-  };
-  for (const dir of dirs) await measure(dir, true);
   const refs = ['N', 'E'].filter((d) => !dirs.includes(d));
-  for (const dir of refs) await measure(dir, false);
-  await closeFresh(guest, base);
+  let interiorCss = null;
+  let interiorId = 'covered';
+  const cx = w.rect.x + Math.floor(w.rect.w / 2), cy = w.rect.y + Math.floor(w.rect.h / 2);
+  try {
+    if (topLidAt(desk.table.top, cx, cy) === root) {
+      interiorCss = await cursorAt(guest, page, cx, cy);
+      const interiorPic = typeof interiorCss === 'string' && interiorCss.startsWith('image-set(') ? (await appCursor(page)).picture : null;
+      interiorId = interiorPic ? `picture ${createHash('sha1').update(interiorCss).digest('hex').slice(0, 8)}` : String(interiorCss);
+    }
+    const measure = async (dir, requested) => {
+      const p = edgePoint(w.rect, dir);
+      const covered = topLidAt(desk.table.top, p.x, p.y) !== root;
+      const css = await cursorAt(guest, page, p.x, p.y);
+      const pic = typeof css === 'string' && css.startsWith('image-set(') ? (await appCursor(page)).picture : null;
+      const id = pic ? `picture ${createHash('sha1').update(css).digest('hex').slice(0, 8)}` : css;
+      rows.push({ dir, at: `${p.x},${p.y}`, css: id, expected: EDGE_CSS[dir], covered, requested, match: edgeCursorMatches(dir, css, pic, interiorCss) });
+    };
+    for (const dir of dirs) await measure(dir, true);
+    for (const dir of refs) await measure(dir, false);
+  } finally {
+    await closeFresh(guest, base);
+  }
   const at = (d) => rows.find((r) => r.dir === d)?.css;
   const pairs = [['N', 'S'], ['E', 'W'], ['NE', 'SW'], ['NW', 'SE']].filter(([a, b]) => at(a) !== undefined && at(b) !== undefined);
   const pairsSame = pairs.every(([a, b]) => at(a) === at(b));
@@ -1369,7 +1402,7 @@ export async function cursorEdges({ guest, page }, dirs) {
   const pairNote = pairs.length ? `; opposite edges share a cursor ${pairsSame}, the pairs differ ${distinct}` : '';
   const refNote = diagonals.length && refs.length ? `; the diagonals differ from N and E (${diagOk})` : '';
   const requestedRows = rows.filter((r) => r.requested);
-  return { ok: requestedRows.every((r) => r.match && !r.covered) && pairsSame && (pairs.length < 2 || distinct) && diagOk && vhOk, engineState: await stateOf(guest), notes: [`${w.child ? 'child' : 'top-level'} ${w.cls} "${w.label}" ${w.rect.w}x${w.rect.h} at ${w.rect.x},${w.rect.y}: ${rows.map((r) => `${r.dir} ${r.css}${r.match ? '' : ` (expected ${r.expected})`}${r.covered ? ' covered' : ''}${r.requested ? '' : ' (reference)'}`).join('; ')}${pairNote}${refNote}; N and E differ ${vhOk}`], results: rows };
+  return { ok: requestedRows.every((r) => r.match && !r.covered) && pairsSame && (pairs.length < 2 || distinct) && diagOk && vhOk, engineState: await stateOf(guest), notes: [`${w.child ? 'child' : 'top-level'} ${w.cls} "${w.label}" ${w.rect.w}x${w.rect.h} at ${w.rect.x},${w.rect.y} (interior ${interiorId} at ${cx},${cy}): ${rows.map((r) => `${r.dir} ${r.css}${r.match ? '' : ` (expected ${r.expected})`}${r.covered ? ' covered' : ''}${r.requested ? '' : ' (reference)'}`).join('; ')}${pairNote}${refNote}; N and E differ ${vhOk}`], results: rows };
 }
 
 /** the Piano roll's pencil (the Draw tool): the cursor is a picture (image-set) at the page's device pixel ratio; `size` also checks the picture's CSS size and hot spot */
