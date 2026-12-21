@@ -10,6 +10,9 @@
 #define SS_WIC_SLOT_BASE UINT64_C(0x7FF980000000)
 #define SS_WIC_SLOT_STEP UINT64_C(0x10)
 
+/* 1 if rclsid is CLSID_WICImagingFactory1 or 2, the classes that ss_wic_cocreate serves (ss_ole.c's CoGetClassObject stops for them: no class factory is modelled). */
+int ss_wic_serves_clsid(uint64_t rclsid);
+
 /* CoCreateInstance hook (called from ss_ole.c). Returns 1 if rclsid matched CLSID_WICImagingFactory1/2. */
 int ss_wic_cocreate(uint64_t rclsid, uint64_t outer, uint32_t clsctx, uint64_t riid, uint64_t ppv, uint32_t *hr);
 

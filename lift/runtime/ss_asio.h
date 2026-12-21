@@ -14,6 +14,9 @@
 #define SS_ASIO_DRV_NAME   "Signature Studio ASIO"
 #define SS_ASIO_DLL_PATH   "C:\\Windows\\System32\\ss_asio.dll"
 
+/* 1 if rclsid is CLSID_SignatureStudioASIO, the class that ss_asio_cocreate serves (ss_ole.c's CoGetClassObject stops for it: no class factory is modelled). */
+int ss_asio_serves_clsid(uint64_t rclsid);
+
 /* CoCreateInstance hook (called from ss_ole.c). Returns 1 if rclsid matched CLSID_SignatureStudioASIO. */
 int ss_asio_cocreate(uint64_t rclsid, uint64_t outer, uint32_t clsctx, uint64_t riid, uint64_t ppv, uint32_t *hr);
 /* Indirect call slot hook (called from ss_win.c ss_win_try_thunk). Returns 1 if va is an IASIO slot. */

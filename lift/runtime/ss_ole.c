@@ -30,6 +30,9 @@ extern void ss_imp_GlobalSize(void) __attribute__((weak));
 extern int ss_filedlg_cocreate(uint64_t rclsid, uint64_t punkouter, uint32_t clsctx, uint64_t riid, uint64_t ppv, uint32_t *hr) __attribute__((weak));
 extern int ss_asio_cocreate(uint64_t rclsid, uint64_t punkouter, uint32_t clsctx, uint64_t riid, uint64_t ppv, uint32_t *hr) __attribute__((weak));
 extern int ss_wic_cocreate(uint64_t rclsid, uint64_t punkouter, uint32_t clsctx, uint64_t riid, uint64_t ppv, uint32_t *hr) __attribute__((weak));
+extern int ss_filedlg_serves_clsid(uint64_t rclsid) __attribute__((weak));
+extern int ss_asio_serves_clsid(uint64_t rclsid) __attribute__((weak));
+extern int ss_wic_serves_clsid(uint64_t rclsid) __attribute__((weak));
 
 static void check_thread(const char *api)
 {
@@ -999,6 +1002,35 @@ void ss_imp_CoCreateInstance(void)
         if (ss_asio_cocreate != NULL && ss_asio_cocreate(g, R[2], (uint32_t)R[8], R[9], ppv, &hr)) { R[0] = hr; return; }
         if (ss_wic_cocreate != NULL && ss_wic_cocreate(g, R[2], (uint32_t)R[8], R[9], ppv, &hr)) { R[0] = hr; return; }
     }
+    snprintf(path, sizeof path, "CLSID\\%s", a);
+    if (reg_has_key(api, SS_HKEY_CLASSES_ROOT, path)) ss_stop(api, "the CLSID is registered in the virtual registry: no class of this virtual machine is implemented (decision 0129)");
+    snprintf(path, sizeof path, "SOFTWARE\\Classes\\CLSID\\%s", a);
+    if (reg_has_key(api, SS_HKEY_LOCAL_MACHINE, path)) ss_stop(api, "the CLSID is registered in the virtual registry: no class of this virtual machine is implemented (decision 0129)");
+    snprintf(path, sizeof path, "Software\\Classes\\CLSID\\%s", a);
+    if (reg_has_key(api, SS_HKEY_CURRENT_USER, path)) ss_stop(api, "the CLSID is registered in the virtual registry: no class of this virtual machine is implemented (decision 0129)");
+    R[0] = SS_HR_REGDB_E_CLASSNOTREG;
+}
+
+/* ---- ole32!CoGetClassObject ----
+ * Learn (CoGetClassObject): HRESULT f(REFCLSID rclsid rcx, DWORD dwClsContext rdx, COSERVERINFO *pServerInfo r8, REFIID riid r9, LPVOID *ppv [5]); "ppv ... Upon failure, *ppv contains NULL";
+ * REGDB_E_CLASSNOTREG for a class that is not registered. The same registration test as CoCreateInstance above. No class factory is modelled, so a CLSID that CoCreateInstance serves (ss_filedlg.c,
+ * ss_asio.c, ss_wic.c) stops by name: REGDB_E_CLASSNOTREG there would contradict CoCreateInstance. A CLSID that the virtual registry holds stops for the same reason. A NULL rclsid or ppv stops, as in CoCreateInstance. */
+void ss_imp_CoGetClassObject(void)
+{
+    static const char api[] = "CoGetClassObject";
+    uint64_t g = R[1], ppv = ss_arg(5);
+    uint16_t txt[GUID_CHARS + 1];
+    char a[GUID_CHARS + 1], path[96];
+    unsigned i;
+
+    check_thread(api);
+    if (g == 0) ss_stop(api, "rclsid is NULL: the page does not define it");
+    if (ppv == 0) ss_stop(api, "ppv is NULL: the page does not define it");
+    guid_text(g, txt);
+    for (i = 0; i <= GUID_CHARS; i++) a[i] = (char)txt[i];
+    ss_st(ppv, 8, 0);
+    if ((ss_filedlg_serves_clsid != NULL && ss_filedlg_serves_clsid(g)) || (ss_asio_serves_clsid != NULL && ss_asio_serves_clsid(g)) || (ss_wic_serves_clsid != NULL && ss_wic_serves_clsid(g)))
+        ss_stop(api, "the CLSID is served by CoCreateInstance, which has no class factory here: not modelled (decision 0129)");
     snprintf(path, sizeof path, "CLSID\\%s", a);
     if (reg_has_key(api, SS_HKEY_CLASSES_ROOT, path)) ss_stop(api, "the CLSID is registered in the virtual registry: no class of this virtual machine is implemented (decision 0129)");
     snprintf(path, sizeof path, "SOFTWARE\\Classes\\CLSID\\%s", a);

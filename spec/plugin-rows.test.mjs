@@ -157,6 +157,46 @@ try {
   ok('Data: 同じ guest の行が 2 つなら、例外', fails(dataDir(`${DATA_HEAD}${BLUR}\t${BLUR}\t${SHA_BLUR}\t152\n${BLUR}\t${BLUR}\t${SHA_BLUR}\t152\n`), /not unique/), 'yes');
   ok('Data: 実物の lift/plugins/sytrus/data.tsv の 109 行は、Sytrus の seed の行(@lazy-file:)になる',
     pluginRows(path.join(ROOT, 'lift/plugins')).seed.filter((r) => r[1].startsWith('@lazy-file:plugins/Plugins/Fruity/Generators/Sytrus/Data/')).length, 109);
+
+  // 7. FLEX の遅延表(Issue #2547): 13 行は inputs/installer-files.tsv の同じ綴り・SHA-256・大きさ。フォルダ直下のファイルも data.tsv の行になる
+  const LINES = (text) => text.split(/\r\n|\r|\n/).filter((l) => l !== '' && !l.startsWith('#'));
+  const flexTable = LINES(fs.readFileSync(path.join(ROOT, 'lift/harness/seeds/flex-lazy-data.tsv'), 'utf8'))
+    .slice(1)
+    .map((l) => {
+      const [guest, installer, sha256, size] = l.split('\t');
+      return { guest, installer, sha256, size: Number(size) };
+    });
+  const installerFiles = new Map(
+    LINES(fs.readFileSync(path.join(ROOT, 'inputs/installer-files.tsv'), 'utf8'))
+      .filter((l) => !l.startsWith('guest\t'))
+      .map((l) => {
+        const f = l.split('\t');
+        return [f[0], { size: Number(f[1]), sha256: f[2] }];
+      }),
+  );
+  ok('FLEX の遅延表: 13 行(FLEX のフォルダ直下 8 件・既定のプリセット 1 件・初期パック 4 件)', flexTable.length, 13);
+  ok('FLEX の遅延表: 各行は inputs/installer-files.tsv の同じ綴り・SHA-256・大きさ',
+    flexTable.filter((r) => { const want = installerFiles.get(r.installer); return r.installer !== r.guest || !want || want.sha256 !== r.sha256 || want.size !== r.size; }).map((r) => r.guest), []);
+  ok('FLEX の遅延表: 行はどれも許された場所の下にあり、DLL・exe は無い',
+    flexTable.filter((r) => !(/^Plugins\\Fruity\\Generators\\FLEX\\[^\\]+$/.test(r.guest) || r.guest === 'Data\\System\\FLEX.fst' || /^Data\\Patches\\Packs\\FLEX\\Packs\\[^\\]+$/.test(r.guest)) || /\.(dll|exe)$/i.test(r.guest)).map((r) => r.guest), []);
+  ok('FLEX の遅延表: 合計は 7,381,931 B', flexTable.reduce((sum, r) => sum + r.size, 0), 7381931);
+  const flexCache = flexTable.find((r) => r.guest === 'Plugins\\Fruity\\Generators\\FLEX\\cache.json');
+  const FLEX_SHA = 'b5d2bc32c9113e17f9a53bb1dc880d9f5c3907ea9441d37e15999b5713bf7dfc';
+  const flexDir = (dataText) => {
+    const dir = plugins({ flex: `${HEADER}\ngenerators.flex.flex_x64.dll\tPlugins\\Fruity\\Generators\\FLEX\\FLEX_x64.dll\t本体\t${FLEX_SHA}\t5194752\tnone\t\t-\n` });
+    fs.writeFileSync(path.join(dir, 'flex', 'data.tsv'), dataText);
+    return dir;
+  };
+  const flexRow = (guest) => {
+    const row = flexTable.find((r) => r.guest === guest);
+    return `${DATA_HEAD}${row.guest}\t${row.installer}\t${row.sha256}\t${row.size}\n`;
+  };
+  ok('FLEX: フォルダ直下の cache.json は data.tsv の行で、@lazy-file: の seed 行になる',
+    pluginRows(flexDir(flexRow(flexCache.guest))).seed.slice(1).map((r) => r.join('\t')),
+    [`${GUEST}${flexCache.guest}\t@lazy-file:plugins/Plugins/Fruity/Generators/FLEX/cache.json\t${flexCache.sha256}`]);
+  ok('FLEX: 直下のファイルの下にさらに階層があれば、例外', fails(flexDir(`${DATA_HEAD}Plugins\\Fruity\\Generators\\FLEX\\sub\\cache.json\tPlugins\\Fruity\\Generators\\FLEX\\sub\\cache.json\t${flexCache.sha256}\t${flexCache.size}\n`), /folder's own files/), 'yes');
+  ok('FLEX: 直下の .exe は data.tsv に書けない', fails(flexDir(`${DATA_HEAD}Plugins\\Fruity\\Generators\\FLEX\\Tool.exe\tPlugins\\Fruity\\Generators\\FLEX\\Tool.exe\t${flexCache.sha256}\t${flexCache.size}\n`), /an \.exe/), 'yes');
+  ok('FLEX: 直下でも Plugins\\Fruity\\<kind>\\<folder> の外なら、例外', fails(flexDir(`${DATA_HEAD}Plugins\\Fruity\\Generators\\cache.json\tPlugins\\Fruity\\Generators\\cache.json\t${flexCache.sha256}\t${flexCache.size}\n`), /folder's own files/), 'yes');
   const SHA_EXE = '66100a71d04bddf340bc8f56a1823846662ad44f4b422c7059dad4b2eb32f1e7';
   const EXE_ROW = ['plugin-manager.pluginmanager.dll', 'System\\Tools\\Plugin Manager\\PluginManager.exe', '補助', SHA_EXE, '7158856', 'none', '', '-'].join('\t');
   const exe = pluginRows(plugins({ 'plugin-manager': `${HEADER}\n${EXE_ROW}\n` }));
