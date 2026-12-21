@@ -530,7 +530,8 @@ static void asio_thread_body(uint64_t arg)
 }
 
 /* ---- Internal lifecycle helpers ---- */
-/* The page opens the microphone while the guest's input stream runs: the host hears about a change only (ss_tp_asio_input) */
+/* This is driver state, not a recording gesture. The page may release an
+ * already-open microphone when the input stream stops. */
 static int input_requested;
 
 static void asio_set_input_request(int on)

@@ -10,7 +10,11 @@
 #include "ss_runtime.h"
 #include "ss_audio_ring.h"
 #include "ss_audio_transport.h"
+#include "ss_callback.h"
+#include "ss_hle.h"
 #include "ss_sys.h"
+#include "ss_thread.h"
+#include "ss_wall_ia2.h"
 
 #ifdef __EMSCRIPTEN__
 /* Host-imported audio transport functions provided by app/src/engine/wasm-runtime.ts (env.*). */
@@ -47,6 +51,89 @@ __attribute__((import_module("env"), import_name("ss_js_asio_input")))
 extern void ss_js_asio_input(unsigned on);
 __attribute__((import_module("env"), import_name("ss_js_sample_rate")))
 extern uint32_t ss_js_sample_rate(void);
+__attribute__((import_module("env"), import_name("ss_js_record_input")))
+extern int ss_js_record_input(unsigned on);
+/* ASYNC (JSPI): yields a host task while permission is pending. */
+__attribute__((import_module("env"), import_name("ss_js_record_input_poll")))
+extern int ss_js_record_input_poll(void);
+
+/* ABI of MIC_REPLY (app/src/audio/ring-layout.ts). */
+enum { MIC_PENDING = 0, MIC_READY = 1, MIC_DENIED = -1, MIC_NO_DEVICE = -2 };
+#define RECORD_ARM_VA UINT64_C(0x11caab0)
+static int record_capture, record_waiting;
+
+static int record_preflight(void)
+{
+    int reply;
+    const char *notice;
+
+    if (record_waiting) return 1;
+    record_waiting = 1;
+    reply = ss_js_record_input(1);
+    while (reply == MIC_PENDING) {
+        /* As for the file picker: keep cooperative guest threads runnable and
+         * yield a host task to the browser between polls. No wait on the mixer. */
+        ss_thread_sleep("Record", 1);
+        reply = ss_js_record_input_poll();
+    }
+    if (reply == MIC_READY) {
+        record_capture = 1;
+        record_waiting = 0;
+        return 0;
+    }
+    record_capture = 0;
+    /* Run the native setter with false before the modal loop. Its callback
+     * return address is not RecordActionExecute's, and its false branch cannot
+     * start recording. The caller now also sees a disarmed button. */
+    (void)ss_call_guest(RECORD_ARM_VA, 0, 0, 0, 0);
+    if (reply == MIC_DENIED) notice = "Microphone access was denied.\nAllow access in your browser and try again.";
+    else if (reply == MIC_NO_DEVICE) notice = "No microphone was found.\nConnect a microphone and try again.";
+    else notice = "The microphone could not be opened.\nPress Record to try again.";
+    ss_msgbox_notice(notice);
+    record_waiting = 0;
+    return 1;
+}
+
+int ss_hle_record_arm(void)
+{
+    /* RecBtn uses ShortcutsModule.RecordAction in the toolbar DFM. The call site
+     * 0xf33c68 loads the button's Down byte into rcx (movzbq 0x49e(%rax),%rcx) and
+     * calls the arm setter at 0x11caab0 (rva 0xdcaab0, image base 0x400000 in
+     * lift/out-app/host/binaries/win64/FLEngine_x64.dll). The setter's entry tests
+     * cl (mov %ecx,%ebx; test %bl,%bl), so R[1] is the on/off flag. The return
+     * address 0xf33c75 is checked below. Other callers can still disarm, but
+     * cannot open a microphone. */
+    if (ss_is_os_worker) return 0;
+    if ((R[1] & 0xffu) == 0) {
+        if (record_capture) {
+            record_capture = 0;
+            ss_js_record_input(0);
+        }
+        return 0;
+    }
+    if (ss_ld(R[4], 8) != UINT64_C(0xf33c75)) return 0;
+    {
+        /* Recfilter1MenuClick (0x11ff950) reads the mask of the recording filter
+         * through the pointer stored at 0x15e2c08; Tag 4 (Audio) is bit 4. The
+         * pointer is checked before the mask is read: a read at 0 is a fault under
+         * SS_CHECK_HI32. While it is 0 the lifted setter runs unchanged and no
+         * microphone is requested. Notes and automation need no microphone. */
+        uint64_t filter = ss_ld(UINT64_C(0x15e2c08), 8);
+        if (!filter) return 0;
+        return (ss_ld(filter, 4) & 4u) ? record_preflight() : 0;
+    }
+}
+
+int ss_hle_record_audio_setup(void)
+{
+    /* The Edison and Playlist choices of the native prompt (0xf22f20) call
+     * this setup instead of arming through the normal transport setter. */
+    uint64_t ret;
+    if (ss_is_os_worker) return 0;
+    ret = ss_ld(R[4], 8);
+    return ret == UINT64_C(0xf27f0b) || ret == UINT64_C(0xf2c01e) ? record_preflight() : 0;
+}
+
 int ss_tp_can_wait(void) { return 1; }
 uint32_t ss_tp_sample_rate(void) { uint32_t r = ss_js_sample_rate(); return r ? r : SS_AUDIO_DEFAULT_RATE; }
 uint32_t ss_tp_quantum_frames(void) { return ss_audio_external() ? 128u : 1u; }
@@ -152,5 +239,6 @@ void ss_audio_idle_note(void) {}
 void ss_tp_asio_wait(uint32_t lead, uint32_t timeout_ms) { (void)lead; (void)timeout_ms; }
 void ss_tp_asio_wake(uint32_t lead) { (void)lead; }
 void ss_tp_asio_input(uint32_t on) { (void)on; }
+int ss_hle_record_arm(void) { return 0; }
+int ss_hle_record_audio_setup(void) { return 0; }
 #endif
-

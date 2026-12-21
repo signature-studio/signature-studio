@@ -171,9 +171,16 @@ export const IN_W = {
   CHANNELS: 5,
   MAGIC: 6,
   OVERRUNS: 7,
-  /** 1 while the guest's ASIO input stream runs (ss_js_asio_input writes it from any thread); the page opens the microphone on 1 and closes it on 0 */
-  REQUEST: 8,
+  /** 1 while the guest's ASIO input stream runs. This is not permission to open the microphone. */
+  DRIVER_RUNNING: 8,
+  /** Page's response to the guest's recording action, independent of the ASIO lifecycle. */
+  RECORD_REPLY: 9,
+  /** The write position at which this microphone session started. */
+  CAPTURE_START: 10,
 } as const;
+// ABI of the recording guard in lift/runtime/ss_audio_transport.c.
+export const MIC_REPLY = { pending: 0, ready: 1, denied: -1, noDevice: -2, unavailable: -3 } as const;
+export type MicReply = Exclude<(typeof MIC_REPLY)[keyof typeof MIC_REPLY], 0>;
 export const IN_MAGIC_VALUE = 0x49414c46; // "FLAI"
 export const IN_WORDS = 16;
 export const IN_DATA_OFFSET = 64;
