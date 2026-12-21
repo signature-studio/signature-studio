@@ -7346,8 +7346,10 @@ static void scenario_boot_overlay(int audio_playing)
     CHECK(overlay_step == 1);
     ss_progress_slice(); /* First below-normal turn. */
     CHECK(overlay_step == 3);
+    CHECK(boot_sched_lowprio_turns == 1 && boot_sched_lowprio_gate_closed == 0);
     ss_progress_slice(); /* A ready overlay does not take another turn immediately. */
     CHECK(overlay_step == 3);
+    CHECK(boot_sched_lowprio_turns == 1 && boot_sched_lowprio_gate_closed == 1);
     CHECK(g_audio_waits == 0); /* With runnable work, audio does not wait for a deadline. */
     ss_thread_sleep("main blocked", 1); /* With no ready main, let the overlay run. */
     CHECK(overlay_step == 4 && ss_thread_is_done((unsigned)i));
@@ -7374,6 +7376,7 @@ static void scenario_boot_overlay_no_clock(void)
     ss_progress_slice();
     CHECK(overlay_step == 3);
     CHECK(g_audio_waits == 0);
+    CHECK(boot_sched_lowprio_turns == 0 && boot_sched_lowprio_gate_closed == 0); /* Without a wall clock neither counter moves. */
     ss_thread_sleep("main blocked", 1); /* With no ready main, let the overlay run to its end. */
     CHECK(overlay_step == 4 && ss_thread_is_done((unsigned)i));
 }
