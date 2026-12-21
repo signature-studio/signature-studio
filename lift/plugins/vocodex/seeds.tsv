@@ -1,0 +1,8 @@
+# Issue #2740: function entries of the Vocodex DLLs that the DLL reaches only through a pointer in its data and that have no .pdata entry (import
+# thunks, `jmp qword [rip+x]` to the import address table, each one after an int3 byte). Found by reading the 8-byte values of .rdata and .data that
+# point into .text and are not a .pdata start: 1828 such values in the main DLL and 2023 in the sub DLL. Of those, the ones that are not inside a .pdata
+# function, have a return, an int3 or a zero byte before them, and decode as code to a return or a jump are checked by their bytes: all but these two
+# are strings or tables in .text. plugins.rs turns each row into a VA at the DLL's base and passes the file to the lift and to the wasm generator (--seeds).
+key	rva
+effects.vocodex.vocodex_x64.dll	0x22c80
+effects.vocodex.sytrus_x64.dll	0x22e40
