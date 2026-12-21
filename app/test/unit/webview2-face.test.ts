@@ -502,3 +502,48 @@ describe('the part of the face that the windows over it do not cover (Issue #137
     expect(faceClipPath(face, [{ left: -5, top: -5, right: 200, bottom: 200 }])).toBe(FULLY_OCCLUDED_CLIP);
   });
 });
+
+describe('the parent.iframeLoaded call of an upstream page (Issue #2898)', () => {
+  const g = globalThis as Record<string, unknown>;
+  const savedWindow = g.window;
+  afterEach(() => {
+    if (savedWindow === undefined) delete g.window;
+    else g.window = savedWindow;
+  });
+
+  // the expression of the upstream page, evaluated in its parent (the app window); parent.iframeLoaded() is not guarded there
+  const upstreamCallsAgain = (parent: { iframeLoaded?: () => unknown }): boolean =>
+    typeof parent.iframeLoaded!() !== 'undefined';
+  const newFace = (): WebView2Face =>
+    new WebView2Face(new FakeNode('div') as unknown as HTMLElement, {
+      scale: () => 1,
+      resource: async () => null,
+      loaded: () => {},
+      posted: () => {},
+      log: () => {},
+    });
+
+  it('throws a TypeError in the upstream page while the app has no iframeLoaded', () => {
+    const appWindow: { iframeLoaded?: () => unknown } = {};
+    g.window = appWindow;
+    expect(() => upstreamCallsAgain(appWindow)).toThrow(TypeError);
+  });
+
+  it('defines a no-op iframeLoaded on creation: the upstream expression neither throws nor calls it again', () => {
+    const appWindow: { iframeLoaded?: () => unknown } = {};
+    g.window = appWindow;
+    newFace();
+    const spy = vi.spyOn(appWindow as { iframeLoaded: () => unknown }, 'iframeLoaded');
+    expect(upstreamCallsAgain(appWindow)).toBe(false);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an iframeLoaded that the app already defines', () => {
+    const existing = (): undefined => undefined;
+    const appWindow = { iframeLoaded: existing };
+    g.window = appWindow;
+    newFace();
+    newFace();
+    expect(appWindow.iframeLoaded).toBe(existing);
+  });
+});
