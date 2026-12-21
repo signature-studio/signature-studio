@@ -587,28 +587,113 @@ test('T-08 visual.mjs edge contrast: enforces |contrast| >= 20 matching features
   assert.equal(edgeReadings(goodContrast, rect).sharp, true);
 });
 
-test('T-08 visual edge inventory: 33 carry expectFail: new, theme-veela-edge tracks #2074, and 3 live-verified scenarios remain unmarked', async () => {
+const VISUAL_EDGE_TOTAL = 37;
+const VISUAL_EDGE_MAX_NEW = 33;
+const VISUAL_EDGE_MAX_MARKED = 34;
+const VISUAL_EDGE_BASELINE_UNMARKED = Object.freeze([
+  'window-right-click-channel-rack-edge.mjs',
+  'window-right-click-mixer-edge.mjs',
+  'window-tedgebrowser-edge.mjs',
+]);
+const TRACKED_ISSUE_MARK_RE = /^#[1-9][0-9]*$/;
+
+function assertVisualEdgeInventory(entries) {
+  assert.ok(
+    entries.length >= VISUAL_EDGE_TOTAL,
+    `visual edge scenario inventory shrunk (${entries.length} < ${VISUAL_EDGE_TOTAL})`,
+  );
+  const byFile = new Map(entries);
+  assert.equal(byFile.size, entries.length, 'visual edge scenario filenames must be unique');
+  for (const file of VISUAL_EDGE_BASELINE_UNMARKED) {
+    assert.ok(byFile.has(file), `baseline unmarked visual edge scenario missing: ${file}`);
+    assert.equal(byFile.get(file), null, `baseline live-verified scenario must remain unmarked: ${file}`);
+  }
+  assert.ok(byFile.has('theme-veela-edge.mjs'), 'theme-veela-edge.mjs must remain in visual edge inventory');
+  const veelaMark = byFile.get('theme-veela-edge.mjs');
+  assert.ok(
+    veelaMark === null || veelaMark === '#2074',
+    `theme-veela-edge.mjs must remain tracked by #2074 or unmarked (got ${JSON.stringify(veelaMark)})`,
+  );
+  let markedNew = 0;
+  let markedTracked = 0;
+  for (const [file, mark] of entries) {
+    if (mark == null) continue;
+    if (mark === 'new') {
+      markedNew++;
+      continue;
+    }
+    assert.ok(
+      typeof mark === 'string' && TRACKED_ISSUE_MARK_RE.test(mark),
+      `${file}: tracked expectFail must be an open issue reference like "#2074" (got ${JSON.stringify(mark)})`,
+    );
+    markedTracked++;
+  }
+  assert.ok(
+    markedNew <= VISUAL_EDGE_MAX_NEW,
+    `expectFail: 'new' visual edge count regressed above ceiling (${markedNew} > ${VISUAL_EDGE_MAX_NEW})`,
+  );
+  assert.ok(
+    markedNew + markedTracked <= VISUAL_EDGE_MAX_MARKED,
+    `total marked visual edge count regressed above ceiling (${markedNew + markedTracked} > ${VISUAL_EDGE_MAX_MARKED})`,
+  );
+  return { markedNew, markedTracked, unmarked: entries.length - markedNew - markedTracked };
+}
+
+test('T-08 visual edge inventory: enforces monotonic burndown ratchet (<= 33 new, <= 34 marked), keeps baseline 3 unmarked, and wires beforePic', async () => {
   const dir = path.join(repo, 'tools', 'e2e', 'scenarios', 'visual');
   const edgeFiles = fs.readdirSync(dir)
     .filter((f) => f.endsWith('-edge.mjs') && f !== 'cursor-window-edge.mjs')
     .sort();
-  assert.equal(edgeFiles.length, 37);
-  const unmarked = [];
-  const markedNew = [];
-  const markedTracked = [];
+  const entries = [];
   for (const file of edgeFiles) {
-    const sc = (await import(pathToFileURL(path.join(dir, file)).href)).default;
-    if (sc.expectFail == null) unmarked.push(file);
-    else if (sc.expectFail === 'new') markedNew.push(file);
-    else markedTracked.push([file, sc.expectFail]);
+    const filePath = path.join(dir, file);
+    const src = fs.readFileSync(filePath, 'utf8');
+    assert.equal(
+      /\bedgeReadings\s*\([^,)]+,\s*[^,)]+\)/.test(src),
+      false,
+      `${file}: direct edgeReadings() calls must pass beforePic for before/after desktop pixel ownership`,
+    );
+    const sc = (await import(pathToFileURL(filePath).href)).default;
+    entries.push([file, sc.expectFail ?? null]);
   }
-  assert.equal(markedNew.length, 33);
-  assert.deepEqual(markedTracked, [['theme-veela-edge.mjs', '#2074']]);
-  assert.deepEqual(unmarked, [
-    'window-right-click-channel-rack-edge.mjs',
-    'window-right-click-mixer-edge.mjs',
-    'window-tedgebrowser-edge.mjs',
-  ]);
+  const summary = assertVisualEdgeInventory(entries);
+  assert.ok(summary.unmarked >= VISUAL_EDGE_BASELINE_UNMARKED.length);
+
+  // Monotonic burndown: removing 'new' marks and/or clearing #2074 passes
+  const burnedDown = entries.map(([file, mark]) =>
+    file === 'dpr-1-edge.mjs' || file === 'theme-veela-edge.mjs' ? [file, null] : [file, mark],
+  );
+  const burnedSummary = assertVisualEdgeInventory(burnedDown);
+  assert.equal(burnedSummary.markedNew, summary.markedNew - 1);
+  assert.equal(burnedSummary.markedTracked, 0);
+
+  // Adding a new unmarked edge scenario passes
+  assertVisualEdgeInventory([...entries, ['window-extra-edge.mjs', null]]);
+
+  // Regression guard 1: re-marking any baseline unmarked scenario fails closed
+  for (const baselineFile of VISUAL_EDGE_BASELINE_UNMARKED) {
+    const regressed = burnedDown.map(([file, mark]) => (file === baselineFile ? [file, 'new'] : [file, mark]));
+    assert.throws(() => assertVisualEdgeInventory(regressed), /must remain unmarked/);
+  }
+
+  // Regression guard 2: exceeding the 'new' ceiling (> 33) or total marked ceiling (> 34) fails closed
+  assert.throws(
+    () => assertVisualEdgeInventory([...entries, ['window-extra-edge.mjs', 'new']]),
+    /expectFail: 'new' visual edge count regressed above ceiling/,
+  );
+  assert.throws(
+    () => assertVisualEdgeInventory([...entries, ['window-extra-edge.mjs', '#9999']]),
+    /total marked visual edge count regressed above ceiling/,
+  );
+
+  // Regression guard 3: downgrading theme-veela-edge to 'new' or using non-issue tracked marks fails closed
+  const veelaDowngraded = entries.map(([file, mark]) => (file === 'theme-veela-edge.mjs' ? [file, 'new'] : [file, mark]));
+  assert.throws(() => assertVisualEdgeInventory(veelaDowngraded), /tracked by #2074 or unmarked/);
+  const badTracked = entries.map(([file, mark]) => (file === 'dpr-1-edge.mjs' ? [file, 'todo'] : [file, mark]));
+  assert.throws(() => assertVisualEdgeInventory(badTracked), /open issue reference/);
+
+  // Regression guard 4: deleting a visual edge scenario fails closed
+  assert.throws(() => assertVisualEdgeInventory(entries.slice(1)), /inventory shrunk/);
 });
 
 test('T-08 visual.mjs analyzeBlackTiles: enforces strict containment for inBrowser and reports canonical non-aliased fields', () => {

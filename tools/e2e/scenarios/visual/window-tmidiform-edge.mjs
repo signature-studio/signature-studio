@@ -14,11 +14,12 @@ const result = async (ctx, ok, notes, results) => ({ ok: ok === true, engineStat
 async function run(ctx) {
   const { guest } = ctx;
   const did = await ensure(ctx);
+  const before = await picture(guest);
   const w = await openWindow(guest, 'tmidiform');
   try {
     await sleep(1500);
     const pic = await picture(guest);
-    const e = edgeReadings(pic, w.rect);
+    const e = edgeReadings(pic, w.rect, before);
     const profiles = {};
     for (const s of SIDES) profiles[s] = sideProfile(pic, w.rect, s)?.map((v) => Math.round(v)) ?? null;
     const top = profiles.top ? `top profile [${profiles.top.join(', ')}]` : 'top profile null (no outside)';
