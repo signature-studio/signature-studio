@@ -10,6 +10,150 @@ import { fileURLToPath } from 'node:url';
 import { DEPENDABOT_LOGIN } from './constants.mjs';
 
 const MODES = Object.freeze({ review: 'run', 'auto-merge': 'recheck' });
+export const DEFAULT_RETRY_DELAYS_MS = Object.freeze([2000, 4000, 8000, 12000]);
+
+const REVIEW_PR_GRAPHQL_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number
+      state
+      isDraft
+      headRefName
+      headRefOid
+      headRepository { nameWithOwner }
+      baseRefName
+      baseRepository { nameWithOwner }
+      author { login __typename }
+    }
+  }
+}`;
+
+function sleepSync(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.floor(ms));
+}
+
+function defaultExecGh(args) {
+  return execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+function resolveRetryDelaysMs(raw = process.env.RESOLVE_REVIEW_PR_RETRY_DELAYS) {
+  if (raw === undefined || String(raw).trim() === '') return [...DEFAULT_RETRY_DELAYS_MS];
+  return String(raw)
+    .trim()
+    .split(/\s+/)
+    .map((s) => {
+      const sec = Number(s);
+      return Number.isFinite(sec) && sec >= 0 ? Math.round(sec * 1000) : 0;
+    });
+}
+
+export function isNonRetryableGhError(err) {
+  const text = [err?.stderr, err?.stdout, err?.message].map((v) => String(v ?? '')).join('\n');
+  return /\bHTTP 4(?:0[0134]|22)\b/.test(text);
+}
+
+export function normalizeGraphqlPr(node) {
+  if (!node || typeof node !== 'object' || !Number.isSafeInteger(Number(node.number))) {
+    throw new Error('GraphQL pullRequest payload missing required number');
+  }
+  const rawLogin = String(node.author?.login ?? '');
+  const login =
+    node.author?.__typename === 'Bot' && rawLogin && !rawLogin.endsWith('[bot]') ? `${rawLogin}[bot]` : rawLogin;
+  const rawState = String(node.state ?? '').toLowerCase();
+  return {
+    number: Number(node.number),
+    state: rawState === 'merged' ? 'closed' : rawState,
+    draft: Boolean(node.isDraft),
+    user: { login, type: String(node.author?.__typename ?? 'User') },
+    head: {
+      ref: String(node.headRefName ?? ''),
+      sha: String(node.headRefOid ?? ''),
+      repo: node.headRepository?.nameWithOwner ? { full_name: String(node.headRepository.nameWithOwner) } : null,
+    },
+    base: {
+      ref: String(node.baseRefName ?? ''),
+      repo: node.baseRepository?.nameWithOwner ? { full_name: String(node.baseRepository.nameWithOwner) } : null,
+    },
+  };
+}
+
+export function fetchReviewPr(
+  repo,
+  prNumber,
+  {
+    execGh = defaultExecGh,
+    sleepFn = sleepSync,
+    retryDelaysMs = resolveRetryDelaysMs(),
+    logFn = (msg) => process.stderr.write(`${msg}\n`),
+  } = {},
+) {
+  const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : [...DEFAULT_RETRY_DELAYS_MS];
+  let lastRestErr = null;
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    try {
+      const raw = execGh(['api', `repos/${repo}/pulls/${prNumber}`]);
+      const parsed = JSON.parse(String(raw ?? ''));
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed) ||
+        !Number.isSafeInteger(Number(parsed.number)) ||
+        !parsed.head ||
+        typeof parsed.head !== 'object' ||
+        !parsed.base ||
+        typeof parsed.base !== 'object'
+      ) {
+        throw new Error(`REST pulls/${prNumber} returned unexpected JSON shape`);
+      }
+      return parsed;
+    } catch (err) {
+      lastRestErr = err;
+      if (isNonRetryableGhError(err)) break;
+      if (attempt < delays.length) sleepFn(delays[attempt]);
+    }
+  }
+
+  const parts = String(repo ?? '').split('/');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw lastRestErr ?? new Error(`failed to fetch PR #${prNumber} for invalid repo ${repo}`);
+  }
+  const [owner, name] = parts;
+  logFn(
+    `resolve-review-pr: warning: REST pulls/${prNumber} failed after retries (${lastRestErr?.message ?? lastRestErr}); falling back to GraphQL`,
+  );
+
+  const gqlDelays = delays.slice(0, 2);
+  let lastGqlErr = null;
+  for (let attempt = 0; attempt <= gqlDelays.length; attempt += 1) {
+    try {
+      const raw = execGh([
+        'api',
+        'graphql',
+        '-f',
+        `owner=${owner}`,
+        '-f',
+        `name=${name}`,
+        '-F',
+        `number=${prNumber}`,
+        '-f',
+        `query=${REVIEW_PR_GRAPHQL_QUERY}`,
+      ]);
+      const parsed = JSON.parse(String(raw ?? ''));
+      if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
+        throw new Error(`GraphQL errors: ${parsed.errors.map((e) => e?.message ?? String(e)).join('; ')}`);
+      }
+      return normalizeGraphqlPr(parsed?.data?.repository?.pullRequest);
+    } catch (err) {
+      lastGqlErr = err;
+      if (isNonRetryableGhError(err)) break;
+      if (attempt < gqlDelays.length) sleepFn(gqlDelays[attempt]);
+    }
+  }
+  throw new Error(
+    `resolve-review-pr: failed to fetch PR #${prNumber} via REST (${lastRestErr?.message ?? lastRestErr}) and GraphQL (${lastGqlErr?.message ?? lastGqlErr})`,
+  );
+}
 
 export function validateReviewPr({ pr = {}, repo = '', expectedSha = '', mode = '' } = {}) {
   const fail = (reason) => ({ ok: false, reason });
@@ -49,7 +193,7 @@ function main(argv) {
     writeRejected();
     return;
   }
-  const pr = JSON.parse(execFileSync('gh', ['api', `repos/${repo}/pulls/${prNumber}`], { encoding: 'utf8' }));
+  const pr = fetchReviewPr(repo, prNumber);
   const result = validateReviewPr({ pr, repo, expectedSha: args['--head-sha'] ?? '', mode: args['--mode'] ?? '' });
   if (!result.ok) {
     process.stderr.write(`resolve-review-pr: rejected (${result.reason})\n`);
