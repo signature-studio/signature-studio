@@ -6,52 +6,12 @@
 import { defineScenario } from '../../lib/scenario.mjs';
 import { absoluteRect } from '../../lib/dump.mjs';
 import { picture, windowTable } from '../../lib/common.mjs';
-import { clipRect } from '../../lib/picture.mjs';
+import { rowBlocks } from './_view-button.mjs';
 
 const BANDS = [['upper', 0, 41], ['lower', 41, 82]];
 
-const rgbAt = (pic, x, y) => {
-  const i = y * pic.stride + 4 * x;
-  return (pic.bytes[i] << 16) | (pic.bytes[i + 1] << 8) | pic.bytes[i + 2];
-};
 const hex = (v) => `#${v.toString(16).padStart(6, '0')}`;
 const holds = (r, x, y) => r !== null && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
-
-/** one row of the top bar: its background (the most frequent colour), its frame rows (left out of the column test) and its blocks, each as the box of a run of columns that differ from the background */
-function rowBlocks(pic, [band, y0, y1]) {
-  const c = clipRect(pic, { x: 0, y: y0, w: pic.w, h: y1 - y0 });
-  if (c === null) return { band, background: null, share: 0, frames: [], blocks: [] };
-  const [x0, ya, x1, yb] = c;
-  const width = x1 - x0;
-  const count = new Map();
-  for (let y = ya; y < yb; y++) for (let x = x0; x < x1; x++) {
-    const k = rgbAt(pic, x, y);
-    count.set(k, (count.get(k) ?? 0) + 1);
-  }
-  let background = null, most = 0;
-  for (const [k, n] of count) if (n > most) { background = k; most = n; }
-  const frames = new Set();
-  for (let y = ya; y < yb; y++) {
-    let other = 0;
-    for (let x = x0; x < x1; x++) if (rgbAt(pic, x, y) !== background) other++;
-    if (other > width / 2) frames.add(y);
-  }
-  const first = new Int32Array(pic.w).fill(-1), last = new Int32Array(pic.w).fill(-1);
-  for (let x = x0; x < x1; x++) for (let y = ya; y < yb; y++) {
-    if (frames.has(y) || rgbAt(pic, x, y) === background) continue;
-    if (first[x] < 0) first[x] = y;
-    last[x] = y;
-  }
-  const blocks = [];
-  for (let x = x0; x < x1;) {
-    if (last[x] < 0) { x++; continue; }
-    const s = x;
-    let top = Infinity, bottom = -1;
-    for (; x < x1 && last[x] >= 0; x++) { top = Math.min(top, first[x]); bottom = Math.max(bottom, last[x]); }
-    blocks.push({ band, x0: s, x1: x, y0: top, y1: bottom + 1 });
-  }
-  return { band, background, share: most / (width * (yb - ya)), frames: [...frames], blocks };
-}
 
 export default defineScenario({
   id: 'topbar/view-locate-probe',
