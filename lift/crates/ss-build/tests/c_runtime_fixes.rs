@@ -2416,6 +2416,7 @@ void ss_tp_capture_planar(float *l, float *r, uint32_t n) { (void)l; (void)r; (v
 void ss_tp_asio_wait(uint32_t lead, uint32_t ms) { (void)lead; (void)ms; abort(); }
 void ss_tp_asio_wake(uint32_t lead) { (void)lead; }
 void ss_tp_asio_input(uint32_t on) { (void)on; }
+uint32_t ss_tp_sample_rate(void) { return 44100u; }
 
 /* The input path (ss_input.c) without a window: the stubs answer "no window, no pointer change, no queue". */
 void ss_imp_SetCursor(void) { }
@@ -2724,6 +2725,7 @@ void ss_tp_capture_planar(float *l, float *r, uint32_t n)
 void ss_tp_asio_wait(uint32_t lead, uint32_t ms) { (void)lead; (void)ms; }
 void ss_tp_asio_wake(uint32_t lead) { (void)lead; }
 void ss_tp_asio_input(uint32_t on) { CHECK(input_calls < 4u); input_last[input_calls++] = on; }
+uint32_t ss_tp_sample_rate(void) { return 44100u; }
 uint64_t ss_thread_spawn(void (*body)(uint64_t), uint64_t arg) { (void)body; (void)arg; return 0; }
 uint64_t ss_thread_spawn_os(void (*body)(uint64_t), uint64_t arg, int *is_os_out) { (void)body; (void)arg; *is_os_out = 0; return 0x77u; }
 unsigned ss_thread_current(void) { return 0u; }
@@ -2798,6 +2800,67 @@ fn asio_input_stream_requests_the_microphone_and_delivers_captured_pcm() {
 fn asio_seed_puts_the_driver_stub_on_the_volume_at_its_registered_path() {
     run_asio_c_harness("seed", &format!("{C_ASIO_VOLUME_STUB}{C_ASIO_SEED_HARNESS}"));
 }
+
+/// Issue #2794: the device rate is the page's (ss_tp_sample_rate). With the page at 48000 the virtual ASIO driver starts at 48000, reports and accepts 48000 and refuses 44100.
+#[test]
+fn asio_device_rate_follows_the_page_rate() {
+    run_asio_c_harness("rate", &format!("{C_ASIO_VOLUME_STUB}{C_ASIO_RATE_HARNESS}"));
+}
+
+const C_ASIO_RATE_HARNESS: &str = r#"
+#include "ss_asio.c"
+
+#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK(%s) failed\n", #cond); exit(1); } } while (0)
+
+uint64_t R[16];
+static uint8_t xmm[32];
+static uint32_t opened_rate;
+
+void *ss_xmm_native_ptr(void) { return xmm; }
+static void set_xmm1(double v) { memset(xmm, 0, sizeof xmm); memcpy(xmm + 16, &v, 8); }
+
+uint32_t ss_tp_sample_rate(void) { return 48000u; }
+void ss_audio_ring_open(uint32_t rate) { opened_rate = rate; }
+void ss_stop(const char *api, const char *why) { fprintf(stderr, "%s: %s\n", api, why); abort(); }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+
+int main(void)
+{
+    uint64_t obj = 0;
+    uint32_t hr = 1;
+    double rate = 0.0;
+    asio_drv *d;
+
+    CHECK(ss_asio_cocreate((uint64_t)(uintptr_t)CLSID_SIGNATURE_STUDIO_ASIO, 0, 0, (uint64_t)(uintptr_t)CLSID_SIGNATURE_STUDIO_ASIO, (uint64_t)(uintptr_t)&obj, &hr) == 1);
+    CHECK(hr == HR_S_OK && obj != 0);
+    d = (asio_drv *)(uintptr_t)obj;
+    CHECK(d->sample_rate == 48000.0);
+
+    R[1] = obj;
+    R[2] = (uint64_t)(uintptr_t)&rate;
+    m_get_sample_rate();
+    CHECK(R[0] == ASE_OK && rate == 48000.0);
+
+    set_xmm1(48000.0);
+    m_can_sample_rate();
+    CHECK(R[0] == ASE_OK);
+    set_xmm1(44100.0);
+    m_can_sample_rate();
+    CHECK(R[0] == (uint32_t)ASE_NotPresent);
+
+    set_xmm1(44100.0);
+    m_set_sample_rate();
+    CHECK(R[0] == (uint32_t)ASE_NotPresent && d->sample_rate == 48000.0 && opened_rate == 0);
+    set_xmm1(48000.0);
+    m_set_sample_rate();
+    CHECK(R[0] == ASE_OK && d->sample_rate == 48000.0 && opened_rate == 48000u);
+    opened_rate = 0;
+    set_xmm1(0.0);
+    m_set_sample_rate();
+    CHECK(R[0] == ASE_OK && opened_rate == 48000u);
+    return 0;
+}
+"#;
 
 const C_ASIO_SEED_HARNESS: &str = r#"
 #include "ss_asio.c"
@@ -12816,7 +12879,9 @@ uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uin
     return (int)(cb_n - 1) == cb_stop_call ? 0 : 1;
 }
 
-void ss_audio_ring_open(uint32_t rate) { (void)rate; }
+static uint32_t opened_rate;
+uint32_t ss_tp_sample_rate(void) { return 48000u; }
+void ss_audio_ring_open(uint32_t rate) { opened_rate = rate; }
 void ss_audio_ring_set_state(uint32_t state) { (void)state; }
 uint64_t ss_audio_consumed(void) { return 0; }
 void ss_audio_clock_start(void) {}
@@ -12911,6 +12976,11 @@ int main(int argc, char **argv)
     route_waits = 0;
     notices = 0;
     a = create_obj(g_usb);
+    /* Issue #2794: the primary format is the page's rate (48000 here), its WAVEFORMATEX bytes agree, and the output ring opens at it */
+    CHECK(opened_rate == 48000u);
+    CHECK(((ds_dev *)(uintptr_t)a)->fmt.rate == 48000u && ((ds_dev *)(uintptr_t)a)->fmt.channels == 2);
+    CHECK(((ds_dev *)(uintptr_t)a)->fmt.raw[4] == 0x80 && ((ds_dev *)(uintptr_t)a)->fmt.raw[5] == 0xBB);
+    CHECK(((ds_dev *)(uintptr_t)a)->fmt.raw[8] == 0x00 && ((ds_dev *)(uintptr_t)a)->fmt.raw[9] == 0xEE && ((ds_dev *)(uintptr_t)a)->fmt.raw[10] == 0x02);
     CHECK(route_calls == 1 && memcmp(route_last, g_usb, 16) == 0);
     CHECK(route_waits == 1 && !route_pending);
     CHECK(owners == 1 && notices == 0);

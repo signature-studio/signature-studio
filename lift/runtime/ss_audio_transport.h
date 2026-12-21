@@ -14,6 +14,9 @@ void ss_tp_publish_planar(const float *l, const float *r, uint32_t n, double fir
 void ss_tp_capture_planar(float *l, float *r, uint32_t n);
 /* the same frames again over the ones handed over before, only the ones at least `guard` frames ahead of the output and before the last handed-over frame; changes neither WR nor the counters (ss_audio_ring_rewrite) */
 void ss_tp_rewrite(const float *lr, uint32_t n, double first, uint32_t guard);
+/* the device rate in Hz, which the guest's devices open at: the rate the page gave its AudioContext (audio-init.sampleRate), or SS_AUDIO_DEFAULT_RATE where there is no page (native, or a page without the transport) */
+#define SS_AUDIO_DEFAULT_RATE 44100u
+uint32_t ss_tp_sample_rate(void);
 /* the state (SS_AUDIO_*) and the rate of the device, for the output */
 void ss_tp_state(uint32_t state, uint32_t rate);
 /* real time in ms (performance.now) */

@@ -202,6 +202,7 @@ interface AudioGlobalScope {
     sab: SharedArrayBuffer;
     cap: number;
     dataOffset: number;
+    sampleRate: number;
     inSab?: SharedArrayBuffer;
     inCap?: number;
     inDataOffset?: number;
@@ -670,6 +671,7 @@ export class WasmRuntime {
           sab: g.sab,
           cap: g.cap,
           dataOffset: g.dataOffset,
+          sampleRate: g.sampleRate,
           ...(g.inSab ? { inSab: g.inSab } : {}),
           ...(typeof g.inCap === 'number' ? { inCap: g.inCap } : {}),
           ...(typeof g.inDataOffset === 'number' ? { inDataOffset: g.inDataOffset } : {}),
@@ -1599,6 +1601,8 @@ export class WasmRuntime {
 
       // ---- Audio SAB transport ----
       ss_js_init: (): number => this.audioInit(),
+      // the output rate the page gave the ring (audio-init.sampleRate); 0 without a page (ss_tp_sample_rate then takes the default)
+      ss_js_sample_rate: (): number => (globalThis as unknown as AudioGlobalScope).ssAudioSab?.sampleRate ?? 0,
       ss_js_consumed: (): number => {
         const A = this.audState;
         return A ? consumedFrames(A) : 0;
