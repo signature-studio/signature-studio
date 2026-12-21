@@ -8570,12 +8570,12 @@ void ss_imp_TextOutW(void)
 }
 
 /* ---- the script of the waits ---- */
-enum { OP_KEY, OP_CLICK, OP_HWCLICK, OP_NESTED, OP_DISABLED, OP_TIMER, OP_DRAG, OP_HWDRAG, OP_TITLE };
+enum { OP_KEY, OP_CLICK, OP_HWCLICK, OP_NESTED, OP_DISABLED, OP_TIMER, OP_DRAG, OP_HWDRAG, OP_TITLE, OP_FRAME };
 typedef struct {
     int op;
     int outer;      /* the target: 0 the newest window of the table (the box whose loop waits), 1 the first box of the call */
     uint32_t v;     /* OP_KEY: the virtual key; OP_CLICK / OP_HWCLICK / OP_DRAG / OP_HWDRAG: the button index of the press (0xFFFF: a client point outside the buttons); OP_DISABLED: 1 = disabled */
-    uint32_t type;  /* OP_NESTED: uType; OP_DRAG / OP_HWDRAG: the button index of the release (0xFFFF: a client point outside the buttons) */
+    uint32_t type;  /* OP_NESTED: uType; OP_FRAME: the number of buttons; OP_DRAG / OP_HWDRAG: the button index of the release (0xFFFF: a client point outside the buttons) */
 } step;
 static step script[16];
 static unsigned nscript, cur;
@@ -8628,6 +8628,19 @@ static void button_centre(unsigned i, int *x, int *y)
     }
     fprintf(stderr, "FAIL: button %u not drawn (%u buttons)\n", i, n);
     exit(1);
+}
+
+/* OP_FRAME: the top edge of the focus frame of the i-th button (3 pixels inside it) is drawn in the last paint when on is set, and no other button has one */
+static void check_frame(unsigned i, int on)
+{
+    int x, y, found = 0;
+    unsigned k;
+
+    button_centre(i, &x, &y);
+    for (k = 0; k < nfrects; k++) {
+        if (frects[k].l == x - 39 && frects[k].t == y - 10 && frects[k].r == x + 39 && frects[k].b == y - 9) found = 1;
+    }
+    CHECK(found == on);
 }
 
 static void wait_step(void)
@@ -8703,6 +8716,12 @@ static void wait_step(void)
         CHECK(ss_input_host_mouse(SS_IN_BDOWN, v.ox + x, v.oy + y, SS_IN_BTN_L));
         CHECK(ss_input_host_mouse(SS_IN_MOVE, v.ox + x2, v.oy + y2, 0));
         CHECK(ss_input_host_mouse(SS_IN_BUP, v.ox + x2, v.oy + y2, SS_IN_BTN_L));
+        break;
+    }
+    case OP_FRAME: {
+        unsigned k;
+
+        for (k = 0; k < s->type; k++) check_frame(k, k == s->v);
         break;
     }
     case OP_NESTED: {
@@ -8915,6 +8934,41 @@ static void suite_drag(void)
     set_script(hw_drag_click, 2);
     CHECK(call_box(0, 3 | (2u << 8), "t", "c") == 7);
     CHECK(cur == 2);
+}
+
+/* Issue #2518: Tab moves the focus to the next button (the last one goes to the first) and Space answers the focused button. The focus starts on the default
+ * button, and the paint frames the focused button (OP_FRAME, checked after each Tab). Enter answers the default button and Escape its answer, whichever button has the focus. */
+static void suite_keys(void)
+{
+    uint32_t kind, def, t, n;
+
+    for (kind = 0; kind < 7; kind++) {
+        n = exp_n[kind];
+        for (def = 0; def < n; def++) {
+            for (t = 0; t <= n; t++) {
+                step sc[8];
+                uint32_t k, focus = (def + t) % n;
+
+                for (k = 0; k < t; k++) sc[k] = (step){ .op = OP_KEY, .v = 0x09 };
+                sc[t] = (step){ .op = OP_FRAME, .v = focus, .type = n };
+                sc[t + 1] = (step){ .op = OP_KEY, .v = 0x20 };
+                set_script(sc, t + 2);
+                CHECK(call_box(0, kind | (def << 8), "t", "c") == exp_ids[kind][focus]);
+                CHECK(cur == t + 2);
+            }
+        }
+    }
+    {
+        static const step tab_tab_enter[3] = { { .op = OP_KEY, .v = 0x09 }, { .op = OP_KEY, .v = 0x09 }, { .op = OP_KEY, .v = 0x0D } };
+        static const step tab_esc[2] = { { .op = OP_KEY, .v = 0x09 }, { .op = OP_KEY, .v = 0x1B } };
+
+        set_script(tab_tab_enter, 3);
+        CHECK(call_box(0, 2, "t", "c") == 3);    /* MB_ABORTRETRYIGNORE: Enter answers the default Abort (IDABORT), not the focused Ignore */
+        CHECK(cur == 3);
+        set_script(tab_esc, 2);
+        CHECK(call_box(0, 3, "t", "c") == 2);    /* MB_YESNOCANCEL: after a Tab the focus is on No (IDNO 7); Escape still answers IDCANCEL (2) */
+        CHECK(cur == 2);
+    }
 }
 
 static void suite_owner(void)
@@ -9185,6 +9239,7 @@ int main(int argc, char **argv)
     else if (strcmp(suite, "nested") == 0) suite_nested();
     else if (strcmp(suite, "ansi") == 0) suite_ansi();
     else if (strcmp(suite, "focus") == 0) suite_focus();
+    else if (strcmp(suite, "keys") == 0) suite_keys();
     else if (strcmp(suite, "ownerdead") == 0) suite_ownerdead();
     else if (strcmp(suite, "outerpaint") == 0) suite_outerpaint();
     else if (strcmp(suite, "dispatchpaint") == 0) suite_dispatchpaint();
@@ -9335,6 +9390,11 @@ fn msgbox_modal_notice_from_an_os_worker_thread_is_not_stopped_and_leaves_the_ow
 #[test]
 fn msgbox_modal_box_from_an_os_worker_thread_stops_by_name() {
     run_msgbox_suite("osstop");
+}
+
+#[test]
+fn msgbox_modal_tab_moves_the_focus_and_space_answers_the_focused_button() {
+    run_msgbox_suite("keys");
 }
 
 /// Issue #2060: d3d8.dll (virtual module N = 47, ss_modules.c) for the LoadLibraryW of Fruity LSD (#2045). The harness links the
