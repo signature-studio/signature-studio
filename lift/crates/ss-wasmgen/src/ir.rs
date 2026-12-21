@@ -184,9 +184,17 @@ pub enum Term {
     TailImport(String),
     /// `jmp reg` / `jmp [mem]` whose target is not known: a tail call through the table of adapters.
     TailIndirect,
-    /// int3 / ud2: stop.
-    Trap,
+    /// int3 / int n (`Interrupt`) or ud2 (`Exception`): stop. The trapping instruction is the last instruction of the block.
+    Trap(TrapKind),
     Unsup(String),
+}
+
+/// The class of a guest trap; `ss_trap_stop` (lift/runtime/ss_trap.c) names it in the stop line, in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrapKind {
+    Interrupt = 0,
+    Exception = 1,
+    Vex = 2,
 }
 
 #[derive(Clone)]
@@ -281,7 +289,8 @@ pub fn build(
             let next = va + i.len() as u64;
             match i.flow_control() {
                 FlowControl::Return => break Term::Ret,
-                FlowControl::Interrupt | FlowControl::Exception => break Term::Trap,
+                FlowControl::Interrupt => break Term::Trap(TrapKind::Interrupt),
+                FlowControl::Exception => break Term::Trap(TrapKind::Exception),
                 FlowControl::UnconditionalBranch => {
                     if !is_near(i) {
                         break Term::Unsup("far jmp".into());
