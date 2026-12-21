@@ -1,0 +1,211 @@
+// visual/theme-box-owner-probe: a diagnosis, not a judgement (Issue #2677): ok is always true. On the Theme page of the Settings window (F10) no tile is pressed.
+// The desk-coloured box over the tiles (#05070a; guest px x 1686 to 2154, y 803 to 1402 at 4k-dpr1; Issue #2338) is read: its centre, points inside and outside it,
+// the top-level windows over it (drawing order, 1 = bottom), the topmost window at the Dark tile, and the engine log's WebView2 lines (put_Bounds, the painted
+// pixels of K_PUT_RECT, fle: webview2 area). The last note gives the origin of the box, by originOf.
+import { defineScenario } from '../../lib/scenario.mjs';
+import { absoluteRect, subtree } from '../../lib/dump.mjs';
+import { picture } from '../../lib/common.mjs';
+import { sleep } from '../../lib/flow.mjs';
+import { closeSettings, openSettingsPage, tileOfTheme, tilePoint } from '../../lib/visual.mjs';
+
+const SETTINGS = 'TMIDIForm', GRID = 'TQuickStringGrid', SCROLLER = 'TQuickScrollBoxScroller';
+const DESK = [5, 7, 10];
+const BOX = { x: 1686, y: 803, w: 468, h: 599 };
+const CENTRE = { x: 1920, y: 1100 };
+const POINTS = [
+  ['inside top-left', 1700, 820], ['inside bottom-right', 2140, 1385],
+  ['outside left', 1670, 1100], ['outside right', 2170, 1100], ['outside above', 1920, 790], ['outside below', 1920, 1415],
+];
+const SEARCH_MARGIN = 40;
+const PUT_BOUNDS = /webview2: \S+ \([^)]*\) id=(\d+) bounds=(-?\d+),(-?\d+),(-?\d+),(-?\d+)(?: origin=(-?\d+),(-?\d+))?/;
+const PAINTED = /webview2: \S+ \([^)]*\) id=(\d+) painted (\d+) pixels with the desk colour/;
+const HWND = /webview2: \S+ \([^)]*\) id=(\d+) hwnd=(0x[0-9a-fA-F]+|0)\b/;
+const AREA = /fle: webview2 area: .*\blid (\d+)\b/;
+const CLOSE = /webview2: Close \([^)]*\) id=(\d+)\b/;
+const CAP = /webview2 debug log stops/;
+
+const rgbAt = (pic, x, y) => {
+  if (x < 0 || y < 0 || x >= pic.w || y >= pic.h) return null;
+  const i = y * pic.stride + 4 * x;
+  return [pic.bytes[i], pic.bytes[i + 1], pic.bytes[i + 2]];
+};
+const hexOf = (c) => (c ? `#${c.map((v) => v.toString(16).padStart(2, '0')).join('')}` : 'off-picture');
+const rgbText = (c) => `${hexOf(c)} (rgb ${c ? c.join(', ') : '-'}), desk colour ${c && c.every((v, i) => v === DESK[i]) ? 'yes' : 'no'}`;
+const isDesk = (c) => c !== null && c.every((v, i) => v === DESK[i]);
+const inRect = (r, x, y) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+const overlaps = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+const sameRect = (a, b) => a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
+const rectText = (r) => `(x ${r.x}, y ${r.y}, w ${r.w}, h ${r.h})`;
+const topText = (t, wins) => (t ? `lid ${t.lid} ${t.cls}, drawn ${t.order} of ${wins.length}` : 'none (the desk)');
+
+/** the top-level window drawn last (on top) at a guest point, with its drawing order (1 = bottom), or null */
+function topAt(wins, x, y) {
+  for (let i = wins.length - 1; i >= 0; i--) if (inRect(wins[i], x, y)) return { ...wins[i], order: i + 1 };
+  return null;
+}
+
+/** the pixels of the desk colour inside a rectangle: their count and bounding box */
+function deskExtent(pic, r) {
+  let n = 0, x0 = Infinity, y0 = Infinity, x1 = -1, y1 = -1;
+  for (let y = Math.max(0, r.y); y < Math.min(pic.h, r.y + r.h); y++) {
+    for (let x = Math.max(0, r.x); x < Math.min(pic.w, r.x + r.w); x++) {
+      if (!isDesk(rgbAt(pic, x, y))) continue;
+      n++;
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+    }
+  }
+  return { n, bbox: n ? { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 } : null };
+}
+
+/** the WebView2 lines of the engine log: the controllers' bounds (RECT, plus the client origin when logged), their painted pixels, and the hwnd of each id.
+ * A controller that is closed (its Close line, uncapped) is dropped from the bounds: it cannot cover the box any more. */
+async function engineLog(guest, mark) {
+  const all = (await guest.ev('window.__app.engineLog()')) ?? [];
+  const bounds = new Map(), hwnd = new Map(), painted = [], area = [], closed = [], startupThemes = new Set();
+  let cap = null;
+  all.forEach((raw, i) => {
+    const l = String(raw);
+    let m;
+    if ((m = PUT_BOUNDS.exec(l))) {
+      const [, id, l0, t0, r0, b0, ox, oy] = m;
+      const dx = ox === undefined ? null : Number(ox), dy = oy === undefined ? null : Number(oy);
+      bounds.set(id, { l: Number(l0), t: Number(t0), r: Number(r0), b: Number(b0), origin: dx === null ? null : [dx, dy], i, line: l });
+    } else if ((m = CLOSE.exec(l))) {
+      bounds.delete(m[1]);
+      closed.push({ i, line: l, id: m[1] });
+    } else if ((m = PAINTED.exec(l))) {
+      painted.push({ i, here: i >= mark, line: l, id: m[1], pixels: Number(m[2]), bounds: bounds.get(m[1]) ?? null, hwnd: hwnd.get(m[1]) ?? null });
+    } else if ((m = HWND.exec(l))) {
+      hwnd.set(m[1], m[2]);
+    }
+    if ((m = AREA.exec(l))) area.push({ i, here: i >= mark, line: l, lid: Number(m[1]) });
+    if (cap === null && CAP.test(l)) cap = i;
+    if (i < mark) {
+      const theme = /[\\/]([^\\/]+?)\.flstheme\b/i.exec(l);
+      if (theme) startupThemes.add(theme[1]);
+    }
+  });
+  return { lines: all.length, painted, area, cap, closed, startupThemes: [...startupThemes], controllers: [...bounds].map(([id, b]) => ({ id, ...b })) };
+}
+
+/** the controller's rectangle on the desk (RECT plus the client origin, when it is logged) */
+function deskRect(b) {
+  if (!b || !b.origin) return null;
+  const [ox, oy] = b.origin;
+  return { x: b.l + ox, y: b.t + oy, w: b.r - b.l, h: b.b - b.t };
+}
+
+/** Rectangle overlap is not pixel ownership; a positive but partial fill can miss the centre.
+ * The only positive evidence of a controller's fill is a painted line (a debug line, capped with the WebView2 debug log) whose pixel count and rectangle are the box's.
+ * Its count is the one at put_Bounds: a later fill of the surface (not logged per controller) makes the count differ, which is then undetermined too.
+ * The area line is logged once per process, without a controller id, by the later fills only: its presence or absence does not decide the origin.
+ * No window category: the logs have no positive evidence of a window's paint over the box, so a box with no attributed fill is undetermined. */
+function originOf({ centre, search, wins, fills, area, covering, cap, closed }) {
+  if (!isDesk(centre)) return '未確定（箱の中央がデスク色ではない）';
+  const top = topAt(wins, CENTRE.x, CENTRE.y);
+  if (top === null && covering.length === 0 && !wins.some((w) => overlaps(w, BOX))) return 'デスクの背景のみ（箱の範囲に重なる描画窓も、箱の中央を覆う controller もなし）';
+  const solid = search.bbox && search.n === search.bbox.w * search.bbox.h;
+  const fill = solid && fills.findLast((p) => p.pixels === search.n && sameRect(deskRect(p.bounds), search.bbox));
+  if (fill) return `WebView2 controller の塗り（面が覆っていない）と推定: painted line ${fill.i}, id ${fill.id}, 塗りの矩形と画素数が観測と一致`;
+  const ids = covering.length ? covering.map((c) => `id ${c.id}`).join(', ') : 'なし（put_Bounds の記録で）';
+  const put = covering.at(-1);
+  const putText = put ? `put_Bounds line ${put.i}: ${put.line}` : '箱の中央を覆う put_Bounds の記録なし';
+  const last = area.at(-1);
+  const areaText = last ? `fle: webview2 area line ${last.i}: ${last.line}` : 'fle: webview2 area line の記録なし（この行はプロセスで 1 回・controller id なしのため、塗りを否定しない）';
+  const capText = `WebView2 debug log cap: ${cap === null ? 'not reached' : `reached at line ${cap} (the painted and hwnd lines after it are not logged)`}`;
+  return `未確定（箱に帰属できる塗りの記録なし。中央を覆う controller: ${ids}; 最上位の窓: ${top ? `lid ${top.lid} ${top.cls}` : 'なし'}; closed controllers ${closed.length}）: ${putText}; ${areaText}; ${capText}`;
+}
+
+async function measure(ctx, notes, results) {
+  const { guest } = ctx;
+  const mark = (await guest.ev('window.__app.engineLog().length').catch(() => 0)) ?? 0;
+  results.wasOpen = (await guest.windows()).some((w) => w.cls === SETTINGS);
+  const page = await openSettingsPage(guest, 'Theme');
+  const kids = subtree(page.table, page.page.lid);
+  const grid = kids.find((c) => c.cls === GRID), scroller = kids.find((c) => c.cls === SCROLLER);
+  if (!grid || !scroller) throw new Error('the Theme page has no grid or no scroll bar');
+  const gridRect = absoluteRect(page.table, grid.lid), scrollRect = absoluteRect(page.table, scroller.lid);
+  const dark = await tilePoint(guest, gridRect, scrollRect, tileOfTheme('Dark'));
+  await sleep(1500);
+  const pic = await picture(guest);
+  const wins = await guest.windows();
+  const settings = wins.find((w) => w.cls === SETTINGS) ?? null;
+  const centre = rgbAt(pic, CENTRE.x, CENTRE.y);
+  const search = deskExtent(pic, { x: BOX.x - SEARCH_MARGIN, y: BOX.y - SEARCH_MARGIN, w: BOX.w + 2 * SEARCH_MARGIN, h: BOX.h + 2 * SEARCH_MARGIN });
+  notes.push(`settings window: ${settings ? `lid ${settings.lid} ${rectText(settings)}` : 'none'}, open before the scenario: ${results.wasOpen}; grid ${rectText(gridRect)}, scroll bar ${rectText(scrollRect)}`);
+  notes.push(`box (guest px x 1686 to 2154, y 803 to 1402): desk-colour pixels in x 1646 to 2194, y 763 to 1442: ${search.n}, bounding box ${search.bbox ? rectText(search.bbox) : 'none'}`);
+  notes.push(`box centre (${CENTRE.x}, ${CENTRE.y}): ${rgbText(centre)}`);
+  for (const [name, x, y] of POINTS) {
+    const c = rgbAt(pic, x, y);
+    notes.push(`box ${name} (${x}, ${y}): ${rgbText(c)}, topmost window ${topText(topAt(wins, x, y), wins)}`);
+  }
+  const over = wins.map((w, i) => ({ ...w, order: i + 1 })).filter((w) => overlaps(w, BOX));
+  if (over.length === 0) notes.push('windows over the box: none');
+  for (const w of over) {
+    notes.push(`window over the box: lid ${w.lid} ${w.cls} "${w.title}" rect ${rectText(w)}, drawn ${w.order} of ${wins.length} (1 = bottom), covers the centre: ${inRect(w, CENTRE.x, CENTRE.y) ? 'yes' : 'no'}`);
+  }
+  if (!dark) {
+    notes.push('Dark tile: no point in view of the Theme grid');
+    results.dark = null;
+  } else {
+    const x = Math.round(dark.x), y = Math.round(dark.y);
+    const c = rgbAt(pic, x, y);
+    const top = topAt(wins, x, y);
+    notes.push(`Dark tile (tile ${tileOfTheme('Dark')}) point (${x}, ${y}): ${rgbText(c)}, inside the box: ${inRect(BOX, x, y) ? 'yes' : 'no'}, topmost window ${topText(top, wins)}`);
+    results.dark = { x, y, rgb: c, inBox: inRect(BOX, x, y), top: top ? { lid: top.lid, cls: top.cls, order: top.order } : null };
+  }
+  const log = await engineLog(guest, mark);
+  notes.push(`theme unchanged (no tile pressed); theme files in the engine log before opening Settings: ${log.startupThemes.join(', ') || 'none'} (not necessarily the active theme)`);
+  notes.push(`engine log: ${log.lines} lines, this scenario from line ${mark}; WebView2 debug log cap ${log.cap === null ? 'not seen' : `reached at line ${log.cap}`} (the painted and hwnd lines are debug lines: after the cap they are not logged, while put_Bounds and Close are)`);
+  notes.push(`controllers closed in the log (dropped from the bounds): ${log.closed.map((c) => `id ${c.id} at line ${c.i}`).join(', ') || 'none'}`);
+  for (const p of log.painted) {
+    const d = deskRect(p.bounds);
+    const hwndText = p.hwnd ?? (log.cap === null ? 'unknown' : `unknown (the hwnd line is a debug line, and the cap is at line ${log.cap}, so it may be lost; this is not a missing controller)`);
+    notes.push(`painted line ${p.i}${p.here ? ' (this scenario)' : ''}: ${p.line}; bounds RECT (left, top, right, bottom) ${p.bounds ? `${p.bounds.l},${p.bounds.t},${p.bounds.r},${p.bounds.b}` : 'unknown'}, client origin ${p.bounds?.origin ? p.bounds.origin.join(',') : 'unknown'}, desk rect ${d ? rectText(d) : 'unknown'}, hwnd ${hwndText}`);
+  }
+  if (log.painted.length === 0) notes.push('painted lines (desk colour): none in the log');
+  for (const a of log.area) notes.push(`fle: webview2 area line ${a.i}${a.here ? ' (this scenario)' : ''}: ${a.line}`);
+  if (log.area.length === 0) notes.push('fle: webview2 area lines: none in the log');
+  const fills = log.painted.filter((p) => {
+    const d = deskRect(p.bounds);
+    return p.pixels > 0 && d && inRect(d, CENTRE.x, CENTRE.y);
+  });
+  const covering = log.controllers.filter((c) => {
+    const d = deskRect(c);
+    return d === null || inRect(d, CENTRE.x, CENTRE.y);
+  });
+  for (const c of covering) {
+    const d = deskRect(c);
+    notes.push(`controller covering the box centre, or with no known origin: id ${c.id}, put_Bounds line ${c.i}: ${c.line}, desk rect ${d ? rectText(d) : 'unknown'}`);
+  }
+  if (covering.length === 0) notes.push('controllers covering the box centre: none in the log');
+  const origin = originOf({ centre, search, wins, fills, area: log.area, covering, cap: log.cap, closed: log.closed });
+  notes.push(`box origin: ${origin}`);
+  results.box = { search: { n: search.n, bbox: search.bbox }, centre: centre ? centre.join(',') : null, windows: over.map((w) => ({ lid: w.lid, cls: w.cls, order: w.order })) };
+  results.log = { lines: log.lines, cap: log.cap, painted: log.painted.length, fillsCentre: fills.length, area: log.area.length, closed: log.closed.map((c) => c.id), covering: covering.map((c) => c.id) };
+  results.origin = origin;
+}
+
+async function run(ctx) {
+  const notes = [], results = {};
+  try {
+    await measure(ctx, notes, results);
+  } catch (err) {
+    notes.push(`not measured: ${String(err?.message ?? err).slice(0, 300)}`);
+    notes.push('box origin: 未確定（計測できなかった）');
+  } finally {
+    const closed = await closeSettings(ctx.guest).catch(() => false);
+    notes.push(`settings window closed: ${closed}`);
+  }
+  return { ok: true, engineState: (await ctx.guest.state().catch(() => null))?.state ?? null, notes, results };
+}
+
+export default defineScenario({
+  id: 'visual/theme-box-owner-probe',
+  covers: [],
+  displays: ['4k-dpr1'],
+  run,
+});
