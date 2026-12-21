@@ -13415,6 +13415,255 @@ fn gl_command_ring_consumer_close_releases_a_blocked_producer() {
     run_gl_command_ring_suite("closed");
 }
 
+const C_GL_STATE_HARNESS: &str = r#"
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "ss_gl_ring.h"
+#include "ss_gl_state.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define STATE_BYTES(nkeys, dcap) ((uint32_t)(offsetof(ss_gl_state_t, keys) + (nkeys) * sizeof(ss_gl_state_key_t) + (dcap)))
+#define RING_CAP 512u
+
+typedef struct {
+    unsigned char c;
+    uint32_t n;
+} want_t;
+
+static void put_bytes(ss_gl_state_t *s, uint32_t kind, uint32_t id, unsigned char c, uint32_t n, int code)
+{
+    unsigned char v[128];
+
+    memset(v, c, n);
+    CHECK(ss_gl_state_put(s, kind, id, v, n) == code);
+}
+
+/* Replays the ledger into a ring and takes the records back: each one is n bytes of c, in the order given, and nothing follows. */
+static void check_replay(ss_gl_state_t *s, const want_t *want, uint32_t count)
+{
+    static uint64_t mem[(SS_GL_RING_DATA_OFFSET + RING_CAP) / 8u];
+    unsigned char buf[128];
+    ss_gl_ring_t *r = ss_gl_ring_init(mem, RING_CAP);
+    uint32_t i, j, len = 0;
+
+    CHECK(r != NULL);
+    CHECK(ss_gl_state_replay(s, r) == SS_GL_RING_OK);
+    for (i = 0; i < count; i++) {
+        CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1);
+        CHECK(len == want[i].n);
+        for (j = 0; j < len; j++) CHECK(buf[j] == want[i].c);
+    }
+    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 0);
+}
+
+static void init_rejects_bad_arguments(void)
+{
+    static uint64_t mem[256u / 8u];
+    const uint32_t head = STATE_BYTES(4u, 0u);
+
+    CHECK(ss_gl_state_init(NULL, 256u, 4u) == NULL);
+    CHECK(ss_gl_state_init(mem, 256u, 0u) == NULL);
+    CHECK(ss_gl_state_init((unsigned char *)mem + 4, 128u, 4u) == NULL);
+    CHECK(ss_gl_state_init(mem, 0u, 4u) == NULL);
+    CHECK(ss_gl_state_init(mem, head - 1u, 4u) == NULL);
+    CHECK(ss_gl_state_init(mem, head, 4u) == NULL);
+    CHECK(ss_gl_state_init(mem, 256u, 1000u) == NULL);
+    CHECK(ss_gl_state_init(mem, head + 1u, 4u) != NULL);
+}
+
+static void order_and_drop(void)
+{
+    static uint64_t mem[(STATE_BYTES(4u, 100u) + 7u) / 8u];
+    ss_gl_state_t *s = ss_gl_state_init(mem, STATE_BYTES(4u, 100u), 4u);
+    const want_t abc[] = {{'a', 2}, {'b', 2}, {'c', 2}};
+    const want_t dbc[] = {{'d', 2}, {'b', 2}, {'c', 2}};
+    const want_t ebc[] = {{'e', 7}, {'b', 2}, {'c', 2}};
+    const want_t ebf[] = {{'e', 7}, {'b', 2}, {'f', 1}};
+    const want_t ef[] = {{'e', 7}, {'f', 1}};
+    const want_t efg[] = {{'e', 7}, {'f', 1}, {'g', 3}};
+    const want_t fg[] = {{'f', 1}, {'g', 3}};
+    const want_t fg0[] = {{'f', 1}, {'g', 3}, {0, 0}};
+
+    CHECK(s != NULL);
+    put_bytes(s, 1, 1, 'a', 2, SS_GL_STATE_OK);
+    put_bytes(s, 1, 2, 'b', 2, SS_GL_STATE_OK);
+    put_bytes(s, 2, 1, 'c', 2, SS_GL_STATE_OK);
+    check_replay(s, abc, 3);
+
+    put_bytes(s, 1, 1, 'd', 2, SS_GL_STATE_OK);
+    check_replay(s, dbc, 3);
+    put_bytes(s, 1, 1, 'e', 7, SS_GL_STATE_OK);
+    check_replay(s, ebc, 3);
+    put_bytes(s, 2, 1, 'f', 1, SS_GL_STATE_OK);
+    check_replay(s, ebf, 3);
+
+    ss_gl_state_drop(s, 1, 2);
+    ss_gl_state_drop(s, 9, 9);
+    check_replay(s, ef, 2);
+    put_bytes(s, 1, 2, 'g', 3, SS_GL_STATE_OK);
+    check_replay(s, efg, 3);
+    ss_gl_state_drop(s, 1, 1);
+    check_replay(s, fg, 2);
+    put_bytes(s, 3, 0, 0, 0, SS_GL_STATE_OK);
+    check_replay(s, fg0, 3);
+
+    ss_gl_state_drop(s, 1, 2);
+    ss_gl_state_drop(s, 2, 1);
+    ss_gl_state_drop(s, 3, 0);
+    check_replay(s, NULL, 0);
+}
+
+static void repack_and_refuse(void)
+{
+    static uint64_t mem[(STATE_BYTES(3u, 100u) + 7u) / 8u];
+    static uint64_t small[(STATE_BYTES(2u, 100u) + 7u) / 8u];
+    ss_gl_state_t *s = ss_gl_state_init(mem, STATE_BYTES(3u, 100u), 3u);
+    ss_gl_state_t *t = ss_gl_state_init(small, STATE_BYTES(2u, 100u), 2u);
+    const want_t xbz[] = {{'x', 20}, {'b', 40}, {'z', 40}};
+    const want_t ybz[] = {{'y', 20}, {'b', 40}, {'z', 40}};
+    const want_t ywz[] = {{'y', 20}, {'w', 40}, {'z', 40}};
+    const want_t yvz[] = {{'y', 20}, {'v', 40}, {'z', 40}};
+    const want_t ad[] = {{'a', 10}, {'d', 11}};
+    uint32_t k;
+
+    CHECK(s != NULL && t != NULL);
+    put_bytes(s, 1, 1, 'a', 40, SS_GL_STATE_OK);
+    put_bytes(s, 1, 2, 'b', 40, SS_GL_STATE_OK);
+    for (k = 0; k < 10u; k++) put_bytes(s, 1, 1, (unsigned char)('c' + k), 40, SS_GL_STATE_OK);
+    put_bytes(s, 1, 1, 'x', 20, SS_GL_STATE_OK);
+    put_bytes(s, 1, 3, 'z', 40, SS_GL_STATE_OK);
+    check_replay(s, xbz, 3);
+
+    put_bytes(s, 1, 4, 'q', 1, SS_GL_STATE_FULL);
+    put_bytes(s, 1, 1, 'y', 21, SS_GL_STATE_FULL);
+    put_bytes(s, 1, 1, 'y', 100, SS_GL_STATE_FULL);
+    put_bytes(s, 1, 2, 'w', 101, SS_GL_STATE_TOO_LARGE);
+    check_replay(s, xbz, 3);
+
+    put_bytes(s, 1, 1, 'y', 20, SS_GL_STATE_OK);
+    check_replay(s, ybz, 3);
+    put_bytes(s, 1, 2, 'w', 20, SS_GL_STATE_OK);
+    put_bytes(s, 1, 2, 'v', 40, SS_GL_STATE_OK);
+    check_replay(s, yvz, 3);
+    put_bytes(s, 1, 2, 'w', 40, SS_GL_STATE_OK);
+    check_replay(s, ywz, 3);
+
+    put_bytes(t, 1, 1, 'a', 10, SS_GL_STATE_OK);
+    put_bytes(t, 1, 2, 'b', 10, SS_GL_STATE_OK);
+    put_bytes(t, 1, 3, 'c', 1, SS_GL_STATE_FULL);
+    put_bytes(t, 1, 2, 'd', 11, SS_GL_STATE_OK);
+    check_replay(t, ad, 2);
+}
+
+static void replay_stops_at_the_first_failure(void)
+{
+    static uint64_t mem[(STATE_BYTES(3u, 100u) + 7u) / 8u];
+    static uint64_t small[(SS_GL_RING_DATA_OFFSET + 64u) / 8u];
+    ss_gl_state_t *s = ss_gl_state_init(mem, STATE_BYTES(3u, 100u), 3u);
+    ss_gl_ring_t *r = ss_gl_ring_init(small, 64u);
+    unsigned char buf[64];
+    uint32_t len = 0;
+
+    CHECK(s != NULL && r != NULL);
+    put_bytes(s, 1, 1, 'a', 4, SS_GL_STATE_OK);
+    put_bytes(s, 1, 2, 'b', 40, SS_GL_STATE_OK);
+    put_bytes(s, 1, 3, 'c', 4, SS_GL_STATE_OK);
+    CHECK(ss_gl_state_replay(s, r) == SS_GL_RING_TOO_LARGE);
+    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1 && len == 4u && memcmp(buf, "aaaa", 4u) == 0);
+    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 0);
+}
+
+int main(int argc, char **argv)
+{
+    const char *suite = argc > 1 ? argv[1] : "";
+
+    alarm(120);
+    if (strcmp(suite, "init") == 0) init_rejects_bad_arguments();
+    else if (strcmp(suite, "order") == 0) order_and_drop();
+    else if (strcmp(suite, "repack") == 0) repack_and_refuse();
+    else if (strcmp(suite, "replay") == 0) replay_stops_at_the_first_failure();
+    else {
+        fprintf(stderr, "unknown suite: %s\n", suite);
+        return 2;
+    }
+    return 0;
+}
+"#;
+
+fn run_gl_state_suite(suite: &str) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let runtime = root.join("lift/runtime");
+    let base = root.join(format!(".tmp-gl-state-{}-{suite}", std::process::id()));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_GL_STATE_HARNESS).expect("write GL state ledger C harness");
+
+    let compile = Command::new("cc")
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(format!("-I{}", runtime.display()))
+        .arg(&c_path)
+        .arg(runtime.join("ss_gl_ring.c"))
+        .arg(runtime.join("ss_gl_state.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile the GL state ledger test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .arg(suite)
+        .output()
+        .expect("run compiled GL state ledger test");
+
+    assert!(
+        run.status.success(),
+        "GL state ledger test `{suite}` failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn gl_state_init_rejects_bad_arguments() {
+    run_gl_state_suite("init");
+}
+
+#[test]
+fn gl_state_replays_in_first_put_order_and_a_drop_keeps_the_rest() {
+    run_gl_state_suite("order");
+}
+
+#[test]
+fn gl_state_repacks_on_overwrite_and_refuses_what_does_not_fit() {
+    run_gl_state_suite("repack");
+}
+
+#[test]
+fn gl_state_replay_stops_at_the_first_failure() {
+    run_gl_state_suite("replay");
+}
+
 const C_CPU_LOAD_CAPTION_HARNESS: &str = r#"
 #include <assert.h>
 #include <math.h>
