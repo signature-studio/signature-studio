@@ -6,6 +6,8 @@ import {
   IN_DEFAULT_CAP,
   IN_W,
   IN_WORDS,
+  MIC_REPLY,
+  type MicReply,
   makeInputRingBuffer,
   makeRingBuffer,
   readCounters,
@@ -165,6 +167,9 @@ function keepLast<T>(list: T[], x: T, max: number): void {
   if (list.length > max) list.splice(0, list.length - max);
 }
 
+/** how long a trusted press or key stays a user activation (the browsers' transient activation, 5 s) */
+export const TRANSIENT_ACTIVATION_MS = 5000;
+
 /** navigator.getAutoplayPolicy (Firefox 112+, Safari 16.4+; Chrome has none): 'allowed' | 'allowed-muted' | 'disallowed', else null */
 function autoplayPolicyOf(ctx: AudioContext | null): string | null {
   try {
@@ -199,8 +204,10 @@ export class PageAudio {
   private outputTurn: Promise<unknown> = Promise.resolve();
   micActive = false;
   micError: string | null = null;
-  /** the guest's input request as the page last acted on it; a refused request is not asked again until the guest withdraws it and raises it again */
-  private micWanted = false;
+  private micPending: Promise<MicReply> | null = null;
+  private micDriverRunning = false;
+  /** Last trusted activation event, for browsers without navigator.userActivation. */
+  private lastGestureAt: number | null = null;
   /** bumped by disableMicInput: a getUserMedia that resolves after that is let go at once */
   private micEpoch = 0;
   private micStream: MediaStream | null = null;
@@ -319,10 +326,19 @@ export class PageAudio {
     const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
     md?.addEventListener?.('devicechange', () => void this.refreshOutputs());
     worker.addEventListener('message', (ev: MessageEvent) => {
-      const m = ev.data as { type?: string; t?: string; guid?: Uint8Array | null; seq?: number } | null;
+      const m = ev.data as {
+        type?: string;
+        t?: string;
+        guid?: Uint8Array | null;
+        seq?: number;
+        on?: boolean;
+        at?: number;
+      } | null;
       if (!m || typeof m !== 'object') return;
       if (m.t === 'idle' && !this.marks['first-idle']) this.mark('first-idle');
       if (m.type === 'audio-output-select' && m.seq) void this.chooseOutput(m.guid ?? null, m.seq);
+      else if (m.type === 'audio-record-input' && typeof m.on === 'boolean' && typeof m.at === 'number')
+        void this.recordInput(m.on, m.at - performance.timeOrigin);
       else if (m.type === 'audio-pulse')
         keepLast(this.pulses, { ...(m as unknown as EnginePulse), page: performance.now() }, KEEP_PULSES);
       else if (m.type === 'aud2-worker') {
@@ -341,7 +357,7 @@ export class PageAudio {
       this.sink.tick(performance.now());
     }, 10);
     this.telemTimer = setInterval(() => {
-      this.pollInputRequest();
+      this.pollInputDriver();
       this.pollTelemetry(performance.now());
     }, 250);
     try {
@@ -490,8 +506,9 @@ export class PageAudio {
   }
 
   /** a user gesture (pointerdown, keydown, ...): resume() when the browser started the context suspended. Returns when resume() settled or RESUME_WAIT_MS passed; the outcome is in lastResume (and in the beacon). */
-  async resume(trigger = 'gesture'): Promise<ResumeRecord | null> {
+  async resume(trigger = 'gesture', trustedActivation = false): Promise<ResumeRecord | null> {
     if (trigger !== 'start') this.gestures++;
+    if (trustedActivation) this.lastGestureAt = performance.now();
     const ctx = this.ctx;
     if (!ctx || ctx.state === 'running') return null;
     const at = performance.now();
@@ -714,38 +731,72 @@ export class PageAudio {
     return (Atomics.load(this.header, W.WR) - Atomics.load(this.header, W.RD)) | 0;
   }
 
-  /** the guest's input request (IN_W.REQUEST, written by ss_js_asio_input): the microphone is opened while the guest's ASIO input stream runs and let go when it stops. Nothing is asked before the first request, so a boot or a plain playback never shows the permission prompt. */
-  private pollInputRequest(): void {
-    if (!this.node) return;
-    const want = Atomics.load(this.inHeader, IN_W.REQUEST) !== 0;
-    if (want === this.micWanted) return;
-    this.micWanted = want;
-    if (want) void this.enableMicInput();
-    else this.disableMicInput();
+  /** A driver stop cancels capture, even while permission is pending. A start never opens a stream. */
+  private pollInputDriver(): void {
+    const running = Atomics.load(this.inHeader, IN_W.DRIVER_RUNNING) !== 0;
+    const stopped = this.micDriverRunning && !running;
+    this.micDriverRunning = running;
+    if (stopped && (this.micActive || this.micPending)) {
+      const pending = this.micPending;
+      this.micPending = null;
+      this.disableMicInput();
+      if (pending) Atomics.store(this.inHeader, IN_W.RECORD_REPLY, MIC_REPLY.unavailable);
+    }
   }
 
-  /** Live microphone capture into the planar Float32 input ring, on the guest's request (pollInputRequest). A refused permission or a missing device leaves the ring silent (IN_W.ACTIVE stays 0): the engine keeps running and micError says why. */
-  async enableMicInput(): Promise<boolean> {
-    if (this.micActive) return true;
+  /** Handle the guest's native Record action once, never on an unrelated later gesture. */
+  private async recordInput(on: boolean, at: number): Promise<void> {
+    if (!on) {
+      this.disableMicInput();
+      return;
+    }
+    if (!this.userActivated(at)) {
+      Atomics.store(this.inHeader, IN_W.RECORD_REPLY, MIC_REPLY.unavailable);
+      return;
+    }
+    this.micDriverRunning = Atomics.load(this.inHeader, IN_W.DRIVER_RUNNING) !== 0;
+    const pending = this.enableMicInput();
+    this.micPending = pending;
+    const reply = await pending;
+    // A cancelled prompt can still resolve after the guest receives its reply and re-arms.
+    if (pending !== this.micPending) return;
+    this.micPending = null;
+    Atomics.store(this.inHeader, IN_W.RECORD_REPLY, reply);
+  }
+
+  /** Do not borrow activation from a gesture that arrived while the message was in flight. */
+  private userActivated(at: number): boolean {
+    const now = performance.now();
+    if (now - at >= TRANSIENT_ACTIVATION_MS || (this.lastGestureAt !== null && this.lastGestureAt > at)) return false;
+    const ua = typeof navigator !== 'undefined' ? navigator.userActivation : undefined;
+    if (ua) return ua.isActive === true;
+    return this.lastGestureAt !== null && now - this.lastGestureAt < TRANSIENT_ACTIVATION_MS;
+  }
+
+  /** Connect a live microphone to the worklet; failures never activate the input ring. */
+  async enableMicInput(): Promise<MicReply> {
+    if (this.micActive) return MIC_REPLY.ready;
     const ctx = this.ctx;
     const node = this.node;
-    if (!ctx || !node) {
+    if (!ctx || ctx.state === 'closed' || !node) {
       this.micError = 'audio context not ready';
-      return false;
+      return MIC_REPLY.unavailable;
     }
     const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
     if (!md || typeof md.getUserMedia !== 'function') {
       this.micError = 'getUserMedia unavailable';
-      return false;
+      return MIC_REPLY.unavailable;
     }
     const epoch = this.micEpoch;
+    let stream: MediaStream | null = null;
     try {
-      const stream = await md.getUserMedia({
+      stream = await md.getUserMedia({
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 } },
       });
-      if (epoch !== this.micEpoch) {
+      const driverRunning = Atomics.load(this.inHeader, IN_W.DRIVER_RUNNING) !== 0;
+      if (epoch !== this.micEpoch || (this.micPending && this.micDriverRunning && !driverRunning)) {
         for (const tr of stream.getTracks()) tr.stop();
-        return false;
+        return MIC_REPLY.unavailable;
       }
       const src = ctx.createMediaStreamSource(stream);
       src.connect(node);
@@ -753,18 +804,26 @@ export class PageAudio {
       this.micSource = src;
       this.micActive = true;
       this.micError = null;
+      this.micDriverRunning = driverRunning;
+      Atomics.store(this.inHeader, IN_W.CAPTURE_START, Atomics.load(this.inHeader, IN_W.WR));
       Atomics.store(this.inHeader, IN_W.ACTIVE, 1);
       this.changed();
-      return true;
+      return MIC_REPLY.ready;
     } catch (e) {
+      for (const tr of stream?.getTracks() ?? []) tr.stop();
+      if (epoch !== this.micEpoch) return MIC_REPLY.unavailable;
       this.micError = String((e as Error)?.message ?? e).slice(0, 120);
       this.changed();
-      return false;
+      const name = (e as { name?: string } | null)?.name;
+      if (name === 'NotAllowedError') return MIC_REPLY.denied;
+      if (name === 'NotFoundError') return MIC_REPLY.noDevice;
+      return MIC_REPLY.unavailable;
     }
   }
 
   disableMicInput(): void {
     this.micEpoch++;
+    Atomics.store(this.inHeader, IN_W.ACTIVE, 0);
     try {
       this.micSource?.disconnect();
     } catch {
@@ -776,12 +835,13 @@ export class PageAudio {
     this.micSource = null;
     this.micStream = null;
     this.micActive = false;
-    Atomics.store(this.inHeader, IN_W.ACTIVE, 0);
     this.changed();
   }
 
   close(): void {
+    this.micPending = null;
     this.disableMicInput();
+    Atomics.store(this.inHeader, IN_W.RECORD_REPLY, MIC_REPLY.unavailable);
     if (this.sinkTimer !== null) {
       clearInterval(this.sinkTimer);
       this.sinkTimer = null;

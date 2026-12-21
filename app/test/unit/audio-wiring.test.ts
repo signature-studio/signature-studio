@@ -229,7 +229,7 @@ describe('audio wiring (decision 0175): the constants and the messages between t
       const scope: { ssAudioSab?: unknown; postMessage(m: unknown): void } = { postMessage() {} };
       onAudioMessage(a.initMessage(), scope as never);
       a.node = { connect: vi.fn() } as unknown as AudioWorkletNode;
-      (a as unknown as { pollInputRequest(): void }).pollInputRequest();
+      (a as unknown as { pollInputDriver(): void }).pollInputDriver();
       expect(a.micActive).toBe(false);
       expect(getUserMedia).not.toHaveBeenCalled();
     } finally {

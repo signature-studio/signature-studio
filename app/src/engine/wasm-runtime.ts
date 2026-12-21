@@ -2,7 +2,7 @@
 // Directly instantiates engine.wasm with strict >>> 0 unsigned-pointer safety up to 4 GiB shared memory.
 
 import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
-import { IN_W, W } from '../audio/ring-layout.ts';
+import { IN_W, MIC_REPLY, W } from '../audio/ring-layout.ts';
 import { guestGuid, writeUtf16Units } from '../audio/output-device.ts';
 import {
   audioOutputFallback,
@@ -1716,8 +1716,25 @@ export class WasmRuntime {
       },
       ss_js_asio_input: (on: number): void => {
         const A = this.audState;
-        if (A?.ih) Atomics.store(A.ih, IN_W.REQUEST, on ? 1 : 0);
+        if (A?.ih) Atomics.store(A.ih, IN_W.DRIVER_RUNNING, on ? 1 : 0);
       },
+      ss_js_record_input: (on: number): number => {
+        const ih = this.audState?.ih;
+        const scope = globalThis as unknown as AudioGlobalScope;
+        if (!ih || !scope.postMessage) return MIC_REPLY.unavailable;
+        // Only a request owns the reply slot: a disarm (on = 0) leaves it alone, so it cannot overwrite the reply of the request that follows.
+        const armed = on !== 0;
+        if (armed) Atomics.store(ih, IN_W.RECORD_REPLY, MIC_REPLY.pending);
+        scope.postMessage({ type: 'audio-record-input', on: armed, at: performance.timeOrigin + performance.now() });
+        return armed ? MIC_REPLY.pending : MIC_REPLY.unavailable;
+      },
+      ss_js_record_input_poll: wrapSuspending((): number | Promise<number> => {
+        const ih = this.audState?.ih;
+        if (!ih) return MIC_REPLY.unavailable;
+        const reply = Atomics.load(ih, IN_W.RECORD_REPLY);
+        if (reply !== MIC_REPLY.pending) return reply;
+        return new Promise((resolve) => setTimeout(() => resolve(Atomics.load(ih, IN_W.RECORD_REPLY)), 0));
+      }),
       ss_js_asio_wake: (leadRaw: number): void => {
         const A = this.audState;
         if (!A) return;

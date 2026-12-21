@@ -29,6 +29,8 @@ int ss_hle_warp_bilin_run(void);
 const ss_hle_stats *ss_hle_warp_bilin_stats(void);
 
 int ss_hle_manage_files_click(void);
+int ss_hle_record_arm(void);
+int ss_hle_record_audio_setup(void);
 int ss_hle_msvc_memcpy(void);
 int ss_hle_restart_fl(void);
 int ss_hle_gr32_alpha_scale(void);
