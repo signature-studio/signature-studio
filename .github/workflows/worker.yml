@@ -188,6 +188,8 @@ jobs:
           ACCEPT_B64: ${{ steps.prep.outputs.accept_b64 }}
           NODE_BIN: ${{ steps.prep.outputs.node_bin }}
           NODE_SHA: ${{ steps.prep.outputs.node_sha }}
+          LAYER: ${{ steps.prep.outputs.layer }}
+          RESTORED_BUNDLE_KEY: ${{ steps.bundle-key.outputs.key }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |

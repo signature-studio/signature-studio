@@ -9,6 +9,8 @@ test -x "$RUNNER_TEMP/wasm-tc/bin/clang++" && test -x "$RUNNER_TEMP/wasm-tc/bin/
 for d in lift/out-app/host lift/out-app/host-extra/resources lift/out-app/host-extra/plugins lift/out-app/external; do
   [ -d "$d" ] || echo "::warning::restore-engine-worker: exact-key cache miss for $d (read-only worker cannot re-extract installer)"
 done
+[ -s lift/out-app/host/extract-manifest.sha256 ] \
+  || echo "::warning::restore-engine-worker: missing lift/out-app/host/extract-manifest.sha256 in restored host cache"
 rustup target add wasm32-unknown-unknown && rustup component add rustfmt clippy
 if [ "${RUST_CACHE_HIT:-}" != "true" ] || [ ! -x lift/target/release/ss-build ] || [ ! -x lift/target/release/ss-wasmgen ] \
   || [ ! -x lift/target/release/ss-pe ] || [ ! -x lift/target/release/ss-decode ]; then
