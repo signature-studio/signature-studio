@@ -200,22 +200,52 @@ void ss_imp_AssignProcessToJobObject(void)
 /* kernel32!AddVectoredExceptionHandler: PVOID f(ULONG First rcx, PVECTORED_EXCEPTION_HANDLER Handler rdx). Learn: "Adds a vectored exception handler to the process"; First nonzero
  * puts the handler first in the list; the return value is the handle of the handler, NULL on failure. A NULL Handler fails with ERROR_INVALID_PARAMETER (inference: the page names no
  * code). This runtime does not raise a Win32 exception into the guest (a fault stops by name), so a handler is kept and never called. When SS_VEH_MAX handlers are kept, the call
- * fails with NULL and ERROR_NOT_ENOUGH_MEMORY (inference: the page names no code for a full list; ADR-010: a recoverable failure does not stop the run). */
+ * fails with NULL and ERROR_NOT_ENOUGH_MEMORY (inference: the page names no code for a full list; ADR-010: a recoverable failure does not stop the run). The handle of slot i is
+ * SS_VEH_HANDLE_BASE + 16 * (i + 1). RemoveVectoredExceptionHandler clears a slot, and a later call takes the first cleared slot again. */
 #define SS_VEH_HANDLE_BASE UINT64_C(0x7FFAE0000000)
 #define SS_VEH_MAX 64u
 #define ERROR_NOT_ENOUGH_MEMORY 8u  /* winerror.h */
-static uint64_t veh_handler[SS_VEH_MAX];
-static unsigned veh_n;
+static uint64_t veh_handler[SS_VEH_MAX];   /* the Handler of each slot; 0 for a cleared slot */
+static unsigned veh_n;                     /* the slots made so far */
 
 void ss_imp_AddVectoredExceptionHandler(void)
 {
-    if (R[2] == 0 || veh_n == SS_VEH_MAX) {
-        ss_set_last_error(R[2] == 0 ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY);
+    unsigned i = 0;
+
+    if (R[2] == 0) {
+        ss_set_last_error(ERROR_INVALID_PARAMETER);
         R[0] = 0;
         return;
     }
-    veh_handler[veh_n++] = R[2];
-    R[0] = SS_VEH_HANDLE_BASE + 16u * veh_n;
+    while (i < veh_n && veh_handler[i] != 0) i++;
+    if (i == SS_VEH_MAX) {
+        ss_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        R[0] = 0;
+        return;
+    }
+    veh_handler[i] = R[2];
+    if (i == veh_n) veh_n++;
+    R[0] = SS_VEH_HANDLE_BASE + 16u * (i + 1u);
+}
+
+/* kernel32!RemoveVectoredExceptionHandler: ULONG f(PVOID Handle). Learn: "Removes a vectored exception handler from the process"; the return value is nonzero on
+ * success. A handle that AddVectoredExceptionHandler issued clears its slot and gives nonzero. A handle that is cleared already gives 0 with ERROR_INVALID_PARAMETER
+ * (inference: the page names no code for it). A value that no call issued is not answered: it stops by name. */
+void ss_imp_RemoveVectoredExceptionHandler(void)
+{
+    uint64_t h = R[1];
+    uint64_t slot;
+
+    if (h <= SS_VEH_HANDLE_BASE || (h - SS_VEH_HANDLE_BASE) % 16u != 0 || (h - SS_VEH_HANDLE_BASE) / 16u > veh_n)
+        ss_stop("RemoveVectoredExceptionHandler", "a handle that AddVectoredExceptionHandler did not issue: not answered");
+    slot = (h - SS_VEH_HANDLE_BASE) / 16u - 1u;
+    if (veh_handler[slot] == 0) {
+        ss_set_last_error(ERROR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    veh_handler[slot] = 0;
+    R[0] = 1;
 }
 
 /* PE image helpers (Learn: PE Format). The NT headers are at base + e_lfanew (the DOS header's word at 0x3C); PE32+ (magic 0x20B, the only image the guest has) has the

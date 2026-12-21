@@ -359,6 +359,19 @@ void ss_imp_InsertMenuW(void)
     R[0] = insert_with("InsertMenuW", R[1], (uint32_t)R[2], flags, &mii) ? 1u : 0u;
 }
 
+/* user32!AppendMenuW: BOOL f(HMENU hMenu rcx, UINT uFlags rdx, UINT_PTR uIDNewItem r8, LPCWSTR lpNewItem r9). Learn: the item is added at the
+ * end. user32/menu.c AppendMenuW is InsertMenuW at position -1 with MF_BYPOSITION (the position -1 is past the last item: find_rec answers
+ * "not found" for it, so insert_with appends). The item text is the W string at lpNewItem, read as InsertMenuW reads it. */
+void ss_imp_AppendMenuW(void)
+{
+    ss_mii mii;
+    uint32_t flags = (uint32_t)R[2] | MF_BYPOSITION;
+
+    fprintf(stderr, "menu-api: AppendMenuW %#" PRIx64 " flags=%#x id=%#" PRIx64 "\n", R[1], (uint32_t)R[2], R[8]);
+    mnu2mii(flags, R[8], R[9], &mii);
+    R[0] = insert_with("AppendMenuW", R[1], 0xFFFFFFFFu, flags, &mii) ? 1u : 0u;
+}
+
 void ss_imp_InsertMenuItemW(void)
 {
     ss_mii mii;

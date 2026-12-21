@@ -43,6 +43,9 @@ typedef struct {
 typedef int (*ss_filedlg_picker)(const ss_filedlg_request *rq, uint16_t ***paths, unsigned *n);
 void ss_filedlg_set_picker(ss_filedlg_picker p);
 
+/* 1 if rclsid is a class that ss_filedlg_cocreate serves in this build (CLSID_FileOpenDialog, or CLSID_FileSaveDialog when its rows are present). */
+int ss_filedlg_serves_clsid(uint64_t rclsid);
+
 /* Called by ole32!CoCreateInstance (ss_ole.c) after its argument checks: 1 = handled (*hr is the HRESULT, *ppv written), 0 = not a class of this model (or the rows are not in this build). */
 int ss_filedlg_cocreate(uint64_t rclsid, uint64_t punkouter, uint32_t clsctx, uint64_t riid, uint64_t ppv, uint32_t *hr);
 

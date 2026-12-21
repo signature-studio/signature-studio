@@ -1,0 +1,15 @@
+# FLEX の遅延読込データ(Issue #2547 の前提)。guest と installer は inputs/installer-files.tsv の同じ綴り。FLEX の本体・補助 DLL は含めない(plugin.tsv の行)。
+guest	installer	sha256	size
+Plugins\Fruity\Generators\FLEX\cache.json	Plugins\Fruity\Generators\FLEX\cache.json	7bc8e7855865836859b6085cb6c0faf10ae7c9ca45434c20a1d8c1550b1fbc1f	160507
+Plugins\Fruity\Generators\FLEX\data.json	Plugins\Fruity\Generators\FLEX\data.json	1bdfe75cb7acdaeb330a86ab56614e9650635dd69bbce86af4c93286f0f76ea5	81856
+Plugins\Fruity\Generators\FLEX\missing.png	Plugins\Fruity\Generators\FLEX\missing.png	36808455870bfcb8344713b797400618150b6c27b813945d4b3cae001462d9a6	9796
+Plugins\Fruity\Generators\FLEX\packbg.jpg	Plugins\Fruity\Generators\FLEX\packbg.jpg	842770865a2801b218a170d4a090b9ee03b299543772653ad7860f557f3d22db	35151
+Plugins\Fruity\Generators\FLEX\packtile.jpg	Plugins\Fruity\Generators\FLEX\packtile.jpg	a76013cda901b7d9986473cb8c5d9eb79c00927a9b93ed19dfd0428b2635d89a	4421
+Plugins\Fruity\Generators\FLEX\Plugin.nfo	Plugins\Fruity\Generators\FLEX\Plugin.nfo	19cd15c9654722446200d0b5161fb1baab6132d3cd77354e2cff8b9e618b8d62	24
+Plugins\Fruity\Generators\FLEX\styletags.txt	Plugins\Fruity\Generators\FLEX\styletags.txt	423f2660002ccf688abc9f8fdb81e3d723cda42c498e478ee8fa11535a1df33f	87
+Plugins\Fruity\Generators\FLEX\typetags.txt	Plugins\Fruity\Generators\FLEX\typetags.txt	efafeb71df50cdba3be0de608f18f2eea3cad1340b0479580d64d81e7451d4c7	99
+Data\System\FLEX.fst	Data\System\FLEX.fst	f42ee5450cdd97abaccba52ce36ff80935983674f8a69ff7e4b2b0edaf05dc6d	3555
+Data\Patches\Packs\FLEX\Packs\Core 808s.flex2pack	Data\Patches\Packs\FLEX\Packs\Core 808s.flex2pack	ef63d7c34171de3795da75db4e96c9f7bc4918f543ec1dbe644f711dc7904a9d	2572931
+Data\Patches\Packs\FLEX\Packs\Core 808s.ini	Data\Patches\Packs\FLEX\Packs\Core 808s.ini	0939aaf7a8b0d5909fa78885cecd05114501c0b7805dc2a02dc97107f4972e86	18
+Data\Patches\Packs\FLEX\Packs\Core Synths.flex2pack	Data\Patches\Packs\FLEX\Packs\Core Synths.flex2pack	4f60336fd2dc0c686fb106ff15cb095b63ad6851a4c30727f2050ab9cbcb3491	4513468
+Data\Patches\Packs\FLEX\Packs\Core Synths.ini	Data\Patches\Packs\FLEX\Packs\Core Synths.ini	d265a89016889a17fd5fa9712be02163163aed7e647ade78e35a355622d8fb21	18

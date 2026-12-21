@@ -7232,8 +7232,7 @@ void ss_imp_WindowFromPoint(void)
     if (api_trace && ptr_depth > 0) fprintf(stderr, "window-api: WindowFromPoint %d,%d -> %#" PRIx64 "\n", x, y, R[0]);
 }
 
-/* user32!IsWindowUnicode: BOOL f(HWND rcx). Learn: nonzero when the window is a native Unicode window; "The character set of the window is determined by the use of the RegisterClass function": a class registered with RegisterClassW (the only
- * registration this runtime answers; RegisterClassA and RegisterClassExW are not imported by the guest) makes a Unicode window. An invalid handle: 0 (the page names no error; no last error: a choice). */
+/* user32!IsWindowUnicode: BOOL f(HWND rcx). Learn: nonzero when the window is a native Unicode window; "The character set of the window is determined by the use of the RegisterClass function": a class registered with RegisterClassW or RegisterClassExW (the two W registrations this runtime answers, ss_class.c; RegisterClassA is not imported by the guest) makes a Unicode window. An invalid handle: 0 (the page names no error; no last error: a choice). */
 void ss_imp_IsWindowUnicode(void)
 {
     int64_t i;

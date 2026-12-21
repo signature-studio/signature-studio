@@ -18,6 +18,7 @@ void ss_imp_CreateMenu(void);
 void ss_imp_CreatePopupMenu(void);
 void ss_imp_DestroyMenu(void);
 void ss_imp_InsertMenuW(void);
+void ss_imp_AppendMenuW(void);
 void ss_imp_InsertMenuItemW(void);
 void ss_imp_SetMenuItemInfoW(void);
 void ss_imp_GetMenuItemInfoW(void);
