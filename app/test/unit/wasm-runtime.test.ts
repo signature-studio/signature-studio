@@ -420,6 +420,23 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     }
   });
 
+  it('ss_js_sample_rate gives the output rate the page gave the ring, and 0 without a page', () => {
+    const g = globalThis as unknown as {
+      ssAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number; sampleRate: number };
+    };
+    const prev = g.ssAudioSab;
+    try {
+      const { rt } = makeRuntime();
+      const env = rt.imports.env as Record<string, () => number>;
+      g.ssAudioSab = { sab: new SharedArrayBuffer(128 + 64 * 2 * 4 + 64), cap: 64, dataOffset: 128, sampleRate: 48000 };
+      expect(env.ss_js_sample_rate!()).toBe(48000);
+      g.ssAudioSab = undefined;
+      expect(env.ss_js_sample_rate!()).toBe(0);
+    } finally {
+      g.ssAudioSab = prev;
+    }
+  });
+
   it('drops and terminates an OS pthread worker when it reports done or fails, so the pool holds only live workers', async () => {
     const created: FakeOsWorker[] = [];
     class FakeOsWorker {

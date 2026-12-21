@@ -291,6 +291,7 @@ export class PageAudio {
     sab: SharedArrayBuffer;
     cap: number;
     dataOffset: number;
+    sampleRate: number;
     inSab: SharedArrayBuffer;
     inCap: number;
     inDataOffset: number;
@@ -302,6 +303,7 @@ export class PageAudio {
       sab: this.sab,
       cap: this.opts.capFrames,
       dataOffset: DATA_OFFSET,
+      sampleRate: this.opts.sampleRate,
       inSab: this.inSab,
       inCap: IN_DEFAULT_CAP,
       inDataOffset: IN_DATA_OFFSET,

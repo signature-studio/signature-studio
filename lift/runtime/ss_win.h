@@ -557,5 +557,7 @@ void ss_win_host_set_text(uint64_t h, const uint16_t *s);
 void ss_win_host_enable(uint64_t h, int enable);
 void ss_win_host_destroy(uint64_t h);
 uint64_t ss_win_host_focus(const char *api, uint64_t h);
+/* Issue #2518: InvalidateRect of the whole host window (the box is painted again when its focused button moves) */
+void ss_win_host_invalidate(uint64_t h);
 
 #endif

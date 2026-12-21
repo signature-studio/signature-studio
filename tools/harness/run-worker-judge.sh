@@ -80,6 +80,62 @@ main() {
     --spec "$task_spec" --issue-body-file "$task_spec" --strict 2>&1 | tee "$review_log" || review_rc=$?
   [ "$review_rc" -eq 0 ] || fail_judge "run-worker-judge: diff-review rejected (rc=$review_rc)"
 
+  # Fail-closed non-engine HRN-14 input-hash guard: worker.yml computes RESTORED_BUNDLE_KEY and restores
+  # main's canonical engine bundle strictly for non-engine routes (LAYER != 'engine'). Regardless of
+  # cache hit or miss (and even if LAYER is unset), require RESTORED_BUNDLE_KEY and fail closed before
+  # app/dist auto-build and guard/judge.sh if HEAD modified any HRN-14 engine-bundle input
+  # (bundle-cache-key.sh != RESTORED_BUNDLE_KEY). Engine routes (LAYER == 'engine') skip this guard so
+  # worker-built bundles stay intact; authoritative bundle integrity is verified in fresh-VM PR CI (ci.yml).
+  if [ "${LAYER:-}" != "engine" ]; then
+    [ -n "${RESTORED_BUNDLE_KEY:-}" ] || \
+      fail_judge "run-worker-judge: missing RESTORED_BUNDLE_KEY for non-engine route (fail-closed)"
+    # Reject symlinks (git mode 120000 in HEAD or on-disk) under any HRN-14 engine-bundle input path,
+    # since bundle-cache-key.sh enumerates regular files (`find -type f`) and would otherwise ignore them.
+    local hrn14_link=""
+    hrn14_link=$(
+      git ls-tree -r "$expected_head" 2>/dev/null | awk '
+        $1 == "120000" {
+          p = $0; sub(/^[^\t]*\t/, "", p)
+          if (p ~ /^(lift|ci|inputs|app\/scripts|app\/src\/bundle|tools\/external-inputs|tools\/plugin-layout)(\/|$)/ \
+              || p ~ /^tools\/(installer-[^\/]+\.mjs|place-plugin-dlls\.mjs|harness\/(run-engine-[^\/]+\.sh|extract-[^\/]+\.sh|bundle-cache-key\.sh|verify-engine-bundle\.sh))$/ \
+              || p ~ /^\.github\/(workflows\/ci\.yml|actions\/setup-engine-[^\/]+(\/|$))/) {
+            print p; exit 0
+          }
+        }' || true
+    )
+    if [ -z "$hrn14_link" ]; then
+      local p
+      for p in app app/src tools tools/harness .github .github/workflows .github/actions \
+        lift ci inputs app/scripts app/src/bundle tools/external-inputs tools/plugin-layout \
+        .github/workflows/ci.yml tools/place-plugin-dlls.mjs \
+        tools/harness/bundle-cache-key.sh tools/harness/verify-engine-bundle.sh \
+        tools/installer-*.mjs .github/actions/setup-engine-* \
+        tools/harness/run-engine-*.sh tools/harness/extract-*.sh; do
+        [ -L "$p" ] && { hrn14_link="$p"; break; }
+      done
+    fi
+    if [ -z "$hrn14_link" ]; then
+      local d
+      for d in lift ci inputs app/scripts app/src/bundle tools/external-inputs tools/plugin-layout .github/actions/setup-engine-*; do
+        if [ -d "$d" ]; then
+          hrn14_link=$(find "$d" \( -path 'lift/target' -o -path 'lift/out-app' -o -name node_modules -o -name .git \) -prune -o -type l -print -quit 2>/dev/null || true)
+          [ -n "$hrn14_link" ] && break
+        fi
+      done
+    fi
+    if [ -n "$hrn14_link" ]; then
+      rm -rf lift/out-app/bundle
+      fail_judge "run-worker-judge: non-engine route contains symlink in HRN-14 engine-bundle input ($hrn14_link); failing closed"
+    fi
+    local cur_bundle_key
+    cur_bundle_key=$(bash "$script_dir/bundle-cache-key.sh" --root "$PWD") || \
+      fail_judge "run-worker-judge: failed to compute current bundle-cache-key"
+    if [ "$cur_bundle_key" != "$RESTORED_BUNDLE_KEY" ]; then
+      rm -rf lift/out-app/bundle
+      fail_judge "run-worker-judge: non-engine route modified engine-bundle inputs (bundle-cache-key mismatch); failing closed"
+    fi
+  fi
+
   # Auto-build app/dist before E2E accept runs when missing or stale (worker.yml runs `npm ci --prefix app`
   # without build, so E2E accepts invoking tools/e2e/run.mjs directly otherwise fail immediately in wrangler).
   # Strictly L-138 compliant: zero explicit non-zero exit/return; failures record judgeOk=false via fail_judge.

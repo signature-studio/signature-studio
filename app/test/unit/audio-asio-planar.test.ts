@@ -97,6 +97,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
       sab: audio.sab,
       cap: 4096,
       dataOffset: DATA_OFFSET,
+      sampleRate: 44100,
       inSab: audio.inSab,
       inCap: IN_DEFAULT_CAP,
       inDataOffset: IN_DATA_OFFSET,

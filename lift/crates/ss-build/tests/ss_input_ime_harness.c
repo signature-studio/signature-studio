@@ -27,6 +27,8 @@
 
 uint64_t R[16];
 static uint64_t focus_hwnd;
+static enum ss_f12_scope f12_scope;
+static unsigned workspace_shown;
 /* the last message that TranslateMessage posted (ss_thread_post), and how many it posted since the call was made */
 static uint32_t posted_msg;
 static uint64_t posted_wp;
@@ -54,6 +56,13 @@ int ss_win_input_view(uint64_t hwnd, ss_win_iview *v)
     return 1;
 }
 uint64_t ss_win_input_key_target(unsigned *thread) { *thread = 0; return focus_hwnd; }
+enum ss_f12_scope ss_win_input_f12_scope(uint64_t target, uint64_t *main, unsigned *shown)
+{
+    CHECK(target == focus_hwnd);
+    *main = WIN_BUTTON;
+    *shown = workspace_shown;
+    return f12_scope;
+}
 int ss_win_detached_view(uint64_t hwnd, int32_t *x, int32_t *y, unsigned *thread) { (void)hwnd; (void)x; (void)y; (void)thread; return 0; }
 uint32_t ss_win_detached_group(uint64_t hwnd, int *hosted) { (void)hwnd; *hosted = 0; return 0; }
 int ss_win_detached_host(uint64_t hwnd, int hosted) { (void)hwnd; (void)hosted; return 0; }
@@ -310,8 +319,83 @@ static void ime_messages_default_processing(void)
     }
 }
 
-int main(void)
+static void f12_edge(int kind)
 {
+    CHECK(ss_input_host_key(kind, 0x7Bu, 0, 0));
+    drain();
+}
+
+static void f12_routes_dismissal_hide_and_restore(void)
+{
+    focus_hwnd = WIN_EDIT;
+    f12_scope = SS_F12_PLUGIN_LIST;
+    f12_edge(SS_IN_KDOWN);
+    CHECK(ngot == 1 && got[0].hwnd == WIN_EDIT && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x1Bu);
+    f12_edge(SS_IN_KDOWN);
+    CHECK(ngot == 0);
+    /* The list dismissed during key down: its release must not reach the workspace. */
+    focus_hwnd = WIN_BUTTON;
+    f12_scope = SS_F12_WORKSPACE;
+    f12_edge(SS_IN_KUP);
+    CHECK(ngot == 0 && ss_input_key_state(0x7Bu, 0) == 0);
+
+    workspace_shown = SS_F12_PLAYLIST | SS_F12_RACK | SS_F12_MIXER;
+    f12_edge(SS_IN_KDOWN);
+    CHECK(ngot == 1 && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x7Bu);
+    workspace_shown = 0;
+    f12_edge(SS_IN_KDOWN);
+    CHECK(ngot == 0);
+    f12_edge(SS_IN_KUP);
+    CHECK(ngot == 1 && got[0].msg == WM_KEYUP_ && got[0].wp == 0x7Bu);
+
+    f12_edge(SS_IN_KDOWN);
+    CHECK(ngot == 6);
+    const uint32_t keys[] = { 0x74u, 0x78u, 0x75u };
+    for (unsigned i = 0; i < 3; i++) {
+        CHECK(got[i * 2].hwnd == WIN_BUTTON && got[i * 2].msg == WM_KEYDOWN_ && got[i * 2].wp == keys[i]);
+        CHECK(got[i * 2 + 1].hwnd == WIN_BUTTON && got[i * 2 + 1].msg == WM_KEYUP_ && got[i * 2 + 1].wp == keys[i]);
+    }
+    f12_edge(SS_IN_KUP);
+    CHECK(ngot == 0);
+
+    /* An already visible panel must not be toggled off, and a panel not in
+     * the earlier snapshot must not be opened. */
+    workspace_shown = SS_F12_PLAYLIST | SS_F12_RACK;
+    f12_edge(SS_IN_KDOWN);
+    CHECK(ngot == 1 && got[0].wp == 0x7Bu);
+    f12_edge(SS_IN_KUP);
+    workspace_shown = SS_F12_PLAYLIST;
+    f12_edge(SS_IN_KDOWN);
+    CHECK(ngot == 2 && got[0].wp == 0x75u && got[1].wp == 0x75u);
+    f12_edge(SS_IN_KUP);
+    CHECK(ngot == 0);
+
+    /* The first press records the three panels and the guest hides them. Still every panel is shown at the second press, so nothing is hidden: it is the guest's hide again, not a reopen, and it is not consumed. */
+    workspace_shown = SS_F12_PLAYLIST | SS_F12_RACK | SS_F12_MIXER;
+    f12_edge(SS_IN_KDOWN);
+    CHECK(ngot == 1 && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x7Bu);
+    f12_edge(SS_IN_KUP);
+    CHECK(ngot == 1 && got[0].msg == WM_KEYUP_ && got[0].wp == 0x7Bu);
+    f12_edge(SS_IN_KDOWN);
+    CHECK(ngot == 1 && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x7Bu);
+    f12_edge(SS_IN_KUP);
+    CHECK(ngot == 1 && got[0].msg == WM_KEYUP_ && got[0].wp == 0x7Bu);
+
+    /* Other dialogs keep the guest's ordinary F12. */
+    f12_scope = SS_F12_OTHER;
+    focus_hwnd = WIN_EDIT;
+    f12_edge(SS_IN_KDOWN);
+    CHECK(ngot == 1 && got[0].hwnd == WIN_EDIT && got[0].wp == 0x7Bu);
+    f12_edge(SS_IN_KUP);
+    CHECK(ngot == 1 && got[0].hwnd == WIN_EDIT && got[0].msg == WM_KEYUP_);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "f12") == 0) {
+        f12_routes_dismissal_hide_and_restore();
+        return 0;
+    }
     composition_in(WIN_BUTTON);
     composition_in(WIN_EDIT);
     composition_follows_the_focus();

@@ -45,3 +45,7 @@ fi
 LOCK_FILE="$tm/ci/artifacts.lock" EXT_LIST="$tm/ci/external-installers.txt" FL_INSTALLER_FILE="$va/host-installer.exe" \
   VERIFIED_EXT_DIR="$va/external" SRC="s3://signature-studio-artifacts/$fk" \
   bash tools/harness/run-engine-assets.sh --extract-only "${HIT_HOST:-false}" "${HIT_RES:-false}" "${HIT_EXT:-false}" 0 "${HIT_PLUGINS:-false}"
+if [ ! -s lift/out-app/host/extract-manifest.sha256 ]; then
+  echo "setup-engine-toolchain: missing lift/out-app/host/extract-manifest.sha256 after extraction" >&2
+  exit 1
+fi

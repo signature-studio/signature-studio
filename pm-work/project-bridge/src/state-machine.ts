@@ -523,6 +523,21 @@ export const transition = (
           effects: base.state !== "InReview" ? [statusFx(next, "In review")] : [],
         };
       }
+      if (event.stage === "spec") {
+        const sig = normalizeOrKeepHash(event.summary);
+        return haltIssue(
+          {
+            ...base,
+            lastFailureSignature: sig,
+            lastInfraSignature: null,
+            consecutiveInfraFailures: 0,
+            activeRunId: event.runId ?? base.activeRunId,
+          },
+          "spec_invalid",
+          `Invalid issue task/accept spec (\`${sig}\`); fix the issue body/accept command before retrying`,
+          now,
+        );
+      }
       if (event.stage === "infra") {
         const sig = normalizeOrKeepHash(event.summary);
         const consecutiveInfraFailures =
@@ -846,8 +861,12 @@ export const transition = (
           state: "Backlog",
           blockedBy: uniqueSorted([...base.blockedBy, ...prereqs]),
           pmDecomposedCount: base.pmDecomposedCount + 1,
+          activePrNumber: null,
+          activePrSha: null,
           leaseExpiresAt: null,
           activeRunId: null,
+          lastInfraSignature: null,
+          consecutiveInfraFailures: 0,
           updatedAt: now,
         };
         return { next, effects: [statusFx(next, "Backlog")] };

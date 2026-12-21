@@ -173,6 +173,7 @@ const VALID_HALTED_REASONS = new Set<HaltedReason>([
   "substantive_cap",
   "cr_pingpong",
   "needs_owner",
+  "spec_invalid",
   "infra_loop",
 ]);
 

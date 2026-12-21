@@ -1371,8 +1371,40 @@ export async function eventMinimize(guest) {
 }
 
 /**
- * the Piano roll (the Event editor) maximized by the "□" button of its caption bar (the second from the right, 30 px from the right end at DPR 1): the window fills the
- * main form (MAIN_FORM, the desk). The rectangles before and after the click are read from the window table; the Piano roll is closed after the check.
+ * the target rectangle a maximized window should fill (guest px): for a child window (`parentLid != null`), its direct parent's absolute rectangle
+ * (e.g. FL Studio's TWPControl workspace right of the Browser and below the Toolbar); for a top-level window (`parentLid == null`), the main form
+ * (`MAIN_FORM`, the desk). Returns null (fail-closed) when the target window is missing, hidden, or has zero area.
+ */
+export function maximizeWorkspaceRect(table, parentLid) {
+  if (!table) return null;
+  if (parentLid != null) {
+    const child = table.children?.find((c) => c.lid === parentLid);
+    if (child && !child.vis) return null;
+    const r = absoluteRect(table, parentLid);
+    return r && r.w > 0 && r.h > 0 ? r : null;
+  }
+  const main = table.top?.find((w) => w.cls === MAIN_FORM) ?? null;
+  return main && main.w > 0 && main.h > 0 ? { x: main.x, y: main.y, w: main.w, h: main.h } : null;
+}
+
+/** true when `actual` matches `target` on all four coordinates within `tol` guest px (and `target` has positive area) */
+export function rectFillsTarget(actual, target, tol = 2) {
+  return (
+    !!actual &&
+    !!target &&
+    target.w > 0 &&
+    target.h > 0 &&
+    Math.abs(actual.x - target.x) <= tol &&
+    Math.abs(actual.y - target.y) <= tol &&
+    Math.abs(actual.w - target.w) <= tol &&
+    Math.abs(actual.h - target.h) <= tol
+  );
+}
+
+/**
+ * the Piano roll (the Event editor) maximized by the "□" button of its caption bar (the second from the right, 30 px from the right end at DPR 1): the window fills its
+ * parent workspace (`absoluteRect(t, before.parent)`, i.e. TWPControl right of the Browser and below the Toolbar; `MAIN_FORM` for a top-level window). The rectangles
+ * before and after the click are read from the window table; the Piano roll is closed after the check.
  */
 export async function eventMaximize(guest) {
   await selectChannel(guest, 0);
@@ -1382,7 +1414,9 @@ export async function eventMaximize(guest) {
     if (before) await closePianoRoll(guest);
     return done(false, { piano: !!before }, [`piano roll maximize: Piano roll ${before ? 'shown, caption bar not found' : 'not shown'}`]);
   }
-  const main = (await windowTable(guest)).top.find((w) => w.cls === MAIN_FORM) ?? null;
+  const table = await windowTable(guest);
+  const main = table.top.find((w) => w.cls === MAIN_FORM) ?? null;
+  const workspace = maximizeWorkspaceRect(table, before.parent);
   const p = captionPoint(before.cap, 30);
   // the button's picture: the pointer is rested outside it, then placed on it; a button that takes the pointer draws itself highlighted (its picture changes)
   const button = { x: p.x - 8, y: before.cap.y, w: 16, h: before.cap.h };
@@ -1397,8 +1431,12 @@ export async function eventMaximize(guest) {
   const closed = await closePianoRoll(guest);
   const desk = main ? { x: main.x, y: main.y, w: main.w, h: main.h } : null;
   const size = (r) => (r ? `${r.x},${r.y} ${r.w}x${r.h}` : 'gone');
-  const filled = !!after?.rect && !!desk && Math.abs(after.rect.x - desk.x) <= 2 && Math.abs(after.rect.y - desk.y) <= 2 && Math.abs(after.rect.w - desk.w) <= 2 && Math.abs(after.rect.h - desk.h) <= 2;
-  return done(filled && closed, { point: p, hovered, parent: before.parent, before: before.rect, after: after?.rect ?? null, desk, filled, closed }, [`piano roll "□" at ${Math.round(p.x)},${Math.round(p.y)}: highlighted on hover ${hovered}; child of ${before.parent}; ${size(before.rect)} to ${size(after?.rect)}; desk ${size(desk)}; filled ${filled}, closed ${closed}`]);
+  const filled = rectFillsTarget(after?.rect, workspace);
+  return done(
+    filled && closed,
+    { point: p, hovered, parent: before.parent, before: before.rect, after: after?.rect ?? null, workspace, desk, filled, closed },
+    [`piano roll "□" at ${Math.round(p.x)},${Math.round(p.y)}: highlighted on hover ${hovered}; child of ${before.parent}; ${size(before.rect)} to ${size(after?.rect)}; workspace ${size(workspace)}; desk ${size(desk)}; filled ${filled}, closed ${closed}`],
+  );
 }
 
 /**

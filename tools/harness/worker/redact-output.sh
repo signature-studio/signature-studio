@@ -35,6 +35,14 @@ case "${EXPORT_OUTCOME:-}" in
     esac ;;
 esac
 
+# Preserve trusted pre-agent stage=spec written by prep.sh (only when agent/judge/export never ran).
+if [ "$st" = "infra" ] && [[ "${ISSUE:-}" =~ ^[1-9][0-9]*$ ]] &&
+  [ -f "$RUNNER_TEMP/out/meta.json" ] && [ ! -L "$RUNNER_TEMP/out/meta.json" ] &&
+  [ -s "$RUNNER_TEMP/out/spec-error.txt" ] && [ ! -L "$RUNNER_TEMP/out/spec-error.txt" ] &&
+  jq -e --argjson n "$ISSUE" '.issue == $n and .stage == "spec"' "$RUNNER_TEMP/out/meta.json" >/dev/null 2>&1; then
+  st=spec
+fi
+
 agent_ok=false
 if [ "${CLEAN_MERGE:-}" = "true" ]; then
   agent_ok=true
@@ -55,6 +63,9 @@ fi
 if [ "$st" != "judge" ] && [ "$st" != "export" ]; then
   rm -f "$RUNNER_TEMP/out/judge.txt" "$RUNNER_TEMP/out/diff-review.md" "$RUNNER_TEMP/out/accept-output.txt"
 fi
+if [ "$st" != "spec" ]; then
+  rm -f "$RUNNER_TEMP/out/spec-error.txt"
+fi
 
 if [[ "${ISSUE:-}" =~ ^[1-9][0-9]*$ ]]; then
   rm -f "$RUNNER_TEMP/out/meta.json"
@@ -68,6 +79,7 @@ targets=("$RUNNER_TEMP/out/report.md")
 [ -f "$RUNNER_TEMP/out/judge.txt" ] && targets+=("$RUNNER_TEMP/out/judge.txt") || true
 [ -f "$RUNNER_TEMP/out/diff-review.md" ] && targets+=("$RUNNER_TEMP/out/diff-review.md") || true
 [ -f "$RUNNER_TEMP/out/agent-diag.txt" ] && targets+=("$RUNNER_TEMP/out/agent-diag.txt") || true
+[ -f "$RUNNER_TEMP/out/spec-error.txt" ] && targets+=("$RUNNER_TEMP/out/spec-error.txt") || true
 
 ref="origin/main"
 [[ "${MAIN_SHA:-}" =~ ^[0-9a-f]{40}$ ]] && ref="$MAIN_SHA"

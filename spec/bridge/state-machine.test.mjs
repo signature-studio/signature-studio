@@ -690,11 +690,44 @@ describe('FSM state-machine.ts', () => {
     assert.equal(closedPr.next.activePrNumber, null);
     assert.equal(closedPr.next.state, 'Running');
 
-    // pm.decomposed moves to Backlog with prereqs; with empty prereqs obeys killSwitch
+    // pm.decomposed moves to Backlog with prereqs and clears stale activePrNumber/activePrSha so blocker.closed & operator.reset work
     const dec = transition(inReview, 400, { type: 'pm.decomposed', prereqNumbers: [401, 402], killSwitch: false }, T0);
     assert.equal(dec.next.state, 'Backlog');
     assert.deepEqual(dec.next.blockedBy, [401, 402]);
     assert.equal(dec.next.pmDecomposedCount, 1);
+    assert.equal(dec.next.activePrNumber, null);
+    assert.equal(dec.next.activePrSha, null);
+
+    // #2649/#2450/#2516 regression: pm.done(prereqs) clears activePrNumber so closing the sole prereq launches a worker
+    const decDone = transition(
+      { ...inReview, state: 'Running', lastInfraSignature: 'runner', consecutiveInfraFailures: 2 },
+      400,
+      { type: 'pm.done', prereqNumbers: [405], killSwitch: false },
+      T0 + 5,
+    );
+    assert.equal(decDone.next.state, 'Backlog');
+    assert.equal(decDone.next.activePrNumber, null);
+    assert.equal(decDone.next.activePrSha, null);
+    assert.equal(decDone.next.lastInfraSignature, null);
+    assert.equal(decDone.next.consecutiveInfraFailures, 0);
+    const unblockedAfterDecompose = transition(
+      decDone.next,
+      400,
+      {
+        type: 'blocker.closed',
+        blockerNumber: 405,
+        liveOpenBlockedBy: [],
+        fromNativeBlocking: true,
+        hasNeedsOwnerLabel: false,
+        killSwitch: false,
+      },
+      T0 + 8,
+    );
+    assert.equal(unblockedAfterDecompose.next.state, 'Running');
+    assert.equal(
+      unblockedAfterDecompose.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'unblocked'),
+      true,
+    );
 
     const runningForPm = {
       ...createInitialIssueRecord(401, { isTask: true, authorTrusted: true }, T0),
@@ -1736,5 +1769,50 @@ describe('FSM state-machine.ts', () => {
     assert.equal(afterExpiryInfra.next.state, 'Ready');
     assert.equal(afterExpiryInfra.next.haltedReason, null);
     assert.equal(afterExpiryInfra.next.consecutiveInfraFailures, 1);
+  });
+
+  it('worker.failed stage=spec halts immediately with spec_invalid (zero retries, zero slow escalation)', () => {
+    const running = {
+      ...transition(
+        null,
+        2662,
+        { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+        T0,
+      ).next,
+      lastInfraSignature: 'runner-lost',
+      consecutiveInfraFailures: 3,
+    };
+    const halted = transition(
+      running,
+      2662,
+      {
+        type: 'worker.failed',
+        stage: 'spec',
+        summary: 'a1b2c3d4e5f60718',
+        attempt: 1,
+        runId: 50606073032,
+        killSwitch: false,
+      },
+      T0 + 1000,
+    );
+    assert.equal(halted.next.state, 'Halted');
+    assert.equal(halted.next.haltedReason, 'spec_invalid');
+    assert.equal(halted.next.modelTier, 'primary');
+    assert.equal(halted.next.substantiveFailures, 0);
+    assert.equal(halted.next.lastInfraSignature, null);
+    assert.equal(halted.next.consecutiveInfraFailures, 0);
+    assert.equal(halted.next.activePrNumber, null);
+    assert.equal(
+      halted.effects.some((e) => e.kind === 'add-label' && e.label === 'needs-owner'),
+      true,
+    );
+    assert.equal(
+      halted.effects.some((e) => e.kind === 'set-project-status' && e.status === 'Backlog'),
+      true,
+    );
+    assert.equal(
+      halted.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'schedule-retry-alarm'),
+      false,
+    );
   });
 });

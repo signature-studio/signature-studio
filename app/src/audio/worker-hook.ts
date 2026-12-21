@@ -1,4 +1,4 @@
-// The engine Worker's side of the audio output (decision 0175). The page sends { cmd: 'audio-init', sab, cap, dataOffset } BEFORE the engine starts; the engine's own JavaScript (EM_JS in
+// The engine Worker's side of the audio output (decision 0175). The page sends { cmd: 'audio-init', sab, cap, dataOffset, sampleRate } BEFORE the engine starts; the engine's own JavaScript (EM_JS in
 // lift/runtime/ss_audio_ring.c, decision 0139) reads it as globalThis.ssAudioSab at its first audio call. Without the message nothing changes: the engine has no external consumer and uses its virtual clock.
 // The page also sends { cmd: 'audio-outputs', outputs } (the browser's output devices): the guest reads them by index when it enumerates its DirectSound devices (wasm-runtime.ts).
 // The same listener posts, every `reportMs`, the engine's own audio counters (fleAudioWorkerState / fleAudioPace of that EM_JS) with the Unlock times since the last post. It does not touch the engine's idle
@@ -21,6 +21,7 @@ interface WorkerScope {
     sab: SharedArrayBuffer;
     cap: number;
     dataOffset: number;
+    sampleRate: number;
     inSab?: SharedArrayBuffer;
     inCap?: number;
     inDataOffset?: number;
@@ -45,6 +46,7 @@ export interface AudioInitMessage {
   sab: SharedArrayBuffer;
   cap: number;
   dataOffset: number;
+  sampleRate: number;
   inSab?: SharedArrayBuffer;
   inCap?: number;
   inDataOffset?: number;
@@ -123,6 +125,7 @@ export function onAudioMessage(m: unknown, s: WorkerScope = scope): boolean {
     sab: a.sab,
     cap: a.cap as number,
     dataOffset: a.dataOffset as number,
+    sampleRate: a.sampleRate as number,
   };
   if (a.inSab instanceof SharedArrayBuffer && typeof a.inCap === 'number' && typeof a.inDataOffset === 'number') {
     cfg.inSab = a.inSab;

@@ -27,8 +27,9 @@ const EXTRA_IMPORTS: &str = "lift/harness/seeds/ship6-imports.txt";
 const HOOK_EXISTING: &str = "lift/harness/hooks/sigengine-delphi-effect-hook-points.txt";
 const XMOD_DIR: &str = "lift/out-app/xmod";
 const ALIGN: u64 = 0x1_0000;
-/// The end of the image area (Issue #1573, from 0x3AFD_0000 of Issue #1379): Balance's base 0xC1D0000 up to 0x48000000 (1,207,959,552 B), which holds the
-/// 165 images of the plugins with room for the external DLLs of Issue #1573 (image area B1). Must be the --global-base of link.rsp (the test the_global_base_is_the_one_of_the_link).
+/// The end of the image area (Issue #1573, from 0x3AFD_0000 of Issue #1379): 0x48000000 (1,207,959,552 B). The images are at the bases of BASES_TABLE
+/// (Issue #2244), and a new image is appended after its end (the room for the external DLLs of Issue #1573: image area B1). Must be the --global-base
+/// of link.rsp (the test the_global_base_is_the_one_of_the_link).
 const GLOBAL_BASE: u64 = 0x4800_0000;
 const FLENGINE_PE: &str = "binaries/win64/FLEngine_x64.dll";
 /// The sizes that bound the number of modules (realmods): the runtime's table, the handles of the cursor, and the harness's arrays.
@@ -2288,7 +2289,8 @@ mod tests {
     }
 
     /// Issue #2244 (PIN-03): an image that the table records keeps its base whatever is added after it: the recorded images of the real table
-    /// keep their bases when an effect that sorts before the generators is added, and the new effect goes after the table's end.
+    /// keep their bases when an effect that sorts before the generators is added, and the new effect goes after the table's end. Four recorded
+    /// bases are written out here (Issue #2765), so the expectation is not read back from the table it checks.
     #[test]
     fn the_recorded_bases_do_not_move_when_an_effect_is_added() {
         let table = parse_bases(include_str!("../../../../inputs/plugin-bases.tsv")).unwrap();
@@ -2300,6 +2302,19 @@ mod tests {
         let mut added = images.clone();
         added.insert(first_generator, ("effects.zz-new.zz_x64.dll".to_string(), 0x10001));
         let bases = assign_bases(0xC1CF000, &table, &added).unwrap();
+        let base_of = |key: &str| bases[added.iter().position(|(k, _)| k == key).unwrap()];
+        assert_eq!(base_of("control-creator.controlcreator.dll"), 0xc1d0000);
+        assert_eq!(base_of("effects.fruity-balance.fruity_balance_x64.dll"), 0xdfb0000);
+        assert_eq!(base_of("generators.sytrus.sytrus_x64.dll"), 0x21dc0000);
+        assert_eq!(
+            base_of("generators.fl-studio-mobile-rack.fl_studio_mobile_rack_x64.dll"),
+            0x24260000
+        );
+        assert_eq!(
+            base_of("effects.zz-new.zz_x64.dll"),
+            end,
+            "the new effect is not after the table's end"
+        );
         for ((key, _), base) in added.iter().zip(&bases) {
             match table.iter().find(|r| &r.content_key == key) {
                 Some(row) => assert_eq!(*base, row.base, "{key} moved"),
@@ -2726,6 +2741,15 @@ mod tests {
             guests, wanted,
             "the table's DLLs are the installer's, less the first wave's and inputs/vfx-deferred.tsv's"
         );
+        for guest in [
+            r"plugins\fruity\effects\tuner\tuner_x64.dll",
+            r"plugins\fruity\effects\tuner\engine_x64.dll",
+        ] {
+            assert!(
+                guests.contains(guest),
+                "{guest}: Tuner's 本体 and helper are rows of the table (Issue #2764)"
+            );
+        }
         for d in &wave {
             let (_, size, sha) = classes
                 .iter()
@@ -2888,16 +2912,14 @@ mod tests {
     /// Reverb_x64.dll (Issue #1429, a helper of Sytrus in Shared) is in lift/plugins too, and not in the table. The Plugin Manager's .exe (Issue #1499)
     /// is in lift/plugins too, and not in the table. The Control Creator's .exe (Issue #1853) is too. LAMEenc_x64.dll (Issue #1512, the MP3 encoder) is too. SG_x64.dll (Issue #1826) is too. wavpackdll_x64.dll (Issue #2293) and elastique_x64.dll (Issue #2333) are too. oggio_x64.dll (Issue #2173) is too.
     /// Fruity Delay 3 (Issue #1694) is in lift/plugins and not in the table: its helper engine_x64.dll is VFX yes, so the table leaves the folder out.
-    /// Tuner (Issue #1997) is too: its 本体 is in lift/plugins without the helper engine_x64.dll (a Non-Goal of that Issue), so the table leaves the folder out.
     /// FL Studio Mobile Rack (Issue #2553) is too: its 本体 is a deferred DLL (inputs/vfx-deferred.tsv) that lift/plugins has, so the table leaves the folder out.
     fn first_wave_folder(guest: &str) -> bool {
-        const FIRST_WAVE: [&str; 16] = [
+        const FIRST_WAVE: [&str; 15] = [
             r"Plugins\Fruity\Effects\Fruity Balance",
             r"Plugins\Fruity\Effects\Fruity Filter",
             r"Plugins\Fruity\Effects\Fruity Delay 2",
             r"Plugins\Fruity\Effects\Fruity Delay 3",
             r"Plugins\Fruity\Generators\Sytrus",
-            r"Plugins\Fruity\Effects\Tuner",
             r"Plugins\Fruity\Generators\FL Studio Mobile Rack",
             r"Shared\Reverb_x64.dll",
             r"System\Tools\Plugin Manager\PluginManager.exe",
@@ -3177,6 +3199,25 @@ mod tests {
             !Path::new(&format!("{tree}/{}", exe[0].seed_file())).exists(),
             "an .exe has no seed row, so no seed file"
         );
+    }
+
+    /// Issue #2764: Tuner's helper engine_x64.dll is a 補助 row of its own (Issue #2546), so its file is read as any other row's: a helper that is not in
+    /// the host tree stops the build (seed_copies reads the file's SHA-256 and fails), and the row is not left out.
+    #[test]
+    fn a_missing_helper_dll_of_tuner_stops_the_build() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-tuner-helper");
+        let _scratch = Scratch::new(root);
+        let helper: Vec<Dll> = read_plugins_from(plugins_dir())
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.plugin == "tuner" && !d.main)
+            .collect();
+        assert_eq!(helper.len(), 1);
+        assert_eq!(helper[0].key, "effects.tuner.engine_x64.dll");
+        let tree = format!("{root}/{HOST_DIR}");
+        fs::create_dir_all(format!("{tree}/lift/out-plugins")).unwrap();
+        let err = seed_copies(&tree, &helper).unwrap_err();
+        assert!(err.contains("effects.tuner.engine_x64.dll"), "{err}");
     }
 
     /// Issue #1395 (the args of a plugin row): `--reloc-seeds` and `--rva-tables FILE` reach module_row_of and hyb_row, with the table's path as the row gives it (the repository root).

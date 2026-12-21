@@ -22,6 +22,8 @@ export const CELL_LIMIT = 8;
 export const TOLERANCE = 0.02;
 /** minimum plateau luminance contrast across a measured window edge (features/visual.tsv) */
 export const EDGE_MIN_CONTRAST = 20;
+/** luminance tolerance for proving an outside pixel was unchanged before vs after opening the window */
+const EDGE_UNCHANGED_DELTA = 1;
 export const DEFAULT_THEME = '(Default)';
 /** the 13 themes (the file's name in Artwork\Themes\ is the name the Theme page shows) */
 export const THEMES = [
@@ -210,14 +212,21 @@ export function sideProfile(pic, rect, side) {
 /**
  * one side's reading: the contrast across the edge (inside minus outside, of the plateaus), the frame (pixels in the 6 px at the edge that differ from both plateaus:
  * the window's own line, its width in device px), the soft band (pixels between 10 % and 90 % of the step: a blurred edge), and sharp (band <= 2, frame <= 2, |contrast| >= EDGE_MIN_CONTRAST).
+ * When `beforeProfile` (the same 12 pixels captured immediately before opening the window) is provided and at least one inside pixel (indices 6..11) changed by > EDGE_UNCHANGED_DELTA,
+ * outside pixels at indices 4..5 that stayed within EDGE_UNCHANGED_DELTA of `beforeProfile` are proven pre-existing background rather than window drawing and are excluded from `frame` and `band`;
+ * any outside pixel modified by opening the window (and all indices 4..9 when `beforeProfile` is omitted) is counted normally.
  * Faint edges below EDGE_MIN_CONTRAST (e.g., ~3-9 in Default-theme TMIDIForm) fail sharp per features/visual.tsv; of 37 visual/*-edge scenarios, 33 carry expectFail: 'new',
  * theme-veela-edge is tracked in #2074, and the 3 unmarked scenarios (window-right-click-channel-rack-edge, window-right-click-mixer-edge, window-tedgebrowser-edge) were verified >= 20 in run 49259573221.
  */
-export function sideReading(p) {
+export function sideReading(p, beforeProfile = null) {
   const outer = median(p.slice(0, 4)), inner = median(p.slice(8, 12));
   const c = inner - outer;
+  const hasBefore = Array.isArray(beforeProfile) && beforeProfile.length === p.length
+    && p.slice(6).some((v, k) => Math.abs(v - beforeProfile[6 + k]) > EDGE_UNCHANGED_DELTA);
+  const unchangedOutside = (i) => hasBefore && i < 6 && Math.abs(p[i] - beforeProfile[i]) <= EDGE_UNCHANGED_DELTA;
   let frame = 0, band = 0;
   for (let i = 4; i <= 9; i++) {
+    if (unchangedOutside(i)) continue;
     const v = p[i];
     if (Math.abs(v - outer) > 8 && Math.abs(v - inner) > 8) frame++;
     const t = c === 0 ? 0 : (v - outer) / c;
@@ -227,11 +236,13 @@ export function sideReading(p) {
 }
 
 /** the four sides of a rectangle read: { sides: { left, right, top, bottom }, measured (the sides with an outside), width (the median frame), sharp (2 or more sides measured, all sharp) } */
-export function edgeReadings(pic, rect) {
+export function edgeReadings(pic, rect, beforePic = null) {
+  const sameSize = Boolean(beforePic && beforePic.w === pic.w && beforePic.h === pic.h);
   const sides = {};
   for (const s of ['left', 'right', 'top', 'bottom']) {
     const p = sideProfile(pic, rect, s);
-    sides[s] = p === null ? { measured: false } : { measured: true, ...sideReading(p) };
+    const bp = p !== null && sameSize ? sideProfile(beforePic, rect, s) : null;
+    sides[s] = p === null ? { measured: false } : { measured: true, ...sideReading(p, bp) };
   }
   const got = Object.values(sides).filter((s) => s.measured);
   const frames = got.map((s) => s.frame).filter((v) => v !== null);
@@ -623,10 +634,11 @@ export async function windowGolden(ctx, tail) {
 export async function windowEdge(ctx, tail) {
   const { guest } = ctx;
   const did = await ensure(ctx);
+  const before = tail === 'tedgebrowser' ? null : await picture(guest);
   const w = await openWindow(guest, tail);
   try {
     await sleep(1500);
-    const e = edgeReadings(await picture(guest), w.rect);
+    const e = edgeReadings(await picture(guest), w.rect, before);
     const gap = e.measured < 2 ? ['the window fills the picture: its sides have no outside to read against, so this method cannot judge its edges'] : [];
     return await result(ctx, e.sharp, [...did.map((d) => `set ${d}`), `${w.cls} ${JSON.stringify(roundRect(w.rect))}; ${edgeNote(e)}`, ...gap], { edgeWidth: e.width, measuredSides: e.measured, sides: e.sides, dpr: await currentDpr(guest), window: w.cls });
   } finally {
@@ -763,10 +775,11 @@ async function textCheck(ctx, notes, extra) {
 export async function themeEdge(ctx, slug) {
   const { guest } = ctx;
   const did = await ensure(ctx, { theme: themeName(slug) });
+  const before = await picture(guest);
   const w = await openWindow(guest, 'tmidiform');
   try {
     await sleep(1500);
-    const e = edgeReadings(await picture(guest), w.rect);
+    const e = edgeReadings(await picture(guest), w.rect, before);
     return await result(ctx, e.sharp, [...did.map((d) => `set ${d}`), `${w.cls} ${JSON.stringify(roundRect(w.rect))}; ${edgeNote(e)}`], { edgeWidth: e.width, measuredSides: e.measured, sides: e.sides, theme: themeName(slug) });
   } finally {
     await closeNew(guest, w.base);
@@ -809,10 +822,11 @@ export async function languageBlack(ctx, code) {
 export async function languageEdge(ctx, code) {
   const { guest } = ctx;
   const did = await ensure(ctx, { language: code });
+  const before = await picture(guest);
   const w = await openWindow(guest, 'tmidiform');
   try {
     await sleep(1500);
-    const e = edgeReadings(await picture(guest), w.rect);
+    const e = edgeReadings(await picture(guest), w.rect, before);
     return await result(ctx, e.sharp, [...did.map((d) => `set ${d}`), `${w.cls} ${JSON.stringify(roundRect(w.rect))}; ${edgeNote(e)}`], { edgeWidth: e.width, measuredSides: e.measured, sides: e.sides, language: code });
   } finally {
     await closeNew(guest, w.base);
@@ -840,10 +854,11 @@ export async function dprEdge(ctx, value) {
   await ensure(ctx);
   try {
     const got = await setDpr(ctx, value);
+    const before = await picture(guest);
     const w = await openWindow(guest, 'tmidiform');
     try {
       await sleep(1500);
-      const e = edgeReadings(await picture(guest), w.rect);
+      const e = edgeReadings(await picture(guest), w.rect, before);
       return await result(ctx, e.sharp && Math.abs(got - value) < 0.01, [`ratio ${dprKey(got)} (asked ${value})`, `${w.cls} ${JSON.stringify(roundRect(w.rect))}; ${edgeNote(e)}`], { edgeWidth: e.width, measuredSides: e.measured, sides: e.sides, dpr: dprKey(got) });
     } finally {
       await closeNew(guest, w.base);

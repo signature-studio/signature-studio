@@ -292,6 +292,47 @@ describe('attachDesktopInput', () => {
       { k: 'mouse', kind: IN.WHEEL, x: 0, y: 0, data: -120 },
     ]);
   });
+  it('a diagonal wheel is two notches: the vertical one as WHEEL, the horizontal one as HWHEEL (+120 to the right), at the pointer', () => {
+    const { el, raws } = make();
+    const w = Object.assign(new Event('wheel', { cancelable: true }), {
+      clientX: 100,
+      clientY: 50,
+      deltaX: 100,
+      deltaY: 100,
+      deltaMode: 0,
+    });
+    el.dispatchEvent(w);
+    expect(w.defaultPrevented).toBe(true);
+    expect(raws.map(([r]) => r)).toEqual([
+      { k: 'mouse', kind: IN.MOVE, x: 0, y: 0, data: 0 },
+      { k: 'mouse', kind: IN.WHEEL, x: 0, y: 0, data: -120 },
+      { k: 'mouse', kind: IN.HWHEEL, x: 0, y: 0, data: 120 },
+    ]);
+  });
+  it('fractional horizontal and vertical steps accumulate independently', () => {
+    const { el, raws } = make();
+    const wheel = (deltaX: number, deltaY: number): void => {
+      el.dispatchEvent(
+        Object.assign(new Event('wheel', { cancelable: true }), {
+          clientX: 300,
+          clientY: 200,
+          deltaX,
+          deltaY,
+          deltaMode: 0,
+        }),
+      );
+    };
+    wheel(-60, 0);
+    wheel(0, 60);
+    expect(raws).toEqual([]);
+    wheel(-40, 0);
+    wheel(0, 40);
+    expect(raws.map(([r]) => r)).toEqual([
+      { k: 'mouse', kind: IN.MOVE, x: 400, y: 300, data: 0 },
+      { k: 'mouse', kind: IN.HWHEEL, x: 400, y: 300, data: -120 },
+      { k: 'mouse', kind: IN.WHEEL, x: 400, y: 300, data: -120 },
+    ]);
+  });
   it('a second pointer of a touch (not primary) is ignored', () => {
     const { el, raws } = make();
     el.dispatchEvent(
