@@ -5575,8 +5575,22 @@ static void text_stop(const char *api, uint64_t hdc, const char *why)
     ss_stop(api, why);
 }
 
+/* The window-API trace of one text call (ss_win_api_trace_on): one line with the API, the hdc, the logical point, the count and the first TEXT_TRACE_UNITS
+ * UTF-16 units of the string (read only while the trace is on); a longer string is marked truncated. */
+#define TEXT_TRACE_UNITS 256
+
+static void text_trace(const char *api, uint64_t hdc, int64_t x, int64_t y, uint64_t s, int64_t c)
+{
+    int64_t m = c < TEXT_TRACE_UNITS ? c : TEXT_TRACE_UNITS;
+
+    fprintf(stderr, "window-api: %s hdc=%#" PRIx64 " x=%lld y=%lld c=%lld units=", api, hdc, (long long)x, (long long)y, (long long)c);
+    for (int64_t k = 0; k < m; k++) fprintf(stderr, "%s%04llx", k ? " " : "", (unsigned long long)ss_ld(s + 2u * (uint64_t)k, 2));
+    if (m < c) fprintf(stderr, " truncated (%lld of %lld units)", (long long)m, (long long)c);
+    fprintf(stderr, "\n");
+}
+
 /* The text of one call (the pen at the logical point (x, y), the string s of c UTF-16 units): fill, when not NULL, is the ETO_OPAQUE rectangle, clip, when not NULL,
- * the ETO_CLIPPED rectangle (both logical). */
+ * the ETO_CLIPPED rectangle (both logical). TextOutW, ExtTextOutW and DrawTextW all draw here, so the window-API trace is written here. */
 static void text_draw(const char *api, uint64_t hdc, int64_t x, int64_t y, uint64_t s, int64_t c, const ss_rrect *fill, const ss_rrect *clip, text_font *f)
 {
     static const char pre[] = "drawing the text";
@@ -5587,6 +5601,7 @@ static void text_draw(const char *api, uint64_t hdc, int64_t x, int64_t y, uint6
     int64_t asc, pen;
     uint64_t n = 0;
 
+    if (ss_win_api_trace_on()) text_trace(api, hdc, x, y, s, c);
     tf_outlines(api, f);
     get_target(api, pre, hdc, "hdc", &t);
     dc = target_attrs(hdc);
