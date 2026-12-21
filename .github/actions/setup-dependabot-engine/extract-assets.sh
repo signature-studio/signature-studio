@@ -23,3 +23,7 @@ bash tools/harness/setup-trusted-ref.sh create "$tm" --ref "$ref" >/dev/null
 LOCK_FILE="$tm/ci/artifacts.lock" EXT_LIST="$tm/ci/external-installers.txt" FL_INSTALLER_FILE="$va/host-installer.exe" \
   VERIFIED_EXT_DIR="$va/external" SRC=s3://signature-studio-artifacts/installers/flstudio_win64_26.1.7.5653.exe \
   bash "$tm/tools/harness/run-engine-assets.sh" --extract-only "${HOST_HIT:-}" "${RES_HIT:-}" "${EXT_HIT:-}" 1 "${PLUGINS_HIT:-}"
+if [ ! -s lift/out-app/host/extract-manifest.sha256 ]; then
+  echo "setup-dependabot-engine: missing lift/out-app/host/extract-manifest.sha256 after extraction" >&2
+  exit 1
+fi

@@ -79,6 +79,175 @@ test('detectLayer classifies engine, app, and harness tasks accurately and ignor
   );
 });
 
+test('detectLayer prevents ss-Oz bundle misses on diagnostic/E2E tasks (#2677/#2683/#2626/#2606/#2574)', () => {
+  // #2677 pattern: mentions lift/runtime/ss_webview2.c in background, forbids editing app/ & lift/, E2E-only accept
+  const issue2677 = {
+    title: 'Theme 画面の #05070a の箱の出所を記録する診断を足す（診断のみ・#2338 の前提）',
+    body: [
+      '## 前提',
+      '- 箱の候補は `lift/runtime/ss_webview2.c` の K_PUT_RECT と `lift/runtime/ss_win.c` にある。',
+      '## 要件',
+      '1. 製品コード（`app/`・`lift/`）を変えない。診断のみとし、判定はしない。',
+      '```accept',
+      'node tools/e2e/run.mjs --only visual/theme-box-owner-probe',
+      '```',
+    ].join('\n'),
+  };
+  assert.equal(detectLayer(issue2677), 'harness');
+
+  // #2643 / #2660 / #2676 / #2683 / #2698 / #2644 / #2626 / #2606 / #2574 / EN prohibition variants
+  for (const [line, expectedLayer] of [
+    ['製品コード（`app/`・`lift/`）と feature 表は変えない。', 'harness'],
+    ['製品コード（app/・lift/・Worker）は変更しない。', 'harness'],
+    ['app/ と lift/ のコードは変更しない。', 'harness'],
+    ['製品コード（`app/`・`lift/`）、既存シナリオ、`tools/e2e/features/*.tsv`、`expectFail` を変えない。', 'harness'],
+    ['製品コード（`lift/runtime/`・`app/src/`）、`tools/e2e/lib/` は変更しない。', 'app'],
+    ['製品コード（`app/`・`lift/runtime/`）、golden、`expectFail` は変更しない。', 'harness'],
+    ['製品コード（`lift/runtime/`・`app/src/`）は変更しない。', 'app'],
+    ['Do not modify app/ or lift/.', 'harness'],
+    ['Do not touch product code (app/ or lift/runtime/).', 'harness'],
+  ]) {
+    const issue = {
+      title: 'E2E diagnostic probe',
+      body: `## 前提\n\`lift/runtime/ss_win.c\` のログを読む。\n## 要件\n${line}\n\`\`\`accept\nnode tools/e2e/run.mjs --only visual/probe\n\`\`\``,
+    };
+    assert.equal(detectLayer(issue), expectedLayer, `expected ${expectedLayer} for: ${line}`);
+  }
+
+  // App task mentioning lift/ prohibition preserves app layer (non-engine)
+  assert.equal(
+    detectLayer({
+      title: 'Fix UI startup',
+      body: 'app/src/main.ts を直す。\n製品コード（lift/）は変えない。',
+    }),
+    'app',
+  );
+
+  // Guards that MUST stay engine:
+  // 1) Engine label overrides prose negation
+  assert.equal(
+    detectLayer({
+      labels: ['runtime'],
+      title: 'Probe',
+      body: 'Do not modify lift/.\n```accept\nnode tools/e2e/run.mjs --only visual/probe\n```',
+    }),
+    'engine',
+  );
+  // 2) accept invoking ss-build or cargo overrides prose negation
+  assert.equal(
+    detectLayer({
+      title: 'Probe',
+      body: 'Do not modify lift/.\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```',
+    }),
+    'engine',
+  );
+  // 3) Subpath-only negation (lift/harness/...) must NOT suppress engine layer
+  assert.equal(
+    detectLayer({
+      title: 'Fix runtime',
+      body: 'Do not modify lift/harness/b2d1/foo.c; update lift/runtime/ss_win.c instead.',
+    }),
+    'engine',
+  );
+  // 4) Clause-separated, sub-object, exception-scoped, or sub-item negation must NOT suppress engine layer
+  for (const body of [
+    'lift/ を直し、設定は変えない。',
+    'lift/ の既存テストは変更しない。\nlift/runtime/ss_win.c を直す。',
+    '1. `lift/runtime/ss_win.c` の K_PUT_RECT を直す。\n2. 製品コード（`app/`・`lift/`）の既存テストは変えない。\n```accept\nnode tools/e2e/run.mjs --only visual/probe\n```',
+    'lift/runtime/ss_win.c の K_PUT_RECT を直す。\n製品コード（`lift/`）は公開 API を変えない。\n```accept\nnode tools/e2e/run.mjs --only visual/probe\n```',
+    'lift/runtime/ss_win.c の K_PUT_RECT を直す。\n製品コード（`lift/`）、公開 API を変えない。\n```accept\nnode tools/e2e/run.mjs --only visual/probe\n```',
+    '1. lift/runtime/ss_win.c の K_PUT_RECT を直す。\n2. 製品コード（`lift/`）は変えない（`lift/runtime/ss_win.c` を除く）。\n```accept\nnode tools/e2e/run.mjs --only visual/probe\n```',
+    'Fix lift/runtime/ss_win.c. Do not modify lift/. Exception: lift/runtime/ss_win.c.\n```accept\nnode tools/e2e/run.mjs --only visual/probe\n```',
+    '## 前提\nBackground.\n## 要件\n1. lift/runtime/ss_win.c を直す。\n2. 製品コード（`app/`・`lift/`）は変えない（`lift/runtime/ss_win.c` を除く）。',
+    'lift/runtime/ss_win.c の K_PUT_RECT を直す。\n製品コード（`lift/`）は外部仕様を変えない。',
+    'lift/runtime/ss_win.c の K_PUT_RECT を直す。\n製品コード（`lift/`）は表示の色を変えない。',
+    'lift/runtime/ss_win.c の K_PUT_RECT を直す。\nDo not modify existing tests in lift/.\n```accept\nnode tools/e2e/run.mjs --only visual/probe\n```',
+    '製品コード（`app/`・`lift/`）を変更するが、設定は変えない。',
+    'Do not modify lift/ tests.\nFix lift/runtime/ss_win.c.',
+  ]) {
+    assert.equal(detectLayer({ title: 'Fix runtime', body }), 'engine', `expected engine for: ${body}`);
+  }
+  // 5) Negation inside fenced code block must NOT suppress engine layer (title has no lift/ mention)
+  assert.equal(
+    detectLayer({
+      title: 'Investigate runtime window crash',
+      body: '## 背景\nInvestigate lift/runtime/ss_win.c failure.\n```md\nDo not modify lift/.\n```',
+    }),
+    'engine',
+  );
+  // 6) All HRN-14 bundle-cache-key.sh non-lift input classes route to engine (even if lift/ is banned)
+  for (const body of [
+    'ci/external-extra.tsv に行を追加。lift/ は変えない。\n```accept\nnode tools/e2e/run.mjs --only plugins/probe\n```',
+    'Update ci/versions.env LLVM pin.',
+    'Update ./ci/versions.env LLVM pin.',
+    'Update inputs/p3-profile.tsv thresholds.',
+    'Update ./inputs/p3-profile.baseline.json.',
+    'Edit files under `ci/` and `inputs/`.',
+    'Update app/src/bundle/pack.ts manifest schema.',
+    'Fix app/scripts/extract-installer.mjs hash check.',
+    'Fix tools/external-inputs/extract.mjs zip check.',
+    'Update tools/plugin-layout/build.mjs.',
+    'Fix tools/installer-files.mjs parser.',
+    'Fix tools/place-plugin-dlls.mjs strict check.',
+    'Update .github/workflows/ci.yml engine cache step.',
+    'Update .github/actions/setup-engine-assets/action.yml.',
+    'Update tools/harness/run-engine-gates.sh.',
+    'Update tools/harness/extract-resources.sh.',
+    'Update tools/harness/bundle-cache-key.sh.',
+    'Update tools/harness/verify-engine-bundle.sh.',
+  ]) {
+    assert.equal(detectLayer({ title: 'Engine input change', body }), 'engine', `expected engine for: ${body}`);
+  }
+  // 6b) Nested paths (spec/ci/, tests/inputs/) and prose ("user inputs/outputs", "ci/cd") must stay harness
+  for (const body of [
+    'node --test spec/ci/worker-route.test.mjs spec/harness/worker-route.test.mjs',
+    'Update spec/ci/foo.test.mjs only.',
+    'Validate user inputs/outputs cleanly.',
+    'Document user inputs/outputs.',
+    'Document ci/cd pipeline conventions.',
+    'Update tests/inputs/sample.tsv fixture.',
+    'Update spec/tools/external-inputs/foo.test.mjs.',
+    'Update docs/app/scripts/notes.md.',
+    'Avoid ../ci/versions.env relative parent references.',
+  ]) {
+    assert.equal(detectLayer({ title: 'Harness-only task', body }), 'harness', `expected harness for: ${body}`);
+  }
+  // 7) Product-code prohibition whose parenthesized scope omits lift/ (e.g. "製品コード（app/）は変えない") keeps engine
+  assert.equal(
+    detectLayer({
+      title: 'Fix theme box rendering',
+      body: '1. lift/runtime/ss_webview2.c の K_PUT_RECT を直す。\n2. 製品コード（app/）は変えない。\n```accept\nnode tools/e2e/run.mjs --only visual/theme-box\n```',
+    }),
+    'engine',
+  );
+  // 8) Scope-limiting phrasing ("の他のファイルは変えない" / "except lift/" / "other files") stays engine
+  for (const text of [
+    '1. lift/runtime/ss_win.c のみ直す。\n2. 製品コード（`app/`・`lift/`）の他のファイルは変えない。\n```accept\nnode tools/e2e/run.mjs --only visual/probe\n```',
+    'lift/ 以外は変更しない。',
+    'lift/ を除き変更しない。',
+    '製品コード（app/・lift/）以外は変更しない。lift/runtime/ss_win.c を直す。',
+    'Do not modify other files in product code (app/ or lift/). Fix lift/runtime/ss_win.c.',
+    'Do not modify anything except lift/.',
+    'Do not modify files outside lift/.',
+  ]) {
+    assert.equal(detectLayer({ title: 'Scoped engine change', body: text }), 'engine', `expected engine for: ${text}`);
+  }
+  // 9) Unbounded ss_*.c pattern preserves matching ss_*.cpp / ss_*.cc engine sources
+  assert.equal(detectLayer({ title: 'Fix ss_b2d.cpp crash', body: '' }), 'engine');
+
+  // Real engine tasks (#2242 OTT / #2680 runtime diagnostic) stay engine
+  const ott2242 = {
+    title: 'OTT VST3 slice',
+    body: [
+      'Update `lift/plugins/ott/plugin.tsv` and `lift/crates/ss-build/src/plugins.rs`.',
+      '```accept',
+      'cargo test --locked --manifest-path lift/Cargo.toml -p ss-build && lift/target/release/ss-build extract && lift/target/release/ss-build engine && lift/target/release/ss-build bundle && node tools/plugin-run/run.mjs lift/out-app/bundle/raw/ss-Oz ott',
+      '```',
+    ].join('\n'),
+  };
+  assert.equal(detectLayer(ott2242), 'engine');
+});
+
 test('detectExternalGroups identifies each external-extra cache group and ignores Non-Goals', () => {
   assert.deepEqual(EXTERNAL_EXTRA_GROUPS, ['small', 'massive-xl', 'kilohearts', 'bundles', 'softube']);
   assert.deepEqual(detectExternalGroups({ title: 'Fix Valhalla Supermassive preset load' }), ['small']);

@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const REAL_JUDGE_SH = path.join(REPO, 'tools', 'harness', 'run-worker-judge.sh');
 const REAL_TASK_ACCEPT = path.join(REPO, 'tools', 'harness', 'task-accept.mjs');
+const REAL_BUNDLE_KEY_SH = path.join(REPO, 'tools', 'harness', 'bundle-cache-key.sh');
 
 function setupFixture(dir) {
   const trusted = path.join(dir, 'trusted');
@@ -25,11 +26,14 @@ function setupFixture(dir) {
   fs.mkdirSync(guardDir, { recursive: true });
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(path.join(repo, 'app', 'src'), { recursive: true });
+  fs.mkdirSync(path.join(repo, 'lift'), { recursive: true });
   fs.mkdirSync(path.join(repo, 'tools', 'e2e', 'scenarios', 'topbar'), { recursive: true });
 
   fs.copyFileSync(REAL_JUDGE_SH, path.join(harnessDir, 'run-worker-judge.sh'));
   fs.chmodSync(path.join(harnessDir, 'run-worker-judge.sh'), 0o755);
   fs.copyFileSync(REAL_TASK_ACCEPT, path.join(harnessDir, 'task-accept.mjs'));
+  fs.copyFileSync(REAL_BUNDLE_KEY_SH, path.join(harnessDir, 'bundle-cache-key.sh'));
+  fs.chmodSync(path.join(harnessDir, 'bundle-cache-key.sh'), 0o755);
 
   fs.writeFileSync(
     path.join(harnessDir, 'diff-review.mjs'),
@@ -68,6 +72,7 @@ echo "vite build ok"
   fs.writeFileSync(path.join(repo, '.gitignore'), 'dist/\n');
   fs.writeFileSync(path.join(repo, 'app', 'package.json'), '{"name":"test-app","scripts":{"build":"vite build"}}\n');
   fs.writeFileSync(path.join(repo, 'app', 'src', 'main.ts'), 'export const v = 1;\n');
+  fs.writeFileSync(path.join(repo, 'lift', 'stub.c'), 'int v = 1;\n');
   fs.writeFileSync(path.join(repo, 'tools', 'e2e', 'run.mjs'), 'export {};\n');
   fs.writeFileSync(
     path.join(repo, 'tools', 'e2e', 'scenarios', 'topbar', 'sample.mjs'),
@@ -82,6 +87,9 @@ echo "vite build ok"
   git('add', '.');
   git('commit', '-qm', 'base');
   const baseSha = git('rev-parse', 'HEAD');
+  const baseBundleKey = execFileSync('bash', [path.join(harnessDir, 'bundle-cache-key.sh'), '--root', repo], {
+    encoding: 'utf8',
+  }).trim();
 
   return {
     trusted,
@@ -89,6 +97,7 @@ echo "vite build ok"
     binDir,
     repo,
     baseSha,
+    baseBundleKey,
     git,
   };
 }
@@ -114,6 +123,8 @@ function runJudge(fx, dir, { name, accept, extraEnv = {} }) {
       ...process.env,
       TRUSTED_GITHUB_OUTPUT: ghOut,
       GITHUB_OUTPUT: ghOut,
+      LAYER: 'app',
+      RESTORED_BUNDLE_KEY: fx.baseBundleKey,
       ACCEPT_PATH: `${fx.binDir}:${process.env.PATH ?? ''}`,
       NPM_CALL_LOG: npmCallLog,
       NPM_ENV_LOG: npmEnvLog,
