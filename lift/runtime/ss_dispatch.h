@@ -132,18 +132,65 @@ static inline void ss_landing_try(uint64_t va) {
 /* Whether the 8 bytes at a guest address can be read without a fault (ss_thread_wasm.c defines it in a wasm build; a native build has no probe and reads the address). */
 int ss_guest_readable(uint64_t a) __attribute__((weak));
 
+/* Issue #2884: the real module that holds the caller (ss_realmod.c; weak: a link without it has no real module, and the caller is "host"). */
+int ss_realmod_image_at(uint64_t a) __attribute__((weak));
+const char *ss_realmod_name(int idx) __attribute__((weak));
+uint64_t ss_realmod_base(int idx) __attribute__((weak));
+
+/* Issue #2884: the lines after the stop line for the caller ra: its module and offset, the 8 bytes before it, and, when they hold a `call [rip+disp32]` (FF 15 disp32,
+ * 6 bytes that end at the caller), the slot that the call reads and the slot's 8 bytes. So FF 15 is at window offset 2, not at offset 0. The bytes are read only through the probe (ss_guest_readable) when there is one.
+ * The lines start with "stop caller: ", not "fle: ": the readers of the stop (the newest "fle: " line is the stop's reason: app/src/perf/exit-message.ts, tools/plugin-run/run.mjs, tools/crash-hunt/hunt.mjs,
+ * pm-work/project-bridge/src/client-error.ts) must keep the stop line, so that the same stop has the same key whatever the caller's bytes are (the same rule as the "hz: " line, app/src/engine/hz.ts). */
+static inline __attribute__((noinline, cold)) void ss_dispatch_stop_caller(uint64_t ra) {
+    uint8_t b[8], s[8];
+    int idx = ss_realmod_image_at ? ss_realmod_image_at(ra) : -1;
+    int i;
+
+    if (idx >= 0)
+        fprintf(stderr, "stop caller: %#llx is in module %s at offset %#llx\n", (unsigned long long)ra, ss_realmod_name(idx),
+                (unsigned long long)(ra - ss_realmod_base(idx)));
+    else
+        fprintf(stderr, "stop caller: %#llx is in module host\n", (unsigned long long)ra);
+    if (ra < 8 || (ss_guest_readable && !ss_guest_readable(ra - 8))) {
+        fprintf(stderr, "stop caller: bytes before %#llx: unreadable\n", (unsigned long long)ra);
+        return;
+    }
+    memcpy(b, (const void *)(uintptr_t)(ra - 8), 8);
+    fprintf(stderr, "stop caller: bytes before %#llx:", (unsigned long long)ra);
+    for (i = 0; i < 8; i++) fprintf(stderr, " %02x", b[i]);
+    fprintf(stderr, "\n");
+    if (b[2] != 0xff || b[3] != 0x15) return;
+    {
+        int32_t disp;
+        uint64_t slot;
+
+        memcpy(&disp, b + 4, 4);
+        slot = ra + (uint64_t)(int64_t)disp;
+        if (ss_guest_readable && !ss_guest_readable(slot)) {
+            fprintf(stderr, "stop caller: call [rip+disp32] through the slot %#llx, which is unreadable\n", (unsigned long long)slot);
+            return;
+        }
+        memcpy(s, (const void *)(uintptr_t)slot, 8);
+        fprintf(stderr, "stop caller: call [rip+disp32] through the slot %#llx, which holds", (unsigned long long)slot);
+        for (i = 0; i < 8; i++) fprintf(stderr, " %02x", s[i]);
+        fprintf(stderr, "\n");
+    }
+}
+
 /* #1416: the stop of a value that is not a known function entry. The caller is the return address that the guest's call pushed (the word at R[4]: fe-lift's
  * dispatch.rs stores the next VA there before ss_dispatch). The near name is the row of ss_dispatch_table with the largest VA at or below the caller, the lifted
  * name f_<VA> of the function that holds the caller, with the offset. "caller ?" when R[4] is 0 or cannot be read; "near ?" when no row is at or below the caller.
- * The registers go to stderr first, so the message stays the last line. Out of line and cold: it is reached only on a stop. */
+ * The registers go to stderr first; the message is followed by the caller's lines (ss_dispatch_stop_caller, Issue #2884). Out of line and cold: it is reached only on a stop. */
 static inline __attribute__((noinline, cold, noreturn)) void ss_dispatch_stop(uint64_t va) {
     char caller[24] = "?", nearname[64] = "?";
-    uint64_t sp = R[4];
+    uint64_t sp = R[4], ra = 0;
+    int have_ra = 0;
 
     if (sp != 0 && (!ss_guest_readable || ss_guest_readable(sp))) {
-        uint64_t ra, lo = 0, hi = ss_dispatch_count;
+        uint64_t lo = 0, hi = ss_dispatch_count;
 
         memcpy(&ra, (const void *)(uintptr_t)sp, 8);
+        have_ra = 1;
         snprintf(caller, sizeof caller, "0x%llx", (unsigned long long)ra);
         while (lo < hi) {
             uint64_t mid = lo + (hi - lo) / 2;
@@ -168,6 +215,7 @@ static inline __attribute__((noinline, cold, noreturn)) void ss_dispatch_stop(ui
             (unsigned long long)R[8], (unsigned long long)R[9], (unsigned long long)R[10], (unsigned long long)R[11],
             (unsigned long long)R[12], (unsigned long long)R[13], (unsigned long long)R[14], (unsigned long long)R[15]);
     fprintf(stderr, "fle: indirect call to %#llx is not a known function entry (caller %s, near %s)\n", (unsigned long long)va, caller, nearname);
+    if (have_ra) ss_dispatch_stop_caller(ra);
     ss_fatal_stop("ss_dispatch_stop");
 }
 

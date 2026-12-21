@@ -11126,6 +11126,264 @@ fn plugin_dispatch_isolates_an_indirect_call_to_zero_inside_a_plugin_entered_by_
     );
 }
 
+/// Issue #2884: the stop of an indirect call to 0 names the caller's module and offset, the 8 bytes before the caller, and the slot of the `call [rip+disp32]` that ends
+/// at the caller. The image is a real module mapped at the table's base (loaded by ss_realmod_load, so its headers are read); the caller is 0x10000406, the call FF 15 fa 00 00 00
+/// at 0x400 reads the slot 0x10000500, and the slot's bytes are a fixed pattern (the call's target 0 is passed to ss_dispatch directly, as in the other harnesses).
+const C_DISPATCH_STOP_CALLER_HARNESS: &str = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include "ss_runtime.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_dispatch.h"
+#include "ss_callback.h"
+#include "ss_realmod.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define PLUGIN_BASE UINT64_C(0x10000000)
+#define CALLER_VA (PLUGIN_BASE + 0x406)
+#define SLOT_VA (PLUGIN_BASE + 0x500)
+
+uint64_t R[16];
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+static uint64_t ret_slot;
+
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+void ss_set_last_error(uint32_t code) { (void)code; }
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
+int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "fle: %s: %s\n", api, why);
+    if (ss_plugin_guard_fault) ss_plugin_guard_fault(api);
+    abort();
+}
+
+/* DllMain of the image: returns TRUE. */
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va; (void)rcx; (void)rdx; (void)r8; (void)r9;
+    return 1;
+}
+
+const ss_realmod_entry ss_realmod_table[] = { { "plugin_stop.dll", PLUGIN_BASE } };
+const uint64_t ss_realmod_count = 1;
+
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+
+static void put(uint8_t *b, size_t at, unsigned n, uint64_t v)
+{
+    memcpy(b + at, &v, n);
+}
+
+int main(void)
+{
+    uint8_t *img;
+
+    img = mmap((void *)(uintptr_t)PLUGIN_BASE, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    CHECK(img == (void *)(uintptr_t)PLUGIN_BASE);
+    put(img, 0, 2, 0x5a4d);
+    put(img, 0x3c, 4, 0x80);
+    memcpy(img + 0x80, "PE\0\0", 4);
+    put(img, 0x80 + 22, 2, 0x2000);
+    put(img, 0x80 + 24, 2, 0x20b);
+    put(img, 0x80 + 24 + 16, 4, 0x100);
+    put(img, 0x80 + 24 + 56, 4, 0x1000);
+    put(img, 0x80 + 6, 2, 1);
+    put(img, 0x80 + 20, 2, 240);
+    memcpy(img + 0x80 + 24 + 240, ".text\0\0\0", 8);
+    put(img, 0x80 + 24 + 240 + 8, 4, 0x1000);
+    put(img, 0x80 + 24 + 240 + 36, 4, 0x60000020);
+
+    /* the call of the caller: nop nop, then call [rip+0xfa] (FF 15 fa 00 00 00) at 0x400, which ends at the caller 0x406; the slot is 0x406 + 0xfa = 0x500 */
+    put(img, 0x3fe, 2, 0x9090);
+    img[0x400] = 0xff;
+    img[0x401] = 0x15;
+    put(img, 0x402, 4, 0xfa);
+    put(img, 0x500, 8, UINT64_C(0x00007ff612345678));
+
+    CHECK(ss_realmod_load("LoadLibraryW", 0) == PLUGIN_BASE);
+    ret_slot = CALLER_VA;
+    R[4] = (uint64_t)(uintptr_t)&ret_slot;
+    ss_dispatch(0);
+    fprintf(stderr, "FAIL the indirect call to 0 returned (slot %#llx)\n", (unsigned long long)SLOT_VA);
+    return 1;
+}
+"#;
+
+/// Issue #2884: the three lines after the stop line of an indirect call to 0 (module and offset of the caller, its 8 bytes, the slot of the call through it). They start with
+/// "stop caller: ", so the newest "fle: " line stays the stop line that the readers of a stop use as its reason.
+#[test]
+fn dispatch_stop_of_an_indirect_call_to_zero_names_the_caller_module_its_bytes_and_its_slot() {
+    let run = run_linked_c_harness_output(
+        "dispatch_stop_caller",
+        C_DISPATCH_STOP_CALLER_HARNESS,
+        &["ss_realmod.c"],
+        "-O0",
+        &[],
+        &["-Wl,--unresolved-symbols=ignore-all"],
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let lines: Vec<&str> = stderr.lines().collect();
+    let stop = "fle: indirect call to 0 is not a known function entry (caller 0x10000406, near ?)";
+    let expected = [
+        "stop caller: 0x10000406 is in module plugin_stop.dll at offset 0x406",
+        "stop caller: bytes before 0x10000406: 90 90 ff 15 fa 00 00 00",
+        "stop caller: call [rip+disp32] through the slot 0x10000500, which holds 78 56 34 12 f6 7f 00 00",
+    ];
+
+    assert!(
+        !run.status.success(),
+        "the indirect call to 0 must stop the run, but it ended with {:?}:\n{stderr}",
+        run.status
+    );
+    assert!(!stderr.contains("FAIL"), "the indirect call to 0 returned:\n{stderr}");
+    let at = lines
+        .iter()
+        .position(|l| *l == stop)
+        .unwrap_or_else(|| panic!("the stop line is missing:\n{stderr}"));
+    assert_eq!(
+        lines.get(at + 1..at + 1 + expected.len()),
+        Some(&expected[..]),
+        "the lines after the stop line:\n{stderr}"
+    );
+    assert_eq!(
+        lines.iter().rev().find(|l| l.starts_with("fle: ")),
+        Some(&stop),
+        "the newest fle: line must stay the stop line:\n{stderr}"
+    );
+}
+
+/// Issue #2884: the caller of an indirect call to 0 in no real module (ss_realmod.c is not linked, so the caller is "host"). The window is a static buffer, and the slot of the
+/// `call [rip+0x20]` that ends at the caller is reported as unreadable (ss_guest_readable answers 0 for it), so the lines for an unreadable slot are the ones printed.
+const C_DISPATCH_STOP_HOST_CALLER_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_dispatch.h"
+#include "ss_callback.h"
+
+uint64_t R[16];
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+static uint64_t ret_slot;
+static uint64_t unreadable_slot;
+static uint8_t code[128] __attribute__((aligned(16)));
+
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+void ss_set_last_error(uint32_t code) { (void)code; }
+int ss_guest_readable(uint64_t a) { return a != unreadable_slot; }
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "fle: %s: %s\n", api, why);
+    if (ss_plugin_guard_fault) ss_plugin_guard_fault(api);
+    abort();
+}
+
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+
+int main(void)
+{
+    uint8_t *base = code + 16;
+    uint64_t ra = (uint64_t)(uintptr_t)(base + 8);
+
+    base[0] = 0x90;
+    base[1] = 0x90;
+    base[2] = 0xff;
+    base[3] = 0x15;
+    base[4] = 0x20;
+    base[5] = 0x00;
+    base[6] = 0x00;
+    base[7] = 0x00;
+    unreadable_slot = ra + 0x20;
+    ret_slot = ra;
+    R[4] = (uint64_t)(uintptr_t)&ret_slot;
+    ss_dispatch(0);
+    fprintf(stderr, "FAIL the indirect call to 0 returned\n");
+    return 1;
+}
+"#;
+
+/// Issue #2884: a caller in no real module is "host"; its 8 bytes are printed, and a `call [rip+disp32]` whose slot cannot be read says so.
+#[test]
+fn dispatch_stop_of_an_indirect_call_to_zero_from_the_host_names_the_caller_host_and_an_unreadable_slot() {
+    let run = run_linked_c_harness_output(
+        "dispatch_stop_caller_host",
+        C_DISPATCH_STOP_HOST_CALLER_HARNESS,
+        &[],
+        "-O0",
+        &[],
+        &["-Wl,--unresolved-symbols=ignore-all"],
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let lines: Vec<&str> = stderr.lines().collect();
+
+    assert!(
+        !run.status.success(),
+        "the indirect call to 0 must stop the run, but it ended with {:?}:\n{stderr}",
+        run.status
+    );
+    assert!(!stderr.contains("FAIL"), "the indirect call to 0 returned:\n{stderr}");
+    let at = lines
+        .iter()
+        .position(|l| {
+            l.starts_with("fle: indirect call to 0 is not a known function entry (caller 0x")
+                && l.ends_with(", near ?)")
+        })
+        .unwrap_or_else(|| panic!("the stop line is missing:\n{stderr}"));
+    let after = &lines[at + 1..];
+    assert!(after.len() >= 3, "the lines after the stop line:\n{stderr}");
+    assert!(
+        after[0].starts_with("stop caller: 0x") && after[0].ends_with(" is in module host"),
+        "the caller's module:\n{stderr}"
+    );
+    assert!(
+        after[1].starts_with("stop caller: bytes before 0x") && after[1].ends_with(": 90 90 ff 15 20 00 00 00"),
+        "the caller's 8 bytes:\n{stderr}"
+    );
+    assert!(
+        after[2].starts_with("stop caller: call [rip+disp32] through the slot 0x")
+            && after[2].ends_with(", which is unreadable"),
+        "the slot of the call:\n{stderr}"
+    );
+    assert_eq!(
+        lines.iter().rev().find(|l| l.starts_with("fle: ")),
+        Some(&lines[at]),
+        "the newest fle: line must stay the stop line:\n{stderr}"
+    );
+}
+
 /// PIN-04 (Issue #2515): a load inside a plugin call whose TLS callback stops. The first plugin's DllMain loads a second module (a nested LoadLibraryW), and the
 /// second module's TLS callback (its TLS directory, ss_realmod.c dll_tls_callbacks) stops. The stop ends that attach only: the nested load answers NULL with ERROR_DLL_INIT_FAILED, DllMain of
 /// the second module is not called, the second module is not left loading, and the first plugin's DllMain returns normally. A later load attaches the module.
