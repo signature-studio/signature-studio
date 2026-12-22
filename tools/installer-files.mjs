@@ -61,20 +61,21 @@ export function inspectInstallTree(script, instdir = ROOT) {
   return { entries, includedEntryNums };
 }
 
-// The guest that the EXTRACTFILE entry n outside every section puts under instdir (outsideSectionGuest), or null. The guest is not placed (null)
-// when it is not a safe path (assertSafeGuest, e.g. with an unresolved NSIS token), when the residual tables would hide a part of it
-// (sanitizeResidualString), or when read is given and the bytes are an OS-only file (osOnly): the entry stays a residual.
+// The guest that the EXTRACTFILE entry n outside every section puts under instdir: { guest, stop }. guest is null, with stop the reason, when it is
+// not placed. It is not placed when outsideSectionGuest does not derive it (its stop), when it is not a safe path (stop 'unsafe-guest': assertSafeGuest,
+// e.g. with an unresolved NSIS token), when the residual tables would hide a part of it (stop 'masked-name': sanitizeResidualString), or when read is
+// given and the bytes are an OS-only file (stop 'os-only': osOnly; the entry stays a residual). stop is '' when guest is placed.
 export function placedGuestOf(script, n, instdir, read = null, osOnly = OS_ONLY_SHA256) {
-  const guest = outsideSectionGuest(script, n, instdir);
-  if (guest === null) return null;
+  const { guest, stop } = outsideSectionGuest(script, n, instdir);
+  if (guest === null) return { guest: null, stop };
   try {
     assertSafeGuest(guest, 'placed-fl-payload');
   } catch {
-    return null;
+    return { guest: null, stop: 'unsafe-guest' };
   }
-  if (sanitizeResidualString(guest) !== guest) return null;
-  if (read !== null && osOnly.has(sha256(read(script.words[n][3] >>> 0)))) return null;
-  return guest;
+  if (sanitizeResidualString(guest) !== guest) return { guest: null, stop: 'masked-name' };
+  if (read !== null && osOnly.has(sha256(read(script.words[n][3] >>> 0)))) return { guest: null, stop: 'os-only' };
+  return { guest, stop: '' };
 }
 
 // The EXTRACTFILE entries outside every section that placedGuestOf places and that are not in includedEntryNums: { entries, placedNums }.
@@ -87,7 +88,7 @@ export function inspectPlacedOutside(script, includedEntryNums, instdir = ROOT, 
   for (let n = 0; n < script.words.length; n++) {
     if (script.words[n][0] !== EW_EXTRACTFILE || includedEntryNums.has(n)) continue;
     if (secs.some((x) => x.codeSize > 0 && n >= x.code && n < x.code + x.codeSize)) continue;
-    const guest = placedGuestOf(script, n, instdir, read, osOnly);
+    const { guest } = placedGuestOf(script, n, instdir, read, osOnly);
     if (guest === null) continue;
     placedNums.add(n);
     entries.push([guest, script.words[n][3] >>> 0, `outside#${n}`, n]);
@@ -127,8 +128,9 @@ function instructionWindow(script, n, floor, regIdx) {
 // inspectInstallTree across all sections and outside-section code, with exact bytes & sha256 when read is supplied.
 // The window (see instructionWindow) is set only for a register destination that is unresolved: in a section, the register
 // has no assignment; outside every section, nothing is resolved, so the window starts at entry 0 when there is no assignment.
-// The stop is why the destination stopped resolving (see assignmentOf): outside-section outside every section, '' when it resolved.
-// osOnly files outside every section are not placed (placedGuestOf), so they stay 'outside-section' here, as inspectPlacedOutside leaves them.
+// The stop is why the destination stopped resolving (see assignmentOf) in a section, and why it is not placed outside every section (see
+// placedGuestOf); '' when it resolved or is placed. A destination outside every section that is not placed keeps reason 'outside-section'.
+// osOnly files outside every section are not placed (placedGuestOf), so they stay 'outside-section' here, with stop 'os-only'.
 export function collectResidualExtracts(script, includedEntryNums, read = null, osOnly = OS_ONLY_SHA256) {
   const secs = script.sections();
   const sectionOf = (n) => secs.find((x) => x.codeSize > 0 && n >= x.code && n < x.code + x.codeSize);
@@ -141,7 +143,7 @@ export function collectResidualExtracts(script, includedEntryNums, read = null, 
     const rawName = safeScriptString(script, w[2]);
     const reg = registerIndex(rawName);
     let reason = 'outside-section';
-    let stop = sec ? '' : 'outside-section';
+    let stop = '';
     let target = rawName;
     if (sec) {
       reason = 'non-instdir';
@@ -156,11 +158,12 @@ export function collectResidualExtracts(script, includedEntryNums, read = null, 
         if (rhs !== null) target = `${rawName} -> ${rhs}`;
       }
     } else {
-      const guest = placedGuestOf(script, n, ROOT, read, osOnly);
-      if (guest !== null) {
+      const placed = placedGuestOf(script, n, ROOT, read, osOnly);
+      if (placed.guest !== null) {
         reason = 'placed-outside-section';
-        stop = '';
-        target = `${rawName} -> ${guest}`;
+        target = `${rawName} -> ${placed.guest}`;
+      } else {
+        stop = placed.stop;
       }
     }
     const unresolved = reg >= 0 && reason !== 'placed-outside-section' && (!sec || reason === 'unresolved-register');
@@ -472,7 +475,8 @@ function main(argv) {
     const rows = classifyResiduals(residuals, inventory);
     const unplaced = rows.filter((r) => r.class === 'unplaced-fl-payload');
     if (unplaced.length > 0) {
-      console.error(`installer-files: エラー: 宛先が未導出の残余 ${unplaced.length} 件(unplaced-fl-payload)。表を書かない(fail-closed): ${unplaced.map((r) => r.entry).join(',')}`);
+      const stopOf = new Map(residuals.map((r) => [r.entry, r.stop || r.reason]));
+      console.error(`installer-files: エラー: 宛先が未導出の残余 ${unplaced.length} 件(unplaced-fl-payload)。表を書かない(fail-closed): ${unplaced.map((r) => `${r.entry}(${stopOf.get(r.entry)})`).join(',')}`);
       return 1;
     }
     fs.mkdirSync(path.dirname(out), { recursive: true });

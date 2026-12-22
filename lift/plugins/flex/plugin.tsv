@@ -1,0 +1,7 @@
+# FLEX（Generators、本体 1・補助 2、Issue #2547）。hook: inputs/plugin-hooks.tsv の FLEX_x64.dll の 3 点（RVA 0x1b4b0・0x37930・0x37950、Delphi 系の先頭 5 バイトを実物で確認）。
+# 補助の engine_x64.dll と engineV2_x64.dll は本体が名前で読み込む依存で、hook を持たない（none）。opengl32 の import は #2516 の変換で扱う。omit: -（setjmp エントリは自動検出、#1370）。args: --pdata。
+# Data（FLEX.fst・Packs）は lift/harness/seeds/flex-lazy-data.tsv の遅延ファイルで、この plugin.tsv が lift/plugins にある間だけ配信される（#2889）。
+key	guest	role	sha256	size	hook	args	omit
+generators.flex.flex_x64.dll	Plugins\Fruity\Generators\FLEX\FLEX_x64.dll	本体	b5d2bc32c9113e17f9a53bb1dc880d9f5c3907ea9441d37e15999b5713bf7dfc	5194752	rva:0x1b4b0,0x37930,0x37950	--pdata	-
+generators.flex.engine_x64.dll	Plugins\Fruity\Generators\FLEX\engine_x64.dll	補助	a45f66f386732aec35a0bf3d0fc09985d949662c255bdd2100a335e1c3db572a	5673984	none	--pdata	-
+generators.flex.enginev2_x64.dll	Plugins\Fruity\Generators\FLEX\engineV2_x64.dll	補助	e4755e1430e2870c9947a221f53bf565ee646ce9e93030c507479b77995c0c86	8119808	none	--pdata	-
