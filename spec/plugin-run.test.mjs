@@ -1590,9 +1590,37 @@ try {
         qResolved.length === 3 && qResolved.map((r) => r.name).join(',') === 'OTT,kHs Filter,Vital',
         JSON.stringify(qResolved));
 
-      ok('external VST3: real repo built-in rows remain unchanged with isExternal=false and absent external rows fail closed in resolveNames',
-        rows.filter((r) => r.folder === 'fruity-balance' || r.folder === 'sytrus').every((r) => r.isExternal === false) &&
-        assertThrows(() => resolveNames(['OTT'], rows), /no effect plug-in named "OTT"/));
+      const liveGuestByRow = new Map();
+      const livePluginsDir = path.join(ROOT, 'lift', 'plugins');
+      for (const folder of fs.readdirSync(livePluginsDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name)) {
+        const tsv = path.join(livePluginsDir, folder, 'plugin.tsv');
+        if (!fs.existsSync(tsv)) continue;
+        const tsvLines = fs.readFileSync(tsv, 'utf8').split(/\r?\n/).filter((l) => l.length > 0 && !l.startsWith('#'));
+        if (tsvLines.length === 0) continue;
+        const tsvHead = tsvLines[0].split('\t');
+        for (const l of tsvLines.slice(1)) {
+          const rec = Object.fromEntries(l.split('\t').map((c, i) => [tsvHead[i], c]));
+          if (rec.role === '本体' && /^(effects|generators)\./.test(rec.key ?? '')) {
+            liveGuestByRow.set(`${folder}\0${rec.key}`, String(rec.guest ?? ''));
+          }
+        }
+      }
+      const liveBuiltinRows = rows.filter((r) => !isExternalVst3Guest(liveGuestByRow.get(`${r.folder}\0${r.key}`)));
+      const liveExternalRows = rows.filter((r) => isExternalVst3Guest(liveGuestByRow.get(`${r.folder}\0${r.key}`)));
+      ok('external VST3: real repo built-in rows have isExternal=false, any external VST3 rows have isExternal=true with valid stem, and absent external names fail closed in resolveNames',
+        rows.every((r) => liveGuestByRow.has(`${r.folder}\0${r.key}`)) &&
+        liveBuiltinRows.some((r) => r.folder === 'fruity-balance') &&
+        liveBuiltinRows.some((r) => r.folder === 'sytrus') &&
+        liveBuiltinRows.every((r) => r.isExternal === false) &&
+        liveExternalRows.every((r) => {
+          const guest = liveGuestByRow.get(`${r.folder}\0${r.key}`);
+          return r.isExternal === true && r.name.length > 0 && guest.slice(0, 5).toUpperCase() === 'VST3\\' && guest.slice(-5).toLowerCase() === '.vst3' && guest.slice(5, -5) === r.name;
+        }) &&
+        assertThrows(
+          () => resolveNames(['__nonexistent_external_vst3__'], rows),
+          /no effect plug-in named "__nonexistent_external_vst3__"/,
+        ),
+        JSON.stringify({ total: rows.length, builtin: liveBuiltinRows.length, external: liveExternalRows }));
 
       // q2: parseWrapperPreset validates EV_PLUGIN_NAME === "Fruity Wrapper", EV_NEW_PLUGIN (212), and non-empty EV_PLUGIN_PARAMS (213)
       const ottState = Buffer.from('OTT_VST3_STATE_BLOB_V1');
