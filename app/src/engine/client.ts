@@ -86,6 +86,8 @@ export interface ClientEvents {
   /** Issue #1848: the guest took this refresh rate for its DwmFlush pace; it does not change after this */
   dwmLatched?(hz: number): void;
   frameRateLabel?(enabled: boolean, caption: string | null): void;
+  /** the CPU Load field's caption (the gauge's ValueText), null when the field shows none */
+  cpuLoadLabel?(caption: string | null): void;
   /** #1389: the engine's Copy: the text to write to the operating system's clipboard */
   clipboardWrite?(text: string): void;
   /** #1389: the engine's Paste asks for the operating system's clipboard text; answer with EngineClient.clipboardAnswer(id, text | null) */
@@ -529,6 +531,9 @@ export class EngineClient {
       }
       case 'frame-rate-label':
         this.events.frameRateLabel?.(m.enabled, m.caption);
+        break;
+      case 'cpu-load-label':
+        this.events.cpuLoadLabel?.(m.caption);
         break;
       case 'osstate':
         this.events.osstate?.(m);
