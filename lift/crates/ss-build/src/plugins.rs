@@ -22,6 +22,14 @@ const GUEST_ROOT: &str = "C:\\Program Files\\Image-Line\\FL Studio 21\\";
 /// path starts with EXTERNAL_PREFIX is such a module; its guest path is the part after this folder.
 const COMMON_FILES_ROOT: &str = "C:\\Program Files\\Common Files\\";
 const EXTERNAL_PREFIX: &str = "VST3\\";
+/// The shared core of a VST3 module (Issue #2891, a 補助 row): `ProgramData\Kilohearts\HeartCore.core_64`, whose guest path is under C:\ (PROGRAM_DATA_ROOT).
+/// Evidence (`kHs Filter.vst3_64`, 247,296 B, sha256 1ff4a936..., from the Kilohearts zip's windows.zip, disassembled with objdump on this runner):
+/// the function at RVA 0x3C10 passes the GUID of FOLDERID_ProgramData (RVA 0x33050) to SHGetKnownFolderPath (the call at RVA 0x3C5A), and the ASCII
+/// folder `Kilohearts` (RVA 0x29337) is its next part; the file names are `HeartCore` (RVA 0x29378) and `.core_64` (wide, RVA 0x3D8E6). The module has no
+/// `Common Files` or `VST3` literal, so the core is looked up under ProgramData, not beside the module in Common Files. Not yet confirmed: the join order
+/// of the three parts (read from the table of RVAs, not from the code that concatenates them).
+const PROGRAM_DATA_PREFIX: &str = "ProgramData\\";
+const PROGRAM_DATA_ROOT: &str = "C:\\";
 const SEED_ROOT: &str = "lift/out-idle1/inputs/install";
 const EXTRA_IMPORTS: &str = "lift/harness/seeds/ship6-imports.txt";
 const HOOK_EXISTING: &str = "lift/harness/hooks/sigengine-delphi-effect-hook-points.txt";
@@ -165,7 +173,9 @@ impl Dll {
     }
 
     pub fn guest_path(&self) -> String {
-        let root = if self.is_external() {
+        let root = if self.is_program_data() {
+            PROGRAM_DATA_ROOT
+        } else if self.is_external() {
             COMMON_FILES_ROOT
         } else {
             GUEST_ROOT
@@ -174,9 +184,27 @@ impl Dll {
     }
 
     /// A module of an external installer (Issue #1838): a VST3 module in Common Files\VST3, taken out of that installer (its file is
-    /// tools/external-inputs/extract.mjs's), not out of the FL Studio installer. Its guest path is `VST3\<file>.vst3`.
+    /// tools/external-inputs/extract.mjs's), not out of the FL Studio installer. Its guest path is `VST3\<file>.vst3`. A shared core (Issue #2891)
+    /// is one too: `ProgramData\<vendor>\<file>.core_64` (is_program_data).
     pub fn is_external(&self) -> bool {
-        self.guest.starts_with(EXTERNAL_PREFIX)
+        self.guest.starts_with(EXTERNAL_PREFIX) || self.is_program_data()
+    }
+
+    /// A shared core of an external installer (Issue #2891), under C:\ProgramData: `ProgramData\Kilohearts\HeartCore.core_64`.
+    pub fn is_program_data(&self) -> bool {
+        self.guest.starts_with(PROGRAM_DATA_PREFIX)
+    }
+
+    /// The names the extracted file of this row can have (lower case): a VST3 module's row names `kHs Filter.vst3`, and the installer's file is
+    /// `kHs Filter.vst3_64` (the 64-bit build of the same module; extract.mjs names it so): both are looked at, and the row's size and SHA-256 choose.
+    /// A shared core (`.core_64`) has its own name only.
+    pub fn extracted_names(&self) -> Vec<String> {
+        let name = self.installer_name();
+        if name.ends_with(".vst3") {
+            vec![name.clone(), format!("{name}_64")]
+        } else {
+            vec![name]
+        }
     }
 
     /// the file of the seed list (relative to HOST_DIR): the folders of the DLL's path above its own folder, and the name (the key, unique).
@@ -604,7 +632,13 @@ pub fn validate(dlls: &[Dll]) -> Result<(), String> {
             return Err(at("the key is not unique"));
         }
         let parts = d.guest.split('\\').count();
-        if d.is_external() {
+        if d.is_program_data() {
+            if parts != 3 || d.guest.contains('/') {
+                return Err(at(
+                    "the guest path of an external shared core is ProgramData\\vendor\\file.core_64 (Issue #2891)",
+                ));
+            }
+        } else if d.is_external() {
             if parts != 2 || d.guest.contains('/') {
                 return Err(at(
                     "the guest path of an external module is VST3\\file.vst3 (Common Files\\VST3, Issue #1838)",
@@ -617,7 +651,11 @@ pub fn validate(dlls: &[Dll]) -> Result<(), String> {
             return Err(at("the guest path is not unique"));
         }
         let file = d.basename().to_lowercase();
-        if d.is_external() {
+        if d.is_program_data() {
+            if !file.ends_with(".core_64") {
+                return Err(at("the file of an external module is a .core_64"));
+            }
+        } else if d.is_external() {
             if !file.ends_with(".vst3") {
                 return Err(at("the file of an external module is a .vst3"));
             }
@@ -2308,6 +2346,49 @@ mod tests {
             let err = validate(&parse_plugin("ott", &text(guest)).unwrap()).unwrap_err();
             assert!(err.contains(want), "{guest}: {err}");
         }
+    }
+
+    /// Issue #2891: a shared core of the Kilohearts module is a 補助 row under C:\ProgramData (`ProgramData\Kilohearts\HeartCore.core_64`, see PROGRAM_DATA_PREFIX).
+    /// Its file is its own name, and its seed file sits under ProgramData. A VST3 row also names its 64-bit file (`kHs Filter.vst3_64`).
+    #[test]
+    fn a_shared_core_is_a_helper_row_under_program_data_and_a_vst3_row_names_its_64_bit_file() {
+        let sha = "3bf25dda42a07c2ec66ce7f3cf4aa975977a17b1eb7e73bb4ef3c971655e7817";
+        let text = |guest: &str| {
+            format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\nkilohearts.heartcore.heartcore_64.dll\t{guest}\t補助\t{sha}\t13\tnone\t\t-\n")
+        };
+        let dlls = parse_plugin("khs-core", &text("ProgramData\\Kilohearts\\HeartCore.core_64")).unwrap();
+        validate(&dlls).unwrap();
+        let d = &dlls[0];
+        assert!(d.is_external() && d.is_program_data() && !d.main);
+        assert_eq!(d.guest_path(), "C:\\ProgramData\\Kilohearts\\HeartCore.core_64");
+        assert_eq!(d.extracted_names(), vec!["heartcore.core_64".to_string()]);
+        assert_eq!(d.host_file(), "lift/out-plugins/kilohearts.heartcore.heartcore_64.dll");
+        assert_eq!(
+            d.seed_file(),
+            "lift/out-idle1/inputs/install/ProgramData/kilohearts.heartcore.heartcore_64.dll"
+        );
+        for (guest, want) in [
+            (
+                "ProgramData\\HeartCore.core_64",
+                "the guest path of an external shared core",
+            ),
+            (
+                "ProgramData\\Kilohearts\\HeartCore.dll",
+                "the file of an external module is a .core_64",
+            ),
+        ] {
+            let err = validate(&parse_plugin("khs-core", &text(guest)).unwrap()).unwrap_err();
+            assert!(err.contains(want), "{guest}: {err}");
+        }
+        let module = parse_plugin(
+            "khs-filter",
+            &format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\neffects.khs.khs_filter.dll\tVST3\\kHs Filter.vst3\t本体\t{sha}\t13\tnone\t\t-\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            module[0].extracted_names(),
+            vec!["khs filter.vst3".to_string(), "khs filter.vst3_64".to_string()]
+        );
     }
 
     /// Issue #1838: the FL installer's tables hold the FL rows, as before (the extraction row, and the seed table of the extraction). The bundle's

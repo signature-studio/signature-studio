@@ -1764,13 +1764,15 @@ fn place_external_modules(dlls: &[plugins::Dll], modules: &str, host: &str) -> R
     let mut placed = Vec::new();
     for d in dlls.iter().filter(|d| d.is_external()) {
         let mut sized = Vec::new();
-        for path in files_named(Path::new(modules), &d.installer_name())? {
-            if fs::metadata(&path)
-                .map_err(|e| format!("{}: {e}", path.display()))?
-                .len()
-                == d.size
-            {
-                sized.push(path.display().to_string());
+        for name in d.extracted_names() {
+            for path in files_named(Path::new(modules), &name)? {
+                if fs::metadata(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?
+                    .len()
+                    == d.size
+                {
+                    sized.push(path.display().to_string());
+                }
             }
         }
         let digests = sha256_files(&sized)?;
@@ -2212,6 +2214,41 @@ mod tests {
         );
         assert_eq!(fs::read(&host).expect("the placed module"), MODULE);
         assert!(!Path::new(&format!("{}.part", host.display())).exists());
+    }
+
+    /// Issue #2891: a VST3 row (`VST3\kHs Filter.vst3`) takes the installer's 64-bit file of the same name (`kHs Filter.vst3_64`), and a shared core row
+    /// (`ProgramData\Kilohearts\HeartCore.core_64`) its own file; each is placed at its host file by its size and SHA-256. A missing core stops the placement.
+    #[test]
+    fn a_vst3_row_takes_its_64_bit_file_and_a_core_row_its_own_file() {
+        const CORE: &[u8] = b"a shared core\n";
+        const CORE_SHA: &str = "3bf25dda42a07c2ec66ce7f3cf4aa975977a17b1eb7e73bb4ef3c971655e7817";
+        let dir = Scratch::new("external-64");
+        fs::create_dir_all(dir.path("modules/x")).expect("modules");
+        fs::write(dir.path("modules/x/kHs Filter.vst3_64"), MODULE).expect("the 64-bit module");
+        fs::write(dir.path("modules/x/HeartCore.core_64"), CORE).expect("the core");
+        let text = format!(
+            "key\tguest\trole\tsha256\tsize\thook\targs\tomit\neffects.khs.khs_filter.dll\tVST3\\kHs Filter.vst3\t本体\t{MODULE_SHA}\t{}\tnone\t\t-\nkilohearts.heartcore.heartcore_64.dll\tProgramData\\Kilohearts\\HeartCore.core_64\t補助\t{CORE_SHA}\t{}\tnone\t\t-\n",
+            MODULE.len(),
+            CORE.len()
+        );
+        let dlls = plugins::parse_plugin("khs", &text).expect("the module and the core rows");
+        place_external_modules(&dlls, &dir.path("modules"), &dir.path("host")).expect("placed");
+        let host = dir.path("host");
+        assert_eq!(
+            fs::read(Path::new(&host).join(dlls[0].host_file())).expect("the module"),
+            MODULE
+        );
+        assert_eq!(
+            fs::read(Path::new(&host).join(dlls[1].host_file())).expect("the core"),
+            CORE
+        );
+        let missing = plugins::parse_plugin(
+            "khs",
+            &text.replace("Kilohearts\\HeartCore.core_64", "Kilohearts\\Other.core_64"),
+        )
+        .expect("rows");
+        assert!(place_external_modules(&missing, &dir.path("modules"), &dir.path("host2")).is_err());
+        assert!(!Path::new(&dir.path("host2")).join(missing[0].host_file()).exists());
     }
 
     /// Issue #2814: a row whose module is missing, of another SHA-256 or of another size stops the placement, and nothing is placed, not even for

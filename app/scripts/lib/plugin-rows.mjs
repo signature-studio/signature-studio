@@ -18,6 +18,8 @@ const LAZY_FILE = '@lazy-file:';
 const GUEST_ROOT = 'C:\\Program Files\\Image-Line\\FL Studio 21\\';
 // Issue #1838: a module of an external installer has the guest path VST3\<file>.vst3 (under Common Files); plugins.rs has the same prefix.
 const EXTERNAL_PREFIX = 'VST3\\';
+// Issue #2891: a shared core of an external installer is ProgramData\<vendor>\<file>.core_64 (under C:\); plugins.rs has the same prefix.
+const PROGRAM_DATA_PREFIX = 'ProgramData\\';
 const SEED_ROOT = 'lift/out-idle1/inputs/install';
 const HOST_ROOT = 'lift/out-plugins';
 
@@ -53,10 +55,12 @@ function parsePlugin(plugin, text) {
   return out;
 }
 
-const isExternal = (guest) => guest.startsWith(EXTERNAL_PREFIX);
+const isProgramData = (guest) => guest.startsWith(PROGRAM_DATA_PREFIX);
+const isExternal = (guest) => guest.startsWith(EXTERNAL_PREFIX) || isProgramData(guest);
 
 // The checks of plugins.rs validate(): the keys (the realmod names, and the stems of the rebased files) and the guest paths are unique;
-// the file names need not be (Issue #1379: 18 DLLs are engine_x64.dll). An external module (Issue #1838) is VST3\<file>.vst3 and a .vst3 file.
+// the file names need not be (Issue #1379: 18 DLLs are engine_x64.dll). An external module (Issue #1838) is VST3\<file>.vst3 and a .vst3 file;
+// a shared core (Issue #2891) is ProgramData\<vendor>\<file>.core_64 and a .core_64 file.
 function validate(dlls) {
   const keys = new Set(),
     guests = new Set();
@@ -69,7 +73,10 @@ function validate(dlls) {
     if (keys.has(d.key)) throw at('the key is not unique');
     keys.add(d.key);
     const parts = d.guest.split('\\').length;
-    if (isExternal(d.guest)) {
+    if (isProgramData(d.guest)) {
+      if (parts !== 3 || d.guest.includes('/'))
+        throw at('the guest path of an external shared core is ProgramData\\vendor\\file.core_64 (Issue #2891)');
+    } else if (isExternal(d.guest)) {
       if (parts !== 2 || d.guest.includes('/'))
         throw at('the guest path of an external module is VST3\\file.vst3 (Common Files\\VST3, Issue #1838)');
     } else if ((parts < 3 && !(parts === 2 && d.guest.startsWith('Shared\\'))) || d.guest.includes('/'))
@@ -78,7 +85,9 @@ function validate(dlls) {
       );
     if (guests.has(d.guest.toLowerCase())) throw at('the guest path is not unique');
     guests.add(d.guest.toLowerCase());
-    if (isExternal(d.guest)) {
+    if (isProgramData(d.guest)) {
+      if (!/\.core_64$/.test(base.toLowerCase())) throw at('the file of an external module is a .core_64');
+    } else if (isExternal(d.guest)) {
       if (!/\.vst3$/.test(base.toLowerCase())) throw at('the file of an external module is a .vst3');
     } else if (!/\.(dll|exe)$/.test(base.toLowerCase())) throw at('the file is not a DLL or an .exe');
     if (!/^[0-9a-f]{64}$/.test(d.sha256)) throw at('sha256 is 64 lower case hex digits');

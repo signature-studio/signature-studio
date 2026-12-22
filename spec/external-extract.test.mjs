@@ -11,10 +11,10 @@ import { checkDir, externalEntries, lockEntry, safeKey, safeName, safePathArg } 
 import { crc32, innoFiles, innoVersion, isInnoSetupFile } from '../tools/external-inputs/inno.mjs';
 import { lzma2Decode } from '../tools/external-inputs/lzma2.mjs';
 import { xxh32, xxh3_128, xxh3_128Hex } from '../tools/external-inputs/xxhash.mjs';
-import { checkImports, extraInstallers, extractDir, extractExtra, extractInno, innoName, inventoryRows, installerBinaries, lockKeyForName, matchPathRows, matchRows, namesItem, pluginName, stageRefusal, vst3Rows } from '../tools/external-inputs/extract.mjs';
+import { checkImports, coreRows, extraInstallers, extractDir, extractExtra, extractInno, innoName, inventoryRows, installerBinaries, lockKeyForName, matchPathRows, matchRows, namesItem, pluginName, stageRefusal, vst3Rows } from '../tools/external-inputs/extract.mjs';
 import { isPe, peImports } from '../tools/external-inputs/pe.mjs';
 import { nsisBlockFiles } from '../tools/external-inputs/nsis.mjs';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 let failed = 0;
@@ -623,6 +623,62 @@ try {
   ok('復元の完全性: 全ファイルが lock と一致すれば合格する', groupFailure(lockBoth), '');
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
+}
+
+// Issue #2891: the kilohearts group also takes its shared core (共有コア HeartCore.core_64) from the nested archive, beside its VST3 row. The zip holds
+// windows.zip/<hash> (a zip) that holds the module and the core, as the real installer does. A core that differs (size, sha256 or imports), or that is
+// not in the archive, takes nothing (fail closed). Another group takes its VST3 rows only, as before.
+{
+  const khs = fs.mkdtempSync(path.join(ROOT, '.tmp-extract-khs-'));
+  try {
+    const modPe = synthPe('USER32.dll');
+    const corePe = synthPe('KERNEL32.dll');
+    const stage = path.join(khs, 'stage');
+    fs.mkdirSync(path.join(stage, 'win'), { recursive: true });
+    fs.mkdirSync(path.join(stage, 'windows.zip'), { recursive: true });
+    fs.writeFileSync(path.join(stage, 'win', 'kHs Test.vst3_64'), modPe);
+    fs.writeFileSync(path.join(stage, 'win', 'HeartCore.core_64'), corePe);
+    execFileSync('7z', ['a', '-tzip', '-bd', '--', path.join(stage, 'windows.zip', 'a1b2c3'), 'kHs Test.vst3_64', 'HeartCore.core_64'], { cwd: path.join(stage, 'win'), stdio: ['ignore', 'pipe', 'pipe'] });
+    const kiloZip = path.join(khs, 'Kilo Test.zip');
+    execFileSync('7z', ['a', '-tzip', '-bd', '--', kiloZip, 'windows.zip'], { cwd: stage, stdio: ['ignore', 'pipe', 'pipe'] });
+    const kilo = fs.readFileSync(kiloZip);
+    const lockPath = path.join(khs, 'kilo.lock');
+    fs.writeFileSync(lockPath, `# kilo test lock\ninstallers/Kilo Test.zip\t${kilo.length}\t${sha256(kilo)}\tetag\tKilo Test\n`);
+    const extraTsv = path.join(khs, 'extra.tsv');
+    fs.writeFileSync(extraTsv, `# kilo test\nkilo-test\tkilohearts\tinstallers/Kilo Test.zip\t${kilo.length}\tKilo Test\nkilo-small\tsmall\tinstallers/Kilo Test.zip\t${kilo.length}\tKilo Test\n`);
+    for (const group of ['kilohearts', 'small']) {
+      fs.mkdirSync(path.join(khs, 'ext', group), { recursive: true });
+      fs.copyFileSync(kiloZip, path.join(khs, 'ext', group, 'Kilo Test.zip'));
+    }
+    const coreLine = ({ p = 'Kilo Test/windows/HeartCore.core_64', imports = 'KERNEL32.dll', size = corePe.length, sha = sha256(corePe) } = {}) =>
+      `HeartCore\tKilo Test.zip\t共有コア(VST3 の shim が LoadLibrary で開く)\t${p}\t${size}\t0\t${imports}\t-\t-\t${sha}`;
+    const pluginTsv = (core) => `名前\t提供元の zip\t形式\tPE の相対パス\t大きさ\tSizeOfImage\timport の DLL\tAVX 系の mnemonic の数\tlift の見込み\tsha256\n`
+      + `Kilo Test\tKilo Test.zip\tVST3\tKilo Test/windows/kHs Test.vst3_64\t${modPe.length}\t0\tUSER32.dll\t-\t-\t${sha256(modPe)}\n${core}\n`;
+    const extractWith = (group, core, out) => {
+      const tsvPath = path.join(khs, 'plugins.tsv');
+      fs.writeFileSync(tsvPath, pluginTsv(core));
+      return extractExtra(group, out, { extraTsvPath: extraTsv, extraDir: path.join(khs, 'ext'), lockPath, pluginTsvPath: tsvPath });
+    };
+    ok('coreRows は 共有コア の行だけを返す', coreRows(pluginTsv(coreLine()), 'Kilo Test.zip').map((r) => r.plugin), ['HeartCore']);
+    const good = path.join(khs, 'out-good');
+    ok('kilohearts: 共有コアは VST3 の行と一緒に、入れ子の zip から取り出す（大きさ・sha256・import が表と一致）',
+      [extractWith('kilohearts', coreLine(), good), fs.readFileSync(path.join(good, 'heartcore', 'HeartCore.core_64')).equals(corePe), fs.readFileSync(path.join(good, 'kilo-test', 'kHs Test.vst3_64')).equals(modPe)],
+      [0, true, true]);
+    const failures = [
+      ['sha256 が表と違う', coreLine({ sha: '0'.repeat(64) })],
+      ['大きさが表と違う', coreLine({ size: corePe.length + 1 })],
+      ['import が表と違う', coreLine({ imports: 'USER32.dll' })],
+      ['入れ子の zip に無い', coreLine({ p: 'Kilo Test/windows/Missing.core_64' })],
+    ];
+    for (const [i, [what, core]] of failures.entries()) {
+      const out = path.join(khs, `out-bad-${i}`);
+      ok(`kilohearts: 共有コアの${what}なら、VST3 も含め何も取り出さない(fail closed)`, [threw(() => extractWith('kilohearts', core, out)), fs.existsSync(out)], [true, false]);
+    }
+    const small = path.join(khs, 'out-small');
+    ok('small: 共有コアは取らず、VST3 の行だけを取り出す（他のグループの動作は変わらない）', [extractWith('small', coreLine(), small), fs.readdirSync(small).sort()], [0, ['kilo-test']]);
+  } finally {
+    fs.rmSync(khs, { recursive: true, force: true });
+  }
 }
 
 const inCi = process.env.GITHUB_ACTIONS === 'true';
