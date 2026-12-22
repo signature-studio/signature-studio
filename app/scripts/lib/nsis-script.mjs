@@ -248,7 +248,7 @@ export function installTree(script, instdir = DEFAULT_INSTDIR, unresolved = null
         const rhs = k === null ? null : script.string(script.words[k][2]);
         const name = k === null ? sub(raw) : assigned.get(k);
         if (name.includes('$PLUGINSDIR') || name.includes('$TEMP')) continue;
-        const absolute = (name.includes('\\') && name.includes(':')) || (rhs !== null && ABSOLUTE_TOKEN_RE.test(rhs));
+        const absolute = (name.includes('\\') && name.includes(':')) || ABSOLUTE_TOKEN_RE.test(rhs ?? raw);
         const rel = rhs === null ? name : name.replace(/^\\+/, '');
         const p = absolute ? name : `${outdir.replace(/\\+$/, '')}\\${rel}`;
         if (p.toLowerCase().startsWith(instdir.toLowerCase() + '\\')) rows.push([n, p, e[3] >>> 0, sec.i]);
@@ -256,6 +256,79 @@ export function installTree(script, instdir = DEFAULT_INSTDIR, unresolved = null
     }
   }
   return rows;
+}
+
+const OUTDIR_VAR = 22;
+
+// The entry of the nearest SetOutPath (OP_CREATEDIR with the flag 1) before entry n, searched down to floor. Only opcodes of class a and
+// OP_ASSIGNVAR of other variables pass; an assignment to $OUTDIR, any other opcode and a jump into the range after the SetOutPath (see
+// assignmentOf) stop the search. null when none is found.
+function setOutPathOf(script, n, floor) {
+  const targets = landingEntries(script);
+  for (let k = n - 1; k >= floor; k--) {
+    const w = script.words[k];
+    if (w[0] === EW_CREATEDIR && w[2] === 1) {
+      for (let t = k + 1; t <= n; t++) if (targets.has(t)) return null;
+      return k;
+    }
+    if (w[0] === OP_ASSIGNVAR) {
+      if (w[1] === OUTDIR_VAR) return null;
+      continue;
+    }
+    if (classifyOpcode(w[0]).cls !== 'a') return null;
+  }
+  return null;
+}
+
+// The $OUTDIR in effect at entry n of the code outside every section: the path of its SetOutPath with $INSTDIR expanded. null when no
+// SetOutPath is found, or when that path refers to $OUTDIR or $_OUTDIR (their values are not tracked here).
+function outdirAt(script, n, instdir) {
+  const k = setOutPathOf(script, n, 0);
+  if (k === null) return null;
+  const dir = script.string(script.words[k][1]);
+  if (/\$_?OUTDIR/i.test(dir)) return null;
+  return dir.split('$INSTDIR').join(instdir);
+}
+
+/** The guest (the path under instdir, without it) that the EXTRACTFILE entry n outside every section puts under instdir, or null when it is
+ * not derived. The destination is a literal name or a register (see registerAssignment), resolved as installTree does, with the $OUTDIR in
+ * effect at the SetOutPath before n (a register's value at the SetOutPath before its assignment). Fail closed: null when any opcode between
+ * the SetOutPath and n may change $OUTDIR or a register, when a jump lands in that range, when the value refers to $_OUTDIR, $TEMP or
+ * $PLUGINSDIR, when the path is not under instdir, or when a segment of it is empty, '.' or '..'. An unresolved NSIS token left in the guest
+ * is not rejected here: the caller checks it with assertSafeGuest, which knows the token boundaries (a literal name such as '$100 Bill.wav').
+ * Unlike installTree, a name that begins with $OUTDIR without a register is not expanded here: the absolute-path test then rejects it (fail closed). */
+export function outsideSectionGuest(script, n, instdir) {
+  const raw = script.string(script.words[n][2]);
+  const reg = registerIndex(raw);
+  let rhs = null;
+  let name = raw;
+  if (reg >= 0) {
+    const a = assignmentOf(script, n, 0, reg);
+    if (a.entry === null) return null;
+    const k = a.entry;
+    rhs = script.string(script.words[k][2]);
+    if (/\$_OUTDIR/i.test(rhs)) return null;
+    name = rhs;
+    if (name.includes('$OUTDIR')) {
+      const dir = outdirAt(script, k, instdir);
+      if (dir === null) return null;
+      name = name.split('$OUTDIR').join(dir);
+    }
+  }
+  name = name.split('$INSTDIR').join(instdir);
+  if (/\$(?:PLUGINSDIR|TEMP)/i.test(name)) return null;
+  const absolute = (name.includes('\\') && name.includes(':')) || ABSOLUTE_TOKEN_RE.test(rhs ?? raw);
+  let full = name;
+  if (!absolute) {
+    const dir = outdirAt(script, n, instdir);
+    if (dir === null) return null;
+    const rel = rhs === null ? name : name.replace(/^\\+/, '');
+    full = `${dir.replace(/\\+$/, '')}\\${rel}`;
+  }
+  if (!full.toLowerCase().startsWith(instdir.toLowerCase() + '\\')) return null;
+  const guest = full.slice(instdir.length + 1);
+  if (guest.split('\\').some((s) => s === '' || s === '.' || s === '..')) return null;
+  return guest;
 }
 
 /** A case-insensitive guest that occurs in multiple sections must have identical bytes in every occurrence. */

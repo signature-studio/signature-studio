@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // tools/installer-extract.mjs INSTALLER OUT_DIR (--all | [--file GUEST]... [ENTRY...]) : FL Studio のインストーラ(NSIS)が入れるファイルを、OUT_DIR の下に、インストール先からの相対パス(\ を / にして)で書く。
-// --all は installTree が返す全セクションの $INSTDIR 配下ファイルを単一パスで展開し、それ以外の全 OP_EXTRACTFILE（セクション外・$TEMP/$PLUGINSDIR スキップ・非 $INSTDIR；bytes/sha256 付き）を OUT_DIR/RESIDUALS.tsv へ機械出力し、全スクリプト命令の生 opcode ヒストグラムを標準出力と OUT_DIR/OPCODES.tsv（番号・件数の 2 列）へ記録する(L-127 Stage 1)。それ以外の ENTRY は行の形で分ける: \ で終わる物は接頭辞(その下の全ファイル)、\ で終わらない物は完全なパス(--file GUEST と同じ; 内蔵プラグイン DLL/バイナリ用の ci/plugin-builtin-prefixes.txt 等)。
+// --all は installTree が返す全セクションの $INSTDIR 配下ファイルに、セクション外の関数内で宛先が導ける物（inspectPlacedOutside・placed-fl-payload）を加えて単一パスで展開し、それ以外の全 OP_EXTRACTFILE（セクション外・$TEMP/$PLUGINSDIR スキップ・非 $INSTDIR；bytes/sha256 付き。placed-fl-payload の行を含む）を OUT_DIR/RESIDUALS.tsv へ機械出力する。全 OP_EXTRACTFILE の命令は、展開した命令か残余のどちらか 1 回だけに入らなければ、何も書かずに 1 で終わる(命令番号での fail-closed。assertExtractPartition)。残余も展開も同じ命令の走査から作るので、ここで検出するのは命令の二重(節の範囲の重なり)だけである。独立な件数の照合は --classify-residuals が、展開数(EXTRACTS.tsv)と残余の数を OPCODES.tsv の opcode 20 と突き合わせて行う。展開した命令数（畳む前）は OUT_DIR/EXTRACTS.tsv へ記録する。さらに、全スクリプト命令の生 opcode ヒストグラムを標準出力と OUT_DIR/OPCODES.tsv（番号・件数の 2 列）へ記録する(L-127 Stage 1)。それ以外の ENTRY は行の形で分ける: \ で終わる物は接頭辞(その下の全ファイル)、\ で終わらない物は完全なパス(--file GUEST と同じ; 内蔵プラグイン DLL/バイナリ用の ci/plugin-builtin-prefixes.txt 等)。
 // 読みは tools/installer-files.mjs と同じ(app/scripts/lib の nsis.mjs と nsis-script.mjs を読むだけ。app/ は変えない)。
 // 接頭辞と完全なパスは、大文字・小文字を区別しない。完全なパスは、インストール先からの完全なパス(ルート直下の FL64.exe など)。一致する物が無い接頭辞は標準エラーに警告を出して続ける。一覧に無い完全なパスが 1 つでもあれば、1 で終わり、何も書かない。一致が全く無ければ 1 で終わる。
-// 宛先が確定しない登録変数(代入が解決できない $0 など)が 1 件でもあれば、出力先を問わず 1 で終わり、何も書かない(--all と接頭辞・完全なパスの指定とも)。
+// 節の中の宛先が確定しない登録変数(代入が解決できない $0 など)が 1 件でもあれば、出力先を問わず 1 で終わり、何も書かない(--all と接頭辞・完全なパスの指定とも)。節の外の未解決は、--all では残余(RESIDUALS.tsv)に記録して続け、接頭辞・完全なパスの指定では展開しない(節の外の命令は installTree の対象ではない)。
 // 同じ guest パスが 2 回出たら、後の物を使う(extract-installer.mjs と同じ)。ただし 2 つのセクションに跨り内容が違うなら、どちらが入るかはセクションの選択で決まるので、1 で終わり何も書かない。OUT_DIR/MANIFEST.tsv に、guest・bytes・sha256 の表を書く(guest の小文字の順)。
 // 会社名を含む絶対パスは、どちらにも書かない(インストール先の接頭辞を外す)。
 import crypto from 'node:crypto';
@@ -12,7 +12,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Installer, streamFile } from '../app/scripts/lib/nsis.mjs';
 import { Script, assertSameBytesAcrossSections, installTree } from '../app/scripts/lib/nsis-script.mjs';
-import { RESERVED_TOP_NAMES, assertSafeGuest, collectResidualExtracts, formatOpcodeHistogram, inspectInstallTree, opcodesTsv, residualsTsv } from './installer-files.mjs';
+import {
+  RESERVED_TOP_NAMES,
+  assertExtractPartition,
+  assertSafeGuest,
+  collectResidualExtracts,
+  extractsTsv,
+  formatOpcodeHistogram,
+  inspectInstallTree,
+  inspectPlacedOutside,
+  opcodesTsv,
+  residualsTsv,
+} from './installer-files.mjs';
 
 const ROOT = 'install';
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
@@ -96,11 +107,20 @@ function main(argv) {
     const read = (off) => streamFile(inst, script.info.dataStart, off);
     let rows;
     let residuals = null;
+    let placedCount = 0;
+    let writtenCount = 0;
     if (allMode) {
       const { entries, includedEntryNums } = inspectInstallTree(script, ROOT);
-      rows = selectAll(entries);
-      assertSameBytesAcrossSections(entries, read);
+      const placed = inspectPlacedOutside(script, includedEntryNums, ROOT, read);
+      const all = [...entries, ...placed.entries];
+      rows = selectAll(all);
+      assertSameBytesAcrossSections(all, read);
       residuals = collectResidualExtracts(script, includedEntryNums, read);
+      const writtenNums = all.map(([, , , n]) => n);
+      const unwrittenNums = residuals.filter((r) => !placed.placedNums.has(r.entry)).map((r) => r.entry);
+      assertExtractPartition(script, writtenNums, unwrittenNums);
+      writtenCount = writtenNums.length;
+      placedCount = placed.placedNums.size;
     } else {
       const unresolved = [];
       const files = installTree(script, ROOT, unresolved).map(([, p, off, sec]) => [p.slice(ROOT.length + 1), off, sec]);
@@ -136,10 +156,11 @@ function main(argv) {
     if (residuals !== null) {
       fs.writeFileSync(path.join(outDir, 'RESIDUALS.tsv'), residualsTsv(residuals));
       fs.writeFileSync(path.join(outDir, 'OPCODES.tsv'), opcodesTsv(script));
+      fs.writeFileSync(path.join(outDir, 'EXTRACTS.tsv'), extractsTsv(writtenCount));
     }
     if (allMode) {
       const resBytes = residuals.reduce((sum, r) => sum + Number(r.bytes), 0);
-      console.log(`installer-extract: ${rows.length} 件を書いた(--all; 全セクションの $INSTDIR, 未展開 EXTRACTFILE ${residuals.length} 件 / ${resBytes} B を RESIDUALS.tsv へ記録; opcodes: ${formatOpcodeHistogram(script)})`);
+      console.log(`installer-extract: ${rows.length} 件を書いた(--all; 全セクションの $INSTDIR と、関数内の宛先が導けた placed-fl-payload ${placedCount} 件を展開。残余 ${residuals.length} 件 / ${resBytes} B を RESIDUALS.tsv へ記録(placed を含む); opcodes: ${formatOpcodeHistogram(script)})`);
     } else {
       console.log(`installer-extract: ${rows.length} 件を書いた(接頭辞 ${prefixes.length} 件)`);
     }
