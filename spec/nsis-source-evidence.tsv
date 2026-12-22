@@ -1,0 +1,33 @@
+# 版: NSIS 3.13（GitHub の NSIS-Dev/nsis のタグ v313。spec/nsis-fileform-opcodes.tsv と同じ版）。
+# 取得経路: https://raw.githubusercontent.com/NSIS-Dev/nsis/v313/Source/exehead/exec.c（HTTP 200）と https://raw.githubusercontent.com/NSIS-Dev/nsis/v313/Source/script.cpp（HTTP 200）。
+# sha256: 677f7275929173eb6c7187e98d1b6f6c0af13f2c13f926ea309ad055a3652433  Source/exehead/exec.c
+# sha256: 87aa623d72f0dcad6676a2e9c4b549f575744df57c648809094558be798ef2d4  Source/script.cpp
+# 検証: 各行の text は、上の sha256 の原本の line 行の本文（前後の空白を除く）と一致する（2026-12-22 に取得した原本で 16 行すべてを照合した）。
+#   再現: curl -sSL <上の取得経路> | sha256sum で sha256 の一致を確かめ、原本の line 行を取り出して text と比べる。repo には原本を置かない。
+# 用途 1（ジャンプの符号化、nsis-script.mjs の landingEntries）: 標準 NSIS のジャンプは飛び先の命令番号 + 1 で符号化する（exec.c 94 行の rv-- と 300 行の「we encode it as +1」）。0 は飛ばない、負は変数経由。
+#   このインストーラの番号は標準と一致しない（nsis.mjs の 27 は標準の 25 と違う）ので、このインストーラの符号化は確かめていない。landingEntries は操作数を飛び先の命令番号として直接読み、+1 の読みは取らない。
+#   標準の +1 符号化なら、抽出の命令そのものへの分岐は取り逃がし得る（fail-open の恐れ）。entry 59493 の jump-target も、+1 なら飛び先は代入（59492）自身になり得る。どちらも実インストーラでしか確かめられず、#2954 の残余再実行で扱う。
+# 用途 2（番号 10 = EW_SETFILEATTRIBUTES、nsis.mjs で cls a に分類）: 標準の EW_SETFILEATTRIBUTES（fileform.h の 63 行の番号 10）。
+#   飛ばず、登録変数も $OUTDIR も変えない: exec.c の 357–363 行は、文字列（操作数 1）に属性（操作数 2）を当てるだけ。
+#   操作数の形 [10, 文字列, 属性値, 0...]: script.cpp の 3834・3836 行（ユーザーの SetFileAttributes 命令）、5467・5469・5470 行（属性付き File の直後）、5505・5509 行（属性付きのディレクトリ作成の直後）が、いずれもこの形で出す。
+#   同じ番号 11（CREATEDIR）と 20（EXTRACTFILE）は標準と一致する（nsis-opcodes.test.mjs が fileform.h の表と照合する）。
+#   このインストーラの生ヒストグラム（追跡外の生成物 lift/out-app/host-extra/resources/OPCODES.tsv。lift/out-app/ は .gitignore）: 10 は 28928 回、20 は 27574 回。差の 1354 は 3834 行など他の生成箇所の分と見られる（推定）。
+#   未確認: このチェックアウトに元のインストーラが無いため、このインストーラの 10 の操作数の実値は見ていない。RESIDUALS.tsv の unknown-opcode:10 が消えることは #2954 の残余再実行で確かめる。
+# line: 取得した本文の行番号（1 始まり）。text は行の本文（前後の空白を除く）。
+file	line	text
+Source/script.cpp	3834	ent.which=EW_SETFILEATTRIBUTES;
+Source/script.cpp	3836	ent.offsets[1]=r;
+Source/exehead/exec.c	94	rv--; // rv is decremented here by 1, since it was +1 on the other end.
+Source/exehead/exec.c	285	case EW_NOP:
+Source/exehead/exec.c	287	return parm0;
+Source/exehead/exec.c	300	int v=resolveaddr(parm0)-1;  // address is -1, since we encode it as +1
+Source/exehead/exec.c	357	case EW_SETFILEATTRIBUTES:
+Source/exehead/exec.c	359	TCHAR *buf1=GetStringFromParm(-0x10);
+Source/exehead/exec.c	361	if (!SetFileAttributes(buf1,parm1))
+Source/exehead/exec.c	363	exec_error++;
+Source/script.cpp	5365	ent.which=EW_EXTRACTFILE;
+Source/script.cpp	5467	ent.which=EW_SETFILEATTRIBUTES;
+Source/script.cpp	5469	ent.offsets[0]=add_string(name_override?name_override:buf);
+Source/script.cpp	5470	ent.offsets[1]=GetFileAttributes(newfn);
+Source/script.cpp	5505	int ndc = add_asciistring(_T("."));
+Source/script.cpp	5509	if (add_entry_direct(EW_SETFILEATTRIBUTES, ndc, attr) != PS_OK)

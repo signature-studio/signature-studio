@@ -171,7 +171,9 @@ export function registerIndex(name) {
 
 const landingCache = new WeakMap();
 
-// Every operand of an unclassified opcode is a potential jump target, even outside the extraction's section.
+// Every operand v > 0 of an unclassified opcode is a potential jump target, even outside the extraction's section. The operands of a classified
+// opcode are not jumps (EW_SETFILEATTRIBUTES takes a string and attributes, spec/nsis-source-evidence.tsv 用途 2), so they add no landing.
+// v is read as the entry itself. Standard NSIS encodes a jump as the entry + 1 (exec.c line 300); whether this installer does is not verified.
 function landingEntries(script) {
   let list = landingCache.get(script);
   if (list === undefined) {
