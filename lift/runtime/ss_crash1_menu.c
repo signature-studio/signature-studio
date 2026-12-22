@@ -612,6 +612,25 @@ uint32_t ss_crash1_menu_check_item(uint64_t h, uint32_t id, uint32_t flags)
     return old;
 }
 
+/* Observation only (ss_crash1_menu.h): the item texts of the live menus, in the order of the menus (creation) and then of the items. */
+void ss_crash1_menu_each_text(int (*fn)(void *ctx, const uint16_t *text, size_t units), void *ctx)
+{
+    uint32_t k, i;
+
+    for (k = 0; k < mn; k++) {
+        ss_menu *m = mt[k];
+
+        if (!m->live) continue;
+        for (i = 0; i < m->n; i++) {
+            size_t units = 0;
+
+            if (!m->items[i].text) continue;
+            while (m->items[i].text[units]) units++;
+            if (fn(ctx, m->items[i].text, units)) return;
+        }
+    }
+}
+
 uint32_t ss_crash1_menu_enable_item(uint64_t h, uint32_t id, uint32_t flags)
 {
     ss_menu *m;

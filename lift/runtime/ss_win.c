@@ -75,6 +75,8 @@ extern int ss_crash1_menu_owns(uint64_t h) __attribute__((weak));
 extern uint32_t ss_crash1_menu_check_item(uint64_t h, uint32_t id, uint32_t flags) __attribute__((weak));
 extern uint32_t ss_crash1_menu_enable_item(uint64_t h, uint32_t id, uint32_t flags) __attribute__((weak));
 extern uint32_t ss_crash1_menu_delete_item(uint64_t h, uint32_t id, uint32_t flags) __attribute__((weak));
+/* The item texts of those menus, for the TNewMenu rows of the window table (ss_win_child_lines). */
+extern void ss_crash1_menu_each_text(int (*fn)(void *ctx, const uint16_t *text, size_t units), void *ctx) __attribute__((weak));
 void ss_layered_window_destroyed(uint64_t hwnd) __attribute__((weak));
 uint64_t ss_sys_clock_ticks(void) __attribute__((weak));
 
@@ -8933,9 +8935,33 @@ unsigned ss_win_input_toplevels(uint64_t *handles, unsigned max)
     return c;
 }
 
+/* The text of a TNewMenu row of ss_win_child_lines: each menu item text (ss_crash1_menu_each_text) is appended after '|' (the first one after the own text, when there is one), in UTF-8, the quote, the backslash
+ * and the bar become '?' (a bar in an item would split the row). An item is written whole (a character is not cut, at most SS_WIN_MENU_ITEM_MAX bytes); the walk stops at the first item that does not fit the row (SS_WIN_ROW_TEXT_MAX bytes), so the row stays a field of its line. */
+#define SS_WIN_ROW_TEXT_MAX 1024u
+#define SS_WIN_MENU_ITEM_MAX 256u
+struct menu_row { char *txt; size_t cap; };
+
+static int menu_row_item(void *ctx, const uint16_t *text, size_t units)
+{
+    struct menu_row *r = ctx;
+    char item[SS_WIN_MENU_ITEM_MAX + 1];
+    size_t n = strlen(r->txt), k, len;
+
+    u16_utf8(item, sizeof item, text, units);
+    for (k = 0; item[k]; k++) if (item[k] == '"' || item[k] == '\\' || item[k] == '|') item[k] = '?';
+    len = strlen(item);
+    if (len == 0) return 0;
+    if (n + len + (n ? 1u : 0u) >= r->cap) return 1;
+    if (n) r->txt[n++] = '|';
+    memcpy(r->txt + n, item, len + 1u);
+    return 0;
+}
+
 /* #1358 (the measurement's view of the child windows; read only, nothing is changed): one line for each live child window of the table, in table order, written into out (whole lines only, cap bytes):
  * "child lid N parent lid M at (x, y) WxH vis V class \"C\" text \"T\"". (x, y) is the window's rectangle in its parent's client coordinates; vis is 1 when the window and all its parents have WS_VISIBLE.
- * The text is the one the window kept (WM_SETTEXT, SetWindowTextW, the name given at creation); the class is the name of its atom. The quote and the backslash become '?' (the line is read back by a regular expression). Returns the number of lines. */
+ * The text is the one the window kept (WM_SETTEXT, SetWindowTextW, the name given at creation); the class is the name of its atom. The quote and the backslash become '?' (the line is read back by a regular expression). Returns the number of lines.
+ * The text of a TNewMenu row (the menu bar) is followed by the texts of the menu items (menu_row_item). The menus are not tied to a window: SetMenu stops on a menu other than NULL, so no window has one
+ * (tab[i].hmenu stays 0), and the items are those of every live menu (the popups too) in creation order. So each TNewMenu row lists the same items, and a window table with two TNewMenu windows repeats them. */
 unsigned ss_win_child_lines(char *out, size_t cap)
 {
     int64_t i;
@@ -8945,7 +8971,8 @@ unsigned ss_win_child_lines(char *out, size_t cap)
     if (cap == 0) return 0;
     out[0] = 0;
     for (i = 0; i < (int64_t)tab_n; i++) {
-        char cls[SS_CLASS_NAME_MAX_UNITS + 1], txt[SS_WIN_TEXT_MAX_UNITS + 1];
+        char cls[SS_CLASS_NAME_MAX_UNITS + 1], txt[SS_WIN_TEXT_MAX_UNITS + 1], row[SS_WIN_ROW_TEXT_MAX + 1];
+        const char *shown = txt;
         uint16_t nm[SS_CLASS_NAME_MAX_UNITS + 1], nl = 0;
         int vis = 1, w;
         size_t k;
@@ -8959,8 +8986,15 @@ unsigned ss_win_child_lines(char *out, size_t cap)
         u16_ascii(txt, sizeof txt, tab[i].text, tab[i].text_len);
         for (k = 0; cls[k]; k++) if (cls[k] == '"' || cls[k] == '\\') cls[k] = '?';
         for (k = 0; txt[k]; k++) if (txt[k] == '"' || txt[k] == '\\') txt[k] = '?';
+        if (ss_crash1_menu_each_text != NULL && strcmp(cls, "TNewMenu") == 0) {
+            struct menu_row r = { row, sizeof row };
+
+            memcpy(row, txt, sizeof txt);
+            ss_crash1_menu_each_text(menu_row_item, &r);
+            shown = row;
+        }
         w = snprintf(out + n, cap - n, "child lid %u parent lid %u at (%d, %d) %dx%d vis %d class \"%s\" text \"%s\"\n", (unsigned)tab[i].lid, (unsigned)tab[tab[i].parent].lid,
-                     (int)tab[i].px, (int)tab[i].py, (int)tab[i].pcx, (int)tab[i].pcy, vis, cls, txt);
+                     (int)tab[i].px, (int)tab[i].py, (int)tab[i].pcx, (int)tab[i].pcy, vis, cls, shown);
         if (w < 0 || (size_t)w >= cap - n) break;
         n += (size_t)w;
         /* #1390: the style of the child, on its own line (the line above keeps its form: the readers of the window table parse it) */

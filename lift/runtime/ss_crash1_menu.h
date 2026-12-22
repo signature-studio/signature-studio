@@ -7,6 +7,7 @@
 #ifndef SS_CRASH1_MENU_H
 #define SS_CRASH1_MENU_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define SS_CMENU_HANDLE_BASE 0x7F900000ull
@@ -37,5 +38,8 @@ int ss_crash1_menu_owns(uint64_t h);
 uint32_t ss_crash1_menu_check_item(uint64_t h, uint32_t id, uint32_t flags);
 uint32_t ss_crash1_menu_enable_item(uint64_t h, uint32_t id, uint32_t flags);
 uint32_t ss_crash1_menu_delete_item(uint64_t h, uint32_t id, uint32_t flags);
+/* The texts of the items that have one (the strings of AppendMenuW, InsertMenuW, InsertMenuItemW) of the live menus, for the window table (ss_win.c, the TNewMenu rows): fn(ctx, text, units)
+ * for each, in the order of the menus and then of the items; text is UTF-16 without its NUL, units its length. A nonzero return of fn stops the walk. Nothing is changed. */
+void ss_crash1_menu_each_text(int (*fn)(void *ctx, const uint16_t *text, size_t units), void *ctx);
 
 #endif
