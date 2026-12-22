@@ -42,11 +42,17 @@ function filesNamed(dir, name) {
   });
 }
 
+// The names the file of an external module e can have (Issue #2891): a .vst3 row's file is the installer's 64-bit `<name>_64` (kHs Filter.vst3_64), as
+// extract.mjs names it; plugins.rs extracted_names has the same names.
+const extractedNames = (name) => (name.endsWith('.vst3') ? [name, `${name}_64`] : [name]);
+
 // The file of an external module e (lib/plugin-rows.mjs): the one of its name whose size and SHA-256 are the row's, or null when none is.
 function externalModule(dir, e) {
-  for (const file of filesNamed(dir, e.name)) {
-    const data = fs.readFileSync(file);
-    if (data.length === e.size && sha256(data) === e.sha256) return data;
+  for (const name of extractedNames(e.name)) {
+    for (const file of filesNamed(dir, name)) {
+      const data = fs.readFileSync(file);
+      if (data.length === e.size && sha256(data) === e.sha256) return data;
+    }
   }
   return null;
 }

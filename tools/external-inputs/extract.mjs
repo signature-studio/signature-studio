@@ -13,7 +13,7 @@
 // least one binary is extracted, 1 otherwise, 64 for a usage error.
 // tools/external-inputs/extract.mjs --extra GROUP OUT : takes the VST3 modules out of the additional installers of GROUP (ci/external-extra.tsv, read from
 // lift/out-app/external-extra/GROUP/), and writes each one to OUT/<plugin>/. The rows are the VST3 rows (format VST3, VST3(...)) of inputs/external-plugins.tsv for each
-// installer, plus VST2 and shared cores for the block-compressed NSIS variant. An Inno Setup loader (isInnoSetupFile) is read as Inno Setup (inno.mjs: Valhalla Room 5.5.7, Valhalla Freq Echo/Space Modulator/Supermassive 6.0.0, SublabXL 6.1.0, MAIM 6.4.0.1; a version it does not read is
+// installer, plus VST2 and shared cores for the block-compressed NSIS variant, and the shared cores of a CORE_GROUPS zip (kilohearts: HeartCore.core_64). An Inno Setup loader (isInnoSetupFile) is read as Inno Setup (inno.mjs: Valhalla Room 5.5.7, Valhalla Freq Echo/Space Modulator/Supermassive 6.0.0, SublabXL 6.1.0, MAIM 6.4.0.1; a version it does not read is
 // refused, not read by 7-Zip), and its rows name its files by innoName ({code:GetDir|VST3x64}\X.vst3 is code$GetDir$VST3x64/X.vst3). A `.zip` with no direct row match is opened
 // through its nested archives up to MAX_DEPTH (2), one archive per level (candidateOf): a PE loader with no archive inside, beside its one zip (Kilohearts: Installer.exe +
 // payload.dat), takes the zip. A level with no `.exe` takes the one zip that holds VST3 binaries, and only when exactly one of its zips holds VST3 (a single zip is probed
@@ -51,6 +51,10 @@ const PLUGIN_TSV_COLUMNS = 10;
 const INNO_FORMATS = ['VST3', 'VST2'];
 const VST3_FORMAT = /^VST3(\(|$)/;
 const NSIS_FORMAT = /^(?:VST[23]|共有コア)(\(|（|$)/;
+const CORE_FORMAT = /^共有コア(\(|（|$)/;
+// The groups whose zip installers also take their shared cores (共有コア rows) with their VST3 rows (Issue #2891): the Kilohearts zip's HeartCore.core_64,
+// which the kHs shim looks up under C:\ProgramData\Kilohearts\ (plugins.rs PROGRAM_DATA_PREFIX). Another group's core rows (Fresh Air's core is not taken yet) are not taken.
+const CORE_GROUPS = ['kilohearts'];
 
 /** the plugin name of a lock description: "Serum 2 2.1.5 (VST3)" -> "Serum 2" */
 export function pluginName(used) {
@@ -292,6 +296,11 @@ export function vst3Rows(tsvText, name) {
   return rowsOf(tsvText, name, (format) => VST3_FORMAT.test(format));
 }
 
+/** the shared core rows (共有コア) of inputs/external-plugins.tsv for the installer `name`: a DLL that a VST3 module loads from its own folder (Issue #2891) */
+export function coreRows(tsvText, name) {
+  return rowsOf(tsvText, name, (format) => CORE_FORMAT.test(format));
+}
+
 /** the installers of `group` in ci/external-extra.tsv: [{ group, slug, key, name }] (preserves full R2 key for nested paths; each row has 5 columns) */
 export function extraInstallers(tsvText, group) {
   safeName(group);
@@ -507,7 +516,9 @@ export function extractExtra(group, out, {
     process.stderr.write(`${group}: inputs/external-plugins.tsv に VST3 の行が無いので、取り出すモジュールは無い\n`);
     return 0;
   }
-  const binaries = installers.flatMap(({ name }) => installerBinaries(path.join(dir, name), vst3Rows(tsv, name),
+  const withCores = CORE_GROUPS.includes(group);
+  const binaries = installers.flatMap(({ name }) => installerBinaries(path.join(dir, name),
+    withCores ? [...vst3Rows(tsv, name), ...coreRows(tsv, name)] : vst3Rows(tsv, name),
     () => rowsOf(tsv, name, (format) => NSIS_FORMAT.test(format))));
   if (binaries.length === 0) throw new Error(`${group} の installer に抽出対象の行が無い`);
   writeBinaries(binaries, out, [dir]);

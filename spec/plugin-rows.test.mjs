@@ -218,6 +218,16 @@ try {
   ok('外部: 場所が VST3\\ の 1 段の下でなければ、例外', fails(plugins({ ott: `${HEADER}\n${OTT_ROW.replace('VST3\\OTT.vst3', 'VST3\\sub\\OTT.vst3')}\n` }), /external module/), 'yes');
   ok('外部: ファイルが .vst3 でなければ、例外', fails(plugins({ ott: `${HEADER}\n${OTT_ROW.replace('VST3\\OTT.vst3', 'VST3\\OTT.dll')}\n` }), /\.vst3/), 'yes');
   ok('外部: FL の形(Plugins\\...)で .vst3 なら、例外', fails(plugins({ ott: `${HEADER}\n${OTT_ROW.replace('VST3\\OTT.vst3', 'Plugins\\Fruity\\Effects\\OTT\\OTT.vst3')}\n` }), /DLL or an .exe/), 'yes');
+  // 8b. 外部の共有コア(Issue #2891): ProgramData\Kilohearts\HeartCore.core_64 は C:\ の下の補助の行。名前はそのまま external に載り、FL の表には載らない
+  const SHA_CORE = '3bf25dda42a07c2ec66ce7f3cf4aa975977a17b1eb7e73bb4ef3c971655e7817';
+  const CORE_ROW = `kilohearts.heartcore.heartcore_64.dll\tProgramData\\Kilohearts\\HeartCore.core_64\t補助\t${SHA_CORE}\t13\tnone\t\t-`;
+  ok('外部(#2891): 共有コア(ProgramData\\Kilohearts\\HeartCore.core_64・補助)は external に載り、名前はそのまま',
+    pluginRows(plugins({ 'khs-core': `${HEADER}\n${CORE_ROW}\n` })).external,
+    [{ name: 'heartcore.core_64', host: 'lift/out-plugins/kilohearts.heartcore.heartcore_64.dll', sha256: SHA_CORE, size: 13 }]);
+  ok('外部(#2891): 共有コアの場所が ProgramData\\<提供元>\\<file> の 2 段でなければ、例外', fails(plugins({ 'khs-core': `${HEADER}\n${CORE_ROW.replace('ProgramData\\Kilohearts\\', 'ProgramData\\')}\n` }), /external shared core/), 'yes');
+  ok('外部(#2891): 共有コアの名前が .core_64 でなければ、例外', fails(plugins({ 'khs-core': `${HEADER}\n${CORE_ROW.replace('HeartCore.core_64', 'HeartCore.dll')}\n` }), /\.core_64/), 'yes');
+  const khsBoth = pluginRows(plugins({ 'khs-core': `${HEADER}\n${CORE_ROW}\n`, ott: `${HEADER}\n${OTT_ROW}\n` }));
+  ok('外部(#2891): 共有コアと VST3 の行は、どちらも external に載り、FL の抽出・seed には載らない', [khsBoth.extract, khsBoth.seed, khsBoth.external.map((e) => e.name).sort()], [[], [], ['heartcore.core_64', 'ott.vst3']]);
   // 9. 共有 DLL の接続(Issue #2024): inputs/shared-dll-requests.tsv の要求 DLL と ci/plugin-builtin-prefixes.txt の Shared\ 行は、lift/plugins の realmod(seed の行)・ci/extract-dlls.tsv の抽出・
   //    ss_modules.c の合成モジュールのいずれかに接続されるか、下の追跡の表に番号とともに載らなければならない。参照の無いと確かめた DLL の行は残らない
   const base = (p) => p.split('\\').pop().toLowerCase();
