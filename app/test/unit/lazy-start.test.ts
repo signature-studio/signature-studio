@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { startEngineWithLazy } from '../../src/bundle/lazy-start.ts';
 
-const item = (name: string, size: number) => ({ name, ref: { size } });
+const item = (name: string, size: number) => ({ name, ref: { size, path: name } });
 const names = (items: readonly { name: string }[]) => items.map((it) => it.name);
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 const firstIdleSignal = () => {
@@ -106,6 +106,46 @@ describe("startEngineWithLazy: the downloads begin at the engine's start, before
       signal();
       await downloads;
       expect(begun).toEqual(['small', 'medium']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('fetches the Browser preview runtime images first after idle without replacing the startup transfers', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'performance'] });
+    try {
+      const { idle, signal } = firstIdleSignal();
+      const preview = [
+        item('elastique_x64.23b40000.dll', 5_000_000),
+        item('oggio.oggio_x64.24010000.dll', 1_900_000),
+        item('elastique_x64.23b40000.wasm', 12_400_000),
+        item('oggio.oggio_x64.24010000.wasm', 3_400_000),
+      ];
+      const begun: string[] = [];
+      const downloads = startEngineWithLazy(
+        () => {},
+        idle,
+        [
+          item('small', 500_000),
+          item('paced', 600_000),
+          item('unrelated.dll', 4_000_000),
+          item('seed/install/oggio.oggio_x64.dll', 1_900_000),
+          ...preview,
+        ],
+        async (items, waitForTurn) => {
+          for (const it of items) {
+            const turn = waitForTurn(it);
+            if (turn) await turn;
+            begun.push(it.name);
+          }
+        },
+      );
+      expect(begun).toEqual(['small']);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(begun).toEqual(['small', 'paced']);
+      signal();
+      await downloads;
+      expect(begun).toEqual(['small', 'paced', ...names(preview), 'unrelated.dll', 'seed/install/oggio.oggio_x64.dll']);
     } finally {
       vi.useRealTimers();
     }
