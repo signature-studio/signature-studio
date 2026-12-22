@@ -141,7 +141,7 @@ uint64_t ss_realmod_base(int idx) __attribute__((weak));
  * 6 bytes that end at the caller), the slot that the call reads and the slot's 8 bytes. So FF 15 is at window offset 2, not at offset 0. The bytes are read only through the probe (ss_guest_readable) when there is one.
  * The lines start with "stop caller: ", not "fle: ": the readers of the stop (the newest "fle: " line is the stop's reason: app/src/perf/exit-message.ts, tools/plugin-run/run.mjs, tools/crash-hunt/hunt.mjs,
  * pm-work/project-bridge/src/client-error.ts) must keep the stop line, so that the same stop has the same key whatever the caller's bytes are (the same rule as the "hz: " line, app/src/engine/hz.ts). */
-static inline __attribute__((noinline, cold)) void ss_dispatch_stop_caller(uint64_t ra) {
+static __attribute__((noinline, cold)) void ss_dispatch_stop_caller(uint64_t ra) {
     uint8_t b[8], s[8];
     int idx = ss_realmod_image_at ? ss_realmod_image_at(ra) : -1;
     int i;
@@ -181,7 +181,7 @@ static inline __attribute__((noinline, cold)) void ss_dispatch_stop_caller(uint6
  * dispatch.rs stores the next VA there before ss_dispatch). The near name is the row of ss_dispatch_table with the largest VA at or below the caller, the lifted
  * name f_<VA> of the function that holds the caller, with the offset. "caller ?" when R[4] is 0 or cannot be read; "near ?" when no row is at or below the caller.
  * The registers go to stderr first; the message is followed by the caller's lines (ss_dispatch_stop_caller, Issue #2884). Out of line and cold: it is reached only on a stop. */
-static inline __attribute__((noinline, cold, noreturn)) void ss_dispatch_stop(uint64_t va) {
+static __attribute__((noinline, cold, noreturn)) void ss_dispatch_stop(uint64_t va) {
     char caller[24] = "?", nearname[64] = "?";
     uint64_t sp = R[4], ra = 0;
     int have_ra = 0;
@@ -250,7 +250,7 @@ typedef struct {
 _Thread_local __attribute__((weak)) ss_dispatch_line ss_dispatch_cache[1u << SS_DISPATCH_CACHE_BITS];
 
 /* The binary search of the old ss_dispatch: the row whose va is exactly `va`, or NULL. Fills the cache line of a found row that has a function. */
-static inline __attribute__((noinline)) const ss_fn_entry *ss_dispatch_find(uint64_t va) {
+static __attribute__((noinline)) const ss_fn_entry *ss_dispatch_find(uint64_t va) {
     uint64_t lo = 0, hi = ss_dispatch_count;
     while (lo < hi) {
         uint64_t mid = lo + (hi - lo) / 2;

@@ -12,7 +12,7 @@
 
 #include "ss_runtime.h"
 
-static inline __attribute__((noreturn, noinline, cold)) void ss_pruned(uint64_t va) {
+static __attribute__((noreturn, noinline, cold)) void ss_pruned(uint64_t va) {
     fprintf(stderr, "fle: pruned function %#llx was executed (prune list, decision 0168; check the CPUID answer of ss_cpuid.c and calls of ippSetCpuFeatures)\n", (unsigned long long)va);
     ss_fatal_stop("ss_pruned");
 }

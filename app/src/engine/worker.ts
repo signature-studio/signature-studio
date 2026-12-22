@@ -935,7 +935,8 @@ function sendDeskReady(): void {
   const api = compositor();
   if (!api) return;
   deskReady = true;
-  renderPost({ t: 'desk-ready', scene: !!(api.scene && api.sceneMode) });
+  const glQueue = fruity?.runtime.glQueue();
+  renderPost({ t: 'desk-ready', scene: !!(api.scene && api.sceneMode), ...(glQueue ? { glQueue } : {}) });
 }
 
 /** the render Worker's messages: its question (compose now), the resync, the scene mode, and the answer to a test aid's read-pixels */

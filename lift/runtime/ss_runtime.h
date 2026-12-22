@@ -19,7 +19,7 @@ void ss_plugin_guard_fault(const char *api) __attribute__((weak));
 
 /* The end of every stop (Issue #2515): ss_plugin_guard_fault returns only when no plugin call is running, and then the run aborts as before. Defined before ss_ai.h and
  * ss_flags.h, so that the flag and FP helpers (ss_flags.h, ss_sse.h, ss_mxcsr_flags.h, ss_vex.h) and the libc-only runtime files can stop through it too. */
-static inline __attribute__((noreturn, cold, noinline)) void ss_fatal_stop(const char *api) {
+static __attribute__((noreturn, cold, noinline, unused)) void ss_fatal_stop(const char *api) {
     if (ss_plugin_guard_fault) ss_plugin_guard_fault(api);
     abort();
 }
@@ -75,7 +75,7 @@ void ss_seh_raise_av(uint64_t a, unsigned n, int store) __attribute__((weak, nor
 /* bits 63:32 of a guest address are not zero. Never returns (ss_host.c). */
 void ss_addr_fault(uint64_t a, unsigned n, int store) __attribute__((noreturn, cold));
 
-static inline __attribute__((noreturn, cold, noinline)) void ss_null_fault(uint64_t a, unsigned n, int store) {
+static __attribute__((noreturn, cold, noinline, unused)) void ss_null_fault(uint64_t a, unsigned n, int store) {
     if (ss_seh_raise_av) ss_seh_raise_av(a, n, store);
     fprintf(stderr, "fle: guest NULL-page access violation at %#llx (%u-byte %s) [ss_null_av]\n",
             (unsigned long long)a, n, store ? "store" : "load");
@@ -131,7 +131,7 @@ static inline SS_AI void ss_st(uint64_t a, unsigned n, uint64_t v) {
 }
 
 /* Instruction outside the minimal set. Stop instead of skipping it. */
-static inline __attribute__((noreturn, cold, noinline)) void ss_unsupported_fail(uint64_t va) {
+static __attribute__((noreturn, cold, noinline, unused)) void ss_unsupported_fail(uint64_t va) {
     fprintf(stderr, "fle: unsupported instruction at %#llx\n", (unsigned long long)va);
     ss_fatal_stop("ss_unsupported_fail");
 }

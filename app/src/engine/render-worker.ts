@@ -16,6 +16,8 @@ import {
 } from './desk-gl.ts';
 import { DeskGate, PRESENTER_SCENE } from './desk-link.ts';
 import { QuietClock } from './desk-sleep.ts';
+import { decodeGlRecords, GlQueueReader } from './gl-bridge.ts';
+import { GlRecovery } from './gl-recovery.ts';
 import { resyncAfterFailure, resyncWait, watchContextLoss, type ContextLossTarget } from './ctx-resync.ts';
 import type { EngineToRender, FromWorker, RenderToEngine, ToRender } from './protocol.ts';
 
@@ -71,9 +73,11 @@ let canvas: OffscreenCanvas | null = null;
 let port: MessagePort | null = null;
 let gate: DeskGate | null = null;
 let presenter: GlDeskPresenter | null = null;
+let pluginStream: GlQueueReader | null = null;
+let pluginRecovery = new GlRecovery();
 const detached = new Map<number, { id: number; gl: GlDeskPresenter; ready: boolean; cleanup(): void }>();
 let openerHidden = false;
-let detachedPoll: ReturnType<typeof setInterval> | null = null;
+let hiddenPoll: ReturnType<typeof setInterval> | null = null;
 let softwareRender = false;
 let lastSwWantAt = -Infinity;
 let memory: ArrayBufferLike | null = null;
@@ -240,8 +244,38 @@ function commitDetached(): void {
   }
 }
 
+const reportGl = (message: string): void => log('warn', `OpenGL replay: ${message}`);
+function pluginRedraw(): void {
+  pendingCommit = true;
+  if (quiet.changed(performance.now()) || !loopOn) startLoop();
+}
+
+function replayPluginGl(): void {
+  if (!pluginStream) return;
+  const queue = pluginStream;
+  const lost = (): void => queue.reportLoss();
+  try {
+    if (presenter?.syncGl(pluginRecovery, reportGl, lost)) pluginRedraw();
+    for (const view of detached.values()) if (view.gl.syncGl(pluginRecovery, reportGl, lost)) wakeDesk();
+    queue.drain((frame) => {
+      const records = decodeGlRecords(frame.words);
+      if (presenter?.replayGl(frame, reportGl, lost, records)) pluginRedraw();
+      for (const view of detached.values()) if (view.gl.replayGl(frame, reportGl, lost, records)) wakeDesk();
+      pluginRecovery.capture(frame, records);
+    });
+  } catch (e) {
+    pluginStream = null;
+    pluginRecovery.dispose();
+    if (!queue.producerFailed) queue.reportLoss();
+    reportGl(String(e));
+    if (presenter?.stopGl()) pluginRedraw();
+    for (const view of detached.values()) if (view.gl.stopGl()) wakeDesk();
+  }
+}
+
 function frame(): void {
   if (!loopOn) return;
+  replayPluginGl();
   commitPending();
   if (detached.size) commitDetached();
   if (softwareRender) {
@@ -287,6 +321,7 @@ function sleepPoll(): void {
 function poll(): void {
   pollTimer = null;
   if (loopOn) return;
+  replayPluginGl();
   if (ask()) counters.idleTicks++;
   sleepPoll();
 }
@@ -314,20 +349,23 @@ self.onmessage = (ev: MessageEvent<ToRender>) => {
       break;
     case 'opener-visibility':
       openerHidden = m.hidden;
-      syncDetachedPoll();
+      syncHiddenPoll();
       break;
   }
 };
 
-function syncDetachedPoll(): void {
-  // Worker rAF follows the opener, not a visible PiP or popup. Only poll while that opener is hidden.
-  if (openerHidden && detached.size) {
-    detachedPoll ??= setInterval(() => {
-      if (ask()) counters.idleTicks++;
+function syncHiddenPoll(): void {
+  // Worker rAF follows the opener: while it is hidden frame() stops, even when a PiP or popup canvas is visible. The GL FIFO is then drained
+  // from this timer, with or without a detached canvas, since a full FIFO stops GL for the session. The engine is asked only for a detached canvas.
+  if (openerHidden) {
+    hiddenPoll ??= setInterval(() => {
+      replayPluginGl();
+      commitDetached();
+      if (detached.size && ask()) counters.idleTicks++;
     }, DESK_WAKE_MS);
-  } else if (detachedPoll !== null) {
-    clearInterval(detachedPoll);
-    detachedPoll = null;
+  } else if (hiddenPoll !== null) {
+    clearInterval(hiddenPoll);
+    hiddenPoll = null;
   }
 }
 
@@ -335,7 +373,6 @@ function removeDetached(lid: number, id: number): void {
   const view = detached.get(lid);
   if (view?.id !== id) return;
   detached.delete(lid);
-  syncDetachedPoll();
   view.cleanup();
   view.gl.dispose();
 }
@@ -374,7 +411,6 @@ function addDetached(lid: number, id: number, surface: OffscreenCanvas): void {
         surface.removeEventListener('webglcontextrestored', restored);
       },
     });
-    syncDetachedPoll();
     toEngine({ cmd: 'resync' });
     wakeDesk();
   } catch (e) {
@@ -402,6 +438,9 @@ function init(desk: Extract<ToRender, { cmd: 'init' }>['desk']): void {
 
 function onEngine(m: EngineToRender): void {
   if (m.t === 'desk-ready') {
+    pluginRecovery.dispose();
+    pluginRecovery = new GlRecovery();
+    pluginStream = m.glQueue ? new GlQueueReader(m.glQueue) : null;
     startDesk(m.scene);
     return;
   }

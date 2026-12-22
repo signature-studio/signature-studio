@@ -74,15 +74,10 @@ void ss_gl_state_drop(ss_gl_state_t *s, uint32_t kind, uint32_t id)
     s->n_keys--;
 }
 
-int ss_gl_state_replay(const ss_gl_state_t *s, ss_gl_ring_t *r)
+const void *ss_gl_state_get(const ss_gl_state_t *s, uint32_t kind, uint32_t id, uint32_t *len)
 {
-    const unsigned char *data = (const unsigned char *)(s->keys + s->max_keys);
-    uint32_t i;
-
-    for (i = 0; i < s->n_keys; i++) {
-        const int rc = ss_gl_ring_put(r, data + s->keys[i].off, s->keys[i].len);
-
-        if (rc != SS_GL_RING_OK) return rc;
-    }
-    return SS_GL_RING_OK;
+    const uint32_t i = find_key(s, kind, id);
+    if (i == s->n_keys) return NULL;
+    *len = s->keys[i].len;
+    return (const unsigned char *)(s->keys + s->max_keys) + s->keys[i].off;
 }

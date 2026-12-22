@@ -27,7 +27,7 @@ typedef struct {
 extern ss_eflags FL;
 #endif
 
-static inline __attribute__((noreturn, cold, noinline)) void ss_undef_fail(void) {
+static __attribute__((noreturn, cold, noinline, unused)) void ss_undef_fail(void) {
     fprintf(stderr, "fle: read of an undefined flag\n");
     ss_fatal_stop("ss_undef_fail");
 }
@@ -64,7 +64,7 @@ static inline SS_AI void ss_undef_all(void) {
 
 /* Count above the operand width (8- and 16-bit shifts with a masked count of
  * 9..31) gives an undefined result in the SDM. Stop instead of making a value. */
-static inline __attribute__((noreturn, cold, noinline)) void ss_bad_count(void) {
+static __attribute__((noreturn, cold, noinline, unused)) void ss_bad_count(void) {
     fprintf(stderr, "fle: shift count above operand width (undefined result)\n");
     ss_fatal_stop("ss_bad_count");
 }
@@ -270,7 +270,7 @@ static inline SS_AI void ss_op_comisd(uint64_t a, uint64_t b) {
 /* Jcc, SETcc, CMOVcc. CC is the low nibble of the opcode (tttn). Each case
  * reads every flag that its SDM formula names, so an undefined flag stops the
  * run even when a short-circuit would not need it. */
-static inline __attribute__((noreturn, cold, noinline)) void ss_bad_cc(void) {
+static __attribute__((noreturn, cold, noinline, unused)) void ss_bad_cc(void) {
     fprintf(stderr, "fle: bad condition code\n");
     ss_fatal_stop("ss_bad_cc");
 }

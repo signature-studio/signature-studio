@@ -52,7 +52,7 @@
 #define SS_MX_PE 0x20u
 
 /* The integer path is entered rarely once the fast path exists (decision 0143): it is kept out of line, one copy per unit. */
-#define SS_MX_SLOW static inline __attribute__((noinline))
+#define SS_MX_SLOW static __attribute__((noinline))
 
 typedef unsigned __int128 ss_mxu128;
 

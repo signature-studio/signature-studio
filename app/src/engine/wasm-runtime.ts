@@ -320,6 +320,16 @@ export class WasmRuntime {
     return this.instance.exports as Record<string, unknown>;
   }
 
+  /** Give the render worker the shared GL queue, independent of the GDI scene gate. */
+  glQueue(): { memory: WebAssembly.Memory; ptr: number } | null {
+    const memory = this.memory;
+    const state = this.instance?.exports.ss_gl_queue_state;
+    if (typeof state !== 'function') throw new Error('wasm-runtime: export ss_gl_queue_state is missing');
+    if (!memory || !(memory.buffer instanceof SharedArrayBuffer)) return null;
+    const ptr = (state() as number) >>> 0;
+    return ptr ? { memory, ptr } : null;
+  }
+
   private callMalloc(size: number): number {
     const fn = this.exports().malloc as ((n: number) => number) | undefined;
     if (typeof fn !== 'function') throw new Error('wasm-runtime: export malloc is missing');

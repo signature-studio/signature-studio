@@ -321,7 +321,10 @@ void ss_raster_mem(uint64_t *n, uint64_t *bytes);
 static void mem_why(char *buf, size_t size)
 {
     uint64_t k, live = 0, dib_n = 0, dib_b = 0, pend_n = 0, pend_b = 0, sel_n = 0, sel_b = 0, ddb_n = 0, ddb_b = 0, sur_n = 0, sur_b = 0;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
     struct mallinfo mi = mallinfo();
+#pragma GCC diagnostic pop
 
     for (k = 0; k < objs_n; k++) {
         gdi_obj *o = &objs[k];

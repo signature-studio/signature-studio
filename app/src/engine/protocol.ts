@@ -119,10 +119,10 @@ export type ToRender =
   | { cmd: 'opener-visibility'; hidden: boolean }
   | { cmd: 'readback'; key: string };
 
-/** C-2: on the MessagePort, the engine Worker to the render Worker. `desk-ready`: the engine has the compositor (scene: the description is drawn with WebGL when the canvas can). `frame`: the picture was composed (changed) or the render Worker asked and nothing changed;
+/** C-2: on the MessagePort, the engine Worker to the render Worker. `desk-ready`: the engine has the compositor (scene: the description is drawn with WebGL when the canvas can; glQueue: the plugin GL command queue, which the render Worker replays into each window's WebGL2 canvas, desk-gl.ts replayGl). `frame`: the picture was composed (changed) or the render Worker asked and nothing changed;
  *  `buffer` is the engine's shared memory (the picture and the window surfaces are read from it), `ptr` the address of the compositor's state (or of the scene); `answers`: the inputs this change answers; `read-pixels`: a test aid asks for the picture drawn again (WebGL) */
 export type EngineToRender =
-  | { t: 'desk-ready'; scene: boolean }
+  | { t: 'desk-ready'; scene: boolean; glQueue?: { memory: WebAssembly.Memory; ptr: number } }
   | {
       t: 'frame';
       changed: boolean;

@@ -28,6 +28,8 @@ import {
   type GlDeskOptions,
   type SceneApi,
 } from '../../src/engine/desk-gl.ts';
+import { GL_OP_CLEAR, GL_OP_CONTEXT_CREATE, GL_OP_SURFACE, GL_OP_SWAP } from '../../src/engine/gl-bridge.ts';
+import { GlRecovery } from '../../src/engine/gl-recovery.ts';
 
 const REPO = process.env.APP_REPO_ROOT || path.resolve(__dirname, '../../..');
 const h = fs.readFileSync(path.join(REPO, 'lift/runtime/ss_desk.h'), 'utf8');
@@ -251,6 +253,10 @@ function fakeGl(): { gl: unknown; calls: Call[] } {
           if (name === 'getShaderParameter' || name === 'getProgramParameter') return true;
           if (name === 'createTexture') return { id: ++tex };
           if (name === 'createFramebuffer') return { id: ++fbo };
+          if (name === 'createRenderbuffer') return {};
+          if (name === 'checkFramebufferStatus') return 0x8cd5;
+          if (name === 'getParameter' && (a[0] === 0x0d33 || a[0] === 0x84e8)) return 8192;
+          if (name === 'getParameter' && (a[0] === 0x0ba2 || a[0] === 0x0c10 || a[0] === 0x0c22)) return [0, 0, 0, 0];
           if (name === 'createShader' || name === 'createProgram') return {};
           if (name === 'getUniformLocation') return { name: a[1] };
           if (name === 'getExtension' && a[0] === 'WEBGL_lose_context')
@@ -272,7 +278,7 @@ function setup(
   calls: Call[];
   surface: { width: number; height: number };
   ctxAttrs: WebGLContextAttributes[];
-  set(o: { flags: number; wins: W[]; upds: U[]; scrolls?: S[]; w?: number; h?: number; gen?: number }): void;
+  set: (o: { flags: number; wins: W[]; upds: U[]; scrolls?: S[]; w?: number; h?: number; gen?: number }) => void;
   api: SceneApi & { modes: number[]; resyncs: number };
 } {
   const { gl, calls } = fakeGl();
@@ -349,6 +355,88 @@ describe('detached WebGL2 projection', () => {
 });
 
 describe('GlDeskPresenter', () => {
+  it('composes a newly swapped WGL child in its window stack without a GDI update or pixel copy', () => {
+    const { p, set, calls } = setup();
+    const win = { lid: 2, x: 5, y: 10, w: 30, h: 20, bits: 0x8000, stride: 120 };
+    set({ flags: SCENE_FLAG_CHANGED, wins: [win, { ...win, lid: 3, bits: 0x9000 }], upds: [] });
+    expect(p.present()).toBeGreaterThan(0);
+    const op = (code: number, ...a: number[]): number[] => [(1 << 24) | (a.length << 16) | code, ...a];
+    const frame = {
+      gen: 1,
+      dc: 42,
+      payload: new Uint8Array(),
+      words: Uint32Array.from([
+        ...op(GL_OP_CONTEXT_CREATE),
+        ...op(GL_OP_SURFACE, 2, 3, 4, 9, 8, 4, 5, 8, 9, 1),
+        ...op(GL_OP_CLEAR, 0x4000),
+        ...op(GL_OP_SWAP),
+      ]),
+    };
+    const report = (message: string): never => {
+      throw new Error(message);
+    };
+    let losses = 0;
+    const lost = (): void => {
+      losses++;
+    };
+    const recovery = new GlRecovery();
+    expect(p.replayGl(frame, report, lost)).toBe(true);
+    recovery.capture(frame);
+    calls.length = 0;
+    expect(p.commit()).toBeGreaterThan(0);
+    expect(calls.filter(([name]) => name === 'bindTexture')).toEqual([
+      ['bindTexture', 10, { id: 1 }],
+      ['bindTexture', 10, { id: 3 }],
+      ['bindTexture', 10, { id: 2 }],
+    ]);
+    expect(calls).toContainEqual(['uniform4f', { name: 'u_rect' }, 8, 14, 9, 8]);
+    expect(calls).toContainEqual(['uniform4f', { name: 'u_region' }, 1, 1, 5, 5]);
+    expect(calls).toContainEqual(['uniform1i', { name: 'u_mode' }, 8]);
+    expect(names(calls).filter((n) => n === 'drawArrays')).toHaveLength(3);
+    expect(names(calls)).not.toContain('texSubImage2D');
+    expect(names(calls)).not.toContain('readPixels');
+
+    // The renderer continues to consume the FIFO during a GPU loss.
+    const next = { ...frame, gen: 2, words: Uint32Array.from([...op(GL_OP_CLEAR, 0x4000), ...op(GL_OP_SWAP)]) };
+    p.setLost(true);
+    expect(p.replayGl(next, report, lost)).toBe(false);
+    recovery.capture(next);
+    p.setLost(false);
+    p.upload();
+    expect(p.syncGl(recovery, report, lost)).toBe(true);
+    calls.length = 0;
+    expect(p.commit()).toBeGreaterThan(0);
+    expect(names(calls).filter((n) => n === 'drawArrays')).toHaveLength(3);
+    expect(calls).toContainEqual(['uniform1i', { name: 'u_mode' }, 8]);
+
+    // A detached canvas that joins an idle guest gets the last swapped picture at once.
+    const late = setup();
+    late.set({ flags: SCENE_FLAG_CHANGED, wins: [win], upds: [] });
+    expect(late.p.present()).toBeGreaterThan(0);
+    expect(late.p.syncGl(recovery, report, lost)).toBe(true);
+    expect(late.p.syncGl(recovery, report, lost)).toBe(false); // not replayed again every tick
+    late.calls.length = 0;
+    expect(late.p.commit()).toBeGreaterThan(0);
+    expect(names(late.calls).filter((n) => n === 'drawArrays')).toHaveLength(2);
+    expect(late.calls).toContainEqual(['uniform1i', { name: 'u_mode' }, 8]);
+    expect(names(late.calls)).not.toContain('readPixels');
+    const third = { ...next, gen: 3 };
+    expect(p.replayGl(third, report, lost)).toBe(true);
+    expect(late.p.replayGl(third, report, lost)).toBe(true);
+    expect(losses).toBe(0);
+
+    // An actual protocol gap, unlike losing and restoring WebGL, is reported once.
+    const notes: string[] = [];
+    const note = (message: string): void => {
+      notes.push(message);
+    };
+    late.p.replayGl({ ...next, gen: 5 }, note, lost);
+    expect(late.p.replayGl({ ...next, gen: 6 }, note, lost)).toBe(false);
+    expect(notes).toEqual(['Error: GL bridge is missing generation 4']);
+    expect(losses).toBe(1);
+    expect(p.replayGl({ ...next, gen: 4 }, report, lost)).toBe(true);
+  });
+
   it('a canvas that gives no WebGL2 context is an error when the presenter is made, and the runtime is not switched to the scene', () => {
     const modes: number[] = [];
     const api = {
@@ -576,6 +664,57 @@ describe('GlDeskPresenter', () => {
     expect(drawn.map((d) => d.mode)).toEqual([0, 1, 1, 2]);
     // u_alpha is only read in mode 1 & 2, so mode 0 skips uploading it
     expect(drawn.slice(1).map((d) => d.alpha)).toEqual([128 / 255, 1, 200 / 255]);
+  });
+  it('a GL child of a layered window draws with that window alpha and colour key, after a layered window with other ones', () => {
+    const t = setup();
+    const base = { x: 0, y: 0, w: 4, h: 4, bits: 0x8000, stride: 16, fresh: true };
+    t.set({
+      flags: SCENE_FLAG_CHANGED | SCENE_FLAG_WHOLE,
+      wins: [
+        { ...base, lid: 1, layer: SCENE_LAYERED | SCENE_KEY | 1, alpha: 64, key: 0x0000ff },
+        { ...base, x: 5, y: 10, w: 30, h: 20, lid: 2, layer: SCENE_LAYERED | SCENE_KEY | 1, alpha: 128, key: 0x00ff00 },
+      ],
+      upds: [],
+    });
+    const op = (code: number, ...a: number[]): number[] => [(1 << 24) | (a.length << 16) | code, ...a];
+    const frame = {
+      gen: 1,
+      dc: 42,
+      payload: new Uint8Array(),
+      words: Uint32Array.from([
+        ...op(GL_OP_CONTEXT_CREATE),
+        ...op(GL_OP_SURFACE, 2, 3, 4, 9, 8, 4, 5, 8, 9, 1),
+        ...op(GL_OP_CLEAR, 0x4000),
+        ...op(GL_OP_SWAP),
+      ]),
+    };
+    expect(t.p.present()).toBeGreaterThan(0);
+    expect(
+      t.p.replayGl(
+        frame,
+        () => {},
+        () => {},
+      ),
+    ).toBe(true);
+    expect(t.p.commit()).toBeGreaterThan(0);
+    // The uniforms as the shader reads them at each draw (the GL cache elides the unchanged ones): window 1, window 2, then the GL child of window 2.
+    const state: Record<string, unknown[]> = {};
+    const drawn: { mode: unknown; alpha: unknown; useKey: unknown; key: unknown }[] = [];
+    for (const c of t.calls) {
+      if (c[0].startsWith('uniform')) state[(c[1] as { name: string }).name] = c.slice(2);
+      else if (c[0] === 'drawArrays')
+        drawn.push({
+          mode: state.u_mode?.[0],
+          alpha: state.u_alpha?.[0],
+          useKey: state.u_use_key?.[0],
+          key: state.u_key,
+        });
+    }
+    expect(drawn.slice(-3)).toEqual([
+      { mode: 1, alpha: 64 / 255, useKey: 1, key: [1, 0, 0] },
+      { mode: 1, alpha: 128 / 255, useKey: 1, key: [0, 1, 0] },
+      { mode: 9, alpha: 128 / 255, useKey: 1, key: [0, 1, 0] },
+    ]);
   });
   it('a window with an extended frame draws with mode 3 and its inner box and region box reach the shader; an ordinary window has a region box of its whole size', () => {
     const t = setup();
