@@ -401,7 +401,7 @@ try {
   // 節の外の未知の命令(命令 3)が、代入(命令 1)の後の抽出(命令 2)へ飛ぶ。対照として、飛び先が代入(命令 1)だけなら解決する
   ok('collectResidualExtracts: 節の外の分岐が代入の後の抽出(命令 2)へ飛べば、理由は jump-target:2', stopOf([{ dir: '', name: '$0', assignVar: [0, 'a.bin'], data: Buffer.from('a') }], { outsideOps: [() => [2, 2, 0, 0, 0, 0, 0]] }), ['jump-target:2']);
   ok('collectResidualExtracts: 対照: 節の外の分岐が代入(命令 1)へ飛ぶだけなら、解決して stop は空', stopOf([{ dir: '', name: '$0', assignVar: [0, 'a.bin'], data: Buffer.from('a') }], { outsideOps: [() => [2, 1, 0, 0, 0, 0, 0]] }), ['']);
-  ok('collectResidualExtracts: 節の外の EW_EXTRACTFILE の理由は outside-section(節の中の解決済みの行は空)', stopOf([{ dir: 'Data', name: 'a.dat', data: Buffer.from('a') }], { outsideOps: [(str) => [20, 1, str('$0'), 0, 0, 0, 0]] }), ['', 'outside-section']);
+  ok('collectResidualExtracts: 節の外の $0 で代入が無い理由は no-assignment(節の中の解決済みの行は空)', stopOf([{ dir: 'Data', name: 'a.dat', data: Buffer.from('a') }], { outsideOps: [(str) => [20, 1, str('$0'), 0, 0, 0, 0]] }), ['', 'no-assignment']);
 
   const cli = spawnSync(process.execPath, [TOOL], { encoding: 'utf8' });
   ok('CLI: 引数が無ければ使い方を出し、終了コード 64', cli.status, 64);
@@ -668,7 +668,7 @@ try {
       extractCount: 2,
     });
     const unplacedRun = runClassify(plain);
-    ok('--classify-residuals: 宛先が未導出(unplaced-fl-payload)の残余があれば、終了コード 1 で表を書かない', [unplacedRun.status, fs.existsSync(unplacedRun.out), unplacedRun.err.includes('unplaced-fl-payload')], [1, false, true]);
+    ok('--classify-residuals: 宛先が未導出(unplaced-fl-payload)の残余があれば、終了コード 1 で表を書かない。エラーには各命令の停止理由を出す', [unplacedRun.status, fs.existsSync(unplacedRun.out), unplacedRun.err.includes('unplaced-fl-payload'), unplacedRun.err.includes('4(no-assignment)')], [1, false, true, true]);
     const placed = makeDir('placed', {
       manifest: [['Program.exe', prog], ['Data\\Func\\x.wav', placedData]],
       residuals: [
@@ -697,7 +697,7 @@ try {
 // 8. セクション外の関数内の宛先(outsideSectionGuest): 直前の SetOutPath と登録変数の代入から導く。導けない物は残余のまま(outside-section)
 {
   const { Installer, streamFile } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis.mjs')).href);
-  const { Script } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis-script.mjs')).href);
+  const { Script, outsideSectionGuest } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis-script.mjs')).href);
   const O = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-fi-outside-'));
   let seqOut = 0;
   const outsideRows = (outsideOps) => {
@@ -722,9 +722,43 @@ try {
     ok('(g) セクション外: 宛先が導出できた残余は stop が空(placed-outside-section は止まった理由を持たない)', outsideRows([setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]).map((r) => [r.reason, r.stop]), [
       ['placed-outside-section', ''],
     ]);
-    ok('(g) セクション外: 宛先が導出できない残余の stop は outside-section', outsideRows([extract('x.wav')]).map((r) => [r.reason, r.stop]), [
-      ['outside-section', 'outside-section'],
+    ok('(g) セクション外: 宛先が導出できない残余の reason は outside-section のまま、stop は止まった理由(SetOutPath が無い)', outsideRows([extract('x.wav')]).map((r) => [r.reason, r.stop]), [
+      ['outside-section', 'no-setoutpath'],
     ]);
+    // 停止理由ごとの stop 列。導けた宛先の stop は空、導けない宛先は止まった理由(規則は変えず、理由だけを返す)
+    const stops = (ops) => outsideRows(ops).map((r) => r.stop);
+    const unknownOp = (str) => [99, 0, 0, 0, 0, 0, 0];
+    const partial = (str) => [27, 0, str('a.bin'), 5, 0, 0, 0];
+    ok('(i) stop: SetOutPath の下の文字列の宛先が導けたら、stop は空', stops([setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]), ['']);
+    ok('(i) stop: SetOutPath と抽出の間の未知の命令(99)は unknown-opcode:99', stops([setOut('$INSTDIR\\Data\\Func'), unknownOp, extract('x.wav')]), ['unknown-opcode:99']);
+    ok('(i) stop: SetOutPath と抽出の間の $OUTDIR への代入は outdir-assigned', stops([setOut('$INSTDIR\\Data\\Func'), assign(22, 'z.bin'), extract('x.wav')]), ['outdir-assigned']);
+    ok('(i) stop: SetOutPath と抽出の間へ飛ぶ分岐は jump-target:2', stops([(str, at) => [2, at + 2, 0, 0, 0, 0, 0], setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]), ['jump-target:2']);
+    ok('(i) stop: SetOutPath の先が $OUTDIR 依存なら outdir-token', stops([setOut('$OUTDIR\\Sub'), extract('x.wav')]), ['outdir-token']);
+    ok('(i) stop: SetOutPath の先が $INSTDIR の外なら outside-instdir', stops([setOut('D:\\Elsewhere'), extract('x.wav')]), ['outside-instdir']);
+    ok('(i) stop: SetOutPath の段が .. なら unsafe-segment', stops([setOut('$INSTDIR\\..\\Evil'), extract('x.wav')]), ['unsafe-segment']);
+    ok('(i) stop: 代入の値が $_OUTDIR を指せば underscore-outdir', stops([setOut('$INSTDIR\\Data\\Func'), assign(0, '$_OUTDIR\\x.dll'), extract('$0')]), ['underscore-outdir']);
+    ok('(i) stop: 代入の値が $PLUGINSDIR 宛てなら temp-or-pluginsdir', stops([setOut('$INSTDIR\\Data\\Func'), assign(0, '$PLUGINSDIR\\t.dll'), extract('$0')]), ['temp-or-pluginsdir']);
+    ok('(i) stop: 代入の無い登録変数は no-assignment', stops([setOut('$INSTDIR\\Data\\Func'), extract('$0')]), ['no-assignment']);
+    ok('(i) stop: 代入と抽出の間の部分代入は partial-assignment', stops([setOut('$INSTDIR\\Data\\Func'), assign(0, 'a.bin'), partial, extract('$0')]), ['partial-assignment']);
+    ok('(i) stop: 代入と抽出の間の未知の命令(99)は、登録変数の代入の理由 unknown-opcode:99', stops([setOut('$INSTDIR\\Data\\Func'), assign(0, 'a.bin'), unknownOp, extract('$0')]), ['unknown-opcode:99']);
+    ok('(i) stop: 導いた宛先に ":" が入れば unsafe-guest(assertSafeGuest。placedGuestOf の段)', stops([setOut('$INSTDIR\\Data\\Func'), extract('x:y.wav')]), ['unsafe-guest']);
+    ok('(i) stop: 導いた宛先に未解決の登録変数($R0)が残れば unsafe-guest', stops([setOut('$INSTDIR\\Data\\$R0'), extract('x.wav')]), ['unsafe-guest']);
+    ok('(i) stop: 導いた宛先が伏せ字の対象の名前(Image-Line)を含めば masked-name', stops([setOut('$INSTDIR\\Image-Line\\Data'), extract('x.wav')]), ['masked-name']);
+    // outsideSectionGuest の戻り値 { guest, stop } を直接確かめる。導けない物は guest が null で、stop に止まった理由を持つ
+    const guestOf = (outsideOps, n) => {
+      const file = path.join(O, `g-${seqOut++}.exe`);
+      fs.writeFileSync(file, nsisInstaller([], { outsideOps }));
+      const inst = new Installer(file);
+      try {
+        return outsideSectionGuest(new Script(inst), n, 'install');
+      } finally {
+        inst.close();
+      }
+    };
+    ok('outsideSectionGuest: 導けた宛先は { guest, stop: "" }(guest は $INSTDIR 配下の相対パス)', guestOf([setOut('$INSTDIR\\Data\\Func'), extract('x.wav')], 1), { guest: 'Data\\Func\\x.wav', stop: '' });
+    ok('outsideSectionGuest: SetOutPath が無ければ { guest: null, stop: no-setoutpath }', guestOf([extract('x.wav')], 0), { guest: null, stop: 'no-setoutpath' });
+    ok('outsideSectionGuest: 代入の無い登録変数は { guest: null, stop: no-assignment }', guestOf([setOut('$INSTDIR\\Data\\Func'), extract('$0')], 1), { guest: null, stop: 'no-assignment' });
+    ok('outsideSectionGuest: 代入の値が $_OUTDIR を指せば { guest: null, stop: underscore-outdir }', guestOf([setOut('$INSTDIR\\Data\\Func'), assign(0, '$_OUTDIR\\x.dll'), extract('$0')], 2), { guest: null, stop: 'underscore-outdir' });
     ok('(g) セクション外: 登録変数の代入(相対名)は、抽出の時点の SetOutPath の下に入る', outside([setOut('$INSTDIR\\Data\\Func'), assign(0, 'y.bin'), extract('$0')]), [
       ['placed-outside-section', '$0 -> Data\\Func\\y.bin'],
     ]);
@@ -776,8 +810,8 @@ try {
         m.inspectPlacedOutside(sc, included, 'install', readOs, osSet).entries.length,
       ], [0, 0]);
       const osRows = m.collectResidualExtracts(sc, included, readOs, osSet);
-      ok('(h) OS 用の導けた宛先は残余の reason が outside-section のまま(placed-outside-section の行にしない)', osRows.map((r) => [r.reason, r.target, r.stop]), [
-        ['outside-section', 'x.wav', 'outside-section'],
+      ok('(h) OS 用の導けた宛先は残余の reason が outside-section のまま(placed-outside-section の行にしない)。stop は os-only', osRows.map((r) => [r.reason, r.target, r.stop]), [
+        ['outside-section', 'x.wav', 'os-only'],
       ]);
       ok('(h) OS 用の導けた宛先の残余は installer-or-os-only に分類する(表には入らない)', m.classifyResiduals(osRows, [], osSet).map((r) => r.class), ['installer-or-os-only']);
       const plainRows = m.collectResidualExtracts(sc, included, readOs, new Map());
