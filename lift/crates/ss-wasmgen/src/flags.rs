@@ -98,48 +98,58 @@ pub fn is_vex(i: &Instruction) -> bool {
     matches!(i.code().encoding(), E::VEX | E::EVEX | E::XOP)
 }
 
-/// Phase 1 of the VEX forms: the VEX.128 and VEX.256 moves, packed and scalar arithmetic, bit logic and `vzeroupper` are lowered (`lower::vex_insn`). Other VEX forms, and
-/// every EVEX and XOP form, stay `unreachable`.
+/// Phase 1 of the VEX forms: the VEX.128 and VEX.256 moves, packed and scalar arithmetic, bit logic and `vzeroupper` are lowered (`lower::vex_insn`). Phase 2 (#2847)
+/// adds the two forms that the #2842 report names: `vmovntps` to memory from a YMM register, and `vpslld` by an immediate on an XMM register. Other forms of these
+/// mnemonics, other VEX forms, and every EVEX and XOP form, stay `unreachable`.
 pub fn is_vex_phase1(i: &Instruction) -> bool {
     use iced_x86::EncodingKind as E;
-    i.code().encoding() == E::VEX
-        && matches!(
-            i.mnemonic(),
-            Mnemonic::Vmovaps
-                | Mnemonic::Vmovups
-                | Mnemonic::Vmovapd
-                | Mnemonic::Vmovupd
-                | Mnemonic::Vmovdqa
-                | Mnemonic::Vmovdqu
-                | Mnemonic::Vmovss
-                | Mnemonic::Vmovsd
-                | Mnemonic::Vaddps
-                | Mnemonic::Vaddpd
-                | Mnemonic::Vaddss
-                | Mnemonic::Vaddsd
-                | Mnemonic::Vsubps
-                | Mnemonic::Vsubpd
-                | Mnemonic::Vsubss
-                | Mnemonic::Vsubsd
-                | Mnemonic::Vmulps
-                | Mnemonic::Vmulpd
-                | Mnemonic::Vmulss
-                | Mnemonic::Vmulsd
-                | Mnemonic::Vdivps
-                | Mnemonic::Vdivpd
-                | Mnemonic::Vdivss
-                | Mnemonic::Vdivsd
-                | Mnemonic::Vxorps
-                | Mnemonic::Vxorpd
-                | Mnemonic::Vandps
-                | Mnemonic::Vandpd
-                | Mnemonic::Vorps
-                | Mnemonic::Vorpd
-                | Mnemonic::Vpxor
-                | Mnemonic::Vpand
-                | Mnemonic::Vpor
-                | Mnemonic::Vzeroupper
-        )
+    if i.code().encoding() != E::VEX {
+        return false;
+    }
+    match i.mnemonic() {
+        Mnemonic::Vmovntps => {
+            return i.op_kind(0) == OpKind::Memory && i.op_kind(1) == OpKind::Register && i.op_register(1).is_ymm();
+        }
+        Mnemonic::Vpslld => return i.op_kind(2) == OpKind::Immediate8 && i.op_register(0).is_xmm(),
+        _ => {}
+    }
+    matches!(
+        i.mnemonic(),
+        Mnemonic::Vmovaps
+            | Mnemonic::Vmovups
+            | Mnemonic::Vmovapd
+            | Mnemonic::Vmovupd
+            | Mnemonic::Vmovdqa
+            | Mnemonic::Vmovdqu
+            | Mnemonic::Vmovss
+            | Mnemonic::Vmovsd
+            | Mnemonic::Vaddps
+            | Mnemonic::Vaddpd
+            | Mnemonic::Vaddss
+            | Mnemonic::Vaddsd
+            | Mnemonic::Vsubps
+            | Mnemonic::Vsubpd
+            | Mnemonic::Vsubss
+            | Mnemonic::Vsubsd
+            | Mnemonic::Vmulps
+            | Mnemonic::Vmulpd
+            | Mnemonic::Vmulss
+            | Mnemonic::Vmulsd
+            | Mnemonic::Vdivps
+            | Mnemonic::Vdivpd
+            | Mnemonic::Vdivss
+            | Mnemonic::Vdivsd
+            | Mnemonic::Vxorps
+            | Mnemonic::Vxorpd
+            | Mnemonic::Vandps
+            | Mnemonic::Vandpd
+            | Mnemonic::Vorps
+            | Mnemonic::Vorpd
+            | Mnemonic::Vpxor
+            | Mnemonic::Vpand
+            | Mnemonic::Vpor
+            | Mnemonic::Vzeroupper
+    )
 }
 
 pub fn classify(i: &Instruction) -> Kind {
