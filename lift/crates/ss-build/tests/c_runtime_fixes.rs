@@ -7477,6 +7477,143 @@ static void scenario_boot_overlay_no_clock(void)
     CHECK(overlay_step == 4 && ss_thread_is_done((unsigned)i));
 }
 
+/* Issue #2880: the first thread waits (CloseSplash) for the layered splash, which is below normal (-1). Two other threads at normal priority
+ * spin in ss_loop_slice while the splash has work to do. The splash draws ten units of 1 ms each and then ends the wait. */
+static int splash_done;
+static unsigned splash_spins;
+static double splash_start_ms, splash_end_ms;
+
+static void splash_body(uint64_t arg)
+{
+    unsigned k;
+
+    (void)arg;
+    ss_thread_mark_ui_overlay();
+    for (k = 0; k < 10u; k++) {
+        if (g_wall_ms >= 0.0) g_wall_ms += 1.0;
+        ss_loop_slice();
+    }
+    if (g_wall_ms >= 0.0) splash_end_ms = g_wall_ms;
+    splash_done = 1;
+}
+
+static void spinner_body(uint64_t arg)
+{
+    (void)arg;
+    while (!splash_done && splash_spins < 20000u) {
+        splash_spins++;
+        if (g_wall_ms >= 0.0) g_wall_ms += 0.1;
+        ss_loop_slice();
+    }
+}
+
+static void scenario_boot_splash_behind_spinners(int audio_playing)
+{
+    uint64_t hs = ss_thread_spawn(splash_body, 0);
+    int is, ok;
+    ss_thread_pstate *ps = ss_thread_pstate_of(hs, &ok);
+
+    CHECK(ok && ps && (is = handle_index(hs)) > 0);
+    ps->prio = -1;
+    (void)ss_thread_spawn(spinner_body, 0);
+    (void)ss_thread_spawn(spinner_body, 0);
+    ss_thread_set_priorities(1);
+    g_audio_playing = audio_playing;
+    g_wall_ms = audio_playing ? 100.0 : -1.0;
+    splash_start_ms = g_wall_ms;
+    while (!splash_done && splash_spins < 20000u) ss_thread_sleep("CloseSplash", 1000);
+    CHECK(splash_done);
+    CHECK(ss_thread_is_done((unsigned)is));
+    if (audio_playing) {
+        /* The splash needs 10 ms of its own work: 2 ms per 50 ms (below normal) takes about 250 ms, a turn among the ready threads about 40 ms. */
+        CHECK(splash_end_ms - splash_start_ms <= 100.0);
+    }
+}
+
+/* Issue #2880: the first thread does not wait for the splash, it spins (ready, never blocked) until the splash is done. The splash is still below normal and the other
+ * spinners are ready too: the anti-starvation floor must give it turns, or the spin never ends. */
+static void scenario_boot_splash_behind_spinning_first_thread(int audio_playing)
+{
+    uint64_t hs = ss_thread_spawn(splash_body, 0);
+    int is, ok;
+    ss_thread_pstate *ps = ss_thread_pstate_of(hs, &ok);
+    unsigned first_spins = 0;
+
+    CHECK(ok && ps && (is = handle_index(hs)) > 0);
+    ps->prio = -1;
+    (void)ss_thread_spawn(spinner_body, 0);
+    (void)ss_thread_spawn(spinner_body, 0);
+    ss_thread_set_priorities(1);
+    g_audio_playing = audio_playing;
+    g_wall_ms = audio_playing ? 100.0 : -1.0;
+    splash_start_ms = g_wall_ms;
+    while (!splash_done && first_spins < 20000u) {
+        first_spins++;
+        if (g_wall_ms >= 0.0) g_wall_ms += 0.1;
+        ss_loop_slice();
+    }
+    CHECK(splash_done);
+    CHECK(ss_thread_is_done((unsigned)is));
+    if (audio_playing) CHECK(splash_end_ms - splash_start_ms <= 2000.0);
+}
+
+/* Issue #2880 (review): the anti-starvation floor is due for the below-normal overlay (L) while the normal thread hp_creator runs, but the best candidate is the
+ * ready thread of priority 1 (H). H takes the turn; the floor passes over no higher-priority thread. */
+static char hp_order[2];
+static unsigned hp_count;
+
+static void hp_high(uint64_t arg)
+{
+    (void)arg;
+    hp_order[hp_count++] = 'H';
+}
+
+static void hp_low(uint64_t arg)
+{
+    (void)arg;
+    hp_order[hp_count++] = 'L';
+}
+
+static void hp_creator(uint64_t arg)
+{
+    uint64_t hh, hl;
+    ss_thread_pstate *ps;
+    int ok;
+
+    (void)arg;
+    hh = ss_thread_spawn(hp_high, 0);
+    ps = ss_thread_pstate_of(hh, &ok);
+    CHECK(ok && ps && handle_index(hh) > 0);
+    ps->prio = 1;
+    hl = ss_thread_spawn(hp_low, 0);
+    ps = ss_thread_pstate_of(hl, &ok);
+    CHECK(ok && ps && handle_index(hl) > 0);
+    ps->prio = -1;
+    T[handle_index(hl)].is_dwm = 1;
+    T[handle_index(hl)].is_dwm_timer = 0;
+    g_wall_ms += 1.0; /* the scheduling point is due: ss_loop_slice skips it within 0.8 ms of the last one */
+    ss_loop_slice();
+}
+
+static void scenario_boot_floor_keeps_higher_priority(void)
+{
+    unsigned iter = 0;
+    uint64_t hc = ss_thread_spawn(hp_creator, 0);
+
+    CHECK(hc != 0);
+    ss_thread_set_priorities(1);
+    g_audio_playing = 1;
+    g_wall_ms = 100.0;
+    while (hp_count < 2 && iter < 20000u) {
+        iter++;
+        g_wall_ms += 0.1;
+        ss_loop_slice();
+    }
+    CHECK(hp_count == 2);
+    CHECK(hp_order[0] == 'H' && hp_order[1] == 'L');
+    CHECK(boot_sched_lowprio_turns >= 1);
+}
+
 /* Issue #2515: the first thread ends the process, by ExitThread or by the end of a program thread that resolves to the first thread. Both are exit requests: they reach
  * ss_stop_process_end (never ss_stop, which a plugin call catches), so the run ends with the stop line that names the call. */
 static void scenario_first_thread_exit_ends_the_process(void)
@@ -7500,6 +7637,10 @@ int main(int argc, char **argv)
     else if (argc == 2 && strcmp(argv[1], "boot-overlay") == 0) scenario_boot_overlay(0);
     else if (argc == 2 && strcmp(argv[1], "boot-overlay-playing") == 0) scenario_boot_overlay(1);
     else if (argc == 2 && strcmp(argv[1], "boot-overlay-no-clock") == 0) scenario_boot_overlay_no_clock();
+    else if (argc == 2 && strcmp(argv[1], "boot-splash-behind-spinners") == 0) scenario_boot_splash_behind_spinners(1);
+    else if (argc == 2 && strcmp(argv[1], "boot-splash-behind-spinners-no-clock") == 0) scenario_boot_splash_behind_spinners(0);
+    else if (argc == 2 && strcmp(argv[1], "boot-splash-behind-spinning-first-thread") == 0) scenario_boot_splash_behind_spinning_first_thread(1);
+    else if (argc == 2 && strcmp(argv[1], "boot-floor-keeps-higher-priority") == 0) scenario_boot_floor_keeps_higher_priority();
     else if (argc == 2 && strcmp(argv[1], "first-thread-exit") == 0) scenario_first_thread_exit_ends_the_process();
     else if (argc == 2 && strcmp(argv[1], "first-thread-end-running") == 0) scenario_first_thread_end_running_ends_the_process();
     else return 2;
@@ -7615,6 +7756,25 @@ fn boot_overlay_uses_below_normal_turns_after_its_first_layered_update() {
 #[test]
 fn boot_overlay_keeps_its_boost_without_a_wall_clock() {
     run_native_thread_harness("boot_overlay_no_clock", "boot-overlay-no-clock");
+}
+
+/// Issue #2880: while the first thread waits for the below-normal splash (CloseSplash), the splash gets turns among the ready normal-priority
+/// threads and finishes its work promptly (the 2 ms per 50 ms anti-starvation floor alone takes about 25 times longer). Without a wall clock the
+/// splash keeps its boot boost and the same round robin applies.
+#[test]
+fn boot_splash_is_not_starved_while_the_first_thread_waits_for_it() {
+    run_native_thread_harness("boot_splash_spinners", "boot-splash-behind-spinners");
+    run_native_thread_harness("boot_splash_spinners_no_clock", "boot-splash-behind-spinners-no-clock");
+    run_native_thread_harness(
+        "boot_splash_spinning_first_thread",
+        "boot-splash-behind-spinning-first-thread",
+    );
+}
+
+/// Issue #2880 (review): the anti-starvation floor, due for a below-normal thread, never takes the turn from a ready thread of a higher priority.
+#[test]
+fn boot_floor_keeps_a_ready_higher_priority_thread_first() {
+    run_native_thread_harness("boot_floor_higher_priority", "boot-floor-keeps-higher-priority");
 }
 
 /// Issue #2515 (PIN-04): the ExitThread of the first thread and the end of a program thread that resolves to the first thread end the process. Both reach
