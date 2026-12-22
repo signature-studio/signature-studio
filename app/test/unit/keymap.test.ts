@@ -283,6 +283,13 @@ describe('what the desktop does with a key', () => {
     expect(keyPolicy(ev('KeyA'))).toEqual({ forward: true, prevent: true, why: 'forward' });
     expect(keyPolicy(ev('KeyA', { keyCode: 65 }))).toMatchObject({ forward: true, prevent: true, why: 'forward' });
   });
+  it('a dead key (key Dead) is an IME key: the browser composes its accent, so its action is left alone and the physical key types no character', () => {
+    const dead = { ...ev('Equal'), key: 'Dead' };
+    expect(keyPolicy(dead)).toEqual({ forward: true, prevent: false, why: 'dead-key', ime: true });
+    expect(keyPolicy({ ...dead, keyCode: 229 })).toMatchObject({ forward: true, prevent: false, ime: true });
+    expect(keyTyped(dead, true, true).unit).toBe(0);
+    expect(keyPolicy({ ...ev('KeyE'), key: 'e' })).toEqual({ forward: true, prevent: true, why: 'forward' });
+  });
   it('an IME key keeps the Tab, Ctrl+W and Meta rules: the browser keeps those keys too', () => {
     expect(keyPolicy(ev('Tab', { keyCode: 229 }))).toMatchObject({ forward: false, prevent: false });
     expect(keyPolicy(ev('KeyW', { keyCode: 229, ctrlKey: true }))).toMatchObject({ forward: false, prevent: false });

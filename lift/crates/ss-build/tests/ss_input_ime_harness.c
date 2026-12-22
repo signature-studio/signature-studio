@@ -259,6 +259,17 @@ static void ime_key_types_no_letter_without_a_composition(void)
     key_up(0x42u, 0x30u);
 }
 
+/* a dead key (keymap.ts keyPolicy: an IME key with no unit) types no character of its physical key (the DE accent key is the US '=' code 0xBB): the accent comes as the commit of the browser's composition */
+static void dead_key_types_no_character(void)
+{
+    focus_hwnd = WIN_EDIT;
+    CHECK(key_down(0xBBu, 0x0Du, 2u) == 0);
+    key_up(0xBBu, 0x0Du);
+    CHECK(ss_input_host_text(SS_TXT_COMMIT, 0xE9u, 1));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == WIN_EDIT && got[0].msg == WM_CHAR_ && got[0].wp == 0xE9u);
+}
+
 /* the state of a key follows it whichever window gets its messages: an IME key-down in a button, its key-up withheld in the text field that composes, leaves no key down behind */
 static void key_state_across_focus(void)
 {
@@ -403,6 +414,7 @@ int main(int argc, char **argv)
     composition_end_releases_ime_keys();
     ime_key_types_no_letter_without_a_composition();
     key_state_across_focus();
+    dead_key_types_no_character();
     typed_characters();
     ime_messages_default_processing();
     printf("ok ss_input IME composition routing\n");

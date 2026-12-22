@@ -1,7 +1,7 @@
 // KeyboardEvent.code -> the virtual-key code, scan code and extended flag the engine's ss_g3_key(kind, vk, scan, extended) takes (lift/runtime/ss_input.h; decision 0141).
 // `code` is the PHYSICAL key (MDN KeyboardEvent.code: "isn't altered by keyboard layout or the state of the modifier keys"), so the table is the US layout of S-us-layout (decision 0136): the
 // virtual key and the scan code are the physical key's. The character a key prints is `key` (keyTyped): the page sends it with the key-down, and the engine's TranslateMessage makes WM_CHAR from it;
-// a key that sends none gets the character of the US layout from the virtual key and the shift state (ss_input.c vk_to_char), except an IME key, which types no letter, digit or symbol (its text comes as text records);
+// a key that sends none gets the character of the US layout from the virtual key and the shift state (ss_input.c vk_to_char), except an IME key (a dead key too), which types no letter, digit or symbol (its text comes as text records);
 // Space, Enter, Escape and Backspace keep theirs (ss_input.c ss_input_translate).
 // Scan codes are set 1 make codes (the same table as scan_of_vk in ss_input.c, which fills the scan in when the page sends 0). Extended keys (lParam bit 24) are those of Learn WM_KEYDOWN:
 // "the right-hand ALT and CTRL keys ...; the INS, DEL, HOME, END, PAGE UP, PAGE DOWN, and arrow keys in the clusters to the left of the numeric keypad; and the divide (/) and ENTER keys in the numeric keypad".
@@ -191,6 +191,8 @@ export function keyTyped(e: KeyEventLike, down: boolean, ime: boolean): KeyTyped
  *    Enter, Space, Escape and the arrows that confirm or cancel a composition carry keyCode 229 too: while no composition is open they reach the focus window as keys, so its default button or its Enter action can run,
  *    and Space, Enter, Escape and Backspace keep their characters there.
  *    This is a deliberate trade-off: a key that confirms a composition the engine has not seen yet (the first key of a composition comes before compositionstart) is a key in the focus window.
+ *  - a dead key (key 'Dead', the accent key of a DE or FR layout) is an IME key too: the browser composes its accent (compositionstart, or insertText), so its action is left alone.
+ *    Its code is the physical key, whose US character the engine would otherwise type (ss_input.c vk_to_char), e.g. '=' for the DE accent key.
  *  - every other key is forwarded and its browser action suppressed (space and arrows scroll, Backspace, Ctrl+S, Ctrl+P, Ctrl+V, F1, ...), only while the desktop has the focus (the caller attaches this to the desktop element).
  *    Ctrl+V is one of them (Issue #1482): no paste event comes, the engine's GetClipboardData reads the clipboard through the Clipboard API (app/src/engine/clipboard.ts).
  */
@@ -200,6 +202,7 @@ export function keyPolicy(e: KeyEventLike, opts: { sendTab?: boolean } = {}): Ke
   if (e.code === 'KeyW' && (e.ctrlKey || e.metaKey)) return { forward: false, prevent: false, why: 'close-tab' };
   if (e.code === 'MetaLeft' || e.code === 'MetaRight') return { forward: false, prevent: false, why: 'meta' };
   if (!keyInfo(e.code)) return { forward: false, prevent: false, why: 'unknown-code' };
+  if (e.key === 'Dead') return { forward: true, prevent: false, why: 'dead-key', ime: true };
   if (ime) return { forward: true, prevent: false, why: 'ime', ime: true };
   return { forward: true, prevent: true, why: 'forward' };
 }
