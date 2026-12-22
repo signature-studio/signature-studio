@@ -302,6 +302,141 @@ it.skipIf(!hasJspi())(
 );
 
 it.skipIf(!hasJspi())(
+  'a read that fails is refused to the guest (0) and reported through the storage fault path (WEB-07), and the other files still read',
+  async () => {
+    const root: OpfsDirLike = {
+      getDirectoryHandle: async () => root,
+      getFileHandle: async (name) => ({
+        createSyncAccessHandle: async (): Promise<OpfsSyncHandle> => ({
+          getSize: () => 1,
+          read(buf) {
+            if (name === 'bad.wav') throw new DOMException('the file is gone', 'NotFoundError');
+            buf[0] = 7;
+            return 1;
+          },
+          write: () => 1,
+          truncate() {},
+          flush() {},
+          close() {},
+        }),
+      }),
+      removeEntry: async () => {},
+    };
+    const storageFault = vi.fn();
+    const files = new OpfsUserFiles(
+      opfsStreamStore(async () => root),
+      { exists: async () => false, move: async () => '' },
+      storageFault,
+    );
+    const rt = new WasmRuntime({
+      args: [],
+      env: {},
+      hostFiles: new HostFiles(() => null),
+      xmod: new XmodLoader(
+        '/',
+        [],
+        () => null,
+        () => null,
+      ),
+      stdout() {},
+      stderr() {},
+      log() {},
+      onExit() {},
+      onRuntimeInitialized() {},
+      onIdle() {},
+      onThreadFailed() {},
+      memoryOptions: { initial: 2, maximum: 4, shared: true },
+      userFiles: files,
+      storageFault,
+      fileDlg() {},
+    });
+    const { memory, instance } = await rt.instantiate(opfsModule());
+    const ex = instance.exports as Record<string, (...args: never[]) => number>;
+    const io = wrapPromising(
+      ex.ss_js_opfs_io as (op: number, id: number, at: bigint, ptr: number, n: number) => number,
+    );
+    const bad = files.register({
+      guestPath: 'C:\\Users\\user\\bad.wav',
+      path: 'Users/user/bad.wav',
+      size: 1,
+      modified: 1,
+    });
+    const good = files.register({
+      guestPath: 'C:\\Users\\user\\good.wav',
+      path: 'Users/user/good.wav',
+      size: 1,
+      modified: 1,
+    });
+    const heap = new Uint8Array(memory.buffer);
+    expect(await io(0, bad, 0n, 4096, 1)).toBe(0);
+    expect(storageFault).toHaveBeenCalledOnce();
+    expect(storageFault).toHaveBeenCalledWith(expect.stringContaining('OPFS file I/O failed'));
+    heap[4096] = 0;
+    expect(await io(0, good, 0n, 4096, 1)).toBe(1);
+    expect(heap[4096]).toBe(7);
+    expect(storageFault).toHaveBeenCalledOnce();
+  },
+);
+
+it.skipIf(!hasJspi())(
+  'a read whose file is still not open after three opens is refused (0) and reported through the storage fault path (WEB-07)',
+  async () => {
+    const root: OpfsDirLike = {
+      getDirectoryHandle: async () => root,
+      getFileHandle: async () => {
+        throw new DOMException('the file is gone', 'NotFoundError');
+      },
+      removeEntry: async () => {},
+    };
+    const storageFault = vi.fn();
+    const files = new OpfsUserFiles(
+      opfsStreamStore(async () => root),
+      { exists: async () => false, move: async () => '' },
+      storageFault,
+    );
+    const rt = new WasmRuntime({
+      args: [],
+      env: {},
+      hostFiles: new HostFiles(() => null),
+      xmod: new XmodLoader(
+        '/',
+        [],
+        () => null,
+        () => null,
+      ),
+      stdout() {},
+      stderr() {},
+      log() {},
+      onExit() {},
+      onRuntimeInitialized() {},
+      onIdle() {},
+      onThreadFailed() {},
+      memoryOptions: { initial: 2, maximum: 4, shared: true },
+      userFiles: files,
+      storageFault,
+      fileDlg() {},
+    });
+    const { instance } = await rt.instantiate(opfsModule());
+    const ex = instance.exports as Record<string, (...args: never[]) => number>;
+    const io = wrapPromising(
+      ex.ss_js_opfs_io as (op: number, id: number, at: bigint, ptr: number, n: number) => number,
+    );
+    const id = files.register({
+      guestPath: 'C:\\Users\\user\\gone.wav',
+      path: 'Users/user/gone.wav',
+      size: 1,
+      modified: 1,
+    });
+    // each open reports success but leaves no handle open, so the read tries the open three times and then refuses
+    const open = vi.spyOn(files.pool, 'open').mockResolvedValue(undefined);
+    expect(await io(0, id, 0n, 4096, 1)).toBe(0);
+    expect(open).toHaveBeenCalledTimes(3);
+    expect(storageFault).toHaveBeenCalledOnce();
+    expect(storageFault).toHaveBeenCalledWith(expect.stringContaining('is not open'));
+  },
+);
+
+it.skipIf(!hasJspi())(
   'serves real pthread wasm imports while the engine awaits the thread, with the same results and storage faults',
   async () => {
     const src = 'C:\\Users\\user\\test.flp';
