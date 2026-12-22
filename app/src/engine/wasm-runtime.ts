@@ -29,7 +29,7 @@ import { isValidGuestPath, type FileDlgAnswer } from './filedlg.ts';
 import { LongMidiMessage, shortMidiBytes } from './midi-ports.ts';
 import { guestPathToOpfsParts } from './reg-journal.ts';
 import { userFileFailure, type UserFileImports, type UserFileRequest } from './guest-user-files.ts';
-import { OpfsCommitError, OpfsDroppedOpenError, type OpfsUserFiles } from './opfs-stream.ts';
+import { OpfsDroppedOpenError, type OpfsUserFiles } from './opfs-stream.ts';
 import type { PthreadAudioSab, PthreadWorkerInit } from './pthread-worker.ts';
 import { releaseThreadJoin } from './thread-done.ts';
 import { installXmod, type XmodLoader, type XmodModuleMessage, type XmodReleasedMessage } from './xmod.ts';
@@ -1202,8 +1202,8 @@ export class WasmRuntime {
       ss_js_opfs_io: (op: number, id: number, offset: bigint, ptr: number, len: number): number | Promise<number> => {
         const files = this.opts.userFiles;
         if (!files) return 0;
-        // a commit that failed is reported whatever call caused it: a read that opens a file may close another one (the pool's cap) and lose its bytes
-        const failed = (e: unknown): 0 => this.opfsFailure(e, (op !== 0 && op !== 7) || e instanceof OpfsCommitError);
+        // every failure is reported to the page through the storage fault path (WEB-07), whatever call caused it: a read that fails is refused to the guest, and a read that opens a file may close another one (the pool's cap) and lose its bytes
+        const failed = (e: unknown): 0 => this.opfsFailure(e, true);
         try {
           if (op === 5)
             return files
