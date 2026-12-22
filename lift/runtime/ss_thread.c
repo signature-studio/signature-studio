@@ -1652,6 +1652,20 @@ void ss_progress_slice(void)
     if (schedule_ex(1)) pst.switches++;
 }
 
+/* The minimum interval between two scheduler points of a loop (ss_loop_slice, ss_spin_slice) outside a callback: a point that is not yet due is skipped. */
+static int loop_point_too_soon(void)
+{
+    if (ss_audio_now_ms && (boot_idle_seen || (ss_audio_paced && ss_audio_paced()))) {
+        double now_ms = ss_audio_now_ms();
+        double min_dt = (ui_turn_active || (cur != 0 && prio_of(cur) > 0)) ? 0.35 : 0.8;
+        if (now_ms >= 0.0 && now_ms - last_sched_ms < min_dt) {
+            boot_sched_mindt_skips++;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* #1352: the scheduler point of a back edge of the lifted code (ss_loop_tick, ss_dispatch.h). The same rule as ss_progress_slice, but no virtual time moves: a loop that makes no indirect call
  * advances nothing (the clock moves with the progress of the indirect calls), so only the threads whose time has come are woken. Inside a callback no switch happens on native; in browser mode,
  * audio refill, periodic host polling, and safe depth == 2 higher-priority audio preemption run here. */
@@ -1670,14 +1684,7 @@ void ss_loop_slice(void)
         (void)try_deep_callback_step(t, depth, 0);
         return;
     }
-    if (ss_audio_now_ms && (boot_idle_seen || (ss_audio_paced && ss_audio_paced()))) {
-        double now_ms = ss_audio_now_ms();
-        double min_dt = (ui_turn_active || (cur != 0 && prio_of(cur) > 0)) ? 0.35 : 0.8;
-        if (now_ms >= 0.0 && now_ms - last_sched_ms < min_dt) {
-            boot_sched_mindt_skips++;
-            return;
-        }
-    }
+    if (loop_point_too_soon()) return;
     t->state = T_READY;
     schedule_ex(1);
 }
@@ -1696,29 +1703,34 @@ void ss_thread_defer_slice(void)
 
 /* #1393: the back edge of a spin-wait (ss_spin_tick, ss_dispatch.h). The thread waits for the holder of the lock it spins on, and only a ready thread can release it: the holder may
  * be preempted inside the lock, and inside a callback (depth above SS_PREEMPT_MAX_DEPTH) ss_loop_slice never gives the processor. So a spin that has run inside a callback for
- * SS_SPIN_DEEP_BACKEDGES back edges gives the processor to any ready thread (schedule(), as Sleep(0) does). A shorter spin is not interrupted there, and outside a callback every spin
- * gives it at each slice, as ss_loop_slice does. A spin inside a window procedure keeps the callback state of its own thread (save_ctx, load_ctx), as a wait or a Sleep there does. */
-static int spin_deep_armed;
+ * SS_SPIN_DEEP_BACKEDGES back edges gives the processor to any ready thread (schedule(), as Sleep(0) does). Until then, inside a callback, each slice polls the audio device and the host
+ * as ss_loop_slice does, so a long spin does not starve the audio. Outside a callback the spin gives the processor at each scheduler point of ss_loop_slice (the same minimum interval).
+ * A spin inside a window procedure keeps the callback state of its own thread (save_ctx, load_ctx), as a wait or a Sleep there does. */
+static unsigned spin_deep_left;
 
 void ss_spin_slice(void)
 {
     thr *t;
-    int deep;
+    unsigned depth;
 
     if (ss_is_os_worker) return;
-    deep = ss_callback_depth() > SS_PREEMPT_MAX_DEPTH;
+    depth = ss_callback_depth();
     ss_loop_limit = ss_loop_count + SS_LOOP_SLICE_BACKEDGES;
     if (!preempt_armed || nthr < 2) return;
     t = &T[cur];
     if (t->state != T_RUNNING) return;
-    if (deep && !spin_deep_armed) {
-        spin_deep_armed = 1;
-        ss_loop_limit = ss_loop_count + SS_SPIN_DEEP_BACKEDGES;
-        return;
+    if (depth > SS_PREEMPT_MAX_DEPTH) {
+        if (spin_deep_left == 0) spin_deep_left = SS_SPIN_DEEP_BACKEDGES;
+        if (spin_deep_left > SS_LOOP_SLICE_BACKEDGES) {
+            spin_deep_left -= SS_LOOP_SLICE_BACKEDGES;
+            (void)try_deep_callback_step(t, depth, 0);
+            return;
+        }
     }
-    spin_deep_armed = 0;
+    spin_deep_left = 0;
+    if (depth <= SS_PREEMPT_MAX_DEPTH && loop_point_too_soon()) return;
     pst.spins++;
-    if (deep) pst.spins_deep++;
+    if (depth > SS_PREEMPT_MAX_DEPTH) pst.spins_deep++;
     t->state = T_READY;
     if (schedule()) pst.switches++;
 }
