@@ -753,8 +753,11 @@ static int32_t prio_of(unsigned i)
          * this turn to process the startup message before CloseSplash. Once drawing, an overlay (unlike
          * a DwmFlush timer) uses the below-normal quantum until the first idle, so repeated redraws
          * do not get a full round-robin share alongside the ready main thread. Without a wall clock the
-         * anti-starvation turn of schedule_ex does not run, so the overlay keeps the boost there. */
-        if (boot_idle_seen ? T[i].is_dwm : (!boot_wall_clock || !T[i].is_dwm || T[i].is_dwm_timer)) return 0;
+         * anti-starvation turn of schedule_ex does not run, so the overlay keeps the boost there. The demotion protects the first thread
+         * while it can run: while the first thread waits for the splash (CloseSplash), the splash is an equal of the ready threads
+         * (issue #2880), because pick_other() would never choose a below-normal thread while a normal one is ready. */
+        if (boot_idle_seen ? T[i].is_dwm :
+            (!boot_wall_clock || !T[i].is_dwm || T[i].is_dwm_timer || (T[0].state != T_READY && T[0].state != T_RUNNING))) return 0;
     }
     return T[i].ps.prio;
 }
@@ -1269,20 +1272,27 @@ static int schedule_ex(int slice)
             if (uo >= 0) o = uo;
         }
         /* Windows BalanceSetManager anti-starvation floor: rotate a 2 ms quantum every 50 ms across
-         * threads that prio_of() leaves below normal, including overlays that have started drawing during boot. */
-        if (o >= 0 && (!(slice && prio_of((unsigned)o) < prio_of(cur)) ||
-                       (slice && now_ms >= 0.0 && prio_of(cur) == 0 && prio_of((unsigned)o) < 0 &&
-                        now_ms - low_prio_last_ms >= 50.0))) {
-            if (slice && now_ms >= 0.0 && prio_of(cur) == 0 && prio_of((unsigned)o) < 0) {
-                int lo = pick_other_low_rr();
-                if (lo >= 0) {
-                    o = lo;
-                    low_prio_rr = (unsigned)lo;
-                }
+         * threads that prio_of() leaves below normal, including overlays that have started drawing during boot.
+         * Before the first idle, a normal best candidate also makes the floor due: normal threads that never block
+         * must not starve a below-normal thread that is still needed (issue #2880). A candidate of higher priority
+         * is never passed over. */
+        if (slice && now_ms >= 0.0 && prio_of(cur) == 0 && o >= 0 && now_ms - low_prio_last_ms >= 50.0 &&
+            (prio_of((unsigned)o) < 0 || (!boot_idle_seen && prio_of((unsigned)o) == 0))) {
+            int lo = pick_other_low_rr();
+
+            if (lo >= 0) {
+                o = lo;
+                low_prio_rr = (unsigned)lo;
                 low_prio_last_ms = now_ms;
                 low_prio_until_ms = now_ms + 2.0;
                 if (!boot_idle_seen) boot_sched_lowprio_turns++;
+                ablk_running = 0;
+                ablk_last_ms = now_ms;
+                switch_to((unsigned)o);
+                return 1;
             }
+        }
+        if (o >= 0 && !(slice && prio_of((unsigned)o) < prio_of(cur))) {
             ablk_running = (o != 0 && !T[(unsigned)o].is_dwm && prio_of((unsigned)o) > 0);
             ablk_last_ms = now_ms;
             switch_to((unsigned)o);
