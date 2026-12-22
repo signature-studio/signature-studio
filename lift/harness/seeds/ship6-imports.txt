@@ -500,3 +500,72 @@ version.dll VerQueryValueA ss_imp_VerQueryValueA
 winmm.dll timeKillEvent ss_imp_timeKillEvent
 winmm.dll timeSetEvent ss_imp_timeSetEvent
 wtsapi32.dll WTSUnRegisterSessionNotification ss_imp_WTSUnRegisterSessionNotification
+# Issue #2894 (Vital.vst3, IMP-01): the memory and string functions of vcruntime140.dll and api-ms-win-crt-string-l1-1-0.dll (runtime/ss_env.c, next to ss_imp_memset). Appended LAST (decision 0015: append only).
+vcruntime140.dll memcpy ss_imp_memcpy
+vcruntime140.dll memmove ss_imp_memmove
+vcruntime140.dll memcmp ss_imp_memcmp
+vcruntime140.dll memchr ss_imp_memchr
+vcruntime140.dll strchr ss_imp_strchr
+api-ms-win-crt-string-l1-1-0.dll strcmp ss_imp_strcmp
+api-ms-win-crt-string-l1-1-0.dll strncmp ss_imp_strncmp
+api-ms-win-crt-string-l1-1-0.dll strlen ss_imp_strlen
+# Issue #2894 (Vital.vst3, IMP-01): the C library's math functions of api-ms-win-crt-math-l1-1-0.dll and dbghelp!MiniDumpWriteDump (runtime/ss_env.c). Appended (decision 0015).
+api-ms-win-crt-math-l1-1-0.dll sin ss_imp_sin
+api-ms-win-crt-math-l1-1-0.dll cos ss_imp_cos
+api-ms-win-crt-math-l1-1-0.dll tan ss_imp_tan
+api-ms-win-crt-math-l1-1-0.dll acos ss_imp_acos
+api-ms-win-crt-math-l1-1-0.dll exp ss_imp_exp
+api-ms-win-crt-math-l1-1-0.dll log ss_imp_log
+api-ms-win-crt-math-l1-1-0.dll round ss_imp_round
+api-ms-win-crt-math-l1-1-0.dll atan2 ss_imp_atan2
+api-ms-win-crt-math-l1-1-0.dll pow ss_imp_pow
+api-ms-win-crt-math-l1-1-0.dll fmod ss_imp_fmod
+api-ms-win-crt-math-l1-1-0.dll _copysign ss_imp__copysign
+api-ms-win-crt-math-l1-1-0.dll sinf ss_imp_sinf
+api-ms-win-crt-math-l1-1-0.dll cosf ss_imp_cosf
+api-ms-win-crt-math-l1-1-0.dll tanf ss_imp_tanf
+api-ms-win-crt-math-l1-1-0.dll asinf ss_imp_asinf
+api-ms-win-crt-math-l1-1-0.dll atanf ss_imp_atanf
+api-ms-win-crt-math-l1-1-0.dll expf ss_imp_expf
+api-ms-win-crt-math-l1-1-0.dll logf ss_imp_logf
+api-ms-win-crt-math-l1-1-0.dll log10f ss_imp_log10f
+api-ms-win-crt-math-l1-1-0.dll log2f ss_imp_log2f
+api-ms-win-crt-math-l1-1-0.dll roundf ss_imp_roundf
+api-ms-win-crt-math-l1-1-0.dll atan2f ss_imp_atan2f
+api-ms-win-crt-math-l1-1-0.dll powf ss_imp_powf
+api-ms-win-crt-math-l1-1-0.dll fmaxf ss_imp_fmaxf
+api-ms-win-crt-math-l1-1-0.dll fminf ss_imp_fminf
+api-ms-win-crt-math-l1-1-0.dll copysignf ss_imp_copysignf
+api-ms-win-crt-math-l1-1-0.dll frexp ss_imp_frexp
+api-ms-win-crt-math-l1-1-0.dll ldexp ss_imp_ldexp
+api-ms-win-crt-math-l1-1-0.dll _finite ss_imp__finite
+dbghelp.dll MiniDumpWriteDump ss_imp_MiniDumpWriteDump
+# Issue #2894 (Vital.vst3, IMP-01): the C++ runtime's throw helpers and pure virtual call stop the run by name (runtime/ss_env.c, C++ unwinding is not modelled). Appended (decision 0015).
+vcruntime140.dll _purecall ss_imp__purecall
+vcruntime140.dll _CxxThrowException ss_imp__CxxThrowException
+vcruntime140.dll __std_terminate ss_imp___std_terminate
+msvcp140.dll ?_Xbad_alloc@std@@YAXXZ ss_imp_std_Xbad_alloc
+msvcp140.dll ?_Xbad_function_call@std@@YAXXZ ss_imp_std_Xbad_function_call
+msvcp140.dll ?_Xlength_error@std@@YAXPEBD@Z ss_imp_std_Xlength_error
+msvcp140.dll ?_Xout_of_range@std@@YAXPEBD@Z ss_imp_std_Xout_of_range
+msvcp140.dll ?_Throw_Cpp_error@std@@YAXH@Z ss_imp_std_Throw_Cpp_error
+# Issue #2894 (Vital.vst3, IMP-01): the STL's clock reads, its yield and std::uncaught_exceptions (runtime/ss_sys.c, ss_proc.c, ss_env.c). Appended (decision 0015).
+msvcp140.dll _Query_perf_counter ss_imp__Query_perf_counter
+msvcp140.dll _Query_perf_frequency ss_imp__Query_perf_frequency
+msvcp140.dll _Thrd_yield ss_imp__Thrd_yield
+msvcp140.dll ?uncaught_exceptions@std@@YAHXZ ss_imp_std_uncaught_exceptions
+# Issue #2894 (Vital.vst3, IMP-01): the EH4 frame handler of vcruntime140_1.dll stops the run by name (runtime/ss_env.c, C++ unwinding is not modelled). Appended (decision 0015).
+vcruntime140_1.dll __CxxFrameHandler4 ss_imp___CxxFrameHandler4
+# Issue #2894 (Vital.vst3, IMP-01): the classification functions of api-ms-win-crt-math-l1-1-0.dll (_FPCLASS_* and the sign bit; runtime/ss_env.c). Appended (decision 0015).
+api-ms-win-crt-math-l1-1-0.dll _dclass ss_imp__dclass
+api-ms-win-crt-math-l1-1-0.dll _fdclass ss_imp__fdclass
+api-ms-win-crt-math-l1-1-0.dll _dsign ss_imp__dsign
+api-ms-win-crt-math-l1-1-0.dll _fdsign ss_imp__fdsign
+# Issue #2894 (Vital.vst3): MSVC STL x64 in-place synchronization objects (runtime/ss_sys.c).
+msvcp140.dll _Mtx_lock ss_imp__Mtx_lock
+msvcp140.dll _Mtx_unlock ss_imp__Mtx_unlock
+msvcp140.dll _Cnd_wait ss_imp__Cnd_wait
+msvcp140.dll _Cnd_broadcast ss_imp__Cnd_broadcast
+# Issue #2894 (Vital.vst3): WinINet HTTP cursor and unsupported FTP handles (runtime/ss_act1_net.c).
+wininet.dll InternetSetFilePointer ss_imp_InternetSetFilePointer
+wininet.dll FtpOpenFileW ss_imp_FtpOpenFileW

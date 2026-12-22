@@ -21,6 +21,7 @@
 #define SS_W32_ERR_ACCESS_DENIED       5u
 #define SS_W32_ERR_INVALID_HANDLE      6u
 #define SS_W32_ERR_NO_MORE_FILES       18u
+#define SS_W32_ERR_NOT_IMPLEMENTED     120u
 #define SS_W32_ERR_SHARING_VIOLATION   32u
 #define SS_W32_ERR_HANDLE_EOF          38u
 #define SS_W32_ERR_FILE_EXISTS         80u
@@ -129,6 +130,61 @@ void ss_imp_ExpandEnvironmentStringsW(void);
 void ss_imp_GetCommandLineW(void);
 /* api-ms-win-crt-string!memset (Issue #1501): void *memset(void *dest, int c, size_t count). */
 void ss_imp_memset(void);
+void ss_imp_memcpy(void);
+void ss_imp_memmove(void);
+void ss_imp_memcmp(void);
+void ss_imp_memchr(void);
+void ss_imp_strchr(void);
+void ss_imp_strcmp(void);
+void ss_imp_strncmp(void);
+void ss_imp_strlen(void);
+/* api-ms-win-crt-math (Issue #2894): the C library's functions; see runtime/ss_env.c. */
+void ss_imp_sin(void);
+void ss_imp_cos(void);
+void ss_imp_tan(void);
+void ss_imp_acos(void);
+void ss_imp_exp(void);
+void ss_imp_log(void);
+void ss_imp_round(void);
+void ss_imp_atan2(void);
+void ss_imp_pow(void);
+void ss_imp_fmod(void);
+void ss_imp__copysign(void);
+void ss_imp_sinf(void);
+void ss_imp_cosf(void);
+void ss_imp_tanf(void);
+void ss_imp_asinf(void);
+void ss_imp_atanf(void);
+void ss_imp_expf(void);
+void ss_imp_logf(void);
+void ss_imp_log10f(void);
+void ss_imp_log2f(void);
+void ss_imp_roundf(void);
+void ss_imp_atan2f(void);
+void ss_imp_powf(void);
+void ss_imp_fmaxf(void);
+void ss_imp_fminf(void);
+void ss_imp_copysignf(void);
+void ss_imp_frexp(void);
+void ss_imp_ldexp(void);
+void ss_imp__finite(void);
+void ss_imp__dclass(void);
+void ss_imp__fdclass(void);
+void ss_imp__dsign(void);
+void ss_imp__fdsign(void);
+/* dbghelp!MiniDumpWriteDump (Issue #2894): fails with ERROR_CALL_NOT_IMPLEMENTED; see runtime/ss_env.c. */
+void ss_imp_MiniDumpWriteDump(void);
+/* C++ runtime (Issue #2894): a throw or a pure virtual call stops the run by name; see runtime/ss_env.c. */
+void ss_imp__purecall(void);
+void ss_imp__CxxThrowException(void);
+void ss_imp___CxxFrameHandler4(void);
+void ss_imp_std_Xbad_alloc(void);
+void ss_imp_std_Xbad_function_call(void);
+void ss_imp_std_Xlength_error(void);
+void ss_imp_std_Xout_of_range(void);
+void ss_imp_std_Throw_Cpp_error(void);
+void ss_imp___std_terminate(void);
+void ss_imp_std_uncaught_exceptions(void);
 /* kernel32!GetStartupInfoW: void GetStartupInfoW(LPSTARTUPINFOW lpStartupInfo). */
 void ss_imp_GetStartupInfoW(void);
 /* kernel32!GetCommandLineA: LPSTR GetCommandLineA(void). The ASCII text of GetCommandLineW (decision 0078). */

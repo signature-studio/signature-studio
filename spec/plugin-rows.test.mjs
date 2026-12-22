@@ -316,13 +316,18 @@ try {
     b.write('MZ', 0, 'latin1');
     b.writeUInt32LE(0x80, 0x3c);
     b.write('PE\0\0', 0x80, 'latin1');
+    b.writeUInt16LE(0xf0, 0x80 + 20);
     b.writeUInt16LE(0x20b, 0x98);
     b.writeUInt32LE(0x10000 * (i + 1), 0x98 + 56);
     return b;
   };
   const ABSENT = 'Plugins\\Absent_x64.dll';
+  const vitalGuest = 'Vital.vst3';
+  const vitalPe = pe(FFMPEG.length);
+  const vitalSizeOfImage = 0x10000 * (FFMPEG.length + 1);
+  const vitalSha = createHash('sha256').update(vitalPe).digest('hex');
   // 一時の木で script を走らせる。omit の DLL は木に置かない
-  const sizeRun = (omit) => {
+  const sizeRun = (omit, { wrongHash = false, image = vitalSizeOfImage } = {}) => {
     const dir = fs.mkdtempSync(path.join(tmp, 'sz-'));
     fs.mkdirSync(path.join(dir, 'tools/plugin-layout'), { recursive: true });
     fs.copyFileSync(path.join(ROOT, 'tools/plugin-layout/image-sizes.mjs'), path.join(dir, 'tools/plugin-layout/image-sizes.mjs'));
@@ -330,6 +335,13 @@ try {
     fs.writeFileSync(path.join(dir, 'inputs/plugin-classes.tsv'), `パス\t大きさ\tSHA-256\n${ABSENT}\t100\t${'0'.repeat(64)}\n`);
     const installer = FFMPEG.map((g, i) => `${g}\t${0x200 + i}\t${createHash('sha256').update(pe(i)).digest('hex')}\tdll\t\n`);
     fs.writeFileSync(path.join(dir, 'inputs/installer-files.tsv'), `# 注釈\nguest\tbytes\tsha256\tkind\timports\n${installer.join('')}Shared\\ffmpeg\\readme.txt\t\t\tother\t\n`);
+    const inventory = readRepo('inputs/external-plugins.tsv').split('\n')[0];
+    fs.writeFileSync(path.join(dir, 'inputs/external-plugins.tsv'), `${inventory}\nVital\tVitalInstaller.exe\tVST3\t${vitalGuest}\t${vitalPe.length}\t${image}\t\t-\t-\t${wrongHash ? '0'.repeat(64) : vitalSha}\n`);
+    if (omit !== vitalGuest) {
+      const f = path.join(dir, 'lift/out-app/external-vst3/vital', vitalGuest);
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, vitalPe);
+    }
     FFMPEG.forEach((g, i) => {
       if (g === omit) return;
       const f = path.join(dir, 'lift/out-app/host', ...g.split('\\'));
@@ -344,15 +356,29 @@ try {
     return [c[3], Number(c[2])];
   });
   const full = sizeRun(null);
-  ok('image-sizes: 8 本が木に在れば、終了コード 0 で、8 行(installer のパス・SizeOfImage)が installer の順に出る。木に無い plugin-classes の行は left out のまま',
+  ok('image-sizes: FFmpeg 8 行は installer の順で、その後に Vital の実測行が出る。木に無い plugin-classes の行は left out のまま',
     [full.status, outRows(full.out), full.err.includes(`left out (no DLL of the tree): ${ABSENT}`)],
-    [0, FFMPEG.map((g, i) => [g, 0x10000 * (i + 1)]), true]);
+    [0, [...FFMPEG.map((g, i) => [g, 0x10000 * (i + 1)]), [vitalGuest, vitalSizeOfImage]], true]);
   const miss = sizeRun(ILVIDEO);
   ok('image-sizes: 8 本のうち ILVideo_x64.dll が木に無ければ、終了コード 1 で、標準出力は空。名前は標準エラーに出る',
     [miss.status, miss.out, miss.err.includes(`required DLL is not in the tree: ${ILVIDEO}`)], [1, '', true]);
+  for (const [run, reason] of [
+    [sizeRun(vitalGuest), 'extract the locked external installers first'],
+    [sizeRun(null, { wrongHash: true }), 'does not match the inventory size and SHA-256'],
+    [sizeRun(null, { image: '-'}), `PE SizeOfImage ${vitalSizeOfImage}; inventory -`],
+  ]) {
+    ok(`image-sizes: Vital の行を生成できない場合は空の標準出力と診断を返す (${reason})`,
+      [run.status, run.out, run.err.includes(reason)], [1, '', true]);
+  }
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
+
+// Issue #2894 (Vital.vst3): the SizeOfImage measured from the extracted PE (docs/vital-import-audit-2894.md) is in both inventory tables, and they agree on the SHA-256, the size and the SizeOfImage.
+const vitalInventory = fs.readFileSync(path.join(ROOT, 'inputs/external-plugins.tsv'), 'utf8').split(/\r?\n/).map((l) => l.split('\t')).find((c) => c[0] === 'Vital');
+const vitalImageRows = fs.readFileSync(path.join(ROOT, 'inputs/plugin-image-sizes.tsv'), 'utf8').split(/\r?\n/).map((l) => l.split('\t')).filter((c) => c[3] === 'Vital.vst3');
+ok('Vital: inputs/external-plugins.tsv の SizeOfImage は実測の 18329600', vitalInventory[5], '18329600');
+ok('Vital: inputs/plugin-image-sizes.tsv は 1 行で、SHA-256・大きさ・SizeOfImage が外部の表と一致', vitalImageRows.map((c) => [c[0], c[1], c[2]]), [[vitalInventory[9], vitalInventory[4], vitalInventory[5]]]);
 
 // Issue #2244 (PIN-03): inputs/plugin-bases.tsv is the append-only base table of the plugin images. Its rows are in base order, 64 KiB aligned, not
 // overlapping, below GLOBAL_BASE (0x48000000), and each size is the SizeOfImage of its DLL (inputs/plugin-image-sizes.tsv, by SHA-256) aligned up.

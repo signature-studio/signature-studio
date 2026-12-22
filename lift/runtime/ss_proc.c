@@ -259,6 +259,12 @@ void ss_imp_SwitchToThread(void)
     R[0] = 0;
 }
 
+/* msvcp140!_Thrd_yield (Issue #2894): void f(void), the yield of std::this_thread::yield. It gives up the time that SwitchToThread gives, and no result is returned. */
+void ss_imp__Thrd_yield(void)
+{
+    ss_imp_SwitchToThread();
+}
+
 /* MSDN OutputDebugStringW: "If the application does not have a debugger and the system debugger is not
  * active, OutputDebugString does nothing." The run has no debugger. The string (optional, may be NULL) is
  * not read. */
