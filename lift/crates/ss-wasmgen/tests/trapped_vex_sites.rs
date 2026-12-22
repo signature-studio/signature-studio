@@ -132,3 +132,17 @@ fn a_phase1_form_is_lowered_and_recorded_nowhere() {
     let s = sites(&[0xc5, 0xf0, 0x58, 0xc2, 0xc3]);
     assert!(s.is_empty(), "a Phase 1 form is recorded: {s:?}");
 }
+
+#[test]
+fn a_phase2a_form_is_lowered_and_recorded_nowhere() {
+    // vmovntps [rdx],ymm0 (VEX.256), then vpslld xmm0,xmm1,3 (VEX.128 with an immediate): the two forms of #2847
+    let s = sites(&[0xc5, 0xfc, 0x2b, 0x02, 0xc5, 0xf9, 0x72, 0xf1, 0x03, 0xc3]);
+    assert!(s.is_empty(), "a Phase 2a form is recorded: {s:?}");
+}
+
+#[test]
+fn a_vpslld_outside_phase2a_is_recorded_by_va_and_form() {
+    // vpslld ymm0,ymm1,3 (VEX.256 with an immediate: the YMM form is not in Phase 2a)
+    let s = sites(&[0xc5, 0xfd, 0x72, 0xf1, 0x03, 0xc3]);
+    assert_eq!(s.get(&0x401000).map(String::as_str), Some("VEX vpslld 256"));
+}

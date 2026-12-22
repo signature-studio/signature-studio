@@ -4681,7 +4681,7 @@ impl<'a> L<'a> {
         Ok(())
     }
 
-    /// The Phase 1 VEX forms (`flags::is_vex_phase1`). A YMM register is `xmm_loc` (bits 127:0, a v128 local as for SSE) and YH (bits 255:128, in the register
+    /// The VEX forms of `flags::is_vex_phase1`: the Phase 1 forms and the two Phase 2a forms of #2847 (`vmovntps` to memory, `vpslld` by an immediate). A YMM register is `xmm_loc` (bits 127:0, a v128 local as for SSE) and YH (bits 255:128, in the register
     /// block ss_ctx, read and written in place: the C path reads the same bytes, so no exchange is needed at a call or a return). A VEX.128 write zeroes
     /// bits 255:128 of its register, a VEX.256 write sets both halves. The low half is written before the high half, which reads only high halves, so a
     /// destination that is also a source reads its old value.
@@ -4699,7 +4699,8 @@ impl<'a> L<'a> {
         let is_vec =
             |k: u32| i.op_kind(k) == OpKind::Register && (i.op_register(k).is_xmm() || i.op_register(k).is_ymm());
         match m {
-            M::Vmovaps | M::Vmovups | M::Vmovapd | M::Vmovupd | M::Vmovdqa | M::Vmovdqu => {
+            // vmovntps is a plain store here, as vmovaps is: the #GP of a misaligned memory operand (ss_vex.h `ss_vcheck`) is not modelled, as in SSE movntps
+            M::Vmovaps | M::Vmovups | M::Vmovapd | M::Vmovupd | M::Vmovntps | M::Vmovdqa | M::Vmovdqu => {
                 if i.op_count() != 2 {
                     return Err("vex move operands".into());
                 }
@@ -4867,6 +4868,27 @@ impl<'a> L<'a> {
                     self.vex_set(d, 0);
                 }
                 self.vex_zero_hi(d);
+            }
+            M::Vpslld => {
+                // the count is the immediate (`is_vex_phase1` admits no other count): above 31 the lanes are zero, as the SSE form
+                if i.op_count() != 3 || !is_vec(0) || !is_vec(1) || i.op_kind(2) != OpKind::Immediate8 {
+                    return Err("vex shift operands".into());
+                }
+                let d = i.op_register(0).number();
+                let n = i.immediate8() as i32;
+                for h in 0..halves {
+                    if n >= 32 {
+                        self.c.v128_const([0; 16]);
+                    } else {
+                        self.vex_push(i, 1, h)?;
+                        self.c.i32_const(n);
+                        self.c.simd(0xab);
+                    }
+                    self.vex_set(d, h);
+                }
+                if !wide {
+                    self.vex_zero_hi(d);
+                }
             }
             _ => return Err(format!("vex form {m:?}")),
         }

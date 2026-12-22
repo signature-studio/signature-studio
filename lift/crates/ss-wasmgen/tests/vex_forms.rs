@@ -1,8 +1,9 @@
-//! Differential test of the Phase 1 VEX forms (`flags::is_vex_phase1`): VEX.128 and VEX.256 moves, packed and scalar arithmetic, bit logic and `vzeroupper`. One tiny function per
-//! instruction (`vmovups ymm0,[rcx]; vmovups ymm1,[rcx+32]; <insn>; vmovups [rdx],ymm0; vmovups [rdx+32],ymm1; ret`) is lowered, run under node on random and special inputs,
-//! and compared with the reference (Rust's IEEE operators and bitwise operators). The upper halves are checked as well: a VEX.128 write zeroes bits 255:128. Skipped (and
-//! passing) when node is missing. The last case checks that a form outside Phase 1 (VFMADD231PS) is still lowered to a trap. The YMM upper halves live in the register
-//! block (hybrid_x), so every case is compiled for the hybrid build; a case also checks that the upper halves survive a call, in both directions.
+//! Differential test of the Phase 1 VEX forms (`flags::is_vex_phase1`): VEX.128 and VEX.256 moves, packed and scalar arithmetic, bit logic and `vzeroupper`, and the Phase 2
+//! forms (`vmovntps` to memory from a YMM register, `vpslld` by an immediate on an XMM register). One tiny function per instruction (`vmovups ymm0,[rcx]; vmovups ymm1,[rcx+32]; <insn>; vmovups [rdx],ymm0;
+//! vmovups [rdx+32],ymm1; ret`) is lowered, run under node on random and special inputs, and compared with the reference (Rust's IEEE operators, bitwise operators and shifts).
+//! The upper halves are checked as well: a VEX.128 write zeroes bits 255:128. Skipped (and passing) when node is missing. The last cases check that the forms outside Phase 1
+//! (VFMADD231PS, and the EVEX and XOP forms) are still lowered to a trap. The YMM upper halves live in the register block (hybrid_x), so every case is compiled for the hybrid
+//! build; a case also checks that the upper halves survive a call, in both directions.
 
 use ss_wasmgen::{compile, Config};
 use std::collections::HashMap;
@@ -376,7 +377,37 @@ fn cases() -> Vec<Case> {
         cmp: Cmp::Bits,
         want: Box::new(|a, b| (x128(&a[..16]), x128(&b[..16]))),
     });
+    // vpslld by an immediate: the destination is vvvv (xmm0), the source is ModRM.rm (xmm1), the opcode extension /6 is in the reg field
+    let mut shift3x = vex(1, 1, 0, 0x72, 0, &[rr(6, 1)]);
+    shift3x.push(3);
+    v.push(mv(
+        "vpslld xmm0,xmm1,3 (immediate, zeroes ymm0 high half)",
+        shift3x,
+        Box::new(|_a, b| (x128(&shl32(&b[..16], 3)), *b)),
+    ));
+    let mut shift40x = vex(1, 1, 0, 0x72, 0, &[rr(6, 1)]);
+    shift40x.push(40);
+    v.push(mv(
+        "vpslld xmm0,xmm1,40 (immediate, zero)",
+        shift40x,
+        Box::new(|_a, b| ([0u8; 32], *b)),
+    ));
+    v.push(mv(
+        "vpslld xmm0,xmm1,31 (largest nonzero shift count)",
+        vec![0xc5, 0xf9, 0x72, rr(6, 1), 31],
+        Box::new(|_a, b| (x128(&shl32(&b[..16], 31)), *b)),
+    ));
     v
+}
+
+/// `vpslld`: each 32-bit lane of `a` shifted left by `c`, zero when `c` is 32 or more.
+fn shl32(a: &[u8], c: u64) -> Vec<u8> {
+    (0..a.len() / 4)
+        .flat_map(|l| {
+            let x = u32::from_le_bytes(a[4 * l..4 * l + 4].try_into().unwrap());
+            (if c < 32 { x << c } else { 0 }).to_le_bytes()
+        })
+        .collect()
 }
 
 fn to_int_bits(c: Cmp, a: &[u8], b: &[u8]) -> bool {
@@ -569,6 +600,12 @@ fn check_reference(tag: &str, cfg: &Config, mxcsr: u32) {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
+/// Runs the function at 0x401000 of a compiled module (argv[2]) and prints `TRAP <message>` when it stops at a trapping instruction, `RAN` otherwise.
+const TRAP_JS: &str = "const fs=require('fs');const mem=new WebAssembly.Memory({initial:16});const m=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\
+     const imp={c:{memory:mem}};for(const x of WebAssembly.Module.imports(m)){if(x.kind!=='function')continue;imp[x.module]=imp[x.module]||{};imp[x.module][x.name]=()=>{throw new Error('unexpected call of '+x.name)};}\
+     const i=new WebAssembly.Instance(m,imp);const dv=new DataView(mem.buffer);dv.setBigUint64(0x2008,0x10000n,true);dv.setBigUint64(0x2020,0x80000n,true);\
+     try{i.exports.f_401000();console.log('RAN');}catch(e){console.log('TRAP '+e.message);}";
+
 /// A form outside Phase 1 (VFMADD231PS, FMA) is still compiled to `unreachable`: the run stops there.
 #[test]
 fn vex_outside_phase1_still_traps() {
@@ -586,14 +623,7 @@ fn vex_outside_phase1_still_traps() {
     let w = dir.join("t.wasm");
     std::fs::write(&w, &comp.wasm).unwrap();
     let js = dir.join("run.cjs");
-    std::fs::write(
-        &js,
-        "const fs=require('fs');const mem=new WebAssembly.Memory({initial:16});const m=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\
-         const imp={c:{memory:mem}};for(const x of WebAssembly.Module.imports(m)){if(x.kind!=='function')continue;imp[x.module]=imp[x.module]||{};imp[x.module][x.name]=()=>{throw new Error('unexpected call of '+x.name)};}\
-         const i=new WebAssembly.Instance(m,imp);const dv=new DataView(mem.buffer);dv.setBigUint64(0x2008,0x10000n,true);dv.setBigUint64(0x2020,0x80000n,true);\
-         try{i.exports.f_401000();console.log('RAN');}catch(e){console.log('TRAP '+e.message);}",
-    )
-    .unwrap();
+    std::fs::write(&js, TRAP_JS).unwrap();
     let o = Command::new("node").arg(&js).arg(&w).output().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     let out = String::from_utf8_lossy(&o.stdout);
@@ -602,6 +632,148 @@ fn vex_outside_phase1_still_traps() {
         "expected a trap, got: {out} {}",
         String::from_utf8_lossy(&o.stderr)
     );
+}
+
+/// `vmovntps` (the non-temporal store) is a plain store here: VEX.256 `[rdx],ymm0` writes the 32 bytes of ymm0. The output window is cleared before each run, so the bytes
+/// that are not stored stay zero.
+/// See `docs/vex-phase2-2847.md` for the scope of Phase 2a.
+#[test]
+fn vmovntps_stores_the_register() {
+    if !have("node") {
+        eprintln!("SKIPPED node: not installed");
+        return;
+    }
+    let ins = inputs(64);
+    let dir = std::env::temp_dir().join(format!("ss-wasmgen-vex-movnt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let flat: Vec<u8> = ins.iter().flatten().copied().collect();
+    let inp = dir.join("in.bin");
+    std::fs::write(&inp, &flat).unwrap();
+    let js = dir.join("run.cjs");
+    std::fs::write(&js, RUN_JS).unwrap();
+    let mut code: Vec<u8> = Vec::new();
+    code.extend_from_slice(&[0xc5, 0xfc, 0x10, 0x01]); // vmovups ymm0,[rcx]
+    code.extend_from_slice(&[0xc5, 0xfc, 0x10, 0x49, 0x20]); // vmovups ymm1,[rcx+32]
+    code.extend_from_slice(&vex(1, 0, 1, 0x2b, 0, &[0x02])); // vmovntps [rdx],ymm0
+    code.push(0xc3);
+    let comp = compile(&pe(&[(0, code)]), &[0x401000], &[], &conf()).expect("compile");
+    assert!(
+        comp.fidx.contains_key(&0x401000),
+        "the function with vmovntps is not lowered"
+    );
+    let w = dir.join("t.wasm");
+    std::fs::write(&w, &comp.wasm).unwrap();
+    let outp = dir.join("out.bin");
+    let o = Command::new("node")
+        .arg(&js)
+        .arg(&w)
+        .arg(&inp)
+        .arg(&outp)
+        .arg("64")
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "node: {}",
+        String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+    );
+    let got = std::fs::read(&outp).unwrap();
+    let mut bad = 0;
+    for (k, b) in ins.iter().enumerate() {
+        let mut want = [0u8; 64];
+        want[..32].copy_from_slice(&b[..32]);
+        if got[64 * k..64 * k + 64] != want {
+            bad += 1;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(bad == 0, "vmovntps: {bad} of {} inputs differ", ins.len());
+}
+
+/// The EVEX and XOP forms are outside Phase 1 as well (`flags::is_vex_phase1` requires VEX): each is compiled to `unreachable`, and the run stops there.
+#[test]
+fn evex_and_xop_still_trap() {
+    if !have("node") {
+        eprintln!("SKIPPED node: not installed");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ss-wasmgen-evex-xop-trap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let js = dir.join("run.cjs");
+    std::fs::write(&js, TRAP_JS).unwrap();
+    let forms: [(&str, &[u8]); 2] = [
+        ("vmovaps zmm0,zmm1 (EVEX)", &[0x62, 0xf1, 0x7c, 0x48, 0x28, 0xc1]),
+        ("vprotb xmm0,xmm1,xmm2 (XOP)", &[0x8f, 0xe9, 0x70, 0x90, 0xc2]),
+    ];
+    for (name, insn) in forms {
+        let mut code: Vec<u8> = Vec::new();
+        code.extend_from_slice(&[0xc5, 0xfc, 0x10, 0x01]); // vmovups ymm0,[rcx]
+        code.extend_from_slice(insn);
+        code.push(0xc3);
+        let comp =
+            compile(&pe(&[(0, code)]), &[0x401000], &[], &conf()).unwrap_or_else(|e| panic!("{name}: compile: {e}"));
+        let w = dir.join("t.wasm");
+        std::fs::write(&w, &comp.wasm).unwrap();
+        let o = Command::new("node").arg(&js).arg(&w).output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(
+            out.starts_with("TRAP"),
+            "{name}: expected a trap, got: {out} {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Phase 2 mnemonics outside the forms of the #2842 report stay `unreachable`: `vmovntps` to memory from an XMM register, and `vpslld` by a YMM count or by an XMM
+/// count (register or memory), or on a YMM register by an immediate.
+#[test]
+fn phase2_mnemonics_outside_the_report_still_trap() {
+    if !have("node") {
+        eprintln!("SKIPPED node: not installed");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ss-wasmgen-phase2-trap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let js = dir.join("run.cjs");
+    std::fs::write(&js, TRAP_JS).unwrap();
+    let forms: Vec<(&str, Vec<u8>)> = vec![
+        ("vmovntps [rdx],xmm1 (VEX.128)", vex(1, 0, 0, 0x2b, 0, &[0x0a])),
+        (
+            "vpslld ymm0,ymm1,3 (VEX.256 immediate)",
+            vex(1, 1, 1, 0x72, 0, &[rr(6, 1), 3]),
+        ),
+        (
+            "vpslld xmm0,xmm1,xmm2 (count register)",
+            vex(1, 1, 0, 0xf2, 1, &[rr(0, 2)]),
+        ),
+        (
+            "vpslld xmm0,xmm1,[rcx+32] (count in memory)",
+            vex(1, 1, 0, 0xf2, 1, &mrcx(0, 0x20)),
+        ),
+    ];
+    for (name, insn) in forms {
+        let mut code: Vec<u8> = Vec::new();
+        code.extend_from_slice(&[0xc5, 0xfc, 0x10, 0x01]); // vmovups ymm0,[rcx]
+        code.extend_from_slice(&insn);
+        code.push(0xc3);
+        let comp =
+            compile(&pe(&[(0, code)]), &[0x401000], &[], &conf()).unwrap_or_else(|e| panic!("{name}: compile: {e}"));
+        assert!(
+            comp.report.stats.trapped_vex.contains_key(&0x401004),
+            "{name}: the function is not lowered with a trapped site at the instruction (after the 4-byte vmovups)"
+        );
+        let w = dir.join("t.wasm");
+        std::fs::write(&w, &comp.wasm).unwrap();
+        let o = Command::new("node").arg(&js).arg(&w).output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(
+            out.starts_with("TRAP"),
+            "{name}: expected a trap, got: {out} {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The upper halves survive a call in both directions. F loads ymm0, calls G and stores ymm0 after the call. G stores the caller's ymm0 (both halves) to
