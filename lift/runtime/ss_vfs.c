@@ -58,6 +58,8 @@
 
 /* ---- nodes ---- */
 
+typedef struct ss_range_lock ss_range_lock;
+
 typedef struct ss_node {
     uint16_t *name;
     size_t nlen;
@@ -78,6 +80,7 @@ typedef struct ss_node {
     int host_failed;             /* do not announce an incomplete OPFS save */
     uint64_t fail_lo, fail_hi;   /* Issue #2250: the bytes a refused write left unknown (host_fail, host_written) */
     int trunc;                   /* Issue #2250: a truncating open left the old host bytes past size; host_cut_old cuts them */
+    ss_range_lock *locks;        /* _locking ranges of the node (ss_vfs_crt_lock) */
 } ss_node;
 
 static ss_node root_node = { .is_dir = 1, .ct = SS_VFS_CLOCK_START, .at = SS_VFS_CLOCK_START, .wt = SS_VFS_CLOCK_START };
@@ -360,6 +363,45 @@ static int node_read(const char *api, const ss_node *n, uint64_t off, void *dst,
     if (n->host) return host_fetch(n, off, dst, len);
     if (n->lazy) lazy_fetch(api, n, off, dst, len);
     else memcpy(dst, n->data + off, len);
+    return 1;
+}
+
+/* The bytes of a write at `at` (a gap past the end is zero-filled). 0 when the host refused the write of a streamed file; its bytes then stay unknown until they are written again. */
+static int node_write(const char *api, ss_node *n, uint64_t at, const void *src, size_t len)
+{
+    if (n->host) {
+        if (at > n->size && !host_cut_old(n)) return 0;
+        if (!host_set || !host_io.write(host_ctx, n->host - 1u, at, src, len, n->trunc && n->size == 0)) {
+            host_fail(n, at, at + len);
+            return 0;
+        }
+        host_written(n, at, len);
+        return 1;
+    }
+    node_materialize(api, n);
+    node_reserve(api, n, at + len);
+    memcpy(n->data + at, src, len);
+    return 1;
+}
+
+/* Sets the size of an open file to `size` (zero-filled when it grows). 0 when the host refused the change of a streamed file. */
+static int file_set_size(const char *api, ss_node *n, uint64_t size)
+{
+    if (n->host) {
+        if (!host_cut_old(n)) return 0;
+        if (!host_resize(n, size)) { host_fail_whole(n); return 0; }
+        n->size = size;
+        host_cut(n, size);
+        n->wt = n->at = tick();
+        n->dirty = 1;
+        return 1;
+    }
+    node_materialize(api, n);
+    if (size > n->size) node_reserve(api, n, size);   /* the new area is zero (node_reserve) */
+    else if (size < n->size && n->data) memset(n->data + size, 0, n->size - size);   /* a later growth must read zeros, not the cut bytes; n->data is NULL only when n->size is 0 */
+    n->size = size;
+    n->wt = n->at = tick();
+    n->dirty = 1;
     return 1;
 }
 
@@ -690,9 +732,20 @@ static uint32_t lookup(const char *api, const vpath *v, ss_node **node, ss_node 
 /* ---- file handles ---- */
 
 typedef struct {
+    uint64_t pos;
+    unsigned refs;
+} fh_cursor;
+
+struct ss_range_lock {
+    fh_cursor *owner;
+    uint64_t start, end;          /* half-open range */
+    ss_range_lock *next;
+};
+
+typedef struct {
     int used;
     ss_node *node;
-    uint64_t pos;
+    fh_cursor *cursor;
     unsigned rd, wr, app, del, wattr;
     unsigned share;
     int delete_on_close;
@@ -757,7 +810,7 @@ static fh_ent *file_arg(const char *api, uint64_t h)
 }
 
 static uint64_t fh_alloc(ss_node *n, unsigned rd, unsigned wr, unsigned app, unsigned del, unsigned wattr,
-                         unsigned share, int doc)
+                         unsigned share, int doc, fh_cursor *cursor)
 {
     fh_ent *e;
     if (fh_n == fh_cap) {
@@ -772,6 +825,12 @@ static uint64_t fh_alloc(ss_node *n, unsigned rd, unsigned wr, unsigned app, uns
     memset(e, 0, sizeof *e);
     e->used = 1;
     e->node = n;
+    if (!cursor) {
+        cursor = calloc(1, sizeof *cursor);
+        if (!cursor) ss_stop("CreateFileW", "out of memory");
+    }
+    e->cursor = cursor;
+    cursor->refs++;
     e->rd = rd;
     e->wr = wr;
     e->app = app;
@@ -788,9 +847,28 @@ static uint64_t fh_alloc(ss_node *n, unsigned rd, unsigned wr, unsigned app, uns
 static void fh_close(fh_ent *e)
 {
     ss_node *n = e->node;
+    if (--e->cursor->refs == 0) {
+        ss_range_lock **link = &n->locks;
+        while (*link) {
+            ss_range_lock *lock = *link;
+            if (lock->owner == e->cursor) {
+                *link = lock->next;
+                free(lock);
+            } else link = &lock->next;
+        }
+        free(e->cursor);
+    }
     e->used = 0;
     n->opens--;
     if (n->opens == 0 && n->pending) node_free(n);
+}
+
+static int range_locked(const fh_ent *e, uint64_t start, uint64_t end, int include_own)
+{
+    const ss_range_lock *lock;
+    for (lock = e->node->locks; lock; lock = lock->next)
+        if ((include_own || lock->owner != e->cursor) && start < lock->end && lock->start < end) return 1;
+    return 0;
 }
 
 /* The sharing rules of CreateFile (MSDN: CreateFileW, dwDesiredAccess and dwShareMode): a new open conflicts
@@ -954,7 +1032,7 @@ void ss_imp_CreateFileW(void)
     }
     vp_free(&v);
     if (created) n->dirty = 1;
-    h = fh_alloc(n, rd, wr, app, del, wattr, share, (int)doc);
+    h = fh_alloc(n, rd, wr, app, del, wattr, share, (int)doc, NULL);
     if (created) {
         if (disp == 2 || disp == 4) ss_set_last_error(0);
     } else if (disp == 2 || disp == 4) {
@@ -996,7 +1074,7 @@ void ss_imp_ReadFile(void)
      * to a zero-byte read as they stand: at or beyond the end it fails with 38, before the end it succeeds with 0 bytes read; the buffer is not touched, so a NULL lpBuffer is not examined for n = 0. A real Windows may answer a zero-byte
      * read at the end of the file with success; withdrawn when a measurement says so. */
     if (n != 0 && buf == 0) ss_stop(api, "lpBuffer is NULL");
-    if (e->pos >= e->node->size) {
+    if (e->cursor->pos >= e->node->size) {
         /* Decision 0206 (dec1, PROVISIONAL; always on since decision 0243). Microsoft Learn, 'Testing for the End of a File'
          * (https://learn.microsoft.com/en-us/windows/win32/FileIO/testing-for-the-end-of-a-file): 'When a synchronous read operation gets to the end of a file, ReadFile returns TRUE and sets the variable pointed to by
          * the lpNumberOfBytesRead parameter to zero.' The ReadFile page's Remarks say 'If a read operation on a file begins at or beyond the end of the file, then the read operation fails with the error ERROR_HANDLE_EOF'
@@ -1013,14 +1091,18 @@ void ss_imp_ReadFile(void)
         R[0] = 1;
         return;
     }
-    avail = e->node->size - e->pos;
+    avail = e->node->size - e->cursor->pos;
     k = n < avail ? n : avail;
-    if (!node_read(api, e->node, e->pos, (void *)ss_addr(buf, (unsigned)k, 1), (size_t)k)) {
+    if (k != 0 && range_locked(e, e->cursor->pos, e->cursor->pos + k, 0)) {
+        fail(33, 0);
+        return;
+    }
+    if (!node_read(api, e->node, e->cursor->pos, (void *)ss_addr(buf, (unsigned)k, 1), (size_t)k)) {
         fail(30, 0); /* ERROR_READ_FAULT */
         return;
     }
-    read_trace(e->node, e->pos, k);
-    e->pos += k;
+    read_trace(e->node, e->cursor->pos, k);
+    e->cursor->pos += k;
     ss_st(pr, 4, k);
     R[0] = 1;
 }
@@ -1054,31 +1136,293 @@ void ss_imp_WriteFile(void)
         return;
     }
     if (buf == 0) ss_stop(api, "lpBuffer is NULL");
-    at = e->app ? e->node->size : e->pos;
+    at = e->app ? e->node->size : e->cursor->pos;
     if (at + n < at) ss_stop(api, "file position overflow");
-    if (e->node->host) {
-        if (at > e->node->size && !host_cut_old(e->node)) {
-            fail(29, 0);
-            return;
-        }
-        if (!host_set || !host_io.write(host_ctx, e->node->host - 1u, at, (const void *)ss_addr(buf, (unsigned)n, 0), n,
-                                      e->node->trunc && e->node->size == 0)) {
-            host_fail(e->node, at, at + n);
-            fail(29, 0);   /* ERROR_WRITE_FAULT: do not acknowledge an incomplete transfer. */
-            return;
-        }
-        host_written(e->node, at, n);
-    } else {
-        node_materialize(api, e->node);
-        node_reserve(api, e->node, at + n);
-        memcpy(e->node->data + at, (const void *)ss_addr(buf, (unsigned)n, 0), n);
+    if (range_locked(e, at, at + n, 0)) {
+        fail(33, 0);
+        return;
+    }
+    if (!node_write(api, e->node, at, (const void *)ss_addr(buf, (unsigned)n, 0), n)) {
+        fail(29, 0);   /* ERROR_WRITE_FAULT: do not acknowledge an incomplete transfer. */
+        return;
     }
     if (at + n > e->node->size) e->node->size = at + n;
-    e->pos = at + n;
+    e->cursor->pos = at + n;
     e->node->wt = e->node->at = tick();
     e->node->dirty = 1;
     ss_st(pw, 4, n);
     R[0] = 1;
+}
+
+/* FlushFileBuffers (MSDN: FlushFileBuffers) and _commit. A resident file's record is made; a streamed file's staged bytes become durable but are neither published nor cut from the
+ * old bytes past the size: a save is published by its last close (close_handle), and the cut waits for the write or the close that needs it, so a failure partway leaves the old bytes
+ * (Issue #2250). 1 done, 0 the host refused. */
+static int flush_file(const char *api, ss_node *n)
+{
+    if (!n->host) {
+        kept_file(api, n);
+        return 1;
+    }
+    if (!n->host_failed && host_io.flush && !host_io.flush(host_ctx, n->host - 1u)) host_fail_whole(n);
+    return !n->host_failed;
+}
+
+/* kernel32!CloseHandle on an open file, also the CRT's fclose and _close. The last close of a streamed file publishes it (a delete-on-close or pending file is removed instead), and
+ * any close makes the record of a resident file. The handle is closed in every case. 1 done, 0 the host refused to publish (the caller reports ERROR_WRITE_FAULT). */
+static int close_handle(const char *api, fh_ent *e)
+{
+    ss_node *n = e->node;
+    int ok = 1;
+
+    if (n->host && n->opens == 1) {
+        unsigned id = n->host - 1u;
+        if (n->pending || e->delete_on_close) {   /* a FILE_FLAG_DELETE_ON_CLOSE handle removes the streamed file at its last close, as a pending delete does */
+            if (host_io.close) (void)host_io.close(host_ctx, id, 0);   /* release before removal, without publishing */
+            ok = host_remove_node(n);
+            if (!ok) n->pending = 0;
+        } else {
+            int cut_pending = n->trunc;
+            if (!n->host_failed) (void)host_cut_old(n);   /* a failed save keeps the old bytes past its size (and the pending cut) until a save that did not fail; the close reports the error */
+            host_settle(n);
+            if (!n->host_failed && n->dirty && host_io.flush && !host_io.flush(host_ctx, id)) host_fail_whole(n);
+            if (host_io.close && !host_io.close(host_ctx, id, !n->host_failed && n->dirty)) host_fail_whole(n);
+            ok = !n->host_failed;
+            if (ok) n->dirty = 0;
+            else n->trunc = cut_pending;   /* the uncommitted save took its cut with it: the host bytes past size are still the old file's, so the next save cuts them */
+        }
+        fh_close(e);
+        return ok;
+    }
+    if (n->host && n->host_failed) {   /* a refused write stays reported at every close of the file, not only at the last one */
+        fh_close(e);
+        return 0;
+    }
+    if (!n->host && e->delete_on_close && n->opens == 1) kept_gone(n);
+    kept_file(api, n);
+    fh_close(e);
+    return 1;
+}
+
+/* For ss_ucrt_stdio.c (the CRT fd and FILE layer): the file rules of CreateFileW, ReadFile, WriteFile, SetFilePointerEx and CloseHandle on host arguments (no guest memory). `disp` is a
+ * CreateFileW disposition (1 to 5); `app` is FILE_APPEND_DATA: every write goes to the end. The sharing is the CRT's (read and write shared). On failure the result is 0 and *err the Win32 error.
+ * The open rules copy ss_imp_CreateFileW (keep the two in step). The differences: the CRT passes no dwFlagsAndAttributes, so the refusal of a truncating open of a hidden or system
+ * file (CreateFileW with FILE_ATTRIBUTE_NORMAL) is not modelled here; there is no delete-on-close; a disposition 5 without write access fails with 87 and does not stop;
+ * a trailing separator fails with 123 and does not stop here (CreateFileW stops on it), because the CRT reports the failure to the guest. */
+uint64_t ss_vfs_crt_open(const uint16_t *w, size_t n, unsigned rd, unsigned wr, unsigned app, unsigned disp, uint32_t *err)
+{
+    static const char api[] = "_wopen";
+    uint16_t *s;
+    vpath v;
+    ss_node *node, *par;
+    uint32_t st;
+    int created = 0;
+
+    if (disp == 5 && !wr) {
+        *err = 87;
+        return 0;
+    }
+    s = malloc((n + 1u) * sizeof *s);
+    if (!s) ss_stop(api, "out of memory");
+    memcpy(s, w, n * sizeof *s);
+    s[n] = 0;
+    if (parse_units(api, s, n, 0, &v) || v.trail) {
+        invalid_name(api, &v);
+        *err = 123;
+        return 0;
+    }
+    st = lookup(api, &v, &node, &par);
+    if (st == 3) {
+        note_missing(api, 3, &v);
+        vp_free(&v);
+        *err = 3;
+        return 0;
+    }
+    if (st == 2) {
+        if (disp == 3 || disp == 5) {
+            note_missing(api, 2, &v);
+            vp_free(&v);
+            *err = 2;
+            return 0;
+        }
+        node = node_new(par, v.p[v.n - 1], v.l[v.n - 1], 0, 0);
+        if (!host_create_node(node)) {
+            node_free(node);
+            vp_free(&v);
+            *err = 29;
+            return 0;
+        }
+        created = 1;
+    } else {
+        if (node->pending || node->is_dir) {
+            vp_free(&v);
+            *err = 5;
+            return 0;
+        }
+        if (disp == 1) {
+            vp_free(&v);
+            *err = 80;
+            return 0;
+        }
+        if ((wr || app || disp == 2 || disp == 5) && (node->bits & ATTR_READONLY)) {
+            vp_free(&v);
+            *err = 5;
+            return 0;
+        }
+        if (share_conflict(node, rd, wr || app, 0, 3)) {
+            vp_free(&v);
+            *err = 32;
+            return 0;
+        }
+        if (node->host && !node->opens && host_io.open) {
+            uint64_t stored = node->size;
+            if (!host_io.open(host_ctx, node->host - 1u, &stored)) {
+                vp_free(&v);
+                *err = 30;
+                return 0;
+            }
+            if (!node->trunc) node->size = stored;
+        }
+        if (disp == 2 || disp == 5) {
+            if (!node_truncate_open(node)) {
+                if (!node->opens && host_io.close) (void)host_io.close(host_ctx, node->host - 1u, 0);
+                vp_free(&v);
+                *err = 29;
+                return 0;
+            }
+            node->wt = node->at = tick();
+            node->dirty = 1;
+        }
+    }
+    vp_free(&v);
+    if (created) node->dirty = 1;
+    if (wr || app) saved_write_open(node);
+    *err = 0;
+    return fh_alloc(node, rd, wr, app, 0, 0, 3, 0, NULL);
+}
+
+uint64_t ss_vfs_crt_dup(uint64_t h)
+{
+    fh_ent *e = fh_get(h);
+    if (!e) return 0;
+    return fh_alloc(e->node, e->rd, e->wr, e->app, e->del, e->wattr, e->share, e->delete_on_close, e->cursor);
+}
+
+uint64_t ss_vfs_crt_handle(uint64_t h)
+{
+    return fh_get(h) ? hnorm(h) : 0;
+}
+
+/* The position is shared by duplicated handles but is unaffected by changing the file's size. */
+uint32_t ss_vfs_crt_resize(uint64_t h, uint64_t size)
+{
+    fh_ent *e = fh_get(h);
+    if (!e) return 6;
+    if (!e->wr) return 5;
+    if (!e->node->host && (size > MAX_RESIDENT_BYTES || e->node->size > MAX_RESIDENT_BYTES)) return 112;
+    if (size < e->node->size && range_locked(e, size, e->node->size, 0)) return 33;
+    if (size > e->node->size && range_locked(e, e->node->size, size, 0)) return 33;
+    if (!file_set_size("_chsize_s", e->node, size)) return 29;
+    return 0;
+}
+
+uint32_t ss_vfs_crt_lock(uint64_t h, uint32_t count, int unlock)
+{
+    fh_ent *e = fh_get(h);
+    ss_range_lock *lock, **link;
+    uint64_t start, end;
+
+    if (!e) return 6;
+    if (!count) return 0;
+    start = e->cursor->pos;
+    end = start + count;
+    if (unlock) {
+        for (link = &e->node->locks; (lock = *link) != NULL; link = &lock->next) {
+            if (lock->owner != e->cursor || lock->start != start || lock->end != end) continue;
+            *link = lock->next;
+            free(lock);
+            return 0;
+        }
+        return 158; /* ERROR_NOT_LOCKED */
+    }
+    if (range_locked(e, start, end, 1)) return 33; /* ERROR_LOCK_VIOLATION */
+    lock = malloc(sizeof *lock);
+    if (!lock) return 8;
+    *lock = (ss_range_lock){ e->cursor, start, end, e->node->locks };
+    e->node->locks = lock;
+    return 0;
+}
+
+/* Up to n bytes from the position, moved past them; 0 at the end of the file. (size_t)-1 for a handle that is not open or was not opened for reading. */
+size_t ss_vfs_crt_read(uint64_t h, void *dst, size_t n, uint32_t *err)
+{
+    fh_ent *e = fh_get(h);
+    uint64_t avail, k;
+
+    *err = 0;
+    if (!e || !e->rd) { *err = 6; return (size_t)-1; }
+    if (n == 0 || e->cursor->pos >= e->node->size) return 0;
+    avail = e->node->size - e->cursor->pos;
+    k = n < avail ? n : avail;
+    if (range_locked(e, e->cursor->pos, e->cursor->pos + k, 0)) { *err = 33; return (size_t)-1; }
+    if (!node_read("_read", e->node, e->cursor->pos, dst, (size_t)k)) { *err = 30; return (size_t)-1; }
+    read_trace(e->node, e->cursor->pos, k);
+    e->cursor->pos += k;
+    return (size_t)k;
+}
+
+/* n bytes at the position (or at the end for a handle opened for appending), moved past them; the gap past the end is zero-filled. (size_t)-1 for a handle that cannot write. */
+size_t ss_vfs_crt_write(uint64_t h, const void *src, size_t n, uint32_t *err)
+{
+    static const char api[] = "_write";
+    fh_ent *e = fh_get(h);
+    uint64_t at;
+
+    *err = 0;
+    if (!e || (!e->wr && !e->app)) { *err = 6; return (size_t)-1; }
+    if (n == 0) return 0;
+    at = e->app ? e->node->size : e->cursor->pos;
+    if (!e->node->host && (at > MAX_RESIDENT_BYTES || n > MAX_RESIDENT_BYTES - at || e->node->size > MAX_RESIDENT_BYTES)) {
+        *err = 112;
+        return (size_t)-1;
+    }
+    if (range_locked(e, at, at + n, 0)) { *err = 33; return (size_t)-1; }
+    if (!node_write(api, e->node, at, src, n)) { *err = 29; return (size_t)-1; }
+    if (at + n > e->node->size) e->node->size = at + n;
+    e->cursor->pos = at + n;
+    e->node->wt = e->node->at = tick();
+    e->node->dirty = 1;
+    return n;
+}
+
+/* whence: 0 from the start, 1 from the position, 2 from the end. The new position, or -1 for a handle that is not open or a position before the start. */
+int64_t ss_vfs_crt_seek(uint64_t h, int64_t off, int whence)
+{
+    fh_ent *e = fh_get(h);
+    int64_t base, p;
+
+    if (!e) return -1;
+    base = whence == 1 ? (int64_t)e->cursor->pos : whence == 2 ? (int64_t)e->node->size : 0;
+    if ((off > 0 && base > INT64_MAX - off) || (off < 0 && base < INT64_MIN - off)) return -1;
+    p = base + off;
+    if (p < 0) return -1;
+    e->cursor->pos = (uint64_t)p;
+    return p;
+}
+
+int ss_vfs_crt_flush(uint64_t h)
+{
+    fh_ent *e = fh_get(h);
+
+    if (!e) return 0;
+    return flush_file("_commit", e->node);
+}
+
+int ss_vfs_crt_close(uint64_t h)
+{
+    fh_ent *e = fh_get(h);
+
+    if (!e) return 0;
+    return close_handle("_close", e);
 }
 
 /* kernel32!CloseHandle (MSDN: CloseHandle). A file handle is closed; the last close of a delete-pending file
@@ -1128,31 +1472,47 @@ int ss_vfs_file_stat(const char *api, uint64_t h, const void **node, uint32_t *a
     return 1;
 }
 
+/* For ss_ucrt_stdio.c (_wstat64i32): the attributes, times (FILETIME ticks) and size of a path of the volume, read the way GetFileAttributesExW reads them. w is copied (n units, no NUL).
+ * Returns 0 when found, else the Win32 error: 2 or 3 (missing), 123 (invalid name, or a trailing separator on a file). The size of a directory is 0. A trailing separator on a
+ * directory is valid. lookup stops on one for a file, so the flag is cleared before it and the file case is judged here. */
+uint32_t ss_vfs_path_stat(const char *api, const uint16_t *w, size_t n, uint32_t *attrs, uint64_t *ct, uint64_t *at, uint64_t *wt, uint64_t *size)
+{
+    uint16_t *s = malloc((n + 1u) * sizeof *s);
+    vpath v;
+    ss_node *node, *par;
+    uint32_t st;
+    int trail;
+
+    if (!s) ss_stop(api, "out of memory");
+    memcpy(s, w, n * sizeof *s);
+    s[n] = 0;
+    if (parse_units(api, s, n, 0, &v)) {
+        invalid_name(api, &v);
+        return 123;
+    }
+    trail = v.trail;
+    v.trail = 0;
+    st = lookup(api, &v, &node, &par);
+    if (!st && trail && !node->is_dir) st = 123;
+    if (st) note_missing(api, st, &v);
+    vp_free(&v);
+    if (st) return st;
+    *attrs = node_attrs(node);
+    *ct = node->ct;
+    *at = node->at;
+    *wt = node->wt;
+    *size = node->is_dir ? 0 : node->size;
+    return 0;
+}
+
 /* Sets the file size to the file pointer (zero-filled on growth); see ss_vfs.h for result codes. */
 int ss_vfs_file_set_end(const char *api, uint64_t h)
 {
     fh_ent *e = file_arg(api, h);
     if (!e) return 0;
     if (!e->wr && !e->app) return -1;
-    if (e->node->host) {
-        if (!host_cut_old(e->node)) return -2;
-        if (!host_resize(e->node, e->pos)) { host_fail_whole(e->node); return -2; }
-        e->node->size = e->pos;
-        host_cut(e->node, e->pos);
-        e->node->wt = e->node->at = tick();
-        e->node->dirty = 1;
-        return 1;
-    }
-    node_materialize(api, e->node);
-    if (e->pos > e->node->size) {
-        node_reserve(api, e->node, e->pos);   /* the new area is zero (node_reserve) */
-    } else if (e->node->data != NULL && e->pos < e->node->size) {
-        memset(e->node->data + e->pos, 0, e->node->size - e->pos);   /* a later growth must read zeros, not the cut bytes */
-    }
-    e->node->size = e->pos;
-    e->node->wt = e->node->at = tick();
-    e->node->dirty = 1;
-    return 1;
+    if (e->cursor->pos < e->node->size && range_locked(e, e->cursor->pos, e->node->size, 0)) return -3;
+    return file_set_size(api, e->node, e->cursor->pos) ? 1 : -2;
 }
 
 void ss_imp_CloseHandle(void)
@@ -1167,37 +1527,10 @@ void ss_imp_CloseHandle(void)
         fail(6, 0);
         return;
     }
-    if (e->node->host && e->node->opens == 1) {
-        ss_node *n = e->node;
-        unsigned id = n->host - 1u;
-        int ok;
-        if (n->pending || e->delete_on_close) {   /* a FILE_FLAG_DELETE_ON_CLOSE handle removes the streamed file at its last close, as a pending delete does */
-            if (host_io.close) (void)host_io.close(host_ctx, id, 0);   /* release before removal, without publishing */
-            ok = host_remove_node(n);
-            if (!ok) n->pending = 0;
-        } else {
-            int cut_pending = n->trunc;
-            if (!n->host_failed) (void)host_cut_old(n);   /* a failed save keeps the old bytes past its size (and the pending cut) until a save that did not fail; the close reports the error */
-            host_settle(n);
-            if (!n->host_failed && n->dirty && host_io.flush && !host_io.flush(host_ctx, id)) host_fail_whole(n);
-            if (host_io.close && !host_io.close(host_ctx, id, !n->host_failed && n->dirty)) host_fail_whole(n);
-            ok = !n->host_failed;
-            if (ok) n->dirty = 0;
-            else n->trunc = cut_pending;   /* the uncommitted save took its cut with it: the host bytes past size are still the old file's, so the next save cuts them */
-        }
-        fh_close(e);
-        if (!ok) fail(29, 0);
-        else R[0] = 1;
-        return;
-    }
-    if (e->node->host && e->node->host_failed) {   /* a refused write stays reported at every close of the file, not only at the last one */
-        fh_close(e);
+    if (!close_handle(api, e)) {
         fail(29, 0);
         return;
     }
-    if (!e->node->host && e->delete_on_close && e->node->opens == 1) kept_gone(e->node);
-    kept_file(api, e->node);
-    fh_close(e);
     R[0] = 1;
 }
 
@@ -1225,7 +1558,7 @@ void ss_imp_SetFilePointer(void)
     if (method > 2) ss_stop(api, "dwMoveMethod is not FILE_BEGIN, FILE_CURRENT or FILE_END");
     if (ph != 0) dist = (int64_t)(((uint64_t)(uint32_t)ss_ld(ph, 4) << 32) | (uint32_t)R[2]);
     else dist = (int32_t)(uint32_t)R[2];
-    base = method == 0 ? 0 : method == 1 ? (int64_t)e->pos : (int64_t)e->node->size;
+    base = method == 0 ? 0 : method == 1 ? (int64_t)e->cursor->pos : (int64_t)e->node->size;
     np = base + dist;
     if (np < 0) {
         fail(131, SS_INVALID_SET_FILE_POINTER);
@@ -1236,7 +1569,7 @@ void ss_imp_SetFilePointer(void)
         return;
     }
     if (ph == 0 && (uint64_t)np == 0xFFFFFFFFull) ss_stop(api, "new position 0xFFFFFFFF is ambiguous with failure");
-    e->pos = (uint64_t)np;
+    e->cursor->pos = (uint64_t)np;
     if (ph != 0) {
         ss_st(ph, 4, (uint64_t)np >> 32);
         ss_set_last_error(0);
@@ -1265,13 +1598,13 @@ void ss_imp_SetFilePointerEx(void)
     }
     if (method > 2) ss_stop(api, "dwMoveMethod is not FILE_BEGIN, FILE_CURRENT or FILE_END");
     if (method == 0 && dist < 0) ss_stop(api, "FILE_BEGIN with liDistanceToMove above 2^63 (the page reads it as unsigned and names no limit)");
-    base = method == 0 ? 0 : method == 1 ? (int64_t)e->pos : (int64_t)e->node->size;
+    base = method == 0 ? 0 : method == 1 ? (int64_t)e->cursor->pos : (int64_t)e->node->size;
     np = base + dist;
     if (np < 0) {
         fail(131, 0);
         return;
     }
-    e->pos = (uint64_t)np;
+    e->cursor->pos = (uint64_t)np;
     if (pnew != 0) ss_st(pnew, 8, (uint64_t)np);
     R[0] = 1;
 }
@@ -1293,15 +1626,10 @@ void ss_imp_FlushFileBuffers(void)
         fail(5, 0);
         return;
     }
-    if (e->node->host) {
-        ss_node *n = e->node;
-        /* Issue #2250: the flush makes the staged bytes durable but neither publishes them nor cuts the old bytes past the size: a save is published by its last close (CloseHandle), and the cut waits for the write or the close that needs it, so a failure partway leaves the old bytes */
-        if (!n->host_failed && host_io.flush && !host_io.flush(host_ctx, n->host - 1u)) host_fail_whole(n);
-        if (n->host_failed) {
-            fail(29, 0);
-            return;
-        }
-    } else kept_file(api, e->node);
+    if (!flush_file(api, e->node)) {
+        fail(29, 0);
+        return;
+    }
     R[0] = 1;
 }
 
