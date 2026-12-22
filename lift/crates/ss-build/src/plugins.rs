@@ -2527,6 +2527,48 @@ mod tests {
         }
     }
 
+    /// Issue #2975 (PIN-03): the table a build writes is the next build's table. Its rows are the recorded ones as they were, and the row of a new
+    /// image comes after them at the table's end; the next build, with that row, gives every image the base it had.
+    #[test]
+    fn the_table_a_build_writes_keeps_the_recorded_rows_and_appends_the_new_one() {
+        let table = parse_bases(include_str!("../../../../inputs/plugin-bases.tsv")).unwrap();
+        let sizes_text = include_str!("../../../../inputs/plugin-image-sizes.tsv");
+        let mut dlls = read_plugins_from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")).unwrap();
+        let mut leads: Vec<usize> = images(&dlls).iter().map(|g| g[0]).collect();
+        let mut sizes: Vec<u64> = leads
+            .iter()
+            .map(|&i| {
+                let sha = dlls[i].sha256.as_str();
+                let line = sizes_text
+                    .lines()
+                    .find(|l| l.split('\t').next() == Some(sha))
+                    .unwrap_or_else(|| panic!("{}: no SizeOfImage row", dlls[i].key));
+                line.split('\t').nth(2).unwrap().parse().unwrap()
+            })
+            .collect();
+        let mut added = read_plugins_from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugins")).unwrap();
+        let new = added.remove(0);
+        let new_key = new.key.clone();
+        dlls.push(new);
+        leads.push(dlls.len() - 1);
+        sizes.push(0x10001);
+        let named: Vec<(String, u64)> = leads
+            .iter()
+            .zip(&sizes)
+            .map(|(&i, &size)| (dlls[i].key.clone(), size))
+            .collect();
+        let bases = assign_bases(0xC1CF000, &table, &named).unwrap();
+        let written = parse_bases(&bases_text(&table, &dlls, &leads, &sizes, &bases)).unwrap();
+        assert_eq!(written.len(), table.len() + 1);
+        assert_eq!(&written[..table.len()], table.as_slice());
+        assert_eq!(written.last().unwrap().content_key, new_key);
+        assert_eq!(
+            written.last().unwrap().base,
+            table.last().map(|r| r.base + r.aligned_size).unwrap()
+        );
+        assert_eq!(assign_bases(0xC1CF000, &written, &named).unwrap(), bases);
+    }
+
     /// Issue #2741: the closure of ILVideo_x64.dll (the 8 DLLs of Shared\ffmpeg\x64\ in inputs/installer-files.tsv) has its rows in
     /// inputs/plugin-image-sizes.tsv, each with the installer's SHA-256 and size, and a SizeOfImage above 0.
     #[test]
