@@ -478,6 +478,14 @@ static void dc_destroy(int64_t i)
 uint64_t ss_gdi_dc_live_count(void) { return dc_live; }
 uint64_t ss_gdi_brush_live_count(void) { return brush_live; }
 
+/* Issue #2914: 1 for a DC of this runtime that is live (a DC of GetDC or GetWindowDC that is not released, the screen DC of GetDC(NULL) included, or a memory DC not deleted), 0 for any other value. Nothing is stopped. */
+int ss_gdi_dc_is_live(uint64_t h)
+{
+    int k = dc_class(h, NULL);
+
+    return k == DCK_SCREEN || k == DCK_MEM;
+}
+
 int ss_gdi_dc_state(uint64_t h, uint64_t sel[5], uint32_t col[2])
 {
     gdi_obj *o = live_obj(h);
@@ -5192,6 +5200,38 @@ void ss_imp_GetTextExtentPointW(void)
 
     ss_gdi_check_thread(api);
     tf_extent(api, R[1], R[2], (int32_t)(uint32_t)R[8], R[9]);
+}
+
+/* gdi32!GetGlyphIndicesW (Issue #2914; the wall is ss_imp_GetGlyphIndicesW in ss_wall_vital.c): the glyph index of each of the c UTF-16 units at s in the font of hdc, from the
+ * cmap format 4 of the substitute font (tf_glyph). A unit the font does not map is 0xFFFF when fl has GGI_MARK_NONEXISTING_GLYPHS (the page: the flag replaces a nonexistent glyph
+ * by 0xFFFF). Without the flag the page gives the default glyph, which is not modelled here, so the run stops by name and no index is made up. Returns c. */
+#define SS_GGI_MARK_NONEXISTING_GLYPHS 0x1u
+
+uint64_t ss_gdi_glyph_indices(uint64_t hdc, uint64_t s, uint64_t c, uint64_t pgi, uint64_t fl)
+{
+    static const char api[] = "GetGlyphIndicesW";
+    uint8_t lf[SS_GDI_LOGFONTW_SIZE];
+    text_font f;
+    uint64_t i;
+
+    ss_gdi_check_thread(api);
+    tf_for_dc(api, hdc, lf, &f);
+    for (i = 0; i < c; i++) {
+        uint32_t ch = (uint32_t)ss_ld(s + 2u * i, 2), g = tf_glyph(api, &f, ch);
+
+        if (g == 0) {
+            char why[120];
+
+            if ((fl & SS_GGI_MARK_NONEXISTING_GLYPHS) == 0) {
+                snprintf(why, sizeof why, "U+%04X is not mapped by the substitute font: the default glyph of GetGlyphIndicesW is not modelled", ch);
+                ss_stop(api, why);
+            }
+            g = 0xFFFFu;
+        }
+        ss_st(pgi + 2u * i, 2, g);
+    }
+    free(f.owned);
+    return c;
 }
 
 /* ---- Text drawing (#1728): TextOutW, ExtTextOutW (lpDx NULL) and DrawTextW (one line) ----

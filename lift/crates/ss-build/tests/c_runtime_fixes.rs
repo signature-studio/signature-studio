@@ -15957,6 +15957,37 @@ fn guest_trap_stop_names_the_va_and_class_then_aborts() {
     }
 }
 
+/// Issue #2914 reuses these ten shipping import rows from #2889 rather than adding Vital-specific walls.
+#[test]
+fn vital_reuses_the_ten_existing_win32_import_rows() {
+    let seed = include_str!("../../../harness/seeds/ship6-imports.txt");
+    for (dll, api) in [
+        ("kernel32.dll", "SetThreadAffinityMask"),
+        ("kernel32.dll", "TerminateThread"),
+        ("shell32.dll", "SHBrowseForFolderW"),
+        ("user32.dll", "EndDialog"),
+        ("user32.dll", "EnumDisplaySettingsA"),
+        ("user32.dll", "GetWindowLongW"),
+        ("user32.dll", "RegisterClassExW"),
+        ("user32.dll", "SetWindowLongW"),
+        ("user32.dll", "TrackMouseEvent"),
+        ("winmm.dll", "timeKillEvent"),
+    ] {
+        let mut matches = seed.lines().filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (row_dll, row_api) = (fields.next()?, fields.next()?);
+            (row_dll.eq_ignore_ascii_case(dll) && row_api == api).then_some(fields)
+        });
+        let symbol = format!("ss_imp_{api}");
+        let mut fields = matches
+            .next()
+            .unwrap_or_else(|| panic!("missing shipping row for {dll}!{api}"));
+        assert_eq!(fields.next(), Some(symbol.as_str()), "handler for {dll}!{api}");
+        assert_eq!(fields.next(), None, "extra fields for {dll}!{api}");
+        assert!(matches.next().is_none(), "duplicate shipping row for {dll}!{api}");
+    }
+}
+
 /// Issue #2889 (IMP-01): the answers of runtime/ss_wall_flex.c, the non-OpenGL names of the FLEX DLLs. Each function is called with its registers
 /// and stack set as the guest sets them; the walls that it delegates to are mocks that record the call (and the registers they were called with).
 const C_FLEX_WALL_HARNESS: &str = r#"

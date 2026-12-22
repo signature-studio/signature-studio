@@ -981,7 +981,11 @@ void ss_imp_FreeEnvironmentStringsA(void)
 
 void ss_imp_SHGetFolderPathW(void)
 {
-    static const char api[] = "SHGetFolderPathW";
+    ss_env_folder_path("SHGetFolderPathW");
+}
+
+void ss_env_folder_path(const char *api)
+{
     uint32_t csidl = (uint32_t)R[2], flags = (uint32_t)R[9];
     uint64_t token = R[8], path = ss_ld(R[4] + 0x28u, 8);
     const char *text;

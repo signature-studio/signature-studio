@@ -242,6 +242,8 @@ void ss_imp_SetThreadPriority(void)
     R[0] = 1;
 }
 
+uint32_t ss_proc_priority_class(void) { return ss_prio_class; }
+
 /* MSDN SwitchToThread: zero when "there are no other threads ready to execute". With nobody ready the call
  * gives up nothing, but it takes time, so the clock moves on (decision 0424): a loop that yields until a
  * sleeping thread's time has come ends. The page gives no count after which the call must stop. */

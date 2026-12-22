@@ -87,6 +87,10 @@ void ss_imp_GetSystemMenu(void);
 void ss_imp_DeleteMenu(void);
 /* Inspection: the six SC_ commands in a window's menu as a bit set (bit k = item k of the order SIZE, MOVE, MINIMIZE, MAXIMIZE, CLOSE, RESTORE), or -1 when `hwnd` has no menu yet. */
 int ss_win_menu_items(uint64_t hwnd);
+/* Whether hwnd is a live window of the window table (not NULL, never issued, or a failed creation): the test that SendMessageW makes before it sends. ss_wall_vital.c uses it for SendMessageTimeoutW. */
+int ss_win_hwnd_is_live(uint64_t hwnd);
+/* Whether hwnd is a live window whose owner thread is not the running thread: the case in which SendMessageW waits for that thread (ss_thread_wait_sent). ss_wall_vital.c uses it for SendMessageTimeoutW. */
+int ss_win_hwnd_is_on_other_thread(uint64_t hwnd);
 
 /* SetWindowLongPtrW / GetWindowLongPtrW indexes (Learn): GWLP_WNDPROC -4, GWLP_HINSTANCE -6, GWLP_HWNDPARENT -8, GWL_STYLE -16, GWL_EXSTYLE -20, GWLP_USERDATA -21. */
 #define SS_GWLP_WNDPROC (-4)
