@@ -38,7 +38,7 @@ async function run(ctx) {
   try {
     await sleep(1500);
     const pic = await picture(guest);
-    const e = edgeReadings(pic, w.rect);
+    const e = edgeReadings(pic, w.rect, before);
     const lums = (p) => (p ? p.map((v) => Math.round(v)) : null);
     const along = Object.fromEntries(SIDES.map((s) => [s, ALONG.map((t) => lums(sideAt(pic, w.rect, s, t)))]));
     const outsideBefore = Object.fromEntries(['top', 'left'].map((s) => [s, ALONG.map((t) => lums(sideAt(before, w.rect, s, t)))]));

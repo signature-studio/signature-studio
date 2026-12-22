@@ -587,28 +587,227 @@ test('T-08 visual.mjs edge contrast: enforces |contrast| >= 20 matching features
   assert.equal(edgeReadings(goodContrast, rect).sharp, true);
 });
 
-test('T-08 visual edge inventory: 33 carry expectFail: new, theme-veela-edge tracks #2074, and 3 live-verified scenarios remain unmarked', async () => {
+const VISUAL_EDGE_BASELINE_UNMARKED = Object.freeze([
+  'window-right-click-channel-rack-edge.mjs',
+  'window-right-click-mixer-edge.mjs',
+  'window-tedgebrowser-edge.mjs',
+]);
+const VISUAL_EDGE_BASELINE_NEW = Object.freeze([
+  'dpr-1-25-edge.mjs',
+  'dpr-1-5-edge.mjs',
+  'dpr-1-75-edge.mjs',
+  'dpr-1-edge.mjs',
+  'dpr-2-5-edge.mjs',
+  'dpr-2-edge.mjs',
+  'dpr-3-edge.mjs',
+  'dpr-random-1-edge.mjs',
+  'dpr-random-2-edge.mjs',
+  'language-de-edge.mjs',
+  'language-es-edge.mjs',
+  'language-fr-edge.mjs',
+  'language-ja-edge.mjs',
+  'language-ko-edge.mjs',
+  'language-vi-edge.mjs',
+  'language-zh-edge.mjs',
+  'theme-ash-edge.mjs',
+  'theme-dark-edge.mjs',
+  'theme-dark-orange-edge.mjs',
+  'theme-dedzii-edge.mjs',
+  'theme-dedzii-light-edge.mjs',
+  'theme-light-cherry-edge.mjs',
+  'theme-light-pear-edge.mjs',
+  'theme-light-tangerine-edge.mjs',
+  'theme-ppriime-dark-edge.mjs',
+  'theme-ppriime-light-edge.mjs',
+  'theme-sytrus-edge.mjs',
+  'theme-ultra-green-edge.mjs',
+  'window-right-click-playlist-edge.mjs',
+  'window-tmidiform-2-edge.mjs',
+  'window-tmidiform-edge.mjs',
+  'window-tpluglistform-2-edge.mjs',
+  'window-tpluglistform-edge.mjs',
+]);
+const VISUAL_EDGE_ALLOWED_MARKS = new Map([
+  ...VISUAL_EDGE_BASELINE_UNMARKED.map((file) => [file, null]),
+  ...VISUAL_EDGE_BASELINE_NEW.map((file) => [file, 'new']),
+  ['theme-veela-edge.mjs', '#2074'],
+]);
+
+function assertVisualEdgeInventory(entries) {
+  const byFile = new Map(entries);
+  assert.equal(byFile.size, entries.length, 'visual edge scenario filenames must be unique');
+  for (const file of VISUAL_EDGE_ALLOWED_MARKS.keys()) {
+    assert.ok(byFile.has(file), `baseline visual edge scenario missing: ${file}`);
+  }
+  let markedNew = 0;
+  let markedTracked = 0;
+  for (const [file, mark] of entries) {
+    const allowed = VISUAL_EDGE_ALLOWED_MARKS.has(file) ? VISUAL_EDGE_ALLOWED_MARKS.get(file) : null;
+    if (allowed === null) {
+      assert.equal(
+        mark,
+        null,
+        `${file}: must remain unmarked (got ${JSON.stringify(mark)})`,
+      );
+      continue;
+    }
+    assert.ok(
+      mark === null || mark === allowed,
+      `${file}: expectFail may only keep ${JSON.stringify(allowed)} or be removed (null), got ${JSON.stringify(mark)}`,
+    );
+    if (mark === 'new') markedNew++;
+    else if (mark !== null) markedTracked++;
+  }
+  return { markedNew, markedTracked, unmarked: entries.length - markedNew - markedTracked };
+}
+
+/** Counts top-level arguments for every direct `edgeReadings(...)` call (skips comments/strings; handles multi-line & nested calls). */
+function findEdgeReadingsArgCounts(src) {
+  const counts = [];
+  const isIdent = (ch) => ch !== undefined && /[A-Za-z0-9_$]/.test(ch);
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < src.length && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++;
+      i++;
+      continue;
+    }
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      const quote = ch;
+      i++;
+      while (i < src.length && src[i] !== quote) {
+        if (src[i] === '\\') i++;
+        i++;
+      }
+      continue;
+    }
+    if (src.startsWith('edgeReadings', i) && !isIdent(src[i - 1]) && !isIdent(src[i + 12])) {
+      let j = i + 12;
+      while (j < src.length && /\s/.test(src[j])) j++;
+      if (src[j] !== '(') continue;
+      j++;
+      let depth = 1;
+      let args = 0;
+      let hasToken = false;
+      while (j < src.length && depth > 0) {
+        const c = src[j];
+        const n = src[j + 1];
+        if (c === '/' && n === '/') {
+          while (j < src.length && src[j] !== '\n') j++;
+          continue;
+        }
+        if (c === '/' && n === '*') {
+          j += 2;
+          while (j < src.length && !(src[j] === '*' && src[j + 1] === '/')) j++;
+          j += 2;
+          continue;
+        }
+        if (c === '\'' || c === '"' || c === '`') {
+          hasToken = true;
+          const q = c;
+          j++;
+          while (j < src.length && src[j] !== q) {
+            if (src[j] === '\\') j++;
+            j++;
+          }
+          j++;
+          continue;
+        }
+        if (c === '(' || c === '[' || c === '{') {
+          hasToken = true;
+          depth++;
+        } else if (c === ')' || c === ']' || c === '}') {
+          depth--;
+          if (depth === 0) {
+            if (hasToken) args++;
+            break;
+          }
+        } else if (c === ',' && depth === 1) {
+          args++;
+          hasToken = false;
+        } else if (!/\s/.test(c)) {
+          hasToken = true;
+        }
+        j++;
+      }
+      counts.push(args);
+      i = j;
+    }
+  }
+  return counts;
+}
+
+test('T-08 visual edge inventory: locks per-file allowed marks (remove-only burndown, new files unmarked) and wires beforePic', async () => {
+  assert.equal(VISUAL_EDGE_ALLOWED_MARKS.size, 37);
   const dir = path.join(repo, 'tools', 'e2e', 'scenarios', 'visual');
+  // Scope: the 37 gated `*-edge.mjs` scenarios (diagnostic `*-probe.mjs` files with `covers: []` intentionally inspect raw single-picture profiles).
   const edgeFiles = fs.readdirSync(dir)
     .filter((f) => f.endsWith('-edge.mjs') && f !== 'cursor-window-edge.mjs')
     .sort();
-  assert.equal(edgeFiles.length, 37);
-  const unmarked = [];
-  const markedNew = [];
-  const markedTracked = [];
+  const entries = [];
   for (const file of edgeFiles) {
-    const sc = (await import(pathToFileURL(path.join(dir, file)).href)).default;
-    if (sc.expectFail == null) unmarked.push(file);
-    else if (sc.expectFail === 'new') markedNew.push(file);
-    else markedTracked.push([file, sc.expectFail]);
+    const filePath = path.join(dir, file);
+    const src = fs.readFileSync(filePath, 'utf8');
+    for (const argCount of findEdgeReadingsArgCounts(src)) {
+      assert.ok(
+        argCount >= 3,
+        `${file}: direct edgeReadings() calls must pass beforePic (3rd arg), got ${argCount} args`,
+      );
+    }
+    const sc = (await import(pathToFileURL(filePath).href)).default;
+    entries.push([file, sc.expectFail ?? null]);
   }
-  assert.equal(markedNew.length, 33);
-  assert.deepEqual(markedTracked, [['theme-veela-edge.mjs', '#2074']]);
-  assert.deepEqual(unmarked, [
-    'window-right-click-channel-rack-edge.mjs',
-    'window-right-click-mixer-edge.mjs',
-    'window-tedgebrowser-edge.mjs',
-  ]);
+  const summary = assertVisualEdgeInventory(entries);
+  assert.ok(summary.unmarked >= VISUAL_EDGE_BASELINE_UNMARKED.length);
+
+  // Parser check: multi-line, nested-call, and commented edgeReadings() invocations are handled accurately
+  assert.deepEqual(
+    findEdgeReadingsArgCounts('// edgeReadings(pic, rect)\nedgeReadings(\n  await picture(guest),\n  rectOf(w),\n)'),
+    [2],
+  );
+  assert.deepEqual(findEdgeReadingsArgCounts('edgeReadings(\n  await picture(guest),\n  rectOf(w),\n  before,\n)'), [3]);
+
+  // Monotonic burndown: removing baseline 'new' marks and/or clearing #2074 passes
+  const burnedDown = entries.map(([file, mark]) =>
+    file === 'dpr-1-edge.mjs' || file === 'theme-veela-edge.mjs' ? [file, null] : [file, mark],
+  );
+  const burnedSummary = assertVisualEdgeInventory(burnedDown);
+  assert.equal(burnedSummary.markedNew, summary.markedNew - 1);
+  assert.equal(burnedSummary.markedTracked, 0);
+
+  // Adding a new unmarked edge scenario passes; adding any mark on a new scenario fails closed
+  assertVisualEdgeInventory([...entries, ['window-extra-edge.mjs', null]]);
+  assert.throws(
+    () => assertVisualEdgeInventory([...entries, ['window-extra-edge.mjs', 'new']]),
+    /must remain unmarked/,
+  );
+  assert.throws(
+    () => assertVisualEdgeInventory([...entries, ['window-extra-edge.mjs', '#9999']]),
+    /must remain unmarked/,
+  );
+
+  // Regression guard 1: re-marking any baseline unmarked scenario fails closed
+  for (const baselineFile of VISUAL_EDGE_BASELINE_UNMARKED) {
+    const regressed = burnedDown.map(([file, mark]) => (file === baselineFile ? [file, 'new'] : [file, mark]));
+    assert.throws(() => assertVisualEdgeInventory(regressed), /must remain unmarked/);
+  }
+
+  // Regression guard 2: swapping a baseline 'new' mark to an arbitrary issue '#2521' or downgrading #2074 fails closed
+  const swappedToIssue = entries.map(([file, mark]) => (file === 'dpr-1-edge.mjs' ? [file, '#2521'] : [file, mark]));
+  assert.throws(() => assertVisualEdgeInventory(swappedToIssue), /may only keep "new" or be removed/);
+  const veelaDowngraded = entries.map(([file, mark]) => (file === 'theme-veela-edge.mjs' ? [file, 'new'] : [file, mark]));
+  assert.throws(() => assertVisualEdgeInventory(veelaDowngraded), /may only keep "#2074" or be removed/);
+  const veelaSwapped = entries.map(([file, mark]) => (file === 'theme-veela-edge.mjs' ? [file, '#9999'] : [file, mark]));
+  assert.throws(() => assertVisualEdgeInventory(veelaSwapped), /may only keep "#2074" or be removed/);
+
+  // Regression guard 3: deleting any baseline visual edge scenario fails closed
+  assert.throws(() => assertVisualEdgeInventory(entries.slice(1)), /baseline visual edge scenario missing/);
 });
 
 test('T-08 visual.mjs analyzeBlackTiles: enforces strict containment for inBrowser and reports canonical non-aliased fields', () => {
