@@ -9,3 +9,6 @@ publish.workspace = true
 [[bin]]
 name = "ss-build"
 path = "src/main.rs"
+
+[dev-dependencies]
+ss-wasmgen = { path = "../ss-wasmgen" }
