@@ -102,3 +102,12 @@ describe('the failures of the desktop reach resyncAfterFailure (A-09, render-wor
     expect(src).toMatch(/const wait = resyncWait\(resyncSentAt, performance\.now\(\), RESYNC_MIN_MS\);/);
   });
 });
+
+describe('the GL FIFO is drained while the opener is hidden (render-worker.ts)', () => {
+  const src = readFileSync(new URL('../../src/engine/render-worker.ts', import.meta.url), 'utf8');
+  it('GUARD: a hidden opener replays the GL FIFO from a timer with or without a detached canvas (frame() does not run while hidden, and a full FIFO stops GL)', () => {
+    expect(src).toMatch(
+      /function syncHiddenPoll\(\): void \{[\s\S]*?if \(openerHidden\) \{\s*hiddenPoll \?\?= setInterval\(\(\) => \{\s*replayPluginGl\(\);/,
+    );
+  });
+});

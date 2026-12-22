@@ -40,6 +40,7 @@ stack-size=8388608
 --export=ss_wasm_thread_entry
 --export=ss_os_thread_entry
 --export=ss_host_post_input
+--export=ss_gl_queue_state
 --export=ss_asio_stats
 --export=ss_interp_calls
 --export=ss_interp_insns

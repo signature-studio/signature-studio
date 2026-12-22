@@ -4,6 +4,8 @@
 // memory (UNPACK_ROW_LENGTH = the surface's stride; no JS copy and no conversion: the surface is B, G, R, X and the fragment shader reorders the bytes), then draws the windows as quads in the order given: only the rectangles that were written are drawn again (a scissor box each; the canvas keeps the rest of its picture), and an arrangement change draws the whole screen. It knows nothing about
 // window classes: the engine worker marks the windows that get a frame (contrastFrame), and nothing else is decided here. Moving, restacking or hiding a window uploads no pixel.
 import type { DeskPresentStats, DeskState } from './desk.ts';
+import { GlBridge, type GlFrame, type GlRecord } from './gl-bridge.ts';
+import type { GlRecovery } from './gl-recovery.ts';
 
 export const SCENE_MAGIC = 0x4e454353; // bytes 'S' 'C' 'E' 'N'
 export const SCENE_VERSION = 3;
@@ -235,19 +237,21 @@ out vec4 o;
 void main() {
   vec2 p = floor(v_px);
   if (p.x < u_region.x || p.y < u_region.y || p.x >= u_region.z || p.y >= u_region.w) discard;
-  if (u_mode == 4) {
+  int mode = u_mode & 7;
+  bool fromGl = u_mode >= 8;
+  if (mode == 4) {
     vec2 edge = min(p, u_rect.zw - 1.0 - p);
     if (min(edge.x, edge.y) < ${FRAME_PX}.0) { o = vec4(vec3(0.04), 1.0); return; }
   }
-  vec4 t = texture(u_tex, v_uv);
-  vec3 c = t.bgr;
-  if (u_mode == 0 || u_mode == 4) { o = vec4(c, 1.0); return; }
-  if (u_mode == 3) {
+  vec4 t = texture(u_tex, fromGl ? vec2(v_uv.x, 1.0 - v_uv.y) : v_uv);
+  vec3 c = fromGl ? t.rgb : t.bgr;
+  if (mode == 0 || mode == 4) { o = vec4(c, 1.0); return; }
+  if (mode == 3) {
     if (p.x >= u_inner.x && p.y >= u_inner.y && p.x < u_inner.z && p.y < u_inner.w) { o = vec4(c, 1.0); return; }
     o = vec4(c, t.a);
     return;
   }
-  if (u_mode == 1) {
+  if (mode == 1) {
     if (u_use_key != 0 && all(lessThan(abs(c - u_key), vec3(0.5 / 255.0)))) discard;
     o = vec4(c * u_alpha, u_alpha);
     return;
@@ -336,6 +340,9 @@ function screenRects(list: Rect[], w: number, h: number): Rect[] {
 }
 
 export class GlDeskPresenter {
+  private pluginGl: GlBridge | null = null;
+  /** The window missed a batch: its GL is off for the rest of the session, and the desk is still presented. */
+  private glUnavailable = false;
   readonly stats: DeskPresentStats & {
     drawMs: number;
     uploads: number;
@@ -511,6 +518,7 @@ export class GlDeskPresenter {
   setLost(lost: boolean): void {
     this.lost = lost;
     this.pending = null;
+    if (lost) this.pluginGl = null;
     if (!lost) {
       this.readFbo = null;
       this.drawFbo = null;
@@ -747,7 +755,62 @@ export class GlDeskPresenter {
     return this.upload() > 0 ? this.commit() : 0;
   }
 
+  /** Bring up a restored or newly attached canvas even when the guest is idle. */
+  syncGl(recovery: GlRecovery, report: (message: string) => void, lost: () => void): boolean {
+    if (this.pluginGl || !recovery.gen) return false;
+    return this.runGl(report, lost, (bridge) => recovery.restore(bridge));
+  }
+
+  /** Replay outside the GDI scene gate. The next commit samples the swapped GPU front buffers. */
+  replayGl(frame: GlFrame, report: (message: string) => void, lost: () => void, records?: GlRecord[]): boolean {
+    return this.runGl(report, lost, (bridge) => {
+      bridge.replay(frame, records);
+    });
+  }
+
+  private runGl(report: (message: string) => void, lost: () => void, run: (bridge: GlBridge) => void): boolean {
+    if (this.glUnavailable || this.pluginContextLost()) return false;
+    try {
+      this.pluginGl ??= new GlBridge(this.gl, undefined, report);
+      run(this.pluginGl);
+      if (this.pluginContextLost()) return false;
+      return this.redrawGl();
+    } catch (e) {
+      if (this.pluginContextLost()) return false;
+      this.glUnavailable = true;
+      report(String(e));
+      lost();
+      return this.stopGl();
+    }
+  }
+
+  private pluginContextLost(): boolean {
+    if (this.lost) return true;
+    if (!this.gl.isContextLost()) return false;
+    // Loss can be observed by WebGL before the worker receives the context-loss event.
+    this.pluginGl = null;
+    return true;
+  }
+
+  stopGl(): boolean {
+    this.pluginGl?.dispose();
+    this.pluginGl = null;
+    return this.redrawGl();
+  }
+
+  private redrawGl(): boolean {
+    if (this.pending) {
+      this.pending.whole = true;
+    } else {
+      if (!this.scene) return false;
+      this.pending = { sc: this.scene, whole: true, rects: [], count: 1 };
+    }
+    return true;
+  }
+
   dispose(): void {
+    this.pluginGl?.dispose();
+    this.pluginGl = null;
     this.pending = null;
     this.scene = null;
     this.gl.getExtension('WEBGL_lose_context')?.loseContext();
@@ -854,6 +917,37 @@ export class GlDeskPresenter {
     return px;
   }
 
+  /** the constant alpha (modes 1 and 2) and the colour key (mode 1) of a layered quad; each uniform is set only when it changed, and a GL child quad sets its own */
+  private setLayer(mode: number, alpha: number, keyed: boolean, key: number): void {
+    const gl = this.gl;
+    const a = alpha / 255;
+    if (this.uAlpha !== a) {
+      gl.uniform1f(this.loc.u_alpha as WebGLUniformLocation, a);
+      this.uAlpha = a;
+      this.stats.glCalls++;
+    }
+    if (mode !== 1) return;
+    const uk = keyed ? 1 : 0;
+    if (this.uUseKey !== uk) {
+      gl.uniform1i(this.loc.u_use_key as WebGLUniformLocation, uk);
+      this.uUseKey = uk;
+      this.stats.glCalls++;
+    }
+    if (keyed) {
+      const k = key & 0xffffff;
+      if (this.uKey !== k) {
+        gl.uniform3f(
+          this.loc.u_key as WebGLUniformLocation,
+          (k & 255) / 255,
+          ((k >> 8) & 255) / 255,
+          ((k >> 16) & 255) / 255,
+        );
+        this.uKey = k;
+        this.stats.glCalls++;
+      }
+    }
+  }
+
   private drawWindows(sc: SceneState): void {
     const gl = this.gl;
     for (const w of sc.windows) {
@@ -906,37 +1000,32 @@ export class GlDeskPresenter {
           this.stats.glCalls++;
         }
       } else if (mode === 1 || mode === 2) {
-        const a = alpha / 255;
-        if (this.uAlpha !== a) {
-          gl.uniform1f(this.loc.u_alpha as WebGLUniformLocation, a);
-          this.uAlpha = a;
-          this.stats.glCalls++;
-        }
-        if (mode === 1) {
-          const uk = keyed ? 1 : 0;
-          if (this.uUseKey !== uk) {
-            gl.uniform1i(this.loc.u_use_key as WebGLUniformLocation, uk);
-            this.uUseKey = uk;
-            this.stats.glCalls++;
-          }
-          if (keyed) {
-            const k = w.key & 0xffffff;
-            if (this.uKey !== k) {
-              gl.uniform3f(
-                this.loc.u_key as WebGLUniformLocation,
-                (k & 255) / 255,
-                ((k >> 8) & 255) / 255,
-                ((k >> 16) & 255) / 255,
-              );
-              this.uKey = k;
-              this.stats.glCalls++;
-            }
-          }
-        }
+        this.setLayer(mode, alpha, keyed, w.key);
       }
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       this.stats.draws++;
       this.stats.glCalls++;
+      if (this.pluginGl) {
+        for (const { texture, window } of this.pluginGl.windows(w.lid)) {
+          const [x, y, width, height] = window.rect;
+          const [l, t, r, b] = window.clip;
+          const x0 = Math.max(w.cl, l, x),
+            y0 = Math.max(w.ct, t, y);
+          const x1 = Math.min(w.cr, r, x + width),
+            y1 = Math.min(w.cb, b, y + height);
+          if (x0 >= x1 || y0 >= y1) continue;
+          this.bindTex(texture);
+          gl.uniform4f(this.loc.u_rect as WebGLUniformLocation, w.x + x, w.y + y, width, height);
+          gl.uniform4f(this.loc.u_region as WebGLUniformLocation, x0 - x, y0 - y, x1 - x, y1 - y);
+          gl.uniform1i(this.loc.u_mode as WebGLUniformLocation, (mode === 1 || mode === 2 ? mode : 0) | 8);
+          if (mode === 1 || mode === 2) this.setLayer(mode, alpha, keyed, w.key);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          this.uRect0 = this.uReg0 = Number.NaN;
+          this.uMode = -1;
+          this.stats.draws++;
+          this.stats.glCalls += 4;
+        }
+      }
     }
   }
 

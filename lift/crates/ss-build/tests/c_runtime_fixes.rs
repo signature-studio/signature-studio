@@ -1785,16 +1785,7 @@ fn run_c_runtime_suite(suite: &str) {
     fs::write(&c_path, C_TEST_HARNESS).expect("write C test harness");
 
     let compile = Command::new("cc")
-        .args([
-            "-std=gnu11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
-        ])
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .arg(runtime_dir.join("ss_oleaut.c"))
@@ -2354,16 +2345,7 @@ fn winmm_midi_devices_open_send_and_close_with_handle_checks() {
     fs::write(&c_path, C_WINMM_MIDI_HARNESS).expect("write C winmm MIDI harness");
 
     let compile = Command::new("cc")
-        .args([
-            "-std=gnu11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
-        ])
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .arg("-o")
@@ -3000,16 +2982,7 @@ fn run_memdc_caps_suite(dpr: Option<&str>, want_dpi: &str) {
     fs::write(&c_path, C_MEMDC_CAPS_HARNESS).expect("write C memdc caps harness");
 
     let compile = Command::new("cc")
-        .args([
-            "-std=gnu11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
-        ])
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .arg(runtime_dir.join("ss_gdc.c"))
@@ -4997,16 +4970,7 @@ fn run_vfs_suite(suite: &str) -> String {
     fs::write(&c_path, C_VFS_PERSIST_HARNESS).expect("write C vfs persist harness");
 
     let compile = Command::new("cc")
-        .args([
-            "-std=gnu11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
-        ])
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .arg(runtime_dir.join("ss_vfs.c"))
@@ -5891,9 +5855,6 @@ fn compile_gdi_text_harness(tag: &str) -> (TempFiles, PathBuf) {
             "-Wall",
             "-Wextra",
             "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
             "-Dfree=gdi_test_free",
         ])
         .arg(format!("-I{}", runtime_dir.display()))
@@ -6589,16 +6550,7 @@ fn ilvideo_weak_link_without_ss_thread() {
     fs::write(&c_path, C_ILVIDEO_WEAK_HARNESS).expect("write C ilvideo weak harness");
 
     let compile = Command::new("cc")
-        .args([
-            "-std=gnu11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
-        ])
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .arg(runtime_dir.join("ss_load.c"))
@@ -6641,17 +6593,7 @@ fn ilvideo_load_defers_cooperative_slice() {
     fs::write(&c_path, C_ILVIDEO_THREAD_HARNESS).expect("write C ilvideo thread harness");
 
     let compile = Command::new("cc")
-        .args([
-            "-std=gnu11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
-            "-Wno-clobbered",
-        ])
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-clobbered"])
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .arg(runtime_dir.join("ss_thread.c"))
@@ -6902,16 +6844,7 @@ fn undo_redo_key_chords_round_trip_through_input() {
     fs::write(&c_path, C_INPUT_UNDO_REDO_HARNESS).expect("write C undo/redo input harness");
 
     let compile = Command::new("cc")
-        .args([
-            "-std=gnu11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
-        ])
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .arg(runtime_dir.join("ss_input.c"))
@@ -7089,17 +7022,7 @@ fn os_workers_cap_pro_audio_pool_threads_and_shrink_their_stack() {
     fs::write(&c_path, C_OS_WORKER_CAP_HARNESS).expect("write C OS worker cap harness");
 
     let compile = Command::new("cc")
-        .args([
-            "-std=gnu11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
-            "-Wno-clobbered",
-        ])
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-clobbered"])
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .arg(runtime_dir.join("ss_sys.c"))
@@ -7673,17 +7596,7 @@ fn run_native_thread_harness_output(tag: &str, scenario: &str) -> std::process::
     fs::write(&c_path, C_THREAD_PLACE_HARNESS).expect("write native thread harness");
 
     let compile = Command::new("cc")
-        .args([
-            "-std=gnu11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
-            "-Wno-clobbered",
-        ])
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-clobbered"])
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .args([
@@ -8272,16 +8185,7 @@ fn run_alphablend_suite(suite: &str) {
 
     fs::write(&c_path, C_ALPHABLEND_HARNESS).expect("write C AlphaBlend harness");
     let compile = Command::new("cc")
-        .args([
-            "-std=gnu11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
-        ])
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .arg(runtime_dir.join("ss_gdc.c"))
@@ -8540,9 +8444,6 @@ fn run_sysmenu_suite(suite: &str) {
             "-Wall",
             "-Wextra",
             "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
             // ss_win.c compares an int with a size_t at two lines (356, 8083); the product build does not pass -Wextra.
             "-Wno-sign-compare",
         ])
@@ -8753,9 +8654,6 @@ fn run_defwndproc_suite(suite: &str) {
             "-Wall",
             "-Wextra",
             "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
             // ss_win.c compares an int with a size_t at two lines (356, 8083); the product build does not pass -Wextra.
             "-Wno-sign-compare",
         ])
@@ -9760,9 +9658,6 @@ fn run_msgbox_suite(suite: &str) {
             "-Wall",
             "-Wextra",
             "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
             // ss_win.c compares an int with a size_t at two lines (356, 8083); the product build does not pass -Wextra.
             "-Wno-sign-compare",
             "-pthread",
@@ -10001,16 +9896,7 @@ fn d3d8_module_loads_and_has_no_export() {
 
     fs::write(&c_path, C_D3D8_HARNESS).expect("write C d3d8 harness");
     let compile = Command::new("cc")
-        .args([
-            "-std=gnu11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
-        ])
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .arg(runtime_dir.join("ss_load.c"))
@@ -10073,6 +9959,7 @@ typedef struct { const char *dll; int ordinal; uint64_t va; } wrp1_ord_row;
 
 /* the answers of the runtime that the glue needs (the test links harness/two/wrp1_vst3.c and runtime/ss_realmod.c) */
 uint64_t R[16];
+ss_eflags FL;
 ss_xmm X[16];
 _Thread_local ss_f80 ss_x87_r[8];
 _Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
@@ -10365,16 +10252,7 @@ fn run_wrp1_vst3_suite(suite: &str) {
 
     /* -O0 as the real-module harnesses: at -O2 the weak default ss_realmod_count (0, runtime/ss_realmod.c) is folded in that unit, and the table of this harness is not seen */
     let compile = Command::new("cc")
-        .args([
-            "-std=gnu11",
-            "-O0",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
-        ])
+        .args(["-std=gnu11", "-O0", "-Wall", "-Wextra", "-Werror"])
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .arg(harness_dir.join("wrp1_vst3.c"))
@@ -10617,16 +10495,7 @@ fn imagehlp_answers_the_pe_header_of_a_mapped_view() {
     fs::write(&c_path, C_IMAGEHLP_VIEW_HARNESS).expect("write C ImageNtHeader view harness");
 
     let compile = Command::new("cc")
-        .args([
-            "-std=gnu11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
-        ])
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .arg(runtime_dir.join("ss_imagehlp.c"))
@@ -10791,6 +10660,7 @@ const C_REALMOD_MAP_FAIL_HARNESS: &str = r#"
 
 uint64_t R[16];
 ss_xmm X[16];
+ss_eflags FL;
 _Thread_local ss_f80 ss_x87_r[8];
 _Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
 const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
@@ -10918,16 +10788,7 @@ fn run_linked_c_harness_output(
     fs::write(&c_path, harness).expect("write C harness");
 
     let compile = Command::new("cc")
-        .args([
-            "-std=gnu11",
-            opt,
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
-        ])
+        .args(["-std=gnu11", opt, "-Wall", "-Wextra", "-Werror"])
         .args(cc_flags)
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
@@ -13067,9 +12928,6 @@ fn run_win_linked_c_harness(tag: &str, harness: &str) {
             "-Wall",
             "-Wextra",
             "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
             // ss_win.c compares an int with a size_t at two lines (356, 8083); the product build does not pass -Wextra.
             "-Wno-sign-compare",
         ])
@@ -14532,16 +14390,7 @@ fn run_dsound_output_harness() {
     let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
     fs::write(&c_path, C_DSOUND_OUTPUT_HARNESS).expect("write DirectSound C harness");
     let compile = Command::new("cc")
-        .args([
-            "-std=gnu11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-attributes",
-            "-Wno-deprecated-declarations",
-            "-Wno-maybe-uninitialized",
-        ])
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
         .arg("-lm")
@@ -14594,16 +14443,23 @@ fn dsound_output_follows_the_listed_device_and_a_default_create_never_displaces_
     run_dsound_output_harness();
 }
 
-const C_GL_COMMAND_RING_HARNESS: &str = r#"
+/// The OpenGL bridge (ss_opengl.c, Issue #2516): the WGL contexts, the state calls as command records, and the frame SwapBuffers publishes.
+/// Each suite runs in its own process, because the bridge keeps its state in statics.
+const C_OPENGL_HARNESS: &str = r#"
 #include <pthread.h>
-#include <stdatomic.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#include "ss_gl_ring.h"
+#include "ss_runtime.h"
+#include "ss_xmm.h"
+#include "ss_opengl.h"
+#include "ss_modules.h"
+#include "ss_gdc.h"
+#include "ss_win.h"
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -14612,280 +14468,928 @@ const C_GL_COMMAND_RING_HARNESS: &str = r#"
     } \
 } while (0)
 
-#define RING_CAP 4096u
-#define RECORDS 200000u
-#define CLOSE_CAP 256u
-#define CLOSE_REC 40u
+uint64_t R[16];
+ss_eflags FL;
+ss_xmm X[16];
 
-static ss_gl_ring_t *ring;
-static int producer_rc;
-static uint32_t producer_puts;
+#define DC1 0x1000u
+#define DC2 0x1001u
+#define DC3 0x1002u
+#define CTX_BASE 0x6000u
+#define GL_INVALID_ENUM_ 0x0500u
+#define GL_INVALID_VALUE_ 0x0501u
 
-static uint32_t get_u32(const unsigned char *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+static uint8_t pfd[40];
+static int surface_fixture;
+
+int ss_gdc_dc_info(uint64_t dc, ss_gdc_info *out) {
+    if (dc < DC1 || dc > DC3) return 0;
+    memset(out, 0, sizeof *out);
+    out->hwnd = dc + 0x2000u;
+    return 1;
 }
 
-static void fill_pattern(unsigned char *p, uint32_t n, unsigned seed)
-{
-    uint32_t i;
-
-    for (i = 0; i < n; i++) p[i] = (unsigned char)(seed + i * 7u);
+int ss_win_dc_query(uint64_t hwnd, ss_win_dcq *out) {
+    if (hwnd < DC1 + 0x2000u || hwnd > DC3 + 0x2000u) return 0;
+    memset(out, 0, sizeof *out);
+    if (surface_fixture) {
+        out->root_lid = 7;
+        out->org_x = 10;
+        out->org_y = 12;
+        out->cx = 80;
+        out->cy = 40;
+        out->clip_l = 15;
+        out->clip_t = 20;
+        out->clip_r = 75;
+        out->clip_b = 51;
+        out->visible = 1;
+    }
+    return 1;
 }
 
-static void put_pattern(ss_gl_ring_t *r, uint32_t n, unsigned seed)
-{
-    unsigned char p[64];
-
-    fill_pattern(p, n, seed);
-    CHECK(ss_gl_ring_put(r, p, n) == SS_GL_RING_OK);
+static void set_pfd(void) {
+    memset(pfd, 0, sizeof pfd);
+    pfd[0] = 40;
+    pfd[4] = 0x04 | 0x20;
+    pfd[9] = 32;
 }
 
-static void take_pattern(ss_gl_ring_t *r, uint32_t n, unsigned seed)
-{
-    unsigned char p[64], buf[64];
-    uint32_t len = 0;
-
-    fill_pattern(p, n, seed);
-    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1);
-    CHECK(len == n);
-    CHECK(memcmp(buf, p, n) == 0);
+static void make_dc(uint64_t hdc) {
+    R[1] = hdc;
+    R[2] = 1;
+    R[8] = (uint64_t)(uintptr_t)pfd;
+    ss_imp_SetPixelFormat();
+    CHECK(R[0] == 1u);
 }
 
-static void single_thread(void)
-{
-    static uint64_t mem[(SS_GL_RING_DATA_OFFSET + 64u) / 8u];
-    const unsigned char *b = (const unsigned char *)mem;
-    unsigned char rec[64], buf[64];
-    uint32_t len = 0, seed;
-    ss_gl_ring_t *r;
-
-    CHECK(ss_gl_ring_init(mem, 6u) == NULL);
-    CHECK(ss_gl_ring_init(mem, 0u) == NULL);
-    CHECK(ss_gl_ring_init((unsigned char *)mem + 4, 64u) == NULL);
-    r = ss_gl_ring_init(mem, 64u);
-    CHECK(r != NULL);
-    CHECK(b[0] == 1u && b[4] == 64u && b[8] == 0u && b[16] == 0u && b[24] == 0u);
-
-    CHECK(ss_gl_ring_put(r, "abcde", 5u) == SS_GL_RING_OK);
-    CHECK(b[16] == 12u);
-    CHECK(ss_gl_ring_put(r, "", 0u) == SS_GL_RING_OK);
-    CHECK(b[16] == 16u);
-    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1 && len == 5u && memcmp(buf, "abcde", 5u) == 0);
-    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1 && len == 0u);
-    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 0);
-    CHECK(b[24] == 16u);
-
-    for (seed = 0; seed < 3u; seed++) put_pattern(r, 10u, seed);
-    CHECK(b[16] == 64u);
-    for (seed = 0; seed < 3u; seed++) take_pattern(r, 10u, seed);
-    CHECK(b[24] == 64u);
-    for (seed = 3; seed < 6u; seed++) put_pattern(r, 10u, seed);
-    for (seed = 3; seed < 6u; seed++) take_pattern(r, 10u, seed);
-    CHECK(b[24] == 112u);
-    put_pattern(r, 20u, 9u);
-    CHECK(b[16] == 152u);
-    CHECK(b[32 + 48] == 0xFFu && b[32 + 51] == 0xFFu);
-    CHECK(b[32] == 20u && b[33] == 0u);
-    take_pattern(r, 20u, 9u);
-    CHECK(b[24] == 152u);
-
-    r = ss_gl_ring_init(mem, 64u);
-    CHECK(r != NULL);
-    fill_pattern(rec, 64u, 5u);
-    CHECK(ss_gl_ring_put(r, rec, 29u) == SS_GL_RING_TOO_LARGE);
-    CHECK(ss_gl_ring_put(r, rec, 36u) == SS_GL_RING_TOO_LARGE);
-    CHECK(b[16] == 0u);
-    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 0);
-    CHECK(ss_gl_ring_put(r, rec, 28u) == SS_GL_RING_OK);
-    CHECK(b[16] == 32u);
-    CHECK(ss_gl_ring_take(r, buf, 27u, &len) == SS_GL_RING_TOO_LARGE);
-    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1 && len == 28u && memcmp(buf, rec, 28u) == 0);
-
-    /* The write position is 36 of 64: a 28-byte record (slot 32) wraps and wastes 28 bytes, so it needs all 60 bytes of room, which an empty ring has. */
-    CHECK(ss_gl_ring_put(r, rec, 0u) == SS_GL_RING_OK);
-    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1 && len == 0u);
-    CHECK(b[16] == 36u && b[24] == 36u);
-    CHECK(ss_gl_ring_put(r, rec, 28u) == SS_GL_RING_OK);
-    CHECK(b[16] == 96u);
-    CHECK(b[32 + 36] == 0xFFu && b[32 + 39] == 0xFFu);
-    CHECK(b[32] == 28u && b[33] == 0u);
-    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1 && len == 28u && memcmp(buf, rec, 28u) == 0);
-    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 0);
-    CHECK(b[24] == 96u);
-
-    ss_gl_ring_close(r);
-    CHECK(b[8] == 1u);
-    CHECK(ss_gl_ring_put(r, rec, 4u) == SS_GL_RING_CLOSED);
+static uint64_t make_ctx(uint64_t hdc) {
+    R[1] = hdc;
+    ss_imp_wglCreateContext();
+    return R[0];
 }
 
-static uint32_t record_len(uint32_t seq)
-{
-    return 4u + (seq * 37u) % 253u;
+static int make_current(uint64_t hdc, uint64_t ctx) {
+    R[1] = hdc;
+    R[2] = ctx;
+    ss_imp_wglMakeCurrent();
+    return (int)R[0];
 }
 
-static void build_record(unsigned char *p, uint32_t seq)
-{
-    uint32_t i;
-
-    p[0] = (unsigned char)seq;
-    p[1] = (unsigned char)(seq >> 8);
-    p[2] = (unsigned char)(seq >> 16);
-    p[3] = (unsigned char)(seq >> 24);
-    for (i = 4; i < record_len(seq); i++) p[i] = (unsigned char)(seq + i);
+static uint64_t swap(uint64_t hdc) {
+    R[1] = hdc;
+    ss_imp_SwapBuffers();
+    return R[0];
 }
 
-static void check_record(const unsigned char *p, uint32_t len, uint32_t seq)
-{
-    uint32_t i;
-
-    CHECK(len == record_len(seq));
-    CHECK(get_u32(p) == seq);
-    for (i = 4; i < len; i++) CHECK(p[i] == (unsigned char)(seq + i));
+static uint32_t get_error(void) {
+    ss_imp_glGetError();
+    return (uint32_t)R[0];
 }
 
-static void *produce_all(void *arg)
-{
-    unsigned char buf[260];
-    uint32_t seq;
+static void args(uint64_t a1, uint64_t a2, uint64_t a8, uint64_t a9) {
+    R[1] = a1;
+    R[2] = a2;
+    R[8] = a8;
+    R[9] = a9;
+}
 
+/* Inspect the native producer links; the public wire links are wasm32 addresses. A freed node is filled with a pattern, so a reader that
+ * still holds a node the producer freed early fails its checks instead of reading the old bytes. */
+#include <malloc.h>
+static void test_free(void *p) {
+    if (p) memset(p, 0xDB, malloc_usable_size(p));
+    free(p);
+}
+#define free(p) test_free(p)
+#include "ss_opengl.c"
+#undef free
+
+/* The guest thread (ss_thread.c slot) the calls are made for; the suites switch it to act as another thread. Defined after the include, so
+ * ss_opengl.c sees only the weak declaration of ss_thread.h. */
+static unsigned harness_slot;
+unsigned ss_thread_current(void) { return harness_slot; }
+static int notices;
+static const char *last_notice;
+/* The notice's modal loop runs guest window procedures, and ss_call_guest does not preserve R[0]: the stub writes it the same way. */
+static int notice_runs_guest;
+void ss_msgbox_notice(const char *text) {
+    notices++;
+    last_notice = text;
+    if (notice_runs_guest) R[0] = 0xdeadbeefu;
+}
+
+static uint64_t current_context(void) {
+    ss_imp_wglGetCurrentContext();
+    return R[0];
+}
+
+static void suite_thread_exit(void) {
+    uint64_t c1, c2;
+
+    set_pfd();
+    make_dc(DC1);
+    c1 = make_ctx(DC1);
+    c2 = make_ctx(DC1);
+    CHECK(make_current(DC1, c1) == 1);
+    harness_slot = 1;
+    CHECK(make_current(DC1, c2) == 1 && current_context() == c2);
+    ss_gl_cleanup_thread(1);
+    CHECK(current_context() == 0u);
+    R[1] = c2;
+    ss_imp_wglDeleteContext();
+    CHECK(R[0] == 1u);
+    harness_slot = 0;
+    CHECK(current_context() == c1);
+    printf("ok thread-exit\n");
+}
+
+#define THREAD_FRAMES 3000u
+#define STALL_AFTER 10u
+#define PRODUCE_LIMIT 4000000u
+
+/* Only the producer thread touches the GL state (the stream owner is its tid); the reader reads frames and queue words through atomics. */
+static struct gl_batch *first_seen;
+static uint32_t produced_last;
+
+static void produce_setup(void) {
+    set_pfd();
+    make_dc(DC1);
+    CHECK(make_current(DC1, make_ctx(DC1)) == 1);
+}
+
+static void *produce_frames(void *arg) {
+    uint32_t k;
     (void)arg;
-    for (seq = 0; seq < RECORDS; seq++) {
-        build_record(buf, seq);
-        CHECK(ss_gl_ring_put(ring, buf, record_len(seq)) == SS_GL_RING_OK);
+    produce_setup();
+    for (k = 1; k <= THREAD_FRAMES; k++) {
+        args(k, 0, 4, 4);
+        ss_imp_glViewport();
+        CHECK(swap(DC1) == 1u);
+        if (k == 1) __atomic_store_n(&first_seen, first_batch, __ATOMIC_RELEASE);
     }
     return NULL;
 }
 
-static void two_threads(void)
-{
-    static uint64_t mem[(SS_GL_RING_DATA_OFFSET + RING_CAP) / 8u];
-    unsigned char buf[260];
-    pthread_t t;
-    uint32_t got = 0, len = 0;
-
-    ring = ss_gl_ring_init(mem, RING_CAP);
-    CHECK(ring != NULL);
-    CHECK(pthread_create(&t, NULL, produce_all, NULL) == 0);
-    while (got < RECORDS) {
-        int rc = ss_gl_ring_take(ring, buf, sizeof buf, &len);
-
-        if (rc == 0) continue;
-        CHECK(rc == 1);
-        check_record(buf, len, got);
-        got++;
-    }
-    CHECK(pthread_join(t, NULL) == 0);
-    CHECK(ss_gl_ring_take(ring, buf, sizeof buf, &len) == 0);
-    CHECK(atomic_load(&ring->write) == atomic_load(&ring->read));
-}
-
-static void *produce_until_closed(void *arg)
-{
-    unsigned char rec[CLOSE_REC];
-    int rc;
-
+static void *produce_until_failed(void *arg) {
+    uint32_t k;
     (void)arg;
-    memset(rec, 0xAB, sizeof rec);
-    do {
-        rc = ss_gl_ring_put(ring, rec, sizeof rec);
-        if (rc == SS_GL_RING_OK) producer_puts++;
-    } while (rc == SS_GL_RING_OK);
-    producer_rc = rc;
+    produce_setup();
+    for (k = 1; k <= PRODUCE_LIMIT; k++) {
+        args(k, 0, 4, 4);
+        ss_imp_glViewport();
+        swap(DC1);
+        if (__atomic_load_n(&queue.failed, __ATOMIC_ACQUIRE)) break;
+        if (k == 1) __atomic_store_n(&first_seen, first_batch, __ATOMIC_RELEASE);
+    }
+    CHECK(k <= PRODUCE_LIMIT);
+    __atomic_store_n(&produced_last, sequence, __ATOMIC_RELEASE);
     return NULL;
 }
 
-static void wait_fill(void)
-{
-    uint64_t rd, w;
-
-    do {
-        rd = atomic_load(&ring->read);
-        w = atomic_load(&ring->write);
-    } while (w - rd < 160u);
+static void check_frame(const struct gl_batch *b, uint32_t gen) {
+    CHECK(b->frame.magic == SS_GL_FRAME_MAGIC && b->frame.version == SS_GL_FRAME_VERSION);
+    CHECK(b->frame.gen == gen);
+    if (gen > 1) CHECK(b->frame.ring[1] == gen);
+    CHECK(b->frame.ring[b->frame.words - 1u] == 0x01000008u);
 }
 
-static int next_put_blocked(uint64_t rd, uint64_t w)
-{
-    const uint32_t slot = 4u + CLOSE_REC;
-    const uint32_t off = (uint32_t)(w % CLOSE_CAP);
-    const uint32_t rem = CLOSE_CAP - off;
-    const uint64_t need = slot <= rem ? slot : (uint64_t)rem + slot;
-
-    return w - rd + need > CLOSE_CAP;
+static struct gl_batch *wait_first(void) {
+    struct gl_batch *b;
+    while ((b = __atomic_load_n(&first_seen, __ATOMIC_ACQUIRE)) == NULL) sched_yield();
+    return b;
 }
 
-/* Returns once the producer has stopped writing and its next put does not fit, so it is waiting for room. */
-static void wait_producer_blocked(void)
-{
-    uint64_t rd, w;
-
-    for (;;) {
-        rd = atomic_load(&ring->read);
-        w = atomic_load(&ring->write);
-        usleep(10000);
-        if (atomic_load(&ring->read) == rd && atomic_load(&ring->write) == w && next_put_blocked(rd, w)) return;
-    }
+static void wait_next(struct gl_batch *b) {
+    while (__atomic_load_n(&b->frame.next, __ATOMIC_ACQUIRE) == 0) sched_yield();
 }
 
-static void consumer_close(void)
-{
-    static uint64_t mem[(SS_GL_RING_DATA_OFFSET + CLOSE_CAP) / 8u];
-    unsigned char buf[64];
-    pthread_t t;
-    uint32_t len = 0, k;
-
-    ring = ss_gl_ring_init(mem, CLOSE_CAP);
-    CHECK(ring != NULL);
-    CHECK(pthread_create(&t, NULL, produce_until_closed, NULL) == 0);
-    wait_fill();
-    for (k = 0; k < 3u; k++) {
-        CHECK(ss_gl_ring_take(ring, buf, sizeof buf, &len) == 1);
-        CHECK(len == CLOSE_REC);
-        CHECK(buf[0] == 0xABu && buf[CLOSE_REC - 1] == 0xABu);
-    }
-    wait_producer_blocked();
-    ss_gl_ring_close(ring);
-    CHECK(pthread_join(t, NULL) == 0);
-    CHECK(producer_rc == SS_GL_RING_CLOSED);
-    CHECK(producer_puts >= 3u);
-}
-
-int main(int argc, char **argv)
-{
-    const char *suite = argc > 1 ? argv[1] : "";
+static void suite_threads(void) {
+    pthread_t producer;
+    struct gl_batch *b;
+    uint32_t expect;
 
     alarm(120);
-    if (strcmp(suite, "single") == 0) single_thread();
-    else if (strcmp(suite, "threads") == 0) two_threads();
-    else if (strcmp(suite, "closed") == 0) consumer_close();
-    else {
-        fprintf(stderr, "unknown suite: %s\n", suite);
-        return 2;
+    CHECK(pthread_create(&producer, NULL, produce_frames, NULL) == 0);
+    b = wait_first();
+    for (expect = 1;; expect++) {
+        check_frame(b, expect);
+        __atomic_store_n(&queue.acknowledged, expect, __ATOMIC_RELEASE);
+        if (expect == THREAD_FRAMES) break;
+        wait_next(b);
+        b = b->next;
     }
+    CHECK(pthread_join(producer, NULL) == 0);
+    CHECK(queue.failed == 0u && last_batch->frame.gen == THREAD_FRAMES);
+    printf("ok threads\n");
+}
+
+static void suite_stall(void) {
+    pthread_t producer;
+    struct gl_batch *b;
+    uint32_t expect, last;
+
+    alarm(120);
+    CHECK(pthread_create(&producer, NULL, produce_until_failed, NULL) == 0);
+    b = wait_first();
+    for (expect = 1; expect <= STALL_AFTER; expect++) {
+        check_frame(b, expect);
+        __atomic_store_n(&queue.acknowledged, expect, __ATOMIC_RELEASE);
+        if (expect < STALL_AFTER) {
+            wait_next(b);
+            b = b->next;
+        }
+    }
+    while ((last = __atomic_load_n(&produced_last, __ATOMIC_ACQUIRE)) == 0) sched_yield();
+    CHECK(pthread_join(producer, NULL) == 0);
+    CHECK(queue.failed == 1u && last > STALL_AFTER && queue.acknowledged == STALL_AFTER);
+    for (expect = STALL_AFTER + 1; expect <= last; expect++) {
+        b = b->next;
+        CHECK(b != NULL);
+        check_frame(b, expect);
+    }
+    CHECK(b == last_batch && b->frame.next == 0u);
+    printf("ok stall %u\n", (unsigned)last);
+}
+
+static uint32_t lease_step;
+
+static void *produce_leased_upload(void *arg) {
+    uint32_t buf, source = 0x7a5b3c1du;
+    (void)arg;
+    produce_setup();
+    args(1, (uintptr_t)&buf, 0, 0);
+    ss_imp_glGenBuffers();
+    args(0x8892, buf, 0, 0);
+    ss_imp_glBindBuffer();
+    args(0x8892, sizeof source, (uintptr_t)&source, 0x88e4);
+    ss_imp_glBufferData();
+    CHECK(swap(DC1) == 1u);
+    __atomic_store_n(&first_seen, first_batch, __ATOMIC_RELEASE);
+    CHECK(swap(DC1) == 1u);
+    while (__atomic_load_n(&queue.acknowledged, __ATOMIC_ACQUIRE) < 2u) sched_yield();
+    CHECK(swap(DC1) == 1u);
+    CHECK(first_batch->frame.gen == 2u && retired_batches != NULL && retired_batches->frame.gen == 1u);
+    __atomic_store_n(&lease_step, 1u, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&lease_step, __ATOMIC_ACQUIRE) < 2u) sched_yield();
+    CHECK(swap(DC1) == 1u);
+    CHECK(retired_batches == NULL);
+    return NULL;
+}
+
+static void lease_frame(struct gl_batch *b, uint32_t gen) {
+    CHECK(b->frame.gen == gen);
+    __atomic_store_n(&b->frame.leased, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&queue.acknowledged, gen, __ATOMIC_RELEASE);
+}
+
+/* Each acknowledged frame is leased, so its trimmed node is retired and keeps its 16 MiB charged to the backlog. The fourth frame does not fit in
+ * SS_GL_BACKLOG_BYTES and the stream stops. Releasing the leases then frees the retired nodes and returns their bytes. */
+static void suite_lease_budget(void) {
+    static uint8_t data[SS_GL_PAYLOAD_BYTES];
+    uint32_t buffer;
+    alarm(120);
+    produce_setup();
+    args(1, (uintptr_t)&buffer, 0, 0);
+    ss_imp_glGenBuffers();
+    args(0x8892, buffer, 0, 0);
+    ss_imp_glBindBuffer();
+    for (unsigned k = 1; k <= 4; k++) {
+        args(0x8892, sizeof data, (uintptr_t)data, 0x88e4);
+        ss_imp_glBufferData();
+        if (k < 4) {
+            CHECK(swap(DC1) == 1u);
+            lease_frame(last_batch, k);
+        } else CHECK(swap(DC1) == 0u);
+    }
+    CHECK(queue.failed == 1u && notices == 1);
+    CHECK(retired_batches != NULL && retired_batches->frame.gen == 2u && retired_batches->next != NULL);
+    CHECK(retired_batches->next->frame.gen == 1u && retired_batches->next->next == NULL);
+    CHECK(backlog >= 3u * SS_GL_PAYLOAD_BYTES && backlog <= SS_GL_BACKLOG_BYTES);
+    for (struct gl_batch *b = retired_batches; b; b = b->next)
+        __atomic_store_n(&b->frame.leased, 0u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&queue.release_epoch, 1u, __ATOMIC_RELEASE);
+    CHECK(publish_frame(0) == 0);
+    CHECK(retired_batches == NULL && backlog == last_batch->cost);
+    printf("ok lease-budget\n");
+}
+
+static void suite_lease(void) {
+    pthread_t producer;
+    uint32_t saved;
+    alarm(120);
+    CHECK(pthread_create(&producer, NULL, produce_leased_upload, NULL) == 0);
+    struct gl_batch *b = wait_first();
+    CHECK(b->frame.leased == 0u && b->frame.cost == b->cost && b->frame.payload_bytes == sizeof saved);
+    __atomic_store_n(&b->frame.leased, 1u, __ATOMIC_RELEASE);
+    wait_next(b);
+    __atomic_store_n(&queue.acknowledged, 2u, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&lease_step, __ATOMIC_ACQUIRE) < 1u) sched_yield();
+    memcpy(&saved, b->payload, sizeof saved);
+    CHECK(saved == 0x7a5b3c1du);
+    __atomic_store_n(&b->frame.leased, 0u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&queue.release_epoch, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&lease_step, 2u, __ATOMIC_RELEASE);
+    CHECK(pthread_join(producer, NULL) == 0);
+    printf("ok lease\n");
+}
+
+const ss_resp_entry ss_resp_table[] = {
+    { "opengl32.dll", "glGenBuffers", UINT64_C(0x7ff900001234), ss_imp_glGenBuffers },
+};
+const uint64_t ss_resp_count = sizeof ss_resp_table / sizeof ss_resp_table[0];
+
+static const ss_gl_frame *ss_gl_frame_state(void) {
+    return last_batch ? &last_batch->frame : NULL;
+}
+
+static const ss_gl_frame *ss_gl_frame_at(uint32_t gen) {
+    for (const struct gl_batch *b = first_batch; b; b = b->next)
+        if (b->frame.gen == gen) return &b->frame;
+    return NULL;
+}
+
+static void suite_lifecycle(void) {
+    uint64_t c1, c2;
+
+    set_pfd();
+    args(DC1, (uint64_t)(uintptr_t)pfd, 0, 0);
+    ss_imp_ChoosePixelFormat();
+    CHECK(R[0] == 1u);
+    args(0, (uint64_t)(uintptr_t)pfd, 0, 0);
+    ss_imp_ChoosePixelFormat();
+    CHECK(R[0] == 0u);
+    pfd[0] = 39;
+    args(DC1, (uint64_t)(uintptr_t)pfd, 0, 0);
+    ss_imp_ChoosePixelFormat();
+    CHECK(R[0] == 0u);
+    pfd[0] = 40;
+
+    CHECK(make_ctx(DC1) == 0u);
+    make_dc(DC1);
+    args(DC1, 1, (uint64_t)(uintptr_t)pfd, 0);
+    ss_imp_SetPixelFormat();
+    CHECK(R[0] == 0u);
+
+    c1 = make_ctx(DC1);
+    c2 = make_ctx(DC1);
+    CHECK(c1 == CTX_BASE && c2 == CTX_BASE + 1u);
+    CHECK(make_current(DC1, c1) == 1);
+    ss_imp_wglGetCurrentContext();
+    CHECK(R[0] == c1);
+    CHECK(make_current(DC2, c1) == 0);
+    ss_imp_wglGetCurrentContext();
+    CHECK(R[0] == c1);
+
+    args(c1, c1, 0, 0);
+    ss_imp_wglShareLists();
+    CHECK(R[0] == 0u);
+    args(c1, c2, 0, 0);
+    ss_imp_wglShareLists();
+    CHECK(R[0] == 1u);
+    args(c1, c2, 0, 0);
+    ss_imp_wglShareLists();
+    CHECK(R[0] == 0u);
+    args(c2, c1, 0, 0);
+    ss_imp_wglShareLists();
+    CHECK(R[0] == 0u);
+    args(c1, CTX_BASE + 5u, 0, 0);
+    ss_imp_wglShareLists();
+    CHECK(R[0] == 0u);
+
+    R[1] = (uintptr_t)"glGenBuffers";
+    ss_imp_wglGetProcAddress();
+    CHECK(R[0] == ss_resp_table[0].va);
+    R[1] = (uintptr_t)"glUnknown";
+    ss_imp_wglGetProcAddress();
+    CHECK(R[0] == 0u);
+
+    CHECK(swap(DC1) == 1u);
+    CHECK(ss_gl_frame_state()->words == 8u && ss_gl_frame_state()->dc_lo == DC1);
+    CHECK(ss_gl_frame_state()->ring[0] == 0x01000023u && ss_gl_frame_state()->ring[1] == 0x02000023u);
+    CHECK(ss_gl_frame_state()->ring[2] == 0x0102000Au && ss_gl_frame_state()->ring[3] == DC1 && ss_gl_frame_state()->ring[4] == 0u);
+    CHECK(ss_gl_frame_state()->ring[5] == 0x0201000Bu && ss_gl_frame_state()->ring[6] == 1u);
+    CHECK(ss_gl_frame_state()->ring[7] == 0x01000008u);
+    CHECK(swap(0) == 0u);
+    CHECK(swap(DC2) == 0u);
+
+    make_dc(DC3);
+    CHECK(make_current(DC3, c1) == 1);
+    CHECK(swap(DC1) == 1u);
+    CHECK(ss_gl_frame_state()->words == 4u && ss_gl_frame_state()->ring[0] == 0x0102000Au);
+    CHECK(ss_gl_frame_state()->ring[1] == DC3 && ss_gl_frame_state()->ring[2] == 0u && ss_gl_frame_state()->ring[3] == 0x00000008u);
+    CHECK(swap(DC3) == 1u);
+    CHECK(ss_gl_frame_state()->dc_lo == DC3 && ss_gl_frame_state()->words == 1u);
+    CHECK(ss_gl_frame_state()->ring[0] == 0x01000008u);
+
+    R[1] = c1;
+    ss_imp_wglDeleteContext();
+    CHECK(R[0] == 1u);
+    CHECK(ss_gl_frame_state()->words == 1u && ss_gl_frame_state()->ring[0] == 0x01000009u);
+    ss_imp_wglGetCurrentContext();
+    CHECK(R[0] == 0u);
+    R[1] = c1;
+    ss_imp_wglDeleteContext();
+    CHECK(R[0] == 0u);
+    CHECK(make_current(0, 0) == 1);
+    R[1] = (uintptr_t)"glGenBuffers";
+    ss_imp_wglGetProcAddress();
+    CHECK(R[0] == 0u);
+    CHECK(swap(DC1) == 1u);
+    CHECK(ss_gl_frame_state()->words == 1u && ss_gl_frame_state()->ring[0] == 0x00000008u);
+    printf("ok lifecycle\n");
+}
+
+static void suite_record(void) {
+    static const uint32_t want[] = {
+        0x01000023u,
+        0x0102000Au, 0x1000u, 0u,
+        0x01040001u, 1u, 2u, 3u, 4u,
+        0x01040002u, 5u, 6u, 7u, 8u,
+        0x01040003u, 0x3F000000u, 0x3F800000u, 0u, 0x3F800000u,
+        0x01010004u, 0x4100u,
+        0x01010005u, 0x0BE2u,
+        0x01010006u, 0x0C11u,
+        0x01020007u, 0x0302u, 0x0303u,
+        0x01000008u,
+    };
+    const ss_gl_frame *f;
+    size_t i;
+    uint64_t c1;
+
+    set_pfd();
+    make_dc(DC1);
+    c1 = make_ctx(DC1);
+    CHECK(make_current(DC1, c1) == 1);
+
+    args(1, 2, 3, 4);
+    ss_imp_glViewport();
+    args(5, 6, 7, 8);
+    ss_imp_glScissor();
+    ss_imp_glScissor(); /* unchanged raster state does not create a new replay record */
+    X[0].f32[0] = 0.5f;
+    X[1].f32[0] = 2.0f;
+    X[2].f32[0] = -1.0f;
+    X[3].f32[0] = 1.0f;
+    ss_imp_glClearColor();
+    R[1] = 0x4100u;
+    ss_imp_glClear();
+    R[1] = 0x0BE2u;
+    ss_imp_glEnable();
+    R[1] = 0x0C11u;
+    ss_imp_glDisable();
+    R[1] = 0x0302u;
+    R[2] = 0x0303u;
+    ss_imp_glBlendFunc();
+    CHECK(get_error() == 0u);
+    CHECK(swap(DC1) == 1u);
+
+    f = ss_gl_frame_state();
+    CHECK(f->magic == SS_GL_FRAME_MAGIC && f->version == SS_GL_FRAME_VERSION);
+    CHECK(f->gen == 1u);
+    CHECK(f->dc_lo == DC1 && f->dc_hi == 0u);
+    CHECK(f->words == sizeof want / sizeof want[0]);
+    for (i = 0; i < sizeof want / sizeof want[0]; i++) CHECK(f->ring[i] == want[i]);
+
+    R[1] = 0x0100u;
+    ss_imp_glClear();
+    CHECK(swap(DC1) == 1u);
+    f = ss_gl_frame_state();
+    CHECK(f->gen == 2u && f->words == 3u);
+    CHECK(f->ring[0] == 0x01010004u && f->ring[1] == 0x0100u && f->ring[2] == 0x01000008u);
+
+    CHECK(swap(DC1) == 1u);
+    f = ss_gl_frame_state();
+    CHECK(f->gen == 3u && f->words == 1u && f->ring[0] == 0x01000008u);
+    printf("ok record\n");
+}
+
+static void suite_errors(void) {
+    const ss_gl_frame *f;
+    uint64_t c1;
+
+    set_pfd();
+    make_dc(DC1);
+    c1 = make_ctx(DC1);
+
+    args(0, 0, 4, 4);
+    ss_imp_glViewport();
+    R[1] = 0x4000u;
+    ss_imp_glClear();
+    CHECK(get_error() == 0u);
+
+    CHECK(make_current(DC1, c1) == 1);
+    args(0, 0, (uint64_t)-1, 4);
+    ss_imp_glViewport();
+    CHECK(get_error() == GL_INVALID_VALUE_);
+    CHECK(get_error() == 0u);
+    args(0, 0, 4, (uint64_t)-1);
+    ss_imp_glScissor();
+    CHECK(get_error() == GL_INVALID_VALUE_);
+    R[1] = 0x0001u;
+    ss_imp_glClear();
+    CHECK(get_error() == GL_INVALID_VALUE_);
+    R[1] = 0x1234u;
+    ss_imp_glEnable();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    R[1] = 0x1234u;
+    ss_imp_glDisable();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    R[1] = 0x0303u;
+    R[2] = 0x0306u;
+    ss_imp_glBlendFunc();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    R[1] = 0x0303u;
+    R[2] = 0x9999u;
+    ss_imp_glBlendFunc();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    R[1] = 0x0300u;
+    R[2] = 0x0303u;
+    ss_imp_glBlendFunc();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    R[1] = 0x0301u;
+    R[2] = 0x0303u;
+    ss_imp_glBlendFunc();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    R[1] = 0x0306u;
+    R[2] = 0x0303u;
+    ss_imp_glBlendFunc();
+    CHECK(get_error() == 0u);
+    R[1] = 0x0308u;
+    R[2] = 0x0305u;
+    ss_imp_glBlendFunc();
+    CHECK(get_error() == 0u);
+    R[1] = 0x0DE1u;
+    ss_imp_glEnable();
+    CHECK(get_error() == 0u);
+    R[1] = 0x1234u;
+    ss_imp_glGetString();
+    CHECK(R[0] == 0u);
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    R[1] = 0x1F00u;
+    ss_imp_glGetString();
+    CHECK(R[0] != 0u);
+
+    CHECK(swap(DC1) == 1u);
+    f = ss_gl_frame_state();
+    CHECK(f->words == 13u && f->ring[0] == 0x01000023u);
+    CHECK(f->ring[1] == 0x0102000Au && f->ring[2] == DC1 && f->ring[3] == 0u);
+    CHECK(f->ring[4] == 0x01020007u && f->ring[5] == 0x0306u && f->ring[6] == 0x0303u);
+    CHECK(f->ring[7] == 0x01020007u && f->ring[8] == 0x0308u && f->ring[9] == 0x0305u);
+    CHECK(f->ring[10] == 0x01010005u && f->ring[11] == 0x0DE1u && f->ring[12] == 0x01000008u);
+    printf("ok errors\n");
+}
+
+static void suite_queue(void) {
+    const ss_gl_frame *f;
+    uint64_t c1;
+    uint32_t k;
+
+    CHECK(ss_gl_frame_at(0) == NULL && ss_gl_frame_at(1) == NULL);
+    set_pfd();
+    make_dc(DC1);
+    c1 = make_ctx(DC1);
+    CHECK(make_current(DC1, c1) == 1);
+    for (k = 1; k <= 8; k++) {
+        args(k, 0, 4, 4);
+        ss_imp_glViewport();
+        CHECK(swap(DC1) == 1u);
+    }
+    f = ss_gl_frame_state();
+    CHECK(f->gen == 8u && f->words == 6u && f->ring[1] == 8u);
+    ss_gl_queue *q = (ss_gl_queue *)ss_gl_queue_state();
+    CHECK(q->head == (uint32_t)(uintptr_t)ss_gl_frame_at(1));
+    CHECK(ss_gl_frame_at(0) == NULL && ss_gl_frame_at(9) == NULL);
+    for (k = 1; k <= 8; k++) {
+        f = ss_gl_frame_at(k);
+        CHECK(f != NULL && f->gen == k && f->ring[k == 1 ? 5 : 1] == k);
+        CHECK(f->next == (uint32_t)(uintptr_t)ss_gl_frame_at(k + 1));
+    }
+    __atomic_store_n(&q->acknowledged, 6u, __ATOMIC_RELEASE);
+    CHECK(swap(DC1) == 1u);
+    CHECK(ss_gl_frame_at(5) == NULL && ss_gl_frame_at(6) != NULL && ss_gl_frame_at(9) != NULL);
+    CHECK(q->head == (uint32_t)(uintptr_t)ss_gl_frame_at(6));
+    printf("ok queue\n");
+}
+
+static void suite_delete(void) {
+    uint64_t c1, c2;
+    const ss_gl_frame *f;
+    uint32_t i;
+
+    set_pfd();
+    make_dc(DC1);
+    c1 = make_ctx(DC1);
+    c2 = make_ctx(DC1);
+    CHECK(make_current(DC1, c1) == 1);
+    R[1] = 0x4000u;
+    for (i = 0; i < 2043u; i++) ss_imp_glClear();
+    args(0x0302u, 0x0303u, 0, 0);
+    ss_imp_glBlendFunc();
+    R[1] = c1;
+    ss_imp_wglDeleteContext();
+    CHECK(R[0] == 1u);
+    f = ss_gl_frame_state();
+    CHECK(f->words == SS_GL_BATCH_WORDS - 1u);
+    CHECK(f->ring[f->words - 1u] == 0x01000009u);
+
+    R[1] = c2;
+    ss_imp_wglDeleteContext();
+    CHECK(R[0] == 1u);
+    f = ss_gl_frame_state();
+    CHECK(f->gen == 2u && f->words == 1u && f->ring[0] == 0x02000009u);
+    CHECK(make_ctx(DC1) == c1 && make_ctx(DC1) == c2);
+    CHECK(swap(DC1) == 1u);
+    f = ss_gl_frame_state();
+    CHECK(f->gen == 3u && f->words == 3u);
+    CHECK(f->ring[0] == 0x01000023u && f->ring[1] == 0x02000023u && f->ring[2] == 0x00000008u);
+    printf("ok delete\n");
+}
+
+static void suite_spill(void) {
+    const ss_gl_frame *f;
+    uint32_t i;
+
+    set_pfd();
+    make_dc(DC1);
+    CHECK(make_current(DC1, make_ctx(DC1)) == 1);
+    R[1] = 0x4000u;
+    for (i = 0; i < 2050u; i++) ss_imp_glClear();
+    args(0, 0, 4, 4);
+    ss_imp_glViewport();
+    CHECK(swap(DC1) == 1u);
+    f = ss_gl_frame_state();
+    CHECK(f->gen == 2u && f->words == 14u && f->ring[13] == 0x01000008u);
+    f = ss_gl_frame_at(1u);
+    CHECK(f->words == SS_GL_BATCH_WORDS && f->dc_lo == 0u && f->ring[f->words - 1u] == 0x4000u);
+    CHECK(get_error() == 0u);
+}
+
+static void suite_exhaustion(void) {
+    static uint8_t data[SS_GL_PAYLOAD_BYTES];
+    uint32_t buffer;
+    set_pfd();
+    make_dc(DC1);
+    CHECK(make_current(DC1, make_ctx(DC1)) == 1);
+    args(1, (uintptr_t)&buffer, 0, 0);
+    ss_imp_glGenBuffers();
+    args(0x8892, buffer, 0, 0);
+    ss_imp_glBindBuffer();
+    for (unsigned k = 1; k <= 4; k++) {
+        args(0x8892, sizeof data, (uintptr_t)data, 0x88e4);
+        ss_imp_glBufferData();
+        CHECK(swap(DC1) == (k < 4));
+    }
+    const ss_gl_queue *q = ss_gl_queue_state();
+    CHECK(__atomic_load_n(&q->failed, __ATOMIC_ACQUIRE) == 1u);
+    CHECK(get_error() == 0x0505u);
+    CHECK(notices == 1);
+    CHECK(swap(DC1) == 0u && ss_gl_frame_at(4) == NULL && notices == 1);
+    CHECK(ss_gl_frame_at(1)->payload_bytes == sizeof data && ss_gl_frame_at(3)->next == 0);
+}
+
+static void suite_notice(void) {
+    ss_gl_queue *q = (ss_gl_queue *)ss_gl_queue_state();
+    notice_runs_guest = 1;
+    set_pfd();
+    make_dc(DC1);
+    CHECK(make_current(DC1, make_ctx(DC1)) == 1);
+    args(0, 0, 4, 4);
+    ss_imp_glViewport();
+    CHECK(swap(DC1) == 1u && notices == 0);
+    __atomic_fetch_add(&q->reader_lost, 1u, __ATOMIC_RELEASE);
+    CHECK(swap(DC1) == 1u && notices == 1 && last_notice == notice_lost);
+    CHECK(swap(DC1) == 1u && notices == 1);
+    __atomic_fetch_add(&q->reader_lost, 1u, __ATOMIC_RELEASE);
+    CHECK(swap(DC1) == 1u && notices == 2 && last_notice == notice_lost);
+    __atomic_store_n(&q->failed, 1u, __ATOMIC_RELEASE);
+    CHECK(swap(DC1) == 0u && notices == 3 && last_notice == notice_failed);
+    CHECK(swap(DC1) == 0u && notices == 3);
+    printf("ok notice\n");
+}
+
+/* The index of the first record with opcode op in the frame, or -1 when there is none. */
+static int record_index(const ss_gl_frame *f, uint32_t op) {
+    int n = 0;
+    for (uint32_t i = 0; i < f->words;) {
+        uint32_t h = f->ring[i++], count = (h >> SS_GL_RECORD_ARGC_SHIFT) & 0xffu;
+        CHECK(count <= f->words - i);
+        if ((h & 0xffffu) == op) return n;
+        i += count;
+        n++;
+    }
+    return -1;
+}
+
+/* A window that appears after wglMakeCurrent, with no SwapBuffers in between, gets its SURFACE record before the first clear drawn into it. */
+static void suite_surface_order(void) {
+    const ss_gl_frame *f;
+    set_pfd();
+    make_dc(DC1);
+    surface_fixture = 0;
+    CHECK(make_current(DC1, make_ctx(DC1)) == 1);
+    surface_fixture = 1;
+    R[1] = 0x4000u;
+    ss_imp_glClear();
+    CHECK(swap(DC1) == 1u);
+    f = ss_gl_frame_state();
+    CHECK(record_index(f, SS_GL_OP_SURFACE) >= 0);
+    CHECK(record_index(f, SS_GL_OP_SURFACE) < record_index(f, SS_GL_OP_CLEAR));
+    CHECK(record_index(f, SS_GL_OP_CLEAR) >= 0);
+    printf("ok surface-order\n");
+}
+
+static void suite_upload_spill(void) {
+    uint32_t buffer, input = 42u;
+    set_pfd();
+    make_dc(DC1);
+    CHECK(make_current(DC1, make_ctx(DC1)) == 1);
+    args(1, (uintptr_t)&buffer, 0, 0);
+    ss_imp_glGenBuffers();
+    args(0x8892, buffer, 0, 0);
+    ss_imp_glBindBuffer();
+    R[1] = 0x4000u;
+    for (uint32_t i = 0; i < 2041u; i++) ss_imp_glClear();
+    args(0x8892, sizeof input, (uintptr_t)&input, 0x88e4);
+    ss_imp_glBufferData();
+    input = 99u;
+    CHECK(swap(DC1) == 1u);
+    CHECK(first_batch != last_batch && first_batch->frame.words == 4093u && first_batch->frame.payload_bytes == 0u);
+    const ss_gl_frame *f = ss_gl_frame_state();
+    CHECK(f->gen == 2u && f->words == 6u && f->payload_bytes == sizeof input);
+    CHECK(f->ring[0] == 0x01040010u && f->ring[4] == 0u && f->ring[5] == 0x01000008u);
+    uint32_t copied;
+    memcpy(&copied, last_batch->payload, sizeof copied);
+    CHECK(copied == 42u && get_error() == 0u);
+}
+
+static const uint32_t *find_record(const ss_gl_frame *f, uint32_t op, uint32_t n) {
+    for (uint32_t i = 0; i < f->words;) {
+        uint32_t h = f->ring[i++], count = (h >> SS_GL_RECORD_ARGC_SHIFT) & 0xffu;
+        CHECK(count <= f->words - i);
+        if ((h & 0xffffu) == op) { CHECK(count == n); return f->ring + i; }
+        i += count;
+    }
+    CHECK(0);
+    return NULL;
+}
+
+static void suite_programmable(void) {
+    uint32_t buf = 0, tex = 0, shader, program, loc, vp[4] = {0};
+    uint64_t stack[10] = {0};
+    const uint32_t vertices[3] = {1, 2, 3};
+    const char *source[2] = {"void main()", "{}"};
+    int32_t source_len[2] = {11, -1};
+    const ss_gl_frame *f;
+    const uint32_t *a;
+
+    surface_fixture = 1;
+    set_pfd();
+    make_dc(DC1);
+    CHECK(make_current(DC1, make_ctx(DC1)) == 1);
+    args(0x8892, sizeof vertices, (uintptr_t)vertices, 0x88e4);
+    ss_imp_glBufferData();
+    CHECK(get_error() == 0x0502u);
+    args(1, (uintptr_t)&buf, 0, 0);
+    ss_imp_glGenBuffers();
+    CHECK(buf != 0);
+    args(0x8892, buf, 0, 0);
+    ss_imp_glBindBuffer();
+    args(0x8892, sizeof vertices, (uintptr_t)vertices, 0x88e4);
+    ss_imp_glBufferData();
+
+    R[1] = 0x8b31;
+    ss_imp_glCreateShader();
+    shader = (uint32_t)R[0];
+    args(shader, 2, (uintptr_t)source, (uintptr_t)source_len);
+    ss_imp_glShaderSource();
+    ss_imp_glCompileShader();
+    ss_imp_glCreateProgram();
+    program = (uint32_t)R[0];
+    CHECK(shader != 0 && program != 0 && shader != program);
+    args(program, shader, 0, 0);
+    ss_imp_glAttachShader();
+    ss_imp_glLinkProgram();
+    ss_imp_glUseProgram();
+    R[2] = (uintptr_t)"color";
+    ss_imp_glGetUniformLocation();
+    loc = (uint32_t)R[0];
+    CHECK(loc != UINT32_MAX);
+    R[1] = loc;
+    R[4] = (uintptr_t)stack;
+    X[1].f32[0] = 1.0f;
+    X[2].f32[0] = 0.5f;
+    X[3].f32[0] = 0.25f;
+    stack[5] = 0x3f800000u;
+    ss_imp_glUniform4f();
+
+    args(1, (uintptr_t)&tex, 0, 0);
+    ss_imp_glGenTextures();
+    CHECK(tex != 0 && tex != buf);
+    args(0xde1, tex, 0, 0);
+    ss_imp_glBindTexture();
+    args(0xde1, 0, 0x1908, 1);
+    stack[5] = 2; stack[6] = 0; stack[7] = 0x1908; stack[8] = 0x1401; stack[9] = (uintptr_t)vertices;
+    ss_imp_glTexImage2D();
+    args(0xde1, 0, 0, 0);
+    stack[5] = 1; stack[6] = 1;
+    ss_imp_glTexSubImage2D();
+    /* a packed type takes its own format: 5_6_5 is RGB only, 4_4_4_4 is RGBA only; a mismatch is INVALID_OPERATION and records nothing */
+    args(0xde1, 0, 0x1908, 1);
+    stack[5] = 1; stack[6] = 0; stack[7] = 0x1908; stack[8] = 0x8363; stack[9] = (uintptr_t)vertices;
+    ss_imp_glTexImage2D();
+    CHECK(get_error() == 0x0502u);
+    stack[7] = 0x1907; stack[8] = 0x8033;
+    ss_imp_glTexImage2D();
+    CHECK(get_error() == 0x0502u);
+    /* GL_MAX_TEXTURE_SIZE is 2048 (glGetIntegerv): a larger texture is INVALID_VALUE and records nothing */
+    args(0xde1, 0, 0x1908, 2049);
+    stack[5] = 1; stack[6] = 0; stack[7] = 0x1908; stack[8] = 0x1401; stack[9] = (uintptr_t)vertices;
+    ss_imp_glTexImage2D();
+    CHECK(get_error() == 0x0501u);
+    args(0xde1, 0x2801, 0x2600, 0);
+    ss_imp_glTexParameteri();
+    args(0, 3, 0x1406, 0);
+    stack[5] = 12; stack[6] = 4;
+    ss_imp_glVertexAttribPointer();
+    ss_imp_glEnableVertexAttribArray();
+    args(0x8893, buf, 0, 0);
+    ss_imp_glBindBuffer();
+    args(4, 3, 0x1403, 8);
+    ss_imp_glDrawElements();
+    args(4, 0, 3, 0);
+    ss_imp_glDrawArrays();
+
+    args(-3, 2, 10, 20);
+    ss_imp_glViewport();
+    args(0xba2, (uintptr_t)vp, 0, 0);
+    ss_imp_glGetIntegerv();
+    CHECK((int32_t)vp[0] == -3 && vp[1] == 2 && vp[2] == 10 && vp[3] == 20);
+    CHECK(get_error() == 0 && swap(DC1) == 1);
+    f = ss_gl_frame_state();
+    CHECK(f->gen == 1 && f->payload_ptr != 0 && f->payload_bytes == 64);
+    a = find_record(f, SS_GL_OP_SURFACE, 10);
+    CHECK(a[0] == 7 && a[1] == 10 && a[2] == 12 && a[3] == 80 && a[4] == 40);
+    CHECK(a[5] == 15 && a[6] == 20 && a[7] == 75 && a[8] == 51 && a[9] == 1);
+    a = find_record(f, SS_GL_OP_BUFFER_DATA, 4);
+    CHECK(a[0] == 0x8892 && a[1] == sizeof vertices && a[3] == 0);
+    a = find_record(f, SS_GL_OP_SHADER_SOURCE, 3);
+    CHECK(a[0] == shader && a[1] == 13 && a[2] == 12);
+    a = find_record(f, SS_GL_OP_UNIFORM, 7);
+    CHECK(a[0] == loc && a[1] == 0 && a[2] == 4 && a[6] == 36);
+    a = find_record(f, SS_GL_OP_TEX_IMAGE, 9);
+    CHECK(a[4] == 1 && a[5] == 2 && a[7] == 0x1401 && a[8] == 52);
+    a = find_record(f, SS_GL_OP_TEX_SUB_IMAGE, 9);
+    CHECK(a[4] == 1 && a[5] == 1 && a[8] == 60);
+    a = find_record(f, SS_GL_OP_ATTRIB_POINTER, 6);
+    CHECK(a[1] == 3 && a[4] == 12 && a[5] == 4);
+    a = find_record(f, SS_GL_OP_DRAW_ELEMENTS, 4);
+    CHECK(a[1] == 3 && a[2] == 0x1403 && a[3] == 8);
+    a = find_record(f, SS_GL_OP_DRAW_ARRAYS, 3);
+    CHECK(a[1] == 0 && a[2] == 3);
+}
+
+int main(int argc, char **argv) {
+    const char *suite = argc > 1 ? argv[1] : "";
+    if (strcmp(suite, "lifecycle") == 0) suite_lifecycle();
+    else if (strcmp(suite, "record") == 0) suite_record();
+    else if (strcmp(suite, "errors") == 0) suite_errors();
+    else if (strcmp(suite, "queue") == 0) suite_queue();
+    else if (strcmp(suite, "delete") == 0) suite_delete();
+    else if (strcmp(suite, "spill") == 0) suite_spill();
+    else if (strcmp(suite, "upload-spill") == 0) suite_upload_spill();
+    else if (strcmp(suite, "exhaustion") == 0) suite_exhaustion();
+    else if (strcmp(suite, "notice") == 0) suite_notice();
+    else if (strcmp(suite, "surface-order") == 0) suite_surface_order();
+    else if (strcmp(suite, "programmable") == 0) suite_programmable();
+    else if (strcmp(suite, "threads") == 0) suite_threads();
+    else if (strcmp(suite, "lease") == 0) suite_lease();
+    else if (strcmp(suite, "lease-budget") == 0) suite_lease_budget();
+    else if (strcmp(suite, "stall") == 0) suite_stall();
+    else if (strcmp(suite, "thread-exit") == 0) suite_thread_exit();
+    else return 2;
     return 0;
 }
 "#;
 
-fn run_gl_command_ring_suite(suite: &str) {
+fn run_opengl_suite(suite: &str) {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
     let pid = std::process::id();
-    let base = env::temp_dir().join(format!("ss_gl_command_ring_{pid}_{suite}"));
+    let base = env::temp_dir().join(format!("ss_opengl_{pid}_{suite}"));
     let c_path = base.with_extension("c");
     let bin_path = base.with_extension("bin");
     let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
 
-    fs::write(&c_path, C_GL_COMMAND_RING_HARNESS).expect("write GL command ring C harness");
+    fs::write(&c_path, C_OPENGL_HARNESS).expect("write C OpenGL harness");
 
     let compile = Command::new("cc")
         .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread"])
         .arg(format!("-I{}", runtime_dir.display()))
         .arg(&c_path)
-        .arg(runtime_dir.join("ss_gl_ring.c"))
+        .arg(runtime_dir.join("ss_gl_state.c"))
         .arg("-o")
         .arg(&bin_path)
         .output()
-        .expect("invoke cc to compile the GL command ring test");
+        .expect("invoke cc to compile the OpenGL harness");
 
     assert!(
         compile.status.success(),
@@ -14898,11 +15402,11 @@ fn run_gl_command_ring_suite(suite: &str) {
     let run = Command::new(&bin_path)
         .arg(suite)
         .output()
-        .expect("run compiled GL command ring test");
+        .expect("run compiled OpenGL harness");
 
     assert!(
         run.status.success(),
-        "GL command ring test `{suite}` failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        "OpenGL harness `{suite}` failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
         run.status,
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr),
@@ -14910,18 +15414,91 @@ fn run_gl_command_ring_suite(suite: &str) {
 }
 
 #[test]
-fn gl_command_ring_single_thread_layout_wrap_and_bounds() {
-    run_gl_command_ring_suite("single");
+fn opengl_wgl_contexts_follow_the_dc_and_context_rules() {
+    run_opengl_suite("lifecycle");
 }
 
 #[test]
-fn gl_command_ring_two_threads_200k_records_arrive_in_order() {
-    run_gl_command_ring_suite("threads");
+fn opengl_state_calls_are_recorded_and_published_at_swap() {
+    run_opengl_suite("record");
 }
 
 #[test]
-fn gl_command_ring_consumer_close_releases_a_blocked_producer() {
-    run_gl_command_ring_suite("closed");
+fn opengl_invalid_arguments_set_gl_errors_and_record_nothing() {
+    run_opengl_suite("errors");
+}
+
+#[test]
+fn opengl_published_frames_wait_for_reader_acknowledgement() {
+    run_opengl_suite("queue");
+}
+
+#[test]
+fn opengl_context_delete_publishes_before_reusing_the_slot() {
+    run_opengl_suite("delete");
+}
+
+#[test]
+fn opengl_a_record_that_does_not_fit_starts_a_continuation() {
+    run_opengl_suite("spill");
+}
+
+#[test]
+fn opengl_storage_exhaustion_stops_without_overwriting_unacknowledged_commands() {
+    run_opengl_suite("exhaustion");
+}
+
+#[test]
+fn opengl_stopped_windows_and_a_failed_stream_are_each_reported_to_the_user() {
+    run_opengl_suite("notice");
+}
+
+#[test]
+fn opengl_a_window_that_appears_after_make_current_gets_its_surface_before_its_first_clear() {
+    run_opengl_suite("surface-order");
+}
+
+#[test]
+fn opengl_upload_stays_with_its_record_when_the_staging_batch_spills() {
+    run_opengl_suite("upload-spill");
+}
+
+#[test]
+fn opengl_programmable_pipeline_serializes_x64_register_and_stack_arguments() {
+    run_opengl_suite("programmable");
+}
+
+#[test]
+fn opengl_producer_and_reader_threads_keep_order_and_acknowledgement() {
+    run_opengl_suite("threads");
+}
+
+#[test]
+fn opengl_acknowledged_upload_stays_alive_until_the_recovery_reader_releases_it() {
+    run_opengl_suite("lease");
+}
+
+#[test]
+fn opengl_leased_frames_stay_charged_to_the_backlog_until_the_reader_releases_them() {
+    run_opengl_suite("lease-budget");
+}
+
+#[test]
+fn opengl_frames_stay_intact_while_the_reader_stalls_until_the_backlog_fails() {
+    run_opengl_suite("stall");
+}
+
+#[test]
+fn opengl_a_thread_that_ends_releases_its_context_and_owner_for_the_next_thread_in_its_slot() {
+    run_opengl_suite("thread-exit");
+}
+
+#[test]
+fn opengl_queue_is_kept_alive_for_the_host() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let source = fs::read_to_string(runtime_dir.join("ss_opengl.c")).expect("read ss_opengl.c");
+    assert!(source.contains("#define SS_GL_HOST_EXPORT __attribute__((used, visibility(\"default\")))"));
+    assert!(source.contains("SS_GL_HOST_EXPORT const void *ss_gl_queue_state(void)"));
 }
 
 const C_GL_STATE_HARNESS: &str = r#"
@@ -14932,7 +15509,6 @@ const C_GL_STATE_HARNESS: &str = r#"
 #include <string.h>
 #include <unistd.h>
 
-#include "ss_gl_ring.h"
 #include "ss_gl_state.h"
 
 #define CHECK(cond) do { \
@@ -14943,7 +15519,6 @@ const C_GL_STATE_HARNESS: &str = r#"
 } while (0)
 
 #define STATE_BYTES(nkeys, dcap) ((uint32_t)(offsetof(ss_gl_state_t, keys) + (nkeys) * sizeof(ss_gl_state_key_t) + (dcap)))
-#define RING_CAP 512u
 
 typedef struct {
     unsigned char c;
@@ -14958,22 +15533,17 @@ static void put_bytes(ss_gl_state_t *s, uint32_t kind, uint32_t id, unsigned cha
     CHECK(ss_gl_state_put(s, kind, id, v, n) == code);
 }
 
-/* Replays the ledger into a ring and takes the records back: each one is n bytes of c, in the order given, and nothing follows. */
+/* The keys are in the order they were first put, and each record is n bytes of c, and nothing follows. */
 static void check_replay(ss_gl_state_t *s, const want_t *want, uint32_t count)
 {
-    static uint64_t mem[(SS_GL_RING_DATA_OFFSET + RING_CAP) / 8u];
-    unsigned char buf[128];
-    ss_gl_ring_t *r = ss_gl_ring_init(mem, RING_CAP);
-    uint32_t i, j, len = 0;
+    const unsigned char *data = (const unsigned char *)(s->keys + s->max_keys);
+    uint32_t i, j;
 
-    CHECK(r != NULL);
-    CHECK(ss_gl_state_replay(s, r) == SS_GL_RING_OK);
+    CHECK(s->n_keys == count);
     for (i = 0; i < count; i++) {
-        CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1);
-        CHECK(len == want[i].n);
-        for (j = 0; j < len; j++) CHECK(buf[j] == want[i].c);
+        CHECK(s->keys[i].len == want[i].n);
+        for (j = 0; j < s->keys[i].len; j++) CHECK(data[s->keys[i].off + j] == want[i].c);
     }
-    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 0);
 }
 
 static void init_rejects_bad_arguments(void)
@@ -15075,24 +15645,6 @@ static void repack_and_refuse(void)
     check_replay(t, ad, 2);
 }
 
-static void replay_stops_at_the_first_failure(void)
-{
-    static uint64_t mem[(STATE_BYTES(3u, 100u) + 7u) / 8u];
-    static uint64_t small[(SS_GL_RING_DATA_OFFSET + 64u) / 8u];
-    ss_gl_state_t *s = ss_gl_state_init(mem, STATE_BYTES(3u, 100u), 3u);
-    ss_gl_ring_t *r = ss_gl_ring_init(small, 64u);
-    unsigned char buf[64];
-    uint32_t len = 0;
-
-    CHECK(s != NULL && r != NULL);
-    put_bytes(s, 1, 1, 'a', 4, SS_GL_STATE_OK);
-    put_bytes(s, 1, 2, 'b', 40, SS_GL_STATE_OK);
-    put_bytes(s, 1, 3, 'c', 4, SS_GL_STATE_OK);
-    CHECK(ss_gl_state_replay(s, r) == SS_GL_RING_TOO_LARGE);
-    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 1 && len == 4u && memcmp(buf, "aaaa", 4u) == 0);
-    CHECK(ss_gl_ring_take(r, buf, sizeof buf, &len) == 0);
-}
-
 int main(int argc, char **argv)
 {
     const char *suite = argc > 1 ? argv[1] : "";
@@ -15101,7 +15653,6 @@ int main(int argc, char **argv)
     if (strcmp(suite, "init") == 0) init_rejects_bad_arguments();
     else if (strcmp(suite, "order") == 0) order_and_drop();
     else if (strcmp(suite, "repack") == 0) repack_and_refuse();
-    else if (strcmp(suite, "replay") == 0) replay_stops_at_the_first_failure();
     else {
         fprintf(stderr, "unknown suite: %s\n", suite);
         return 2;
@@ -15124,7 +15675,6 @@ fn run_gl_state_suite(suite: &str) {
         .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(format!("-I{}", runtime.display()))
         .arg(&c_path)
-        .arg(runtime.join("ss_gl_ring.c"))
         .arg(runtime.join("ss_gl_state.c"))
         .arg("-o")
         .arg(&bin_path)
@@ -15166,11 +15716,6 @@ fn gl_state_replays_in_first_put_order_and_a_drop_keeps_the_rest() {
 #[test]
 fn gl_state_repacks_on_overwrite_and_refuses_what_does_not_fit() {
     run_gl_state_suite("repack");
-}
-
-#[test]
-fn gl_state_replay_stops_at_the_first_failure() {
-    run_gl_state_suite("replay");
 }
 
 const C_CPU_LOAD_CAPTION_HARNESS: &str = r#"

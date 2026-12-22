@@ -1,5 +1,5 @@
-/* The GL state ledger: the producer's copy of the GL state that a reader who joins late (or after a WebGL context restore) needs, kept in memory the caller supplies (see ss_gl_state.c). The ledger holds the records of keys (kind, id)
- * and replays them, in the order the keys were first put, into a GL command ring (ss_gl_ring.h). The record bytes are opaque to the ledger. Plain C11, no thread, no atomics: the ledger is used by the producer thread only, the thread that puts into the ring.
+/* The GL state ledger: the producer's copy of the last state record it emitted for each key (kind, id), kept in memory the caller supplies (see ss_gl_state.c). ss_opengl.c (rec_call) reads it to skip a state record
+ * whose value has not changed, so a state record is emitted when its value changes, not on every call. The reader keeps its own checkpoint of the live state (app/src/engine/gl-recovery.ts). The record bytes are opaque to the ledger. Plain C11, no thread, no atomics: the ledger is used by the producer thread only.
  *
  * The layout is the native one (the ledger is never read by JavaScript): a header of four uint32 fields, then max_keys key entries, then the record data of cap bytes; the data area takes all the memory that is left after the header and the entries.
  * The records are packed in key order, so the free room is always the end of the data area. A put that changes the length of a record moves the records after it. */
@@ -7,8 +7,6 @@
 
 #include <stddef.h>
 #include <stdint.h>
-
-#include "ss_gl_ring.h"
 
 #define SS_GL_STATE_OK           0
 #define SS_GL_STATE_FULL         (-1)   /* no room for the record (the data would not fit even after packing), or a new key with max_keys keys already in the ledger; nothing is changed */
@@ -36,8 +34,8 @@ ss_gl_state_t *ss_gl_state_init(void *mem, uint32_t mem_bytes, uint32_t max_keys
  * Returns SS_GL_STATE_OK, SS_GL_STATE_FULL or SS_GL_STATE_TOO_LARGE. */
 int ss_gl_state_put(ss_gl_state_t *s, uint32_t kind, uint32_t id, const void *rec, uint32_t len);
 
+/* Returns a record until the next mutation of the ledger, or NULL if the key is absent. */
+const void *ss_gl_state_get(const ss_gl_state_t *s, uint32_t kind, uint32_t id, uint32_t *len);
+
 /* Removes key (kind, id) and its record; the other keys keep their order. A key that is not in the ledger is ignored. */
 void ss_gl_state_drop(ss_gl_state_t *s, uint32_t kind, uint32_t id);
-
-/* Puts every record of the ledger into the ring r with ss_gl_ring_put, in the order the keys were first put. It stops at the first failure and returns its code; it returns SS_GL_RING_OK when all records were put. */
-int ss_gl_state_replay(const ss_gl_state_t *s, ss_gl_ring_t *r);

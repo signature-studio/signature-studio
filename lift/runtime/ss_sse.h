@@ -15,28 +15,7 @@
 
 #include "ss_ai.h"
 #include "ss_runtime.h"
-
-typedef union {
-    uint64_t u64[2];
-    uint32_t u32[4];
-    float f32[4];
-    double f64[2];
-} ss_xmm;
-
-#ifdef SS_LOWREGS_X
-#include "ss_lowregs.h"   /* decision 0234 (mt3, B-prime stage 1): X is +0x200 and ss_hyb_buf is +0x300 of the thread-local block ss_ctx */
-#define X           (*(ss_xmm (*)[16])(ss_ctx + SS_CTX_X))
-#define YH          (*(ss_xmm (*)[16])(ss_ctx + SS_CTX_YH))
-#define ss_hyb_buf (*(ss_xmm (*)[4])(ss_ctx + SS_CTX_HYB_BUF))
-#else
-extern ss_xmm X[16];
-__attribute__((weak)) ss_xmm ss_hyb_buf_native[4];
-#define ss_hyb_buf ss_hyb_buf_native
-/* Weak TLS definition: each OS Web Worker gets its own AVX upper register halves. On wasm YH is the block ss_ctx (SS_CTX_YH). */
-_Thread_local ss_xmm YH[16] __attribute__((weak)) = { 0 };
-#endif
-
-_Static_assert(sizeof(ss_xmm) == 16, "ss_xmm is 128 bits");
+#include "ss_xmm.h"
 
 /* anim1 (decision 0225): with -msimd128 the packed integer helpers below use WebAssembly SIMD (one instruction per x86 instruction) instead of a
  * lane loop. The result bits are the same (differential test lift/harness/anim1/); */
@@ -195,7 +174,7 @@ static inline SS_AI uint64_t ss_cvtr64(double x) {
 
 /* 128-bit loads and stores. The aligned forms stop the run on an address that is not
  * a multiple of 16. The unaligned forms do not check. */
-static inline __attribute__((noreturn, cold, noinline)) void ss_misaligned(uint64_t a) {
+static __attribute__((noreturn, cold, noinline)) void ss_misaligned(uint64_t a) {
     fprintf(stderr, "fle: misaligned 16-byte access at %#llx\n", (unsigned long long)a);
     ss_fatal_stop("ss_misaligned");
 }

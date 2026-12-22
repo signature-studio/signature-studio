@@ -50,6 +50,8 @@ void trace_set_depth(size_t d) __attribute__((weak));
 void ss_win_process_sent(const char *api) __attribute__((weak));
 void ss_win_report(FILE *f) __attribute__((weak));
 void ss_win_cleanup_thread(unsigned idx) __attribute__((weak));
+/* ss_opengl.c: a thread that ends releases the WGL context it had current, so a thread that later takes its slot does not inherit it. Weak: a link without ss_opengl.c has no contexts. */
+void ss_gl_cleanup_thread(unsigned idx) __attribute__((weak));
 /* Decision 0123: the timers and the invalid windows of the window model (ss_win.c) are messages of the queue of the window's thread: a thread that waits for a message is woken when one is due, and a thread whose only
  * wake-up is a timer is not idle (the virtual clock is moved to the timer's deadline). Weak: a link without ss_win.c has none. */
 uint64_t ss_win_next_timer_tick(unsigned idx) __attribute__((weak));
@@ -2227,6 +2229,7 @@ static void thread_finish(uint32_t code)
         longjmp(os_exit_jb, 1);
     }
     if (ss_win_cleanup_thread) ss_win_cleanup_thread(t->idx);
+    if (ss_gl_cleanup_thread) ss_gl_cleanup_thread(t->idx);
     realmod_thread_notify_locked(3);
     t->exit_code = code;
     tlog("exit", t->idx, code);
@@ -2685,12 +2688,14 @@ void ss_thread_terminate_prog(int slot, uint32_t code)
 
     if (slot < 0 || !nthr) return;
     if (ss_win_cleanup_thread) ss_win_cleanup_thread(cur);
+    if (ss_gl_cleanup_thread) ss_gl_cleanup_thread(cur);
     n = __atomic_load_n(&nthr, __ATOMIC_ACQUIRE);
     for (i = 1; i < n; i++) {
         if (i == cur) continue;
         if (T[i].prog_slot != (int8_t)slot) continue;
         if (__atomic_load_n(&T[i].state, __ATOMIC_ACQUIRE) == T_DONE) continue;
         if (ss_win_cleanup_thread) ss_win_cleanup_thread(i);
+        if (ss_gl_cleanup_thread) ss_gl_cleanup_thread(i);
         T[i].exit_code = code;
         if (T[i].stack_base) {
             va_free(T[i].stack_base);
