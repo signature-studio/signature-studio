@@ -10,7 +10,7 @@
 //      scene (d): a project made from a template (Data/Templates under the roots, plus Data/Demo projects fallback for channel rack generators):
 //      for effects.* the first template with 1 native mixer insert plug-in (else the first match in path order) has its first mixer insert plug-in renamed (keeping EV_NEW_PLUGIN 212 intact and stripping foreign EV_PLUGIN_PARAMS 213);
 //      for generators.* templates (then Data/Demo projects fallback) are sorted by fewest native channel rack generator plug-ins then smallest size, and the first generator plug-in is renamed the same way (tools/plugin-run/flp.mjs);
-//      for external VST3 plug-ins (`VST3\<Name>.vst3`), the corresponding Fruity Wrapper preset (`Installed/{Effects,Generators}/VST3/<Name>.fst` from the seed/host/bundle tree, fail-closed if missing) replaces that slot/channel with EV_PLUGIN_NAME = "Fruity Wrapper", merged EV_NEW_PLUGIN (212), and EV_PLUGIN_PARAMS (213).
+//      for external VST3 plug-ins (`VST3\<Name>.vst3`), the corresponding Fruity Wrapper preset (`Installed/{Effects,Generators}/VST3/<Name>.fst` from the bundle's `seedPack`, fail-closed if missing) replaces that slot/channel with EV_PLUGIN_NAME = "Fruity Wrapper", merged EV_NEW_PLUGIN (212), and EV_PLUGIN_PARAMS (213).
 //      The project is written under the run's temporary directory and opened as scene (c) opens one.
 //      --scene c: scene (c) only; --scene d: scene (d) only; --scene auto (the default): scene (c) over the candidates, then scene (d) when no candidate asks for the plug-in (or there is none).
 //   3. instantiated: the page read the plug-in's separate wasm module with requested=1 (the line image-read: <stem>.c<base>.wasm requested=1 of the engine's stderr, xmod.ts);
@@ -121,10 +121,14 @@ const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** the name as the lookup compares it: case, spaces and hyphens do not count */
 export const keyOf = (s) => String(s).toLowerCase().replace(/[\s-]+/g, '');
 
-/** whether a plugin.tsv guest path names an external VST3 module (`VST3\<Name>.vst3` under Common Files\VST3, Issue #1838) */
+/** whether a plugin.tsv guest path names an external VST3 module (`VST3\<Name>.vst3` under Common Files\VST3, Issue #1838) with a safe single-segment filename stem */
 export function isExternalVst3Guest(guest) {
-  const dirs = String(guest ?? '').split('\\');
-  return dirs.length === 2 && /^VST3$/i.test(dirs[0]) && /\.vst3$/i.test(dirs[1]) && dirs[1].length > 5;
+  const raw = String(guest ?? '');
+  if (raw.includes('/')) return false;
+  const dirs = raw.split('\\');
+  if (dirs.length !== 2 || !/^VST3$/i.test(dirs[0]) || !/\.vst3$/i.test(dirs[1])) return false;
+  const stem = dirs[1].slice(0, -5);
+  return stem.length > 0 && stem !== '.' && stem !== '..' && !stem.includes('..') && !/[<>:"|?*]/.test(stem) && [...stem].every((c) => c.charCodeAt(0) >= 0x20);
 }
 
 /** the effect and instrument rows of lift/plugins: one per main DLL (role 本体) whose key starts with effects. or generators.; `name` is the plug-in's folder in the guest ("Fruity Balance", "Sytrus") or the .vst3 stem for external VST3 rows ("OTT", "Vital", "kHs Filter"), `stem` the DLL's key without .dll, `isExternal` true for external VST3 rows */
@@ -251,11 +255,10 @@ function seedHostPathForGuest(tsvText, guestSuffixLower) {
     const [guest, host] = f;
     if (host === '-') continue;
     if (!guest.replace(/\//g, '\\').toLowerCase().endsWith(guestSuffixLower)) continue;
-    const rel = host.startsWith('@lazy-file:') ? host.slice('@lazy-file:'.length) : host;
-    if (!rel || rel.startsWith('/') || rel.split(/[\\/]/).includes('..')) {
+    if (!host || host.startsWith('@lazy-file:') || host.startsWith('/') || host.split(/[\\/]/).includes('..')) {
       throw new Error(`unsafe seed host path for ${guest}: ${host}`);
     }
-    return rel;
+    return host;
   }
   return null;
 }
@@ -277,130 +280,63 @@ function readSeedPackEntry(packBuf, entryPath) {
   return packBuf.subarray(start, end);
 }
 
-function readPresetFromSeedPack(packBuf, guestSuffixLower, label) {
+/** reads an external VST3 Fruity Wrapper preset (`Installed/{Effects,Generators}/VST3/<Name>.fst`) from the bundle's authoritative `seedPack` (`manifest.json` -> `br/<bundle>/seed.*.sspack` -> `seed/vfs-seed-idle1.tsv` -> `seed/<host>`), failing closed if missing or malformed */
+export function readExternalPresetFromBundle(name, { kind = 'effect', bundleDir, brDir = null } = {}) {
+  const category = kind === 'generator' ? 'Generators' : 'Effects';
+  const relPreset = `Installed/${category}/VST3/${name}.fst`;
+  const guestSuffixLower = `\\plugin database\\installed\\${category.toLowerCase()}\\vst3\\${name.toLowerCase()}.fst`;
+  if (!bundleDir) {
+    throw new Error(`missing bundleDir for external VST3 Fruity Wrapper preset ${relPreset}`);
+  }
+  const manifestPath = path.join(bundleDir, 'manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`missing bundle manifest ${manifestPath} while loading external VST3 preset ${relPreset}`);
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const seedUrl = manifest?.seedPack?.url;
+  if (typeof seedUrl !== 'string' || seedUrl.length === 0) {
+    throw new Error(`bundle manifest ${manifestPath} has no seedPack.url while loading external VST3 preset ${relPreset}`);
+  }
+  const seedBase = decodeURIComponent(path.posix.basename(seedUrl.split(/[?#]/)[0]));
+  const resolvedBrDir = brDir ?? path.resolve(bundleDir, '..', '..', 'br', path.basename(bundleDir));
+  const seedPackPath = safeJoinUnder(resolvedBrDir, seedBase);
+  if (!fs.existsSync(seedPackPath)) {
+    throw new Error(`missing bundle seedPack ${seedPackPath} while loading external VST3 preset ${relPreset}`);
+  }
+  const raw = fs.readFileSync(seedPackPath);
+  const packBuf = manifest.seedPack.compression === 'br' ? zlib.brotliDecompressSync(raw) : raw;
   const tsvBuf = readSeedPackEntry(packBuf, 'seed/vfs-seed-idle1.tsv');
-  if (!tsvBuf) return null;
+  if (!tsvBuf) {
+    throw new Error(`seedPack ${seedPackPath} has no seed/vfs-seed-idle1.tsv while loading external VST3 preset ${relPreset}`);
+  }
   const hostRel = seedHostPathForGuest(tsvBuf.toString('utf8'), guestSuffixLower);
-  if (!hostRel) return null;
+  if (!hostRel) {
+    throw new Error(
+      `missing external VST3 Fruity Wrapper preset ${relPreset} in ${seedPackPath}#seed/vfs-seed-idle1.tsv (required for scene (d) of external VST3 ${kind} "${name}")`,
+    );
+  }
   const entryPath = `seed/${hostRel.replace(/\\/g, '/')}`;
   const fstBuf = readSeedPackEntry(packBuf, entryPath);
-  if (!fstBuf) throw new Error(`seed pack ${label} lists ${hostRel} but entry ${entryPath} is missing`);
-  return { source: `${label}#${entryPath}`, bytes: Buffer.from(fstBuf) };
-}
-
-/** locates an external VST3 Fruity Wrapper preset (`Installed/{Effects,Generators}/VST3/<Name>.fst`) from the build's seed TSV + host tree, host `out-plugindb`, `seed.bin`, bundle `seedPack`, or resource roots; returns `{ source, bytes }` or null */
-export function findExternalPreset(name, { kind = 'effect', outDir = null, bundleDir = null, brDir = null, roots = [] } = {}) {
-  const category = kind === 'generator' ? 'Generators' : 'Effects';
-  const fileName = `${name}.fst`;
-  const guestSuffixLower = `\\plugin database\\installed\\${category.toLowerCase()}\\vst3\\${fileName.toLowerCase()}`;
-
-  if (outDir) {
-    const seedTsv = path.join(outDir, 'plugins', 'vfs-seed-idle1.tsv');
-    if (fs.existsSync(seedTsv)) {
-      const hostRel = seedHostPathForGuest(fs.readFileSync(seedTsv, 'utf8'), guestSuffixLower);
-      if (hostRel) {
-        const hostPath = safeJoinUnder(path.join(outDir, 'host'), hostRel);
-        if (fs.existsSync(hostPath)) {
-          return { source: hostPath, bytes: fs.readFileSync(hostPath) };
-        }
-      }
-    }
-    const pluginDbDir = path.join(outDir, 'host', 'lift', 'out-plugindb');
-    for (const candidate of [
-      path.join(pluginDbDir, 'Installed', category, 'VST3', fileName),
-      path.join(pluginDbDir, 'fst', category, 'VST3', fileName),
-    ]) {
-      if (fs.existsSync(candidate)) {
-        return { source: candidate, bytes: fs.readFileSync(candidate) };
-      }
-    }
-    const seedBin = path.join(outDir, 'seed', 'seed.bin');
-    if (fs.existsSync(seedBin)) {
-      const hit = readPresetFromSeedPack(fs.readFileSync(seedBin), guestSuffixLower, seedBin);
-      if (hit) return hit;
-    }
+  if (!fstBuf) {
+    throw new Error(`seedPack ${seedPackPath} maps ${relPreset} to ${entryPath}, but that entry is missing`);
   }
-
-  if (bundleDir) {
-    const manifestPath = path.join(bundleDir, 'manifest.json');
-    if (fs.existsSync(manifestPath)) {
-      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-      const seedUrl = manifest?.seedPack?.url;
-      if (typeof seedUrl === 'string' && seedUrl.length > 0) {
-        const seedBase = decodeURIComponent(path.posix.basename(seedUrl.split(/[?#]/)[0]));
-        const resolvedBrDir = brDir ?? path.resolve(bundleDir, '..', '..', 'br', path.basename(bundleDir));
-        const seedPackPath = safeJoinUnder(resolvedBrDir, seedBase);
-        if (fs.existsSync(seedPackPath)) {
-          const raw = fs.readFileSync(seedPackPath);
-          const packBuf = manifest.seedPack.compression === 'br' ? zlib.brotliDecompressSync(raw) : raw;
-          const hit = readPresetFromSeedPack(packBuf, guestSuffixLower, seedPackPath);
-          if (hit) return hit;
-        }
-      }
-    }
-  }
-
-  if (outDir) {
-    const flatFst = path.join(outDir, 'host', 'lift', 'out-plugindb', 'fst', category, fileName);
-    if (fs.existsSync(flatFst)) {
-      return { source: flatFst, bytes: fs.readFileSync(flatFst) };
-    }
-  }
-
-  for (const root of roots) {
-    if (!root || !fs.existsSync(root)) continue;
-    for (const candidate of [
-      path.join(root, 'Installed', category, 'VST3', fileName),
-      path.join(root, 'Data', 'Patches', 'Plugin database', 'Installed', category, 'VST3', fileName),
-      path.join(root, 'Data', 'System', 'Default', 'Installed plugins', category, 'VST3', fileName),
-    ]) {
-      if (fs.existsSync(candidate)) {
-        return { source: candidate, bytes: fs.readFileSync(candidate) };
-      }
-    }
-  }
-
-  return null;
+  return { source: `${seedPackPath}#${entryPath}`, bytes: Buffer.from(fstBuf) };
 }
 
 /** the project of scene (d) (Issue #1524):
  *  - kind 'effect' (default): first template under Data/Templates with 1 mixer insert plug-in (else first with >=1), renamed via renamePlugin (or replaced via replacePluginWithPreset when isExternal is true).
  *  - kind 'generator': searches Data/Templates first, then Data/Demo projects fallback for an .flp with a channel rack generator plug-in (preferring fewest generators, then smallest size), renamed via renameGeneratorPlugin (or replaced via replaceGeneratorPluginWithPreset when isExternal is true).
- *  - For external VST3 plug-ins (`isExternal: true`), loads and validates the Fruity Wrapper preset (`Installed/{Effects,Generators}/VST3/<Name>.fst`), failing closed with a clear error if missing or invalid.
+ *  - For external VST3 plug-ins (`isExternal: true`), loads and validates the Fruity Wrapper preset (`Installed/{Effects,Generators}/VST3/<Name>.fst`) strictly from the bundle's `seedPack`, failing closed with a clear error if missing or invalid.
  *  Written into `dir`; null when no matching template/demo project is found. */
-export function sceneProjectFor(
-  name,
-  roots,
-  dir,
-  { kind = 'effect', isExternal = false, presetPath = null, presetBytes = null, outDir = null, bundleDir = null, brDir = null } = {},
-) {
+export function sceneProjectFor(name, roots, dir, { kind = 'effect', isExternal = false, bundleDir = null, brDir = null } = {}) {
   const isGenerator = kind === 'generator';
   let preset = null;
   let presetSource = null;
   if (isExternal) {
-    const category = isGenerator ? 'Generators' : 'Effects';
-    let rawBytes;
-    if (presetBytes !== null) {
-      rawBytes = presetBytes;
-      presetSource = presetPath ?? '<bytes>';
-    } else if (presetPath !== null) {
-      if (!fs.existsSync(presetPath)) {
-        throw new Error(`missing external VST3 Fruity Wrapper preset: ${presetPath}`);
-      }
-      rawBytes = fs.readFileSync(presetPath);
-      presetSource = presetPath;
-    } else {
-      const found = findExternalPreset(name, { kind, outDir, bundleDir, brDir, roots });
-      if (!found) {
-        throw new Error(
-          `missing external VST3 Fruity Wrapper preset Installed/${category}/VST3/${name}.fst (required for scene (d) of external VST3 ${kind} "${name}")`,
-        );
-      }
-      rawBytes = found.bytes;
-      presetSource = found.source;
-    }
+    const found = readExternalPresetFromBundle(name, { kind, bundleDir, brDir });
+    presetSource = found.source;
     try {
-      preset = parseWrapperPreset(rawBytes);
+      preset = parseWrapperPreset(found.bytes);
     } catch (e) {
       throw new Error(`${presetSource}: ${e.message}`);
     }
@@ -429,7 +365,7 @@ export function sceneProjectFor(
     }
   }
   if (!pick) return null;
-  const project = path.join(dir, `${name.toLowerCase().replace(/\s+/g, '-')}.flp`);
+  const project = safeJoinUnder(dir, `${name.toLowerCase().replace(/\s+/g, '-')}.flp`);
   const rewritten = isExternal
     ? (isGenerator ? replaceGeneratorPluginWithPreset(pick.parsed, preset) : replacePluginWithPreset(pick.parsed, preset))
     : (isGenerator ? renameGeneratorPlugin(pick.parsed, name) : renamePlugin(pick.parsed, name));
@@ -1338,7 +1274,7 @@ async function main() {
     const vite = await import(pathToFileURL(createRequire(path.join(appDir, 'package.json')).resolve('vite')).href);
     const port = await freePort();
     server = await vite.preview({ root: appDir, logLevel: 'silent', preview: { host: '127.0.0.1', port, strictPort: true } });
-    const presetOpts = { outDir, bundleDir, brDir };
+    const presetOpts = { bundleDir, brDir };
     for (const t of targets) {
       const r = await measureTarget(port, t, roots, cli.scene, top, audioOpts, presetOpts);
       process.stdout.write(`${JSON.stringify(r)}\n`);

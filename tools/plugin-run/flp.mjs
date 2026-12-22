@@ -20,6 +20,7 @@ export const EV_SLOT = 236;
 export const EV_PLUGIN_NAME = 201;
 export const EV_NEW_PLUGIN = 212;
 export const EV_PLUGIN_PARAMS = 213;
+export const PLUGIN_KIND_WRAPPER = 0;
 export const PLUGIN_KIND_NATIVE = 2;
 export const FRUITY_WRAPPER_NAME = 'Fruity Wrapper';
 

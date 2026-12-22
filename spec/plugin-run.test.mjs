@@ -28,7 +28,7 @@ try {
   console.log(`FAIL 道具が読めない: ${e.message.split('\n')[0]}`);
   process.exit(1);
 }
-const { keyOf, isExternalVst3Guest, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, pluginKindOf, isSilentUtilityPlugin, isSilenceOnlyFailure, requiresAudioFor, parseCliArgs, findExternalPreset, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, emitFailCapture, selectTargetAttempt, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
+const { keyOf, isExternalVst3Guest, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, pluginKindOf, isSilentUtilityPlugin, isSilenceOnlyFailure, requiresAudioFor, parseCliArgs, readExternalPresetFromBundle, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, emitFailCapture, selectTargetAttempt, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
 const flp = await import(pathToFileURL(path.join(ROOT, 'tools/plugin-run/flp.mjs')).href);
 
 // 1) 存在しない名前は 1 で止まる(標準出力は空。バンドルの場所は読まれないので、在るディレクトリを渡す)
@@ -1460,7 +1460,7 @@ try {
       JSON.stringify({ status: disallowSilentInstrument.status, stderr: disallowSilentInstrument.stderr }));
   }
 
-  // (q) External VST3 Effects (OTT, kHs Filter) & Generators (Vital): row parsing, Fruity Wrapper .fst preset loading (seed TSV / out-plugindb / seed.bin / bundle seedPack / roots), .flp slot/channel replacement, fail-closed missing/invalid .fst, and native Fruity invariance
+  // (q) External VST3 Effects (OTT, kHs Filter) & Generators (Vital): row parsing, bundle seedPack Fruity Wrapper .fst loading (exact plugins.rs + pack-seed.mjs producer layout), .flp slot/channel replacement, fail-closed base-layout & malformed .fst checks, and native Fruity invariance
   {
     const tmpQ = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-plugin-run-vst3.'));
     try {
@@ -1500,7 +1500,7 @@ try {
         b.writeUInt32LE(y >>> 0, 40);
         return b;
       };
-      const makeWrapperFst = ({ pluginName = 'Fruity Wrapper', kind = 0, flags = 0x140, params = Buffer.from('VST3-WRAPPER-STATE'), includeNewPlugin = true, includeParams = true } = {}) => {
+      const makeWrapperFst = ({ pluginName = flp.FRUITY_WRAPPER_NAME, kind = flp.PLUGIN_KIND_WRAPPER, flags = 0x140, params = Buffer.from('VST3-WRAPPER-STATE'), includeNewPlugin = true, includeParams = true } = {}) => {
         const evs = [
           ev(199, Buffer.from('21.0.0\0', 'latin1')),
           ev(28, Buffer.from([3])),
@@ -1524,13 +1524,36 @@ try {
         lenBuf.writeUInt32LE(header.length, 0);
         return Buffer.concat([Buffer.from('SSSEEDP1', 'ascii'), lenBuf, header, ...blobs]);
       };
+      const writeBundleWithSeedPack = (bundleRoot, entries, seedName = 'seed.test1234.sspack') => {
+        const bundleDir = path.join(bundleRoot, 'raw', 'ss-Oz');
+        const brDir = path.join(bundleRoot, 'br', 'ss-Oz');
+        fs.mkdirSync(bundleDir, { recursive: true });
+        fs.mkdirSync(brDir, { recursive: true });
+        fs.writeFileSync(path.join(brDir, seedName), zlib.brotliCompressSync(buildSeedPack(entries)));
+        fs.writeFileSync(
+          path.join(bundleDir, 'manifest.json'),
+          JSON.stringify({ seedPack: { url: `/assets/ss-Oz/${seedName}`, compression: 'br' } }),
+        );
+        return { bundleDir, brDir };
+      };
+      const assertThrows = (fn, re) => {
+        try {
+          fn();
+          return false;
+        } catch (e) {
+          return re.test(String(e?.message ?? e));
+        }
+      };
 
-      // q1: isExternalVst3Guest & effectRows() derive .vst3 stem + isExternal=true for OTT, kHs Filter, Vital while leaving built-in Fruity plugins unchanged
-      ok('external VST3: isExternalVst3Guest matches VST3\\<Name>.vst3 and rejects malformed or built-in paths',
+      // q1: isExternalVst3Guest & effectRows() derive .vst3 stem + isExternal=true for OTT, kHs Filter, Vital while rejecting path traversal and leaving built-in Fruity plugins unchanged
+      ok('external VST3: isExternalVst3Guest matches VST3\\<Name>.vst3 and rejects path traversal, slashes, malformed, and built-in paths',
         isExternalVst3Guest('VST3\\OTT.vst3') === true &&
         isExternalVst3Guest('VST3\\kHs Filter.vst3') === true &&
         isExternalVst3Guest('VST3\\Vital.vst3') === true &&
         isExternalVst3Guest('VST3\\.vst3') === false &&
+        isExternalVst3Guest('VST3\\..vst3') === false &&
+        isExternalVst3Guest('VST3\\a/../../x.vst3') === false &&
+        isExternalVst3Guest('VST3\\a..b.vst3') === false &&
         isExternalVst3Guest('VST3\\sub\\OTT.vst3') === false &&
         isExternalVst3Guest('VST3\\OTT.dll') === false &&
         isExternalVst3Guest('Plugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll') === false);
@@ -1567,28 +1590,22 @@ try {
         qResolved.length === 3 && qResolved.map((r) => r.name).join(',') === 'OTT,kHs Filter,Vital',
         JSON.stringify(qResolved));
 
-      ok('external VST3: real repo built-in rows remain unchanged with isExternal=false',
-        rows.filter((r) => r.folder === 'fruity-balance' || r.folder === 'sytrus').every((r) => r.isExternal === false));
+      ok('external VST3: real repo built-in rows remain unchanged with isExternal=false and absent external rows fail closed in resolveNames',
+        rows.filter((r) => r.folder === 'fruity-balance' || r.folder === 'sytrus').every((r) => r.isExternal === false) &&
+        assertThrows(() => resolveNames(['OTT'], rows), /no effect plug-in named "OTT"/));
 
       // q2: parseWrapperPreset validates EV_PLUGIN_NAME === "Fruity Wrapper", EV_NEW_PLUGIN (212), and non-empty EV_PLUGIN_PARAMS (213)
       const ottState = Buffer.from('OTT_VST3_STATE_BLOB_V1');
-      const ottFst = makeWrapperFst({ kind: flp.PLUGIN_KIND_NATIVE, flags: 0x140, params: ottState });
+      const ottFst = makeWrapperFst({ kind: flp.PLUGIN_KIND_WRAPPER, flags: 0x140, params: ottState });
       const parsedOttFst = flp.parseWrapperPreset(ottFst);
-      ok('external VST3: parseWrapperPreset extracts Fruity Wrapper name, 52-byte EV_NEW_PLUGIN, and EV_PLUGIN_PARAMS',
+      ok('external VST3: parseWrapperPreset extracts Fruity Wrapper name, 52-byte EV_NEW_PLUGIN (PLUGIN_KIND_WRAPPER=0), and EV_PLUGIN_PARAMS',
+        flp.PLUGIN_KIND_WRAPPER === 0 &&
         parsedOttFst.pluginName === flp.FRUITY_WRAPPER_NAME &&
         parsedOttFst.newPlugin.length === 52 &&
-        parsedOttFst.newPlugin.readUInt32LE(8) === flp.PLUGIN_KIND_NATIVE &&
+        parsedOttFst.newPlugin.readUInt32LE(8) === flp.PLUGIN_KIND_WRAPPER &&
         parsedOttFst.newPlugin.readUInt32LE(16) === 0x140 &&
         parsedOttFst.pluginParams.equals(ottState));
 
-      const assertThrows = (fn, re) => {
-        try {
-          fn();
-          return false;
-        } catch (e) {
-          return re.test(String(e?.message ?? e));
-        }
-      };
       ok('external VST3: parseWrapperPreset fails closed on non-Wrapper EV_PLUGIN_NAME, missing EV_NEW_PLUGIN, or missing/empty EV_PLUGIN_PARAMS',
         assertThrows(() => flp.parseWrapperPreset(makeWrapperFst({ pluginName: 'VST3' })), /expected "Fruity Wrapper"/) &&
         assertThrows(() => flp.parseWrapperPreset(makeWrapperFst({ includeNewPlugin: false })), /EV_NEW_PLUGIN/) &&
@@ -1608,16 +1625,16 @@ try {
         ev(flp.EV_PLUGIN_PARAMS, Buffer.alloc(32, 9)),
       ]);
       const khsState = Buffer.from('KHS_FILTER_VST3_STATE_BLOB');
-      const khsFst = makeWrapperFst({ kind: 0, flags: 0x140, params: khsState });
+      const khsFst = makeWrapperFst({ kind: flp.PLUGIN_KIND_WRAPPER, flags: 0x140, params: khsState });
       const fxReplaced = flp.replacePluginWithPreset(flp.parseFlp(fxTemplateBytes), khsFst);
       const fxEncoded = flp.encodeFlp(fxReplaced);
       const fxBack = flp.parseFlp(fxEncoded);
-      ok('external VST3: replacePluginWithPreset sets EV_PLUGIN_NAME="Fruity Wrapper", preserves template insert/editor rect, adopts preset kind/flags, writes EV_PLUGIN_PARAMS, keeps neighbor 213, and round-trips',
+      ok('external VST3: replacePluginWithPreset sets EV_PLUGIN_NAME="Fruity Wrapper", preserves template insert/editor rect, adopts PLUGIN_KIND_WRAPPER + flags, writes EV_PLUGIN_PARAMS, keeps neighbor 213, and round-trips',
         fxBack.events.length === 8 &&
         flp.nameOf(fxBack.events[2].data) === 'Fruity Wrapper' &&
         fxBack.events[3].id === flp.EV_NEW_PLUGIN &&
         fxBack.events[3].data.readUInt32LE(0) === 1 &&
-        fxBack.events[3].data.readUInt32LE(8) === 0 &&
+        fxBack.events[3].data.readUInt32LE(8) === flp.PLUGIN_KIND_WRAPPER &&
         fxBack.events[3].data.readUInt32LE(16) === 0x140 &&
         fxBack.events[3].data.readUInt32LE(36) === 120 &&
         fxBack.events[3].data.readUInt32LE(40) === 240 &&
@@ -1631,7 +1648,6 @@ try {
         flp.encodeFlp(fxBack).equals(fxEncoded),
         JSON.stringify(fxBack.events.map((e) => e.id)));
 
-      // Effect slot WITHOUT existing EV_PLUGIN_PARAMS inserts 213 before section boundary without touching neighbor 213
       const fxNoParamsBytes = synthFlp([
         ev(flp.EV_INSERT_NAME, u16('Master')),
         ev(flp.EV_SLOT, Buffer.alloc(12)),
@@ -1645,6 +1661,7 @@ try {
       ok('external VST3: replacePluginWithPreset inserts EV_PLUGIN_PARAMS before boundary when template slot has no 213, leaving neighbor 213 untouched',
         fxNoParamsBack.events.length === 8 &&
         flp.nameOf(fxNoParamsBack.events[2].data) === 'Fruity Wrapper' &&
+        fxNoParamsBack.events[3].data.readUInt32LE(8) === flp.PLUGIN_KIND_WRAPPER &&
         fxNoParamsBack.events[5].id === flp.EV_PLUGIN_PARAMS &&
         fxNoParamsBack.events[5].data.equals(ottState) &&
         fxNoParamsBack.events[6].id === flp.EV_SLOT_IDX &&
@@ -1653,7 +1670,6 @@ try {
         fxNoParamsBack.events[7].data.every((b) => b === 6),
         JSON.stringify(fxNoParamsBack.events.map((e) => e.id)));
 
-      // Generator channel replacement (Vital): preserves EV_CHAN_TYPE=2, intervening channel events, and second channel; sets Fruity Wrapper + 0x51 + Vital state
       const genTemplateDesc = makeDesc({ insert: 0, slot: 2, kind: flp.PLUGIN_KIND_NATIVE, flags: 0x51, x: 50, y: 60 });
       const genTemplateBytes = synthFlp([
         ev(flp.EV_NEW_CHAN, Buffer.from([0, 0])),
@@ -1670,7 +1686,7 @@ try {
         ev(flp.EV_PLUGIN_PARAMS, Buffer.alloc(40, 7)),
       ]);
       const vitalState = Buffer.from('VITAL_VST3_WAVETABLE_STATE_BLOB');
-      const vitalFst = makeWrapperFst({ kind: 0, flags: 0x51, params: vitalState });
+      const vitalFst = makeWrapperFst({ kind: flp.PLUGIN_KIND_WRAPPER, flags: 0x51, params: vitalState });
       const genReplaced = flp.replaceGeneratorPluginWithPreset(flp.parseFlp(genTemplateBytes), vitalFst);
       const genBack = flp.parseFlp(flp.encodeFlp(genReplaced));
       ok('external VST3: replaceGeneratorPluginWithPreset sets EV_PLUGIN_NAME="Fruity Wrapper", preserves EV_CHAN_TYPE=2 and channel metadata, writes Vital EV_PLUGIN_PARAMS, and keeps second channel untouched',
@@ -1678,7 +1694,7 @@ try {
         genBack.events[1].id === flp.EV_CHAN_TYPE && genBack.events[1].data[0] === flp.CHAN_TYPE_GENERATOR &&
         flp.nameOf(genBack.events[2].data) === 'Fruity Wrapper' &&
         genBack.events[3].data.readUInt32LE(4) === 2 &&
-        genBack.events[3].data.readUInt32LE(8) === 0 &&
+        genBack.events[3].data.readUInt32LE(8) === flp.PLUGIN_KIND_WRAPPER &&
         genBack.events[3].data.readUInt32LE(16) === 0x51 &&
         genBack.events[3].data.readUInt32LE(36) === 50 &&
         genBack.events[4].id === 203 &&
@@ -1688,7 +1704,6 @@ try {
         genBack.events[11].data.every((b) => b === 7),
         JSON.stringify(genBack.events.map((e) => e.id)));
 
-      // Generator channel WITHOUT existing 213 at EOF appends 213 cleanly
       const genEofNoParams = synthFlp([
         ev(flp.EV_NEW_CHAN, Buffer.from([0, 0])),
         ev(flp.EV_CHAN_TYPE, Buffer.from([flp.CHAN_TYPE_GENERATOR])),
@@ -1699,134 +1714,112 @@ try {
       ok('external VST3: replaceGeneratorPluginWithPreset appends EV_PLUGIN_PARAMS when template generator has no 213 at EOF',
         genEofBack.events.length === 5 &&
         flp.nameOf(genEofBack.events[2].data) === 'Fruity Wrapper' &&
+        genEofBack.events[3].data.readUInt32LE(8) === flp.PLUGIN_KIND_WRAPPER &&
         genEofBack.events[4].id === flp.EV_PLUGIN_PARAMS &&
         genEofBack.events[4].data.equals(vitalState));
 
-      // q4: sceneProjectFor end-to-end with external VST3 Effect (OTT via vfs-seed-idle1.tsv, kHs Filter via out-plugindb) and Generator (Vital via brotli bundle seedPack + Data/Demo projects fallback)
-      const qOutApp = path.join(tmpQ, 'out-app');
-      const qRoots = [path.join(qOutApp, 'host-extra', 'resources'), path.join(qOutApp, 'host', 'resources')];
+      // q4: sceneProjectFor end-to-end strictly through bundle seedPack using the exact producer layout (plugins.rs:1465,1525 + pack-seed.mjs + pack-assets.mjs)
+      const qRoots = [path.join(tmpQ, 'host-extra', 'resources'), path.join(tmpQ, 'host', 'resources')];
       fs.mkdirSync(path.join(qRoots[0], 'Data', 'Templates'), { recursive: true });
       fs.mkdirSync(path.join(qRoots[0], 'Data', 'Demo projects'), { recursive: true });
       fs.writeFileSync(path.join(qRoots[0], 'Data', 'Templates', 'fx-tpl.flp'), fxTemplateBytes);
       fs.writeFileSync(path.join(qRoots[0], 'Data', 'Demo projects', 'gen-demo.flp'), genTemplateBytes);
 
-      // OTT via plugins/vfs-seed-idle1.tsv -> host/lift/out-plugindb/fst/Effects/OTT.fst
-      const ottHostRel = 'lift/out-plugindb/fst/Effects/OTT.fst';
-      fs.mkdirSync(path.join(qOutApp, 'plugins'), { recursive: true });
-      fs.mkdirSync(path.dirname(path.join(qOutApp, 'host', ottHostRel)), { recursive: true });
-      fs.writeFileSync(path.join(qOutApp, 'host', ottHostRel), ottFst);
-      fs.writeFileSync(
-        path.join(qOutApp, 'plugins', 'vfs-seed-idle1.tsv'),
-        `C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\Installed\\Effects\\VST3\\OTT.fst\t${ottHostRel}\t${sha}\n`,
-      );
-
-      // kHs Filter via direct host out-plugindb/Installed/Effects/VST3/kHs Filter.fst
-      const khsHostPath = path.join(qOutApp, 'host', 'lift', 'out-plugindb', 'Installed', 'Effects', 'VST3', 'kHs Filter.fst');
-      fs.mkdirSync(path.dirname(khsHostPath), { recursive: true });
-      fs.writeFileSync(khsHostPath, khsFst);
-
-      // Vital via standalone brotli-compressed bundle seedPack (manifest.json + br/ss-Oz/seed.test1234.sspack)
-      const qBundleDir = path.join(qOutApp, 'bundle', 'raw', 'ss-Oz');
-      const qBrDir = path.join(qOutApp, 'bundle', 'br', 'ss-Oz');
-      fs.mkdirSync(qBundleDir, { recursive: true });
-      fs.mkdirSync(qBrDir, { recursive: true });
-      const vitalSeedTsv = Buffer.from(
-        `C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\Installed\\Generators\\VST3\\Vital.fst\tlift/out-plugindb/Installed/Generators/VST3/Vital.fst\t${sha}\n`,
-        'utf8',
-      );
-      const vitalSeedPack = buildSeedPack([
-        ['seed/vfs-seed-idle1.tsv', vitalSeedTsv],
-        ['seed/lift/out-plugindb/Installed/Generators/VST3/Vital.fst', vitalFst],
+      const producerSeedTsv = Buffer.from([
+        `C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\Installed\\Effects\\Fruity\\Fruity Balance.fst\tlift/out-plugindb/fst/Effects/Fruity Balance.fst\t${sha}`,
+        `C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\Installed\\Effects\\VST3\\OTT.fst\tlift/out-plugindb/fst/Effects/OTT.fst\t${sha}`,
+        `C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\Installed\\Effects\\VST3\\kHs Filter.fst\tlift/out-plugindb/fst/Effects/kHs Filter.fst\t${sha}`,
+        `C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\Installed\\Generators\\VST3\\Vital.fst\tlift/out-plugindb/fst/Generators/Vital.fst\t${sha}`,
+      ].join('\n') + '\n', 'utf8');
+      const fullBundle = writeBundleWithSeedPack(path.join(tmpQ, 'bundle-full'), [
+        ['seed/vfs-seed-idle1.tsv', producerSeedTsv],
+        ['seed/lift/out-plugindb/fst/Effects/OTT.fst', ottFst],
+        ['seed/lift/out-plugindb/fst/Effects/kHs Filter.fst', khsFst],
+        ['seed/lift/out-plugindb/fst/Generators/Vital.fst', vitalFst],
       ]);
-      fs.writeFileSync(path.join(qBrDir, 'seed.test1234.sspack'), zlib.brotliCompressSync(vitalSeedPack));
-      fs.writeFileSync(
-        path.join(qBundleDir, 'manifest.json'),
-        JSON.stringify({ seedPack: { url: '/assets/ss-Oz/seed.test1234.sspack', compression: 'br' } }),
-      );
 
       const qWork = path.join(tmpQ, 'work');
       fs.mkdirSync(qWork, { recursive: true });
 
-      const madeOtt = sceneProjectFor('OTT', qRoots, qWork, { kind: 'effect', isExternal: true, outDir: qOutApp, bundleDir: qBundleDir, brDir: qBrDir });
+      const madeOtt = sceneProjectFor('OTT', qRoots, qWork, { kind: 'effect', isExternal: true, ...fullBundle });
       const ottFlp = madeOtt ? flp.parseFlp(fs.readFileSync(madeOtt.project)) : null;
-      ok('external VST3: sceneProjectFor(OTT) loads Installed/Effects/VST3/OTT.fst via vfs-seed-idle1.tsv and writes ott.flp with Fruity Wrapper + EV_NEW_PLUGIN + EV_PLUGIN_PARAMS',
+      ok('external VST3: sceneProjectFor(OTT) loads Installed/Effects/VST3/OTT.fst from bundle seedPack and writes ott.flp with Fruity Wrapper + PLUGIN_KIND_WRAPPER + EV_PLUGIN_PARAMS',
         madeOtt !== null &&
         madeOtt.isExternal === true &&
         path.basename(madeOtt.project) === 'ott.flp' &&
         flp.nameOf(ottFlp.events[2].data) === 'Fruity Wrapper' &&
         ottFlp.events[3].id === flp.EV_NEW_PLUGIN &&
+        ottFlp.events[3].data.readUInt32LE(8) === flp.PLUGIN_KIND_WRAPPER &&
+        ottFlp.events[3].data.readUInt32LE(16) === 0x140 &&
         ottFlp.events[5].id === flp.EV_PLUGIN_PARAMS &&
         ottFlp.events[5].data.equals(ottState),
         JSON.stringify(madeOtt));
 
-      const madeKhs = sceneProjectFor('kHs Filter', qRoots, qWork, { kind: 'effect', isExternal: true, outDir: qOutApp, bundleDir: qBundleDir, brDir: qBrDir });
+      const madeKhs = sceneProjectFor('kHs Filter', qRoots, qWork, { kind: 'effect', isExternal: true, ...fullBundle });
       const khsFlp = madeKhs ? flp.parseFlp(fs.readFileSync(madeKhs.project)) : null;
-      ok('external VST3: sceneProjectFor(kHs Filter) loads Installed/Effects/VST3/kHs Filter.fst and writes khs-filter.flp with Fruity Wrapper + EV_PLUGIN_PARAMS',
+      ok('external VST3: sceneProjectFor(kHs Filter) loads Installed/Effects/VST3/kHs Filter.fst from bundle seedPack and writes khs-filter.flp with Fruity Wrapper + PLUGIN_KIND_WRAPPER + EV_PLUGIN_PARAMS',
         madeKhs !== null &&
         path.basename(madeKhs.project) === 'khs-filter.flp' &&
         flp.nameOf(khsFlp.events[2].data) === 'Fruity Wrapper' &&
-        khsFlp.events[3].data.readUInt32LE(8) === 0 &&
+        khsFlp.events[3].data.readUInt32LE(8) === flp.PLUGIN_KIND_WRAPPER &&
+        khsFlp.events[3].data.readUInt32LE(16) === 0x140 &&
         khsFlp.events[5].data.equals(khsState),
         JSON.stringify(madeKhs));
 
-      const madeVital = sceneProjectFor('Vital', qRoots, qWork, { kind: 'generator', isExternal: true, outDir: qOutApp, bundleDir: qBundleDir, brDir: qBrDir });
+      const madeVital = sceneProjectFor('Vital', qRoots, qWork, { kind: 'generator', isExternal: true, ...fullBundle });
       const vitalFlp = madeVital ? flp.parseFlp(fs.readFileSync(madeVital.project)) : null;
-      ok('external VST3: sceneProjectFor(Vital, generator) loads Installed/Generators/VST3/Vital.fst from brotli bundle seedPack, uses Data/Demo projects fallback, and writes vital.flp with Fruity Wrapper + EV_PLUGIN_PARAMS',
+      ok('external VST3: sceneProjectFor(Vital, generator) loads Installed/Generators/VST3/Vital.fst from bundle seedPack, uses Data/Demo projects fallback, and writes vital.flp with Fruity Wrapper + PLUGIN_KIND_WRAPPER + 0x51 + EV_PLUGIN_PARAMS',
         madeVital !== null &&
         path.basename(madeVital.project) === 'vital.flp' &&
         path.basename(madeVital.template) === 'gen-demo.flp' &&
         flp.nameOf(vitalFlp.events[2].data) === 'Fruity Wrapper' &&
+        vitalFlp.events[3].data.readUInt32LE(8) === flp.PLUGIN_KIND_WRAPPER &&
         vitalFlp.events[3].data.readUInt32LE(16) === 0x51 &&
         vitalFlp.events[6].id === flp.EV_PLUGIN_PARAMS &&
         vitalFlp.events[6].data.equals(vitalState),
         JSON.stringify(madeVital));
 
-      // q5: uncompressed seed/seed.bin and direct roots/Installed fallback also work
-      const qSeedOnlyOut = path.join(tmpQ, 'seed-only');
-      fs.mkdirSync(path.join(qSeedOnlyOut, 'seed'), { recursive: true });
-      fs.writeFileSync(path.join(qSeedOnlyOut, 'seed', 'seed.bin'), vitalSeedPack);
-      const foundViaSeedBin = findExternalPreset('Vital', { kind: 'generator', outDir: qSeedOnlyOut });
-      ok('external VST3: findExternalPreset reads Installed/Generators/VST3/Vital.fst from uncompressed seed/seed.bin',
-        foundViaSeedBin !== null && foundViaSeedBin.bytes.equals(vitalFst));
-
-      const qDirectRoot = path.join(tmpQ, 'direct-root');
-      const qDirectFst = path.join(qDirectRoot, 'Installed', 'Effects', 'VST3', 'OTT.fst');
-      fs.mkdirSync(path.dirname(qDirectFst), { recursive: true });
-      fs.writeFileSync(qDirectFst, ottFst);
-      const foundViaRoot = findExternalPreset('OTT', { kind: 'effect', roots: [qDirectRoot] });
-      ok('external VST3: findExternalPreset reads Installed/Effects/VST3/OTT.fst from resource root',
-        foundViaRoot !== null && foundViaRoot.bytes.equals(ottFst));
-
-      // q6: fail-closed on missing .fst preset (both effect and generator), invalid .fst preset, and unsafe seed path traversal
-      const qEmptyOut = path.join(tmpQ, 'empty-out');
+      // q5: fail-closed on real base layout (Fruity-only vfs-seed-idle1.tsv with zero external VST3 rows), missing bundle/pack entry, invalid .fst, and unsafe host paths
+      const baseFruityOnlyBundle = writeBundleWithSeedPack(path.join(tmpQ, 'bundle-base'), [
+        ['seed/vfs-seed-idle1.tsv', Buffer.from(`C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\Installed\\Effects\\Fruity\\Fruity Balance.fst\tlift/out-plugindb/fst/Effects/Fruity Balance.fst\t${sha}\n`, 'utf8')],
+      ]);
       const qFailWork = path.join(tmpQ, 'fail-work');
       fs.mkdirSync(qFailWork, { recursive: true });
-      ok('external VST3: sceneProjectFor fails closed with clear error when Installed/Effects/VST3/<Name>.fst is missing and writes no .flp',
+      ok('external VST3: fails closed on current base Fruity-only bundle layout when Installed/Effects/VST3/OTT.fst is absent and writes no .flp',
         assertThrows(
-          () => sceneProjectFor('OTT', qRoots, qFailWork, { kind: 'effect', isExternal: true, outDir: qEmptyOut }),
+          () => sceneProjectFor('OTT', qRoots, qFailWork, { kind: 'effect', isExternal: true, ...baseFruityOnlyBundle }),
           /missing external VST3 Fruity Wrapper preset Installed\/Effects\/VST3\/OTT\.fst/,
         ) && !fs.existsSync(path.join(qFailWork, 'ott.flp')));
-      ok('external VST3: sceneProjectFor fails closed with clear error when Installed/Generators/VST3/<Name>.fst is missing and writes no .flp',
+      ok('external VST3: fails closed on current base Fruity-only bundle layout when Installed/Generators/VST3/Vital.fst is absent and writes no .flp',
         assertThrows(
-          () => sceneProjectFor('Vital', qRoots, qFailWork, { kind: 'generator', isExternal: true, outDir: qEmptyOut }),
+          () => sceneProjectFor('Vital', qRoots, qFailWork, { kind: 'generator', isExternal: true, ...baseFruityOnlyBundle }),
           /missing external VST3 Fruity Wrapper preset Installed\/Generators\/VST3\/Vital\.fst/,
         ) && !fs.existsSync(path.join(qFailWork, 'vital.flp')));
-      ok('external VST3: sceneProjectFor fails closed when .fst preset lacks EV_PLUGIN_PARAMS',
+
+      const badFstBundle = writeBundleWithSeedPack(path.join(tmpQ, 'bundle-bad-fst'), [
+        ['seed/vfs-seed-idle1.tsv', Buffer.from(`C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\Installed\\Effects\\VST3\\OTT.fst\tlift/out-plugindb/fst/Effects/OTT.fst\t${sha}\n`, 'utf8')],
+        ['seed/lift/out-plugindb/fst/Effects/OTT.fst', makeWrapperFst({ includeParams: false })],
+      ]);
+      ok('external VST3: fails closed when bundle seedPack .fst lacks EV_PLUGIN_PARAMS and writes no .flp',
         assertThrows(
-          () => sceneProjectFor('OTT', qRoots, qFailWork, { kind: 'effect', isExternal: true, presetBytes: makeWrapperFst({ includeParams: false }) }),
+          () => sceneProjectFor('OTT', qRoots, qFailWork, { kind: 'effect', isExternal: true, ...badFstBundle }),
           /EV_PLUGIN_PARAMS/,
         ) && !fs.existsSync(path.join(qFailWork, 'ott.flp')));
 
-      const qUnsafeOut = path.join(tmpQ, 'unsafe-out');
-      fs.mkdirSync(path.join(qUnsafeOut, 'plugins'), { recursive: true });
-      fs.writeFileSync(
-        path.join(qUnsafeOut, 'plugins', 'vfs-seed-idle1.tsv'),
-        `C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\Installed\\Effects\\VST3\\OTT.fst\t../../escape.fst\t${sha}\n`,
-      );
-      ok('external VST3: findExternalPreset rejects path traversal in vfs-seed-idle1.tsv',
-        assertThrows(() => findExternalPreset('OTT', { kind: 'effect', outDir: qUnsafeOut }), /unsafe seed host path/));
+      const missingBlobBundle = writeBundleWithSeedPack(path.join(tmpQ, 'bundle-missing-blob'), [
+        ['seed/vfs-seed-idle1.tsv', Buffer.from(`C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\Installed\\Effects\\VST3\\OTT.fst\tlift/out-plugindb/fst/Effects/OTT.fst\t${sha}\n`, 'utf8')],
+      ]);
+      ok('external VST3: fails closed when seed/vfs-seed-idle1.tsv lists a preset entry missing from seedPack',
+        assertThrows(() => readExternalPresetFromBundle('OTT', { kind: 'effect', ...missingBlobBundle }), /entry is missing/));
 
-      // q7: native Fruity plugin scene (d) generation stays bit-for-bit identical
+      const unsafeHostBundle = writeBundleWithSeedPack(path.join(tmpQ, 'bundle-unsafe'), [
+        ['seed/vfs-seed-idle1.tsv', Buffer.from(`C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\Installed\\Effects\\VST3\\OTT.fst\t../../escape.fst\t${sha}\n`, 'utf8')],
+      ]);
+      ok('external VST3: readExternalPresetFromBundle rejects path traversal in seed/vfs-seed-idle1.tsv and missing bundleDir',
+        assertThrows(() => readExternalPresetFromBundle('OTT', { kind: 'effect', ...unsafeHostBundle }), /unsafe seed host path/) &&
+        assertThrows(() => readExternalPresetFromBundle('OTT', { kind: 'effect' }), /missing bundleDir/));
+
+      // q6: native Fruity plugin scene (d) generation stays bit-for-bit identical
       const qNativeWork = path.join(tmpQ, 'native-work');
       fs.mkdirSync(qNativeWork, { recursive: true });
       const madeNativeFx = sceneProjectFor('Fruity Balance', qRoots, qNativeWork, { kind: 'effect' });
