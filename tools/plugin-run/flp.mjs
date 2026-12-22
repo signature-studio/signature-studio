@@ -7,7 +7,9 @@
 // followed by its 52-byte EV_NEW_PLUGIN host descriptor (212, where u32[2] at byte offset 8 is 2 for a Native Fruity Plugin; 0 = VST/Wrapper, 0xffffffff = Sampler).
 // The channel rack generator's plug-in: inside a channel started by event 64 with channel type event 21 = 2 (generator),
 // its name (201) is followed by its native EV_NEW_PLUGIN descriptor (212, u32[2] = 2) before any mixer insert event (204/236).
-// Event 213 (EV_PLUGIN_PARAMS) within that channel/slot section (bounded by {64, 98, 201, 204, 235, 236}) holds the foreign plug-in's preset state blob and is stripped on rename while event 212 is preserved intact.
+// Event 213 (EV_PLUGIN_PARAMS) within that channel/slot section (bounded by {64, 98, 201, 204, 235, 236}) holds the foreign plug-in's preset state blob and is stripped on native rename while event 212 is preserved intact.
+// For external VST3 plug-ins hosted via Fruity Wrapper, parseWrapperPreset / replacePluginWithPreset / replaceGeneratorPluginWithPreset apply an Installed/{Effects,Generators}/VST3/<Name>.fst preset:
+// event 201 is set to "Fruity Wrapper", event 212 keeps the template's slot/window routing while adopting the preset's plugin kind/flags, and event 213 carries the preset's Fruity Wrapper state blob.
 
 export const EV_CHAN_TYPE = 21;
 export const EV_NEW_CHAN = 64;
@@ -18,7 +20,9 @@ export const EV_SLOT = 236;
 export const EV_PLUGIN_NAME = 201;
 export const EV_NEW_PLUGIN = 212;
 export const EV_PLUGIN_PARAMS = 213;
+export const PLUGIN_KIND_WRAPPER = 0;
 export const PLUGIN_KIND_NATIVE = 2;
+export const FRUITY_WRAPPER_NAME = 'Fruity Wrapper';
 
 const PLUGIN_SECTION_BOUNDARIES = new Set([EV_NEW_CHAN, EV_SLOT_IDX, EV_PLUGIN_NAME, EV_INSERT_NAME, 235, EV_SLOT]);
 
@@ -171,4 +175,101 @@ export function renameGeneratorPlugin(parsed, name) {
   const [at] = generatorPluginsOf(parsed.events);
   if (at === undefined) throw new Error('no channel rack generator plug-in');
   return renamePluginAt(parsed, at, name);
+}
+
+/** parses a Fruity Wrapper `.fst` preset (`Installed/{Effects,Generators}/VST3/<Name>.fst`): requires EV_PLUGIN_NAME (201) === "Fruity Wrapper", EV_NEW_PLUGIN (212) (>= 12 bytes), and non-empty EV_PLUGIN_PARAMS (213) */
+export function parseWrapperPreset(buf) {
+  const parsed = parseFlp(buf);
+  const nameIdx = parsed.events.findIndex((e) => e.id === EV_PLUGIN_NAME);
+  const gotName = nameIdx >= 0 ? nameOf(parsed.events[nameIdx].data) : null;
+  if (gotName !== FRUITY_WRAPPER_NAME) {
+    throw new Error(`invalid Fruity Wrapper preset: EV_PLUGIN_NAME (201) is ${JSON.stringify(gotName)}, expected ${JSON.stringify(FRUITY_WRAPPER_NAME)}`);
+  }
+  let newPluginEv = null;
+  let paramsEv = null;
+  for (let i = nameIdx + 1; i < parsed.events.length; i++) {
+    const e = parsed.events[i];
+    if (e.id === EV_PLUGIN_NAME) break;
+    if (e.id === EV_NEW_PLUGIN && newPluginEv === null) newPluginEv = e;
+    else if (e.id === EV_PLUGIN_PARAMS && paramsEv === null) paramsEv = e;
+  }
+  if (!newPluginEv || newPluginEv.data.length < 12) {
+    throw new Error('invalid Fruity Wrapper preset: missing or truncated EV_NEW_PLUGIN (212) descriptor');
+  }
+  if (!paramsEv || paramsEv.data.length === 0) {
+    throw new Error('invalid Fruity Wrapper preset: missing or empty EV_PLUGIN_PARAMS (213) wrapper state');
+  }
+  return {
+    pluginName: FRUITY_WRAPPER_NAME,
+    newPlugin: Buffer.from(newPluginEv.data),
+    pluginParams: Buffer.from(paramsEv.data),
+  };
+}
+
+function replacePluginWithPresetAt(parsed, at, presetInput) {
+  const preset = Buffer.isBuffer(presetInput) ? parseWrapperPreset(presetInput) : presetInput;
+  if (
+    !preset ||
+    preset.pluginName !== FRUITY_WRAPPER_NAME ||
+    !Buffer.isBuffer(preset.newPlugin) ||
+    preset.newPlugin.length < 12 ||
+    !Buffer.isBuffer(preset.pluginParams) ||
+    preset.pluginParams.length === 0
+  ) {
+    throw new Error('invalid Fruity Wrapper preset: requires pluginName "Fruity Wrapper", EV_NEW_PLUGIN (212), and non-empty EV_PLUGIN_PARAMS (213)');
+  }
+  let existingParamsAt = -1;
+  let sectionEnd = parsed.events.length;
+  for (let i = at + 2; i < parsed.events.length; i++) {
+    const id = parsed.events[i].id;
+    if (PLUGIN_SECTION_BOUNDARIES.has(id)) {
+      sectionEnd = i;
+      break;
+    }
+    if (id === EV_PLUGIN_PARAMS && existingParamsAt === -1) {
+      existingParamsAt = i;
+    }
+  }
+  const mergedDesc = Buffer.from(parsed.events[at + 1].data);
+  if (mergedDesc.length >= 12) {
+    preset.newPlugin.copy(mergedDesc, 8, 8, 12);
+  }
+  if (mergedDesc.length >= 20 && preset.newPlugin.length >= 20 && preset.newPlugin.readUInt32LE(16) !== 0) {
+    preset.newPlugin.copy(mergedDesc, 16, 16, 20);
+  }
+  const events = [];
+  for (let i = 0; i < parsed.events.length; i++) {
+    if (existingParamsAt === -1 && i === sectionEnd) {
+      events.push({ id: EV_PLUGIN_PARAMS, data: Buffer.from(preset.pluginParams) });
+    }
+    if (i === at) {
+      events.push({ id: EV_PLUGIN_NAME, data: nameData(preset.pluginName) });
+    } else if (i === at + 1) {
+      events.push({ id: EV_NEW_PLUGIN, data: mergedDesc });
+    } else if (i === existingParamsAt) {
+      events.push({ id: EV_PLUGIN_PARAMS, data: Buffer.from(preset.pluginParams) });
+    } else if (i > at + 1 && i < sectionEnd && parsed.events[i].id === EV_PLUGIN_PARAMS) {
+      continue;
+    } else {
+      events.push(parsed.events[i]);
+    }
+  }
+  if (existingParamsAt === -1 && sectionEnd === parsed.events.length) {
+    events.push({ id: EV_PLUGIN_PARAMS, data: Buffer.from(preset.pluginParams) });
+  }
+  return { ...parsed, events };
+}
+
+/** replaces the project's first native mixer insert plug-in with a Fruity Wrapper external VST3 preset: sets EV_PLUGIN_NAME to "Fruity Wrapper", merges EV_NEW_PLUGIN (212), and writes EV_PLUGIN_PARAMS (213) */
+export function replacePluginWithPreset(parsed, preset) {
+  const [at] = insertPluginsOf(parsed.events);
+  if (at === undefined) throw new Error('no mixer insert plug-in');
+  return replacePluginWithPresetAt(parsed, at, preset);
+}
+
+/** replaces the project's first native channel rack generator plug-in with a Fruity Wrapper external VST3 preset: sets EV_PLUGIN_NAME to "Fruity Wrapper", merges EV_NEW_PLUGIN (212), and writes EV_PLUGIN_PARAMS (213) */
+export function replaceGeneratorPluginWithPreset(parsed, preset) {
+  const [at] = generatorPluginsOf(parsed.events);
+  if (at === undefined) throw new Error('no channel rack generator plug-in');
+  return replacePluginWithPresetAt(parsed, at, preset);
 }

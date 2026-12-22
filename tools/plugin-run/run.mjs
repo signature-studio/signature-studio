@@ -9,7 +9,8 @@
 //      They are ordered by root (host-extra/resources first, then host/resources), then by the number of other effect plug-ins they name (fewer first, Issue #1537), then by size (the smaller first), and at most 5 are tried, one launch each; the first that asks for the plug-in is kept.
 //      scene (d): a project made from a template (Data/Templates under the roots, plus Data/Demo projects fallback for channel rack generators):
 //      for effects.* the first template with 1 native mixer insert plug-in (else the first match in path order) has its first mixer insert plug-in renamed (keeping EV_NEW_PLUGIN 212 intact and stripping foreign EV_PLUGIN_PARAMS 213);
-//      for generators.* templates (then Data/Demo projects fallback) are sorted by fewest native channel rack generator plug-ins then smallest size, and the first generator plug-in is renamed the same way (tools/plugin-run/flp.mjs).
+//      for generators.* templates (then Data/Demo projects fallback) are sorted by fewest native channel rack generator plug-ins then smallest size, and the first generator plug-in is renamed the same way (tools/plugin-run/flp.mjs);
+//      for external VST3 plug-ins (`VST3\<Name>.vst3`), the corresponding Fruity Wrapper preset (`Installed/{Effects,Generators}/VST3/<Name>.fst` from the bundle's `seedPack`, fail-closed if missing) replaces that slot/channel with EV_PLUGIN_NAME = "Fruity Wrapper", merged EV_NEW_PLUGIN (212), and EV_PLUGIN_PARAMS (213).
 //      The project is written under the run's temporary directory and opened as scene (c) opens one.
 //      --scene c: scene (c) only; --scene d: scene (d) only; --scene auto (the default): scene (c) over the candidates, then scene (d) when no candidate asks for the plug-in (or there is none).
 //   3. instantiated: the page read the plug-in's separate wasm module with requested=1 (the line image-read: <stem>.c<base>.wasm requested=1 of the engine's stderr, xmod.ts);
@@ -26,11 +27,22 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Cdp, freePort, launchChrome, shutdown, sleep } from '../boot-check/cdp.mjs';
 import { stageAssets } from '../boot-check/stage-assets.mjs';
-import { encodeFlp, generatorPluginsOf, insertPluginsOf, parseFlp, renameGeneratorPlugin, renamePlugin } from './flp.mjs';
+import {
+  encodeFlp,
+  generatorPluginsOf,
+  insertPluginsOf,
+  parseFlp,
+  parseWrapperPreset,
+  renameGeneratorPlugin,
+  renamePlugin,
+  replaceGeneratorPluginWithPreset,
+  replacePluginWithPreset,
+} from './flp.mjs';
 import { stopOf } from '../e2e/lib/stop.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -109,7 +121,17 @@ const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** the name as the lookup compares it: case, spaces and hyphens do not count */
 export const keyOf = (s) => String(s).toLowerCase().replace(/[\s-]+/g, '');
 
-/** the effect and instrument rows of lift/plugins: one per main DLL (role 本体) whose key starts with effects. or generators.; `name` is the plug-in's folder in the guest ("Fruity Balance", "Sytrus"), `stem` the DLL's key without .dll */
+/** whether a plugin.tsv guest path names an external VST3 module (`VST3\<Name>.vst3` under Common Files\VST3, Issue #1838) with a safe single-segment filename stem */
+export function isExternalVst3Guest(guest) {
+  const raw = String(guest ?? '');
+  if (raw.includes('/')) return false;
+  const dirs = raw.split('\\');
+  if (dirs.length !== 2 || !/^VST3$/i.test(dirs[0]) || !/\.vst3$/i.test(dirs[1])) return false;
+  const stem = dirs[1].slice(0, -5);
+  return stem.length > 0 && stem !== '.' && stem !== '..' && !stem.includes('..') && !/[<>:"|?*]/.test(stem) && [...stem].every((c) => c.charCodeAt(0) >= 0x20);
+}
+
+/** the effect and instrument rows of lift/plugins: one per main DLL (role 本体) whose key starts with effects. or generators.; `name` is the plug-in's folder in the guest ("Fruity Balance", "Sytrus") or the .vst3 stem for external VST3 rows ("OTT", "Vital", "kHs Filter"), `stem` the DLL's key without .dll, `isExternal` true for external VST3 rows */
 export function effectRows(pluginsDir = PLUGINS_DIR) {
   const rows = [];
   for (const folder of fs.readdirSync(pluginsDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort()) {
@@ -120,8 +142,11 @@ export function effectRows(pluginsDir = PLUGINS_DIR) {
     for (const l of lines.slice(1)) {
       const r = Object.fromEntries(l.split('\t').map((c, i) => [head[i], c]));
       if (r.role !== '本体' || !/^(effects|generators)\./.test(r.key ?? '')) continue;
-      const dirs = String(r.guest).split('\\');
-      rows.push({ folder, name: dirs.length >= 2 ? dirs[dirs.length - 2] : folder, key: r.key, stem: r.key.replace(/\.dll$/i, '') });
+      const guest = String(r.guest ?? '');
+      const dirs = guest.split('\\');
+      const isExternal = isExternalVst3Guest(guest);
+      const name = isExternal ? dirs[1].replace(/\.vst3$/i, '') : (dirs.length >= 2 ? dirs[dirs.length - 2] : folder);
+      rows.push({ folder, name, key: r.key, stem: r.key.replace(/\.dll$/i, ''), isExternal });
     }
   }
   return rows;
@@ -173,7 +198,7 @@ function namedIn(buf, name) {
 /** the candidate projects of scene (c) (Issue #1524): the .flp files whose text holds the name at a boundary, as UTF-16LE or as ASCII (the internal name), in root order, then the ones that name fewer
  *  other effect plug-ins first (Issue #1537: a project with many plug-ins stops in one of them, not in the one asked for; the default counts the effects.* rows only, so an instrument's name does not change the order, Issue #1553), then the smaller first (path order on a tie);
  *  a file that another root gives under the same relative path is listed once (the first root's); at most `max` */
-export function candidatesFor(name, roots, max = Infinity, pluginNames = effectRows().filter((r) => r.key.startsWith('effects.')).map((r) => r.name)) {
+export function candidatesFor(name, roots, max = Infinity, pluginNames = effectRows().filter((r) => !r.isExternal && r.key.startsWith('effects.')).map((r) => r.name)) {
   const out = [];
   const seen = new Set();
   for (const root of roots) {
@@ -213,12 +238,109 @@ function demoProjectsFor(roots) {
   return flpsUnder(roots, 'Data', 'Demo projects');
 }
 
+function safeJoinUnder(baseDir, relPath) {
+  const resolvedBase = path.resolve(baseDir);
+  const resolved = path.resolve(resolvedBase, relPath);
+  if (!resolved.startsWith(`${resolvedBase}${path.sep}`)) {
+    throw new Error(`unsafe path outside ${resolvedBase}: ${relPath}`);
+  }
+  return resolved;
+}
+
+function seedHostPathForGuest(tsvText, guestSuffixLower) {
+  for (const line of String(tsvText).split(/\r?\n/)) {
+    if (!line || line.startsWith('#')) continue;
+    const f = line.split('\t');
+    if (f.length < 3) continue;
+    const [guest, host] = f;
+    if (host === '-') continue;
+    if (!guest.replace(/\//g, '\\').toLowerCase().endsWith(guestSuffixLower)) continue;
+    if (!host || host.startsWith('@lazy-file:') || host.startsWith('/') || host.split(/[\\/]/).includes('..')) {
+      throw new Error(`unsafe seed host path for ${guest}: ${host}`);
+    }
+    return host;
+  }
+  return null;
+}
+
+function readSeedPackEntry(packBuf, entryPath) {
+  if (packBuf.length < 12 || packBuf.subarray(0, 8).toString('ascii') !== 'SSSEEDP1') {
+    throw new Error('not an SSSEEDP1 seed pack');
+  }
+  const headerLen = packBuf.readUInt32LE(8);
+  const dataStart = 12 + headerLen;
+  if (dataStart > packBuf.length) throw new Error('truncated SSSEEDP1 header');
+  const header = JSON.parse(packBuf.subarray(12, dataStart).toString('utf8'));
+  if (!Array.isArray(header.files)) throw new Error('invalid SSSEEDP1 header: missing files');
+  const hit = header.files.find((f) => f.path === entryPath);
+  if (!hit) return null;
+  const start = dataStart + hit.offset;
+  const end = start + hit.size;
+  if (start < dataStart || end > packBuf.length) throw new Error(`truncated SSSEEDP1 entry: ${entryPath}`);
+  return packBuf.subarray(start, end);
+}
+
+/** reads an external VST3 Fruity Wrapper preset (`Installed/{Effects,Generators}/VST3/<Name>.fst`) from the bundle's authoritative `seedPack` (`manifest.json` -> `br/<bundle>/seed.*.sspack` -> `seed/vfs-seed-idle1.tsv` -> `seed/<host>`), failing closed if missing or malformed */
+export function readExternalPresetFromBundle(name, { kind = 'effect', bundleDir, brDir = null } = {}) {
+  const category = kind === 'generator' ? 'Generators' : 'Effects';
+  const relPreset = `Installed/${category}/VST3/${name}.fst`;
+  const guestSuffixLower = `\\plugin database\\installed\\${category.toLowerCase()}\\vst3\\${name.toLowerCase()}.fst`;
+  if (!bundleDir) {
+    throw new Error(`missing bundleDir for external VST3 Fruity Wrapper preset ${relPreset}`);
+  }
+  const manifestPath = path.join(bundleDir, 'manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`missing bundle manifest ${manifestPath} while loading external VST3 preset ${relPreset}`);
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const seedUrl = manifest?.seedPack?.url;
+  if (typeof seedUrl !== 'string' || seedUrl.length === 0) {
+    throw new Error(`bundle manifest ${manifestPath} has no seedPack.url while loading external VST3 preset ${relPreset}`);
+  }
+  const seedBase = decodeURIComponent(path.posix.basename(seedUrl.split(/[?#]/)[0]));
+  const resolvedBrDir = brDir ?? path.resolve(bundleDir, '..', '..', 'br', path.basename(bundleDir));
+  const seedPackPath = safeJoinUnder(resolvedBrDir, seedBase);
+  if (!fs.existsSync(seedPackPath)) {
+    throw new Error(`missing bundle seedPack ${seedPackPath} while loading external VST3 preset ${relPreset}`);
+  }
+  const raw = fs.readFileSync(seedPackPath);
+  const packBuf = manifest.seedPack.compression === 'br' ? zlib.brotliDecompressSync(raw) : raw;
+  const tsvBuf = readSeedPackEntry(packBuf, 'seed/vfs-seed-idle1.tsv');
+  if (!tsvBuf) {
+    throw new Error(`seedPack ${seedPackPath} has no seed/vfs-seed-idle1.tsv while loading external VST3 preset ${relPreset}`);
+  }
+  const hostRel = seedHostPathForGuest(tsvBuf.toString('utf8'), guestSuffixLower);
+  if (!hostRel) {
+    throw new Error(
+      `missing external VST3 Fruity Wrapper preset ${relPreset} in ${seedPackPath}#seed/vfs-seed-idle1.tsv (required for scene (d) of external VST3 ${kind} "${name}")`,
+    );
+  }
+  const entryPath = `seed/${hostRel.replace(/\\/g, '/')}`;
+  const fstBuf = readSeedPackEntry(packBuf, entryPath);
+  if (!fstBuf) {
+    throw new Error(`seedPack ${seedPackPath} maps ${relPreset} to ${entryPath}, but that entry is missing`);
+  }
+  return { source: `${seedPackPath}#${entryPath}`, bytes: Buffer.from(fstBuf) };
+}
+
 /** the project of scene (d) (Issue #1524):
- *  - kind 'effect' (default): first template under Data/Templates with 1 mixer insert plug-in (else first with >=1), renamed via renamePlugin.
- *  - kind 'generator': searches Data/Templates first, then Data/Demo projects fallback for an .flp with a channel rack generator plug-in (preferring fewest generators, then smallest size), renamed via renameGeneratorPlugin.
- *  Written into `dir`; null when no matching project is found. */
-export function sceneProjectFor(name, roots, dir, { kind = 'effect' } = {}) {
+ *  - kind 'effect' (default): first template under Data/Templates with 1 mixer insert plug-in (else first with >=1), renamed via renamePlugin (or replaced via replacePluginWithPreset when isExternal is true).
+ *  - kind 'generator': searches Data/Templates first, then Data/Demo projects fallback for an .flp with a channel rack generator plug-in (preferring fewest generators, then smallest size), renamed via renameGeneratorPlugin (or replaced via replaceGeneratorPluginWithPreset when isExternal is true).
+ *  - For external VST3 plug-ins (`isExternal: true`), loads and validates the Fruity Wrapper preset (`Installed/{Effects,Generators}/VST3/<Name>.fst`) strictly from the bundle's `seedPack`, failing closed with a clear error if missing or invalid.
+ *  Written into `dir`; null when no matching template/demo project is found. */
+export function sceneProjectFor(name, roots, dir, { kind = 'effect', isExternal = false, bundleDir = null, brDir = null } = {}) {
   const isGenerator = kind === 'generator';
+  let preset = null;
+  let presetSource = null;
+  if (isExternal) {
+    const found = readExternalPresetFromBundle(name, { kind, bundleDir, brDir });
+    presetSource = found.source;
+    try {
+      preset = parseWrapperPreset(found.bytes);
+    } catch (e) {
+      throw new Error(`${presetSource}: ${e.message}`);
+    }
+  }
   const pools = isGenerator ? [templatesFor(roots), demoProjectsFor(roots)] : [templatesFor(roots)];
   let pick = null;
   for (const files of pools) {
@@ -243,10 +365,12 @@ export function sceneProjectFor(name, roots, dir, { kind = 'effect' } = {}) {
     }
   }
   if (!pick) return null;
-  const project = path.join(dir, `${name.toLowerCase().replace(/\s+/g, '-')}.flp`);
-  const rewritten = isGenerator ? renameGeneratorPlugin(pick.parsed, name) : renamePlugin(pick.parsed, name);
+  const project = safeJoinUnder(dir, `${name.toLowerCase().replace(/\s+/g, '-')}.flp`);
+  const rewritten = isExternal
+    ? (isGenerator ? replaceGeneratorPluginWithPreset(pick.parsed, preset) : replacePluginWithPreset(pick.parsed, preset))
+    : (isGenerator ? renameGeneratorPlugin(pick.parsed, name) : renamePlugin(pick.parsed, name));
   fs.writeFileSync(project, encodeFlp(rewritten));
-  return { template: pick.file, project, kind };
+  return isExternal ? { template: pick.file, project, kind, isExternal: true, presetSource } : { template: pick.file, project, kind };
 }
 
 /** the reads of the plug-in's separate wasm module (its image-read line is named <stem>.c<base>.wasm, xmod.ts) */
@@ -680,7 +804,7 @@ export async function openProjectInDialog(
 
 /** the scene: Welcome closed ("No thanks", then the Default row by a double click), then scene (c) or (d) (Ctrl+O, the project given to the open box),
  *  the plug-in's wasm read awaited, one block of the output */
-async function runScene({ S, ev, scene, name, wasmRe, requireAudio = false }) {
+async function runScene({ S, ev, scene, wasmRe, requireAudio = false }) {
   const steps = [];
   const out = { steps, error: null, state: null, welcome: null, reads: [], block: null };
   const retried = async (f) => {
@@ -970,7 +1094,7 @@ async function measureOnce(port, target, scene, shotDir, { deferNonStopFail = fa
     else if (snap.state !== 'engine-idle') out.error = `state ${snap.state} at the end (no engine-idle within ${WAIT_LIMIT_MS} ms)`;
     else if (out.elapsedMs === null) out.error = 'the engine is idle but the page has no idle mark';
     if (out.error === null) {
-      const sc = await runScene({ S, ev, scene, name: target.name, wasmRe, requireAudio: needAudio });
+      const sc = await runScene({ S, ev, scene, wasmRe, requireAudio: needAudio });
       out.instantiated = sc.reads.some((r) => wasmRe.test(r.name) && r.requested);
       out.processed = sc.block?.processed === true;
       out.playFailures = sc.block?.playFailures ?? [];
@@ -1033,22 +1157,35 @@ export async function firstAsking(candidates, attempt, { accept = (r) => Boolean
 }
 
 /** scene (d) (Issue #1524): the project made from a template (or demo project for generators, sceneProjectFor), opened as scene (c) opens its project; returns { ran, row } */
-async function measureSceneD(port, t, roots, workDir, tried, audioOpts = {}) {
+async function measureSceneD(port, t, roots, workDir, tried, audioOpts = {}, presetOpts = {}) {
   const kind = pluginKindOf(t);
+  const isExternal = Boolean(t.isExternal);
   const slotLabel = kind === 'generator' ? 'channel rack generator plug-in' : 'mixer insert plug-in';
-  const made = sceneProjectFor(t.name, roots, workDir, { kind });
+  const audioRequired = requiresAudioFor({ plugin: t.name, pluginKind: kind }, audioOpts);
+  let made;
+  try {
+    made = sceneProjectFor(t.name, roots, workDir, { kind, isExternal, ...presetOpts });
+  } catch (e) {
+    const errMsg = String(e?.message ?? e).slice(0, 1200);
+    process.stderr.write(`scene (d) for ${t.name}: ERROR ${errMsg}\n`);
+    return { ran: false, row: { ...blankRow(t.name, errMsg, kind, audioRequired), sceneKind: null, sceneFile: null, candidatesTried: tried } };
+  }
   if (!made) {
     const where = kind === 'generator' ? 'Data/Templates or Data/Demo projects' : 'Data/Templates';
-    const audioRequired = requiresAudioFor({ plugin: t.name, pluginKind: kind }, audioOpts);
     return { ran: false, row: { ...blankRow(t.name, `no project under host-extra/resources or host/resources (${where}) has a ${slotLabel} to rename to ${t.name}`, kind, audioRequired), sceneKind: null, sceneFile: null, candidatesTried: tried } };
   }
-  process.stderr.write(`scene (d) for ${t.name}: ${path.relative(repo, made.template)}, its first ${slotLabel} renamed (EV_NEW_PLUGIN 212 preserved, EV_PLUGIN_PARAMS 213 stripped)\n`);
+  if (isExternal) {
+    const presetLabel = made.presetSource && path.isAbsolute(made.presetSource) ? path.relative(repo, made.presetSource) : (made.presetSource ?? '<preset>');
+    process.stderr.write(`scene (d) for ${t.name}: ${path.relative(repo, made.template)}, its first ${slotLabel} replaced with Fruity Wrapper VST3 preset (${presetLabel}, EV_NEW_PLUGIN 212 + EV_PLUGIN_PARAMS 213 preserved)\n`);
+  } else {
+    process.stderr.write(`scene (d) for ${t.name}: ${path.relative(repo, made.template)}, its first ${slotLabel} renamed (EV_NEW_PLUGIN 212 preserved, EV_PLUGIN_PARAMS 213 stripped)\n`);
+  }
   const r = await measureOnce(port, t, { kind: 'd', projectPath: made.project }, repo, audioOpts);
   return { ran: true, row: { ...r, sceneKind: r.instantiated ? 'd' : null, sceneFile: null, candidatesTried: tried } };
 }
 
 /** one plug-in's line (Issue #1524): scene (c) over the candidates (the first that asks for the plug-in is kept, retrying later candidates when audio is required and earlier ones are silent), then scene (d) when the scene is auto and no candidate asks */
-async function measureTarget(port, t, roots, scene, workDir, audioOpts = {}) {
+async function measureTarget(port, t, roots, scene, workDir, audioOpts = {}, presetOpts = {}) {
   const pluginKind = pluginKindOf(t);
   const audioRequired = requiresAudioFor({ plugin: t.name, pluginKind }, audioOpts);
   const cands = scene === 'd' ? [] : candidatesFor(t.name, roots, MAX_CANDIDATES);
@@ -1067,7 +1204,7 @@ async function measureTarget(port, t, roots, scene, workDir, audioOpts = {}) {
       if (scene !== 'd') {
         process.stderr.write(`scene (d) for ${t.name}: ${cands.length ? `no candidate of ${cands.length} asked for it` : 'no candidate names it'}\n`);
       }
-      return measureSceneD(port, t, roots, workDir, tried, audioOpts);
+      return measureSceneD(port, t, roots, workDir, tried, audioOpts, presetOpts);
     },
   });
 }
@@ -1137,8 +1274,9 @@ async function main() {
     const vite = await import(pathToFileURL(createRequire(path.join(appDir, 'package.json')).resolve('vite')).href);
     const port = await freePort();
     server = await vite.preview({ root: appDir, logLevel: 'silent', preview: { host: '127.0.0.1', port, strictPort: true } });
+    const presetOpts = { bundleDir, brDir };
     for (const t of targets) {
-      const r = await measureTarget(port, t, roots, cli.scene, top, audioOpts);
+      const r = await measureTarget(port, t, roots, cli.scene, top, audioOpts, presetOpts);
       process.stdout.write(`${JSON.stringify(r)}\n`);
       if (!passes(r)) ok = false;
     }
