@@ -270,6 +270,7 @@ pub fn xmm_full_write(i: &Instruction) -> bool {
                 | M::Vpxor
                 | M::Vpand
                 | M::Vpor
+                | M::Vpslld
         );
     }
     match i.mnemonic() {
