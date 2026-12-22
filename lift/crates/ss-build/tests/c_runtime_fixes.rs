@@ -14899,6 +14899,26 @@ static void suite_lifecycle(void) {
     printf("ok lifecycle\n");
 }
 
+static void latest_raster(void) {
+    args(1, 2, 17, 18);
+    ss_imp_glViewport();
+    args(3, 4, 12, 13);
+    ss_imp_glScissor();
+    X[0].f32[0] = 0.5f;
+    X[1].f32[0] = 0.0f;
+    X[2].f32[0] = 0.0f;
+    X[3].f32[0] = 1.0f;
+    ss_imp_glClearColor();
+    args(0x0302u, 0x0303u, 0, 0);
+    ss_imp_glBlendFunc();
+    R[1] = 0x0BE2u;
+    ss_imp_glEnable();
+    R[1] = 0x0C11u;
+    ss_imp_glDisable();
+    R[1] = 0x4000u;
+    ss_imp_glClear();
+}
+
 static void suite_record(void) {
     static const uint32_t want[] = {
         0x01000023u,
@@ -14907,9 +14927,19 @@ static void suite_record(void) {
         0x01040002u, 5u, 6u, 7u, 8u,
         0x01040003u, 0x3F000000u, 0x3F800000u, 0u, 0x3F800000u,
         0x01010004u, 0x4100u,
+        0x01010006u, 0x0BE2u,
+        0x01010005u, 0x0C11u,
+        0x01020007u, 1u, 0u,
+        0x01000008u,
+    };
+    static const uint32_t updated[] = {
+        0x01040001u, 1u, 2u, 17u, 18u,
+        0x01040002u, 3u, 4u, 12u, 13u,
+        0x01040003u, 0x3F000000u, 0u, 0u, 0x3F800000u,
+        0x01020007u, 0x0302u, 0x0303u,
         0x01010005u, 0x0BE2u,
         0x01010006u, 0x0C11u,
-        0x01020007u, 0x0302u, 0x0303u,
+        0x01010004u, 0x4000u,
         0x01000008u,
     };
     const ss_gl_frame *f;
@@ -14934,11 +14964,10 @@ static void suite_record(void) {
     R[1] = 0x4100u;
     ss_imp_glClear();
     R[1] = 0x0BE2u;
-    ss_imp_glEnable();
-    R[1] = 0x0C11u;
     ss_imp_glDisable();
-    R[1] = 0x0302u;
-    R[2] = 0x0303u;
+    R[1] = 0x0C11u;
+    ss_imp_glEnable();
+    args(1, 0, 0, 0);
     ss_imp_glBlendFunc();
     CHECK(get_error() == 0u);
     CHECK(swap(DC1) == 1u);
@@ -14950,16 +14979,25 @@ static void suite_record(void) {
     CHECK(f->words == sizeof want / sizeof want[0]);
     for (i = 0; i < sizeof want / sizeof want[0]; i++) CHECK(f->ring[i] == want[i]);
 
-    R[1] = 0x0100u;
-    ss_imp_glClear();
+    latest_raster();
     CHECK(swap(DC1) == 1u);
     f = ss_gl_frame_state();
-    CHECK(f->gen == 2u && f->words == 3u);
-    CHECK(f->ring[0] == 0x01010004u && f->ring[1] == 0x0100u && f->ring[2] == 0x01000008u);
+    CHECK(f->gen == 2u && f->words == sizeof updated / sizeof updated[0]);
+    for (i = 0; i < sizeof updated / sizeof updated[0]; i++) CHECK(f->ring[i] == updated[i]);
+
+    /* A restored reader must already have these values: the producer emits no duplicates. */
+    ss_gl_queue *q = (ss_gl_queue *)ss_gl_queue_state();
+    __atomic_store_n(&q->acknowledged, f->gen, __ATOMIC_RELEASE);
+    latest_raster();
+    CHECK(get_error() == 0u);
+    CHECK(swap(DC1) == 1u);
+    f = ss_gl_frame_state();
+    CHECK(f->gen == 3u && f->words == 3u);
+    CHECK(f->ring[0] == 0x01010004u && f->ring[1] == 0x4000u && f->ring[2] == 0x01000008u);
 
     CHECK(swap(DC1) == 1u);
     f = ss_gl_frame_state();
-    CHECK(f->gen == 3u && f->words == 1u && f->ring[0] == 0x01000008u);
+    CHECK(f->gen == 4u && f->words == 1u && f->ring[0] == 0x01000008u);
     printf("ok record\n");
 }
 

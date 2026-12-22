@@ -21,7 +21,13 @@ import { GlRecovery } from './gl-recovery.ts';
 import { resyncAfterFailure, resyncWait, watchContextLoss, type ContextLossTarget } from './ctx-resync.ts';
 import type { EngineToRender, FromWorker, RenderToEngine, ToRender } from './protocol.ts';
 
-declare const self: DedicatedWorkerGlobalScope;
+interface RenderWorkerScope {
+  onmessage: ((ev: MessageEvent<ToRender>) => void) | null;
+  postMessage(message: FromWorker, transfer: Transferable[]): void;
+  requestAnimationFrame?(cb: () => void): number;
+}
+
+declare const self: RenderWorkerScope;
 
 const TIME_ORIGIN = performance.timeOrigin;
 const nowAbs = (): number => TIME_ORIGIN + performance.now();
@@ -104,7 +110,7 @@ let lastReport = 0;
 const presentedAt: number[] = [];
 const displayedAt: number[] = [];
 let answers: number[] = [];
-const hasRaf = typeof (self as unknown as { requestAnimationFrame?: unknown }).requestAnimationFrame === 'function';
+const hasRaf = typeof self.requestAnimationFrame === 'function';
 let displayFrames: number | null = hasRaf ? 0 : null;
 let pendingCommit = false;
 const pendingAnswers: number[] = [];
@@ -137,8 +143,7 @@ function ask(): boolean {
 }
 
 function nextFrame(): void {
-  const g = self as unknown as { requestAnimationFrame?: (cb: () => void) => number };
-  if (g.requestAnimationFrame) g.requestAnimationFrame(frame);
+  if (self.requestAnimationFrame) self.requestAnimationFrame(frame);
   else setTimeout(frame, 16);
 }
 
@@ -245,22 +250,27 @@ function commitDetached(): void {
 }
 
 const reportGl = (message: string): void => log('warn', `OpenGL replay: ${message}`);
+const reportPluginLoss = (): void => pluginStream?.reportLoss();
+
 function pluginRedraw(): void {
   pendingCommit = true;
   if (quiet.changed(performance.now()) || !loopOn) startLoop();
 }
 
+/** Install the checkpoint at the last consumed generation, without reading or rewinding the FIFO. */
+function syncPluginGl(gl: GlDeskPresenter): boolean {
+  return pluginStream !== null && gl.syncGl(pluginRecovery, reportGl, reportPluginLoss);
+}
+
 function replayPluginGl(): void {
   if (!pluginStream) return;
   const queue = pluginStream;
-  const lost = (): void => queue.reportLoss();
   try {
-    if (presenter?.syncGl(pluginRecovery, reportGl, lost)) pluginRedraw();
-    for (const view of detached.values()) if (view.gl.syncGl(pluginRecovery, reportGl, lost)) wakeDesk();
     queue.drain((frame) => {
       const records = decodeGlRecords(frame.words);
-      if (presenter?.replayGl(frame, reportGl, lost, records)) pluginRedraw();
-      for (const view of detached.values()) if (view.gl.replayGl(frame, reportGl, lost, records)) wakeDesk();
+      if (presenter?.replayGl(frame, reportGl, reportPluginLoss, records)) pluginRedraw();
+      for (const view of detached.values())
+        if (view.gl.replayGl(frame, reportGl, reportPluginLoss, records)) wakeDesk();
       pluginRecovery.capture(frame, records);
     });
   } catch (e) {
@@ -395,6 +405,7 @@ function addDetached(lid: number, id: number, surface: OffscreenCanvas): void {
     const restored = (): void => {
       try {
         gl.setLost(false);
+        syncPluginGl(gl);
         wakeDesk();
       } catch (e) {
         failDetached(lid, id, e);
@@ -411,6 +422,7 @@ function addDetached(lid: number, id: number, surface: OffscreenCanvas): void {
         surface.removeEventListener('webglcontextrestored', restored);
       },
     });
+    syncPluginGl(gl);
     toEngine({ cmd: 'resync' });
     wakeDesk();
   } catch (e) {
@@ -470,7 +482,8 @@ function makeDeskPresenter(scene: boolean): GlDeskPresenter {
   target.addEventListener('webglcontextrestored', () => {
     gl.setLost(false);
     contextRestored();
-    wakeDesk();
+    if (syncPluginGl(gl)) pluginRedraw();
+    else wakeDesk();
   });
   softwareRender = probe.software;
   log(

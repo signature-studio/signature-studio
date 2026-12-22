@@ -2,7 +2,7 @@
 // asks of GL is checked: where each pixel comes from (the engine's memory, with the surface's stride), which texture, which window is drawn in which order with which state, and what it does when nothing changed.
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   GL_MIN_TEXTURE_SIZE,
   GlDeskPresenter,
@@ -28,8 +28,23 @@ import {
   type GlDeskOptions,
   type SceneApi,
 } from '../../src/engine/desk-gl.ts';
-import { GL_OP_CLEAR, GL_OP_CONTEXT_CREATE, GL_OP_SURFACE, GL_OP_SWAP } from '../../src/engine/gl-bridge.ts';
+import {
+  GL_FRAME_HEADER_WORDS,
+  GL_FRAME_MAGIC,
+  GL_FRAME_VERSION,
+  GL_OP_BLEND_FUNC,
+  GL_OP_CLEAR,
+  GL_OP_CLEAR_COLOR,
+  GL_OP_CONTEXT_CREATE,
+  GL_OP_DISABLE,
+  GL_OP_ENABLE,
+  GL_OP_SCISSOR,
+  GL_OP_SURFACE,
+  GL_OP_SWAP,
+  GL_OP_VIEWPORT,
+} from '../../src/engine/gl-bridge.ts';
 import { GlRecovery } from '../../src/engine/gl-recovery.ts';
+import type { EngineToRender, ToRender } from '../../src/engine/protocol.ts';
 
 const REPO = process.env.APP_REPO_ROOT || path.resolve(__dirname, '../../..');
 const h = fs.readFileSync(path.join(REPO, 'lift/runtime/ss_desk.h'), 'utf8');
@@ -242,6 +257,7 @@ function fakeGl(): { gl: unknown; calls: Call[] } {
     READ_FRAMEBUFFER: 30,
     DRAW_FRAMEBUFFER: 31,
     COLOR_ATTACHMENT0: 32,
+    MAX_TEXTURE_SIZE: 0x0d33,
   };
   const gl = new Proxy(
     {},
@@ -268,6 +284,118 @@ function fakeGl(): { gl: unknown; calls: Call[] } {
   );
   return { gl, calls };
 }
+
+it('restores the latest plugin raster state on the WebGL event before the next render tick', async () => {
+  class Canvas extends EventTarget {
+    width = 100;
+    height = 100;
+    context = fakeGl();
+    getContext() {
+      return this.context.gl;
+    }
+  }
+  const ticks: (() => void)[] = [];
+  const worker = {
+    onmessage: (_ev: { data: ToRender }) => {},
+    postMessage: vi.fn(),
+    requestAnimationFrame: (cb: () => void) => ticks.push(cb),
+  };
+  const port = { onmessage: (_ev: { data: EngineToRender }) => {}, postMessage: vi.fn() };
+  vi.resetModules();
+  vi.stubGlobal('self', worker);
+  vi.stubGlobal('OffscreenCanvas', Canvas);
+  try {
+    await import('../../src/engine/render-worker.ts');
+    const canvas = new Canvas();
+    worker.onmessage({
+      data: {
+        cmd: 'init',
+        desk: {
+          canvas: canvas as unknown as OffscreenCanvas,
+          port: port as unknown as MessagePort,
+          ctl: new SharedArrayBuffer(64),
+        },
+      },
+    });
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    const ptr = 16;
+    const queue = new Uint32Array(memory.buffer, ptr, 5);
+    port.onmessage({ data: { t: 'desk-ready', scene: true, glQueue: { memory, ptr } } });
+    const op = (code: number, ...a: number[]): number[] => [(1 << 24) | (a.length << 16) | code, ...a];
+    const clearAndSwap = [...op(GL_OP_CLEAR, 0x4000), ...op(GL_OP_SWAP)];
+    const publish = (gen: number, words: number[]): void => {
+      const addr = gen * 256;
+      const batch = new Uint32Array(memory.buffer, addr, GL_FRAME_HEADER_WORDS + words.length);
+      batch.set([GL_FRAME_MAGIC, GL_FRAME_VERSION, gen, words.length, 0, 42]);
+      batch.set(words, GL_FRAME_HEADER_WORDS);
+      if (gen === 1) Atomics.store(queue, 0, addr);
+      else Atomics.store(new Uint32Array(memory.buffer, addr - 256 + 16, 1), 0, addr);
+    };
+    publish(1, [
+      ...op(GL_OP_CONTEXT_CREATE),
+      ...op(GL_OP_SURFACE, 2, 0, 0, 30, 20, 0, 0, 30, 20, 1),
+      ...op(GL_OP_VIEWPORT, 0, 0, 30, 20),
+      ...op(GL_OP_ENABLE, 0x0c11),
+      ...clearAndSwap,
+    ]);
+    ticks.shift()!();
+    expect(queue[1]).toBe(1);
+    const detached = new Canvas();
+    worker.onmessage({
+      data: { cmd: 'detached-add', lid: 2, id: 1, canvas: detached as unknown as OffscreenCanvas },
+    });
+    expect(detached.context.calls).toContainEqual(['clear', 0x4000]);
+    const outputs = [canvas, detached];
+    for (const output of outputs) {
+      const loss = new Event('webglcontextlost', { cancelable: true });
+      output.dispatchEvent(loss);
+      expect(loss.defaultPrevented).toBe(true);
+      output.context.calls.length = 0;
+    }
+    publish(2, [
+      ...op(GL_OP_VIEWPORT, 1, 2, 17, 18),
+      ...op(GL_OP_SCISSOR, 3, 4, 12, 13),
+      ...op(GL_OP_CLEAR_COLOR, 0x3f000000, 0, 0, 0x3f800000),
+      ...op(GL_OP_BLEND_FUNC, 0x0302, 0x0303),
+      ...op(GL_OP_ENABLE, 0x0be2),
+      ...op(GL_OP_DISABLE, 0x0c11),
+      ...clearAndSwap,
+    ]);
+    ticks.shift()!();
+    expect(queue[1]).toBe(2);
+    for (const output of outputs) expect(names(output.context.calls)).not.toContain('clear');
+
+    // The producer suppresses unchanged state: the next batch contains only a clear and a swap.
+    publish(3, clearAndSwap);
+    const expectLatestRaster = (calls: Call[]): void => {
+      const clear = calls.findLastIndex(([name, mask]) => name === 'clear' && mask === 0x4000);
+      expect(clear).toBeGreaterThanOrEqual(8);
+      expect(calls.slice(clear - 8, clear)).toEqual([
+        ['viewport', 1, 2, 17, 18],
+        ['scissor', 3, 4, 12, 13],
+        ['enable', 0x0be2],
+        ['disable', 0x0b44],
+        ['disable', 0x0b71],
+        ['disable', 0x0c11],
+        ['blendFunc', 0x0302, 0x0303],
+        ['clearColor', 0.5, 0, 0, 1],
+      ]);
+    };
+    for (const output of outputs) {
+      output.context = fakeGl();
+      output.dispatchEvent(new Event('webglcontextrestored'));
+      expectLatestRaster(output.context.calls);
+      output.context.calls.length = 0;
+    }
+    expect(queue[1]).toBe(2); // the restore did not consume the next batch
+    ticks.shift()!();
+    for (const output of outputs) expectLatestRaster(output.context.calls);
+    expect(queue[1]).toBe(3);
+    expect(queue[3]).toBe(0);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 function setup(
   opts?: GlDeskOptions,
