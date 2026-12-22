@@ -1,4 +1,4 @@
-// topbar/rclick-chain-probe (Issue #2886): where the chain of a right click stops, at four top-bar parts on the 4k-dpr2 display: the control tquickedittoolbarpanel (#1) and the three parts
+// topbar/rclick-chain-probe (Issue #2886): where the chain of a right click stops, at four top-bar parts on the 4k-dpr1 and 4k-dpr2 displays: the control tquickedittoolbarpanel (#1) and the three parts
 // that show no menu (Issue #2862): tnewmenu, tquickedittoolbarpanel-4 and tquickedittoolbarpanel-10. Each part is probed as topbar/rclick-centre-probe does: its centre is right clicked,
 // 1200 ms are waited, and the new windows are closed. The window-API trace is on from before the right click (off again at the end). The engine log's increment from its length before
 // the right click is counted: the input lines (input: WM_CONTEXTMENU, target and child), the wndproc: lines of WM_RBUTTONUP and WM_CONTEXTMENU by phase (in; out, which carries ret),
@@ -84,7 +84,7 @@ async function probe(guest, slug) {
 export default defineScenario({
   id: 'topbar/rclick-chain-probe',
   covers: [],
-  displays: ['4k-dpr2'],
+  displays: ['4k-dpr1', '4k-dpr2'],
   async run({ guest }) {
     const parts = [];
     try {
