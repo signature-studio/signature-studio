@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // spec/external-extract.test.mjs : tools/external-inputs の取り出しのツール(crc32・lzma2・pluginName・inno・pe・照合・7-Zip の項目・名前と引数の検証・取り出し先の作り直し)を、
-// 合成データと、リポジトリに追跡された inputs/・ci/ の TSV だけで確かめる。復元した拡張グループ(small・massive-xl・softube)の実物は、ss-build の取り出し段と同じ
-// extract.mjs --extra で取り出して PE の import を照合する。GITHUB_ACTIONS では、拡張グループ(small・massive-xl・softube)が一つでも復元されていなければ失敗する。実物の詳細は
+// 合成データと、リポジトリに追跡された inputs/・ci/ の TSV だけで確かめる。復元した拡張グループの実物は、ss-build の取り出し段と同じ
+// extract.mjs --extra で取り出して PE の import を照合する。GITHUB_ACTIONS では、必要または復元した拡張グループの全件が揃っていなければ失敗する。実物の詳細は
 // spec/external-extract-restored.check.mjs と spec/external-inno-*.test.mjs が確かめる。終了コード 0 = 全部通った。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { externalEntries, lockEntry, safeKey, safeName, safePathArg } from '../tools/external-inputs/check.mjs';
+import { checkDir, externalEntries, lockEntry, safeKey, safeName, safePathArg } from '../tools/external-inputs/check.mjs';
 import { crc32, innoFiles, innoVersion, isInnoSetupFile } from '../tools/external-inputs/inno.mjs';
 import { lzma2Decode } from '../tools/external-inputs/lzma2.mjs';
 import { xxh32, xxh3_128, xxh3_128Hex } from '../tools/external-inputs/xxhash.mjs';
@@ -607,20 +607,69 @@ try {
     runCli(checkCli, [nestedDir, 'extra']).status,
     runCli(checkCli, [nestedDir, '--lock']).status,
   ], [64, 64, 64, 64]);
+
+  const groupRoot = path.join(tmpDir, 'group-check');
+  const groupDir = path.join(groupRoot, 'small');
+  const groupTsv = `${extraRow('installers/a.exe')}${extraRow('installers/b.exe')}`;
+  const lockA = `installers/a.exe\t${synthData.length}\t${sha256(synthData)}\tetag\tA\n`;
+  const lockBoth = `${lockA}installers/b.exe\t${synthData.length}\t${sha256(synthData)}\tetag\tB\n`;
+  const groupFailure = (lock) => errorOf(() => checkExtraGroup('small', groupRoot, groupTsv, lock));
+  ok('復元の完全性: 必要だが未復元なら失敗する', groupFailure(lockBoth), 'A: missing, B: missing');
+  fs.mkdirSync(groupDir, { recursive: true });
+  fs.writeFileSync(path.join(groupDir, 'a.exe'), synthData);
+  ok('復元の完全性: グループの一部だけの復元では失敗する', groupFailure(lockBoth), 'B: missing');
+  fs.writeFileSync(path.join(groupDir, 'b.exe'), synthData);
+  ok('復元の完全性: 全ファイルがあっても lock の行が欠ければ失敗する', /lock に installers\/b\.exe が無い/.test(groupFailure(lockA)), true);
+  ok('復元の完全性: 全ファイルが lock と一致すれば合格する', groupFailure(lockBoth), '');
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
 
 const inCi = process.env.GITHUB_ACTIONS === 'true';
 const extraDir = path.join(ROOT, 'lift/out-app/external-extra');
-const EXTRA_GROUPS = ['small', 'massive-xl', 'softube'];
-const restoredGroups = EXTRA_GROUPS.filter((g) => fs.existsSync(path.join(extraDir, g)));
-ok('GITHUB_ACTIONS では拡張グループ(small・massive-xl・softube)が全部復元されている(一つでも欠ければ、その PE の照合が黙って飛ばされるので合格にしない)', !inCi || restoredGroups.length === EXTRA_GROUPS.length, true);
+const extraGroups = [...new Set(extraText.split(/\r\n|\r|\n/).filter((ln) => ln !== '' && !ln.startsWith('#')).map((ln) => ln.split('\t')[1]))];
+const restoredGroups = extraGroups.filter((g) => fs.existsSync(path.join(extraDir, g)));
+function checkExtraGroup(group, root, manifest, lock) {
+  const entries = extraInstallers(manifest, group).map(({ key }) => lockEntry(lock, key));
+  if (entries.length === 0) throw new Error('ci/external-extra.tsv に対象のインストーラーが無い');
+  const checked = checkDir(entries, path.join(root, group));
+  if (!checked.ok) throw new Error(checked.files.filter((file) => !file.ok).map(({ used, reason }) => `${used}: ${reason}`).join(', '));
+}
+
+// 名指し復元（L-123）に合わせ、復元済みまたは needed-groups.sh が必要と判定したグループだけを照合する。
+// 対象グループは全件が lock と一致する必要がある。対象がなければ合格とする。
+const ciTargets = (groups, need, restored) => groups.map((g) => [g, need.get(`need_${g.replace(/-/g, '_')}`) === 'true' || restored.includes(g) ? 'check' : 'skip']);
+ok('対象選択: 必要なグループと復元したグループは確かめ、どちらでもないグループは飛ばす', ciTargets(['small', 'massive-xl', 'kilohearts'], new Map([['need_small', 'false'], ['need_massive_xl', 'true'], ['need_kilohearts', 'false']]), ['kilohearts']), [['small', 'skip'], ['massive-xl', 'check'], ['kilohearts', 'check']]);
+ok('対象選択: 必要なのに復元が無いグループは対象に入る（その判定は FAIL になる）', ciTargets(['kilohearts'], new Map([['need_kilohearts', 'true']]), []), [['kilohearts', 'check']]);
+ok('対象選択: 必要も復元も無いグループは飛ばし、対象が無ければ判定は合格（何も確かめない）', ciTargets(['small', 'bundles'], new Map(), []), [['small', 'skip'], ['bundles', 'skip']]);
+if (inCi) {
+  const needed = spawnSync('bash', [path.join(ROOT, '.github/actions/setup-external-extra/needed-groups.sh')], { cwd: ROOT, encoding: 'utf8' });
+  if (needed.status !== 0) {
+    ok('GITHUB_ACTIONS: needed-groups.sh の実行結果', [needed.status, needed.error?.message ?? needed.stderr], [0, '']);
+  } else {
+    ok('GITHUB_ACTIONS では needed-groups.sh が終了コード 0 で終わる', needed.status, 0);
+    const need = new Map(needed.stdout.split('\n').filter((ln) => ln.includes('=')).map((ln) => ln.split('=')));
+    const lockText = fs.readFileSync(path.join(ROOT, 'ci/artifacts.lock'), 'utf8');
+    for (const [group, action] of ciTargets(extraGroups, need, restoredGroups)) {
+      if (action === 'skip') {
+        console.log(`skip ${group} は復元していないので、この判定の対象から外す（製品に必要でもない）`);
+        continue;
+      }
+      ok(`GITHUB_ACTIONS: ${group} は必要または復元済みで、全件が ci/artifacts.lock と照合でき揃っている`,
+        errorOf(() => checkExtraGroup(group, extraDir, extraText, lockText)), '');
+    }
+  }
+}
 for (const group of restoredGroups) {
   const out = fs.mkdtempSync(path.join(ROOT, '.tmp-extract-extra-'));
   try {
     const r = spawnSync(process.execPath, [path.join(ROOT, 'tools/external-inputs/extract.mjs'), '--extra', group, out], { encoding: 'utf8' });
-    ok(`${group}: 復元した実物の PE の import は inputs/external-plugins.tsv の import 列と一致し、--extra が全行を取り出す`, [r.status, r.stderr], [0, '']);
+    // inputs/external-plugins.tsv に VST3 の行が無いグループ(bundles)は、取り出すものが無いと標準エラーに書いて 0 で終わり、何も書かない（Issue #2240）
+    if (r.stderr === `${group}: inputs/external-plugins.tsv に VST3 の行が無いので、取り出すモジュールは無い\n`) {
+      ok(`${group}: 行の無いグループは 0 で終え、何も取り出さない（Issue #2240）`, [r.status, fs.readdirSync(out)], [0, []]);
+    } else {
+      ok(`${group}: 復元した実物の PE の import は inputs/external-plugins.tsv の import 列と一致し、--extra が全行を取り出す`, [r.status, r.stderr], [0, '']);
+    }
   } finally {
     fs.rmSync(out, { recursive: true, force: true });
   }
