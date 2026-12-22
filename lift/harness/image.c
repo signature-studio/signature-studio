@@ -1,6 +1,7 @@
 /* Maps the PE image at its ImageBase from the file's section table. Each IAT
  * slot is filled with its own slot VA (the pseudo-VA of ss-pe's iat_va), so a
- * call through an import reaches ss_dispatch_miss with that VA. */
+ * call through an import reaches ss_dispatch_miss with that VA. A data import
+ * (Issue #2928) is filled with the address of its runtime object instead. */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdio.h>
@@ -15,6 +16,9 @@ static harness_sym *imports;
 static harness_sym *exports;
 static size_t nimports, capimports;
 static size_t nexports, capexports;
+
+/* Issue #2928: the value of a data import's IAT slot (ss_msvcp140.c); 0 for any other slot. A build without the runtime leaves it a null reference. */
+extern uint64_t ss_iat_data_value(uint64_t slot) __attribute__((weak));
 
 static uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, sizeof v); return v; }
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, sizeof v); return v; }
@@ -150,7 +154,12 @@ int image_load(const char *path, harness_image *img, char *err, size_t errlen) {
                 slot = ibase + ft + 8 * k;
                 if (!at(mem, size, ft + 8 * k, 8)) return fail(err, errlen, "IAT slot beyond image");
                 if (add_sym(&imports, &nimports, &capimports, slot, full) != 0) return fail(err, errlen, "too many imports");
-                memcpy(mem + ft + 8 * k, &slot, sizeof slot);
+                {
+                    uint64_t value = slot;
+                    uint64_t data = ss_iat_data_value ? ss_iat_data_value(slot) : 0;
+                    if (data) value = data;
+                    memcpy(mem + ft + 8 * k, &value, sizeof value);
+                }
             }
         }
     }
