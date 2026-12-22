@@ -18,7 +18,7 @@ export const OPCODE_TABLE = Object.freeze([
 
 const OPCODE_BY_NUMBER = new Map(OPCODE_TABLE.map((r) => [r.number, r]));
 
-/** the row of the opcode table for the number n; a number not in the table gives cls 'unknown' (fail-closed) */
+/** the row of the opcode table for the number n; a number not in the table gives cls 'unknown' (fail-closed), still with its number n (the stop reason of assignmentOf names it) */
 export function classifyOpcode(n) {
   return OPCODE_BY_NUMBER.get(n) ?? { number: n, name: null, cls: 'unknown' };
 }

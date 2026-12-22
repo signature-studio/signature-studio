@@ -294,14 +294,14 @@ try {
   ].sort());
   const residualsLines = fs.readFileSync(path.join(allOut, 'RESIDUALS.tsv'), 'utf8').replace(/\n$/, '').split('\n');
   const tmpSha = sha256(Buffer.from('tmp'));
-  ok('CLI --all: RESIDUALS.tsv に 8 列見出しと未展開 EXTRACTFILE 2 件(bytes/sha256 付き、window は空)を機械出力し生 opcode ヒストグラムを標準出力する', [
+  ok('CLI --all: RESIDUALS.tsv に 9 列見出しと未展開 EXTRACTFILE 2 件(bytes/sha256 付き、window と stop は空)を機械出力し生 opcode ヒストグラムを標準出力する', [
     residualsLines[0],
     residualsLines.length,
-    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$PLUGINSDIR\\tmp.dll\t`) && l.endsWith(`\t3\t${tmpSha}\t`)),
-    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$0 -> $TEMP\\bootstrap.exe\t`) && l.endsWith(`\t3\t${tmpSha}\t`)),
+    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$PLUGINSDIR\\tmp.dll\t`) && l.endsWith(`\t3\t${tmpSha}\t\t`)),
+    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$0 -> $TEMP\\bootstrap.exe\t`) && l.endsWith(`\t3\t${tmpSha}\t\t`)),
     allRun.stdout.includes('opcodes: 11:14,20:14,27:1'),
     fs.readFileSync(path.join(allOut, 'OPCODES.tsv'), 'utf8'),
-  ], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256\twindow', 3, true, true, true, 'opcode\tcount\n11\t14\n20\t14\n27\t1\n']);
+  ], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256\twindow\tstop', 3, true, true, true, 'opcode\tcount\n11\t14\n20\t14\n27\t1\n']);
 
   const allMixed = spawnSync(process.execPath, [TOOL, allInst, path.join(T, 'all-mix'), '--all', 'Artwork\\'], { encoding: 'utf8' });
   ok('CLI --all: 他引数との混在は終了コード 64 で何も書かない', [allMixed.status, fs.existsSync(path.join(T, 'all-mix'))], [64, false]);
@@ -310,6 +310,8 @@ try {
   fs.writeFileSync(unresInst, nsisInstaller([{ dir: '', name: '$0', data: Buffer.from('bad') }]));
   const unresRun = spawnSync(process.execPath, [TOOL, unresInst, path.join(T, 'all-unres'), '--all'], { encoding: 'utf8' });
   ok('CLI --all: 未解決の $0 は終了コード 1 で何も書かない', [unresRun.status, fs.existsSync(path.join(T, 'all-unres'))], [1, false]);
+  const unresPrefix = spawnSync(process.execPath, [TOOL, unresInst, path.join(T, 'unres-prefix'), 'Artwork\\'], { encoding: 'utf8' });
+  ok('CLI 接頭辞: 未解決の $0 のエラーは、命令ごとに理由(代入が無い)を出し、終了コード 1 で何も書かない', [unresPrefix.status, fs.existsSync(path.join(T, 'unres-prefix')), unresPrefix.stderr.includes('命令 1: no-assignment')], [1, false, true]);
 
   for (const [label, badEntry] of [
     ['MANIFEST ルート衝突', { dir: '', name: 'MANIFEST.tsv', data: Buffer.from('x') }],
@@ -368,6 +370,39 @@ try {
   const seedRun = spawnSync(process.execPath, [path.join(ROOT, 'app/scripts/extract-installer.mjs'), regInst, hostRoot, '--dlls', emptyTsv, '--seed', seedTsv, '--plugins', noPlugins, '--external', noPlugins], { encoding: 'utf8' });
   ok('extract-installer --seed: 登録変数の行を解決した guest で引き、SHA-256 を検査して書く', [seedRun.status, fs.readFileSync(path.join(hostRoot, 'data', 'x.dll'), 'utf8')], [0, 'reg dll']);
 
+  // 4a'. installTree が unresolved へ積む reason は、代入が解決できなかった理由(assignmentOf の stop)。解決できた物は積まない
+  const reasonOf = (name, files, opts) => {
+    const file = path.join(T, `${name}.exe`);
+    fs.writeFileSync(file, nsisInstaller(files, opts));
+    const reader = new Installer(file);
+    try {
+      const list = [];
+      installTree(new Script(reader), undefined, list);
+      return list.map((u) => u.reason);
+    } finally {
+      reader.close();
+    }
+  };
+  ok('installTree: 節の中の代入が無い $0 の理由は no-assignment', reasonOf('stop-none', [{ dir: '', name: '$0', data: Buffer.from('x') }]), ['no-assignment']);
+  ok('installTree: 間の未知の番号 99 で代入が打ち切られれば、理由は番号を含む unknown-opcode:99', reasonOf('stop-unknown', [{ dir: '', name: '$0', assignVar: [0, 'a.bin'], betweenOps: [[99, 0, 0, 0, 0, 0, 0]], data: Buffer.from('x') }]), ['unknown-opcode:99']);
+  ok('installTree: 部分代入(開始位置あり)の理由は partial-assignment', reasonOf('stop-partial', [{ dir: '', name: '$0', betweenOps: [[27, 0, 0, 5, 0, 0, 0]], data: Buffer.from('x') }]), ['partial-assignment']);
+  ok('installTree: 節の外の未知の番号 2 の飛び先が、代入の後の抽出(命令 2)なら、理由は jump-target:2', reasonOf('stop-jump', [{ dir: '', name: '$0', assignVar: [0, 'a.bin'], data: Buffer.from('x') }], { outsideOps: [() => [2, 2, 0, 0, 0, 0, 0]] }), ['jump-target:2']);
+  ok('installTree: 解決できた $0 は unresolved に積まない', reasonOf('stop-ok', [{ dir: '', name: '$0', assignVar: [0, 'a.bin'], data: Buffer.from('x') }]), []);
+  const thrownStop = (() => {
+    const file = path.join(T, 'stop-throw.exe');
+    fs.writeFileSync(file, nsisInstaller([{ dir: '', name: '$0', data: Buffer.from('x') }]));
+    const reader = new Installer(file);
+    try {
+      installTree(new Script(reader));
+      return 'accepted';
+    } catch (e) {
+      return e.message;
+    } finally {
+      reader.close();
+    }
+  })();
+  ok('installTree: unresolved が無ければ、理由を添えて throw する(fail-closed)', thrownStop.includes('no-assignment') && thrownStop.includes('fail-closed'), true);
+
   // 4a. 節の外の未解決の登録変数(installTree は節だけを読むので落ちない)。残余の window は代入から当該命令まで。OPCODES.tsv は未知の番号も数える
   const winInst = path.join(T, 'window.exe');
   fs.writeFileSync(winInst, nsisInstaller([{ dir: 'Data', name: 'a.dat', data: Buffer.from('dat') }], {
@@ -389,13 +424,14 @@ try {
   }
   const winRows = fs.readFileSync(path.join(winOut, 'RESIDUALS.tsv'), 'utf8').replace(/\n$/, '').split('\n').slice(1).map((l) => l.split('\t'));
   const winWant = [2, 3, 4].map((k) => `${k}:${winWords[k].join(',')}`).join(';');
-  ok('CLI --all: 残余の window は、同じ登録変数の代入(命令 2)から当該命令(4)までの生の整数', [
+  ok('CLI --all: 残余の window は、同じ登録変数の代入(命令 2)から当該命令(4)までの生の整数。stop は outside-section', [
     winRows.length,
     winRows[0].slice(0, 7),
     winRows[0][7] === winWant,
     winRows[0][7].startsWith('2:27,0,'),
     winRows[0][7].includes(';3:99,0,0,0,0,0,0;'),
-  ], [1, ['4', 'outside-section', 'outside-section', '$0', '0', '3', sha256(Buffer.from('dat'))], true, true, true]);
+    winRows[0][8],
+  ], [1, ['4', 'outside-section', 'outside-section', '$0', '0', '3', sha256(Buffer.from('dat'))], true, true, true, 'outside-section']);
 
   // 4b. 未解決の登録変数(宛先が名前不明)は、要求された範囲に入るときだけ止める。無関係な未解決では全体を止めない
   const scopeInst = path.join(T, 'scope.exe');

@@ -346,7 +346,7 @@ try {
       ],
     );
     const rText = m.residualsTsv(residuals);
-    ok('residualsTsv: 8 列見出し(window を含む)で会社名や Program Files を伏せている', [rText.split('\n')[0], /Image-Line|Program Files/.test(rText)], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256\twindow', false]);
+    ok('residualsTsv: 9 列見出し(window と stop を含む)で会社名や Program Files を伏せている', [rText.split('\n')[0], /Image-Line|Program Files/.test(rText)], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256\twindow\tstop', false]);
     ok('residualsTsv: 未解決の登録変数の行以外は window 列が空(節の外の残余も、解決した登録変数は空)', residuals.filter((r) => r.reason !== 'unresolved-register').map((r) => r.window), ['', '', '', '', '']);
     ok('residualsTsv: 解決済み $0 -> $TEMP(セクション 0 と 1 の両方)と非 section0 対象を記録する', [
       rText.includes('$0 -> $TEMP\\bootstrap.exe'),
@@ -372,16 +372,36 @@ try {
   const winSecInst = new Installer(winSec);
   try {
     const sc = new Script(winSecInst);
-    const rows = m.collectResidualExtracts(sc, new Set(), (off) => streamFile(winSecInst, sc.info.dataStart, off)).map((r) => [r.entry, r.reason, r.window]);
+    const rows = m.collectResidualExtracts(sc, new Set(), (off) => streamFile(winSecInst, sc.info.dataStart, off)).map((r) => [r.entry, r.reason, r.window, r.stop]);
     const span = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i).map((k) => `${k}:${sc.words[k].join(',')}`).join(';');
-    ok('collectResidualExtracts: 節の中の未解決の登録変数の window は、代入から当該命令まで(代入が無ければ節の先頭から)', rows, [
-      [3, 'unresolved-register', span(1, 3)],
-      [5, 'unresolved-register', span(0, 5)],
+    ok('collectResidualExtracts: 節の中の未解決の登録変数の window は、代入から当該命令まで(代入が無ければ節の先頭から)。stop は未知の命令 99 で打ち切られた理由', rows, [
+      [3, 'unresolved-register', span(1, 3), 'unknown-opcode:99'],
+      [5, 'unresolved-register', span(0, 5), 'unknown-opcode:99'],
     ]);
     ok('collectResidualExtracts: 代入から当該命令までの window は、代入(27)と未知の命令(99)を含み、当該命令(20)で終わる', [rows[0][2].startsWith('1:27,0,'), rows[0][2].includes(';2:99,0,0,0,0,0,0;'), rows[0][2].split(';').at(-1).startsWith('3:20,1,')], [true, true, true]);
   } finally {
     winSecInst.close();
   }
+
+  // 残余の stop 列(止まった理由)。解決できた行は空、セクション外は outside-section。理由ごとに、合成の 1 件を入れて期待の値を見る
+  let stopSeq = 0;
+  const stopOf = (files, opts) => {
+    const file = path.join(T, `stop-${stopSeq++}.exe`);
+    fs.writeFileSync(file, nsisInstaller(files, opts));
+    const reader = new Installer(file);
+    try {
+      return m.collectResidualExtracts(new Script(reader), new Set()).map((r) => r.stop);
+    } finally {
+      reader.close();
+    }
+  };
+  ok('collectResidualExtracts: 代入の無い $0 の理由は no-assignment', stopOf([{ dir: '', name: '$0', data: Buffer.from('a') }]), ['no-assignment']);
+  ok('collectResidualExtracts: 間の部分代入(開始位置あり)の理由は partial-assignment', stopOf([{ dir: '', name: '$0', betweenOps: [(str) => [27, 0, str('a.bin'), 5, 0, 0, 0]], data: Buffer.from('a') }]), ['partial-assignment']);
+  ok('collectResidualExtracts: 間の未知の番号 99 の理由は unknown-opcode:99', stopOf([{ dir: '', name: '$0', assignVar: [0, 'a.bin'], betweenOps: [[99, 0, 0, 0, 0, 0, 0]], data: Buffer.from('a') }]), ['unknown-opcode:99']);
+  // 節の外の未知の命令(命令 3)が、代入(命令 1)の後の抽出(命令 2)へ飛ぶ。対照として、飛び先が代入(命令 1)だけなら解決する
+  ok('collectResidualExtracts: 節の外の分岐が代入の後の抽出(命令 2)へ飛べば、理由は jump-target:2', stopOf([{ dir: '', name: '$0', assignVar: [0, 'a.bin'], data: Buffer.from('a') }], { outsideOps: [() => [2, 2, 0, 0, 0, 0, 0]] }), ['jump-target:2']);
+  ok('collectResidualExtracts: 対照: 節の外の分岐が代入(命令 1)へ飛ぶだけなら、解決して stop は空', stopOf([{ dir: '', name: '$0', assignVar: [0, 'a.bin'], data: Buffer.from('a') }], { outsideOps: [() => [2, 1, 0, 0, 0, 0, 0]] }), ['']);
+  ok('collectResidualExtracts: 節の外の EW_EXTRACTFILE の理由は outside-section(節の中の解決済みの行は空)', stopOf([{ dir: 'Data', name: 'a.dat', data: Buffer.from('a') }], { outsideOps: [(str) => [20, 1, str('$0'), 0, 0, 0, 0]] }), ['', 'outside-section']);
 
   const cli = spawnSync(process.execPath, [TOOL], { encoding: 'utf8' });
   ok('CLI: 引数が無ければ使い方を出し、終了コード 64', cli.status, 64);

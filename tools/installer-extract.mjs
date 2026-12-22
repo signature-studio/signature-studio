@@ -105,7 +105,7 @@ function main(argv) {
       const unresolved = [];
       const files = installTree(script, ROOT, unresolved).map(([, p, off, sec]) => [p.slice(ROOT.length + 1), off, sec]);
       if (unresolved.length > 0) {
-        console.error(`installer-extract: エラー: 宛先が確定しない登録変数 ${unresolved.length} 件がある(命令 ${unresolved.map((u) => u.n).join(', ')})。指定の範囲に入るかを判定できないので止める`);
+        console.error(`installer-extract: エラー: 宛先が確定しない登録変数 ${unresolved.length} 件がある(${unresolved.map((u) => `命令 ${u.n}: ${u.reason}`).join(', ')})。指定の範囲に入るかを判定できないので止める`);
         return 1;
       }
       const exact = selectExact(files, guests);
