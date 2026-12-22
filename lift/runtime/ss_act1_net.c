@@ -24,11 +24,14 @@
 
 #define INTERNET_SERVICE_HTTP         3u
 #define INTERNET_FLAG_SECURE          0x00800000u
+#define INTERNET_FLAG_NO_CACHE_WRITE  0x04000000u
 
 #define ERR_INVALID_HANDLE            6u
 #define ERR_NOT_ENOUGH_MEMORY         8u
 #define ERR_INVALID_PARAMETER         87u
 #define ERR_INSUFFICIENT_BUFFER       122u
+#define ERR_NEGATIVE_SEEK              131u
+#define ERR_INTERNET_INCORRECT_HANDLE_TYPE 12018u
 #define ERR_INTERNET_TIMEOUT          12002u
 #define ERR_INTERNET_NAME_NOT_RES     12007u
 #define ERR_INTERNET_INCORRECT_STATE  12019u
@@ -97,7 +100,8 @@ typedef struct {
     int js_handle;
     uint32_t resp_status;
     uint32_t resp_body_len;
-    uint32_t read_pos;
+    uint64_t read_pos;
+    int eof_read;
     char *resp_headers;
     uint32_t resp_headers_len;
     uint32_t last_err;
@@ -358,6 +362,7 @@ static int execute_request(const char *api, act1_ent *e)
             e->resp_headers_len = hlen < SS_NET_RESP_HDR_CAP ? hlen : SS_NET_RESP_HDR_CAP - 1u;
             e->resp_headers[e->resp_headers_len] = 0;
             e->read_pos = 0;
+            e->eof_read = 0;
             e->state = REQ_DONE;
             redact_url(red, sizeof red, e->url);
             note(api, "url=%s\tverb=%s\t-> HTTP %u (%u bytes)", red, e->verb, (unsigned)status, (unsigned)blen);
@@ -888,6 +893,7 @@ void ss_imp_InternetReadFile(void)
         R[0] = 0;
         return;
     }
+    if (ent[r].read_pos >= ent[r].resp_body_len && want != 0u) ent[r].eof_read = 1;
     if (want == 0u || ent[r].read_pos >= ent[r].resp_body_len) {
         R[0] = 1;
         return;
@@ -897,9 +903,9 @@ void ss_imp_InternetReadFile(void)
         R[0] = 0;
         return;
     }
-    avail = ent[r].resp_body_len - ent[r].read_pos;
+    avail = ent[r].resp_body_len - (uint32_t)ent[r].read_pos;
     chunk = want < avail ? want : avail;
-    got = ss_js_http_read(ent[r].js_handle, ent[r].read_pos, (uint8_t *)ss_addr(pbuf, chunk, 1), chunk);
+    got = ss_js_http_read(ent[r].js_handle, (uint32_t)ent[r].read_pos, (uint8_t *)ss_addr(pbuf, chunk, 1), chunk);
     if (got < 0) {
         ss_set_last_error(ERR_INTERNET_CANNOT_CONNECT);
         R[0] = 0;
@@ -908,6 +914,65 @@ void ss_imp_InternetReadFile(void)
     ent[r].read_pos += (uint32_t)got;
     if (pread != 0) ss_st(pread, 4, (uint32_t)got);
     R[0] = 1;
+}
+
+/* The browser bridge already holds a complete HTTP body, so a seek can
+ * change the cursor without sending another request or opening a connection. */
+void ss_imp_InternetSetFilePointer(void)
+{
+    int r = slot_of(R[1], 2);
+    uint64_t high = R[8], base = 0, position;
+    uint32_t method = (uint32_t)R[9], low = (uint32_t)R[2];
+    uint32_t error = ERR_INVALID_PARAMETER;
+    int64_t distance;
+    act1_ent *e;
+
+    if (r < 0) {
+        error = slot_of(R[1], 0) >= 0 || ss_inet_session_live(R[1])
+              ? ERR_INTERNET_INCORRECT_HANDLE_TYPE : ERR_INVALID_HANDLE;
+        goto fail;
+    }
+    if (method > 2u || ss_arg(5) != 0) goto fail;
+    e = &ent[r];
+    if (e->state != REQ_DONE || e->eof_read || (e->flags & INTERNET_FLAG_NO_CACHE_WRITE) ||
+        (strcmp(e->verb, "GET") != 0 && strcmp(e->verb, "HEAD") != 0)) {
+        error = ERR_INTERNET_INCORRECT_STATE;
+        goto fail;
+    }
+    if (method == 1u) base = e->read_pos;
+    if (method == 2u) base = e->resp_body_len;
+    distance = high ? (int64_t)(int32_t)ss_ld(high, 4) * INT64_C(4294967296) + low
+                    : (method == 0u ? (int64_t)low : (int64_t)(int32_t)low);
+    if (distance < 0) {
+        uint64_t magnitude = (uint64_t)(-(distance + 1)) + 1u;
+        if (magnitude > base) {
+            error = ERR_NEGATIVE_SEEK;
+            goto fail;
+        }
+        position = base - magnitude;
+    } else {
+        if ((uint64_t)distance > INT64_MAX - base) goto fail;
+        position = base + (uint64_t)distance;
+    }
+    if (!high && position > UINT32_MAX) goto fail;
+    if (high) ss_st(high, 4, position >> 32);
+    e->read_pos = position;
+    R[0] = (uint32_t)position;
+    if (R[0] == UINT32_MAX) ss_set_last_error(0);
+    return;
+
+fail:
+    ss_set_last_error(error);
+    R[0] = UINT32_MAX;
+}
+
+/* InternetConnectW currently creates HTTP connections only; no FTP handle
+ * can be used here. Distinguish live HTTP/session handles from stale ones. */
+void ss_imp_FtpOpenFileW(void)
+{
+    ss_set_last_error(slot_of(R[1], 0) >= 0 || ss_inet_session_live(R[1])
+                      ? ERR_INTERNET_INCORRECT_HANDLE_TYPE : ERR_INVALID_HANDLE);
+    R[0] = 0;
 }
 
 /* wininet!InternetGetLastResponseInfoW: BOOL f(LPDWORD lpdwError rcx, LPWSTR lpszBuffer rdx, LPDWORD lpdwBufferLength r8). */

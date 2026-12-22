@@ -114,6 +114,13 @@ void ss_imp_timeGetTime(void);
  * BOOL. rcx = the output. */
 void ss_imp_QueryPerformanceCounter(void);
 void ss_imp_QueryPerformanceFrequency(void);
+/* msvcp140!_Query_perf_counter, _Query_perf_frequency (Issue #2894): long long f(void), the result in rax; the same clock as the pair above (see ss_sys.c). */
+void ss_imp__Query_perf_counter(void);
+void ss_imp__Query_perf_frequency(void);
+void ss_imp__Mtx_lock(void);
+void ss_imp__Mtx_unlock(void);
+void ss_imp__Cnd_broadcast(void);
+void ss_imp__Cnd_wait(void);
 
 /* kernel32!GetSystemInfo: VOID GetSystemInfo(LPSYSTEM_INFO). rcx = the output (48 bytes). */
 void ss_imp_GetSystemInfo(void);

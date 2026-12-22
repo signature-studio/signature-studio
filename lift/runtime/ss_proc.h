@@ -63,6 +63,8 @@ void ss_imp_GetThreadPriority(void);
 
 /* kernel32!SwitchToThread: BOOL f(void). Returns 0: there is no other thread to run. */
 void ss_imp_SwitchToThread(void);
+/* msvcp140!_Thrd_yield (Issue #2894): void f(void), the yield of the C++ standard library; it is SwitchToThread without the result (see ss_proc.c). */
+void ss_imp__Thrd_yield(void);
 
 /* kernel32!OutputDebugStringW: VOID f(LPCWSTR). The run has no debugger: does nothing (the page says so). */
 void ss_imp_OutputDebugStringW(void);

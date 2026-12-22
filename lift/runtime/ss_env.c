@@ -1,10 +1,12 @@
 /* Virtual environment block, command line and startup info (docs/decisions/0018-virtual-fs-reg-env.md,
  * docs/investigations/import-vfs-spec.md for the sources). The host environment is never read. */
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
 #include "ss_runtime.h"
 #include "ss_imports.h"
+#include "ss_sse.h"
 #include "ss_env.h"
 #include "ss_callback.h"
 #include "ss_realmod.h"
@@ -432,6 +434,291 @@ void ss_imp_memset(void)
 
     if (n != 0) memset((void *)ss_addr(dst, (unsigned)n, 1), c, (size_t)n);
     R[0] = dst;
+}
+
+/* vcruntime140!memcpy and memmove (the C standard): void *f(void *dest rcx, const void *src rdx, size_t count r8). memmove is the copy for overlapping regions. Returns dest;
+ * a count of 0 changes nothing. */
+void ss_imp_memcpy(void)
+{
+    uint64_t dst = R[1], src = R[2], n = R[8];
+
+    if (n != 0) memcpy((void *)ss_addr(dst, (unsigned)n, 1), (const void *)ss_addr(src, (unsigned)n, 0), (size_t)n);
+    R[0] = dst;
+}
+
+void ss_imp_memmove(void)
+{
+    uint64_t dst = R[1], src = R[2], n = R[8];
+
+    if (n != 0) memmove((void *)ss_addr(dst, (unsigned)n, 1), (const void *)ss_addr(src, (unsigned)n, 0), (size_t)n);
+    R[0] = dst;
+}
+
+/* vcruntime140!memcmp (the C standard): int f(const void *lhs rcx, const void *rhs rdx, size_t count r8). The sign of the first differing byte of the two runs; the int is in eax. */
+void ss_imp_memcmp(void)
+{
+    uint64_t a = R[1], b = R[2], n = R[8];
+    int r = 0;
+
+    if (n != 0) r = memcmp((const void *)ss_addr(a, (unsigned)n, 0), (const void *)ss_addr(b, (unsigned)n, 0), (size_t)n);
+    R[0] = (uint32_t)r;
+}
+
+/* vcruntime140!memchr (the C standard): void *f(const void *s rcx, int c rdx, size_t count r8). The first of the count bytes equal to (unsigned char)c, or NULL. */
+void ss_imp_memchr(void)
+{
+    uint64_t s = R[1], n = R[8];
+    uintptr_t hp = 0;
+    const void *p = NULL;
+
+    if (n != 0) {
+        hp = ss_addr(s, (unsigned)n, 0);
+        p = memchr((const void *)hp, (int)(uint8_t)R[2], (size_t)n);
+    }
+    R[0] = p ? s + ((uintptr_t)p - hp) : 0;
+}
+
+/* The host address of the guest C string at s, for a C library call: the bytes up to its NUL, at most count of them, with the NUL when it is within count.
+ * Every byte is checked by ss_addr, so a walk that runs past the mapped memory stops the run by name, as memcmp's does. */
+static uintptr_t ss_guest_cstr(uint64_t s, size_t count)
+{
+    size_t len = 0;
+
+    while (len < count && *(const uint8_t *)ss_addr(s + len, 1, 0) != 0) len++;
+    return ss_addr(s, (unsigned)(len < count ? len + 1 : len), 0);
+}
+
+/* vcruntime140!strchr (the C standard): char *f(const char *s rcx, int c rdx). The first byte equal to (char)c, the terminating NUL included, or NULL. */
+void ss_imp_strchr(void)
+{
+    uint64_t s = R[1];
+    uintptr_t hp = ss_guest_cstr(s, SIZE_MAX);
+    const char *p = strchr((const char *)hp, (int)(uint8_t)R[2]);
+
+    R[0] = p ? s + ((uintptr_t)p - hp) : 0;
+}
+
+/* api-ms-win-crt-string!strcmp, strncmp and strlen (the C standard): the int results in eax, the length in rax. */
+void ss_imp_strcmp(void)
+{
+    R[0] = (uint32_t)strcmp((const char *)ss_guest_cstr(R[1], SIZE_MAX), (const char *)ss_guest_cstr(R[2], SIZE_MAX));
+}
+
+void ss_imp_strncmp(void)
+{
+    uint64_t a = R[1], b = R[2], n = R[8];
+    int r = 0;
+
+    if (n != 0) r = strncmp((const char *)ss_guest_cstr(a, (size_t)n), (const char *)ss_guest_cstr(b, (size_t)n), (size_t)n);
+    R[0] = (uint32_t)r;
+}
+
+void ss_imp_strlen(void)
+{
+    R[0] = strlen((const char *)ss_guest_cstr(R[1], SIZE_MAX));
+}
+
+/* api-ms-win-crt-math (the C standard, and the MS names _copysign and _finite): a double argument is in xmm0 (the second in xmm1), a float is the low lane
+ * of xmm0, and the result is in xmm0 (an int result in eax). The answer is the C library's own function on the same arguments. */
+static void crt_math_d1(double (*f)(double))
+{
+    X[0].f64[0] = f(X[0].f64[0]);
+}
+
+static void crt_math_d2(double (*f)(double, double))
+{
+    X[0].f64[0] = f(X[0].f64[0], X[1].f64[0]);
+}
+
+static void crt_math_f1(float (*f)(float))
+{
+    X[0].f32[0] = f(X[0].f32[0]);
+}
+
+static void crt_math_f2(float (*f)(float, float))
+{
+    X[0].f32[0] = f(X[0].f32[0], X[1].f32[0]);
+}
+
+void ss_imp_sin(void) { crt_math_d1(sin); }
+void ss_imp_cos(void) { crt_math_d1(cos); }
+void ss_imp_tan(void) { crt_math_d1(tan); }
+void ss_imp_acos(void) { crt_math_d1(acos); }
+void ss_imp_exp(void) { crt_math_d1(exp); }
+void ss_imp_log(void) { crt_math_d1(log); }
+void ss_imp_round(void) { crt_math_d1(round); }
+void ss_imp_atan2(void) { crt_math_d2(atan2); }
+void ss_imp_pow(void) { crt_math_d2(pow); }
+void ss_imp_fmod(void) { crt_math_d2(fmod); }
+void ss_imp__copysign(void) { crt_math_d2(copysign); }
+
+void ss_imp_sinf(void) { crt_math_f1(sinf); }
+void ss_imp_cosf(void) { crt_math_f1(cosf); }
+void ss_imp_tanf(void) { crt_math_f1(tanf); }
+void ss_imp_asinf(void) { crt_math_f1(asinf); }
+void ss_imp_atanf(void) { crt_math_f1(atanf); }
+void ss_imp_expf(void) { crt_math_f1(expf); }
+void ss_imp_logf(void) { crt_math_f1(logf); }
+void ss_imp_log10f(void) { crt_math_f1(log10f); }
+void ss_imp_log2f(void) { crt_math_f1(log2f); }
+void ss_imp_roundf(void) { crt_math_f1(roundf); }
+void ss_imp_atan2f(void) { crt_math_f2(atan2f); }
+void ss_imp_powf(void) { crt_math_f2(powf); }
+void ss_imp_fmaxf(void) { crt_math_f2(fmaxf); }
+void ss_imp_fminf(void) { crt_math_f2(fminf); }
+void ss_imp_copysignf(void) { crt_math_f2(copysignf); }
+
+/* api-ms-win-crt-math!frexp: double frexp(double value xmm0, int *exp rdx): the mantissa in xmm0, the exponent written to the guest's int. */
+void ss_imp_frexp(void)
+{
+    int e = 0;
+
+    X[0].f64[0] = frexp(X[0].f64[0], &e);
+    if (R[2] != 0) *(int32_t *)ss_addr(R[2], sizeof e, 1) = e;
+}
+
+/* api-ms-win-crt-math!ldexp: double ldexp(double value xmm0, int exp edx): value * 2^exp. */
+void ss_imp_ldexp(void)
+{
+    X[0].f64[0] = ldexp(X[0].f64[0], (int)(int32_t)(uint32_t)R[2]);
+}
+
+/* api-ms-win-crt-math!_finite: int _finite(double x xmm0): nonzero when x is neither infinite nor NaN. */
+void ss_imp__finite(void)
+{
+    R[0] = isfinite(X[0].f64[0]) ? 1u : 0u;
+}
+
+/* api-ms-win-crt-math!_dclass, _fdclass (Issue #2894): short f(double x xmm0) and short f(float x xmm0): the class of x as <float.h> names it
+ * (_FPCLASS_SNAN 0x1, _FPCLASS_QNAN 0x2, _FPCLASS_NINF 0x4, _FPCLASS_NN 0x8, _FPCLASS_ND 0x10, _FPCLASS_NZ 0x20, _FPCLASS_PZ 0x40,
+ * _FPCLASS_PD 0x80, _FPCLASS_PN 0x100, _FPCLASS_PINF 0x200). A NaN is quiet when the top mantissa bit is set. */
+#define SS_FPCLASS_SNAN 0x0001u
+#define SS_FPCLASS_QNAN 0x0002u
+#define SS_FPCLASS_NINF 0x0004u
+#define SS_FPCLASS_NN   0x0008u
+#define SS_FPCLASS_ND   0x0010u
+#define SS_FPCLASS_NZ   0x0020u
+#define SS_FPCLASS_PZ   0x0040u
+#define SS_FPCLASS_PD   0x0080u
+#define SS_FPCLASS_PN   0x0100u
+#define SS_FPCLASS_PINF 0x0200u
+
+static uint32_t fp_class(int neg, int nan, int quiet, int inf, int zero, int sub)
+{
+    if (nan) return quiet ? SS_FPCLASS_QNAN : SS_FPCLASS_SNAN;
+    if (inf) return neg ? SS_FPCLASS_NINF : SS_FPCLASS_PINF;
+    if (zero) return neg ? SS_FPCLASS_NZ : SS_FPCLASS_PZ;
+    if (sub) return neg ? SS_FPCLASS_ND : SS_FPCLASS_PD;
+    return neg ? SS_FPCLASS_NN : SS_FPCLASS_PN;
+}
+
+void ss_imp__dclass(void)
+{
+    double x = X[0].f64[0];
+    uint64_t b;
+
+    memcpy(&b, &x, sizeof b);
+    R[0] = fp_class((int)(b >> 63), isnan(x), (int)((b >> 51) & 1u), isinf(x), x == 0.0, fpclassify(x) == FP_SUBNORMAL);
+}
+
+void ss_imp__fdclass(void)
+{
+    float x = X[0].f32[0];
+    uint32_t b;
+
+    memcpy(&b, &x, sizeof b);
+    R[0] = fp_class((int)(b >> 31), isnan(x), (int)((b >> 22) & 1u), isinf(x), x == 0.0f, fpclassify(x) == FP_SUBNORMAL);
+}
+
+/* api-ms-win-crt-math!_dsign, _fdsign (Issue #2894): int f(double x xmm0) and int f(float x xmm0): 1 when the sign bit of x is set, else 0 (so -0.0 gives 1). */
+void ss_imp__dsign(void)
+{
+    uint64_t b;
+    double x = X[0].f64[0];
+
+    memcpy(&b, &x, sizeof b);
+    R[0] = b >> 63;
+}
+
+void ss_imp__fdsign(void)
+{
+    uint32_t b;
+    float x = X[0].f32[0];
+
+    memcpy(&b, &x, sizeof b);
+    R[0] = b >> 31;
+}
+
+/* dbghelp!MiniDumpWriteDump: BOOL f(HANDLE hProcess, DWORD ProcessId, HANDLE hFile, MINIDUMP_TYPE DumpType, ...). No dump file is written (the browser
+ * has no place for one), so the call fails with ERROR_CALL_NOT_IMPLEMENTED. */
+void ss_imp_MiniDumpWriteDump(void)
+{
+    ss_set_last_error(SS_W32_ERR_NOT_IMPLEMENTED);
+    R[0] = 0;
+}
+
+/* C++ runtime (Issue #2894, Vital.vst3): a throw starts the C++ unwinder, which no code of this runtime models (ss_seh.c answers the SEH
+ * tables only), so a throw stops the run by the name of the function that threw, as the other answers of this file stop on what they do
+ * not model. The msvcp140 helpers that throw (std::_Xbad_alloc and the rest) end here too. */
+static void cxx_throw_stop(const char *api)
+{
+    ss_stop(api, "a C++ exception is thrown: C++ exception unwinding is not modelled, the run stops here");
+}
+
+/* vcruntime140!_purecall: the C++ runtime calls it through a pure virtual slot; no object model here continues the call. */
+void ss_imp__purecall(void)
+{
+    ss_stop("_purecall", "a pure virtual function is called: the run stops here");
+}
+
+void ss_imp__CxxThrowException(void)
+{
+    cxx_throw_stop("_CxxThrowException");
+}
+
+/* vcruntime140_1!__CxxFrameHandler4 (Issue #2894): the EH4 frame handler, which the unwinder calls for a C++ frame while it dispatches an exception through
+ * that frame. The dispatch is not modelled (ss_seh.c answers the SEH tables only), so the run stops here by this name. */
+void ss_imp___CxxFrameHandler4(void)
+{
+    cxx_throw_stop("__CxxFrameHandler4");
+}
+
+void ss_imp_std_Xbad_alloc(void)
+{
+    cxx_throw_stop("?_Xbad_alloc@std@@YAXXZ");
+}
+
+void ss_imp_std_Xbad_function_call(void)
+{
+    cxx_throw_stop("?_Xbad_function_call@std@@YAXXZ");
+}
+
+void ss_imp_std_Xlength_error(void)
+{
+    cxx_throw_stop("?_Xlength_error@std@@YAXPEBD@Z");
+}
+
+void ss_imp_std_Xout_of_range(void)
+{
+    cxx_throw_stop("?_Xout_of_range@std@@YAXPEBD@Z");
+}
+
+void ss_imp_std_Throw_Cpp_error(void)
+{
+    cxx_throw_stop("?_Throw_Cpp_error@std@@YAXH@Z");
+}
+
+/* vcruntime140!__std_terminate: std::terminate. The process ends (the stop that ends the process: ss_stop_process_end). */
+void ss_imp___std_terminate(void)
+{
+    ss_stop_process_end("__std_terminate", "std::terminate is called: the process ends");
+}
+
+/* msvcp140!std::uncaught_exceptions (Issue #2894): int f(void), the number of exceptions thrown and not yet caught. A throw stops the run (cxx_throw_stop), so
+ * no exception is in flight when a run goes on: the answer is 0. */
+void ss_imp_std_uncaught_exceptions(void)
+{
+    R[0] = 0;
 }
 
 /* kernel32!GetCommandLineW (MSDN: GetCommandLineW): a pointer to the process command line, owned by the system

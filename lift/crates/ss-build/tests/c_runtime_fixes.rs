@@ -15562,3 +15562,682 @@ fn cogetclassobject_stops_for_the_classes_cocreateinstance_serves_and_answers_th
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+/// Issue #2894 (Vital.vst3, IMP-01): the memory and string answers of vcruntime140.dll and api-ms-win-crt-string (runtime/ss_env.c) are the C library's: the guest
+/// arguments are host addresses here (ss_addr is the identity in a native build), so each answer is compared with the C function on the same bytes.
+const C_VCRUNTIME_MEM_STR_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+uint64_t R[16];
+
+void ss_imp_memcpy(void);
+void ss_imp_memmove(void);
+void ss_imp_memcmp(void);
+void ss_imp_memchr(void);
+void ss_imp_strchr(void);
+void ss_imp_strcmp(void);
+void ss_imp_strncmp(void);
+void ss_imp_strlen(void);
+
+static int failed;
+
+static void check(const char *what, int ok)
+{
+    if (!ok) {
+        fprintf(stderr, "FAIL %s\n", what);
+        failed = 1;
+    }
+}
+
+static uint64_t va(const void *p)
+{
+    return (uint64_t)(uintptr_t)p;
+}
+
+static int32_t result(void)
+{
+    return (int32_t)(uint32_t)R[0];
+}
+
+int main(void)
+{
+    char buf[16];
+    char src[16];
+
+    memset(buf, 'x', sizeof buf);
+    strcpy(src, "abcdef");
+    R[1] = va(buf);
+    R[2] = va(src);
+    R[8] = 4;
+    ss_imp_memcpy();
+    check("memcpy returns dest", R[0] == va(buf));
+    check("memcpy copies count bytes", memcmp(buf, "abcdx", 5) == 0);
+    R[1] = va(buf + 8);
+    R[8] = 0;
+    ss_imp_memcpy();
+    check("memcpy with count 0 changes nothing", buf[8] == 'x');
+
+    strcpy(buf, "abcdef");
+    R[1] = va(buf + 2);
+    R[2] = va(buf);
+    R[8] = 4;
+    ss_imp_memmove();
+    check("memmove returns dest", R[0] == va(buf + 2));
+    check("memmove handles the overlap", memcmp(buf, "ababcd", 6) == 0);
+
+    R[1] = va("abc");
+    R[2] = va("abd");
+    R[8] = 3;
+    ss_imp_memcmp();
+    check("memcmp less", result() < 0);
+    R[1] = va("abd");
+    R[2] = va("abc");
+    ss_imp_memcmp();
+    check("memcmp greater", result() > 0);
+    R[1] = va("abc");
+    R[2] = va("abX");
+    R[8] = 2;
+    ss_imp_memcmp();
+    check("memcmp equal over count", result() == 0);
+
+    strcpy(buf, "hello");
+    R[1] = va(buf);
+    R[2] = 'l';
+    R[8] = 5;
+    ss_imp_memchr();
+    check("memchr finds the first byte", R[0] == va(buf + 2));
+    R[2] = 0x100u | 'l';
+    ss_imp_memchr();
+    check("memchr compares the unsigned char", R[0] == va(buf + 2));
+    R[2] = 'z';
+    ss_imp_memchr();
+    check("memchr miss is NULL", R[0] == 0);
+    R[2] = 'h';
+    R[8] = 0;
+    ss_imp_memchr();
+    check("memchr with count 0 is NULL", R[0] == 0);
+
+    R[1] = va(buf);
+    R[2] = 'l';
+    ss_imp_strchr();
+    check("strchr finds the first byte", R[0] == va(buf + 2));
+    R[2] = 0;
+    ss_imp_strchr();
+    check("strchr of NUL is the terminator", R[0] == va(buf + 5));
+    R[2] = 'z';
+    ss_imp_strchr();
+    check("strchr miss is NULL", R[0] == 0);
+
+    R[1] = va("abc");
+    R[2] = va("abd");
+    ss_imp_strcmp();
+    check("strcmp less", result() < 0);
+    R[1] = va("x");
+    R[2] = va("x");
+    ss_imp_strcmp();
+    check("strcmp equal", result() == 0);
+
+    R[1] = va("abcX");
+    R[2] = va("abcY");
+    R[8] = 3;
+    ss_imp_strncmp();
+    check("strncmp ignores the bytes past count", result() == 0);
+    R[8] = 4;
+    ss_imp_strncmp();
+    check("strncmp sees the byte at count", result() < 0);
+    R[8] = 0;
+    ss_imp_strncmp();
+    check("strncmp with count 0 is equal", result() == 0);
+
+    R[1] = va("hello");
+    ss_imp_strlen();
+    check("strlen", R[0] == 5);
+    R[1] = va("");
+    ss_imp_strlen();
+    check("strlen of the empty string", R[0] == 0);
+
+    return failed;
+}
+"#;
+
+#[test]
+fn vcruntime_memory_and_string_answers_follow_the_c_library() {
+    run_linked_c_harness_ld(
+        "vcruntime_mem_str",
+        C_VCRUNTIME_MEM_STR_HARNESS,
+        &["ss_env.c"],
+        "-O1",
+        &["-Wl,--unresolved-symbols=ignore-all"],
+    );
+}
+
+/// Issue #2894 (Vital.vst3, IMP-01): the api-ms-win-crt-math answers and dbghelp!MiniDumpWriteDump (runtime/ss_env.c). Each math answer is the C library's
+/// function on the same xmm arguments, compared bit for bit; the arguments are volatile, so the compiler does not fold the library calls into constants.
+const C_CRT_MATH_HARNESS: &str = r#"
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "ss_env.h"
+#include "ss_sse.h"
+
+uint64_t R[16];
+ss_xmm X[16];
+
+static uint32_t last_error;
+
+void ss_set_last_error(uint32_t code)
+{
+    last_error = code;
+}
+
+static int failed;
+
+static void check(const char *what, int ok)
+{
+    if (!ok) {
+        fprintf(stderr, "FAIL %s\n", what);
+        failed = 1;
+    }
+}
+
+static int same_d(double a, double b)
+{
+    return memcmp(&a, &b, sizeof a) == 0;
+}
+
+static int same_f(float a, float b)
+{
+    return memcmp(&a, &b, sizeof a) == 0;
+}
+
+static const double dv[] = { 0.0, 0.5, -2.25, 3.75, 1e10, -1e-7, 1.0 };
+static const float fv[] = { 0.0f, 0.5f, -2.25f, 3.75f, 1e10f, -1e-7f, 1.0f };
+#define N(a) (sizeof(a) / sizeof((a)[0]))
+
+#define CHECK_D1(impl, fn) do { \
+    for (size_t i = 0; i < N(dv); i++) { \
+        volatile double x = dv[i]; \
+        X[0].f64[0] = x; \
+        impl(); \
+        check(#impl, same_d(X[0].f64[0], fn(x))); \
+    } \
+} while (0)
+
+#define CHECK_D2(impl, fn) do { \
+    for (size_t i = 0; i < N(dv); i++) { \
+        for (size_t j = 0; j < N(dv); j++) { \
+            volatile double y = dv[i], z = dv[j]; \
+            X[0].f64[0] = y; \
+            X[1].f64[0] = z; \
+            impl(); \
+            check(#impl, same_d(X[0].f64[0], fn(y, z))); \
+        } \
+    } \
+} while (0)
+
+#define CHECK_F1(impl, fn) do { \
+    for (size_t i = 0; i < N(fv); i++) { \
+        volatile float x = fv[i]; \
+        X[0].f32[0] = x; \
+        impl(); \
+        check(#impl, same_f(X[0].f32[0], fn(x))); \
+    } \
+} while (0)
+
+#define CHECK_F2(impl, fn) do { \
+    for (size_t i = 0; i < N(fv); i++) { \
+        for (size_t j = 0; j < N(fv); j++) { \
+            volatile float y = fv[i], z = fv[j]; \
+            X[0].f32[0] = y; \
+            X[1].f32[0] = z; \
+            impl(); \
+            check(#impl, same_f(X[0].f32[0], fn(y, z))); \
+        } \
+    } \
+} while (0)
+
+int main(void)
+{
+    CHECK_D1(ss_imp_sin, sin);
+    CHECK_D1(ss_imp_cos, cos);
+    CHECK_D1(ss_imp_tan, tan);
+    CHECK_D1(ss_imp_acos, acos);
+    CHECK_D1(ss_imp_exp, exp);
+    CHECK_D1(ss_imp_log, log);
+    CHECK_D1(ss_imp_round, round);
+    CHECK_D2(ss_imp_atan2, atan2);
+    CHECK_D2(ss_imp_pow, pow);
+    CHECK_D2(ss_imp_fmod, fmod);
+    CHECK_D2(ss_imp__copysign, copysign);
+
+    CHECK_F1(ss_imp_sinf, sinf);
+    CHECK_F1(ss_imp_cosf, cosf);
+    CHECK_F1(ss_imp_tanf, tanf);
+    CHECK_F1(ss_imp_asinf, asinf);
+    CHECK_F1(ss_imp_atanf, atanf);
+    CHECK_F1(ss_imp_expf, expf);
+    CHECK_F1(ss_imp_logf, logf);
+    CHECK_F1(ss_imp_log10f, log10f);
+    CHECK_F1(ss_imp_log2f, log2f);
+    CHECK_F1(ss_imp_roundf, roundf);
+    CHECK_F2(ss_imp_atan2f, atan2f);
+    CHECK_F2(ss_imp_powf, powf);
+    CHECK_F2(ss_imp_fmaxf, fmaxf);
+    CHECK_F2(ss_imp_fminf, fminf);
+    CHECK_F2(ss_imp_copysignf, copysignf);
+
+    volatile double m = 48.0;
+    int e = -1;
+    int want_e = 0;
+    double want = frexp(m, &want_e);
+    X[0].f64[0] = m;
+    R[2] = (uint64_t)(uintptr_t)&e;
+    ss_imp_frexp();
+    check("frexp mantissa", same_d(X[0].f64[0], want));
+    check("frexp exponent", e == want_e && e == 6);
+
+    volatile double half = 0.75;
+    X[0].f64[0] = half;
+    R[2] = (uint32_t)(int32_t)-3;
+    ss_imp_ldexp();
+    check("ldexp by a negative exponent", same_d(X[0].f64[0], ldexp(half, -3)));
+    X[0].f64[0] = half;
+    R[2] = 6;
+    ss_imp_ldexp();
+    check("ldexp by 2^6", X[0].f64[0] == 48.0);
+
+    volatile double one = 1.0, inf = INFINITY, nan_v = NAN;
+    X[0].f64[0] = one;
+    ss_imp__finite();
+    check("_finite of 1", (uint32_t)R[0] == 1);
+    X[0].f64[0] = inf;
+    ss_imp__finite();
+    check("_finite of infinity", (uint32_t)R[0] == 0);
+    X[0].f64[0] = nan_v;
+    ss_imp__finite();
+    check("_finite of NaN", (uint32_t)R[0] == 0);
+
+    /* Issue #2894: the <float.h> classes of _dclass and _fdclass, and the sign bit of _dsign and _fdsign */
+    struct { double v; uint32_t cls; } dcls[] = {
+        { 1.0, 0x100u }, { -1.0, 0x008u }, { 0.0, 0x040u }, { -0.0, 0x020u },
+        { 1e-310, 0x080u }, { -1e-310, 0x010u }, { 1.5, 0x100u }, { -1.5, 0x008u },
+    };
+    for (size_t i = 0; i < N(dcls); i++) {
+        X[0].f64[0] = dcls[i].v;
+        ss_imp__dclass();
+        check("_dclass of a finite or zero value", (uint32_t)R[0] == dcls[i].cls);
+    }
+    X[0].f64[0] = INFINITY;
+    ss_imp__dclass();
+    check("_dclass of +infinity", (uint32_t)R[0] == 0x200u);
+    X[0].f64[0] = -INFINITY;
+    ss_imp__dclass();
+    check("_dclass of -infinity", (uint32_t)R[0] == 0x004u);
+    X[0].f64[0] = nan_v;
+    ss_imp__dclass();
+    check("_dclass of a quiet NaN", (uint32_t)R[0] == 0x002u);
+    uint64_t snan_bits = 0x7ff0000000000001ull;
+    memcpy(&X[0].f64[0], &snan_bits, sizeof snan_bits);
+    ss_imp__dclass();
+    check("_dclass of a signaling NaN", (uint32_t)R[0] == 0x001u);
+    X[0].f64[0] = -one;
+    ss_imp__dsign();
+    check("_dsign of -1", R[0] == 1);
+    X[0].f64[0] = one;
+    ss_imp__dsign();
+    check("_dsign of 1", R[0] == 0);
+    X[0].f64[0] = -0.0;
+    ss_imp__dsign();
+    check("_dsign of -0.0 is the sign bit", R[0] == 1);
+
+    volatile float fone = 1.0f, fnan = NAN, fsub = 1e-40f;
+    X[0].f32[0] = -fone;
+    ss_imp__fdclass();
+    check("_fdclass of -1 is a normal negative", (uint32_t)R[0] == 0x008u);
+    X[0].f32[0] = fsub;
+    ss_imp__fdclass();
+    check("_fdclass of a positive subnormal", (uint32_t)R[0] == 0x080u);
+    X[0].f32[0] = fnan;
+    ss_imp__fdclass();
+    check("_fdclass of a quiet NaN", (uint32_t)R[0] == 0x002u);
+    X[0].f32[0] = -fone;
+    ss_imp__fdsign();
+    check("_fdsign of -1", R[0] == 1);
+
+    R[0] = 7;
+    ss_imp_MiniDumpWriteDump();
+    check("MiniDumpWriteDump fails", R[0] == 0);
+    check("MiniDumpWriteDump sets ERROR_CALL_NOT_IMPLEMENTED", last_error == 120);
+
+    return failed;
+}
+"#;
+
+#[test]
+fn crt_math_and_minidump_answers_follow_the_c_library() {
+    run_linked_c_harness_ld(
+        "crt_math",
+        C_CRT_MATH_HARNESS,
+        &["ss_env.c"],
+        "-O1",
+        &["-Wl,--unresolved-symbols=ignore-all", "-lm"],
+    );
+}
+
+/// Issue #2894 (Vital.vst3, IMP-01): the C++ runtime's throw helpers and the pure virtual call (runtime/ss_env.c) stop the run by their names through ss_stop;
+/// std::terminate ends the process through ss_stop_process_end (abort). The harness takes both stops back with a longjmp: ss_stop reports its name through the
+/// plugin guard hook (ss_plugin_guard_fault, weak), and the abort of ss_stop_process_end through SIGABRT.
+const C_CXX_STOP_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+uint64_t R[16];
+
+void ss_imp__purecall(void);
+void ss_imp__CxxThrowException(void);
+void ss_imp___CxxFrameHandler4(void);
+void ss_imp___std_terminate(void);
+void ss_imp_std_Xbad_alloc(void);
+void ss_imp_std_Xbad_function_call(void);
+void ss_imp_std_Xlength_error(void);
+void ss_imp_std_Xout_of_range(void);
+void ss_imp_std_Throw_Cpp_error(void);
+
+static jmp_buf stop_point;
+static const char *stop_api;
+static int failed;
+
+void ss_plugin_guard_fault(const char *api)
+{
+    stop_api = api;
+    longjmp(stop_point, 1);
+}
+
+static void on_abort(int sig)
+{
+    (void)sig;
+    stop_api = "abort";
+    longjmp(stop_point, 1);
+}
+
+static void expect_stop(void (*fn)(void), const char *api)
+{
+    if (setjmp(stop_point) == 0) {
+        fn();
+        fprintf(stderr, "FAIL %s returned instead of stopping\n", api);
+        failed = 1;
+        return;
+    }
+    if (strcmp(stop_api, api) != 0) {
+        fprintf(stderr, "FAIL %s stopped by the name %s\n", api, stop_api);
+        failed = 1;
+    }
+}
+
+int main(void)
+{
+    signal(SIGABRT, on_abort);
+    expect_stop(ss_imp__purecall, "_purecall");
+    expect_stop(ss_imp__CxxThrowException, "_CxxThrowException");
+    expect_stop(ss_imp___CxxFrameHandler4, "__CxxFrameHandler4");
+    expect_stop(ss_imp_std_Xbad_alloc, "?_Xbad_alloc@std@@YAXXZ");
+    expect_stop(ss_imp_std_Xbad_function_call, "?_Xbad_function_call@std@@YAXXZ");
+    expect_stop(ss_imp_std_Xlength_error, "?_Xlength_error@std@@YAXPEBD@Z");
+    expect_stop(ss_imp_std_Xout_of_range, "?_Xout_of_range@std@@YAXPEBD@Z");
+    expect_stop(ss_imp_std_Throw_Cpp_error, "?_Throw_Cpp_error@std@@YAXH@Z");
+    expect_stop(ss_imp___std_terminate, "abort");
+    return failed;
+}
+"#;
+
+#[test]
+fn cxx_throw_pure_call_and_terminate_stop_by_their_names() {
+    let run = run_linked_c_harness_output(
+        "cxx_stop",
+        C_CXX_STOP_HARNESS,
+        &["ss_env.c"],
+        "-O1",
+        &[],
+        &["-Wl,--unresolved-symbols=ignore-all"],
+        &[],
+    );
+    assert!(
+        run.status.success(),
+        "C harness `cxx_stop` failed (status {:?}):\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains("fle: __std_terminate: "),
+        "__std_terminate must stop by its own name (stop_line prints it before the abort):\nstderr:\n{stderr}",
+    );
+}
+
+/// Issue #2894 (Vital.vst3, IMP-01): the STL's clock reads answer the QueryPerformanceCounter / QueryPerformanceFrequency pair (the frequency is 10 MHz,
+/// the counter moves on at each read), _Thrd_yield returns and std::uncaught_exceptions is 0 (no exception is in flight: a throw stops the run).
+const C_MSVCP_CLOCK_YIELD_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+
+uint64_t R[16];
+
+void ss_imp__Query_perf_counter(void);
+void ss_imp__Query_perf_frequency(void);
+void ss_imp__Thrd_yield(void);
+void ss_imp_std_uncaught_exceptions(void);
+
+static int failed;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        failed = 1; \
+    } \
+} while (0)
+
+int main(void)
+{
+    uint64_t first, second;
+
+    ss_imp__Query_perf_frequency();
+    CHECK(R[0] == 10000000u);
+    ss_imp__Query_perf_counter();
+    first = R[0];
+    ss_imp__Query_perf_counter();
+    second = R[0];
+    CHECK(second > first);
+    ss_imp__Thrd_yield();
+    ss_imp_std_uncaught_exceptions();
+    CHECK(R[0] == 0);
+    return failed;
+}
+"#;
+
+#[test]
+fn msvcp_clock_reads_yield_and_uncaught_exceptions_answer_the_runtime() {
+    run_linked_c_harness_ld(
+        "msvcp_clock_yield",
+        C_MSVCP_CLOCK_YIELD_HARNESS,
+        &["ss_sys.c", "ss_proc.c", "ss_env.c"],
+        "-O1",
+        &["-Wl,--unresolved-symbols=ignore-all"],
+    );
+}
+
+const C_MSVCP_SYNC_HARNESS: &str = r#"
+#include <assert.h>
+#include "ss_runtime.h"
+#include "ss_imports.h"
+#include "ss_sys.h"
+#include "ss_thread.h"
+
+uint64_t R[16];
+static unsigned thread, sleeps;
+static uint64_t mutex[10] = {0, [9] = UINT32_MAX};
+static uint64_t cv[9];
+
+unsigned ss_thread_current(void) { return thread; }
+unsigned ss_thread_count(void) { return 2; }
+
+void ss_thread_sleep(const char *api, uint32_t ms)
+{
+    assert(ms == 1 && sleeps++ == 0);
+    assert(strcmp(api, "_Cnd_wait") == 0);
+    assert(mutex[9] == UINT32_MAX);
+    thread = 1;
+    R[1] = (uintptr_t)mutex;
+    ss_imp__Mtx_lock();
+    assert(R[0] == 0 && mutex[9] == (UINT64_C(1) << 32) + SS_EMULATED_TID + 1);
+    R[1] = (uintptr_t)cv;
+    ss_imp__Cnd_broadcast();
+    assert(R[0] == 0);
+    R[1] = (uintptr_t)mutex;
+    ss_imp__Mtx_unlock();
+    thread = 0;
+}
+
+int main(void)
+{
+    mutex[0] = 0x0; /* _Mtx_plain: non-recursive. */
+    R[1] = (uintptr_t)mutex;
+    ss_imp__Mtx_lock();
+    assert(R[0] == 0);
+    ss_imp__Mtx_lock();
+    assert(R[0] == 3 && mutex[9] == (UINT64_C(1) << 32) + SS_EMULATED_TID);
+    ss_imp__Mtx_unlock();
+    assert(R[0] == 0 && mutex[9] == UINT32_MAX);
+
+    mutex[0] = 0x1; /* _Mtx_try: the type std::mutex stores; non-recursive too. */
+    ss_imp__Mtx_lock();
+    assert(R[0] == 0);
+    ss_imp__Mtx_lock();
+    assert(R[0] == 3 && mutex[9] == (UINT64_C(1) << 32) + SS_EMULATED_TID);
+    ss_imp__Mtx_unlock();
+    assert(R[0] == 0 && mutex[9] == UINT32_MAX);
+
+    mutex[0] = 0x101; /* std::recursive_mutex: _Mtx_recursive | _Mtx_try. */
+    ss_imp__Mtx_lock();
+    ss_imp__Mtx_lock();
+    assert(R[0] == 0 && mutex[9] == (UINT64_C(2) << 32) + SS_EMULATED_TID);
+    ss_imp__Mtx_unlock();
+    assert(mutex[9] == (UINT64_C(1) << 32) + SS_EMULATED_TID);
+
+    R[1] = (uintptr_t)cv;
+    ss_imp__Cnd_broadcast(); /* A broadcast before waiting must not complete a later wait. */
+    R[2] = (uintptr_t)mutex;
+    ss_imp__Cnd_wait();
+    assert(R[0] == 0 && sleeps == 1 && mutex[9] == (UINT64_C(1) << 32) + SS_EMULATED_TID);
+    R[1] = (uintptr_t)mutex;
+    ss_imp__Mtx_unlock();
+    assert(mutex[9] == UINT32_MAX);
+}
+"#;
+
+#[test]
+fn msvcp_in_place_mutex_and_condition_wait_preserve_guest_ownership() {
+    run_linked_c_harness_ld(
+        "msvcp_sync",
+        C_MSVCP_SYNC_HARNESS,
+        &["ss_sys.c"],
+        "-O1",
+        &["-Wl,--unresolved-symbols=ignore-all"],
+    );
+}
+
+const C_WININET_SEEK_HARNESS: &str = r#"
+#include <assert.h>
+#include "ss_runtime.h"
+#include "ss_act1_net.h"
+
+uint64_t R[16];
+static uint64_t stack[8];
+static uint32_t last_error, requests;
+
+void ss_set_last_error(uint32_t error) { last_error = error; }
+int ss_inet_session_live(uint64_t h) { return h == 1; }
+
+int ss_js_http_start(const char *method, uint32_t method_len, const char *url, uint32_t url_len,
+                     const char *headers, uint32_t headers_len, const uint8_t *body, uint32_t body_len)
+{
+    (void)url; (void)url_len; (void)headers; (void)headers_len; (void)body; (void)body_len;
+    assert(method_len == 3 && !memcmp(method, "GET", 3));
+    requests++;
+    return 7;
+}
+
+int ss_js_http_poll(int h, uint32_t *status, uint32_t *body, char *headers, uint32_t cap, uint32_t *len)
+{
+    (void)headers; (void)cap;
+    assert(h == 7);
+    *status = 200; *body = 5; *len = 0;
+    return 1;
+}
+
+int ss_js_http_read(int h, uint32_t off, uint8_t *dst, uint32_t cap)
+{
+    assert(h == 7 && off <= 5 && cap <= 5 - off);
+    memcpy(dst, "abcde" + off, cap);
+    return cap;
+}
+
+void ss_js_http_close(int h) { assert(h == 7); }
+
+static uint32_t seek(uint64_t h, uint32_t move, uint32_t *high, uint32_t mode)
+{
+    R[1] = h; R[2] = move; R[8] = (uintptr_t)high; R[9] = mode;
+    ss_imp_InternetSetFilePointer();
+    return R[0];
+}
+
+static uint32_t read_byte(uint64_t h, char *byte)
+{
+    uint32_t n = 99;
+    R[1] = h; R[2] = (uintptr_t)byte; R[8] = 1; R[9] = (uintptr_t)&n;
+    ss_imp_InternetReadFile();
+    assert(R[0] == 1);
+    return n;
+}
+
+int main(void)
+{
+    const uint16_t url[] = u"https://example.test/";
+    uint32_t high = 1;
+    char byte = 0;
+    R[4] = (uintptr_t)stack;
+    R[1] = 1;
+    ss_imp_FtpOpenFileW();
+    assert(R[0] == 0 && last_error == 12018);
+    R[1] = 0;
+    ss_imp_FtpOpenFileW();
+    assert(R[0] == 0 && last_error == 6);
+    assert(seek(0, 0, NULL, 0) == UINT32_MAX && last_error == 6);
+
+    uint64_t h = ss_act1_open_url(1, (uintptr_t)url, 0, 0, 0);
+    assert(h && requests == 1);
+    assert(seek(h, 3, NULL, 0) == 3);
+    assert(read_byte(h, &byte) == 1 && byte == 'd');
+    assert(seek(h, (uint32_t)-3, NULL, 1) == 1);
+    assert(seek(h, (uint32_t)-2, NULL, 1) == UINT32_MAX && last_error == 131);
+    assert(read_byte(h, &byte) == 1 && byte == 'b');
+    assert(seek(h, UINT32_MAX, &high, 0) == UINT32_MAX && high == 1 && last_error == 0);
+    assert(seek(h, 0, NULL, 1) == UINT32_MAX && last_error == 87);
+    assert(seek(h, (uint32_t)-1, NULL, 2) == 4);
+    assert(read_byte(h, &byte) == 1 && byte == 'e');
+    assert(read_byte(h, &byte) == 0);
+    assert(seek(h, 0, NULL, 0) == UINT32_MAX && last_error == 12019);
+    assert(requests == 1 && ss_act1_close_handle(h));
+}
+"#;
+
+#[test]
+fn wininet_seek_reads_the_cached_response_and_ftp_rejects_non_ftp_handles() {
+    run_linked_c_harness("wininet_seek", C_WININET_SEEK_HARNESS, &["ss_act1_net.c"], "-O1");
+}

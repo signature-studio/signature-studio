@@ -8,6 +8,9 @@
 // stops the script (exit 1) instead of being left out, so the closure of ILVideo_x64.dll is measured whole.
 // Issue #2741: the required rows are looked for in lift/out-app/host-extra/resources too, after host (the installer's Shared\ffmpeg\x64\ DLLs are
 // extracted there); the other rows are looked for in host only, so the output gains the closure's rows and no others.
+// Issue #2894: first extract the locked external installers with
+//   node tools/external-inputs/extract.mjs lift/out-app/external lift/out-app/external-vst3
+// Vital is measured from that staging tree, with the file size and SHA-256 from inputs/external-plugins.tsv.
 // Output (stdout): one row per matched DLL: SHA-256, file size, SizeOfImage (the PE optional header), and the installer path.
 // Nothing is written except stdout. Exit code 0 on success, 1 when a matched file is not a PE or a required DLL is not in the tree, 2 on a usage error.
 import crypto from 'node:crypto';
@@ -23,11 +26,18 @@ if (process.argv.length !== 2) {
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const host = join(root, 'lift', 'out-app', 'host');
 const hostExtra = join(root, 'lift', 'out-app', 'host-extra', 'resources');
+const vital = join(root, 'lift', 'out-app', 'external-vst3', 'vital', 'Vital.vst3');
 const rows = fs.readFileSync(join(root, 'inputs', 'plugin-classes.tsv'), 'utf8').replace(/\r\n/g, '\n').split('\n').slice(1).filter((l) => l !== '').map((l) => {
   const f = l.split('\t');
   return { guest: f[0], size: Number(f[1]), sha: f[2], required: false };
 });
 rows.push(...fs.readFileSync(join(root, 'inputs', 'installer-files.tsv'), 'utf8').replace(/\r\n/g, '\n').split('\n').map((l) => l.split('\t')).filter((f) => f[0].startsWith('Shared\\ffmpeg\\x64\\') && f[0].toLowerCase().endsWith('.dll')).map((f) => ({ guest: f[0], size: Number(f[1]), sha: f[2], required: true })));
+const vitalRows = fs.readFileSync(join(root, 'inputs', 'external-plugins.tsv'), 'utf8').split(/\r?\n/)
+  .map((line) => line.split('\t'))
+  .filter(([name, installer, format, guest]) => name === 'Vital' && installer === 'VitalInstaller.exe' && format === 'VST3' && guest === 'Vital.vst3');
+if (vitalRows.length !== 1) throw new Error('image-sizes: expected one Vital.vst3 inventory row');
+const [, , , vitalGuest, vitalSize, vitalImage, , , , vitalSha] = vitalRows[0];
+const vitalRow = { guest: vitalGuest, size: Number(vitalSize), sha: vitalSha, required: true };
 const bySize = new Map();
 for (const r of rows) {
   if (!bySize.has(r.size)) bySize.set(r.size, []);
@@ -40,6 +50,7 @@ function sizeOfImage(data) {
   const e = data.readUInt32LE(0x3c);
   if (data.toString('latin1', e, e + 4) !== 'PE\0\0') return 'not a PE file (no PE signature)';
   const opt = e + 24;
+  if (opt + 60 > data.length || data.readUInt16LE(e + 20) < 60) return 'truncated optional header';
   if (data.readUInt16LE(opt) !== 0x20b && data.readUInt16LE(opt) !== 0x10b) return 'not a PE file (no optional header magic)';
   return data.readUInt32LE(opt + 56);
 }
@@ -71,6 +82,18 @@ for (const [dir, wanted] of [[host, () => true], [hostExtra, (r) => r.required]]
     found.set(sha, { size, image, guest: hit.guest });
   }
 }
+
+if (!fs.existsSync(vital)) throw new Error(`image-sizes: missing ${vital}; extract the locked external installers first`);
+const vitalData = fs.readFileSync(vital);
+if (vitalData.length !== vitalRow.size || crypto.createHash('sha256').update(vitalData).digest('hex') !== vitalRow.sha) {
+  throw new Error('image-sizes: Vital.vst3 does not match the inventory size and SHA-256');
+}
+const measuredVital = sizeOfImage(vitalData);
+if (typeof measuredVital !== 'number' || String(measuredVital) !== vitalImage) {
+  throw new Error(`image-sizes: Vital.vst3: PE SizeOfImage ${measuredVital}; inventory ${vitalImage}`);
+}
+rows.push(vitalRow);
+found.set(vitalRow.sha, { size: vitalRow.size, image: measuredVital, guest: vitalRow.guest });
 
 const missing = rows.filter((r) => !found.has(r.sha));
 const absent = missing.filter((r) => r.required);

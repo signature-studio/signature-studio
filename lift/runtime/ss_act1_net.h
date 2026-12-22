@@ -18,10 +18,13 @@ void ss_imp_HttpEndRequestW(void);
 void ss_imp_HttpQueryInfoW(void);
 void ss_imp_HttpQueryInfoA(void);
 void ss_imp_InternetReadFile(void);
+void ss_imp_InternetSetFilePointer(void);
+void ss_imp_FtpOpenFileW(void);
 void ss_imp_InternetGetLastResponseInfoW(void);
 
 /* Called by ss_wininet.c's InternetCloseHandle (a weak reference): 1 when h is a connection or request handle of this file (it is closed), 0 when it is not one of ours. */
 int ss_act1_close_handle(uint64_t h);
+uint64_t ss_act1_open_url(uint64_t session, uint64_t url_w, uint64_t headers_w, uint32_t headers_len, uint32_t flags);
 
 /* Called by ss_wininet.c's InternetOpenUrlW (a weak reference): writes one record (the URL's query values replaced by their lengths). */
 void ss_act1_note_open_url(uint64_t url, uint64_t headers, uint32_t flags);

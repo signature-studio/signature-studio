@@ -184,6 +184,20 @@ void ss_imp_QueryPerformanceFrequency(void)
     R[0] = 1;
 }
 
+/* msvcp140!_Query_perf_counter and _Query_perf_frequency (Issue #2894): the STL's own reads of the same pair, with no arguments. The counter is read
+ * the way QueryPerformanceCounter reads it (ss_clock_read, which moves the clock on), so the two agree. */
+void ss_imp__Query_perf_counter(void)
+{
+    ss_sys_check_thread("_Query_perf_counter");
+    R[0] = ss_clock_read();
+}
+
+void ss_imp__Query_perf_frequency(void)
+{
+    ss_sys_check_thread("_Query_perf_frequency");
+    R[0] = SS_QPF_HZ;
+}
+
 /* ---- Critical sections ----
  * MSDN (InitializeCriticalSection, EnterCriticalSection, LeaveCriticalSection, DeleteCriticalSection):
  * the object is opaque to the caller and is not to be modified, so the state is kept outside it,
@@ -845,6 +859,116 @@ void ss_imp_SleepConditionVariableSRW(void)
     STOP("SleepConditionVariableSRW(ConditionVariable %#llx, SRWLock %#llx, dwMilliseconds %u, Flags %u): the lock is held %s; %s\n",
          (unsigned long long)cv, (unsigned long long)lock, ms, flags,
          s->shared == 0 ? "exclusively" : "in shared mode", why);
+}
+
+/* MSVC STL x64 ABI (__msvc_threads_core.hpp): _Type at 0, a 64-byte
+ * critical-section union at 8, _Thread_id at 72, and _Count at 76.
+ * These STL imports use the thread ID as the atomic ownership word; the
+ * count is accessed only by its owner. The native SRW slot is not used by
+ * these four exports. The opaque _Win_cv word at offset 8 is a generation
+ * counter: capture it with the mutex still held so a broadcast just after
+ * unlocking is not lost. Waiting yields to cooperative and OS workers.
+ * The _Type flags are the xthreads.h values named by Issue #2894 (_Mtx_plain
+ * 0x0, _Mtx_try 0x1, _Mtx_timed 0x2, _Mtx_recursive 0x100); the current
+ * microsoft/STL header writes 0x01, 0x02 and 0x04 for the first three. std::mutex
+ * stores _Mtx_try because _Mutex_base ORs it in, and std::recursive_mutex stores
+ * _Mtx_recursive | _Mtx_try = 0x101. Only the recursive bit is read here, so the
+ * low values do not change the lock. */
+enum {
+    SS_MTX_OWNER = 72, SS_MTX_COUNT = 76, SS_CND_GENERATION = 8,
+    SS_MTX_PLAIN = 0x0, SS_MTX_TRY = 0x1, SS_MTX_TIMED = 0x2, SS_MTX_RECURSIVE = 0x100,
+    SS_THRD_SUCCESS = 0, SS_THRD_BUSY = 3,
+};
+
+static void ss_msvc_sync_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "fle: %s: %s\n", api, why);
+    ss_fatal_stop(api);
+}
+
+static uint32_t *ss_msvc_sync_word(uint64_t object, unsigned offset, const char *api)
+{
+    if (!object || (object & 7u)) ss_msvc_sync_stop(api, "invalid MSVC STL synchronization object");
+    return (uint32_t *)ss_addr(object + offset, 4, 1);
+}
+
+static uint32_t ss_msvc_tid(void)
+{
+    return SS_EMULATED_TID + (ss_thread_current ? ss_thread_current() : 0u);
+}
+
+static void ss_msvc_sync_wait(const char *api)
+{
+    if (!ss_thread_sleep || !ss_thread_count || ss_thread_count() < 2u)
+        ss_msvc_sync_stop(api, "no other guest thread can complete the wait");
+    ss_thread_sleep(api, 1u);
+}
+
+static unsigned ss_msvc_mtx_lock(uint64_t mutex, uint32_t tid, const char *api)
+{
+    uint32_t *owner = ss_msvc_sync_word(mutex, SS_MTX_OWNER, api);
+    uint32_t count = 0;
+
+    for (;;) {
+        uint32_t expected = UINT32_MAX;
+        if (__atomic_compare_exchange_n(owner, &expected, tid, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
+        if (expected == tid) {
+            uint32_t type = (uint32_t)ss_ld(mutex, 4);
+            if (!(type & SS_MTX_RECURSIVE)) return SS_THRD_BUSY;
+            count = (uint32_t)ss_ld(mutex + SS_MTX_COUNT, 4);
+            if (count == INT32_MAX) ss_msvc_sync_stop(api, "MSVC STL mutex count overflow");
+            break;
+        }
+        ss_msvc_sync_wait(api);
+    }
+    ss_st(mutex + SS_MTX_COUNT, 4, count + 1u);
+    return SS_THRD_SUCCESS;
+}
+
+static void ss_msvc_mtx_unlock(uint64_t mutex, uint32_t tid, const char *api)
+{
+    uint32_t *owner = ss_msvc_sync_word(mutex, SS_MTX_OWNER, api);
+    uint32_t count;
+
+    if (__atomic_load_n(owner, __ATOMIC_RELAXED) != tid) ss_msvc_sync_stop(api, "MSVC STL mutex is not owned by the caller");
+    count = (uint32_t)ss_ld(mutex + SS_MTX_COUNT, 4);
+    if (count == 0) ss_msvc_sync_stop(api, "MSVC STL mutex count is zero");
+    ss_st(mutex + SS_MTX_COUNT, 4, --count);
+    if (count == 0) __atomic_store_n(owner, UINT32_MAX, __ATOMIC_RELEASE);
+}
+
+void ss_imp__Mtx_lock(void)
+{
+    R[0] = ss_msvc_mtx_lock(R[1], ss_msvc_tid(), "_Mtx_lock");
+}
+
+void ss_imp__Mtx_unlock(void)
+{
+    ss_msvc_mtx_unlock(R[1], ss_msvc_tid(), "_Mtx_unlock");
+    R[0] = SS_THRD_SUCCESS;
+}
+
+void ss_imp__Cnd_broadcast(void)
+{
+    uint32_t *generation = ss_msvc_sync_word(R[1], SS_CND_GENERATION, "_Cnd_broadcast");
+    __atomic_fetch_add(generation, 1u, __ATOMIC_RELEASE);
+    R[0] = SS_THRD_SUCCESS;
+}
+
+void ss_imp__Cnd_wait(void)
+{
+    const char *api = "_Cnd_wait";
+    uint32_t *generation = ss_msvc_sync_word(R[1], SS_CND_GENERATION, api);
+    uint32_t snapshot = __atomic_load_n(generation, __ATOMIC_ACQUIRE);
+    uint64_t mutex = R[2];
+    uint32_t tid = ss_msvc_tid();
+    uint32_t *owner = ss_msvc_sync_word(mutex, SS_MTX_OWNER, api);
+
+    if (__atomic_load_n(owner, __ATOMIC_RELAXED) != tid || ss_ld(mutex + SS_MTX_COUNT, 4) != 1u)
+        ss_msvc_sync_stop(api, "condition wait requires a singly locked mutex owned by the caller");
+    ss_msvc_mtx_unlock(mutex, tid, api);
+    while (__atomic_load_n(generation, __ATOMIC_ACQUIRE) == snapshot) ss_msvc_sync_wait(api);
+    R[0] = ss_msvc_mtx_lock(mutex, tid, api);
 }
 
 /* ---- GetSystemInfo ----
