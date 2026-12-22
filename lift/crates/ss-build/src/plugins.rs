@@ -94,6 +94,12 @@ const PLUGIN_DB_HOST: &str = "lift/out-plugindb";
 /// The FL Studio event that carries a plugin's descriptor (52 bytes), and the descriptor's plugin kind of a native Fruity plugin.
 const EV_NEW_PLUGIN: u8 = 0xd4;
 const PLUGIN_KIND_NATIVE: u32 = 2;
+/// The host of an external VST3 module (Issue #2949): a Fruity Wrapper preset, whose state (`EV_PLUGIN_PARAMS` 213) is the Wrapper.Settings
+/// version 8 TLV. The plugin class of a VST3 effect and generator is 7 and 8 (the NFO's and the state's `ps_file_plugclass_0`).
+const FRUITY_WRAPPER_NAME: &str = "Fruity Wrapper";
+const EV_PLUGIN_PARAMS: u8 = 0xd5;
+const WRAPPER_SETTINGS_VERSION: u32 = 8;
+const GUID_NULL: [u8; 16] = [0; 16];
 const FIXED_SEED_ARGS: &str = "lift/harness/web/seed.args";
 const FIXED_MODULES: &str = "lift/harness/b2d2/modules.tsv";
 const FIXED_HYB_ARGS: &str = "lift/harness/hyb/hyb-args.tsv";
@@ -1049,7 +1055,8 @@ pub fn seed_row(d: &Dll) -> String {
 /// The entries are sorted by name and then by category, as the rows of the Plugin database always were by name. The same name may be in
 /// both categories (an effect and a generator, Issue #1742). A folder that has only helpers (補助, e.g. `Shared\Reverb_x64.dll`, a library
 /// that a plugin loads) is no plugin: it has no entry (Issue #1429). An external module (Issue #1838) has no entry here: the external
-/// plugins' entries are listed by collect_plugin_db_entries (their own folders come with Issue #1745).
+/// plugins' entries are listed by collect_plugin_db_entries. An external module (Issue #1838) is one too (Issue #2949): its entry is
+/// Installed\<Category>\VST3\<name>.fst (see plugin_db_folder).
 pub fn plugin_db_names(dlls: &[Dll]) -> Result<Vec<(&str, &str)>, String> {
     let mut plugins: BTreeMap<&str, Vec<&Dll>> = BTreeMap::new();
     for d in dlls {
@@ -1057,14 +1064,10 @@ pub fn plugin_db_names(dlls: &[Dll]) -> Result<Vec<(&str, &str)>, String> {
     }
     let mut names = BTreeSet::new();
     for (plugin, rows) in &plugins {
-        let mains: Vec<&&Dll> = rows.iter().filter(|d| d.main && !d.is_external()).collect();
+        let mains: Vec<&&Dll> = rows.iter().filter(|d| d.main).collect();
         let mut rows_per_category: BTreeMap<&str, usize> = BTreeMap::new();
         for main in mains {
-            let parts: Vec<&str> = main.guest.split('\\').collect();
-            if parts.len() < 3 {
-                return Err(format!("{plugin}/plugin.tsv: the main DLL {} has no folder of its own (the Plugin database entry is that folder)", main.guest));
-            }
-            let (category, name) = (parts[parts.len() - 3], parts[parts.len() - 2]);
+            let (category, name) = plugin_db_folder(main)?;
             let count = rows_per_category.entry(category).or_default();
             *count += 1;
             if *count > 1 {
@@ -1080,6 +1083,39 @@ pub fn plugin_db_names(dlls: &[Dll]) -> Result<Vec<(&str, &str)>, String> {
         }
     }
     Ok(names.into_iter().map(|(name, category)| (category, name)).collect())
+}
+
+/// The Plugin database's (category, name) of a main DLL: its folder in the installer (`Plugins\Fruity\Effects\Fruity Balance\...` gives `Effects`
+/// and `Fruity Balance`). An external module has no such folder (Issue #2949): its category is the first part of its key
+/// (`effects.ott.ott.dll`), and its name is its file's name without `.vst3` (`VST3\OTT.vst3` gives `OTT`).
+fn plugin_db_folder(d: &Dll) -> Result<(&str, &str), String> {
+    if d.is_external() {
+        let category = match d.key.split('.').next() {
+            Some("effects") => "Effects",
+            Some("generators") => "Generators",
+            _ => {
+                return Err(format!(
+                    "plugin {} ({}): the key of an external module starts with effects. or generators.",
+                    d.plugin, d.key
+                ))
+            }
+        };
+        return match d.basename().rsplit_once('.') {
+            Some((name, ext)) if !name.is_empty() && ext.eq_ignore_ascii_case("vst3") => Ok((category, name)),
+            _ => Err(format!(
+                "plugin {} ({}): the file of an external module is NAME.vst3",
+                d.plugin, d.key
+            )),
+        };
+    }
+    let parts: Vec<&str> = d.guest.split('\\').collect();
+    if parts.len() < 3 {
+        return Err(format!(
+            "{}/plugin.tsv: the main DLL {} has no folder of its own (the Plugin database entry is that folder)",
+            d.plugin, d.guest
+        ));
+    }
+    Ok((parts[parts.len() - 3], parts[parts.len() - 2]))
 }
 
 struct PluginDbEntry {
@@ -1118,27 +1154,82 @@ pub fn build_fruity_fst(name: &str, category: &str) -> Vec<u8> {
     let mut data = Vec::with_capacity(160);
     push_fl_data_event(&mut data, 0xc7, b"21.0.0\0");
     data.extend_from_slice(&[0x1c, 0x03]);
-    let mut utf16 = Vec::with_capacity((name.len() + 1) * 2);
-    for u in name.encode_utf16() {
-        utf16.extend_from_slice(&u.to_le_bytes());
-    }
-    utf16.extend_from_slice(&0u16.to_le_bytes());
-    push_fl_data_event(&mut data, 0xc9, &utf16);
+    push_fl_data_event(&mut data, 0xc9, &utf16_nul(name));
     let mut descriptor = [0u8; 52];
     descriptor[8..12].copy_from_slice(&PLUGIN_KIND_NATIVE.to_le_bytes());
     let flags: u32 = if category == "Generators" { 0x51 } else { 0x140 };
     descriptor[16..20].copy_from_slice(&flags.to_le_bytes());
     push_fl_data_event(&mut data, EV_NEW_PLUGIN, &descriptor);
-    let mut out = Vec::with_capacity(22 + data.len());
+    fst_file(&data, 1, 96)
+}
+
+/// The UTF-16LE text of an FL Studio name event: the code units, and a NUL.
+fn utf16_nul(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+/// The `.fst` file around its events: the `FLhd` header (format 0x30, the channels and the PPQ) and the `FLdt` chunk of the events.
+fn fst_file(events: &[u8], channels: u16, ppq: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(22 + events.len());
     out.extend_from_slice(b"FLhd");
     out.extend_from_slice(&6u32.to_le_bytes());
     out.extend_from_slice(&0x0030u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&96u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&ppq.to_le_bytes());
     out.extend_from_slice(b"FLdt");
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    out.extend_from_slice(&data);
+    out.extend_from_slice(&(events.len() as u32).to_le_bytes());
+    out.extend_from_slice(events);
     out
+}
+
+/// One chunk of the Wrapper.Settings state: the tag (`u32`), the length (`u64`), and the payload.
+fn push_wrapper_chunk(out: &mut Vec<u8>, tag: u32, payload: &[u8]) {
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(payload);
+}
+
+/// Builds the `.fst` preset of an external VST3 module (Issue #2949), as FL Studio's Plugin Manager writes it for `Installed\{Effects,Generators}\VST3`:
+/// a Fruity Wrapper whose state names the module. Its events are the version (199), the wrapper's name (201), the native descriptor (212: `u32[2]` is
+/// 2, and `u32[4]` is 0x00 for an effect or 0x10 for a generator), the module's display name (203), and the wrapper state (213): the version 8, then
+/// the TLV chunks 0x02 (the fixed settings), 0x32 (the plugin class: 7 for an effect, 8 for a generator), 0x34 (the class ID, 16 bytes), 0x36 (the name),
+/// 0x37 (the guest path) and 0x38 (the vendor, left out when empty). The text chunks are ANSI, without a NUL. The Plugin Manager passes no plugin
+/// state, so none is written. The class ID is GUID_NULL: the wrapper asks the module for its class at load (`getClassInfo(0)`).
+pub fn build_vst3_wrapper_fst(name: &str, category: &str, guest_path: &str, vendor: &str, guid: [u8; 16]) -> Vec<u8> {
+    let generator = category == "Generators";
+    let mut events = Vec::with_capacity(256);
+    push_fl_data_event(&mut events, 0xc7, b"21.0.0\0");
+    events.extend_from_slice(&[0x1c, 0x01]);
+    push_fl_data_event(&mut events, 0xc9, &utf16_nul(FRUITY_WRAPPER_NAME));
+    let mut descriptor = [0u8; 52];
+    descriptor[8..12].copy_from_slice(&PLUGIN_KIND_NATIVE.to_le_bytes());
+    let flags: u32 = if generator { 0x10 } else { 0x00 };
+    descriptor[16..20].copy_from_slice(&flags.to_le_bytes());
+    push_fl_data_event(&mut events, EV_NEW_PLUGIN, &descriptor);
+    push_fl_data_event(&mut events, 0xcb, &utf16_nul(name));
+
+    let mut fixed = [0u8; 25];
+    fixed[1..5].copy_from_slice(&(-1i32).to_le_bytes());
+    fixed[5..9].copy_from_slice(&(-1i32).to_le_bytes());
+    fixed[9..13].copy_from_slice(&0x0050_7d08u32.to_le_bytes());
+    fixed[17] = 0x01;
+    let plugin_class: u32 = if generator { 8 } else { 7 };
+    let mut class = [0u8; 16];
+    class[..4].copy_from_slice(&plugin_class.to_le_bytes());
+    let mut state = WRAPPER_SETTINGS_VERSION.to_le_bytes().to_vec();
+    push_wrapper_chunk(&mut state, 0x02, &fixed);
+    push_wrapper_chunk(&mut state, 0x32, &class);
+    push_wrapper_chunk(&mut state, 0x34, &guid);
+    push_wrapper_chunk(&mut state, 0x36, name.as_bytes());
+    push_wrapper_chunk(&mut state, 0x37, guest_path.as_bytes());
+    if !vendor.is_empty() {
+        push_wrapper_chunk(&mut state, 0x38, vendor.as_bytes());
+    }
+    push_fl_data_event(&mut events, EV_PLUGIN_PARAMS, &state);
+    fst_file(&events, 2, 0x30)
 }
 
 /// Formats a favorite `.nfo` descriptor for a classic Fruity plugin (`Plugin database\Effects\Classic\<Name>.nfo`).
@@ -1162,7 +1253,12 @@ pub fn format_installed_nfo(
     subcategory: &str,
 ) -> String {
     let is_gen = category == "Generators";
-    let plugclass = if is_gen { 3u32 } else { 2u32 };
+    let plugclass = match (format == "VST3", is_gen) {
+        (false, false) => 2u32,
+        (false, true) => 3,
+        (true, false) => 7,
+        (true, true) => 8,
+    };
     let file_type = if is_gen { 2u32 } else { 1u32 };
     format!(
         "fileversion=2\r\n\
@@ -1317,9 +1413,8 @@ fn collect_plugin_db_entries(dlls: &[Dll]) -> Result<Vec<PluginDbEntry>, String>
     let mut seen = BTreeSet::new();
     let mut by_name: BTreeMap<(&str, &str), &Dll> = BTreeMap::new();
     for d in dlls.iter().filter(|d| d.main) {
-        let parts: Vec<&str> = d.guest.split('\\').collect();
-        if parts.len() >= 3 {
-            by_name.insert((parts[parts.len() - 3], parts[parts.len() - 2]), d);
+        if let Ok(folder) = plugin_db_folder(d) {
+            by_name.insert(folder, d);
         }
     }
     for (category, name) in plugin_db_names(dlls)? {
@@ -1332,15 +1427,28 @@ fn collect_plugin_db_entries(dlls: &[Dll]) -> Result<Vec<PluginDbEntry>, String>
             ));
         }
         seen.insert((category, name));
-        entries.push(PluginDbEntry {
-            name: name.into(),
-            category: category.into(),
-            format: "Fruity",
-            guest_file: format!("%FLPath%{}", d.guest),
-            size: d.size,
-            vendor: "Image-Line",
-            default_subcategory: "Classic",
-        });
+        let entry = if d.is_external() {
+            PluginDbEntry {
+                name: name.into(),
+                category: category.into(),
+                format: "VST3",
+                guest_file: d.guest_path(),
+                size: d.size,
+                vendor: "",
+                default_subcategory: "",
+            }
+        } else {
+            PluginDbEntry {
+                name: name.into(),
+                category: category.into(),
+                format: "Fruity",
+                guest_file: format!("%FLPath%{}", d.guest),
+                size: d.size,
+                vendor: "Image-Line",
+                default_subcategory: "Classic",
+            }
+        };
+        entries.push(entry);
     }
     // Fixed core lifted Fruity effect (modules.tsv, not in lift/plugins/).
     if seen.insert(("Effects", "Fruity Delay 2")) {
@@ -1442,13 +1550,17 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
 
     for entry in &entries {
         let key = (entry.category.clone(), entry.name.clone());
-        let simple_match = simple.get(&key);
+        let simple_match = if entry.format == "Fruity" {
+            simple.get(&key)
+        } else {
+            None
+        };
         let subcat = simple_match
             .map(|s| s.subcategory.as_str())
             .unwrap_or(entry.default_subcategory);
 
         // Determine the best real `.fst` file for this plugin.
-        let def_gen = if simple_match.is_none() && entry.category == "Generators" {
+        let def_gen = if simple_match.is_none() && entry.category == "Generators" && entry.format == "Fruity" {
             host_resource(
                 &format!("{PLUGIN_DB_DEFAULT_GEN_DIR}/{}.fst", entry.name),
                 HOST_DIR,
@@ -1467,8 +1579,12 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
             if let Some(parent) = Path::new(&full_fst).parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
             }
-            fs::write(&full_fst, build_fruity_fst(&entry.name, &entry.category))
-                .map_err(|e| format!("{full_fst}: {e}"))?;
+            let bytes = if entry.format == "VST3" {
+                build_vst3_wrapper_fst(&entry.name, &entry.category, &entry.guest_file, entry.vendor, GUID_NULL)
+            } else {
+                build_fruity_fst(&entry.name, &entry.category)
+            };
+            fs::write(&full_fst, bytes).map_err(|e| format!("{full_fst}: {e}"))?;
             gen_fst
         };
 
@@ -2274,8 +2390,8 @@ mod tests {
     }
 
     /// Issue #1838: the OTT module of the external installer (ci/artifacts.lock, inputs/external-plugins.tsv) is a 本体 row of Common Files\VST3:
-    /// its guest path, its file (.vst3), its host and seed files and its checks are those of an external module. It has no Plugin database
-    /// entry here (Issue #1745).
+    /// its guest path, its file (.vst3), its host and seed files and its checks are those of an external module. Its Plugin database entry is
+    /// Installed\Effects\VST3\OTT (Issue #2949).
     #[test]
     fn an_external_module_is_a_main_row_in_common_files() {
         let sha = "8965c7114506d7a74361233c418b0988ebbd0f7a59d602b9a469c83e31f6fd5a";
@@ -2295,7 +2411,7 @@ mod tests {
             seed_row(d),
             format!("C:\\Program Files\\Common Files\\VST3\\OTT.vst3\tlift/out-idle1/inputs/install/effects.ott.ott.dll\t{sha}")
         );
-        assert!(plugin_db_names(&dlls).unwrap().is_empty());
+        assert_eq!(plugin_db_names(&dlls).unwrap(), [("Effects", "OTT")]);
         for (guest, want) in [
             ("VST3\\sub\\OTT.vst3", "the guest path of an external module"),
             ("VST3\\OTT.dll", "the file of an external module is a .vst3"),
@@ -3774,6 +3890,181 @@ mod tests {
         assert!(fx.contains("ps_file_type_0=1\r\n"));
         assert!(fx.contains("ps_file_scanflags_0=1\r\n"));
         assert!(fx.contains("ps_file_size_0=123456\r\n"));
+    }
+
+    /// Issue #2949: a VST3 module's NFO is in the VST3 folder, with the plugin class 7 (effect) or 8 (generator) and the null class ID.
+    #[test]
+    fn format_installed_nfo_sets_the_vst3_plugin_class_and_the_null_class_id() {
+        for (category, class) in [("Effects", "7"), ("Generators", "8")] {
+            let nfo = format_installed_nfo(
+                "OTT",
+                category,
+                "VST3",
+                "C:\\Program Files\\Common Files\\VST3\\OTT.vst3",
+                3244032,
+                "",
+                "",
+            );
+            assert!(
+                nfo.contains(&format!(
+                    "ps_presetfilename=%FLPluginDBPath%\\Installed\\{category}\\VST3\\OTT.fst\r\n"
+                )),
+                "{nfo}"
+            );
+            assert!(nfo.contains(&format!("ps_file_plugclass_0={class}\r\n")), "{nfo}");
+            assert!(
+                nfo.contains("ps_file_guid_0={00000000-0000-0000-0000-000000000000}\r\n"),
+                "{nfo}"
+            );
+            assert!(
+                nfo.contains("ps_file_filename_0=C:\\Program Files\\Common Files\\VST3\\OTT.vst3\r\n"),
+                "{nfo}"
+            );
+        }
+    }
+
+    /// The events of an `.fst` file (after its `FLhd` header and the `FLdt` size): the event number and the payload, in order.
+    fn fl_events(fst: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        assert_eq!(&fst[..4], b"FLhd");
+        assert_eq!(&fst[14..18], b"FLdt");
+        let size = u32::from_le_bytes(fst[18..22].try_into().unwrap()) as usize;
+        let data = &fst[22..];
+        assert_eq!(data.len(), size);
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < data.len() {
+            let id = data[at];
+            at += 1;
+            let len = match id {
+                0..=63 => 1,
+                64..=127 => 2,
+                128..=191 => 4,
+                _ => {
+                    let (mut value, mut scale) = (0usize, 1usize);
+                    loop {
+                        let b = data[at];
+                        at += 1;
+                        value += (b & 0x7f) as usize * scale;
+                        scale *= 128;
+                        if b & 0x80 == 0 {
+                            break;
+                        }
+                    }
+                    value
+                }
+            };
+            out.push((id, data[at..at + len].to_vec()));
+            at += len;
+        }
+        out
+    }
+
+    /// The chunks of the Wrapper.Settings state (event 213): its version, then the tag and the payload of each chunk.
+    fn wrapper_chunks(state: &[u8]) -> (u32, Vec<(u32, Vec<u8>)>) {
+        let version = u32::from_le_bytes(state[..4].try_into().unwrap());
+        let mut out = Vec::new();
+        let mut at = 4;
+        while at < state.len() {
+            let tag = u32::from_le_bytes(state[at..at + 4].try_into().unwrap());
+            let len = u64::from_le_bytes(state[at + 4..at + 12].try_into().unwrap()) as usize;
+            out.push((tag, state[at + 12..at + 12 + len].to_vec()));
+            at += 12 + len;
+        }
+        (version, out)
+    }
+
+    fn utf16_text(data: &[u8]) -> String {
+        let units: Vec<u16> = data.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16(&units).unwrap()
+    }
+
+    /// Issue #2949: the external module's `.fst` is a Fruity Wrapper preset with the events of FL Studio's Plugin Manager, in their order, and
+    /// its state names the module (version 8, the plugin class, the null class ID, the name and the guest path; no vendor when it is empty).
+    #[test]
+    fn build_vst3_wrapper_fst_writes_the_events_and_the_wrapper_state_of_the_module() {
+        let guest = "C:\\Program Files\\Common Files\\VST3\\OTT.vst3";
+        for (category, flags, class) in [("Effects", 0u32, 7u32), ("Generators", 0x10, 8)] {
+            let fst = build_vst3_wrapper_fst("OTT", category, guest, "", GUID_NULL);
+            assert_eq!(&fst[10..12], &2u16.to_le_bytes(), "the channels of FLhd");
+            assert_eq!(&fst[12..14], &0x30u16.to_le_bytes(), "the PPQ of FLhd");
+            let events = fl_events(&fst);
+            let ids: Vec<u8> = events.iter().map(|(id, _)| *id).collect();
+            assert_eq!(ids, [0xc7, 0x1c, 0xc9, 0xd4, 0xcb, 0xd5], "{category}");
+            assert_eq!(events[0].1, b"21.0.0\0".to_vec());
+            assert_eq!(events[1].1, vec![0x01]);
+            assert_eq!(utf16_text(&events[2].1), "Fruity Wrapper\0");
+            let descriptor = &events[3].1;
+            assert_eq!(descriptor.len(), 52);
+            assert_eq!(&descriptor[8..12], &2u32.to_le_bytes(), "u32[2] is PLUGIN_KIND_NATIVE");
+            assert_eq!(
+                &descriptor[16..20],
+                &flags.to_le_bytes(),
+                "u32[4] is the flags of {category}"
+            );
+            assert_eq!(utf16_text(&events[4].1), "OTT\0");
+            let (version, chunks) = wrapper_chunks(&events[5].1);
+            assert_eq!(version, 8);
+            let tags: Vec<u32> = chunks.iter().map(|(tag, _)| *tag).collect();
+            assert_eq!(
+                tags,
+                [0x02, 0x32, 0x34, 0x36, 0x37],
+                "no vendor chunk when the vendor is empty"
+            );
+            assert_eq!(chunks[0].1.len(), 25);
+            assert_eq!(chunks[0].1[9..13], 0x0050_7d08u32.to_le_bytes());
+            assert_eq!(chunks[1].1[..4], class.to_le_bytes(), "the plugin class of {category}");
+            assert_eq!(chunks[2].1, GUID_NULL.to_vec());
+            assert_eq!(chunks[3].1, b"OTT".to_vec());
+            assert_eq!(chunks[4].1, guest.as_bytes().to_vec());
+        }
+    }
+
+    #[test]
+    fn build_vst3_wrapper_fst_writes_the_vendor_when_there_is_one() {
+        let fst = build_vst3_wrapper_fst("OTT", "Effects", "C:\\OTT.vst3", "Xfer Records", [7; 16]);
+        let (_, chunks) = wrapper_chunks(&fl_events(&fst)[5].1);
+        assert_eq!(chunks.last(), Some(&(0x38, b"Xfer Records".to_vec())));
+        assert_eq!(chunks[2].1, vec![7; 16]);
+    }
+
+    /// Issue #2949: an external module is a Plugin database entry of its own: its category is that of its key, its name is its file's name
+    /// without .vst3, and its entry is the VST3 format with the Windows guest path and no vendor.
+    #[test]
+    fn an_external_module_is_a_vst3_entry_of_its_key_s_category() {
+        let sha = "8965c7114506d7a74361233c418b0988ebbd0f7a59d602b9a469c83e31f6fd5a";
+        let text = |key: &str| {
+            format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\n{key}\tVST3\\OTT.vst3\t本体\t{sha}\t3244032\tnone\t\t-\n")
+        };
+        let fx = parse_plugin("ott", &text("effects.ott.ott.dll")).unwrap();
+        validate(&fx).unwrap();
+        assert_eq!(plugin_db_names(&fx).unwrap(), [("Effects", "OTT")]);
+        let gen = parse_plugin("ott", &text("generators.ott.ott.dll")).unwrap();
+        assert_eq!(plugin_db_names(&gen).unwrap(), [("Generators", "OTT")]);
+        assert!(plugin_db_names(&parse_plugin("ott", &text("tools.ott.ott.dll")).unwrap()).is_err());
+        let entries = collect_plugin_db_entries(&fx).unwrap();
+        let vst3: Vec<(&str, &str, &str, &str, u64)> = entries
+            .iter()
+            .filter(|e| e.format == "VST3")
+            .map(|e| {
+                (
+                    e.category.as_str(),
+                    e.name.as_str(),
+                    e.format,
+                    e.guest_file.as_str(),
+                    e.size,
+                )
+            })
+            .collect();
+        assert_eq!(
+            vst3,
+            [(
+                "Effects",
+                "OTT",
+                "VST3",
+                "C:\\Program Files\\Common Files\\VST3\\OTT.vst3",
+                3244032
+            )]
+        );
     }
 
     #[test]
