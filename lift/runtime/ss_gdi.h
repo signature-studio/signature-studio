@@ -126,6 +126,8 @@ uint64_t ss_gdi_font_live_count(void);
 int ss_gdi_font_logfont(uint64_t h, uint8_t out[SS_GDI_LOGFONTW_SIZE]);
 /* Decision 0129: the handle of the font that is selected into the DC `hdc` (a window or screen DC, or a memory DC); 0 for any other value. For the record of the first text-drawing call (stop condition (d\')). */
 uint64_t ss_gdi_dc_font(uint64_t hdc);
+/* Issue #2914: gdi32!GetGlyphIndicesW of the font of hdc (ss_gdi.c): writes c 16-bit glyph indexes at pgi and returns c; a unit the font does not map stops the run unless fl has GGI_MARK_NONEXISTING_GLYPHS (1). */
+uint64_t ss_gdi_glyph_indices(uint64_t hdc, uint64_t s, uint64_t c, uint64_t pgi, uint64_t fl);
 
 /* Inspection (for tests and tools; none of them moves any state). The kind of a live object (SS_GDI_KIND_NONE otherwise), the
  * number of live objects, the number of live created palettes, the number of entries of a live palette (0 otherwise) and its
@@ -244,6 +246,8 @@ void ss_imp_SetBitmapBits(void);
  * reserved << 24 (0 when out of range). A live created brush: 1 and its style and COLORREF. A live icon or cursor: 1 and fIcon, xHotspot, yHotspot, width and
  * height of the mask, and whether a colour bitmap was given. */
 uint64_t ss_gdi_dc_live_count(void);
+/* Issue #2914: 1 for a live DC of this runtime (a DC of GetDC or GetWindowDC that is not released, or a memory DC not deleted), 0 for any other value (ss_gdi.c). */
+int ss_gdi_dc_is_live(uint64_t h);
 uint64_t ss_gdi_brush_live_count(void);
 int ss_gdi_dc_state(uint64_t h, uint64_t sel[5], uint32_t col[2]);
 uint64_t ss_gdi_dc_placeholder(uint64_t h);

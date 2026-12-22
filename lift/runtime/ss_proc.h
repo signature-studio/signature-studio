@@ -57,6 +57,8 @@ void ss_imp_SetThreadErrorMode(void);
 /* kernel32!SetPriorityClass: BOOL f(HANDLE, DWORD). rcx, edx. kernel32!SetThreadPriority: BOOL f(HANDLE, int).
  * rcx, edx. Only the pseudo handles are accepted. */
 void ss_imp_SetPriorityClass(void);
+/* The class that SetPriorityClass kept for the process (ss_proc.c): read by kernel32!GetPriorityClass (ss_wall_vital.c). */
+uint32_t ss_proc_priority_class(void);
 void ss_imp_SetThreadPriority(void);
 /* Decision 0129 (wall 10): kernel32!GetThreadPriority: int f(HANDLE rcx); see ss_proc.c. */
 void ss_imp_GetThreadPriority(void);

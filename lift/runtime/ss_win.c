@@ -1121,6 +1121,28 @@ static void invalid_window(void)
     R[0] = 0;
 }
 
+int ss_win_hwnd_is_live(uint64_t h)
+{
+    int64_t i;
+
+    ss_spin_lock(&ss_win_tab_lock);
+    i = live_index(h);
+    ss_spin_unlock(&ss_win_tab_lock);
+    return i >= 0;
+}
+
+int ss_win_hwnd_is_on_other_thread(uint64_t h)
+{
+    int64_t i;
+    unsigned owner = 0u;
+
+    ss_spin_lock(&ss_win_tab_lock);
+    i = live_index(h);
+    if (i >= 0) owner = tab[i].owner;
+    ss_spin_unlock(&ss_win_tab_lock);
+    return i >= 0 && ss_thread_current && owner != ss_thread_current();
+}
+
 #define SS_HWND_BROADCAST UINT64_C(0xFFFF)
 #define SS_WM_QUIT_ID SS_WM_QUIT
 #define SS_ERROR_NOT_ENOUGH_QUOTA_W SS_ERROR_NOT_ENOUGH_QUOTA

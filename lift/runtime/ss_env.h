@@ -201,6 +201,8 @@ void ss_imp_FreeEnvironmentStringsA(void);
  * HANDLE hToken r8, DWORD dwFlags r9d, LPWSTR pszPath [rsp+0x28] on entry). Answers CSIDL_FONTS (0x14, decision 0103) and CSIDL_APPDATA (0x1a,
  * decision 0107), both provisional; every other csidl stops. */
 void ss_imp_SHGetFolderPathW(void);
+/* The body of SHGetFolderPathW (ss_env.c) with the name of the calling API in every stop: SHGetSpecialFolderPathW (ss_wall_vital.c) passes its own name. The arguments are read from R[] as for SHGetFolderPathW. */
+void ss_env_folder_path(const char *api);
 
 /* Computer name and user name (decision 0112, PROVISIONAL). All four take an in/out size pointer; the name is SS_VIRTUAL_COMPUTER_NAME or SS_VIRTUAL_USER_NAME.
  * kernel32!GetComputerNameExW: BOOL f(COMPUTER_NAME_FORMAT NameType ecx, LPWSTR lpBuffer rdx, LPDWORD nSize r8). Formats 0 (NetBIOS), 4 (PhysicalNetBIOS), 1 (DnsHostname)
