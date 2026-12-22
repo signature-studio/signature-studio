@@ -16,6 +16,7 @@
 /* sizeof(WNDCLASSW) on x64 (Learn WNDCLASSW): UINT style @0, WNDPROC @8, int cbClsExtra @16, int cbWndExtra @20, HINSTANCE @24,
  * HICON @32, HCURSOR @40, HBRUSH @48, LPCWSTR lpszMenuName @56, LPCWSTR lpszClassName @64 = 72 (OFFICIAL layout, 8-byte pointers). */
 #define SS_CLASS_WNDCLASSW_SIZE 72
+#define SS_CLASS_WNDCLASSEXW_SIZE 80
 
 /* Learn WNDCLASSW: "The maximum length for lpszClassName is 256. If lpszClassName is greater than the maximum length, the
  * RegisterClass function will fail." The failure has no GetLastError value on the page, so a longer name stops the run. */
@@ -33,9 +34,13 @@
 #define SS_CLASS_ATOM_LAST  0xFFFFu
 
 /* user32!RegisterClassW: ATOM f(const WNDCLASSW *lpWndClass). rcx.
- * user32!GetClassInfoW: BOOL f(HINSTANCE hInstance, LPCWSTR lpClassName, LPWNDCLASSW lpWndClass). rcx, rdx, r8. */
+ * user32!RegisterClassExW: ATOM f(const WNDCLASSEXW *lpwcx). rcx. The same table (the 72 bytes of WNDCLASSW are kept).
+ * user32!GetClassInfoW: BOOL f(HINSTANCE hInstance, LPCWSTR lpClassName, LPWNDCLASSW lpWndClass). rcx, rdx, r8.
+ * user32!GetClassInfoExW: BOOL f(HINSTANCE hInstance, LPCWSTR lpszClassName, LPWNDCLASSEXW lpwcx). rcx, rdx, r8. */
 void ss_imp_RegisterClassW(void);
+void ss_imp_RegisterClassExW(void);
 void ss_imp_GetClassInfoW(void);
+void ss_imp_GetClassInfoExW(void);
 
 /* Decision 0104: 1 when h is a module handle that can own classes and windows: the lifted DLL (SS_EXE_HANDLE) or the base of a real module
  * (ss_realmod.h); 0 otherwise. */

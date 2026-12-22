@@ -103,6 +103,10 @@ const INSTALLER_LIST: &str = "inputs/installer-files.tsv";
 const COLUMNS: [&str; 8] = ["key", "guest", "role", "sha256", "size", "hook", "args", "omit"];
 const DATA_COLUMNS: [&str; 4] = ["guest", "installer", "sha256", "size"];
 const LAZY_FILE: &str = "@lazy-file:";
+/// The FLEX lazy files (Issue #2547): the FLEX folder's files, its default preset and its initial packs, served on demand. The table is checked by
+/// every build; its rows are served only when lift/plugins has the FLEX plugin (FLEX_PLUGIN), so the seed table and pack.args do not change before it.
+const FLEX_LAZY_TABLE: &str = "lift/harness/seeds/flex-lazy-data.tsv";
+const FLEX_PLUGIN: &str = "lift/plugins/flex/plugin.tsv";
 /// Between the path suffixes of one module row (modules.tsv): ss-wasmgen's gen-tables reads them the same way (Issue #2243).
 pub const SUFFIX_SEP: &str = "|";
 
@@ -349,28 +353,28 @@ pub fn installer_list(path: &str) -> Result<BTreeMap<String, (u64, String)>, Str
     Ok(out)
 }
 
-/// The checks of the Data rows (Issue #1478; plugins.rs and extract-installer.mjs read the same rows): the guest path is the folder's own Data
-/// (`Plugins\Fruity\<kind>\<folder>\Data\...`), it is not a DLL and not a DLL row's, and its installer row is in the list with the same
-/// SHA-256 and size. The guest paths and the host files are unique.
+/// The checks of the Data rows (Issue #1478; plugins.rs and extract-installer.mjs read the same rows): the guest path is a file of the folder's
+/// own Data (`Plugins\Fruity\<kind>\<folder>\Data\...`) or a file directly in the folder (`Plugins\Fruity\<kind>\<folder>\file`, Issue #2547),
+/// it is not a DLL or an .exe, and its installer row is in the list with the same SHA-256 and size. The guest paths and the host files are unique.
 pub fn validate_data(data: &[Data], dlls: &[Dll], list: &BTreeMap<String, (u64, String)>) -> Result<(), String> {
     let mut guests: BTreeSet<String> = dlls.iter().map(|d| d.guest.to_lowercase()).collect();
     let mut hosts = BTreeSet::new();
     for d in data {
         let at = |m: &str| format!("plugin {} ({}): {m}", d.plugin, d.guest);
         let parts: Vec<&str> = d.guest.split('\\').collect();
-        let own = parts.len() >= 6
+        let own = parts.len() >= 5
             && parts[0] == "Plugins"
             && parts[1] == "Fruity"
             && matches!(parts[2], "Effects" | "Generators")
-            && parts[4] == "Data"
+            && (parts.len() == 5 || (parts.len() >= 6 && parts[4] == "Data"))
             && !d.guest.contains('/');
         if !own {
             return Err(at(
-                "the guest path is Plugins\\Fruity\\<kind>\\<folder>\\Data\\... (the folder's own Data)",
+                "the guest path is Plugins\\Fruity\\<kind>\\<folder>\\Data\\... or Plugins\\Fruity\\<kind>\\<folder>\\<file> (the folder's own files)",
             ));
         }
-        if d.guest.to_lowercase().ends_with(".dll") {
-            return Err(at("a DLL is a row of plugin.tsv, not of data.tsv"));
+        if d.guest.to_lowercase().ends_with(".dll") || d.guest.to_lowercase().ends_with(".exe") {
+            return Err(at("a DLL or an .exe is a row of plugin.tsv, not of data.tsv"));
         }
         let Some((size, sha)) = list.get(&d.installer) else {
             return Err(at(&format!("installer {}: not a row of {INSTALLER_LIST}", d.installer)));
@@ -400,6 +404,130 @@ pub fn validate_data(data: &[Data], dlls: &[Dll], list: &BTreeMap<String, (u64, 
         if !hosts.insert(d.host_file()) {
             return Err(at("the host file is not unique (a space is _)"));
         }
+    }
+    Ok(())
+}
+
+/// The checks of FLEX_LAZY_TABLE (Issue #2547): each row is one of the FLEX folder's files, the default preset (Data\System\FLEX.fst) or one of
+/// the initial packs (Data\Patches\Packs\FLEX\Packs\). Its installer row is in the list with the same spelling, SHA-256 and size. A DLL or an
+/// .exe is no lazy file, and the guest paths and the host files are unique.
+pub fn validate_flex_lazy(data: &[Data], list: &BTreeMap<String, (u64, String)>) -> Result<(), String> {
+    const FOLDER: &str = "Plugins\\Fruity\\Generators\\FLEX\\";
+    const PRESET: &str = "Data\\System\\FLEX.fst";
+    const PACKS: &str = "Data\\Patches\\Packs\\FLEX\\Packs\\";
+    let (mut guests, mut hosts) = (BTreeSet::new(), BTreeSet::new());
+    for d in data {
+        let at = |m: &str| format!("{FLEX_LAZY_TABLE} ({}): {m}", d.guest);
+        let one_file = |dir: &str| {
+            d.guest
+                .strip_prefix(dir)
+                .is_some_and(|f| !f.is_empty() && !f.contains('\\'))
+        };
+        if d.guest.contains('/') || !(one_file(FOLDER) || d.guest == PRESET || one_file(PACKS)) {
+            return Err(at("the guest path is a file of the FLEX folder, Data\\System\\FLEX.fst or a file of Data\\Patches\\Packs\\FLEX\\Packs\\"));
+        }
+        let lower = d.guest.to_lowercase();
+        if lower.ends_with(".dll") || lower.ends_with(".exe") {
+            return Err(at("a DLL or an .exe is no lazy file (the DLLs are rows of plugin.tsv)"));
+        }
+        let Some((size, sha)) = list.get(&d.installer) else {
+            return Err(at(&format!("installer {}: not a row of {INSTALLER_LIST}", d.installer)));
+        };
+        if d.installer.to_lowercase() != lower {
+            return Err(at(
+                "the installer path is the guest path (the same spelling, case-insensitive)",
+            ));
+        }
+        if *sha != d.sha256 {
+            return Err(at("sha256 is not the one of the installer list"));
+        }
+        if *size != d.size {
+            return Err(at(&format!("size {}: the installer list says {size}", d.size)));
+        }
+        if !guests.insert(lower) {
+            return Err(at("the guest path is not unique"));
+        }
+        if !hosts.insert(d.host_file()) {
+            return Err(at("the host file is not unique (a space is _)"));
+        }
+    }
+    Ok(())
+}
+
+/// The FLEX lazy rows of the build (Issue #2547): the rows of FLEX_LAZY_TABLE, checked against the installer list, when lift/plugins has the FLEX
+/// plugin (see served_flex_rows).
+fn flex_lazy_rows() -> Result<Vec<Data>, String> {
+    let data = parse_data("flex", &read_text(FLEX_LAZY_TABLE)?)?;
+    validate_flex_lazy(&data, &installer_list(INSTALLER_LIST)?)?;
+    Ok(served_flex_rows(Path::new(FLEX_PLUGIN).is_file(), data))
+}
+
+/// The rows that the build serves from the FLEX lazy table: all of them when the FLEX plugin is in lift/plugins, none before it (the seed table
+/// and pack.args of the plugins then have no FLEX file, as before #2547).
+fn served_flex_rows(plugin_present: bool, rows: Vec<Data>) -> Vec<Data> {
+    if plugin_present {
+        rows
+    } else {
+        Vec::new()
+    }
+}
+
+/// The served data rows (the Data rows and the FLEX lazy rows, Issue #2547) have one guest path and one host file each. validate_data and
+/// validate_flex_lazy check their own table only, so the two tables together are checked here.
+fn check_served_unique(served: &[Data]) -> Result<(), String> {
+    let (mut guests, mut hosts) = (BTreeSet::new(), BTreeSet::new());
+    for d in served {
+        if !guests.insert(d.guest.to_lowercase()) {
+            return Err(format!(
+                "plugin {} ({}): the guest path is served by two data rows",
+                d.plugin, d.guest
+            ));
+        }
+        if !hosts.insert(d.host_file()) {
+            return Err(format!(
+                "plugin {} ({}): the host file is served by two data rows",
+                d.plugin, d.guest
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Stages a FLEX lazy file for the host tree (Issue #2547), as host_resource stages a resource: the file of its row's host file (`plugins/<guest>`)
+/// is taken from host-extra's `plugins` folder, or else from its `resources` folder (the installer's paths). A file that is there, or the one that is
+/// copied, must have the row's size and SHA-256 (fail-closed): a file of another installer is not copied.
+fn stage_lazy_file(d: &Data, host_dir: &str, host_extra_dir: &str) -> Result<(), String> {
+    let dst = format!("{host_dir}/{}", d.host_file());
+    if Path::new(&dst).is_file() {
+        return check_lazy_file(&dst, d);
+    }
+    let guest = d.guest.replace('\\', "/");
+    let src = ["plugins", "resources"]
+        .iter()
+        .map(|root| format!("{host_extra_dir}/{root}/{guest}"))
+        .find(|p| Path::new(p).is_file())
+        .ok_or_else(|| {
+            format!(
+                "{}: not in {host_extra_dir}/plugins nor in {host_extra_dir}/resources",
+                d.guest
+            )
+        })?;
+    check_lazy_file(&src, d)?;
+    if let Some(parent) = Path::new(&dst).parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    fs::copy(&src, &dst).map_err(|e| format!("{src} -> {dst}: {e}"))?;
+    Ok(())
+}
+
+fn check_lazy_file(path: &str, d: &Data) -> Result<(), String> {
+    let size = fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.len();
+    let sha = crate::sha256_hex(path)?;
+    if size != d.size || sha != d.sha256 {
+        return Err(format!(
+            "{path}: {size} bytes, SHA-256 {sha}; the row of {} says {} bytes, SHA-256 {}",
+            d.guest, d.size, d.sha256
+        ));
     }
     Ok(())
 }
@@ -1550,7 +1678,13 @@ pub fn generate(with_base: bool) -> Result<(), String> {
     if !with_base {
         return Ok(());
     }
-    let mut idle1 = seed_table(&fixed_seed, &dlls, &data);
+    let flex = flex_lazy_rows()?;
+    for d in &flex {
+        stage_lazy_file(d, HOST_DIR, HOST_EXTRA_DIR)?;
+    }
+    let served: Vec<Data> = data.iter().chain(&flex).cloned().collect();
+    check_served_unique(&served)?;
+    let mut idle1 = seed_table(&fixed_seed, &dlls, &served);
     for row in plugin_db_rows(&dlls)? {
         idle1.push_str(&format!("{row}\n"));
     }
@@ -1663,7 +1797,7 @@ pub fn generate(with_base: bool) -> Result<(), String> {
     write(&format!("{OUT_DIR}/hybrid.cmd"), &hybrid_cmd)?;
     let args_max = limit_of(ENGINE_ARGS_LIMIT.0, ENGINE_ARGS_LIMIT.1)?;
     let every: Vec<&Dll> = dlls.iter().collect();
-    let mut pack = pack_args(&read_text(FIXED_PACK_ARGS)?, &pairs, &every, &data, args_max)?;
+    let mut pack = pack_args(&read_text(FIXED_PACK_ARGS)?, &pairs, &every, &served, args_max)?;
     if Path::new(super::OFFLINE_PAGE_SRC).is_file() {
         pack.push_str(&format!(
             "--lazy-file\n{}={}\n",
@@ -1676,7 +1810,7 @@ pub fn generate(with_base: bool) -> Result<(), String> {
         "plugins: {} DLLs in {} images, {} data files; bases {}",
         dlls.len(),
         leads.len(),
-        data.len(),
+        served.len(),
         bases.iter().map(|b| format!("0x{b:x}")).collect::<Vec<_>>().join(" ")
     );
     Ok(())
@@ -3015,6 +3149,183 @@ mod tests {
         assert_eq!(data.iter().map(|d| d.size).sum::<u64>(), 1_229_971);
         let default = data.iter().find(|d| d.guest.ends_with("\\Data\\Default.dat")).unwrap();
         assert_eq!(default.seed_row(), "C:\\Program Files\\Image-Line\\FL Studio 21\\Plugins\\Fruity\\Generators\\Sytrus\\Data\\Default.dat\t@lazy-file:plugins/Plugins/Fruity/Generators/Sytrus/Data/Default.dat\tadc5842c0d5d63c9dfa93e9ae3f9fb487f656eaafa3e79202ec61c519372430f");
+    }
+
+    fn data_row(guest: &str) -> Data {
+        let (size, sha256) = installer()[guest].clone();
+        Data {
+            plugin: "flex".into(),
+            guest: guest.into(),
+            installer: guest.into(),
+            sha256,
+            size,
+        }
+    }
+
+    /// Issue #2547: a Data row may be a file directly in its folder (the FLEX folder's files have no Data\ folder). It is still no DLL, no .exe, and
+    /// no file deeper in the folder than its own Data.
+    #[test]
+    fn a_file_directly_in_a_plugin_folder_is_a_data_row() {
+        let guest = "Plugins\\Fruity\\Generators\\FLEX\\cache.json";
+        let row = data_row(guest);
+        validate_data(std::slice::from_ref(&row), &[], &installer()).unwrap();
+        assert_eq!(
+            row.seed_row(),
+            format!(
+                "{GUEST_ROOT}{guest}\t@lazy-file:plugins/Plugins/Fruity/Generators/FLEX/cache.json\t{}",
+                row.sha256
+            )
+        );
+        let refused = |guest: &str| {
+            let row = Data {
+                plugin: "flex".into(),
+                guest: guest.into(),
+                installer: guest.into(),
+                sha256: "a".repeat(64),
+                size: 1,
+            };
+            validate_data(&[row], &[], &installer()).unwrap_err()
+        };
+        assert!(refused("Plugins\\Fruity\\Generators\\FLEX").contains("(the folder's own files)"));
+        assert!(refused("Plugins\\Fruity\\Generators\\FLEX\\sub\\cache.json").contains("(the folder's own files)"));
+        assert!(refused("Plugins\\Fruity\\Generators\\FLEX\\Tool.exe").contains("an .exe"));
+        assert!(refused("Plugins\\Fruity\\Generators\\FLEX\\engine_x64.dll").contains("a DLL or an .exe"));
+    }
+
+    /// Issue #2547: the FLEX lazy table is the FLEX folder's 8 files, the default preset and the 4 initial pack files, each the installer's row
+    /// (13 files, 7,381,931 B). A row of another folder, a DLL, or a row that the installer list does not have is refused.
+    #[test]
+    fn the_flex_lazy_table_is_the_thirteen_installer_files() {
+        let rows = parse_data("flex", include_str!("../../../harness/seeds/flex-lazy-data.tsv")).unwrap();
+        validate_flex_lazy(&rows, &installer()).unwrap();
+        assert_eq!(rows.len(), 13);
+        assert_eq!(
+            rows.iter()
+                .filter(|d| d.guest.starts_with("Plugins\\Fruity\\Generators\\FLEX\\"))
+                .count(),
+            8
+        );
+        assert_eq!(rows.iter().filter(|d| d.guest == "Data\\System\\FLEX.fst").count(), 1);
+        assert_eq!(
+            rows.iter()
+                .filter(|d| d.guest.starts_with("Data\\Patches\\Packs\\FLEX\\Packs\\"))
+                .count(),
+            4
+        );
+        assert_eq!(rows.iter().map(|d| d.size).sum::<u64>(), 7_381_931);
+        let refused = |guest: &str| {
+            let row = data_row("Plugins\\Fruity\\Generators\\FLEX\\cache.json");
+            let bad = Data {
+                guest: guest.into(),
+                installer: guest.into(),
+                ..row
+            };
+            validate_flex_lazy(&[bad], &installer()).is_err()
+        };
+        assert!(refused("Plugins\\Fruity\\Generators\\FLEX\\engine_x64.dll"), "a DLL");
+        assert!(
+            refused("Plugins\\Fruity\\Generators\\Fruity Balance\\cache.json"),
+            "another folder"
+        );
+        assert!(refused("Data\\System\\Other.fst"), "a file that is not the preset");
+        assert!(
+            refused("Plugins\\Fruity\\Generators\\FLEX\\a/../../x"),
+            "a slash in the guest path"
+        );
+        assert!(validate_flex_lazy(&[data_row("Data\\System\\FLEX.fst")], &installer()).is_ok());
+        let wrong_size = Data {
+            size: 1,
+            ..data_row("Data\\System\\FLEX.fst")
+        };
+        assert!(validate_flex_lazy(&[wrong_size], &installer())
+            .unwrap_err()
+            .contains("the installer list says 3555"));
+    }
+
+    /// Issue #2547: the served rows of the two tables are unique by guest path and by host file, as each table is alone.
+    #[test]
+    fn the_served_rows_of_both_tables_are_unique() {
+        let fst = data_row("Data\\System\\FLEX.fst");
+        assert!(check_served_unique(std::slice::from_ref(&fst)).is_ok());
+        assert!(check_served_unique(&[fst.clone(), fst.clone()])
+            .unwrap_err()
+            .contains("served by two data rows"));
+        let upper = Data {
+            guest: "DATA\\SYSTEM\\flex.FST".into(),
+            ..fst.clone()
+        };
+        assert!(check_served_unique(&[fst, upper]).is_err());
+    }
+
+    /// Issue #2547: the FLEX lazy rows are served (seed rows, pack.args' --lazy-file, and the staged file) only when lift/plugins has the FLEX plugin.
+    #[test]
+    fn the_flex_lazy_rows_are_served_only_with_the_flex_plugin() {
+        let rows = vec![data_row("Data\\System\\FLEX.fst")];
+        assert!(served_flex_rows(false, rows.clone()).is_empty());
+        assert_eq!(served_flex_rows(true, rows.clone()), rows);
+        let row = &rows[0];
+        assert_eq!(
+            row.seed_row(),
+            format!(
+                "{GUEST_ROOT}Data\\System\\FLEX.fst\t@lazy-file:plugins/Data/System/FLEX.fst\t{}",
+                row.sha256
+            )
+        );
+        let pack = pack_args("--args\nx\n", &[], &[], &rows, engine_args_max()).unwrap();
+        assert!(pack.ends_with(
+            "--lazy-file\nlift/out-app/host/plugins/Data/System/FLEX.fst=seed/plugins/Data/System/FLEX.fst\n"
+        ));
+    }
+
+    /// Issue #2547: a FLEX lazy file is staged from host-extra's plugins folder or else its resources folder, and a file is copied only when its size
+    /// and SHA-256 are the row's: a file of another installer stops the build and is not left in the host tree.
+    #[test]
+    fn a_flex_lazy_file_is_staged_from_host_extra_with_its_row_checked() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-flex-stage");
+        let _scratch = Scratch::new(root);
+        let (host, extra) = (format!("{root}/host"), format!("{root}/host-extra"));
+        let write = |path: &str, bytes: &[u8]| {
+            fs::create_dir_all(Path::new(path).parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+        let row = |guest: &str, size: u64, sha256: String| Data {
+            plugin: "flex".into(),
+            guest: guest.into(),
+            installer: guest.into(),
+            sha256,
+            size,
+        };
+        let cache = "Plugins\\Fruity\\Generators\\FLEX\\cache.json";
+        let cache_src = format!("{extra}/plugins/Plugins/Fruity/Generators/FLEX/cache.json");
+        write(&cache_src, b"cache");
+        let cache_row = row(cache, 5, crate::sha256_hex(&cache_src).unwrap());
+        stage_lazy_file(&cache_row, &host, &extra).unwrap();
+        let cache_dst = format!("{host}/plugins/Plugins/Fruity/Generators/FLEX/cache.json");
+        assert_eq!(fs::read(&cache_dst).unwrap(), b"cache");
+
+        let preset = "Data\\System\\FLEX.fst";
+        write(&format!("{extra}/resources/Data/System/FLEX.fst"), b"preset");
+        let preset_row = row(
+            preset,
+            6,
+            crate::sha256_hex(&format!("{extra}/resources/Data/System/FLEX.fst")).unwrap(),
+        );
+        stage_lazy_file(&preset_row, &host, &extra).unwrap();
+        assert_eq!(
+            fs::read(format!("{host}/plugins/Data/System/FLEX.fst")).unwrap(),
+            b"preset"
+        );
+        stage_lazy_file(&preset_row, &host, &extra).unwrap();
+
+        let other = format!("{root}/host-other");
+        let err = stage_lazy_file(&row(preset, 6, "b".repeat(64)), &other, &extra).unwrap_err();
+        assert!(err.contains("the row of Data\\System\\FLEX.fst says 6 bytes"), "{err}");
+        assert!(!Path::new(&format!("{other}/plugins/Data/System/FLEX.fst")).exists());
+        let err = stage_lazy_file(&row(preset, 7, preset_row.sha256.clone()), &other, &extra).unwrap_err();
+        assert!(err.contains("6 bytes"), "{err}");
+        let missing = "Data\\Patches\\Packs\\FLEX\\Packs\\Core 808s.ini";
+        let err = stage_lazy_file(&row(missing, 18, "c".repeat(64)), &other, &extra).unwrap_err();
+        assert!(err.contains("not in"), "{err}");
     }
 
     /// The second wave's Data (Issue #1478): the files of the folders of tools/plugin-layout/wave2-plugins.mjs (plugin-classes.tsv's folders without a VFX DLL,

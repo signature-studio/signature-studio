@@ -1887,11 +1887,16 @@ static void dispatch_slot(unsigned s)
 }
 
 /* ---- Public hooks ---- */
+int ss_wic_serves_clsid(uint64_t rclsid)
+{
+    return guid_eq(rclsid, CLSID_WIC_FACTORY1) || guid_eq(rclsid, CLSID_WIC_FACTORY2);
+}
+
 int ss_wic_cocreate(uint64_t rclsid, uint64_t outer, uint32_t clsctx, uint64_t riid, uint64_t ppv, uint32_t *hr)
 {
     wic_obj *fac;
     (void)clsctx;
-    if (!guid_eq(rclsid, CLSID_WIC_FACTORY1) && !guid_eq(rclsid, CLSID_WIC_FACTORY2)) return 0;
+    if (!ss_wic_serves_clsid(rclsid)) return 0;
     if (outer != 0) {
         *hr = HR_CLASS_E_NOAGG;
         return 1;

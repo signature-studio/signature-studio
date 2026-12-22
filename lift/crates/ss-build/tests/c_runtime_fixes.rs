@@ -1138,6 +1138,94 @@ static void test_setclasslongptrw_style(void)
     CHECK(style == 0x0005u);
 }
 
+/* ---- GetClassInfoExW returns the class that RegisterClassExW kept (Issue #2889): the WNDCLASSEXW of 80 bytes, cbSize and hIconSm ---- */
+static uint16_t class_name_e[] = { 'S', 'S', 'E', 0 };
+static uint16_t class_name_f[] = { 'S', 'S', 'F', 0 };
+static uint16_t class_name_g[] = { 'S', 'S', 'G', 0 };
+
+static uint16_t register_class_ex(const uint16_t *name, uint64_t proc, uint64_t hicon_sm)
+{
+    uint8_t ex[SS_CLASS_WNDCLASSEXW_SIZE];
+    uint32_t cb = SS_CLASS_WNDCLASSEXW_SIZE, style = 0x0003u;
+    int32_t cb_cls = 4, cb_wnd = 8;
+    uint64_t hinst = SS_EXE_HANDLE, hicon = 0x7FDA0070u, hcursor = 0x7FCA0080u, hbr = 0x6u, menu = 0x409000u;
+    uint64_t nameptr = (uint64_t)(uintptr_t)name;
+
+    memset(ex, 0, sizeof ex);
+    memcpy(ex + 0, &cb, 4);
+    memcpy(ex + 4, &style, 4);
+    memcpy(ex + 8, &proc, 8);
+    memcpy(ex + 16, &cb_cls, 4);
+    memcpy(ex + 20, &cb_wnd, 4);
+    memcpy(ex + 24, &hinst, 8);
+    memcpy(ex + 32, &hicon, 8);
+    memcpy(ex + 40, &hcursor, 8);
+    memcpy(ex + 48, &hbr, 8);
+    memcpy(ex + 56, &menu, 8);
+    memcpy(ex + 64, &nameptr, 8);
+    memcpy(ex + 72, &hicon_sm, 8);
+    R[1] = (uint64_t)(uintptr_t)ex;
+    ss_imp_RegisterClassExW();
+    CHECK(R[0] != 0u);
+    return (uint16_t)R[0];
+}
+
+static uint64_t field_of(const uint8_t *s, unsigned off, unsigned n)
+{
+    uint64_t v = 0;
+
+    memcpy(&v, s + off, n);
+    return v;
+}
+
+static void test_getclassinfoexw(void)
+{
+    uint8_t ex[SS_CLASS_WNDCLASSEXW_SIZE], w[SS_CLASS_WNDCLASSW_SIZE];
+    uint16_t e = register_class_ex(class_name_e, 0x40A000u, 0x7FDA0090u);
+    uint16_t f = register_class(class_name_f, 0x0005u, 0x40B000u, 0, 0, 0x7FDA00A0u, 0x7FCA00B0u, 0x7u, 0x40C000u);
+
+    CHECK(e != f);
+    memset(ex, 0xEE, sizeof ex);
+    R[1] = SS_EXE_HANDLE;
+    R[2] = (uint64_t)(uintptr_t)class_name_e;
+    R[8] = (uint64_t)(uintptr_t)ex;
+    ss_imp_GetClassInfoExW();
+    CHECK(R[0] == 1);
+    CHECK(field_of(ex, 0, 4) == 80u);
+    CHECK(field_of(ex, 4, 4) == 0x0003u);
+    CHECK(field_of(ex, 8, 8) == 0x40A000u);
+    CHECK(field_of(ex, 16, 4) == 4u);
+    CHECK(field_of(ex, 20, 4) == 8u);
+    CHECK(field_of(ex, 24, 8) == SS_EXE_HANDLE);
+    CHECK(field_of(ex, 32, 8) == 0x7FDA0070u);
+    CHECK(field_of(ex, 40, 8) == 0x7FCA0080u);
+    CHECK(field_of(ex, 48, 8) == 0x6u);
+    CHECK(field_of(ex, 56, 8) == 0x409000u);
+    CHECK(field_of(ex, 64, 8) == (uint64_t)(uintptr_t)class_name_e);
+    CHECK(field_of(ex, 72, 8) == 0x7FDA0090u);
+
+    memset(w, 0xEE, sizeof w);
+    R[1] = SS_EXE_HANDLE;
+    R[2] = (uint64_t)(uintptr_t)class_name_e;
+    R[8] = (uint64_t)(uintptr_t)w;
+    ss_imp_GetClassInfoW();
+    CHECK(R[0] == 1 && field_of(w, 0, 4) == 0x0003u && field_of(w, 8, 8) == 0x40A000u);
+
+    memset(ex, 0xEE, sizeof ex);
+    R[1] = SS_EXE_HANDLE;
+    R[2] = (uint64_t)(uintptr_t)class_name_f;
+    R[8] = (uint64_t)(uintptr_t)ex;
+    ss_imp_GetClassInfoExW();
+    CHECK(R[0] == 1 && field_of(ex, 0, 4) == 80u && field_of(ex, 4, 4) == 0x0005u && field_of(ex, 72, 8) == 0u);
+
+    memset(ex, 0xEE, sizeof ex);
+    R[1] = SS_EXE_HANDLE;
+    R[2] = (uint64_t)(uintptr_t)class_name_g;
+    R[8] = (uint64_t)(uintptr_t)ex;
+    ss_imp_GetClassInfoExW();
+    CHECK(R[0] == 0 && field_of(ex, 0, 8) == UINT64_C(0xEEEEEEEEEEEEEEEE));
+}
+
 int main(int argc, char **argv)
 {
     const char *suite = argc > 1 ? argv[1] : "all";
@@ -1153,6 +1241,7 @@ int main(int argc, char **argv)
     if (strcmp(suite, "class") == 0 || strcmp(suite, "all") == 0) {
         test_getclasslongptrw();
         test_setclasslongptrw_style();
+        test_getclassinfoexw();
     }
     return 0;
 }
@@ -1684,9 +1773,11 @@ int main(void)
 "#;
 
 fn run_c_runtime_suite(suite: &str) {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
     let pid = std::process::id();
-    let base = env::temp_dir().join(format!("ss_c_runtime_fixes_{pid}_{suite}"));
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base = env::temp_dir().join(format!("ss_c_runtime_fixes_{pid}_{suite}_{seq}"));
     let c_path = base.with_extension("c");
     let bin_path = base.with_extension("bin");
     let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
@@ -1763,6 +1854,11 @@ fn getclasslongptrw_reads_the_registered_wndclassw() {
 
 #[test]
 fn setclasslongptrw_gcl_style_replaces_the_class_style() {
+    run_c_runtime_suite("class");
+}
+
+#[test]
+fn getclassinfoexw_answers_the_class_registered_by_registerclassexw() {
     run_c_runtime_suite("class");
 }
 
@@ -7346,8 +7442,10 @@ static void scenario_boot_overlay(int audio_playing)
     CHECK(overlay_step == 1);
     ss_progress_slice(); /* First below-normal turn. */
     CHECK(overlay_step == 3);
+    CHECK(boot_sched_lowprio_turns == 1 && boot_sched_lowprio_gate_closed == 0);
     ss_progress_slice(); /* A ready overlay does not take another turn immediately. */
     CHECK(overlay_step == 3);
+    CHECK(boot_sched_lowprio_turns == 1 && boot_sched_lowprio_gate_closed == 1);
     CHECK(g_audio_waits == 0); /* With runnable work, audio does not wait for a deadline. */
     ss_thread_sleep("main blocked", 1); /* With no ready main, let the overlay run. */
     CHECK(overlay_step == 4 && ss_thread_is_done((unsigned)i));
@@ -7374,6 +7472,7 @@ static void scenario_boot_overlay_no_clock(void)
     ss_progress_slice();
     CHECK(overlay_step == 3);
     CHECK(g_audio_waits == 0);
+    CHECK(boot_sched_lowprio_turns == 0 && boot_sched_lowprio_gate_closed == 0); /* Without a wall clock neither counter moves. */
     ss_thread_sleep("main blocked", 1); /* With no ready main, let the overlay run to its end. */
     CHECK(overlay_step == 4 && ss_thread_is_done((unsigned)i));
 }
@@ -12111,6 +12210,7 @@ fn plugin_exit_request_aborts_the_run_and_a_stop_of_a_plugin_is_still_isolated()
 /// app bar, tray and winspool walls). The guest memory is host memory here; a PE image is built in a buffer (NT headers at 0x80, one section .rsrc at 0x2000 with its
 /// bytes at file offset 0x300), and the stack arguments (fifth and later) are read from a fake stack (R[4]).
 const C_WRP1_DIRECT_HARNESS: &str = r#"
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12135,9 +12235,15 @@ static uint32_t g_last_error;
 static uint64_t g_stack[16];
 static uint64_t g_cb_proc, g_cb_calls, g_cb_ret, g_cb_param;
 static uint8_t g_arena[0x1000];
+static jmp_buf stop_jmp;
+static int stop_armed, stops;
 
 void ss_stop(const char *api, const char *why)
 {
+    if (stop_armed) {
+        stops++;
+        longjmp(stop_jmp, 1);
+    }
     fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
     abort();
 }
@@ -12205,6 +12311,34 @@ static void test_handlers_and_printing(void)
     }
     ss_imp_AddVectoredExceptionHandler();
     CHECK(R[0] == 0u && g_last_error == 8u);
+
+    /* RemoveVectoredExceptionHandler: an issued handle clears its slot (nonzero); the same handle again fails (87); the cleared slot is taken again by the next add */
+    R[1] = handle1;
+    ss_imp_RemoveVectoredExceptionHandler();
+    CHECK(R[0] == 1u);
+    R[1] = handle1;
+    ss_imp_RemoveVectoredExceptionHandler();
+    CHECK(R[0] == 0u && g_last_error == 87u);
+    R[1] = 1u;
+    R[2] = 0x401000u;
+    ss_imp_AddVectoredExceptionHandler();
+    CHECK(R[0] == handle1);
+    ss_imp_AddVectoredExceptionHandler();
+    CHECK(R[0] == 0u && g_last_error == 8u);
+
+    /* a value that no call issued (not on the handle grid, 0, or past the last slot made) stops by name */
+    stop_armed = 1;
+    stops = 0;
+    R[1] = handle1 + 8u;
+    if (setjmp(stop_jmp) == 0) ss_imp_RemoveVectoredExceptionHandler();
+    CHECK(stops == 1);
+    R[1] = 0u;
+    if (setjmp(stop_jmp) == 0) ss_imp_RemoveVectoredExceptionHandler();
+    CHECK(stops == 2);
+    R[1] = handle1 + 16u * 64u;
+    if (setjmp(stop_jmp) == 0) ss_imp_RemoveVectoredExceptionHandler();
+    CHECK(stops == 3);
+    stop_armed = 0;
 
     ss_imp_StartDocW();
     CHECK((int32_t)(uint32_t)R[0] == -1 && g_last_error == 50u);
@@ -13795,6 +13929,88 @@ static void suite_finish(void)
     CHECK(R[0] == 0u);
 }
 
+/* DragQueryFileA on the same list: the count, the length of a name (lpszFile NULL), a copy with its NUL, a copy cut at cch - 1, an index past the count, and 0 after DragFinish. */
+static void suite_ansi(void)
+{
+    uint64_t hdrop;
+    char buf[16];
+
+    (void)create_window_accepting(100, 50);
+    CHECK(ss_drop_files_post(150, 60, names, NAMES_UNITS) == 1);
+    hdrop = g_post_wp;
+
+    R[1] = hdrop;
+    R[2] = 0xFFFFFFFFu;
+    ss_imp_DragQueryFileA();
+    CHECK(R[0] == 2u);
+    R[1] = hdrop;
+    R[2] = 0u;
+    R[8] = 0u;
+    R[9] = 0u;
+    ss_imp_DragQueryFileA();
+    CHECK(R[0] == 5u);
+    R[1] = hdrop;
+    R[2] = 0u;
+    R[8] = (uint64_t)(uintptr_t)buf;
+    R[9] = 16u;
+    ss_imp_DragQueryFileA();
+    CHECK(R[0] == 5u && strcmp(buf, "a.wav") == 0);
+    R[1] = hdrop;
+    R[2] = 1u;
+    R[8] = (uint64_t)(uintptr_t)buf;
+    R[9] = 4u;
+    ss_imp_DragQueryFileA();
+    CHECK(R[0] == 3u && strcmp(buf, "xy.") == 0);
+    R[1] = hdrop;
+    R[2] = 1u;
+    R[8] = (uint64_t)(uintptr_t)buf;
+    R[9] = 0u;
+    ss_imp_DragQueryFileA();
+    CHECK(R[0] == 0u);
+    R[1] = hdrop;
+    R[2] = 2u;
+    R[8] = (uint64_t)(uintptr_t)buf;
+    R[9] = 16u;
+    ss_imp_DragQueryFileA();
+    CHECK(R[0] == 0u);
+
+    R[1] = hdrop;
+    ss_imp_DragFinish();
+    R[1] = hdrop;
+    R[2] = 0xFFFFFFFFu;
+    ss_imp_DragQueryFileA();
+    CHECK(R[0] == 0u);
+}
+
+/* A name with a unit above ASCII has no code page conversion here: the count of the list and the W copy of it are answered, and the A copy stops by name. */
+static void suite_ansi_stop(void)
+{
+    static const uint16_t latin[] = { 0x00E9, 'x', 0, 0 };
+    uint16_t wbuf[8];
+    char buf[8];
+    uint64_t hdrop;
+
+    (void)create_window_accepting(100, 50);
+    CHECK(ss_drop_files_post(150, 60, latin, 4) == 1);
+    hdrop = g_post_wp;
+
+    R[1] = hdrop;
+    R[2] = 0xFFFFFFFFu;
+    ss_imp_DragQueryFileA();
+    CHECK(R[0] == 1u);
+    R[1] = hdrop;
+    R[2] = 0u;
+    R[8] = (uint64_t)(uintptr_t)wbuf;
+    R[9] = 8u;
+    ss_imp_DragQueryFileW();
+    CHECK(R[0] == 2u && wbuf[0] == 0x00E9u && wbuf[1] == 'x' && wbuf[2] == 0u);
+    R[1] = hdrop;
+    R[2] = 0u;
+    R[8] = (uint64_t)(uintptr_t)buf;
+    R[9] = 8u;
+    ss_imp_DragQueryFileA();
+}
+
 int main(int argc, char **argv)
 {
     const char *suite = argc > 1 ? argv[1] : "";
@@ -13803,6 +14019,8 @@ int main(int argc, char **argv)
     if (strcmp(suite, "accept") == 0) suite_accept();
     else if (strcmp(suite, "refuse") == 0) suite_refuse();
     else if (strcmp(suite, "finish") == 0) suite_finish();
+    else if (strcmp(suite, "ansi") == 0) suite_ansi();
+    else if (strcmp(suite, "ansi_stop") == 0) suite_ansi_stop();
     else {
         fprintf(stderr, "unknown suite `%s`\n", suite);
         return 2;
@@ -13837,6 +14055,33 @@ fn drop_files_post_refuses_a_window_without_acceptfiles_and_keeps_nothing() {
 #[test]
 fn dragfinish_after_a_dropped_file_list_ends_the_handle_and_frees_its_block() {
     run_dropfiles_suite("finish");
+}
+
+#[test]
+fn drag_query_file_a_answers_the_ascii_names_of_a_dropped_list() {
+    run_dropfiles_suite("ansi");
+}
+
+#[test]
+fn drag_query_file_a_stops_by_name_on_a_name_above_ascii() {
+    let run = run_linked_c_harness_output(
+        "dropfiles_ansi_stop",
+        C_DROPFILES_HARNESS,
+        &["ss_crash1_drag.c", "ss_win.c", "ss_class.c", "ss_glob.c"],
+        "-O2",
+        &["-Wno-sign-compare"],
+        &[],
+        &["ansi_stop"],
+    );
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        !run.status.success(),
+        "DragQueryFileA of a name above ASCII must stop:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("UNEXPECTED ss_stop(DragQueryFileA): a file name with a unit above ASCII"),
+        "{stderr}"
+    );
 }
 
 /* ss_dsound.c is included whole, so the release and the routing rule are reached as the guest reaches them; the browser side (the output list, the route, the notice) is scripted here. */
@@ -15005,4 +15250,315 @@ fn guest_trap_stop_names_the_va_and_class_then_aborts() {
             );
         }
     }
+}
+
+/// Issue #2889 (IMP-01): the answers of runtime/ss_wall_flex.c, the non-OpenGL names of the FLEX DLLs. Each function is called with its registers
+/// and stack set as the guest sets them; the walls that it delegates to are mocks that record the call (and the registers they were called with).
+const C_FLEX_WALL_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ss_wall_flex.c"
+
+#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK(%s) failed at line %d\n", #cond, __LINE__); exit(1); } } while (0)
+
+uint64_t R[16];
+static uint32_t last_error;
+static int calls[10];
+static uint64_t seen_r2, seen_value;
+static jmp_buf stop_jmp;
+static int stops;
+
+void ss_set_last_error(uint32_t code) { last_error = code; }
+void ss_stop(const char *api, const char *why) { (void)api; (void)why; stops++; longjmp(stop_jmp, 1); }
+void ss_imp_GetFileAttributesW(void) { calls[0]++; R[0] = 0x20; }
+void ss_imp_lstrcatW(void) { calls[1]++; R[0] = R[1]; }
+void ss_imp_WaitForSingleObject(void) { calls[2]++; R[0] = 0; }
+void ss_imp_GetWindowLongPtrW(void) { calls[3]++; seen_r2 = R[2]; R[0] = UINT64_C(0x100000005); }
+void ss_imp_SetWindowLongPtrW(void) { calls[4]++; seen_value = R[8]; R[0] = UINT64_C(0x80000000); }
+void ss_imp_PostMessageW(void) { calls[5]++; R[0] = 1; }
+void ss_imp_PeekMessageW(void) { calls[6]++; R[0] = 1; }
+void ss_imp_SetWindowsHookExW(void) { calls[7]++; R[0] = 0x55; }
+void ss_imp_LoadCursorW(void) { calls[8]++; R[0] = 0x66; }
+void ss_imp_SystemParametersInfoW(void) { calls[9]++; R[0] = 1; }
+
+static uint64_t frame[8];
+
+static void call_with(void (*f)(void), uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
+{
+    R[1] = a1; R[2] = a2; R[8] = a3; R[9] = a4;
+    R[4] = (uint64_t)(uintptr_t)frame;
+    last_error = 0;
+    f();
+}
+
+int main(void)
+{
+    uint64_t rect_src[4] = { 0 }, rect_dst[4] = { 0 };
+    uint32_t *r32 = (uint32_t *)rect_src;
+    uint16_t wide[64];
+    uint16_t units[8];
+    static const uint16_t fmt[] = { '%','5','d','|','%','-','4','s','|','%','0','2','X','|','%','c','|','%','0','3','X','%','%',0 };
+    static const uint16_t ab[] = { 'a', 'b', 0 };
+    static const uint16_t want[] = { ' ',' ',' ','-','7','|','a','b',' ',' ','|','2','F','|','Z','|','0','0','A','%',0 };
+    unsigned i;
+
+    /* constant answers */
+    call_with(ss_imp_Direct3DCreate9, 0, 0, 0, 0); CHECK(R[0] == 0);
+    call_with(ss_imp_StackWalk64, 0, 0, 0, 0); CHECK(R[0] == 0 && last_error == 120);
+    call_with(ss_imp_SymInitialize, 0, 0, 0, 0); CHECK(R[0] == 0 && last_error == 120);
+    call_with(ss_imp_SymGetModuleBase64, 0, 0, 0, 0); CHECK(R[0] == 0 && last_error == 120);
+    call_with(ss_imp_CloseEnhMetaFile, 0, 0, 0, 0); CHECK(R[0] == 0 && last_error == 6);
+    call_with(ss_imp_CreateEnhMetaFileW, 0, 0, 0, 0); CHECK(R[0] == 0 && last_error == 120);
+    call_with(ss_imp_Beep, 800, 100, 0, 0); CHECK(R[0] == 1 && last_error == 0);
+    call_with(ss_imp_SetThreadAffinityMask, 0, 1, 0, 0); CHECK(R[0] == 0 && last_error == 120);
+    call_with(ss_imp_IsAccelerator, 0, 0, 0, 0); CHECK(R[0] == 0);
+    call_with(ss_imp_OleDraw, 0, 0, 0, 0); CHECK(R[0] == 0x80004001u);
+    call_with(ss_imp_SHGetFolderPathA, 0, 0, 0, 0); CHECK(R[0] == 0x80004005u);
+    call_with(ss_imp_SHFileOperationW, 0, 0, 0, 0); CHECK(R[0] == 120);
+    call_with(ss_imp_RegQueryValueExA, 0, 0, 0, 0); CHECK(R[0] == 120);
+    call_with(ss_imp_DialogBoxIndirectParamA, 0, 0, 0, 0); CHECK(R[0] == UINT64_MAX && last_error == 120);
+    call_with(ss_imp_EndDialog, 0, 0, 0, 0); CHECK(R[0] == 0 && last_error == 1400);
+    call_with(ss_imp_IsProcessDPIAware, 0, 0, 0, 0); CHECK(R[0] == 0);
+    call_with(ss_imp_CloseGestureInfoHandle, 0, 0, 0, 0); CHECK(R[0] == 0 && last_error == 6);
+    call_with(ss_imp_EvaluateProximityToRect, 0, 0, 0, 0); CHECK(R[0] == 0x80004001u);
+    call_with(ss_imp_BeginBufferedPaint, 0, 0, 0, 0); CHECK(R[0] == 0 && last_error == 120);
+    call_with(ss_imp_BufferedPaintUnInit, 0, 0, 0, 0); CHECK(R[0] == 0);
+    call_with(ss_imp_BufferedPaintSetAlpha, 0, 0, 0, 0); CHECK(R[0] == 0x80070057u);
+    call_with(ss_imp_EndBufferedPaint, 0, 0, 0, 0); CHECK(R[0] == 0x80070057u);
+    call_with(ss_imp_VerQueryValueA, 0, 0, 0, 0); CHECK(R[0] == 0 && last_error == 120);
+    call_with(ss_imp_timeSetEvent, 1, 1, 0, 0); CHECK(R[0] == 0);
+    call_with(ss_imp_timeKillEvent, 1, 0, 0, 0); CHECK(R[0] == 11);
+    call_with(ss_imp_WTSUnRegisterSessionNotification, 0, 0, 0, 0); CHECK(R[0] == 0 && last_error == 120);
+
+    /* CopyRect: four 32-bit fields; a NULL pointer fails */
+    r32[0] = 1; r32[1] = 2; r32[2] = 30; r32[3] = 40;
+    call_with(ss_imp_CopyRect, (uint64_t)(uintptr_t)rect_dst, (uint64_t)(uintptr_t)rect_src, 0, 0);
+    CHECK(R[0] == 1 && memcmp(rect_dst, rect_src, 16) == 0);
+    call_with(ss_imp_CopyRect, 0, (uint64_t)(uintptr_t)rect_src, 0, 0); CHECK(R[0] == 0);
+
+    /* delegated: the A and the 32-bit forms call the W wall with the arguments of the 32-bit form */
+    call_with(ss_imp_GetWindowLongW, 0x1234, 0xFFFFFFFCu, 0, 0);
+    CHECK(calls[3] == 1 && seen_r2 == (uint64_t)(int64_t)-4 && R[0] == 5);
+    call_with(ss_imp_SetWindowLongA, 0x1234, 0xFFFFFFFCu, 0xFFFFFFFFu, 0);
+    CHECK(calls[4] == 1 && seen_value == (uint64_t)(int64_t)-1 && R[0] == (uint64_t)(int64_t)(int32_t)0x80000000u);
+    call_with(ss_imp_GetWindowLongPtrA, 0x1234, 0xFFFFFFF0u, 0, 0); CHECK(calls[3] == 2 && R[0] == UINT64_C(0x100000005));
+    call_with(ss_imp_PostMessageA, 0, 0x0100, 0, 0); CHECK(calls[5] == 1 && R[0] == 1);
+    call_with(ss_imp_PostMessageA, 0, 0x000C, 0, 0); CHECK(calls[5] == 1 && R[0] == 0 && last_error == 120);
+    ((uint32_t *)frame)[2] = 0x0100u;
+    call_with(ss_imp_PeekMessageA, (uint64_t)(uintptr_t)frame, 0, 0, 0); CHECK(calls[6] == 1 && R[0] == 1 && stops == 0);
+    ((uint32_t *)frame)[2] = 0x0180u;
+    stops = 0;
+    if (setjmp(stop_jmp) == 0) call_with(ss_imp_PeekMessageA, (uint64_t)(uintptr_t)frame, 0, 0, 0);
+    CHECK(stops == 1 && calls[6] == 2);
+    call_with(ss_imp_SystemParametersInfoA, 0x68, 0, (uint64_t)(uintptr_t)units, 0);
+    CHECK(calls[9] == 1 && R[0] == 1);
+    call_with(ss_imp_SystemParametersInfoA, 0x1F, 0x5C, 0, 0); CHECK(calls[9] == 1 && R[0] == 0 && last_error == 120);
+    call_with(ss_imp_SystemParametersInfoA, 0x29, 0x1F8, 0, 0); CHECK(calls[9] == 1 && R[0] == 0 && last_error == 120);
+    call_with(ss_imp_SetWindowsHookExA, 0, 0, 0, 0); CHECK(calls[7] == 1 && R[0] == 0x55);
+    call_with(ss_imp_LoadCursorA, 0, 0x7F00, 0, 0); CHECK(calls[8] == 1 && R[0] == 0x66);
+    call_with(ss_imp_LoadCursorA, 0, (uint64_t)(uintptr_t)ab, 0, 0); CHECK(calls[8] == 1 && R[0] == 0 && last_error == 120);
+    call_with(ss_imp_StrCatW, (uint64_t)(uintptr_t)ab, 0, 0, 0); CHECK(calls[1] == 1);
+    call_with(ss_imp_PathFileExistsW, 0, 0, 0, 0); CHECK(calls[0] == 1 && R[0] == 1);
+    calls[0] = 0;
+    call_with(ss_imp_PathFileExistsW, 0, 0, 0, 0); CHECK(R[0] == 1);
+
+    /* StrCpyW copies psz2 with its terminator */
+    memset(units, 0xEE, sizeof units);
+    call_with(ss_imp_StrCpyW, (uint64_t)(uintptr_t)units, (uint64_t)(uintptr_t)ab, 0, 0);
+    CHECK(R[0] == (uint64_t)(uintptr_t)units && units[0] == 'a' && units[1] == 'b' && units[2] == 0);
+
+    /* wsprintfW: %5d, %-4s, %02X, %c and %03X from r8, r9 and the stack; %% */
+    memset(wide, 0, sizeof wide);
+    frame[5] = 0x2F;
+    frame[6] = 'Z';
+    frame[7] = 0xA;
+    call_with(ss_imp_wsprintfW, (uint64_t)(uintptr_t)wide, (uint64_t)(uintptr_t)fmt, (uint64_t)(int64_t)-7, (uint64_t)(uintptr_t)ab);
+    CHECK(R[0] == 20 && wide[20] == 0);
+    for (i = 0; i < 21; i++) CHECK(wide[i] == want[i]);
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn flex_non_opengl_imports_answer_their_win32_values() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let runtime = root.join("lift/runtime");
+    let base = root.join(format!(".tmp-flex-wall-{}", std::process::id()));
+    let c = base.with_extension("c");
+    let bin = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c.clone(), bin.clone()]);
+    fs::write(&c, C_FLEX_WALL_HARNESS).expect("write FLEX wall test harness");
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg("-I")
+        .arg(&runtime)
+        .arg(&c)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("compile FLEX wall test harness");
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let run = Command::new(&bin).output().expect("run FLEX wall test harness");
+    assert!(
+        run.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+/// Issue #2889 (IMP-01): ole32!CoGetClassObject against ole32!CoCreateInstance on the same CLSIDs. The class factory is not modelled, so a CLSID that CoCreateInstance serves (the WIC factory)
+/// or that the virtual registry holds stops by name; a NULL rclsid or ppv stops; any other CLSID is REGDB_E_CLASSNOTREG with *ppv = NULL. ss_ole.c and ss_wic.c are compiled for real.
+const C_COGETCLASS_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ss_runtime.h"
+#include "ss_env.h"
+
+#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK(%s) failed at line %d\n", #cond, __LINE__); exit(1); } } while (0)
+
+void ss_imp_CoGetClassObject(void);
+void ss_imp_CoCreateInstance(void);
+
+uint64_t R[16];
+static jmp_buf stop_jmp;
+static int stops;
+static int reg_found;
+static uint64_t frame[8];
+
+void ss_stop(const char *api, const char *why) { (void)api; (void)why; stops++; longjmp(stop_jmp, 1); }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+void ss_set_last_error(uint32_t code) { (void)code; }
+
+/* the virtual registry: every key is absent, or every key is present (reg_has_key reads the status only) */
+void ss_imp_RegOpenKeyExW(void) { R[0] = reg_found ? 0 : SS_W32_ERR_FILE_NOT_FOUND; }
+void ss_imp_RegCloseKey(void) { R[0] = 0; }
+
+uint16_t *ss_w_from_ascii(const char *s)
+{
+    size_t n = strlen(s), i;
+    uint16_t *w = calloc(n + 1, sizeof *w);
+
+    for (i = 0; i < n; i++) w[i] = (uint16_t)(unsigned char)s[i];
+    return w;
+}
+size_t ss_w_len(const uint16_t *s) { size_t n = 0; while (s[n]) n++; return n; }
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len) { (void)guest; (void)maxlen; (void)len; ss_stop(api, "not used by this harness"); return NULL; }
+void ss_w_write(uint64_t dst, const uint16_t *src, size_t units) { (void)dst; (void)src; (void)units; ss_stop("ss_w_write", "not used by this harness"); }
+int ss_win_get(uint64_t hwnd, void *v) { (void)hwnd; (void)v; ss_stop("ss_win_get", "not used by this harness"); return 0; }
+void ss_imp_DeleteObject(void) { ss_stop("DeleteObject", "not used by this harness"); }
+void ss_imp_GlobalFree(void) { ss_stop("GlobalFree", "not used by this harness"); }
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) { (void)va; (void)rcx; (void)rdx; (void)r8; (void)r9; ss_stop("ss_call_guest", "not used by this harness"); return 0; }
+uint64_t ss_call_guest_args(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9, const uint64_t *extra, unsigned n_extra)
+{ (void)va; (void)rcx; (void)rdx; (void)r8; (void)r9; (void)extra; (void)n_extra; ss_stop("ss_call_guest_args", "not used by this harness"); return 0; }
+int ss_gdi_blit_bgra(uint64_t hdc, int32_t dx, int32_t dy, int32_t dw, int32_t dh, const uint8_t *bgra, uint32_t img_w, uint32_t img_h, int32_t sx, int32_t sy, int32_t sw, int32_t sh)
+{ (void)hdc; (void)dx; (void)dy; (void)dw; (void)dh; (void)bgra; (void)img_w; (void)img_h; (void)sx; (void)sy; (void)sw; (void)sh; ss_stop("ss_gdi_blit_bgra", "not used by this harness"); return 0; }
+int ss_vfs_file_info(const char *api, uint64_t h, const uint8_t **data, uint64_t *size, unsigned *can_read, unsigned *can_write)
+{ (void)h; (void)data; (void)size; (void)can_read; (void)can_write; ss_stop(api, "not used by this harness"); return 0; }
+int ss_vfs_file_read_at(const char *api, uint64_t h, uint64_t off, void *dst, size_t len)
+{ (void)h; (void)off; (void)dst; (void)len; ss_stop(api, "not used by this harness"); return 0; }
+void *ss_xmm_native_ptr(void) { ss_stop("ss_xmm_native_ptr", "not used by this harness"); return NULL; }
+
+/* CLSID_WICImagingFactory1 {cacaf262-9370-4615-a13b-9f5539da4c0a}, CLSID_WICImagingFactory2 {317d06e8-5f24-433d-bdf7-79ce68d8abc2}, IID_IUnknown, and a CLSID that nothing serves */
+static const uint8_t wic1[16] = { 0x62, 0xF2, 0xCA, 0xCA, 0x70, 0x93, 0x15, 0x46, 0xA1, 0x3B, 0x9F, 0x55, 0x39, 0xDA, 0x4C, 0x0A };
+static const uint8_t wic2[16] = { 0xE8, 0x06, 0x7D, 0x31, 0x24, 0x5F, 0x3D, 0x43, 0xBD, 0xF7, 0x79, 0xCE, 0x68, 0xD8, 0xAB, 0xC2 };
+static const uint8_t iunknown[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46 };
+static const uint8_t other[16] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10 };
+static uint64_t out_ptr;
+
+/* the 5th argument of both functions is at [rsp + 0x28] (frame[5]) */
+static void call_with(void (*f)(void), uint64_t rclsid, uint64_t ctx, uint64_t riid, uint64_t ppv)
+{
+    R[1] = rclsid; R[2] = 0; R[8] = ctx; R[9] = riid;
+    R[4] = (uint64_t)(uintptr_t)frame;
+    frame[5] = ppv;
+    f();
+}
+
+static void get_class_object_stops(uint64_t rclsid, uint64_t ppv)
+{
+    stops = 0;
+    if (setjmp(stop_jmp) == 0) call_with(ss_imp_CoGetClassObject, rclsid, 1, (uint64_t)(uintptr_t)iunknown, ppv);
+    CHECK(stops == 1);
+}
+
+int main(void)
+{
+    uint64_t obj = 0;
+
+    out_ptr = 0x1234;
+    reg_found = 0;
+    call_with(ss_imp_CoGetClassObject, (uint64_t)(uintptr_t)other, 1, (uint64_t)(uintptr_t)iunknown, (uint64_t)(uintptr_t)&out_ptr);
+    CHECK(R[0] == 0x80040154u && out_ptr == 0 && stops == 0);
+
+    get_class_object_stops((uint64_t)(uintptr_t)wic1, (uint64_t)(uintptr_t)&out_ptr);
+    get_class_object_stops((uint64_t)(uintptr_t)wic2, (uint64_t)(uintptr_t)&out_ptr);
+
+    call_with(ss_imp_CoCreateInstance, (uint64_t)(uintptr_t)wic1, 1, (uint64_t)(uintptr_t)iunknown, (uint64_t)(uintptr_t)&obj);
+    CHECK(R[0] == 0 && obj != 0);
+
+    reg_found = 1;
+    get_class_object_stops((uint64_t)(uintptr_t)other, (uint64_t)(uintptr_t)&out_ptr);
+    reg_found = 0;
+
+    get_class_object_stops(0, (uint64_t)(uintptr_t)&out_ptr);
+    get_class_object_stops((uint64_t)(uintptr_t)other, 0);
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn cogetclassobject_stops_for_the_classes_cocreateinstance_serves_and_answers_the_rest() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let runtime = root.join("lift/runtime");
+    let base = root.join(format!(".tmp-cogetclass-{}", std::process::id()));
+    let c = base.with_extension("c");
+    let bin = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c.clone(), bin.clone()]);
+    fs::write(&c, C_COGETCLASS_HARNESS).expect("write CoGetClassObject test harness");
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg("-I")
+        .arg(&runtime)
+        .arg(&c)
+        .arg(runtime.join("ss_ole.c"))
+        .arg(runtime.join("ss_wic.c"))
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("compile CoGetClassObject test harness");
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let run = Command::new(&bin).output().expect("run CoGetClassObject test harness");
+    assert!(
+        run.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
 }

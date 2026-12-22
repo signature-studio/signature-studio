@@ -1477,6 +1477,17 @@ SAVE_STOP(GetProperties)
 SAVE_STOP(ApplyProperties)
 
 /* ---- CoCreateInstance ---- */
+int ss_filedlg_serves_clsid(uint64_t rclsid)
+{
+    guid_t c;
+
+    if (rclsid == 0) return 0;
+    guid_read(rclsid, &c);
+    if (!rows_present()) return 0;
+    if (guid_eq(&c, &CLSID_FileSaveDialog)) return save_rows_present();   /* a build with decision 0178's rows only: the Save class stays unregistered as before */
+    return guid_eq(&c, &CLSID_FileOpenDialog);
+}
+
 int ss_filedlg_cocreate(uint64_t rclsid, uint64_t punkouter, uint32_t clsctx, uint64_t riid, uint64_t ppv, uint32_t *hr)
 {
     static const char api[] = "CoCreateInstance";
@@ -1492,9 +1503,7 @@ int ss_filedlg_cocreate(uint64_t rclsid, uint64_t punkouter, uint32_t clsctx, ui
     guid_text(&c, ct);
     guid_text(&i, it);
     is_save = guid_eq(&c, &CLSID_FileSaveDialog);
-    if (!is_save && !guid_eq(&c, &CLSID_FileOpenDialog)) return 0;
-    if (!rows_present()) return 0;
-    if (is_save && !save_rows_present()) return 0;   /* a build with decision 0178's rows only: the Save class stays unregistered as before */
+    if (!ss_filedlg_serves_clsid(rclsid)) return 0;
     if (punkouter != 0) { *hr = HR_CLASS_E_NOAGGREGATION; return 1; }
     if (!iid_is_save(&i, K_DIALOG, is_save)) ss_stop(api, is_save ? "CLSID_FileSaveDialog asked for an interface other than IUnknown / IModalWindow / IFileDialog / IFileSaveDialog: not modelled" : "CLSID_FileOpenDialog asked for an interface other than IUnknown / IModalWindow / IFileDialog / IFileOpenDialog: not modelled");
     d = obj_new(api, K_DIALOG);

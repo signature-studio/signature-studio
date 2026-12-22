@@ -1,6 +1,6 @@
 /* The virtual window class table (docs/decisions/0070-virtual-window-classes.md, PROVISIONAL; the pages read and the guest's call
  * sites are in docs/investigations/getclassinfo-caller.md). Single guest thread. A class is {name, owner hInstance, the 72 bytes
- * of the WNDCLASSW, atom}; nothing is ever removed (UnregisterClassW is not answered). A case the Microsoft pages leave open and
+ * of the WNDCLASSW, hIconSm, atom}; nothing is ever removed (UnregisterClassW is not answered). A case the Microsoft pages leave open and
  * every argument the guest does not use stops the run through ss_stop (ss_env.h). Nothing here reads the host: no real class,
  * no real window, no module; lpfnWndProc is kept as an address and is never called. The last error is never touched. */
 #define _GNU_SOURCE
@@ -26,6 +26,7 @@ typedef struct {
     uint16_t atom;
     uint64_t hinst;
     uint8_t wc[SS_CLASS_WNDCLASSW_SIZE];
+    uint64_t hiconsm;           /* hIconSm of RegisterClassExW (0 for RegisterClassW); GetClassInfoExW gives it back */
     int removed;                /* decision 0123: UnregisterClassW (the entry stays so that an atom is never reused) */
 } cls;
 
@@ -122,29 +123,16 @@ static int is_own_static_name(const uint16_t *name, uint16_t nlen)
     return !is_system_class_name(name, nlen);
 }
 
-/* user32!RegisterClassW: ATOM f(const WNDCLASSW *lpWndClass rcx). Learn: the return value is the class atom, 0 on failure
- * (GetLastError, no value given). Answered: lpfnWndProc non-NULL, hInstance the lifted DLL (SS_EXE_HANDLE), no CS_GLOBALCLASS,
- * cbClsExtra and cbWndExtra in 0..40, a string name that is not registered by that hInstance yet. The n-th class gets the atom
- * 0xC000 + n (provisional). Everything else stops. */
-void ss_imp_RegisterClassW(void)
+/* The registration that RegisterClassW and RegisterClassExW both make. wc is the 72-byte WNDCLASSW of the call (the RegisterClassExW form is
+ * converted to it by its caller), hiconsm its hIconSm. Returns the atom; the caller sets the return value. */
+static uint16_t register_class(const char *api, const uint8_t *wc, uint64_t hiconsm)
 {
-    static const char api[] = "RegisterClassW";
-    uint64_t p = R[1];
-    uint8_t wc[SS_CLASS_WNDCLASSW_SIZE];
     uint16_t name[SS_CLASS_NAME_MAX_UNITS], nlen;
     uint32_t style;
     int32_t cb_cls, cb_wnd;
     uint64_t proc, hinst, nameptr;
-    unsigned i;
     cls *c;
 
-    ss_class_check_thread(api);
-    if (p == 0) ss_stop(api, "lpWndClass is NULL: not answered");
-    for (i = 0; i < SS_CLASS_WNDCLASSW_SIZE; i += 8) {
-        uint64_t v = ss_ld(p + i, 8);
-
-        memcpy(wc + i, &v, 8);
-    }
     memcpy(&style, wc + 0, 4);
     memcpy(&proc, wc + 8, 8);
     memcpy(&cb_cls, wc + 16, 4);
@@ -173,24 +161,69 @@ void ss_imp_RegisterClassW(void)
     memcpy(c->name, name, (size_t)nlen * 2u);
     c->nlen = nlen;
     c->hinst = hinst;
-    memcpy(c->wc, wc, sizeof wc);
+    memcpy(c->wc, wc, SS_CLASS_WNDCLASSW_SIZE);
+    c->hiconsm = hiconsm;
     c->atom = (uint16_t)(SS_CLASS_ATOM_FIRST + tab_n);
     tab_n++;
-    R[0] = c->atom;
+    return c->atom;
 }
 
-/* user32!GetClassInfoW: BOOL f(HINSTANCE hInstance rcx, LPCWSTR lpClassName rdx, LPWNDCLASSW lpWndClass r8). Learn: nonzero if a
- * matching class is found and its data copied; 0 on failure (GetLastError, no value given); hInstance NULL asks for the system
- * classes. Answered: hInstance the lifted DLL (SS_EXE_HANDLE) and a string name. A class registered by RegisterClassW (this
- * file) with that name and hInstance: the 72 bytes as registered are copied, 1 is returned. A name that is not registered but
- * is one the guest registers itself at a static site: 0, the buffer untouched. Any other name stops. hInstance NULL or any other
- * value stops. */
-void ss_imp_GetClassInfoW(void)
+/* user32!RegisterClassW: ATOM f(const WNDCLASSW *lpWndClass rcx). Learn: the return value is the class atom, 0 on failure
+ * (GetLastError, no value given). Answered: lpfnWndProc non-NULL, hInstance the lifted DLL (SS_EXE_HANDLE), no CS_GLOBALCLASS,
+ * cbClsExtra and cbWndExtra in 0..40, a string name that is not registered by that hInstance yet. The n-th class gets the atom
+ * 0xC000 + n (provisional). Everything else stops. */
+void ss_imp_RegisterClassW(void)
 {
-    static const char api[] = "GetClassInfoW";
-    uint64_t hinst = R[1], np = R[2], out = R[8];
-    uint16_t name[SS_CLASS_NAME_MAX_UNITS], nlen;
+    static const char api[] = "RegisterClassW";
+    uint64_t p = R[1];
+    uint8_t wc[SS_CLASS_WNDCLASSW_SIZE];
     unsigned i;
+
+    ss_class_check_thread(api);
+    if (p == 0) ss_stop(api, "lpWndClass is NULL: not answered");
+    for (i = 0; i < SS_CLASS_WNDCLASSW_SIZE; i += 8) {
+        uint64_t v = ss_ld(p + i, 8);
+
+        memcpy(wc + i, &v, 8);
+    }
+    R[0] = register_class(api, wc, 0);
+}
+
+/* user32!RegisterClassExW: ATOM f(const WNDCLASSEXW *lpwcx rcx). Learn: the same registration as RegisterClassW, with the same answers and
+ * stops. WNDCLASSEXW is WNDCLASSW with cbSize in front (style moves to offset 4) and hIconSm (the small icon) behind lpszClassName: the 72
+ * bytes that the table keeps are built from it, and hIconSm is kept with them for GetClassInfoExW. No class icon is drawn or read here. cbSize
+ * must be 80 (the sizeof(WNDCLASSEXW) of the page); another size stops, the page gives no value for it. */
+void ss_imp_RegisterClassExW(void)
+{
+    static const char api[] = "RegisterClassExW";
+    uint64_t p = R[1], hiconsm;
+    uint8_t ex[SS_CLASS_WNDCLASSEXW_SIZE], wc[SS_CLASS_WNDCLASSW_SIZE];
+    uint32_t cb;
+    unsigned i;
+
+    ss_class_check_thread(api);
+    if (p == 0) ss_stop(api, "lpwcx is NULL: not answered");
+    for (i = 0; i < SS_CLASS_WNDCLASSEXW_SIZE; i += 8) {
+        uint64_t v = ss_ld(p + i, 8);
+
+        memcpy(ex + i, &v, 8);
+    }
+    memcpy(&cb, ex + 0, 4);
+    if (cb != SS_CLASS_WNDCLASSEXW_SIZE) ss_stop(api, "cbSize is not sizeof(WNDCLASSEXW): not answered");
+    memset(wc, 0, sizeof wc);
+    memcpy(wc + 0, ex + 4, 4);
+    memcpy(wc + 8, ex + 8, SS_CLASS_WNDCLASSW_SIZE - 8);
+    memcpy(&hiconsm, ex + 72, 8);
+    R[0] = register_class(api, wc, hiconsm);
+}
+
+/* The lookup of GetClassInfoW and GetClassInfoExW. Answered: hInstance the lifted DLL (SS_EXE_HANDLE) and a string name. A class registered
+ * by RegisterClassW or RegisterClassExW (this file) with that name and hInstance is returned. A name that is not registered but is one the
+ * guest registers itself at a static site: NULL (the caller answers 0, the buffer untouched). Any other name stops. hInstance NULL or any
+ * other value stops. */
+static cls *class_info_lookup(const char *api, uint64_t hinst, uint64_t np, uint64_t out)
+{
+    uint16_t name[SS_CLASS_NAME_MAX_UNITS], nlen;
     cls *c;
 
     ss_class_check_thread(api);
@@ -199,15 +232,28 @@ void ss_imp_GetClassInfoW(void)
     if (out == 0) ss_stop(api, "lpWndClass is NULL: not answered");
     nlen = read_name(api, np, name);
     c = find(name, nlen, hinst, 0);
-    if (!c) {
-        if (find(name, nlen, hinst, 1)) ss_stop(api, "a class whose name differs only in case is registered: the pages do not say if names are case-sensitive, not answered");
-        if (!is_own_static_name(name, nlen)) {
-            char nm[300], why[512];
+    if (c) return c;
+    if (find(name, nlen, hinst, 1)) ss_stop(api, "a class whose name differs only in case is registered: the pages do not say if names are case-sensitive, not answered");
+    if (!is_own_static_name(name, nlen)) {
+        char nm[300], why[512];
 
-            name_for_message(name, nlen, nm, sizeof nm);
-            snprintf(why, sizeof why, "the name \"%s\" is a system class (Button, Edit ...): the system registered it and gives its data; not modelled, not answered", nm);
-            ss_stop(api, why);
-        }
+        name_for_message(name, nlen, nm, sizeof nm);
+        snprintf(why, sizeof why, "the name \"%s\" is a system class (Button, Edit ...): the system registered it and gives its data; not modelled, not answered", nm);
+        ss_stop(api, why);
+    }
+    return 0;
+}
+
+/* user32!GetClassInfoW: BOOL f(HINSTANCE hInstance rcx, LPCWSTR lpClassName rdx, LPWNDCLASSW lpWndClass r8). Learn: nonzero if a
+ * matching class is found and its data copied; 0 on failure (GetLastError, no value given); hInstance NULL asks for the system
+ * classes. The lookup is class_info_lookup: the 72 bytes as registered are copied, 1 is returned. */
+void ss_imp_GetClassInfoW(void)
+{
+    uint64_t out = R[8];
+    cls *c = class_info_lookup("GetClassInfoW", R[1], R[2], out);
+    unsigned i;
+
+    if (!c) {
         R[0] = 0;
         return;
     }
@@ -215,6 +261,34 @@ void ss_imp_GetClassInfoW(void)
         uint64_t v;
 
         memcpy(&v, c->wc + i, 8);
+        ss_st(out + i, 8, v);
+    }
+    R[0] = 1;
+}
+
+/* user32!GetClassInfoExW: BOOL f(HINSTANCE hInstance rcx, LPCWSTR lpszClassName rdx, LPWNDCLASSEXW lpwcx r8). Learn: as GetClassInfoW, with a
+ * WNDCLASSEXW of 80 bytes. The lookup is class_info_lookup, the same table as RegisterClassExW writes: the WNDCLASSEXW is built from the 72 bytes
+ * as registered, with cbSize 80 and hIconSm the one of the registration (0 for a class made by RegisterClassW). */
+void ss_imp_GetClassInfoExW(void)
+{
+    uint64_t out = R[8];
+    cls *c = class_info_lookup("GetClassInfoExW", R[1], R[2], out);
+    uint8_t ex[SS_CLASS_WNDCLASSEXW_SIZE];
+    uint32_t cb = SS_CLASS_WNDCLASSEXW_SIZE;
+    unsigned i;
+
+    if (!c) {
+        R[0] = 0;
+        return;
+    }
+    memcpy(ex + 0, &cb, 4);
+    memcpy(ex + 4, c->wc + 0, 4);
+    memcpy(ex + 8, c->wc + 8, SS_CLASS_WNDCLASSW_SIZE - 8);
+    memcpy(ex + 72, &c->hiconsm, 8);
+    for (i = 0; i < SS_CLASS_WNDCLASSEXW_SIZE; i += 8) {
+        uint64_t v;
+
+        memcpy(&v, ex + i, 8);
         ss_st(out + i, 8, v);
     }
     R[0] = 1;

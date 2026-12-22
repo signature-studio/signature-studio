@@ -1,4 +1,4 @@
-/* Decision 0209 (crash1): shell32's file drag-and-drop family: DragAcceptFiles, DragQueryFileW, DragQueryPoint, DragFinish.
+/* Decision 0209 (crash1): shell32's file drag-and-drop family: DragAcceptFiles, DragQueryFileW and DragQueryFileA, DragQueryPoint, DragFinish.
  *
  * Learn (read 2026-11-04):
  *  - DragAcceptFiles (shellapi/nf-shellapi-dragacceptfiles) void f(HWND hWnd, BOOL fAccept): "Registers whether a window accepts dropped files"; fAccept TRUE "accepts dropped files", FALSE "to discontinue accepting
@@ -39,6 +39,9 @@ int ss_drop_files_post(int32_t x, int32_t y, const uint16_t *list, uint32_t unit
 void ss_imp_DragAcceptFiles(void);
 /* shell32!DragQueryFileW: UINT f(HDROP rcx, UINT edx, LPWSTR r8, UINT r9d). */
 void ss_imp_DragQueryFileW(void);
+/* shell32!DragQueryFileA: UINT f(HDROP rcx, UINT edx, LPSTR r8, UINT r9d). The same list and the same answers; the names are written as bytes, and a name with a
+ * unit above ASCII stops (no code page conversion here). */
+void ss_imp_DragQueryFileA(void);
 /* shell32!DragQueryPoint: BOOL f(HDROP rcx, POINT *rdx). */
 void ss_imp_DragQueryPoint(void);
 /* shell32!DragFinish: void f(HDROP rcx). */

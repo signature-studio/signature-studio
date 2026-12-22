@@ -64,19 +64,17 @@ void ss_imp_DragAcceptFiles(void)
     (void)ss_win_set_exstyle_bits(hwnd, SS_WS_EX_ACCEPTFILES, accept ? SS_WS_EX_ACCEPTFILES : 0u);
 }
 
-void ss_imp_DragQueryFileW(void)
+/* The file list of the live handle `h`, as DragQueryFileW (ansi 0) and DragQueryFileA (ansi 1) answer it. iFile 0xFFFFFFFF gives the number of files. Another
+ * index gives the length of that file's name (out NULL), or copies the name with its NUL to `out`, at most cch characters. The A form writes one byte a character:
+ * a name with a unit above ASCII is not converted here (the code page is not modelled), so it stops. */
+static uint32_t ss_drop_query(const char *api, uint64_t h, uint32_t idx, uint64_t out, uint32_t cch, int ansi)
 {
-    static const char api[] = "DragQueryFileW";
-    uint64_t h = R[1];
-    uint32_t idx = (uint32_t)R[2], cch = (uint32_t)R[9];
-    uint64_t out = R[8], k, start = 0, len = 0, count = 0;
+    uint64_t k, start = 0, len = 0, count = 0, j;
+    unsigned unit = ansi ? 1u : 2u;
     ss_dropfiles d;
     int found = 0;
 
-    if (!ss_drop_is_live(h)) {
-        R[0] = 0;
-        return;
-    }
+    if (!ss_drop_is_live(h)) return 0;
     ss_read_dropfiles(h, &d);
     /* walk the double null-terminated list: names are runs up to a NUL; an empty run ends the list */
     for (k = 0;; ) {
@@ -92,29 +90,31 @@ void ss_imp_DragQueryFileW(void)
         count++;
         k++;
     }
-    if (idx == 0xFFFFFFFFu) {
-        R[0] = (uint32_t)count;
-        return;
+    if (idx == 0xFFFFFFFFu) return (uint32_t)count;
+    if (!found) return 0;
+    if (ansi) {
+        for (j = 0; j < len; j++)
+            if (ss_drop_unit(h, &d, start + j) >= 0x80u) ss_stop(api, "a file name with a unit above ASCII: the code page conversion of the name is not done");
     }
-    if (!found) {
-        R[0] = 0;
-        return;
-    }
-    if (out == 0) {
-        R[0] = (uint32_t)len;
-        return;
-    }
-    if (cch == 0) {
-        R[0] = 0;
-        return;
-    }
+    if (out == 0) return (uint32_t)len;
+    if (cch == 0) return 0;
     {
-        uint64_t n = len < (uint64_t)cch - 1u ? len : (uint64_t)cch - 1u, j;
+        uint64_t n = len < (uint64_t)cch - 1u ? len : (uint64_t)cch - 1u;
 
-        for (j = 0; j < n; j++) ss_st(out + 2u * j, 2, ss_drop_unit(h, &d, start + j));
-        ss_st(out + 2u * n, 2, 0);
-        R[0] = (uint32_t)n;
+        for (j = 0; j < n; j++) ss_st(out + unit * j, unit, ss_drop_unit(h, &d, start + j));
+        ss_st(out + unit * n, unit, 0);
+        return (uint32_t)n;
     }
+}
+
+void ss_imp_DragQueryFileW(void)
+{
+    R[0] = ss_drop_query("DragQueryFileW", R[1], (uint32_t)R[2], R[8], (uint32_t)R[9], 0);
+}
+
+void ss_imp_DragQueryFileA(void)
+{
+    R[0] = ss_drop_query("DragQueryFileA", R[1], (uint32_t)R[2], R[8], (uint32_t)R[9], 1);
 }
 
 void ss_imp_DragQueryPoint(void)
