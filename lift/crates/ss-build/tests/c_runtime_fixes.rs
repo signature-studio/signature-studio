@@ -16977,3 +16977,366 @@ int main(void)
 fn wininet_seek_reads_the_cached_response_and_ftp_rejects_non_ftp_handles() {
     run_linked_c_harness("wininet_seek", C_WININET_SEEK_HARNESS, &["ss_act1_net.c"], "-O1");
 }
+
+/// Issue #2928 (IMP-01): the answers of runtime/ss_msvcp140.c, the msvcp140.dll stream and locale names, and the data import std::cout. Each function is called with
+/// its registers set as the MSVC x64 ABI sets them (this in RCX; an indirect result in RDX for a member function and in RCX for a free function); the output is
+/// discarded, so the answers are the return values of a stream with no buffer and no device. Every one of the 44 functions answers (none stops), and the IAT slot of
+/// the data import holds the address of the object that the stream functions take as this.
+const C_MSVCP140_STREAM_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ss_msvcp140.c"
+
+#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK(%s) failed at line %d\n", #cond, __LINE__); exit(1); } } while (0)
+
+uint64_t R[16];
+static jmp_buf stop_jmp;
+static int stops;
+
+void ss_stop(const char *api, const char *why) { (void)api; (void)why; stops++; longjmp(stop_jmp, 1); }
+
+/* image.c writes the value of a data import's IAT slot: here the slot at 0x180001000 holds the address of std::cout. */
+const ss_data_slot ss_data_slots[] = { { UINT64_C(0x180001000), (const void *)ss_msvcp_cout_obj } };
+const uint64_t ss_data_slot_count = 1;
+/* The _Pfun row of ship6-imports.txt, as gen-tables emits it: the pseudo-VA 0x7ff900000010 names ss_imp_msvcp_smanip_pfun. */
+const ss_resp_entry ss_resp_table[] = { { "msvcp140.dll", "_Smanip_Pfun", UINT64_C(0x7ff900000010), ss_imp_msvcp_smanip_pfun } };
+const uint64_t ss_resp_count = 1;
+
+static void (*pfun_of(uint64_t va))(void)
+{
+    for (uint64_t k = 0; k < ss_resp_count; k++)
+        if (ss_resp_table[k].va == va) return ss_resp_table[k].fn;
+    return NULL;
+}
+
+static int stops_of(void (*f)(void))
+{
+    stops = 0;
+    if (setjmp(stop_jmp) == 0) {
+        f();
+    }
+    return stops;
+}
+
+int main(void)
+{
+    static void (*const answers[])(void) = {
+        ss_imp_msvcp_basic_ios_ctor, ss_imp_msvcp_basic_iostream_ctor, ss_imp_msvcp_basic_istream_ctor,
+        ss_imp_msvcp_basic_ostream_ctor, ss_imp_msvcp_basic_streambuf_ctor, ss_imp_msvcp_basic_ios_dtor,
+        ss_imp_msvcp_basic_iostream_dtor, ss_imp_msvcp_basic_istream_dtor, ss_imp_msvcp_basic_streambuf_dtor,
+        ss_imp_msvcp_ostream_shl_int, ss_imp_msvcp_ostream_shl_double, ss_imp_msvcp_ostream_shl_manip,
+        ss_imp_msvcp_ostream_shl_iosbase_manip, ss_imp_msvcp_ostream_vbase_dtor, ss_imp_msvcp_istream_ipfx,
+        ss_imp_msvcp_streambuf_lock, ss_imp_msvcp_ostream_osfx, ss_imp_msvcp_syserror_map,
+        ss_imp_msvcp_streambuf_unlock, ss_imp_msvcp_locale_classic, ss_imp_msvcp_ostream_flush,
+        ss_imp_msvcp_ios_base_good, ss_imp_msvcp_streambuf_imbue, ss_imp_msvcp_streambuf_overflow,
+        ss_imp_msvcp_streambuf_pbackfail, ss_imp_msvcp_ostream_put, ss_imp_msvcp_streambuf_sbumpc,
+        ss_imp_msvcp_streambuf_seekoff, ss_imp_msvcp_streambuf_seekpos, ss_imp_msvcp_streambuf_setbuf,
+        ss_imp_msvcp_setprecision, ss_imp_msvcp_basic_ios_setstate, ss_imp_msvcp_setw,
+        ss_imp_msvcp_streambuf_sgetc, ss_imp_msvcp_streambuf_showmanyc, ss_imp_msvcp_streambuf_snextc,
+        ss_imp_msvcp_streambuf_sputc, ss_imp_msvcp_streambuf_sputn, ss_imp_msvcp_streambuf_sync,
+        ss_imp_msvcp_streambuf_uflow, ss_imp_msvcp_streambuf_underflow, ss_imp_msvcp_basic_ios_widen,
+        ss_imp_msvcp_streambuf_xsgetn, ss_imp_msvcp_streambuf_xsputn,
+    };
+    uint64_t scratch[4] = { 0, 0, 0, 0 };
+    uint64_t streambuf[3] = { 11, 22, 33 };
+    uint64_t seek_result[4];
+    void (*const seeks[])(void) = { ss_imp_msvcp_streambuf_seekoff, ss_imp_msvcp_streambuf_seekpos };
+    uint64_t self = 0x2000;
+    uint64_t cout_va;
+    size_t i;
+
+    CHECK(sizeof answers / sizeof answers[0] == 44);
+    cout_va = ss_iat_data_value(UINT64_C(0x180001000));
+    CHECK(cout_va == (uint64_t)(uintptr_t)ss_msvcp_cout_obj);
+    CHECK(ss_iat_data_value(UINT64_C(0x180001008)) == 0);
+    CHECK(ss_msvcp_cout_obj[0] == 0 && ss_msvcp_cout_obj[255] == 0);
+    R[1] = cout_va;
+    ss_imp_msvcp_ostream_flush();
+    CHECK(R[0] == cout_va);
+    R[1] = cout_va; R[2] = 'a';
+    ss_imp_msvcp_ostream_put();
+    CHECK(R[0] == cout_va);
+
+    ss_imp_msvcp_locale_classic();
+    CHECK(R[0] == (uint64_t)(uintptr_t)ss_msvcp_locale_classic_obj);
+    ss_imp_msvcp_syserror_map();
+    CHECK(strcmp((const char *)(uintptr_t)R[0], "unknown error") == 0);
+    R[1] = (uint64_t)(uintptr_t)scratch; R[2] = 7;
+    ss_imp_msvcp_setw();
+    CHECK(R[0] == (uint64_t)(uintptr_t)scratch && scratch[1] == 7);
+    CHECK(scratch[0] == UINT64_C(0x7ff900000010) && pfun_of(scratch[0]) == ss_imp_msvcp_smanip_pfun);
+    CHECK(stops_of(pfun_of(scratch[0])) == 0);
+    R[1] = (uint64_t)(uintptr_t)scratch; R[2] = 3;
+    ss_imp_msvcp_setprecision();
+    CHECK(R[0] == (uint64_t)(uintptr_t)scratch && scratch[1] == 3);
+    CHECK(scratch[0] == UINT64_C(0x7ff900000010) && pfun_of(scratch[0]) == ss_imp_msvcp_smanip_pfun);
+    CHECK(stops_of(pfun_of(scratch[0])) == 0);
+
+    R[1] = self; R[2] = 'a';
+    ss_imp_msvcp_basic_ios_widen();
+    CHECK(R[0] == 'a');
+    R[2] = 0xE9;
+    ss_imp_msvcp_basic_ios_widen();
+    CHECK(R[0] == 0xE9);
+
+    ss_imp_msvcp_ios_base_good();
+    CHECK(R[0] == 1);
+
+    R[1] = self; R[2] = 'x';
+    ss_imp_msvcp_streambuf_sputc();
+    CHECK(R[0] == 'x');
+
+    R[8] = 5;
+    ss_imp_msvcp_streambuf_sputn();
+    CHECK(R[0] == 5);
+    ss_imp_msvcp_streambuf_xsputn();
+    CHECK(R[0] == 5);
+    R[8] = 9;
+    ss_imp_msvcp_streambuf_xsgetn();
+    CHECK(R[0] == 0);
+
+    ss_imp_msvcp_streambuf_sgetc();
+    CHECK((uint32_t)R[0] == 0xFFFFFFFFu);
+    ss_imp_msvcp_streambuf_sbumpc();
+    CHECK((uint32_t)R[0] == 0xFFFFFFFFu);
+    ss_imp_msvcp_streambuf_snextc();
+    CHECK((uint32_t)R[0] == 0xFFFFFFFFu);
+    ss_imp_msvcp_streambuf_underflow();
+    CHECK((uint32_t)R[0] == 0xFFFFFFFFu);
+    ss_imp_msvcp_streambuf_uflow();
+    CHECK((uint32_t)R[0] == 0xFFFFFFFFu);
+    ss_imp_msvcp_streambuf_pbackfail();
+    CHECK((uint32_t)R[0] == 0xFFFFFFFFu);
+
+    R[2] = 0xFFFFFFFFu;
+    ss_imp_msvcp_streambuf_overflow();
+    CHECK(R[0] == 0);
+    R[2] = 'q';
+    ss_imp_msvcp_streambuf_overflow();
+    CHECK(R[0] == 'q');
+
+    ss_imp_msvcp_streambuf_showmanyc();
+    CHECK((int64_t)R[0] == -1);
+    ss_imp_msvcp_streambuf_sync();
+    CHECK(R[0] == 0);
+    ss_imp_msvcp_streambuf_setbuf();
+    CHECK(R[0] == self);
+
+    for (i = 0; i < sizeof seeks / sizeof seeks[0]; i++) {
+        /* MSVC x64 fpos<_Mbstatet>: offset, file position, conversion state (8 bytes each). */
+        for (size_t j = 0; j < 4; j++) seek_result[j] = 7;
+        R[1] = (uint64_t)(uintptr_t)streambuf;
+        R[2] = (uint64_t)(uintptr_t)seek_result;
+        seeks[i]();
+        CHECK(streambuf[0] == 11 && streambuf[1] == 22 && streambuf[2] == 33);
+        CHECK(R[0] == (uint64_t)(uintptr_t)seek_result);
+        CHECK(seek_result[0] == UINT64_MAX && seek_result[1] == 0 && seek_result[2] == 0);
+        CHECK(seek_result[3] == 7);
+    }
+
+    R[1] = self; R[2] = 42;
+    ss_imp_msvcp_ostream_shl_int();
+    CHECK(R[0] == self);
+    ss_imp_msvcp_ostream_shl_double();
+    CHECK(R[0] == self);
+    ss_imp_msvcp_ostream_shl_manip();
+    CHECK(R[0] == self);
+    ss_imp_msvcp_ostream_shl_iosbase_manip();
+    CHECK(R[0] == self);
+
+    ss_imp_msvcp_istream_ipfx();
+    CHECK(R[0] == 0);
+
+    for (i = 0; i < sizeof answers / sizeof answers[0]; i++) {
+        R[1] = (uint64_t)(uintptr_t)scratch;
+        R[2] = (answers[i] == seeks[0] || answers[i] == seeks[1]) ? (uint64_t)(uintptr_t)seek_result : 'x';
+        R[8] = 5;
+        CHECK(stops_of(answers[i]) == 0);
+    }
+
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn msvcp140_stream_and_locale_names_answer_the_discarded_stream_values() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let runtime = root.join("lift/runtime");
+    let base = root.join(format!(".tmp-msvcp140-stream-{}", std::process::id()));
+    let c = base.with_extension("c");
+    let bin = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c.clone(), bin.clone()]);
+    fs::write(&c, C_MSVCP140_STREAM_HARNESS).expect("write msvcp140 stream test harness");
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg("-I")
+        .arg(&runtime)
+        .arg(&c)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("compile msvcp140 stream test harness");
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let run = Command::new(&bin).output().expect("run msvcp140 stream test harness");
+    assert!(
+        run.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+/// Issue #2928 (review): the data import is written into the IAT by image.c (image_load), not only by ss_iat_data_value. The harness writes a synthetic PE whose
+/// import directory names std::cout (a data import) and one function of msvcp140.dll, loads it with image_load at its ImageBase, and checks the two IAT slots.
+/// The data slot holds the object address, the function slot keeps its own VA, and a member call with the loaded slot as `this` returns that object.
+const C_MSVCP140_IMAGE_HARNESS: &str = r#"
+#include "image.c"
+#include "ss_msvcp140.c"
+
+#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "CHECK(%s) failed at line %d\n", #cond, __LINE__); exit(1); } } while (0)
+#define IMAGE_BASE UINT64_C(0x140000000)
+
+uint64_t R[16];
+void ss_stop(const char *api, const char *why) { fprintf(stderr, "stop %s: %s\n", api, why); exit(2); }
+
+/* The table that gen-tables emits for the data row of std::cout, at the absolute VA of its IAT slot (ImageBase + 0x1060). */
+const ss_data_slot ss_data_slots[] = { { IMAGE_BASE + 0x1060, (const void *)ss_msvcp_cout_obj } };
+const uint64_t ss_data_slot_count = 1;
+
+static void put16(uint8_t *b, size_t o, uint16_t v) { memcpy(b + o, &v, 2); }
+static void put32(uint8_t *b, size_t o, uint32_t v) { memcpy(b + o, &v, 4); }
+static void put64(uint8_t *b, size_t o, uint64_t v) { memcpy(b + o, &v, 8); }
+
+/* A PE32+ file: one section (.idata, RVA 0x1000, raw 0x400) with the import directory of msvcp140.dll. Its IAT is at RVA 0x1060 (slot 0: std::cout, slot 1: a function). */
+static void write_pe(const char *path)
+{
+    static uint8_t f[0x1400];
+    static const char dll[] = "msvcp140.dll";
+    static const char data_name[] = "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A";
+    static const char fn_name[] = "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ";
+    uint8_t *s = f + 0x400;
+    size_t opt = 0x98;
+    FILE *fp;
+
+    memcpy(f, "MZ", 2);
+    put32(f, 0x3c, 0x80);
+    memcpy(f + 0x80, "PE\0\0", 4);
+    put16(f, 0x84, 0x8664);
+    put16(f, 0x86, 1);
+    put16(f, 0x94, 0xf0);
+    put16(f, opt, 0x20b);
+    put32(f, opt + 16, 0x1000);
+    put64(f, opt + 24, IMAGE_BASE);
+    put32(f, opt + 32, 0x1000);
+    put32(f, opt + 36, 0x200);
+    put32(f, opt + 56, 0x2000);
+    put32(f, opt + 60, 0x400);
+    put32(f, opt + 108, 16);
+    put32(f, opt + 112 + 8, 0x1000);
+    memcpy(f + opt + 0xf0, ".idata", 6);
+    put32(f, opt + 0xf0 + 8, 0x1000);
+    put32(f, opt + 0xf0 + 12, 0x1000);
+    put32(f, opt + 0xf0 + 16, 0x1000);
+    put32(f, opt + 0xf0 + 20, 0x400);
+
+    put32(s, 0x00, 0x1040);
+    put32(s, 0x0c, 0x1080);
+    put32(s, 0x10, 0x1060);
+    put64(s, 0x40, 0x10a0);
+    put64(s, 0x48, 0x10e0);
+    put64(s, 0x60, 0x10a0);
+    put64(s, 0x68, 0x10e0);
+    memcpy(s + 0x80, dll, sizeof dll);
+    put16(s, 0xa0, 0);
+    memcpy(s + 0xa2, data_name, sizeof data_name);
+    put16(s, 0xe0, 0);
+    memcpy(s + 0xe2, fn_name, sizeof fn_name);
+
+    fp = fopen(path, "wb");
+    CHECK(fp != NULL);
+    CHECK(fwrite(f, 1, sizeof f, fp) == sizeof f);
+    CHECK(fclose(fp) == 0);
+}
+
+int main(int argc, char **argv)
+{
+    harness_image img;
+    char err[128];
+    uint64_t data_slot = 0, fn_slot = 0;
+
+    CHECK(argc == 2);
+    write_pe(argv[1]);
+    if (image_load(argv[1], &img, err, sizeof err) != 0) {
+        fprintf(stderr, "image_load: %s\n", err);
+        return 1;
+    }
+    CHECK(img.base == IMAGE_BASE && img.nimports == 2);
+    memcpy(&data_slot, (const void *)(uintptr_t)(IMAGE_BASE + 0x1060), 8);
+    memcpy(&fn_slot, (const void *)(uintptr_t)(IMAGE_BASE + 0x1068), 8);
+    CHECK(data_slot == (uint64_t)(uintptr_t)ss_msvcp_cout_obj);
+    CHECK(fn_slot == IMAGE_BASE + 0x1068);
+
+    R[1] = data_slot;
+    ss_imp_msvcp_ostream_flush();
+    CHECK(R[0] == (uint64_t)(uintptr_t)ss_msvcp_cout_obj);
+
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn a_loaded_image_writes_the_std_cout_object_into_its_data_import_slot() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let runtime = root.join("lift/runtime");
+    let harness = root.join("lift/harness");
+    let base = root.join(format!(".tmp-msvcp140-image-{}", std::process::id()));
+    let c = base.with_extension("c");
+    let bin = base.with_extension("bin");
+    let pe = base.with_extension("exe");
+    let _cleanup = TempFiles(vec![c.clone(), bin.clone(), pe.clone()]);
+    fs::write(&c, C_MSVCP140_IMAGE_HARNESS).expect("write msvcp140 image test harness");
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg("-I")
+        .arg(&harness)
+        .arg("-I")
+        .arg(&runtime)
+        .arg(&c)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("compile msvcp140 image test harness");
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let run = Command::new(&bin)
+        .arg(&pe)
+        .output()
+        .expect("run msvcp140 image test harness");
+    assert!(
+        run.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
