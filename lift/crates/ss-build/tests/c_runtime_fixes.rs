@@ -8426,6 +8426,436 @@ fn getsystemmenu_with_ws_sysmenu_keeps_its_answer() {
     run_sysmenu_suite("sysmenu");
 }
 
+/// Issue #2303 (the menu bar's strings in the window table): the TNewMenu row of ss_win_child_lines carries the texts of the menu items that AppendMenuW,
+/// InsertMenuW and InsertMenuItemW put into the menus (ss_crash1_menu.c ss_crash1_menu_each_text), after its own text, in UTF-8, with a cap. The harness links
+/// ss_win.c, ss_class.c and ss_crash1_menu.c, and prints the child lines of the window table; the tests read the rows from that output.
+const C_MENU_ROW_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_callback.h"
+#include "ss_dispatch.h"
+#include "ss_modules.h"
+#include "ss_class.h"
+#include "ss_win.h"
+#include "ss_crash1_menu.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define MF_POPUP_FLAG 0x10u
+#define MF_BYPOSITION_FLAG 0x400u
+#define WS_CHILD_FLAG 0x40000000u
+
+unsigned ss_win_child_lines(char *out, size_t cap);
+
+uint64_t R[16];
+static _Alignas(16) uint64_t gstack[512];
+
+static const uint16_t cls_top[] = u"TTop";
+static const uint16_t cls_bar[] = u"TNewMenu";
+static const uint16_t cls_other[] = u"TOther";
+static const uint16_t ja_edit[] = u"\u7DE8\u96C6";
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
+}
+
+unsigned ss_callback_depth(void)
+{
+    return 0;
+}
+
+const uint64_t ss_dispatch_count = 0;
+const ss_fn_entry ss_dispatch_table[1] = { { 0 } };
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va;
+    (void)rcx;
+    (void)r8;
+    (void)r9;
+    return rdx == 0x0081u ? 1u : 0u;
+}
+
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+int ss_w_icmp(const uint16_t *a, size_t an, const uint16_t *b, size_t bn)
+{
+    size_t i, n = an < bn ? an : bn;
+
+    for (i = 0; i < n; i++) {
+        uint16_t x = ss_w_fold(a[i]), y = ss_w_fold(b[i]);
+
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return an < bn ? -1 : (an > bn ? 1 : 0);
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = 0;
+    uint16_t *out;
+
+    while (s[n]) n++;
+    if (n > maxlen) ss_stop(api, "too long");
+    out = malloc((n + 1u) * sizeof *out);
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof *out);
+    if (len) *len = n;
+    return out;
+}
+
+static void register_class(const uint16_t *name)
+{
+    uint8_t wc[SS_CLASS_WNDCLASSW_SIZE];
+    uint32_t style = 0x0003u;
+    uint64_t proc = 0x405000u, hinst = SS_EXE_HANDLE, nameptr = (uint64_t)(uintptr_t)name;
+
+    memset(wc, 0, sizeof wc);
+    memcpy(wc + 0, &style, 4);
+    memcpy(wc + 8, &proc, 8);
+    memcpy(wc + 24, &hinst, 8);
+    memcpy(wc + 64, &nameptr, 8);
+    R[1] = (uint64_t)(uintptr_t)wc;
+    ss_imp_RegisterClassW();
+    CHECK(R[0] != 0u);
+}
+
+/* user32!CreateWindowExW: the arguments from the fifth on are on the guest stack (see the window menu harness); a window of class `cls`, name `name` (NULL for none), style `style`, parent `parent`. */
+static uint64_t create_window(const uint16_t *cls, const uint16_t *name, uint32_t style, uint64_t parent)
+{
+    uint64_t sp = (uint64_t)(uintptr_t)&gstack[256];
+    uint64_t *a = (uint64_t *)(uintptr_t)sp;
+
+    memset(gstack, 0, sizeof gstack);
+    a[9] = parent;
+    a[11] = SS_EXE_HANDLE;
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)cls;
+    R[4] = sp;
+    R[8] = (uint64_t)(uintptr_t)name;
+    R[9] = style;
+    ss_imp_CreateWindowExW();
+    CHECK(R[0] != 0u);
+    return R[0];
+}
+
+static uint64_t menu_new(int popup)
+{
+    if (popup) ss_imp_CreatePopupMenu();
+    else ss_imp_CreateMenu();
+    CHECK(R[0] != 0u);
+    return R[0];
+}
+
+/* AppendMenuW(menu, flags, id, text) */
+static void append(uint64_t menu, uint64_t flags, uint64_t id, const uint16_t *text)
+{
+    R[1] = menu;
+    R[2] = flags;
+    R[8] = id;
+    R[9] = (uint64_t)(uintptr_t)text;
+    ss_imp_AppendMenuW();
+    CHECK(R[0] == 1u);
+}
+
+/* InsertMenuW(menu, pos, flags, id, text): the text is the fifth argument, on the guest stack */
+static void insert(uint64_t menu, uint64_t pos, uint64_t flags, uint64_t id, const uint16_t *text)
+{
+    uint64_t sp = (uint64_t)(uintptr_t)&gstack[256];
+    uint64_t *a = (uint64_t *)(uintptr_t)sp;
+
+    a[5] = (uint64_t)(uintptr_t)text;
+    R[1] = menu;
+    R[2] = pos;
+    R[4] = sp;
+    R[8] = flags;
+    R[9] = id;
+    ss_imp_InsertMenuW();
+    CHECK(R[0] == 1u);
+}
+
+/* InsertMenuItemW(menu, item, bypos, lpmii): a MENUITEMINFOW of 80 bytes with MIIM_ID and MIIM_STRING (the type is MFT_STRING, 0) */
+static void insert_item(uint64_t menu, uint32_t item, uint32_t bypos, uint32_t id, const uint16_t *text)
+{
+    uint8_t mi[80];
+    uint32_t cb = 80u, mask = 0x42u;
+    uint64_t typedata = (uint64_t)(uintptr_t)text;
+
+    memset(mi, 0, sizeof mi);
+    memcpy(mi + 0, &cb, 4);
+    memcpy(mi + 4, &mask, 4);
+    memcpy(mi + 16, &id, 4);
+    memcpy(mi + 56, &typedata, 8);
+    R[1] = menu;
+    R[2] = item;
+    R[8] = bypos;
+    R[9] = (uint64_t)(uintptr_t)mi;
+    ss_imp_InsertMenuItemW();
+    CHECK(R[0] == 1u);
+}
+
+static void print_child_lines(void)
+{
+    static char out[65536];
+    unsigned c = ss_win_child_lines(out, sizeof out);
+
+    CHECK(c >= 1u);
+    fputs(out, stdout);
+}
+
+/* A menu bar (CreateMenu) with the popups File (New, then Open inserted at 0, then Save inserted at 1) and 編集 (Undo, then "Cut|Copy": the bar becomes '?'),
+ * a TNewMenu child named Bar, and a TOther child named Other: the TNewMenu row is "Bar|File|編集|Open|Save|New|Undo|Cut?Copy" (the menus in creation order, the items in order), the TOther row is unchanged. */
+static void suite_items(void)
+{
+    uint64_t top, bar, hfile, hedit;
+
+    register_class(cls_top);
+    register_class(cls_bar);
+    register_class(cls_other);
+    top = create_window(cls_top, NULL, 0u, 0u);
+    bar = menu_new(0);
+    hfile = menu_new(1);
+    hedit = menu_new(1);
+    append(bar, MF_POPUP_FLAG, hfile, u"File");
+    append(bar, MF_POPUP_FLAG, hedit, ja_edit);
+    append(hfile, 0u, 101u, u"New");
+    insert(hfile, 0u, MF_BYPOSITION_FLAG, 102u, u"Open");
+    insert_item(hfile, 1u, 1u, 103u, u"Save");
+    append(hedit, 0u, 201u, u"Undo");
+    append(hedit, 0u, 202u, u"Cut|Copy");
+    create_window(cls_bar, u"Bar", WS_CHILD_FLAG, top);
+    create_window(cls_other, u"Other", WS_CHILD_FLAG, top);
+    print_child_lines();
+}
+
+/* The menu bar has the popups "Long" and "Big"; the popup "Long" has one item of 200 CJK characters (600 bytes: cut to 85 whole characters, 255 bytes), and "Big" has 60 items of 38 bytes.
+ * The TNewMenu row takes the items in the order of the menus and holds the whole ones that fit in 1024 bytes, and no more; the TOther child that follows keeps its text. */
+static void suite_cap(void)
+{
+    uint64_t top, bar, hlong, hbig;
+    uint16_t long_text[201], w[64];
+    char ascii[64];
+    uint32_t i;
+    size_t k;
+
+    register_class(cls_top);
+    register_class(cls_bar);
+    register_class(cls_other);
+    top = create_window(cls_top, NULL, 0u, 0u);
+    bar = menu_new(0);
+    hlong = menu_new(1);
+    hbig = menu_new(1);
+    append(bar, MF_POPUP_FLAG, hlong, u"Long");
+    append(bar, MF_POPUP_FLAG, hbig, u"Big");
+    for (k = 0; k < 200; k++) long_text[k] = (uint16_t)(0x4E00u + k);
+    long_text[200] = 0;
+    append(hlong, 0u, 1u, long_text);
+    for (i = 0; i < 60; i++) {
+        snprintf(ascii, sizeof ascii, "item%02u", (unsigned)i);
+        memset(ascii + 6, 'x', 32u);
+        ascii[38] = 0;
+        for (k = 0; k < 39; k++) w[k] = (uint16_t)(unsigned char)ascii[k];
+        append(hbig, 0u, 300u + i, w);
+    }
+    create_window(cls_bar, u"", WS_CHILD_FLAG, top);
+    create_window(cls_other, u"Other", WS_CHILD_FLAG, top);
+    print_child_lines();
+}
+
+/* The names of a child window and of the menu bar are 300 units long: the rows keep their own text at 256 units (SS_WIN_TEXT_MAX_UNITS), as before; the menu bar row takes its items after that text. */
+static void suite_longname(void)
+{
+    uint64_t top, bar, hfile;
+    uint16_t long_other[301], long_bar[301];
+    uint32_t i;
+
+    register_class(cls_top);
+    register_class(cls_bar);
+    register_class(cls_other);
+    top = create_window(cls_top, NULL, 0u, 0u);
+    bar = menu_new(0);
+    hfile = menu_new(1);
+    append(bar, MF_POPUP_FLAG, hfile, u"File");
+    append(hfile, 0u, 101u, u"New");
+    for (i = 0; i < 300; i++) {
+        long_other[i] = 'o';
+        long_bar[i] = 'b';
+    }
+    long_other[300] = 0;
+    long_bar[300] = 0;
+    create_window(cls_other, long_other, WS_CHILD_FLAG, top);
+    create_window(cls_bar, long_bar, WS_CHILD_FLAG, top);
+    print_child_lines();
+}
+
+int main(int argc, char **argv)
+{
+    const char *suite = argc > 1 ? argv[1] : "";
+
+    if (strcmp(suite, "items") == 0) suite_items();
+    else if (strcmp(suite, "cap") == 0) suite_cap();
+    else if (strcmp(suite, "longname") == 0) suite_longname();
+    else {
+        fprintf(stderr, "unknown suite `%s`\n", suite);
+        return 2;
+    }
+    return 0;
+}
+"#;
+
+fn run_menu_row_suite(suite: &str) -> String {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let base = env::temp_dir().join(format!("ss_menu_row_{}_{suite}", std::process::id()));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_MENU_ROW_HARNESS).expect("write C menu row harness");
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+            // ss_win.c compares an int with a size_t at two lines (see the window menu harness above).
+            "-Wno-sign-compare",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_win.c"))
+        .arg(runtime_dir.join("ss_class.c"))
+        .arg(runtime_dir.join("ss_crash1_menu.c"))
+        .arg("-lm")
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile menu row test");
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .arg(suite)
+        .output()
+        .expect("run compiled menu row test");
+    assert!(
+        run.status.success(),
+        "menu row `{suite}` test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+    String::from_utf8(run.stdout).expect("the window table is UTF-8")
+}
+
+/// The window table's line of the child class `cls` (the text of the row is the one between `text "` and the closing quote of the line).
+fn child_row_text<'a>(table: &'a str, cls: &str) -> &'a str {
+    let marker = format!("class \"{cls}\" text \"");
+    let line = table
+        .lines()
+        .find(|l| l.starts_with("child lid ") && l.contains(&marker))
+        .unwrap_or_else(|| panic!("no child row of class {cls} in the window table:\n{table}"));
+    let body = &line[line.find(&marker).unwrap() + marker.len()..];
+    body.strip_suffix('"')
+        .unwrap_or_else(|| panic!("the text of the {cls} row does not end the line: {line}"))
+}
+
+#[test]
+fn window_table_menu_bar_row_lists_the_menu_item_texts_in_utf8() {
+    let table = run_menu_row_suite("items");
+
+    assert_eq!(
+        child_row_text(&table, "TNewMenu"),
+        "Bar|File|編集|Open|Save|New|Undo|Cut?Copy"
+    );
+    assert_eq!(child_row_text(&table, "TOther"), "Other");
+}
+
+#[test]
+fn window_table_menu_bar_row_is_capped_by_whole_items() {
+    let table = run_menu_row_suite("cap");
+    let text = child_row_text(&table, "TNewMenu");
+    let pieces: Vec<&str> = text.split('|').collect();
+    let cjk: String = (0..85).map(|k| char::from_u32(0x4E00 + k).unwrap()).collect();
+
+    assert!(
+        text.len() <= 1024,
+        "the row text is {} bytes, more than the 1024-byte cap",
+        text.len()
+    );
+    assert_eq!(
+        &pieces[..3],
+        ["Long", "Big", cjk.as_str()],
+        "the menus in creation order; the 200-character item is cut to 85 whole characters (255 bytes)"
+    );
+    for (i, piece) in pieces[3..].iter().enumerate() {
+        assert_eq!(
+            *piece,
+            format!("item{i:02}{}", "x".repeat(32)),
+            "the items are whole and in order"
+        );
+    }
+    assert!(pieces.len() > 3, "no item after the cut item: {text}");
+    assert!(
+        text.len() + 1 + 38 > 1024,
+        "the walk stopped before the item that would fit"
+    );
+    assert_eq!(child_row_text(&table, "TOther"), "Other");
+}
+
+#[test]
+fn window_table_names_keep_the_256_unit_cut_and_the_menu_bar_row_takes_items_after_it() {
+    let table = run_menu_row_suite("longname");
+    let cut = "o".repeat(256);
+    let bar_own = "b".repeat(256);
+
+    assert_eq!(
+        child_row_text(&table, "TOther"),
+        cut,
+        "a window name longer than 256 units is cut at 256"
+    );
+    assert_eq!(
+        child_row_text(&table, "TNewMenu"),
+        format!("{bar_own}|File|New"),
+        "the menu bar's own text is cut at 256 units too, and the items follow it"
+    );
+}
+
 /// Issue #2295: user32!DefWindowProcW answers WM_NCCREATE (1) and WM_CREATE (0) with a NULL lParam too (ss_win.c, decision 0071,
 /// PROVISIONAL). Before, a NULL lParam stopped the run, and the internal effect Edison did not start (exit=134). The harness links
 /// ss_win.c and ss_class.c, as the window menu harness above does.

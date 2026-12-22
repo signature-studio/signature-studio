@@ -167,10 +167,14 @@ async function topbarRows(guest) {
   const main = table.top.find((w) => w.cls === MAIN_FORM);
   if (!main) throw new Error(`no ${MAIN_FORM} in the window table`);
   const under = subtree(table, main.lid).filter((c) => TOP_CLASSES.has(c.cls));
-  return under.map((c) => ({
-    id: `topbar/part/${slug(c.text || c.cls)}`, kind: c.cls, name: c.text || `${c.cls} #${c.lid}`, source: `lid ${c.lid} parent lid ${c.parent} ${c.cls}`,
-    how: `at ${c.x},${c.y} ${c.w}x${c.h} vis ${c.vis ? 1 : 0}`, nameSource: c.text ? 'memory' : 'index',
-  }));
+  return under.map((c) => {
+    // the text of a TNewMenu row is its menu items (ss_win.c), not a name: the menu bar is named by its class
+    const named = c.cls === MENU_BAR ? '' : c.text;
+    return {
+      id: `topbar/part/${slug(named || c.cls)}`, kind: c.cls, name: named || `${c.cls} #${c.lid}`, source: `lid ${c.lid} parent lid ${c.parent} ${c.cls}`,
+      how: `at ${c.x},${c.y} ${c.w}x${c.h} vis ${c.vis ? 1 : 0}`, nameSource: named ? 'memory' : 'index',
+    };
+  });
 }
 
 /**

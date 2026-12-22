@@ -52,7 +52,8 @@ export default defineScenario({
     let button = null;
     for (let i = 0; i < 20 && !button; i++) {
       t = await windowTable(guest);
-      button = t.children.find((c) => c.vis && FIND.test(c.text)) ?? null;
+      // the menu bar's text lists its menu items now (ss_win.c), so it is not a candidate for the button
+      button = t.children.find((c) => c.vis && c.cls !== 'TNewMenu' && FIND.test(c.text)) ?? null;
       if (!button) await sleep(500);
     }
     const under = (c) => { let cur = c, guard = 0; while (cur && guard++ < 64) { if (cur.parent === win.lid) return true; cur = t.children.find((d) => d.lid === cur.parent); } return false; };
