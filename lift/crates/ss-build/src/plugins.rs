@@ -1085,7 +1085,6 @@ pub fn plugin_db_names(dlls: &[Dll]) -> Result<Vec<(&str, &str)>, String> {
 struct PluginDbEntry {
     name: String,
     category: String,
-    format: &'static str,
     guest_file: String,
     size: u64,
     vendor: &'static str,
@@ -1151,11 +1150,10 @@ pub fn format_classic_fav_nfo(name: &str, has_bitmap: bool) -> String {
     }
 }
 
-/// Formats an authentic FL Studio `fileversion=2` `.nfo` descriptor for `Plugin database\Installed\{Effects,Generators}\{Fruity,VST3}\`.
+/// Formats an authentic FL Studio `fileversion=2` `.nfo` descriptor for `Plugin database\Installed\{Effects,Generators}\Fruity\`.
 pub fn format_installed_nfo(
     name: &str,
     category: &str,
-    format: &str,
     guest_file: &str,
     size: u64,
     vendor: &str,
@@ -1167,7 +1165,7 @@ pub fn format_installed_nfo(
     format!(
         "fileversion=2\r\n\
          ps_name={name}\r\n\
-         ps_presetfilename=%FLPluginDBPath%\\Installed\\{category}\\{format}\\{name}.fst\r\n\
+         ps_presetfilename=%FLPluginDBPath%\\Installed\\{category}\\Fruity\\{name}.fst\r\n\
          ps_files=1\r\n\
          ps_file_name_0={name}\r\n\
          ps_file_filename_0={guest_file}\r\n\
@@ -1335,7 +1333,6 @@ fn collect_plugin_db_entries(dlls: &[Dll]) -> Result<Vec<PluginDbEntry>, String>
         entries.push(PluginDbEntry {
             name: name.into(),
             category: category.into(),
-            format: "Fruity",
             guest_file: format!("%FLPath%{}", d.guest),
             size: d.size,
             vendor: "Image-Line",
@@ -1350,7 +1347,6 @@ fn collect_plugin_db_entries(dlls: &[Dll]) -> Result<Vec<PluginDbEntry>, String>
         entries.push(PluginDbEntry {
             name: "Fruity Delay 2".into(),
             category: "Effects".into(),
-            format: "Fruity",
             guest_file: "%FLPath%Plugins\\Fruity\\Effects\\Fruity Delay 2\\Fruity Delay 2_x64.dll".into(),
             size: delay2_size,
             vendor: "Image-Line",
@@ -1371,7 +1367,6 @@ fn collect_plugin_db_entries(dlls: &[Dll]) -> Result<Vec<PluginDbEntry>, String>
             entries.push(PluginDbEntry {
                 name: name.into(),
                 category: "Generators".into(),
-                format: "Fruity",
                 guest_file: "%FLPath%FLEngine_x64.dll".into(),
                 size: fe_size,
                 vendor: "Image-Line",
@@ -1379,7 +1374,7 @@ fn collect_plugin_db_entries(dlls: &[Dll]) -> Result<Vec<PluginDbEntry>, String>
             });
         }
     }
-    entries.sort_by(|a, b| (&a.category, a.format, &a.name).cmp(&(&b.category, b.format, &b.name)));
+    entries.sort_by(|a, b| (&a.category, &a.name).cmp(&(&b.category, &b.name)));
     Ok(entries)
 }
 
@@ -1387,8 +1382,8 @@ fn collect_plugin_db_entries(dlls: &[Dll]) -> Result<Vec<PluginDbEntry>, String>
 /// 1) Folder metadata `.nfo` nodes (`Effects.nfo`, `Generators.nfo`, `Installed*.nfo`, `Fruity.nfo`, `VST3.nfo`).
 /// 2) Favorites (`Effects\<Subcategory>\` and `Generators\<Subcategory>\`) from `Plugin database (simple)` with real
 ///    `.fst`, `.nfo`, and `.png` thumbnails (plus valid minimal `.fst` presets for classic lifted effects).
-/// 3) Installed (`Installed\{Effects,Generators}\{Fruity,VST3}\`) with real `.fst` presets and FL Studio `fileversion=2`
-///    `ps_*` `.nfo` descriptors so Plugin Picker, `+ -> More plugins`, Mixer FX slots, and Plugin Manager are all populated.
+/// 3) Installed native entries (`Installed\{Effects,Generators}\Fruity\`) with `.fst` presets and FL Studio `fileversion=2`
+///    `ps_*` `.nfo` descriptors. External entries are not synthesized by the builder.
 fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
     let dir = format!("{HOST_DIR}/{PLUGIN_DB_HOST}");
     if Path::new(&dir).exists() {
@@ -1485,7 +1480,7 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
                 push_row(&format!("{fav_prefix}.png"), &thumb)?;
             }
             subcat_nfos.insert((entry.category.clone(), subcat.to_string()));
-        } else if entry.format == "Fruity" {
+        } else {
             let fav_nfo = format!("{PLUGIN_DB_HOST}/fav/{}/{subcat}/{}.nfo", entry.category, entry.name);
             let full_nfo = format!("{HOST_DIR}/{fav_nfo}");
             if let Some(parent) = Path::new(&full_nfo).parent() {
@@ -1501,10 +1496,10 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
             }
         }
 
-        // 2) Installed tree (`Plugin database\Installed\{Effects,Generators}\{Fruity,VST3}\<Name>.{fst,nfo}`)
+        // 2) Installed tree (`Plugin database\Installed\{Effects,Generators}\Fruity\<Name>.{fst,nfo}`)
         let inst_nfo = format!(
-            "{PLUGIN_DB_HOST}/Installed/{}/{}/{}.nfo",
-            entry.category, entry.format, entry.name
+            "{PLUGIN_DB_HOST}/Installed/{}/Fruity/{}.nfo",
+            entry.category, entry.name
         );
         let full_inst_nfo = format!("{HOST_DIR}/{inst_nfo}");
         if let Some(parent) = Path::new(&full_inst_nfo).parent() {
@@ -1513,14 +1508,13 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
         let nfo_text = format_installed_nfo(
             &entry.name,
             &entry.category,
-            entry.format,
             &entry.guest_file,
             entry.size,
             entry.vendor,
             subcat,
         );
         write(&full_inst_nfo, &nfo_text)?;
-        let inst_prefix = format!("Installed\\{}\\{}\\{}", entry.category, entry.format, entry.name);
+        let inst_prefix = format!("Installed\\{}\\Fruity\\{}", entry.category, entry.name);
         push_row(&format!("{inst_prefix}.nfo"), &inst_nfo)?;
         push_row(&format!("{inst_prefix}.fst"), &fst_host_rel)?;
     }
@@ -2296,6 +2290,14 @@ mod tests {
             format!("C:\\Program Files\\Common Files\\VST3\\OTT.vst3\tlift/out-idle1/inputs/install/effects.ott.ott.dll\t{sha}")
         );
         assert!(plugin_db_names(&dlls).unwrap().is_empty());
+        for modules in [&[][..], dlls.as_slice()] {
+            let entries = collect_plugin_db_entries(modules).unwrap();
+            let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["Fruity Delay 2", "Audio Clip", "Automation Clip", "Layer", "Sampler"]
+            );
+        }
         for (guest, want) in [
             ("VST3\\sub\\OTT.vst3", "the guest path of an external module"),
             ("VST3\\OTT.dll", "the file of an external module is a .vst3"),
@@ -3665,7 +3667,6 @@ mod tests {
             let nfo = format_installed_nfo(
                 "Fruity Center",
                 category,
-                "Fruity",
                 "%FLPath%Plugins\\Fruity\\Fruity Center\\Fruity Center_x64.dll",
                 1,
                 "Image-Line",
@@ -3760,7 +3761,6 @@ mod tests {
         let fx = format_installed_nfo(
             "Fruity Balance",
             "Effects",
-            "Fruity",
             "%FLPath%Plugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll",
             123456,
             "Image-Line",
