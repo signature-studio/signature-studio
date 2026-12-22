@@ -2482,7 +2482,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
                 rep.stats.indirect_calls += st.indirect_calls;
                 rep.stats.switches += st.switches;
                 rep.stats.mx_checked_ops += st.mx_checked_ops;
-                rep.stats.trapped_vex += st.trapped_vex;
+                rep.stats.trapped_vex.extend(st.trapped_vex);
                 rep.stats.switch_br_table += st.switch_br_table;
                 for (m, n) in st.by_mnemonic {
                     *rep.stats.by_mnemonic.entry(m).or_insert(0) += n;

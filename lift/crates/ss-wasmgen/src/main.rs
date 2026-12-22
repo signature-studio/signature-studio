@@ -431,7 +431,10 @@ fn compile_cli(args: &[String]) -> ExitCode {
             );
             println!("hi_checks              {}", rep.stats.hi_checks);
             println!("mem_ops                {}", rep.stats.mem_ops);
-            println!("trapped_vex_sites      {}", rep.stats.trapped_vex);
+            println!("trapped_vex_sites      {}", rep.stats.trapped_vex.len());
+            for (va, form) in &rep.stats.trapped_vex {
+                println!("trapped_vex_site 0x{va:x} {form}");
+            }
             println!("pres_iterations        {}", rep.pres_iterations);
             println!("sig_iterations         {}", rep.sig_iterations);
             println!("compile_ms             {}", dt.as_millis());

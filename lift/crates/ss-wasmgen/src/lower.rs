@@ -207,8 +207,34 @@ pub struct LowerStats {
     pub switch_br_table: usize,
     pub dispatch_functions: usize,
     pub mx_checked_ops: usize,
-    pub trapped_vex: usize,
+    /// the VEX, EVEX and XOP instructions that stay trapped, by VA (one entry per VA; their count is the length); the form is `trapped_vex_form`
+    pub trapped_vex: std::collections::BTreeMap<u64, String>,
     pub insn_errors: std::collections::BTreeMap<String, usize>,
+}
+
+/// The form of a trapped VEX, EVEX or XOP instruction: the encoding, the mnemonic and the width in bits of its first vector register (xmm, ymm or zmm), else of its
+/// first general-purpose register. The width is omitted when the operands have no register of these kinds.
+fn trapped_vex_form(i: &Instruction) -> String {
+    use iced_x86::EncodingKind as E;
+    let enc = match i.code().encoding() {
+        E::VEX => "VEX",
+        E::EVEX => "EVEX",
+        _ => "XOP",
+    };
+    let regs: Vec<Register> = (0..i.op_count())
+        .filter(|&n| i.op_kind(n) == OpKind::Register)
+        .map(|n| i.op_register(n))
+        .collect();
+    let width = regs
+        .iter()
+        .find(|r| r.is_xmm() || r.is_ymm() || r.is_zmm())
+        .or_else(|| regs.iter().find(|r| r.is_gpr()))
+        .map(|r| r.size() * 8);
+    let m = format!("{:?}", i.mnemonic()).to_ascii_lowercase();
+    match width {
+        Some(w) => format!("{enc} {m} {w}"),
+        None => format!("{enc} {m}"),
+    }
 }
 
 type R<T> = Result<T, String>;
@@ -2243,7 +2269,7 @@ impl<'a> L<'a> {
                 return self.vex_insn(&i);
             }
             // the machine runs the SSE2 path: this path is never entered; if it is, the run stops here
-            self.stats.trapped_vex += 1;
+            self.stats.trapped_vex.insert(va, trapped_vex_form(&i));
             self.trap_stop(va, TrapKind::Vex);
             return Ok(());
         }
