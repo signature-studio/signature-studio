@@ -69,6 +69,17 @@ describe('boot takes the session lock before the storage and the engine (WEB-06)
     const starts = ['checkPersistentStorage()', 'AssetStore.open()', 'fetchManifest(', 'new Worker(', 'client.init('];
     for (const start of starts) expect(boot.indexOf(start)).toBeGreaterThan(refused);
   });
+
+  it('the refusal says how to start once the other tab is closed (no takeover: boot runs once per page)', () => {
+    const refused = boot.indexOf('return;', lock);
+    expect(boot.slice(lock, refused)).toContain('close it and reload this one');
+  });
+
+  it('the refusal is shown in the error note only: it is not reported as a failure, and sends no end beacon (L-129)', () => {
+    const refused = boot.indexOf('return;', lock);
+    expect(boot.slice(lock, refused)).toContain('showStopNote(');
+    expect(boot.slice(lock, refused)).not.toMatch(/showError\(|\.report\(|beacons\.end\(/);
+  });
 });
 
 describe('leaving the page asks first (WEB-05)', () => {
