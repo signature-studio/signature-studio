@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // spec/external-extract-restored.check.mjs : tools/external-inputs の取り出しを、復元した実物の外部プラグインのインストーラに当てて確かめる。
 // 対象: lift/out-app/external の Vital(Inno Setup 6.7.0)、lift/out-app/external-extra の massive-xl の Massive XL (InstallAware)、small の Sylenth1(zip)・
-// MAIM(Inno Setup 6.4.0.1)・Valhalla Room(Inno Setup 5.5.7)・Fresh Air(zip)、softube のブロック圧縮 NSIS 7 件。
+// MAIM(Inno Setup 6.4.0.1)・Valhalla Room(Inno Setup 5.5.7)・Fresh Air(zip)、softube のブロック圧縮 NSIS 7 件、kilohearts の入れ子 zip の VST3 行の全件。
 // この確かめは、復元したグループの作業だけが accept で名指して実行する。spec/*.test.mjs ではないので Tier-0 は拾わない(除外の記載も要らない)。
 // 復元したグループのフォルダは installer が揃っていなければ失敗する。復元していないグループは skip する(small だけの作業者は Massive XL を確かめない)。
 // どのグループも復元していなければ失敗する(確かめる物が無いのに合格にしない)。終了コード 0 = 全部通った。
@@ -23,6 +23,7 @@ const EXTRA_DIR = path.join(ROOT, 'lift/out-app/external-extra');
 const MASSIVE_DIR = path.join(EXTRA_DIR, 'massive-xl');
 const SMALL_DIR = path.join(EXTRA_DIR, 'small');
 const SOFTUBE_DIR = path.join(EXTRA_DIR, 'softube');
+const KILO_DIR = path.join(EXTRA_DIR, 'kilohearts');
 const LOCK = fs.readFileSync(path.join(ROOT, 'ci/artifacts.lock'), 'utf8');
 const PLUGIN_TSV = fs.readFileSync(path.join(ROOT, 'inputs/external-plugins.tsv'), 'utf8');
 const EXTRA_TSV = fs.readFileSync(path.join(ROOT, 'ci/external-extra.tsv'), 'utf8');
@@ -37,7 +38,7 @@ const ok = (name, got, want) => {
 const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
 
 ok('どのグループも復元されていない(この確かめは復元したグループの作業でだけ実行する)',
-  [EXTERNAL_DIR, MASSIVE_DIR, SMALL_DIR, SOFTUBE_DIR].some((d) => fs.existsSync(d)), true);
+  [EXTERNAL_DIR, MASSIVE_DIR, SMALL_DIR, SOFTUBE_DIR, KILO_DIR].some((d) => fs.existsSync(d)), true);
 
 /**
  * whether the installer `name` of the group folder `dir` is here to check. A folder that is not restored is skipped (a worker restores only the groups its Issue
@@ -116,6 +117,17 @@ if (fs.existsSync(SOFTUBE_DIR)) {
   }
 } else {
   console.log('skip softube が無いので、7 件の NSIS を試さない(この作業は復元していない)');
+}
+
+const KILO = extraInstallers(EXTRA_TSV, 'kilohearts')[0];
+if (checkable(KILO_DIR, KILO.name, 'Kilohearts の入れ子 zip の取り出し')) {
+  ok('Kilohearts の installer は ci/artifacts.lock の大きさと sha256 のとおりに復元されている', checkDir([lockEntry(LOCK, KILO.key)], KILO_DIR).ok, true);
+  const rows = vst3Rows(PLUGIN_TSV, KILO.name);
+  ok('Kilohearts: inputs/external-plugins.tsv に抽出対象の VST3 行がある', rows.length > 0, true);
+  const bins = installerBinaries(path.join(KILO_DIR, KILO.name), rows);
+  ok('Kilohearts: VST3 行の全件が入れ子の zip から取り出せ、件数が VST3 行の件数と一致する', bins.length, rows.length);
+  ok('Kilohearts: 取り出した各 VST3 の大きさと SHA-256 が TSV の行と一致する',
+    bins.map((b) => [b.plugin, b.data.length, b.sha256]).sort(), rows.map((r) => [r.plugin, r.bytes, r.sha256]).sort());
 }
 
 const SYLENTH = 'Sylenth1 v3.075.zip';
