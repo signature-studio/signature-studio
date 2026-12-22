@@ -3,7 +3,7 @@ import { AUDIO, audioOffReason, GESTURE_EVENTS, installAudio } from '../../src/a
 import { KEEP_PULSES, KEEP_REPORTS, KEEP_UNLOCKS, PageAudio, RESUME_WAIT_MS } from '../../src/audio/page-audio.ts';
 import { GRACE_MS, SoftSink } from '../../src/audio/soft-sink.ts';
 import { audioLine, bindAudioStatus } from '../../src/audio/status.ts';
-import { W } from '../../src/audio/ring-layout.ts';
+import { W, readCounters } from '../../src/audio/ring-layout.ts';
 import { beaconProblems } from '../../shared/perf.ts';
 import { buildBeacon } from '../../src/perf/beacon.ts';
 
@@ -121,6 +121,71 @@ describe("SoftSink: the engine's play cursor moves while the AudioWorklet does n
     expect(s.tick(2000)).toBe(88200);
     expect(s.tick(1999)).toBe(0); // a clock that went back moves nothing
     expect(Atomics.load(h, W.RD)).toBe(88200);
+    // the step is counted against the ring at this tick (see StandInCounters.span): nothing was published, so each of the 690 quanta that start in it (0 .. 88,192) is a miss
+    const c = readCounters(h);
+    expect([c.urQuanta, c.quanta - c.playing]).toEqual([690, 0]);
+  });
+
+  it('the stand-in counts the quanta it moves past frames the engine has not published (no gesture: the worklet never runs, the counters must still move)', () => {
+    const h = header();
+    const s = new SoftSink(h, () => 44100);
+    Atomics.store(h, W.STATE, 2);
+    s.tick(0);
+    s.tick(GRACE_MS); // 4,410 frames moved, none published
+    const c = readCounters(h);
+    expect([c.playing, c.urQuanta, c.urFrames, c.urRuns, c.urMaxRun, c.urStartup, c.warm]).toEqual([
+      35,
+      35,
+      35 * 128,
+      1,
+      35,
+      35,
+      false,
+    ]);
+    expect(c.quanta).toBe(35); // the quanta the output took are Q_TOTAL, as for the worklet: never fewer than the playing ones
+    expect(c.quanta - c.playing).toBe(0);
+  });
+
+  it('the stand-in does not take its own quanta for the worklet: SoftSink keeps moving RD while only the stand-in counts', () => {
+    const h = header();
+    const s = new SoftSink(h, () => 44100);
+    Atomics.store(h, W.STATE, 2);
+    s.tick(0);
+    for (let t = GRACE_MS; t <= 1000; t += 10) expect(s.tick(t)).toBeGreaterThan(0);
+    expect(readCounters(h).quanta).toBeGreaterThan(0);
+    expect(readCounters(h).quanta - readCounters(h).playing).toBe(0);
+  });
+
+  it('frames the engine has published ahead are moved past as complete quanta: nothing is counted as an underrun', () => {
+    const h = header();
+    const s = new SoftSink(h, () => 44100);
+    Atomics.store(h, W.STATE, 2);
+    Atomics.store(h, W.WR, 8000);
+    s.tick(0);
+    s.tick(GRACE_MS);
+    const c = readCounters(h);
+    expect([c.playing, c.urQuanta, c.urFrames, c.warm]).toEqual([35, 0, 0, true]);
+  });
+
+  it('after the first complete quantum the misses are steady; a quantum published only in part counts the frames it lacked', () => {
+    const h = header();
+    const s = new SoftSink(h, () => 44100);
+    Atomics.store(h, W.STATE, 2);
+    Atomics.store(h, W.WR, 2000);
+    s.tick(0);
+    s.tick(GRACE_MS);
+    // quanta at 0..1792 are complete (15); the one at 1920 has 80 frames (48 missing); the ones at 2048..4352 are empty (19)
+    const c = readCounters(h);
+    expect([c.playing, c.urQuanta, c.urFrames, c.urStartup, c.urSteady, c.urSteadyRuns, c.urSteadyMaxRun]).toEqual([
+      35,
+      20,
+      48 + 19 * 128,
+      0,
+      20,
+      1,
+      20,
+    ]);
+    expect(c.urFirstAfterWarm).toBe(16);
   });
 
   it('never advances RD when isWorkletRunning() is true, even across >GRACE_MS audio-thread hiccups', () => {
