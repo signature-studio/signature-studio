@@ -515,14 +515,33 @@ try {
   }
   const winRows = fs.readFileSync(path.join(winOut, 'RESIDUALS.tsv'), 'utf8').replace(/\n$/, '').split('\n').slice(1).map((l) => l.split('\t'));
   const winWant = [2, 3, 4].map((k) => `${k}:${winWords[k].join(',')}`).join(';');
-  ok('CLI --all: 残余の window は、同じ登録変数の代入(命令 2)から当該命令(4)までの生の整数。stop は outside-section', [
+  ok('CLI --all: 残余の window は、同じ登録変数の代入(命令 2)から当該命令(4)までの生の整数。stop は代入と当該命令の間の未知の命令 99 の理由', [
     winRows.length,
     winRows[0].slice(0, 7),
     winRows[0][7] === winWant,
     winRows[0][7].startsWith('2:27,0,'),
     winRows[0][7].includes(';3:99,0,0,0,0,0,0;'),
     winRows[0][8],
-  ], [1, ['4', 'outside-section', 'outside-section', '$0', '0', '3', sha256(Buffer.from('dat'))], true, true, true, 'outside-section']);
+  ], [1, ['4', 'outside-section', 'outside-section', '$0', '0', '3', sha256(Buffer.from('dat'))], true, true, true, 'unknown-opcode:99']);
+
+  // 4a''. 節の外の残余の stop 列: 導けた宛先は空、導けない宛先は止まった理由(SetOutPath と抽出の間の未知の命令 99)。reason 列は outside-section のまま
+  const stopInst = path.join(T, 'stop-outside.exe');
+  fs.writeFileSync(stopInst, nsisInstaller([], {
+    outsideData: [Buffer.from('x'), Buffer.from('y')],
+    outsideOps: [
+      (str) => [11, str('$INSTDIR\\Data\\Func'), 1, 0, 0, 0, 0],
+      (str, n, offs) => [20, 1, str('x.wav'), offs[0], 0, 0, 0],
+      () => [99, 0, 0, 0, 0, 0, 0],
+      (str, n, offs) => [20, 1, str('y.wav'), offs[1], 0, 0, 0],
+    ],
+  }));
+  const stopOut = path.join(T, 'stop-outside-out');
+  const stopRun = spawnSync(process.execPath, [TOOL, stopInst, stopOut, '--all'], { encoding: 'utf8' });
+  const stopRows = fs.readFileSync(path.join(stopOut, 'RESIDUALS.tsv'), 'utf8').replace(/\n$/, '').split('\n').slice(1).map((l) => l.split('\t'));
+  ok('CLI --all: 導けた宛先(x.wav)の stop は空、導けない宛先(y.wav)の stop は unknown-opcode:99 で、終了コード 0', [
+    stopRun.status,
+    stopRows.map((c) => [c[0], c[2], c[8]]),
+  ], [0, [['1', 'placed-outside-section', ''], ['3', 'outside-section', 'unknown-opcode:99']]]);
 
   // 4b. 未解決の登録変数(宛先が名前不明)は、要求された範囲に入るときだけ止める。無関係な未解決では全体を止めない
   const scopeInst = path.join(T, 'scope.exe');
