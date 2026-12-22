@@ -92,7 +92,9 @@ const NSIS_TOKENS = new Map([
 const NSIS_TOKEN_RE = /(\$(?:INSTDIR|TEMP|PLUGINSDIR|R[0-9]|[0-9])(?![0-9A-Za-z_]))/g;
 
 // 合成の NSIS: files の順に、SetOutPath($INSTDIR\dir)・任意の前置 assignVar・任意の betweenOps(数値の命令)・ExtractFile(name) を並べる。extraSections は Section 1 以降の files の列。
-function nsisInstaller(files, { extraSections = [], outsideOps = [] } = {}) {
+// rawSections は [code, size] の列で、命令の範囲をそのまま節に足す(節が重なる不正なインストーラを作る)。
+// outsideOps は節の外の命令の列(fn(str, 命令の番号, outsideData の各ストリームの位置) で 1 命令を返す)。outsideData は節の外の抽出の中身(節の外の命令から位置で指す)。
+function nsisInstaller(files, { extraSections = [], rawSections = [], outsideOps = [], outsideData = [] } = {}) {
   const units = [0];
   const str = (s) => {
     const at = units.length;
@@ -123,7 +125,16 @@ function nsisInstaller(files, { extraSections = [], outsideOps = [] } = {}) {
     for (const f of secFiles) pushFile(f);
     secDefs.push({ code: start, size: entries.length - start });
   }
-  for (const fn of outsideOps) entries.push(fn(str, entries.length));
+  for (const [code, size] of rawSections) secDefs.push({ code, size });
+  const outsideOffs = outsideData.map((data) => {
+    const at = streamOff;
+    const w = Buffer.alloc(4);
+    w.writeUInt32LE(data.length, 0);
+    streams.push(Buffer.concat([w, data]));
+    streamOff += 4 + data.length;
+    return at;
+  });
+  for (const fn of outsideOps) entries.push(fn(str, entries.length, outsideOffs));
   const N = entries.length, secOff = 68, entOff = secOff + 32 * secDefs.length, strOff = entOff + 28 * N;
   const strEnd = strOff + units.length * 2;
   const hdr = Buffer.alloc(strEnd);
@@ -192,10 +203,10 @@ const FILES = [
     { guest: 'Shared\\b.png', off: 1 },
   ]);
   ok('selectAll: 危険なパス・未解決 NSIS 変数・予約済みメタデータ名衝突は落ちる', [
-    'Artwork\\..\\x', 'Artwork\\C:x', '$0', 'MANIFEST.tsv', 'manifest.tsv\\nested.bin', 'RESIDUALS.tsv', 'residuals.tsv\\nested.bin', 'OPCODES.tsv', 'opcodes.tsv\\nested.bin',
+    'Artwork\\..\\x', 'Artwork\\C:x', '$0', 'MANIFEST.tsv', 'manifest.tsv\\nested.bin', 'RESIDUALS.tsv', 'residuals.tsv\\nested.bin', 'OPCODES.tsv', 'opcodes.tsv\\nested.bin', 'EXTRACTS.tsv', 'extracts.tsv\\nested.bin',
   ].map((g) => {
     try { m.selectAll([[g, 1]]); return 'accepted'; } catch { return 'threw'; }
-  }), ['threw', 'threw', 'threw', 'threw', 'threw', 'threw', 'threw', 'threw', 'threw']);
+  }), Array(11).fill('threw'));
 }
 
 // 2. 合成のインストーラを、ツールで読む(CLI)
@@ -276,11 +287,12 @@ try {
   const allRun = spawnSync(process.execPath, [TOOL, allInst, allOut, '--all'], { encoding: 'utf8' });
   ok('CLI --all: Section 0 の $INSTDIR ファイルを展開し終了コード 0', allRun.status, 0);
   const allListed = fs.readdirSync(allOut, { recursive: true }).filter((f) => fs.statSync(path.join(allOut, f)).isFile()).sort();
-  ok('CLI --all: $PLUGINSDIR と $TEMP 宛 $0 を除く全 11 件と MANIFEST.tsv・OPCODES.tsv・RESIDUALS.tsv を書く', allListed, [
+  ok('CLI --all: $PLUGINSDIR と $TEMP 宛 $0 を除く全 11 件と MANIFEST.tsv・OPCODES.tsv・RESIDUALS.tsv・EXTRACTS.tsv を書く', allListed, [
     'Artwork/Themes/Ash.flstheme',
     'Data/Patches/$100 Bill.wav',
     'Data/System/Empty.flp',
     'Data/System/Sub/deep.txt',
+    'EXTRACTS.tsv',
     'MANIFEST.tsv',
     'OPCODES.tsv',
     'Plugins/Fruity/Effects/DUP.dll',
@@ -302,9 +314,86 @@ try {
     allRun.stdout.includes('opcodes: 11:14,20:14,27:1'),
     fs.readFileSync(path.join(allOut, 'OPCODES.tsv'), 'utf8'),
   ], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256\twindow\tstop', 3, true, true, true, 'opcode\tcount\n11\t14\n20\t14\n27\t1\n']);
+  // 展開した命令は畳む前に数える: Plugins\Fruity\Effects\Dup.dll と DUP.dll は表で 1 件だが、命令は 2 件
+  ok('CLI --all: EXTRACTS.tsv は展開した命令数を畳む前に数える(同じ guest の 2 命令も 2 件)', fs.readFileSync(path.join(allOut, 'EXTRACTS.tsv'), 'utf8'), 'written\n12\n');
 
   const allMixed = spawnSync(process.execPath, [TOOL, allInst, path.join(T, 'all-mix'), '--all', 'Artwork\\'], { encoding: 'utf8' });
   ok('CLI --all: 他引数との混在は終了コード 64 で何も書かない', [allMixed.status, fs.existsSync(path.join(T, 'all-mix'))], [64, false]);
+
+  // 3b. --all の placed-fl-payload 経路: 節の外の関数内で、直前の SetOutPath と登録変数の代入から宛先が導ける抽出は展開する。残余の表には導出の行として残す
+  const placedInst = path.join(T, 'placed.exe');
+  fs.writeFileSync(placedInst, nsisInstaller([{ dir: 'Data', name: 'a.dat', data: Buffer.from('section a') }], {
+    outsideData: [Buffer.from('placed wav'), Buffer.from('placed bin')],
+    outsideOps: [
+      (str) => [11, str('$INSTDIR\\Data\\Func'), 1, 0, 0, 0, 0],
+      (str, n, offs) => [20, 1, str('x.wav'), offs[0], 0, 0, 0],
+      (str) => [27, 0, str('y.bin'), 0, 0, 0, 0],
+      (str, n, offs) => [20, 1, str('$0'), offs[1], 0, 0, 0],
+    ],
+  }));
+  const placedOut = path.join(T, 'placed-out');
+  const placedRun = spawnSync(process.execPath, [TOOL, placedInst, placedOut, '--all'], { encoding: 'utf8' });
+  ok('CLI --all: 導けた宛先の抽出(placed-fl-payload)を、節の中の物と並べて展開し終了コード 0', placedRun.status, 0);
+  const placedListed = fs.readdirSync(placedOut, { recursive: true }).filter((f) => fs.statSync(path.join(placedOut, f)).isFile()).sort();
+  ok('CLI --all: 導けた宛先は、インストール先の相対パスで書く(直接の $0 の代入も含む)', placedListed, ['Data/Func/x.wav', 'Data/Func/y.bin', 'Data/a.dat', 'EXTRACTS.tsv', 'MANIFEST.tsv', 'OPCODES.tsv', 'RESIDUALS.tsv']);
+  ok('CLI --all: 導けた宛先の中身は、インストーラの抽出の中身と同じ', [fs.readFileSync(path.join(placedOut, 'Data/Func/x.wav'), 'utf8'), fs.readFileSync(path.join(placedOut, 'Data/Func/y.bin'), 'utf8')], ['placed wav', 'placed bin']);
+  const placedRes = fs.readFileSync(path.join(placedOut, 'RESIDUALS.tsv'), 'utf8').replace(/\n$/, '').split('\n').slice(1).map((l) => l.split('\t'));
+  ok('CLI --all: RESIDUALS.tsv の導出の行は placed-outside-section で、target は 元の名 -> 導いた宛先(展開済みでも残余表に記録する)', placedRes.map((c) => [c[0], c[2], c[3]]), [
+    ['3', 'placed-outside-section', 'x.wav -> Data\\Func\\x.wav'],
+    ['5', 'placed-outside-section', '$0 -> Data\\Func\\y.bin'],
+  ]);
+  ok('CLI --all: 標準出力は導けた宛先の件数(placed-fl-payload 2 件)を出す', placedRun.stdout.includes('placed-fl-payload 2 件'), true);
+
+  const clashInst = path.join(T, 'placed-clash.exe');
+  fs.writeFileSync(clashInst, nsisInstaller([{ dir: 'Data\\Func', name: 'x.wav', data: Buffer.from('section wav') }], {
+    outsideData: [Buffer.from('placed wav')],
+    outsideOps: [
+      (str) => [11, str('$INSTDIR\\Data\\Func'), 1, 0, 0, 0, 0],
+      (str, n, offs) => [20, 1, str('x.wav'), offs[0], 0, 0, 0],
+    ],
+  }));
+  const clashOut = path.join(T, 'placed-clash-out');
+  const clashRun = spawnSync(process.execPath, [TOOL, clashInst, clashOut, '--all'], { encoding: 'utf8' });
+  ok('CLI --all: 導けた宛先が節の中の同じ guest と内容が違えば、終了コード 1 で何も書かない', [clashRun.status, fs.existsSync(clashOut)], [1, false]);
+
+  const escInst = path.join(T, 'placed-escape.exe');
+  fs.writeFileSync(escInst, nsisInstaller([{ dir: 'Data', name: 'a.dat', data: Buffer.from('section a') }], {
+    outsideData: [Buffer.from('escape')],
+    outsideOps: [
+      (str) => [11, str('$INSTDIR\\..\\Evil'), 1, 0, 0, 0, 0],
+      (str, n, offs) => [20, 1, str('x.wav'), offs[0], 0, 0, 0],
+    ],
+  }));
+  const escOut = path.join(T, 'placed-escape-out');
+  const escRun = spawnSync(process.execPath, [TOOL, escInst, escOut, '--all'], { encoding: 'utf8' });
+  const escListed = fs.existsSync(escOut) ? fs.readdirSync(escOut, { recursive: true }).filter((f) => fs.statSync(path.join(escOut, f)).isFile()).sort() : [];
+  ok('CLI --all: .. で出る宛先は導かず、残余(outside-section)のまま、展開は節の中の物だけ', [escRun.status, escListed], [0, ['Data/a.dat', 'EXTRACTS.tsv', 'MANIFEST.tsv', 'OPCODES.tsv', 'RESIDUALS.tsv']]);
+
+  const wavInst = path.join(T, 'placed-wav.exe');
+  fs.writeFileSync(wavInst, nsisInstaller([{ dir: 'Data', name: 'a.dat', data: Buffer.from('section a') }], {
+    outsideData: [Buffer.from('wav bytes')],
+    outsideOps: [
+      (str) => [11, str('$INSTDIR\\Data\\Func'), 1, 0, 0, 0, 0],
+      (str, n, offs) => [20, 1, str('$100 Bill.wav'), offs[0], 0, 0, 0],
+    ],
+  }));
+  const wavOut = path.join(T, 'placed-wav-out');
+  const wavRun = spawnSync(process.execPath, [TOOL, wavInst, wavOut, '--all'], { encoding: 'utf8' });
+  ok('CLI --all: 節の外の関数内で、$1 で始まる文字どおりの名前(Data\\Func\\$100 Bill.wav)は、導けた宛先として展開する', [
+    wavRun.status,
+    fs.readFileSync(path.join(wavOut, 'Data/Func/$100 Bill.wav'), 'utf8'),
+  ], [0, 'wav bytes']);
+
+  // 節の範囲が重なり、命令 1 を 2 つの節が展開する(行は 2 件)。照合(assertExtractPartition)が二重を見つけ、何も書かずに止まる
+  const overlapInst = path.join(T, 'overlap-sections.exe');
+  fs.writeFileSync(overlapInst, nsisInstaller([{ dir: 'Data', name: 'a.dat', data: Buffer.from('overlap') }], { rawSections: [[1, 1]] }));
+  const overlapOut = path.join(T, 'overlap-out');
+  const overlapRun = spawnSync(process.execPath, [TOOL, overlapInst, overlapOut, '--all'], { encoding: 'utf8' });
+  ok('CLI --all: 節の範囲が重なり同じ命令を 2 回展開するなら、照合が二重を見つけて終了コード 1 で何も書かない', [
+    overlapRun.status,
+    fs.existsSync(overlapOut),
+    overlapRun.stderr.includes('命令 1 が展開と残余の両方、または 2 回に入っている'),
+  ], [1, false, true]);
 
   const unresInst = path.join(T, 'unres.exe');
   fs.writeFileSync(unresInst, nsisInstaller([{ dir: '', name: '$0', data: Buffer.from('bad') }]));
@@ -320,6 +409,8 @@ try {
     ['RESIDUALS ネスト衝突', { dir: 'residuals.tsv', name: 'nested.bin', data: Buffer.from('x') }],
     ['OPCODES ルート衝突', { dir: '', name: 'OPCODES.tsv', data: Buffer.from('x') }],
     ['OPCODES ネスト衝突', { dir: 'opcodes.tsv', name: 'nested.bin', data: Buffer.from('x') }],
+    ['EXTRACTS ルート衝突', { dir: '', name: 'EXTRACTS.tsv', data: Buffer.from('x') }],
+    ['EXTRACTS ネスト衝突', { dir: 'extracts.tsv', name: 'nested.bin', data: Buffer.from('x') }],
   ]) {
     const colInst = path.join(T, `${label}.exe`);
     const colOut = path.join(T, `out-${label}`);

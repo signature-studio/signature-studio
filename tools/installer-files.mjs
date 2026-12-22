@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EW_EXTRACTFILE, Installer, OP_ASSIGNVAR, streamFile } from '../app/scripts/lib/nsis.mjs';
-import { Script, assertSameBytesAcrossSections, installTree, registerAssignment, registerIndex } from '../app/scripts/lib/nsis-script.mjs';
+import { Script, assertSameBytesAcrossSections, installTree, outsideSectionGuest, registerAssignment, registerIndex } from '../app/scripts/lib/nsis-script.mjs';
 
 const ROOT = 'install';
 const NOTE = '# 全セクションの $INSTDIR 配下ファイル(接頭辞を外した相対パス)。L-127 により全行で bytes と sha256 を計算する。imports は dll・exe・pyd が import する DLL の名前(小文字、; 区切り)';
@@ -22,7 +22,7 @@ const OPCODE_HEADER = ['opcode', 'count'];
 // Note: app/scripts/lib/nsis-script.mjs Script.string() decodes both NSIS u===3 variable tokens and literal '$' into text,
 // so NSIS_VAR_RE matches known NSIS register/variable token syntax while allowing literal filenames such as '$100 Bill.wav'.
 const NSIS_VAR_RE = /\$(?:(?:[0-9]|R[0-9]|v[0-9]+|CMDLINE|INSTDIR|OUTDIR|EXEDIR|LANGUAGE|TEMP|PLUGINSDIR|EXEPATH|EXEFILE|HWNDPARENT|_CLICK|_OUTDIR|WINDIR|SYSDIR|SMPROGRAMS|SMSTARTUP|DESKTOP|STARTMENU|QUICKLAUNCH|DOCUMENTS|FONTS|TEMPLATES|APPDATA|LOCALAPPDATA|PROFILE|USERAPPDATA|COMMONPROGRAMDATA)(?![0-9A-Za-z_])|(?:PROGRAMFILES|COMMONFILES)(?:32|64)?(?:\{[^}]*\}|(?![0-9A-Za-z_]))|(?:SH|LANG)\([^)]*\))/i;
-export const RESERVED_TOP_NAMES = new Set(['manifest.tsv', 'residuals.tsv', 'opcodes.tsv']);
+export const RESERVED_TOP_NAMES = new Set(['manifest.tsv', 'residuals.tsv', 'opcodes.tsv', 'extracts.tsv']);
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
 
 export function kindOf(guest) {
@@ -48,7 +48,7 @@ export function assertSafeGuest(guest, context = 'inventory') {
 
 // Wraps app/scripts/lib/nsis-script.mjs installTree(script, instdir) of every section. installTree resolves a register destination
 // ($0..$9, $R0..$R9) and skips the $TEMP/$PLUGINSDIR targets; an unresolved register throws there whatever its $OUTDIR (fail closed).
-// entries: [guest, stream offset, section index][].
+// entries: [guest, stream offset, section index, entry number][], one per instruction (a number that two sections both reach appears twice).
 export function inspectInstallTree(script, instdir = ROOT) {
   const entries = [];
   const includedEntryNums = new Set();
@@ -56,9 +56,43 @@ export function inspectInstallTree(script, instdir = ROOT) {
     const guest = fullPath.slice(instdir.length + 1);
     assertSafeGuest(guest, 'installer-files');
     includedEntryNums.add(n);
-    entries.push([guest, off, sec]);
+    entries.push([guest, off, sec, n]);
   }
   return { entries, includedEntryNums };
+}
+
+// The guest that the EXTRACTFILE entry n outside every section puts under instdir (outsideSectionGuest), or null. The guest is not placed (null)
+// when it is not a safe path (assertSafeGuest, e.g. with an unresolved NSIS token), when the residual tables would hide a part of it
+// (sanitizeResidualString), or when read is given and the bytes are an OS-only file (osOnly): the entry stays a residual.
+export function placedGuestOf(script, n, instdir, read = null, osOnly = OS_ONLY_SHA256) {
+  const guest = outsideSectionGuest(script, n, instdir);
+  if (guest === null) return null;
+  try {
+    assertSafeGuest(guest, 'placed-fl-payload');
+  } catch {
+    return null;
+  }
+  if (sanitizeResidualString(guest) !== guest) return null;
+  if (read !== null && osOnly.has(sha256(read(script.words[n][3] >>> 0)))) return null;
+  return guest;
+}
+
+// The EXTRACTFILE entries outside every section that placedGuestOf places and that are not in includedEntryNums: { entries, placedNums }.
+// entries are [guest, stream offset, section, entry number] with the section 'outside#<n>' of its own, so two placed entries that give one guest with
+// different bytes are refused by assertSameBytesAcrossSections.
+export function inspectPlacedOutside(script, includedEntryNums, instdir = ROOT, read = null, osOnly = OS_ONLY_SHA256) {
+  const secs = script.sections();
+  const entries = [];
+  const placedNums = new Set();
+  for (let n = 0; n < script.words.length; n++) {
+    if (script.words[n][0] !== EW_EXTRACTFILE || includedEntryNums.has(n)) continue;
+    if (secs.some((x) => x.codeSize > 0 && n >= x.code && n < x.code + x.codeSize)) continue;
+    const guest = placedGuestOf(script, n, instdir, read, osOnly);
+    if (guest === null) continue;
+    placedNums.add(n);
+    entries.push([guest, script.words[n][3] >>> 0, `outside#${n}`, n]);
+  }
+  return { entries, placedNums };
 }
 
 function safeScriptString(script, idx) {
@@ -94,7 +128,8 @@ function instructionWindow(script, n, floor, regIdx) {
 // The window (see instructionWindow) is set only for a register destination that is unresolved: in a section, the register
 // has no assignment; outside every section, nothing is resolved, so the window starts at entry 0 when there is no assignment.
 // The stop is why the destination stopped resolving (see assignmentOf): outside-section outside every section, '' when it resolved.
-export function collectResidualExtracts(script, includedEntryNums, read = null) {
+// osOnly files outside every section are not placed (placedGuestOf), so they stay 'outside-section' here, as inspectPlacedOutside leaves them.
+export function collectResidualExtracts(script, includedEntryNums, read = null, osOnly = OS_ONLY_SHA256) {
   const secs = script.sections();
   const sectionOf = (n) => secs.find((x) => x.codeSize > 0 && n >= x.code && n < x.code + x.codeSize);
   const out = [];
@@ -120,8 +155,15 @@ export function collectResidualExtracts(script, includedEntryNums, read = null) 
         reason = 'temp-or-pluginsdir';
         if (rhs !== null) target = `${rawName} -> ${rhs}`;
       }
+    } else {
+      const guest = placedGuestOf(script, n, ROOT, read, osOnly);
+      if (guest !== null) {
+        reason = 'placed-outside-section';
+        stop = '';
+        target = `${rawName} -> ${guest}`;
+      }
     }
-    const unresolved = reg >= 0 && (!sec || reason === 'unresolved-register');
+    const unresolved = reg >= 0 && reason !== 'placed-outside-section' && (!sec || reason === 'unresolved-register');
     const windowText = unresolved ? instructionWindow(script, n, sec ? sec.code : 0, reg) : '';
     const off = w[3] >>> 0;
     let bytes = '';
@@ -164,6 +206,114 @@ export function residualsTsv(rows) {
   return [RESIDUAL_HEADER, ...rows.map((r) => [String(r.entry), r.location, r.reason, r.target, r.offset, r.bytes, r.sha256, r.window, r.stop])]
     .map((cols) => `${cols.join('\t')}\n`)
     .join('');
+}
+
+const OPCODE_EXTRACTFILE = 20;
+const RESIDUAL_CLASS_NOTE = '# RESIDUALS.tsv(未展開の OP_EXTRACTFILE)の機械分類。class: installer-only = $PLUGINSDIR・$TEMP 宛て(インストーラ専用)、in-tree = 展開ツリーに同じ sha256 の物がある、installer-or-os-only = Windows OS 用の物(OS_ONLY_SHA256 の sha256。ブラウザで動かないので同梱しない)、placed-fl-payload = セクション外の関数内の SetOutPath と登録変数の代入から導出した宛先(guest 列。outsideSectionGuest。展開済みで表にも入る)、unplaced-fl-payload = 宛先が未導出(1 件でもあれば生成は止まる)。生成: node tools/installer-files.mjs --classify-residuals DIR inputs/installer-residuals.tsv';
+const RESIDUAL_CLASS_HEADER = ['entry', 'location', 'reason', 'target', 'offset', 'bytes', 'sha256', 'class', 'guest', 'evidence', 'window'];
+export const RESIDUAL_CLASSES = ['installer-only', 'in-tree', 'installer-or-os-only', 'placed-fl-payload', 'unplaced-fl-payload'];
+// Windows OS 用の物(installer-or-os-only)の sha256 → 名前。既定は空。値は実測の RESIDUALS.tsv から与え、出典の無い値は書かない。
+// 試験は注入した集合で規則を確かめる。
+export const OS_ONLY_SHA256 = new Map();
+
+// The guest of the first inventory row (in inventory order) with each sha256. classifyResiduals uses this rule for a duplicate sha256.
+export function treeGuestBySha(inventory) {
+  const byDigest = new Map();
+  for (const { guest, sha256: digest } of inventory) if (!byDigest.has(digest)) byDigest.set(digest, guest);
+  return byDigest;
+}
+
+// residuals: RESIDUALS.tsv の行(target は 'x -> y' の形のとき y を採る)。inventory: 展開ツリーの表(buildInventoryFromDir の行)。osOnly: OS 用の sha256 → 名前。
+// 判定の順は、インストーラ専用・OS 用・導出した宛先(placed-fl-payload)・展開ツリーの順。導出した宛先を展開ツリーの同じ sha256 より優先する。
+// OS 用の sha256 は、宛先が導けても placed-fl-payload にしない(Windows 専用の物をゲスト VFS の payload として扱わないため)。
+// 4 分類のどれにも入らない物は作らない。unplaced-fl-payload は「宛先が未導出」の明示であり、黙って捨てない(--classify-residuals は止める)。
+export function classifyResiduals(residuals, inventory, osOnly = OS_ONLY_SHA256) {
+  const treeGuests = treeGuestBySha(inventory);
+  return residuals.map((r) => {
+    const target = r.target.split(' -> ').at(-1);
+    const base = { entry: r.entry, location: r.location, reason: r.reason, target, offset: r.offset, bytes: r.bytes, sha256: r.sha256, window: r.window };
+    // $TEMPLATES(SHELL の別の変数)を $TEMP と取り違えて黙って落とさないよう、語の境界で一致させる
+    if (/\$(?:PLUGINSDIR|TEMP)(?![0-9A-Za-z_])/i.test(target)) {
+      return { ...base, class: 'installer-only', guest: '', evidence: 'NSIS の $PLUGINSDIR か $TEMP 宛て(インストーラ専用)' };
+    }
+    if (osOnly.has(r.sha256)) {
+      return { ...base, class: 'installer-or-os-only', guest: '', evidence: `Windows OS 用(固定 sha256): ${osOnly.get(r.sha256)}` };
+    }
+    if (r.reason === 'placed-outside-section') {
+      return { ...base, class: 'placed-fl-payload', guest: target, evidence: '関数内の SetOutPath と登録変数の代入から導出した宛先(セクション外)' };
+    }
+    if (treeGuests.has(r.sha256)) {
+      return { ...base, class: 'in-tree', guest: treeGuests.get(r.sha256), evidence: '展開ツリーに同じ sha256 の物がある' };
+    }
+    return { ...base, class: 'unplaced-fl-payload', guest: '', evidence: '宛先が未導出(セクション外の関数内の SetOutPath と登録変数の解決が要る)' };
+  });
+}
+
+// 表の行数と残余の行数の合計が、全 OP_EXTRACTFILE の数(OPCODES.tsv の opcode 20)と一致しなければ落とす(fail-closed)。tableCount は畳む前の命令数(EXTRACTS.tsv)。
+export function assertResidualTotals(tableCount, residualCount, extractCount) {
+  if (tableCount + residualCount !== extractCount) {
+    throw new Error(`表 ${tableCount} 件 + 残余 ${residualCount} 件 = ${tableCount + residualCount} 件が、全 OP_EXTRACTFILE ${extractCount} 件と一致しない(fail-closed)`);
+  }
+}
+
+// installer-extract --all の照合(fail-closed)。全 OP_EXTRACTFILE 命令は、展開した命令(writtenNums)か未展開の残余(unwrittenNums)のどちらか 1 回だけに入る。
+// writtenNums は書き込みの入力の行ごとの命令番号(guest の重複を畳む前)で、同じ番号が 2 回あれば二重に展開したことになる。
+// 件数は命令の番号で数える(同じ guest を 2 命令が抽出しても 2 件)。抜ける・二重になる・OP_EXTRACTFILE でない番号が入るなら落とす。
+export function assertExtractPartition(script, writtenNums, unwrittenNums) {
+  const extract = new Set();
+  script.words.forEach((w, n) => {
+    if (w[0] === EW_EXTRACTFILE) extract.add(n);
+  });
+  const seen = new Set();
+  for (const n of [...writtenNums, ...unwrittenNums]) {
+    if (!extract.has(n)) throw new Error(`命令 ${n} は OP_EXTRACTFILE ではない(fail-closed)`);
+    if (seen.has(n)) throw new Error(`命令 ${n} が展開と残余の両方、または 2 回に入っている(fail-closed)`);
+    seen.add(n);
+  }
+  const missing = [...extract].filter((n) => !seen.has(n));
+  if (missing.length > 0) throw new Error(`OP_EXTRACTFILE ${missing.length} 件が展開にも残余にもならない(命令 ${missing.join(',')}、fail-closed)`);
+}
+
+const EXTRACTS_HEADER = ['written'];
+
+// 展開した OP_EXTRACTFILE の命令数(畳む前。展開先の guest の件数ではない)。--classify-residuals の照合に使う。
+export function extractsTsv(writtenCount) {
+  return [EXTRACTS_HEADER, [String(writtenCount)]].map((cols) => `${cols.join('\t')}\n`).join('');
+}
+
+export function residualClassTsv(rows) {
+  return [RESIDUAL_CLASS_NOTE, RESIDUAL_CLASS_HEADER, ...rows.map((r) => [r.entry, r.location, r.reason, r.target, r.offset, r.bytes, r.sha256, r.class, r.guest, r.evidence, r.window])]
+    .map((cols) => `${Array.isArray(cols) ? cols.join('\t') : cols}\n`)
+    .join('');
+}
+
+// The lines of a regular TSV file (no symlink), without the # comment lines. Returns [header, ...rows] as arrays of columns.
+function readRegularTsv(file) {
+  if (!fs.lstatSync(file).isFile()) throw new Error(`通常ファイルではない: ${file}`);
+  const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter((l) => l !== '' && !l.startsWith('#'));
+  return lines.map((l) => l.split('\t'));
+}
+
+function residualRowsOf(file) {
+  const [header, ...body] = readRegularTsv(file);
+  if (header.join('\t') !== RESIDUAL_HEADER.join('\t')) throw new Error(`不正な RESIDUALS.tsv 見出し: ${file}`);
+  return body.map((cols) => Object.fromEntries(RESIDUAL_HEADER.map((k, i) => [k, cols[i] ?? ''])));
+}
+
+function extractCountOf(file) {
+  const [header, ...body] = readRegularTsv(file);
+  if (header.join('\t') !== OPCODE_HEADER.join('\t')) throw new Error(`不正な OPCODES.tsv 見出し: ${file}`);
+  const hit = body.filter((cols) => cols[0] === String(OPCODE_EXTRACTFILE));
+  if (hit.length !== 1) throw new Error(`OPCODES.tsv に opcode ${OPCODE_EXTRACTFILE} の行が 1 つ無い: ${file}`);
+  return Number(hit[0][1]);
+}
+
+function writtenCountOf(file) {
+  const [header, ...body] = readRegularTsv(file);
+  if (header.join('\t') !== EXTRACTS_HEADER.join('\t') || body.length !== 1 || !/^(?:0|[1-9][0-9]*)$/.test(body[0][0])) {
+    throw new Error(`不正な EXTRACTS.tsv: ${file}`);
+  }
+  return Number(body[0][0]);
 }
 
 // The DLL names that a PE image imports (its import directory), lower case, in the order of the image. [] when the bytes are not a PE image.
@@ -232,7 +382,8 @@ function walkDirFiles(rootDir) {
       if (st.isDirectory()) {
         walk(full, [...relParts, ent.name]);
       } else {
-        if (relParts.length === 0 && (ent.name === 'MANIFEST.tsv' || ent.name === 'RESIDUALS.tsv' || ent.name === 'OPCODES.tsv')) continue;
+        // 予約名は大文字・小文字を問わずメタデータとして除く。抽出の側(selectAll)が同じ名前の物を拒否するので、物は残らない
+        if (relParts.length === 0 && RESERVED_TOP_NAMES.has(ent.name.toLowerCase())) continue;
         const guest = [...relParts, ent.name].join('\\');
         const key = guest.toLowerCase();
         if (diskByKey.has(key)) throw new Error(`inventory --from-dir: 大文字小文字違いの重複: ${guest}`);
@@ -307,6 +458,29 @@ export function tsv(rows) {
 }
 
 function main(argv) {
+  if (argv[0] === '--classify-residuals') {
+    const [, dir, out, ...extra] = argv;
+    if (!dir || !out || extra.length > 0) {
+      console.log('usage: tools/installer-files.mjs --classify-residuals DIR OUT.tsv  (DIR は展開済みツリー。RESIDUALS.tsv と OPCODES.tsv を含む)');
+      return 64;
+    }
+    const inventory = buildInventoryFromDir(dir);
+    const residuals = residualRowsOf(path.join(dir, 'RESIDUALS.tsv'));
+    // 導出した宛先の行は展開済み(畳む前の命令数 EXTRACTS.tsv に入る)なので、残余の数からは外して数える。表の guest の数は同じ guest の重複で少なくなるので使わない
+    const placedInTable = residuals.filter((r) => r.reason === 'placed-outside-section').length;
+    assertResidualTotals(writtenCountOf(path.join(dir, 'EXTRACTS.tsv')), residuals.length - placedInTable, extractCountOf(path.join(dir, 'OPCODES.tsv')));
+    const rows = classifyResiduals(residuals, inventory);
+    const unplaced = rows.filter((r) => r.class === 'unplaced-fl-payload');
+    if (unplaced.length > 0) {
+      console.error(`installer-files: エラー: 宛先が未導出の残余 ${unplaced.length} 件(unplaced-fl-payload)。表を書かない(fail-closed): ${unplaced.map((r) => r.entry).join(',')}`);
+      return 1;
+    }
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    fs.writeFileSync(out, residualClassTsv(rows));
+    const counts = RESIDUAL_CLASSES.map((c) => `${c} ${rows.filter((r) => r.class === c).length}`).join(', ');
+    console.log(`installer-files: 残余 ${rows.length} 件を分類した(${counts})`);
+    return 0;
+  }
   if (argv[0] === '--from-dir') {
     const [, dir, out, ...extra] = argv;
     if (!dir || !out || extra.length > 0) {
@@ -329,12 +503,14 @@ function main(argv) {
     const script = new Script(inst);
     const { entries, includedEntryNums } = inspectInstallTree(script, ROOT);
     const read = (off) => streamFile(inst, script.info.dataStart, off);
-    assertSameBytesAcrossSections(entries, read);
-    const residuals = collectResidualExtracts(script, includedEntryNums);
-    const rows = buildInventory({ files: entries, read });
+    const placed = inspectPlacedOutside(script, includedEntryNums, ROOT, read);
+    const all = [...entries, ...placed.entries];
+    assertSameBytesAcrossSections(all, read);
+    const residuals = collectResidualExtracts(script, includedEntryNums, read);
+    const rows = buildInventory({ files: all, read });
     fs.mkdirSync(path.dirname(out), { recursive: true });
     fs.writeFileSync(out, tsv(rows));
-    console.log(`installer-files: ${rows.length} 件を書いた(sha256 がある物は ${rows.length} 件; 未展開 EXTRACTFILE 残余 ${residuals.length} 件)`);
+    console.log(`installer-files: ${rows.length} 件を書いた(sha256 がある物は ${rows.length} 件; 導けた宛先 ${placed.placedNums.size} 件を含む。残余 ${residuals.length} 件)`);
     return 0;
   } finally {
     inst.close();

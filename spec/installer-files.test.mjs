@@ -592,4 +592,274 @@ try {
   ok('tsv: 各行の列の数は 5(空の列も数える)', text.split('\n').slice(2, -1).map((l) => l.split('\t').length), rows.map(() => 5));
 }
 
+// 6. 残余の機械分類(classifyResiduals・treeGuestBySha・assertResidualTotals)と、--classify-residuals の fail-closed(合成の展開ツリー)
+{
+  const inventory = [{ guest: 'Plugins\\Fruity\\a.dll', bytes: '3', sha256: sha256(Buffer.from('aaa')), kind: 'dll', imports: '' }];
+  const residual = (over) => ({ entry: '1', location: 'outside-section', reason: 'outside-section', target: 'x.wav', offset: '0', bytes: '3', sha256: sha256(Buffer.from('zzz')), window: '', ...over });
+  const classOf = (rows, inv = inventory, osOnly) => m.classifyResiduals(rows, inv, osOnly).map((r) => [r.class, r.guest, r.target]);
+  ok('分類: $PLUGINSDIR 宛てと、解決後の $TEMP 宛て($0 -> $TEMP\\b.exe の右側)は installer-only', classOf([residual({ target: '$PLUGINSDIR\\a.dll' }), residual({ target: '$0 -> $TEMP\\b.exe' })]), [
+    ['installer-only', '', '$PLUGINSDIR\\a.dll'],
+    ['installer-only', '', '$TEMP\\b.exe'],
+  ]);
+  ok('分類: 展開ツリーと同じ sha256 は in-tree(guest はツリーの物)', classOf([residual({ target: 'a.dll', sha256: sha256(Buffer.from('aaa')) })]), [['in-tree', 'Plugins\\Fruity\\a.dll', 'a.dll']]);
+  ok('分類: 既定の OS 用の集合は空(出典の無い sha256 を code に置かない。値は実測の成果物から注入する)', m.OS_ONLY_SHA256.size, 0);
+  ok('分類: 既定の集合が空なら、OS 用の物も installer-or-os-only にならず unplaced-fl-payload(fail-closed)', classOf([residual({ target: 'registerAsioDriver.bat', sha256: sha256(Buffer.from('bat')) })]), [['unplaced-fl-payload', '', 'registerAsioDriver.bat']]);
+  ok('分類: $TEMPLATES(SHELL の別の変数)の残余は $TEMP と取り違えず、宛先未導出の unplaced-fl-payload(黙って捨てない)', classOf([residual({ target: '$0 -> $TEMPLATES\\x.flp' })]), [['unplaced-fl-payload', '', '$TEMPLATES\\x.flp']]);
+  const osBytes = Buffer.from('synthetic os-only payload');
+  ok('分類: 注入した OS 用の集合で installer-or-os-only(規則の検証。値は合成)', classOf([residual({ target: 'x.bat', sha256: sha256(osBytes) })], inventory, new Map([[sha256(osBytes), 'synthetic.bat']])), [
+    ['installer-or-os-only', '', 'x.bat'],
+  ]);
+  ok('分類: 注入した OS 用の集合では、導けた宛先(placed)も installer-or-os-only が優先する', classOf([residual({ target: 'x.bat -> Data\\Func\\x.bat', reason: 'placed-outside-section', sha256: sha256(osBytes) })], inventory, new Map([[sha256(osBytes), 'synthetic.bat']])), [
+    ['installer-or-os-only', '', 'Data\\Func\\x.bat'],
+  ]);
+  ok('分類: 導けた宛先(placed-outside-section)は placed-fl-payload で、guest は導いた宛先', classOf([residual({ target: 'x.wav -> Data\\Func\\x.wav', reason: 'placed-outside-section' })]), [
+    ['placed-fl-payload', 'Data\\Func\\x.wav', 'Data\\Func\\x.wav'],
+  ]);
+  ok('分類: 導けた宛先は、展開ツリーに同じ sha256 があっても placed-fl-payload が優先する', classOf([residual({ target: 'x.wav -> Data\\Func\\x.wav', reason: 'placed-outside-section', sha256: sha256(Buffer.from('aaa')) })]), [
+    ['placed-fl-payload', 'Data\\Func\\x.wav', 'Data\\Func\\x.wav'],
+  ]);
+  ok('分類: 宛先が決まらない残余は unplaced-fl-payload(黙って捨てない)', classOf([residual({ target: '$0', reason: 'unresolved-register', window: '1:20,0,0,0,0,0,0' })]), [['unplaced-fl-payload', '', '$0']]);
+  ok('分類: 出力の分類は RESIDUAL_CLASSES のどれか(未知の分類は作らない)', m.classifyResiduals([residual({ target: 'q.bin' }), residual({ target: '$TEMP\\z' })], inventory).every((r) => m.RESIDUAL_CLASSES.includes(r.class)), true);
+  ok('分類: 同じ sha256 の展開ツリーが複数あれば、表の先の guest(treeGuestBySha と同じ)', classOf([residual({ sha256: sha256(Buffer.from('dup')) })], [
+    { guest: 'Shared\\a.dll', sha256: sha256(Buffer.from('dup')) },
+    { guest: 'Plugins\\b.dll', sha256: sha256(Buffer.from('dup')) },
+  ]), [['in-tree', 'Shared\\a.dll', 'x.wav']]);
+  ok('treeGuestBySha: 同じ sha256 は表の先の行(後の行で上書きしない)', [...m.treeGuestBySha([{ guest: 'A', sha256: 's' }, { guest: 'B', sha256: 's' }]).entries()], [['s', 'A']]);
+  const totalsOk = (t, r, e) => {
+    try { m.assertResidualTotals(t, r, e); return true; } catch { return false; }
+  };
+  ok('照合: 表 + 残余 = 全 OP_EXTRACTFILE なら通る', [totalsOk(2, 3, 5), totalsOk(2, 2, 5)], [true, false]);
+  const rejectedGuest = (g) => {
+    try { m.assertSafeGuest(g, 'test'); return false; } catch { return true; }
+  };
+  ok('未解決の NSIS トークン($SH(...)・$LANG(...)・リテラルの $INSTDIR・$OUTDIR)を guest に含めば拒否する', [
+    rejectedGuest('$SH(csidl 0x05)\\x.dll'), rejectedGuest('$LANG(1)\\x.dll'), rejectedGuest('$INSTDIR\\x.dll'), rejectedGuest('Data\\$OUTDIR\\x.dll'),
+  ], [true, true, true, true]);
+  ok('未解決の登録変数($v<n>・$R0)を guest に含めば拒否する(assertSafeGuest に直接渡す)', [
+    rejectedGuest('$v1\\x.dll'), rejectedGuest('Data\\$v42\\x.dll'), rejectedGuest('$R0\\x.dll'), rejectedGuest('Data\\$R9'),
+  ], [true, true, true, true]);
+  const dirs = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-fi-cls-'));
+  try {
+    // written: 展開した OP_EXTRACTFILE の命令数(EXTRACTS.tsv。既定は表の行数)
+    const makeDir = (name, { manifest, residuals, extractCount, written = manifest.length }) => {
+      const d = path.join(dirs, name);
+      for (const [guest, data] of manifest) {
+        const p = path.join(d, ...guest.split('\\'));
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, data);
+      }
+      fs.writeFileSync(path.join(d, 'MANIFEST.tsv'), ['guest\tbytes\tsha256', ...manifest.map(([guest, data]) => `${guest}\t${data.length}\t${sha256(data)}`)].join('\n') + '\n');
+      const rows = residuals.map((r) => [r.entry, 'outside-section', r.reason, r.target, '0', '3', sha256(Buffer.from('zzz')), r.window ?? '', r.stop ?? ''].join('\t'));
+      fs.writeFileSync(path.join(d, 'RESIDUALS.tsv'), ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256\twindow\tstop', ...rows].join('\n') + '\n');
+      fs.writeFileSync(path.join(d, 'OPCODES.tsv'), `opcode\tcount\n20\t${extractCount}\n`);
+      fs.writeFileSync(path.join(d, 'EXTRACTS.tsv'), `written\n${written}\n`);
+      return d;
+    };
+    const runClassify = (d) => {
+      const out = path.join(d, 'out.tsv');
+      const run = spawnSync(process.execPath, [TOOL, '--classify-residuals', d, out], { encoding: 'utf8' });
+      return { status: run.status, out, err: run.stderr };
+    };
+    const prog = Buffer.from('MZ program');
+    const placedData = Buffer.from('placed payload');
+    const plain = makeDir('unplaced', {
+      manifest: [['Program.exe', prog]],
+      residuals: [{ entry: '4', reason: 'unresolved-register', target: '$0', window: '1:20,0,0,0,0,0,0', stop: 'no-assignment' }],
+      extractCount: 2,
+    });
+    const unplacedRun = runClassify(plain);
+    ok('--classify-residuals: 宛先が未導出(unplaced-fl-payload)の残余があれば、終了コード 1 で表を書かない', [unplacedRun.status, fs.existsSync(unplacedRun.out), unplacedRun.err.includes('unplaced-fl-payload')], [1, false, true]);
+    const placed = makeDir('placed', {
+      manifest: [['Program.exe', prog], ['Data\\Func\\x.wav', placedData]],
+      residuals: [
+        { entry: '3', reason: 'placed-outside-section', target: 'x.wav -> Data\\Func\\x.wav' },
+        { entry: '4', reason: 'temp-or-pluginsdir', target: '$PLUGINSDIR\\t.dll' },
+      ],
+      extractCount: 3,
+    });
+    const placedRun = runClassify(placed);
+    const placedRows = fs.existsSync(placedRun.out) ? fs.readFileSync(placedRun.out, 'utf8').split('\n').filter((l) => l !== '' && !l.startsWith('#')).slice(1).map((l) => l.split('\t')) : [];
+    ok('--classify-residuals: 導けた宛先の行は表にも入るが、二重に数えず照合が通り、placed-fl-payload の guest を書く', [
+      placedRun.status,
+      placedRows.map((c) => [c[0], c[7], c[8]]),
+    ], [0, [['3', 'placed-fl-payload', 'Data\\Func\\x.wav'], ['4', 'installer-only', '']]]);
+    const mismatch = makeDir('mismatch', {
+      manifest: [['Program.exe', prog], ['Data\\Func\\x.wav', placedData]],
+      residuals: [{ entry: '3', reason: 'placed-outside-section', target: 'x.wav -> Data\\Func\\x.wav' }],
+      extractCount: 4,
+    });
+    ok('--classify-residuals: 表と残余の合計が全 OP_EXTRACTFILE と一致しなければ、終了コード 1 で何も書かない', [runClassify(mismatch).status, fs.existsSync(path.join(mismatch, 'out.tsv'))], [1, false]);
+  } finally {
+    fs.rmSync(dirs, { recursive: true, force: true });
+  }
+}
+
+// 8. セクション外の関数内の宛先(outsideSectionGuest): 直前の SetOutPath と登録変数の代入から導く。導けない物は残余のまま(outside-section)
+{
+  const { Installer, streamFile } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis.mjs')).href);
+  const { Script } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis-script.mjs')).href);
+  const O = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-fi-outside-'));
+  let seqOut = 0;
+  const outsideRows = (outsideOps) => {
+    const file = path.join(O, `o-${seqOut++}.exe`);
+    fs.writeFileSync(file, nsisInstaller([], { outsideOps }));
+    const inst = new Installer(file);
+    try {
+      return m.collectResidualExtracts(new Script(inst), new Set());
+    } finally {
+      inst.close();
+    }
+  };
+  const outside = (outsideOps) => outsideRows(outsideOps).map((r) => [r.reason, r.target]);
+  const setOut = (dir) => (str) => [11, str(dir), 1, 0, 0, 0, 0];
+  const extract = (name) => (str) => [20, 1, str(name), 0, 0, 0, 0];
+  const assign = (reg, value) => (str) => [27, reg, str(value), 0, 0, 0, 0];
+  const unknown = (str) => [99, 0, 0, 0, 0, 0, 0];
+  try {
+    ok('(g) セクション外: SetOutPath の下の文字列の宛先は導出する(target は 元の名 -> $INSTDIR 配下の相対パス)', outside([setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]), [
+      ['placed-outside-section', 'x.wav -> Data\\Func\\x.wav'],
+    ]);
+    ok('(g) セクション外: 宛先が導出できた残余は stop が空(placed-outside-section は止まった理由を持たない)', outsideRows([setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]).map((r) => [r.reason, r.stop]), [
+      ['placed-outside-section', ''],
+    ]);
+    ok('(g) セクション外: 宛先が導出できない残余の stop は outside-section', outsideRows([extract('x.wav')]).map((r) => [r.reason, r.stop]), [
+      ['outside-section', 'outside-section'],
+    ]);
+    ok('(g) セクション外: 登録変数の代入(相対名)は、抽出の時点の SetOutPath の下に入る', outside([setOut('$INSTDIR\\Data\\Func'), assign(0, 'y.bin'), extract('$0')]), [
+      ['placed-outside-section', '$0 -> Data\\Func\\y.bin'],
+    ]);
+    ok('(g) セクション外: 代入の値が $INSTDIR から始まれば絶対扱いで、$INSTDIR 配下の相対パスになる', outside([setOut('D:\\Elsewhere'), assign(0, '$INSTDIR\\Help\\g.txt'), extract('$0')]), [
+      ['placed-outside-section', '$0 -> Help\\g.txt'],
+    ]);
+    ok('(g) 未知の命令(99)が SetOutPath と抽出の間にあれば、導けず残余のまま', outside([setOut('$INSTDIR\\Data\\Func'), unknown, extract('x.wav')]), [['outside-section', 'x.wav']]);
+    ok('(g) SetOutPath が無ければ導けない', outside([extract('x.wav')]), [['outside-section', 'x.wav']]);
+    ok('(g) SetOutPath の先が $OUTDIR 依存なら導けない', outside([setOut('$OUTDIR\\Sub'), extract('x.wav')]), [['outside-section', 'x.wav']]);
+    ok('(g) SetOutPath の先が $INSTDIR の外なら導けない', outside([setOut('D:\\Elsewhere'), extract('x.wav')]), [['outside-section', 'x.wav']]);
+    ok('(g) SetOutPath が .. で $INSTDIR の外へ出れば導けない(パストラバーサル)', outside([setOut('$INSTDIR\\..\\Evil'), extract('x.wav')]), [['outside-section', 'x.wav']]);
+    ok('(g) SetOutPath の段が . なら導けない', outside([setOut('$INSTDIR\\.\\Data'), extract('x.wav')]), [['outside-section', 'x.wav']]);
+    ok('(g) 代入の相対名が .. で $INSTDIR の外へ出れば導けない', outside([setOut('$INSTDIR\\Data'), assign(0, '..\\..\\x.bin'), extract('$0')]), [['outside-section', '$0']]);
+    ok('(g) 代入の値が $PLUGINSDIR 宛てなら導けない(インストーラ専用)', outside([setOut('$INSTDIR\\Data\\Func'), assign(0, '$PLUGINSDIR\\t.dll'), extract('$0')]), [
+      ['outside-section', '$0'],
+    ]);
+    ok('(g) セクション外: 文字どおりの $100 で始まる名前は未解決の変数ではなく、導ける(assertSafeGuest の字句境界と同じ)', outside([setOut('$INSTDIR\\Data\\Func'), extract('$100 Bill.wav')]), [
+      ['placed-outside-section', '$100 Bill.wav -> Data\\Func\\$100 Bill.wav'],
+    ]);
+    ok('(g) セクション外: 導いた宛先に未解決の登録変数($R0)が残るなら導けない(表に出さず残余のまま)', outside([setOut('$INSTDIR\\Data\\$R0'), extract('x.wav')]), [
+      ['outside-section', 'x.wav'],
+    ]);
+    ok('(g) セクション外: リテラルの $INSTDIR 宛ては、SetOutPath の先に関係なく $INSTDIR 配下の相対パスになる(二重の接頭辞を作らない)', outside([setOut('$INSTDIR\\Plugins'), extract('$INSTDIR\\Plugins\\x.dll')]), [
+      ['placed-outside-section', '$INSTDIR\\Plugins\\x.dll -> Plugins\\x.dll'],
+    ]);
+    const jumpInto = (str, at) => [2, at + 2, 0, 0, 0, 0, 0];
+    ok('(g) SetOutPath と抽出の間へ飛ぶ分岐(番号 2 の飛び先が抽出の位置)があれば導けない', outside([jumpInto, setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]), [
+      ['outside-section', 'x.wav'],
+    ]);
+    ok('(h) 導いた宛先が伏せ字の対象の名前(Image-Line)を含めば導けない(残余表と表の guest を一致させるため)', outside([setOut('$INSTDIR\\Image-Line\\Data'), extract('x.wav')]), [
+      ['outside-section', 'x.wav'],
+    ]);
+    // 導けた宛先の中身が OS 用(osOnly)なら、展開せず(placed に入れず)残余のまま。分類は installer-or-os-only(OS 用の判定が優先)
+    const osData = Buffer.from('os-only payload');
+    const osFile = path.join(O, 'os-only-placed.exe');
+    fs.writeFileSync(osFile, nsisInstaller([{ dir: 'Data', name: 'Dummy.bin', data: osData }], { outsideOps: [setOut('$INSTDIR\\Data\\Func'), extract('x.wav')] }));
+    const osInst = new Installer(osFile);
+    try {
+      const sc = new Script(osInst);
+      const readOs = (off) => streamFile(osInst, sc.info.dataStart, off);
+      const included = m.inspectInstallTree(sc, 'install').includedEntryNums;
+      const osSet = new Map([[sha256(osData), 'synthetic-os-only']]);
+      ok('(h) 導けた宛先: 読み(read)が無いか、OS 用の集合が空なら placed-fl-payload として展開する', [
+        m.inspectPlacedOutside(sc, included, 'install').placedNums.size,
+        m.inspectPlacedOutside(sc, included, 'install', readOs, new Map()).placedNums.size,
+      ], [1, 1]);
+      ok('(h) 導けた宛先でも、中身が OS 用なら placed に入れず、展開もしない(inspectPlacedOutside)', [
+        m.inspectPlacedOutside(sc, included, 'install', readOs, osSet).placedNums.size,
+        m.inspectPlacedOutside(sc, included, 'install', readOs, osSet).entries.length,
+      ], [0, 0]);
+      const osRows = m.collectResidualExtracts(sc, included, readOs, osSet);
+      ok('(h) OS 用の導けた宛先は残余の reason が outside-section のまま(placed-outside-section の行にしない)', osRows.map((r) => [r.reason, r.target, r.stop]), [
+        ['outside-section', 'x.wav', 'outside-section'],
+      ]);
+      ok('(h) OS 用の導けた宛先の残余は installer-or-os-only に分類する(表には入らない)', m.classifyResiduals(osRows, [], osSet).map((r) => r.class), ['installer-or-os-only']);
+      const plainRows = m.collectResidualExtracts(sc, included, readOs, new Map());
+      ok('(h) 対照: OS 用でなければ同じ残余は placed-outside-section で、分類は placed-fl-payload', [
+        plainRows.map((r) => r.reason),
+        m.classifyResiduals(plainRows, [], new Map()).map((r) => r.class),
+      ], [['placed-outside-section'], ['placed-fl-payload']]);
+    } finally {
+      osInst.close();
+    }
+    const litFile = path.join(O, 'literal-instdir.exe');
+    fs.writeFileSync(litFile, nsisInstaller([{ dir: '', name: '$INSTDIR\\Plugins\\x.dll', data: Buffer.from('lit') }]));
+    const litInst = new Installer(litFile);
+    try {
+      ok('(g) installTree: リテラルの $INSTDIR 宛ては、$INSTDIR 配下の相対パスになる(二重の接頭辞を作らない)', m.inspectInstallTree(new Script(litInst), 'install').entries.map(([guest]) => guest), ['Plugins\\x.dll']);
+    } finally {
+      litInst.close();
+    }
+  } finally {
+    fs.rmSync(O, { recursive: true, force: true });
+  }
+}
+
+// 9. 全 OP_EXTRACTFILE の照合(assertExtractPartition: 命令番号で、展開か残余のどちらか 1 回ずつ)と、同じ guest を 2 命令が抽出するインストーラの --all → --classify-residuals
+{
+  const { Installer } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis.mjs')).href);
+  const { Script } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis-script.mjs')).href);
+  const P = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-fi-part-'));
+  try {
+    const twoFile = path.join(P, 'two.exe');
+    fs.writeFileSync(twoFile, nsisInstaller([
+      { dir: 'Data', name: 'a.dat', data: Buffer.from('a') },
+      { dir: 'Data', name: 'b.dat', data: Buffer.from('b') },
+    ]));
+    const reader = new Installer(twoFile);
+    try {
+      const sc = new Script(reader);
+      const ext = [...sc.words.keys()].filter((n) => sc.words[n][0] === 20);
+      const verdict = (w, u) => {
+        try {
+          m.assertExtractPartition(sc, w, u);
+          return 'accepted';
+        } catch {
+          return 'threw';
+        }
+      };
+      ok('assertExtractPartition: 全 OP_EXTRACTFILE(命令 1 と 3)を展開と残余に 1 回ずつ数えれば通る', [ext, verdict([1], [3]), verdict([], [1, 3])], [[1, 3], 'accepted', 'accepted']);
+      ok('assertExtractPartition: 抜けた命令(3 が展開にも残余にも無い)があれば落ちる', verdict([1], []), 'threw');
+      ok('assertExtractPartition: 展開と残余の両方に入った命令があれば落ちる(二重に数えた)', verdict([1, 3], [3]), 'threw');
+      ok('assertExtractPartition: OP_EXTRACTFILE でない命令(0 は SetOutPath)が入れば落ちる', verdict([0], [1, 3]), 'threw');
+      ok('assertExtractPartition: 番号が範囲外(存在しない命令)が入れば落ちる', verdict([1], [3, 999]), 'threw');
+    } finally {
+      reader.close();
+    }
+
+    // 同じ guest(節 0 の Shared\a.dll と節 1 の shared\A.dll)を 2 命令が抽出する。内容は同じ。表の guest は 1 件、命令は 2 件
+    const dupInst = path.join(P, 'dup.exe');
+    fs.writeFileSync(dupInst, nsisInstaller([{ dir: 'Shared', name: 'a.dll', data: Buffer.from('root') }], {
+      extraSections: [[{ dir: 'shared', name: 'A.dll', data: Buffer.from('root') }]],
+    }));
+    const dupOut = path.join(P, 'dup-out');
+    const dupRun = spawnSync(process.execPath, [path.join(ROOT, 'tools/installer-extract.mjs'), dupInst, dupOut, '--all'], { encoding: 'utf8' });
+    ok('--all: 同じ guest を 2 命令が抽出し、内容が同じなら終了コード 0 で書く', dupRun.status, 0);
+    ok('EXTRACTS.tsv: 展開した命令数は畳む前の 2 件(表の guest は 1 件)', fs.readFileSync(path.join(dupOut, 'EXTRACTS.tsv'), 'utf8'), 'written\n2\n');
+    const dupClasses = path.join(P, 'dup-classes.tsv');
+    const dupCls = spawnSync(process.execPath, [TOOL, '--classify-residuals', dupOut, dupClasses], { encoding: 'utf8' });
+    ok('--classify-residuals: 同じ guest を 2 命令が抽出する正当なインストーラの後でも、照合が通り終了コード 0 で残余表を書く', [dupCls.status, fs.existsSync(dupClasses)], [0, true]);
+    ok('--from-dir: EXTRACTS.tsv を含む --all の出力を、予約済みとして除き、表として読める(終了コード 0)', spawnSync(process.execPath, [TOOL, '--from-dir', dupOut, path.join(P, 'from-dup.tsv')], { encoding: 'utf8' }).status, 0);
+
+    fs.writeFileSync(path.join(dupOut, 'EXTRACTS.tsv'), 'written\n1\n');
+    const shortClasses = path.join(P, 'short-classes.tsv');
+    const shortCls = spawnSync(process.execPath, [TOOL, '--classify-residuals', dupOut, shortClasses], { encoding: 'utf8' });
+    ok('--classify-residuals: 展開した命令数が全 OP_EXTRACTFILE と合わなければ(EXTRACTS.tsv を 1 に改ざん)終了コード 1 で表を書かない', [shortCls.status, fs.existsSync(shortClasses)], [1, false]);
+
+    fs.rmSync(path.join(dupOut, 'EXTRACTS.tsv'));
+    const noExtracts = spawnSync(process.execPath, [TOOL, '--classify-residuals', dupOut, path.join(P, 'none-classes.tsv')], { encoding: 'utf8' });
+    ok('--classify-residuals: EXTRACTS.tsv が無ければ、終了コード 0 以外で表を書かない', [noExtracts.status !== 0, fs.existsSync(path.join(P, 'none-classes.tsv'))], [true, false]);
+
+    ok('RESERVED_TOP_NAMES: EXTRACTS.tsv も予約済み(--from-dir の走査で除く。展開した物と衝突しない)', m.RESERVED_TOP_NAMES.has('extracts.tsv'), true);
+  } finally {
+    fs.rmSync(P, { recursive: true, force: true });
+  }
+}
+
 process.exitCode = failed ? 1 : 0;
