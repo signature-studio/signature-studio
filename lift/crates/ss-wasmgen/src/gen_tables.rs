@@ -99,7 +99,7 @@ struct ModMeta {
     swaps: Vec<(u64, String)>,
     hles: Vec<(u64, String)>,
     iat_rows: Vec<(u64, String)>,
-    /// Static imports with no IAT row: the name has no row in the table, or the import is by ordinal (never looked up).
+    /// Static imports with no IAT row: neither the name nor the ordinal (`#<n>`) has a row in the table.
     skipped_imports: usize,
     /// Delay-loaded imports; gen-tables emits no IAT row for them.
     delay_imports: usize,
@@ -131,13 +131,11 @@ fn inspect_pe(pe_filename: String, bytes: &[u8], args: &[String]) -> Result<ModM
         Ok(imps) => {
             for imp in imps {
                 for ent in imp.entries {
-                    let found = match &ent.symbol {
-                        ss_pe::ImportSymbol::Name { name, .. } => {
-                            ss_wasmgen::imports_table::lookup(&format!("{}!{}", imp.dll, name))
-                        }
-                        ss_pe::ImportSymbol::Ordinal(_) => None,
+                    let api = match &ent.symbol {
+                        ss_pe::ImportSymbol::Name { name, .. } => name.clone(),
+                        ss_pe::ImportSymbol::Ordinal(n) => format!("#{n}"),
                     };
-                    match found {
+                    match ss_wasmgen::imports_table::lookup(&format!("{}!{api}", imp.dll)) {
                         Some((fn_name, _)) => iat_rows.push((ent.iat_va, fn_name.to_string())),
                         None => skipped_imports += 1,
                     }
@@ -285,7 +283,7 @@ fn run(argv: &[String]) -> Result<(), String> {
     let skipped: usize = metas.iter().map(|m| m.skipped_imports).sum();
     let delayed: usize = metas.iter().map(|m| m.delay_imports).sum();
     eprintln!(
-        "gen-tables: {skipped} static imports without an IAT row (no table row by name, or by ordinal), {delayed} delay-loaded imports without an IAT row; `ss-wasmgen audit-imports` lists them"
+        "gen-tables: {skipped} static imports without an IAT row (no table row for the name or the ordinal), {delayed} delay-loaded imports without an IAT row; `ss-wasmgen audit-imports` lists them"
     );
 
     // Collect dispatch table rows: swap entries + extra rows + response table pseudo-VAs.

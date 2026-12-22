@@ -645,3 +645,27 @@ opengl32.dll glEnableVertexAttribArray ss_imp_glEnableVertexAttribArray
 opengl32.dll glDisableVertexAttribArray ss_imp_glDisableVertexAttribArray
 opengl32.dll glDrawArrays ss_imp_glDrawArrays
 opengl32.dll glDrawElements ss_imp_glDrawElements
+# Issue #2711 (PROVISIONAL, "no network" answers; runtime/ss_wall_net.c): the ws2_32 and iphlpapi imports of the FL Studio Mobile body that no row answered. The body imports ws2_32 by ordinal
+# (ss-wasmgen audit-imports: 20 static-ordinal rows), so the rows name the number; the names are those of Wine's ws2_32.spec. tests/net_walls_imports.rs checks these rows against
+# tests/fixtures/fl-studio-mobile-net-imports.txt (the import directory of the body) and the Wine names against tests/fixtures/wine-ws2_32-ordinals.txt.
+ws2_32.dll #1 ss_imp_accept
+ws2_32.dll #2 ss_imp_bind
+ws2_32.dll #3 ss_imp_closesocket
+ws2_32.dll #4 ss_imp_connect
+ws2_32.dll #6 ss_imp_getsockname
+ws2_32.dll #8 ss_imp_htonl
+ws2_32.dll #9 ss_imp_htons
+ws2_32.dll #11 ss_imp_inet_addr
+ws2_32.dll #13 ss_imp_listen
+ws2_32.dll #16 ss_imp_recv
+ws2_32.dll #17 ss_imp_recvfrom
+ws2_32.dll #18 ss_imp_select
+ws2_32.dll #19 ss_imp_send
+ws2_32.dll #20 ss_imp_sendto
+ws2_32.dll #21 ss_imp_setsockopt
+ws2_32.dll #22 ss_imp_shutdown
+ws2_32.dll #23 ss_imp_socket
+ws2_32.dll #57 ss_imp_gethostname
+ws2_32.dll #115 ss_imp_WSAStartup
+ws2_32.dll #116 ss_imp_WSACleanup
+iphlpapi.dll GetAdaptersInfo ss_imp_GetAdaptersInfo

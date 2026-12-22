@@ -1,10 +1,11 @@
 //! Issue #2510 (IMP-01): every import named by the repo's fixed inputs is answered, across all modules.
 //!
 //! A DLL import (`dll!API`) is answered only by a row of the response table: a row of TABLE (ss-wasmgen imports_table.rs) or of the shipping list that
-//! plugins.rs gives to EXTRA_IMPORTS. gen-tables gives an IAT row only to a name with such a row (gen_tables.rs, inspect_pe), and a delay-loaded name is
+//! plugins.rs gives to EXTRA_IMPORTS. gen-tables gives an IAT row only to an import with such a row (gen_tables.rs, inspect_pe), and a delay-loaded name is
 //! answered through the same rows by GetProcAddress (ss_resp_table, ss_modules.c). A definition alone does not answer a DLL import: the lifted code reaches
-//! the runtime function only through its IAT slot, and without a row the slot stops at run time (ss_import_stop). An ordinal import (`#n`) is answered by no
-//! row: gen-tables gives an ordinal no IAT row (ImportSymbol::Ordinal), and GetProcAddress finds a row by name only. A C-side name (harness/hyb/c-imports-engine.txt,
+//! the runtime function only through its IAT slot, and without a row the slot stops at run time (ss_import_stop). An ordinal import (`#n`) is answered by a row
+//! whose API is the same `#n` (Issue #2711): gen-tables looks an ordinal up the way it looks a name up (gen_tables.rs, inspect_pe), and the row names the export by
+//! its number (ws2_32.dll #1 in ship6-imports.txt). GetProcAddress finds a row by name only. A C-side name (harness/hyb/c-imports-engine.txt,
 //! the `--c-imports` list of ss-build) has no DLL: the lifted code calls its `ss_imp_<name>` directly, so a row or a runtime definition answers it.
 //!
 //! The inputs are every `*-imports.txt` of harness/seeds (static, delay-loaded and ordinal names alike; wrp1-held-imports.txt included, so a held pair fails),
@@ -155,13 +156,13 @@ fn runtime_imp_names() -> BTreeSet<String> {
     out
 }
 
-/// Whether the import is answered. A DLL import is answered by a row of `table` with its (dll, API) pair, never when it is an ordinal (`#n`). A C-side
+/// Whether the import is answered. A DLL import is answered by a row of `table` with its (dll, API) pair, an ordinal (`#n`) included. A C-side
 /// name is answered by a row or by a runtime definition.
 fn answered(module: &str, api: &str, func: &str, table: &[Row], defined: &BTreeSet<String>) -> bool {
     if module.is_empty() {
         defined.contains(func) || table.iter().any(|r| r.func == func)
     } else {
-        !api.starts_with('#') && table.iter().any(|r| r.dll.eq_ignore_ascii_case(module) && r.api == api)
+        table.iter().any(|r| r.dll.eq_ignore_ascii_case(module) && r.api == api)
     }
 }
 
@@ -203,7 +204,7 @@ fn every_import_of_the_fixed_inputs_is_answered() {
     );
 }
 
-/// The check itself: a DLL import with only a definition is not answered, no row answers an ordinal import, and a definition answers a C-side name.
+/// The check itself: a DLL import with only a definition is not answered, a row answers the import of its own (dll, API) pair (an ordinal too), and a definition answers a C-side name.
 #[test]
 fn a_definition_alone_answers_only_a_c_side_name() {
     let table = vec![
@@ -221,7 +222,9 @@ fn a_definition_alone_answers_only_a_c_side_name() {
     let defined: BTreeSet<String> = ["ss_imp_Other", "ss_imp_Sleep"].into_iter().map(String::from).collect();
     assert!(answered("kernel32.dll", "Sleep", "ss_imp_Sleep", &table, &defined));
     assert!(!answered("kernel32.dll", "Other", "ss_imp_Other", &table, &defined));
-    assert!(!answered("d2d1.dll", "#1", "ss_imp_Ordinal1", &table, &defined));
+    assert!(answered("d2d1.dll", "#1", "ss_imp_Ordinal1", &table, &defined));
+    assert!(!answered("d2d1.dll", "#2", "ss_imp_Ordinal2", &table, &defined));
+    assert!(!answered("kernel32.dll", "#1", "ss_imp_Ordinal1", &table, &defined));
     assert!(answered("", "Other", "ss_imp_Other", &table, &defined));
     assert!(!answered("", "Missing", "ss_imp_Missing", &table, &defined));
 }

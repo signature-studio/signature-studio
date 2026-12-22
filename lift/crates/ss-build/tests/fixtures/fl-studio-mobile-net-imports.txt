@@ -1,0 +1,29 @@
+# Issue #2711: the ws2_32.dll, iphlpapi.dll and comdlg32.dll imports of the FL Studio Mobile body (Plugins\Fruity\Generators\FL Studio Mobile\FL Studio Mobile_x64.dll,
+# 12141568 bytes, SHA-256 33cb1a74623d0602cb9aaf2dde5c948aa11c4dccac9e5bbcbb50853c6b76f82b). The rows are the static import directory of the image, one row per entry:
+# <dll> <API> <kind>, where the kind is the kind of ss-wasmgen audit-imports (static-name or static-ordinal). The image has no delay-loaded import.
+# The image is not in the repo; the test reads this copy (tests/net_walls_imports.rs). The copy can be checked against the extracted image with the audit of ss-wasmgen:
+#   ss-wasmgen audit-imports --out <tsv> "<extracted FL Studio Mobile_x64.dll>"
+#   awk -F'\t' '$1 == "ws2_32.dll" || $1 == "iphlpapi.dll" || $1 == "comdlg32.dll" { print $1, $2, $3 }' <tsv>
+# The copy was read with that audit on 2026-12-22 (the image has 228 distinct static imports: 208 by name, 20 by ordinal).
+ws2_32.dll #1 static-ordinal
+ws2_32.dll #2 static-ordinal
+ws2_32.dll #3 static-ordinal
+ws2_32.dll #4 static-ordinal
+ws2_32.dll #6 static-ordinal
+ws2_32.dll #8 static-ordinal
+ws2_32.dll #9 static-ordinal
+ws2_32.dll #11 static-ordinal
+ws2_32.dll #13 static-ordinal
+ws2_32.dll #16 static-ordinal
+ws2_32.dll #17 static-ordinal
+ws2_32.dll #18 static-ordinal
+ws2_32.dll #19 static-ordinal
+ws2_32.dll #20 static-ordinal
+ws2_32.dll #21 static-ordinal
+ws2_32.dll #22 static-ordinal
+ws2_32.dll #23 static-ordinal
+ws2_32.dll #57 static-ordinal
+ws2_32.dll #115 static-ordinal
+ws2_32.dll #116 static-ordinal
+iphlpapi.dll GetAdaptersInfo static-name
+comdlg32.dll GetSaveFileNameW static-name
