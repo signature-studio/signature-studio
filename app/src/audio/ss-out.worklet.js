@@ -64,7 +64,6 @@ class SsOut extends AudioWorkletProcessor {
     this.peak = 0;
     this.sumSq = 0;
     this.n = 0;
-    this.steadyRun = 0;
     this.cp = null;
     this.port.onmessage = (ev) => {
       const m = ev.data;
@@ -177,16 +176,14 @@ class SsOut extends AudioWorkletProcessor {
         if (run > Atomics.load(h, W.UR_MAXRUN)) Atomics.store(h, W.UR_MAXRUN, run);
         if (!warm) Atomics.add(h, W.UR_STARTUP, 1);
         else {
+          // after warm-up no run began before it (WARM is set by a complete quantum, which ends the run), so the shared run count is the steady run; the stand-in (soft-sink.ts) counts the same way
           Atomics.add(h, W.UR_STEADY, 1);
-          this.steadyRun++;
-          if (this.steadyRun === 1) Atomics.add(h, W.UR_STEADY_RUNS, 1);
-          if (this.steadyRun > Atomics.load(h, W.UR_STEADY_MAXRUN))
-            Atomics.store(h, W.UR_STEADY_MAXRUN, this.steadyRun);
+          if (run === 1) Atomics.add(h, W.UR_STEADY_RUNS, 1);
+          if (run > Atomics.load(h, W.UR_STEADY_MAXRUN)) Atomics.store(h, W.UR_STEADY_MAXRUN, run);
           if (Atomics.load(h, W.UR_FIRST_AFTER_WARM) === 0) Atomics.store(h, W.UR_FIRST_AFTER_WARM, qp);
         }
       } else {
         Atomics.store(h, W.UR_CURRUN, 0);
-        this.steadyRun = 0;
         if (!warm) Atomics.store(h, W.WARM, 1);
       }
       Atomics.add(h, W.RD, n);

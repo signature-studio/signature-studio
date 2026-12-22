@@ -13,6 +13,7 @@ import {
   STATE_PLAYING,
 } from '../../src/audio/ring-layout.ts';
 import { UnderrunStats } from '../../src/audio/underrun.ts';
+import { StandInCounters } from '../../src/audio/soft-sink.ts';
 import { makeAudioSabState, publishPlanar, type AudioSabState } from '../../src/audio/transport-sab.ts';
 
 // The real AudioWorkletProcessor source (src/audio/ss-out.worklet.js) is evaluated here with a minimal AudioWorkletGlobalScope, and process() is driven with a scripted ring. Nothing is re-implemented in the test:
@@ -433,5 +434,73 @@ describe('the holes the output plays are counted (decision 0175, S-ur-hole)', ()
     for (let i = 0; i < 28; i++) quantum(t);
     const c = readCounters(t.h);
     expect([c.rd, c.urQuanta, c.urFrames, c.urSteady, c.warm]).toEqual([4608, 8, 1024, 0, true]);
+  });
+});
+
+/** the counters the parity tests compare: the read cursor, the quanta, the underruns and the warm-up */
+const view = (h: Int32Array): number[] => {
+  const c = readCounters(h);
+  return [
+    c.rd,
+    c.quanta,
+    c.playing,
+    c.urQuanta,
+    c.urFrames,
+    c.urRuns,
+    c.urMaxRun,
+    c.urCurRun,
+    c.urStartup,
+    c.urFirstAfterWarm,
+    c.urSteady,
+    c.urSteadyRuns,
+    c.urSteadyMaxRun,
+    c.warm ? 1 : 0,
+  ];
+};
+
+describe('the stand-in consumer counts what the worklet counts on the same ring (decision 0175, no gesture)', () => {
+  it('quantum by quantum, with the same publishes and the same read cursor, the stand-in writes the counters the worklet writes', () => {
+    const t = makeProc();
+    set(t, STATE_PLAYING);
+    const h2 = new Int32Array(makeRingBuffer(CAP, RATE), 0, 32);
+    Atomics.store(h2, W.STATE, STATE_PLAYING);
+    const stand = new StandInCounters(h2);
+    const pattern = [600, 0, 0, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 500, 0, 0, 0, 0, 0, 0];
+    for (let i = 0; i < 80; i++) {
+      publish(t, pattern[i % pattern.length]!, 0.1);
+      Atomics.store(h2, W.WR, Atomics.load(t.h, W.WR));
+      quantum(t);
+      stand.span(Atomics.load(h2, W.RD) >>> 0, 128);
+      Atomics.add(h2, W.RD, 128);
+    }
+    expect(view(h2)).toEqual(view(t.h));
+    const c = readCounters(h2);
+    expect(c.urQuanta).toBeGreaterThan(0);
+    expect(c.urSteady).toBeGreaterThan(0);
+    expect(c.playing - c.urQuanta).toBeGreaterThan(0);
+  });
+
+  it('with holes (frames the engine skipped while the device was not playing): the stand-in counts the holes the worklet counts, on the same ring', () => {
+    const t = makeProc();
+    const tx = makeAudioSabState({ sab: t.sab, cap: CAP, dataOffset: DATA_OFFSET });
+    const mem = new ArrayBuffer(CAP * 8);
+    set(t, STATE_OPEN);
+    new Float32Array(mem, 0, 512).fill(0.5);
+    new Float32Array(mem, CAP * 4, 512).fill(-0.5);
+    publishPlanar(tx, mem, 0, CAP * 4, 512, 512); // frames 0..511 skipped (holes), 512..1023 published
+    set(t, STATE_PLAYING);
+    const h2 = new Int32Array(makeRingBuffer(CAP, RATE), 0, 32);
+    Atomics.store(h2, W.STATE, STATE_PLAYING);
+    Atomics.store(h2, W.WR, Atomics.load(t.h, W.WR));
+    new Uint8Array(h2.buffer, DATA_OFFSET + CAP * 8, CAP).set(new Uint8Array(t.sab, DATA_OFFSET + CAP * 8, CAP));
+    const stand = new StandInCounters(h2);
+    for (let i = 0; i < 10; i++) {
+      quantum(t);
+      stand.span(Atomics.load(h2, W.RD) >>> 0, 128);
+      Atomics.add(h2, W.RD, 128);
+    }
+    const c = readCounters(t.h);
+    expect([c.urQuanta, c.urFrames, c.urStartup, c.urSteady]).toEqual([6, 768, 4, 2]); // the holes 0..511, and 1024..1279 not yet published
+    expect(view(h2)).toEqual(view(t.h));
   });
 });
