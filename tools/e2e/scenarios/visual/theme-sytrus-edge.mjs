@@ -1,5 +1,5 @@
 // visual/theme-sytrus-edge: theme Sytrus: the Settings window's edges are sharp.
-// Known (Issue #1496 run, 2026-11-26): the window's top side reads a 3 device px frame (the criterion is 1 or 2); whether the product draws it or the reading counts a gradient is not checked yet.
+// Known (run 50715486641 at 95711bf9, not re-measured): the failing item is the contrast across the edge (7, 1, 7, 7 on the left, right, top, bottom; the criterion is 20). The frame (2 device px, criterion 2 or less) and the blur (0 px) pass. See docs/sytrus-settings-edge-2921.md.
 import { defineScenario } from '../../lib/scenario.mjs';
 import { themeEdge } from '../../lib/visual.mjs';
 
