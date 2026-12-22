@@ -19,6 +19,7 @@ import { guestUserFiles } from './guest-user-files.ts';
 import { HostFiles, installHostFiles } from './hostfiles.ts';
 import { hasJspi, wrapPromising, wrapSuspending } from './jspi.ts';
 import { LazyByteClient, LazyFileSource } from './lazy-file.ts';
+import { MidiPortTable, pthreadMidiImports } from './midi-ports.ts';
 import { isFileOp } from './reg-journal.ts';
 import { releaseThreadJoin } from './thread-done.ts';
 import {
@@ -62,6 +63,8 @@ export interface PthreadWorkerInit {
   doneFutexPtr: number;
   maxPages: number;
   audioSab: PthreadAudioSab | null;
+  /** AUD-01: the page's MIDI ports (midi-ports.ts) */
+  midi: SharedArrayBuffer | null;
   xmod: XmodSyncDescriptor;
 }
 
@@ -85,7 +88,19 @@ self.onmessage = (ev: MessageEvent<PthreadWorkerInit | XmodModuleMessage | XmodR
 };
 
 async function runPthread(init: PthreadWorkerInit): Promise<void> {
-  const { module, memory, tid, cStackTop, tlsPtr, pthreadPtr, doneFutexPtr, maxPages, audioSab, xmod: xmodDesc } = init;
+  const {
+    module,
+    memory,
+    tid,
+    cStackTop,
+    tlsPtr,
+    pthreadPtr,
+    doneFutexPtr,
+    maxPages,
+    audioSab,
+    midi: midiSab,
+    xmod: xmodDesc,
+  } = init;
   const aud = audioSab ? makeAudioSabState(audioSab) : null;
   const userFiles = guestUserFiles((request) => self.postMessage(request));
   const decOut = new TextDecoder();
@@ -322,12 +337,10 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     ss_clip_host_write: (): void => {},
     ss_clip_host_read: (): number => 0,
     ss_clip_host_probe: (): number => 0,
-    ss_midi_host_count: (): number => 0,
-    ss_midi_host_port: (): number => 0,
-    ss_midi_host_send: (): void => {},
-    ss_midi_host_long_byte: (): void => {},
-    ss_midi_host_long_send: (): void => {},
-    ss_js_midi_poll: (): number => 0,
+    // AUD-01: the ports are read from the table the engine Worker writes; a message goes to the engine Worker, which sends it to the page
+    ...pthreadMidiImports(midiSab ? new MidiPortTable(midiSab) : null, (token, bytes) =>
+      self.postMessage({ t: 'midi-out', token, bytes }),
+    ),
     // The browser's output list is held by the engine Worker only (audio/worker-hook.ts). A guest thread on a pthread can still call DirectSoundCreate (runtime/ss_dsound.c create), so a pthread lists no device and refuses a non-default GUID at once (OUTPUT_FAILURE.noOutputList). No switch is tried there, so there is no fallback either (-1: not attempted). A default route is taken as done: the engine Worker's own answer is the one that counts for the output.
     ss_js_audio_output_count: (): number => 0,
     ss_js_audio_output_name: (): number => 0,

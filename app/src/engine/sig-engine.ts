@@ -58,6 +58,8 @@ export interface EngineHost {
   midiSend?(token: number, bytes: Uint8Array): void;
   /** AUD-01: the messages of the inputs the page has received and the engine has not taken yet (at most max): the port token and the packed message */
   midiTake?(max: number): { token: number; msg: number }[];
+  /** AUD-01: the page's MIDI ports as the OS pthreads read them (midi-ports.ts); absent = a pthread sees zero devices */
+  midiTable?: SharedArrayBuffer;
   /** decision 0280: scheduler-point input ring polling; absent = input is taken at idle only */
   inputPoll?(ptr: number, max: number): number;
   inputDone?(ptr: number, n: number): void;
@@ -165,6 +167,7 @@ export class SigEngine {
       ...(host.midiPort ? { midiPort: (dir: number, index: number) => host.midiPort?.(dir, index) ?? 0 } : {}),
       ...(host.midiSend ? { midiSend: (token: number, bytes: Uint8Array) => host.midiSend?.(token, bytes) } : {}),
       ...(host.midiTake ? { midiTake: (max: number) => host.midiTake?.(max) ?? [] } : {}),
+      ...(host.midiTable ? { midiTable: host.midiTable } : {}),
       ...(assets.memoryOptions ? { memoryOptions: assets.memoryOptions } : {}),
     });
   }
