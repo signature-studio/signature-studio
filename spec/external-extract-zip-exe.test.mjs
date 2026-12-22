@@ -1,9 +1,29 @@
 #!/usr/bin/env node
 // spec/external-extract-zip-exe.test.mjs : pure-repo synthetic unit tests for L-133:
 // - Inno Setup 6.0.0 (u) parsing & fail-closed validation
-// - Single-.exe-in-.zip unwrapping (max recursion depth 1, fail-closed on multi-.exe, non-installer, and nested zip-in-zip)
+// - Nested archive unwrapping (max depth 2, the measured Kilohearts chain; fail-closed on multi-.exe, non-installer, PE-only .exe, and depth > 2)
 // - ci/external-extra.tsv + ci/artifacts.lock (extraInstallers / lockKeyForName) for the 3 new Valhalla small-group entries
 // - model-router.mjs detectExternalGroups() matching & Non-Goals exclusion for Valhalla Freq Echo, Space Modulator, Supermassive
+// 実測記録（Issue #2908、7-Zip 26.00、復元済みの lift/out-app/external-extra/kilohearts/Kilohearts Offline Installer.zip を sevenZipList で段ごとに一覧し、HEAD で再確認）:
+// - 段 0（外側 zip）: 2 件。`Kilohearts Installer.exe`（PE のみのローダー）と `payload.dat`（zip 形式）。
+// - 段 0 の `Kilohearts Installer.exe`: 7-Zip の一覧は 215 件で、すべて PE 自身の節（.text .rdata .data .pdata .reloc _RDATA CERTIFICATE）と .rsrc/ 以下の資源。
+//   アーカイブ項目は無く、isPeLoader は真になる（PE のみのローダーと判定する）。
+// - 段 1（payload.dat）: 90 件（ディレクトリ項目を除く）。`X.zip/<hash>` が 89 件（すべて zip 形式と確認）と index.json 1 件。VST3 を含むのは
+//   `windows.zip/1ccb1df8c8f10745` の 1 件だけで、残りの 88 件はプリセット・データ系の zip。holdsVst3 は 89 件を 1 件ずつ一時ファイルへ展開して判定する。
+// - 段 2（windows.zip/1ccb1df8c8f10745）: 143 件。`*.vst3_64` 47 件、`*.vst2_64` 47 件、`*.aaxplugin` 47 件、`HeartCore.core_64` 1 件、
+//   `product_index.json` 1 件。入れ子のアーカイブと .exe は無いので、深さ 2 の段は直接一致で取り出せる（refuseDeeper は拒否しない）。
+// - inputs/external-plugins.tsv の Kilohearts Offline Installer.zip の VST3 行は 47 件（形式 VST3(VST2 と同じ PE)）。HEAD の `extract.mjs --extra kilohearts` は 24 秒・終了コード 0 で、
+//   47 件を取り出し、各件の大きさ・sha256・import が表の行と一致した（47/47）。HeartCore.core_64 は「共有コア」の行で VST3 行ではない。
+// - 段の判定規則: 兄弟項目が zip かは名前ではなく先頭 4 バイトの zip 署名で判定する（isZipSignature）。段 0 の `.exe` と並存する項目も同じ判定で、読めない項目は段ごと拒否する。
+//   深さ 2 の段は、名前が .exe・.zip の項目か、zip 署名の項目が 1 件でもあれば拒否する（refuseDeeper）。
+// - 基底（origin/main）の同じ実行は終了コード 1 で、`Carve EQ: extracted/Kilohearts Offline Installer/windows/Carve EQ.vst3_64 に当たる項目が 0 件ある` と止まる。
+// 他グループの確認（実物が復元されているのは softube と kilohearts だけ。small と massive-xl の実物は未復元で、下の記録は構造の推定を含む）:
+// - softube（7 件のインストーラ、15 件の抽出）: 基底（origin/main）と HEAD で `--extra softube` を実行し、JSON 行 15 件と出力ファイル 13 件が一致（cmp と diff -r で同一）。
+//   softube の入力は NSIS の .exe 直置きで、zip の経路（nestedBinaries）には入らない。
+// - small: 実物は未復元（lift/out-app/external-extra/small/ が無い）。spec/external-inno-small.test.mjs と spec/external-inno-legacy.test.mjs は実物が無いため HEAD でも失敗する。
+//   zip の経路（Valhalla・Chroma）は下の合成テストで確かめる。
+// - massive-xl: 実物は未復元。VST3 行は InstallAware のアーカイブ内の項目への直接一致で、入れ子の経路（list.zip が真になる場合）には入らない（表と分岐からの推定）。
+// - 基底の spec（origin/main）を HEAD に当てると、深さ 2 の入れ子を拒否していた旧い期待 1 件（「depth > 1」のテスト）だけが落ちる（要件 2 (d) で改めた期待値）。残りの旧テストは HEAD で通る。
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -38,6 +58,7 @@ function synthPe(dll = 'KERNEL32.dll') {
   b.writeUInt32LE(0x1000, 0x110);
   b.writeUInt32LE(40, 0x114);
   const s = 0x188;
+  b.write('.text', s, 'latin1'); // 7-Zip lists a PE's sections as items (a loader has only those, see isPeLoader)
   b.writeUInt32LE(0x200, s + 8);
   b.writeUInt32LE(0x1000, s + 12);
   b.writeUInt32LE(0x200, s + 16);
@@ -179,6 +200,19 @@ function makeZip(tmpDir, zipName, filesMap, { store = false, method = null } = {
   return zipPath;
 }
 
+/** Creates a 7z archive at `tmpDir/name` from `{ relPath: Buffer }` entries using 7z (an archive that 7-Zip lists, but that is not a zip) */
+function make7z(tmpDir, name, filesMap) {
+  const stage = fs.mkdtempSync(path.join(tmpDir, 'stage-'));
+  for (const [rel, content] of Object.entries(filesMap)) {
+    const full = path.join(stage, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content);
+  }
+  const out = path.join(tmpDir, name);
+  execFileSync('7z', ['a', '-t7z', '-bd', '--', out, ...Object.keys(filesMap)], { cwd: stage, stdio: ['ignore', 'pipe', 'pipe'] });
+  return out;
+}
+
 test('Inno Setup 6.0.0 (u): innoVersion and innoFiles decode & verify SHA-1 and reject ANSI/corrupt', () => {
   const pe = synthPe('USER32.dll');
   const dest = '{code:GetDir|VST3x64}\\ValhallaSupermassive.vst3';
@@ -291,45 +325,364 @@ test('single-.exe-in-.zip unwrapping works cleanly in binariesOf, --file, instal
   assert.deepEqual(afterTemps, [], 'temporary zip unwrap dirs must be removed');
 });
 
-test('single-.exe-in-.zip fails closed on multi-.exe, non-installer zips, and nested zip-in-zip depth > 1', () => {
+test('single-.exe-in-.zip fails closed on multi-.exe, non-installer zips, and nested zip-in-zip deeper than MAX_DEPTH (2)', () => {
   const tmpDir = fs.mkdtempSync(path.join(ROOT, '.tmp-zip-exe-fail-'));
   try {
     const pe = synthPe('KERNEL32.dll');
     const dest = '{code:GetDir|VST3x64}\\ValhallaSpaceModulator.vst3';
     const innoExe = synthInno600(dest, pe);
-    const row = { plugin: 'Valhalla Space Modulator', path: innoName(dest), bytes: pe.length, sha256: sha256(pe) };
+    const row = { plugin: 'Valhalla Space Modulator', path: innoName(dest), bytes: pe.length, sha256: sha256(pe), imports: 'KERNEL32.dll' };
 
-    // 1. Multi-.exe zip fails closed
+    // 1. Multi-.exe zip, both installers giving the VST3: two candidates give binaries, so it fails closed
     const multiZip = makeZip(tmpDir, 'multi-exe.zip', { 'a.exe': innoExe, 'b.exe': innoExe });
-    assert.throws(() => binariesOf(multiZip), /単一 \.exe/);
-    assert.throws(() => installerBinaries(multiZip, [row]), /単一 \.exe/);
+    assert.throws(() => binariesOf(multiZip), /2 件ある/);
+    assert.throws(() => installerBinaries(multiZip, [row]), /2 件ある/);
 
-    // 2a. Non-installer zip (text only, zero .exe / zero .vst3) fails closed
+    // 2a. Non-installer zip (text only, zero .exe / zero .vst3) fails closed: no candidate gives binaries
     const textZip = makeZip(tmpDir, 'readme-only.zip', { 'README.txt': Buffer.from('just docs') });
-    assert.throws(() => binariesOf(textZip), /単一 \.exe/);
-    assert.throws(() => installerBinaries(textZip, [row]), /単一 \.exe/);
+    assert.throws(() => binariesOf(textZip), /取り出せる \.exe か zip が無い/);
+    assert.throws(() => installerBinaries(textZip, [row]), /取り出せる \.exe か zip が無い/);
+
+    // a named .zip that is not a zip, beside another zip: each zip of the level is opened, so the mislabeled one refuses the level
+    const docsZip = fs.readFileSync(makeZip(tmpDir, 'mislabeled-docs-src.zip', { 'README.txt': Buffer.from('docs') }));
+    const mislabeled = makeZip(tmpDir, 'mislabeled.zip', { 'Setup.zip': innoExe, 'docs.zip': docsZip });
+    assert.throws(() => binariesOf(mislabeled), /Setup\.zip は ZIP 形式ではない/);
+    assert.throws(() => installerBinaries(mislabeled, [row]), /Setup\.zip は ZIP 形式ではない/);
+    // a single zip with no .exe is probed like any zip of its level: one that holds no VST3 gives no candidate, so it is refused
+    const singleZip = makeZip(tmpDir, 'single-zip.zip', { 'docs.zip': docsZip });
+    assert.throws(() => binariesOf(singleZip), /VST3 を含む zip が 0 件ある/);
+    assert.throws(() => installerBinaries(singleZip, [row]), /VST3 を含む zip が 0 件ある/);
 
     // 2b. Zip wrapping a single non-archive .exe fails closed
     const junkExeZip = makeZip(tmpDir, 'junk-exe.zip', { 'fake.exe': Buffer.from('not an installer binary') });
     assert.throws(() => binariesOf(junkExeZip));
     assert.throws(() => installerBinaries(junkExeZip, [row]));
 
-    // 2c. Zip wrapping a single plain non-installer PE .exe (no VST3 inside) fails closed
+    // 2c. Zip wrapping a single plain non-installer PE .exe (no archive inside) fails closed: the PE is the zip's one candidate, and it gives no binary
     const plainPeZip = makeZip(tmpDir, 'plain-pe.zip', { 'plain.exe': pe });
-    assert.throws(() => binariesOf(plainPeZip), /VST3 バイナリが見つからない/);
-    assert.throws(() => installerBinaries(plainPeZip, [row]), /0 件/);
+    assert.throws(() => binariesOf(plainPeZip), /zip 内の plain\.exe から VST3 バイナリが見つからない/);
+    assert.throws(() => installerBinaries(plainPeZip, [row]), /に当たる項目が 0 件ある/);
 
-    // 3a. Nested zip-in-zip (explicit .zip inside .zip) fails closed at depth limit 1
-    const innerZipPath = makeZip(tmpDir, 'inner.zip', { 'Setup.exe': innoExe });
-    const innerZipBytes = fs.readFileSync(innerZipPath);
-    const nestedZip = makeZip(tmpDir, 'nested.zip', { 'inner.zip': innerZipBytes });
-    assert.throws(() => binariesOf(nestedZip), /最大深度 1/);
-    assert.throws(() => installerBinaries(nestedZip, [row]), /最大深度 1/);
+    // 3a. Zip-in-zip: a PE loader beside its one zip (level 0), whose zip (level 1) holds the installer .exe, read at level 2 (the measured limit)
+    const loader = synthPe('USER32.dll');
+    const innerZipBytes = fs.readFileSync(makeZip(tmpDir, 'inner.zip', { 'Setup.exe': innoExe }));
+    const nestedZip = makeZip(tmpDir, 'nested.zip', { 'Loader.exe': loader, 'inner.zip': innerZipBytes });
+    assert.deepEqual(binariesOf(nestedZip).map((b) => b.path), ['ValhallaSpaceModulator.vst3']);
+    assert.deepEqual(installerBinaries(nestedZip, [row]).map((b) => b.sha256), [sha256(pe)]);
+    // 3b. One level deeper (the installer inside a zip at level 2, read at level 3) fails closed
+    const level2 = fs.readFileSync(makeZip(tmpDir, 'level2.zip', { 'Loader.exe': loader, 'inner.zip': innerZipBytes }));
+    const deepZip = makeZip(tmpDir, 'deep.zip', { 'Loader.exe': loader, 'level2.zip': level2 });
+    assert.throws(() => binariesOf(deepZip), /最大深度 2/);
+    assert.throws(() => installerBinaries(deepZip, [row]), /最大深度 2/);
 
-    // 3b. Nested zip disguised as .exe inside .zip fails closed at depth limit 1
+    // 3c. Zip disguised as .exe inside .zip counts as a zip: level 1 is read, and a disguised zip one level deeper fails closed
     const disguisedZip = makeZip(tmpDir, 'disguised-nested.zip', { 'disguised.exe': innerZipBytes });
-    assert.throws(() => binariesOf(disguisedZip), /最大深度 1/);
-    assert.throws(() => installerBinaries(disguisedZip, [row]), /最大深度 1/);
+    assert.deepEqual(installerBinaries(disguisedZip, [row]).map((b) => b.sha256), [sha256(pe)]);
+    const disguisedDeepZip = makeZip(tmpDir, 'disguised-deep.zip', { 'disguised.exe': fs.readFileSync(deepZip) });
+    assert.throws(() => binariesOf(disguisedDeepZip), /最大深度 2/);
+    assert.throws(() => installerBinaries(disguisedDeepZip, [row]), /最大深度 2/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Kilohearts-shaped chain (loader + payload.dat zip > windows.zip > VST3 items) is read to its items; a zip one level deeper is refused', () => {
+  const tmpDir = fs.mkdtempSync(path.join(ROOT, '.tmp-zip-exe-chain-'));
+  try {
+    const pe = synthPe('KERNEL32.dll');
+    const vst3Name = 'Synth Chain.vst3_64';
+    const loader = synthPe('USER32.dll');
+    const row = { plugin: 'Synth Chain', path: `extracted/Synth Chain Installer/windows/${vst3Name}`, bytes: pe.length, sha256: sha256(pe), imports: 'KERNEL32.dll' };
+    const preset = fs.readFileSync(makeZip(tmpDir, 'preset-src.zip', { 'README.txt': Buffer.from('preset') }));
+    // windows.zip holds the VST3 items at its root; windowsDeep also holds a VST3 that the row does not name, and a zip that must not be read (depth 3)
+    const windowsZip = fs.readFileSync(makeZip(tmpDir, 'windows-src.zip', { [vst3Name]: pe, 'HeartCore.core_64': Buffer.from('core') }));
+    const windowsDeep = fs.readFileSync(makeZip(tmpDir, 'windows-deep-src.zip', { 'Other Synth.vst3_64': pe, 'deep.zip': windowsZip }));
+    // the payload holds a sibling preset zip beside windows.zip, as the measured payload.dat (89 zips) does
+    const payloadOf = (windows) => fs.readFileSync(makeZip(fs.mkdtempSync(path.join(tmpDir, 'payload-')), 'payload-src.zip', {
+      'windows.zip/0123456789abcdef': windows,
+      'presets.zip/fedcba9876543210': preset,
+      'index.json': Buffer.from('{}\n'),
+    }));
+    const outerOf = (payload, dir) => makeZip(fs.mkdtempSync(path.join(tmpDir, `${dir}-`)), 'Synth Chain Installer.zip', { 'Loader Stub.exe': loader, 'payload.dat': payload });
+
+    const outer = outerOf(payloadOf(windowsZip), 'ok');
+    assert.deepEqual(installerBinaries(outer, [row]).map((b) => [b.plugin, b.base, b.sha256]), [['Synth Chain', vst3Name, sha256(pe)]]);
+    assert.deepEqual(binariesOf(outer).map((b) => [b.path, sha256(b.data)]), [[vst3Name, sha256(pe)]]);
+    assert.throws(() => installerBinaries(outer, [{ ...row, sha256: '0'.repeat(64) }]), /sha256/);
+
+    // the row names no item of windows.zip, and windows.zip holds a zip inside: that zip would be level 3, so it is refused
+    const outerDeep = outerOf(payloadOf(windowsDeep), 'deep');
+    assert.throws(() => installerBinaries(outerDeep, [row]), /最大深度 2/);
+
+    // payload.dat with no loader beside it is a single zip with no .exe; its VST3 items are one zip deeper (windows.zip), so it holds none at its top and is refused
+    // windows.zip holds a zip under another name (deep.bin): the same depth 3 by content, refused although the row names its VST3 item
+    const windowsAlias = fs.readFileSync(makeZip(tmpDir, 'windows-alias-src.zip', { [vst3Name]: pe, 'deep.bin': windowsZip }));
+    assert.throws(() => installerBinaries(outerOf(payloadOf(windowsAlias), 'alias'), [row]), /最大深度 2/);
+
+    const noLoader = makeZip(fs.mkdtempSync(path.join(tmpDir, 'no-loader-')), 'Synth Chain Installer.zip', { 'payload.dat': payloadOf(windowsZip) });
+    assert.throws(() => installerBinaries(noLoader, [row]), /VST3 を含む zip が 0 件ある/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('nested levels reject multiple archive candidates and preserve single-exe wrappers with unrelated data', () => {
+  const tmpDir = fs.mkdtempSync(path.join(ROOT, '.tmp-zip-exe-level-'));
+  try {
+    const pe = synthPe('KERNEL32.dll');
+    const vst3Name = 'Synth Level.vst3';
+    const row = { plugin: 'Synth Level', path: `extracted/Synth Level Installer/${vst3Name}`, bytes: pe.length, sha256: sha256(pe), imports: 'KERNEL32.dll' };
+    const vst3Zip = fs.readFileSync(makeZip(tmpDir, 'level-vst3-src.zip', { [vst3Name]: pe }));
+    const docsZip = fs.readFileSync(makeZip(tmpDir, 'level-docs-src.zip', { 'README.txt': Buffer.from('docs') }));
+    const outerOf = (entries) => makeZip(fs.mkdtempSync(path.join(tmpDir, 'outer-')), 'Synth Level Installer.zip', entries);
+
+    // two zips that both give the VST3 are refused: the level cannot say which one it takes
+    const twoGive = outerOf({ 'first.zip': vst3Zip, 'second.zip': vst3Zip });
+    assert.throws(() => installerBinaries(twoGive, [row]), /2 件ある/);
+    assert.throws(() => binariesOf(twoGive), /2 件ある/);
+
+    // a zip without the VST3 (docs) beside the one that gives it is not a candidate: the level takes the one zip that holds VST3 binaries
+    const twoZips = outerOf({ 'first.zip': vst3Zip, 'docs.zip': docsZip });
+    assert.deepEqual(installerBinaries(twoZips, [row]).map((b) => b.sha256), [sha256(pe)]);
+    assert.deepEqual(binariesOf(twoZips).map((b) => [b.path, sha256(b.data)]), [[vst3Name, sha256(pe)]]);
+
+    // an installer .exe beside a named zip is two candidates, refused; the installer alone is taken
+    const innoDest = '{code:GetDir|VST3x64}\\Synth Level.vst3';
+    const innoExe = synthInno600(innoDest, pe);
+    const innoRow = { plugin: 'Synth Level', path: innoName(innoDest), bytes: pe.length, sha256: sha256(pe), imports: 'KERNEL32.dll' };
+    assert.throws(() => installerBinaries(outerOf({ 'Setup.exe': innoExe, 'docs.zip': docsZip }), [innoRow]), /2 件ある/);
+    assert.deepEqual(installerBinaries(outerOf({ 'Setup.exe': innoExe }), [innoRow]).map((b) => b.sha256), [sha256(pe)]);
+    // a PE loader (no archive inside) beside the one zip takes the zip
+    const loader = synthPe('USER32.dll');
+    assert.deepEqual(installerBinaries(outerOf({ 'Loader.exe': loader, 'level.zip': vst3Zip }), [row]).map((b) => b.sha256), [sha256(pe)]);
+    // the same by content: a zip-format item beside a PE loader is its one zip, whatever its name
+    assert.deepEqual(installerBinaries(outerOf({ 'Loader.exe': loader, 'data.bin': vst3Zip }), [row]).map((b) => b.sha256), [sha256(pe)]);
+    // a PE loader beside two zips that both give the VST3 is refused: the level cannot say which zip it takes
+    assert.throws(() => installerBinaries(outerOf({ 'Loader.exe': loader, 'first.zip': vst3Zip, 'second.zip': vst3Zip }), [row]), /ローダーと並存できる zip は 1 件だけ/);
+
+    // a level takes at most one .exe: two loaders beside the zip, or two loaders alone, are refused
+    assert.throws(() => installerBinaries(outerOf({ 'Loader A.exe': loader, 'Loader B.exe': loader, 'level.zip': vst3Zip }), [row]), /zip 内の \.exe が 2 件ある/);
+    assert.throws(() => installerBinaries(outerOf({ 'Loader A.exe': loader, 'Loader B.exe': loader }), [row]), /zip 内の \.exe が 2 件ある/);
+    // An installer beside a loader is still two .exe entries. An unrelated data file is not a candidate in a single-exe wrapper.
+    assert.throws(() => installerBinaries(outerOf({ 'Setup.exe': innoExe, 'Loader.exe': loader }), [innoRow]), /zip 内の \.exe が 2 件ある/);
+    const withData = outerOf({ 'Setup.exe': innoExe, 'data.bin': vst3Zip });
+    // a zip-format item beside an installer .exe is an archive of the level (spec rule (a)), whatever its name: the installer and the zip are two candidates, so it is refused
+    assert.throws(() => installerBinaries(withData, [innoRow]), /併存は拒否/);
+    assert.throws(() => binariesOf(withData), /併存は拒否/);
+    const withPayload = outerOf({ 'Setup.exe': innoExe, 'payload.dat': vst3Zip });
+    assert.throws(() => installerBinaries(withPayload, [innoRow]), /併存は拒否/);
+    assert.throws(() => binariesOf(withPayload), /併存は拒否/);
+    // data that is not in zip format beside an installer .exe stays data: the installer is taken
+    const withText = outerOf({ 'Setup.exe': innoExe, 'data.bin': Buffer.from('not a zip') });
+    assert.deepEqual(installerBinaries(withText, [innoRow]).map((b) => b.sha256), [sha256(pe)]);
+    assert.deepEqual(binariesOf(withText).map((b) => [b.path, sha256(b.data)]), [[vst3Name, sha256(pe)]]);
+    // a single zip with no .exe beside it is taken when it holds the VST3 (exactly one zip of the level holds it), and its items are read as the row names them
+    assert.deepEqual(installerBinaries(outerOf({ 'level.zip': vst3Zip }), [row]).map((b) => b.sha256), [sha256(pe)]);
+    assert.deepEqual(installerBinaries(outerOf({ 'Setup.exe': innoExe }), [innoRow]).map((b) => b.sha256), [sha256(pe)]);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('measured Kilohearts layout (loader + payload.dat, 88 preset zips + windows.zip) extracts its VST3 items; the fail-closed refusals hold', () => {
+  const tmpDir = fs.mkdtempSync(path.join(ROOT, '.tmp-zip-exe-measured-'));
+  try {
+    const pe = synthPe('KERNEL32.dll');
+    const vst3Name = 'Synth Measured.vst3_64';
+    const row = { plugin: 'Synth Measured', path: `extracted/Kilohearts Offline Installer/windows/${vst3Name}`, bytes: pe.length, sha256: sha256(pe), imports: 'KERNEL32.dll' };
+    const loader = synthPe('USER32.dll');
+    const windows = fs.readFileSync(makeZip(tmpDir, 'windows-src.zip', { [vst3Name]: pe, 'Synth Measured.vst2_64': Buffer.from('vst2') }));
+    const preset = fs.readFileSync(makeZip(tmpDir, 'preset-src.zip', { 'README.txt': Buffer.from('preset') }));
+    const expected = [['Synth Measured', vst3Name, sha256(pe)]];
+    const got = (inst, rows = [row]) => installerBinaries(inst, rows).map((b) => [b.plugin, b.base, b.sha256]);
+    const payloadWith = (entries) => makeZip(fs.mkdtempSync(path.join(tmpDir, 'payload-')), 'payload.dat', { ...entries, 'index.json': Buffer.from('{}\n') });
+    const presets = Object.fromEntries(Array.from({ length: 88 }, (_, i) => [`preset-${i}.zip/0123456789abcdef`, preset]));
+    const payloadRow = { ...row, path: `extracted/payload/windows/${vst3Name}` };
+
+    // level 1 alone: 2 sibling zips, windows.zip (the VST3 items) and a preset zip with none: the level takes windows.zip
+    const payloadOnly = makeZip(fs.mkdtempSync(path.join(tmpDir, 'payload-only-')), 'payload.dat', {
+      'windows.zip/1ccb1df8c8f10745': windows,
+      'preset.zip/0123456789abcdef': preset,
+      'index.json': Buffer.from('{}\n'),
+    });
+    assert.deepEqual(got(payloadOnly, [payloadRow]), expected);
+
+    // level 0 as measured: a PE loader (sections only, no archive) beside payload.dat takes payload.dat; level 1 has 89 zips, and 7-Zip lists each one:
+    // only windows.zip holds VST3 binaries, so it is the one taken
+    const payloadMeasured = payloadWith({ ...presets, 'windows.zip/1ccb1df8c8f10745': windows });
+    const outer = makeZip(fs.mkdtempSync(path.join(tmpDir, 'outer-')), 'Kilohearts Offline Installer.zip', { 'Kilohearts Installer.exe': loader, 'payload.dat': fs.readFileSync(payloadMeasured) });
+    assert.deepEqual(got(outer, [row]), expected);
+    assert.deepEqual(binariesOf(outer).map((b) => [b.path, sha256(b.data)]), [[vst3Name, sha256(pe)]]);
+    assert.deepEqual(binariesOf(payloadMeasured).map((b) => [b.path, sha256(b.data)]), [[vst3Name, sha256(pe)]]);
+
+    // the loader beside a payload with two zips gives the rows through the installer folder; a wrong sha256 still refuses it
+    const outerOne = makeZip(fs.mkdtempSync(path.join(tmpDir, 'outer-one-')), 'Kilohearts Offline Installer.zip', { 'Kilohearts Installer.exe': loader, 'payload.dat': fs.readFileSync(payloadOnly) });
+    assert.deepEqual(got(outerOne, [row]), expected);
+    assert.throws(() => installerBinaries(outerOne, [{ ...row, sha256: '0'.repeat(64) }]), /sha256/);
+
+    // payload.dat with no loader beside it is a single zip with no .exe; its VST3 items are one zip deeper, so it holds none at its top and is refused
+    const noLoader = makeZip(fs.mkdtempSync(path.join(tmpDir, 'no-loader-')), 'Kilohearts Offline Installer.zip', { 'payload.dat': fs.readFileSync(payloadMeasured) });
+    assert.throws(() => got(noLoader, [row]), /VST3 を含む zip が 0 件ある/);
+
+    // a different row folder names no item of windows.zip: its VST3 items are not the row, and it holds no zip to read, so the row mismatch is reported
+    assert.throws(() => got(outer, [{ ...row, path: `extracted/Kilohearts Offline Installer/other/${vst3Name}` }]), /に当たる項目が 0 件/);
+
+    // two siblings that both give VST3 binaries: the level cannot say which one it takes
+    const twoWindows = payloadWith({ ...presets, 'windows.zip/1ccb1df8c8f10745': windows, 'windows-b.zip/0123456789abcdef': windows });
+    assert.throws(() => binariesOf(twoWindows), /VST3 を含む zip が 2 件ある/);
+    assert.throws(() => got(makeZip(fs.mkdtempSync(path.join(tmpDir, 'two-')), 'Kilohearts Offline Installer.zip', { 'Kilohearts Installer.exe': loader, 'payload.dat': fs.readFileSync(twoWindows) }), [row]), /2 件ある/);
+
+    // no sibling gives VST3 binaries: nothing is taken
+    const noWindows = payloadWith(presets);
+    assert.throws(() => binariesOf(noWindows), /VST3 を含む zip が 0 件ある/);
+
+    // a sibling that 7-Zip cannot read refuses its level, even when another sibling gives the VST3 (the level is not taken unchecked)
+    const brokenBytes = fs.readFileSync(makeZip(tmpDir, 'broken-src.zip', { 'docs.txt': Buffer.from('broken-sibling-body') }, { store: true }));
+    const at = brokenBytes.indexOf(Buffer.from('broken-sibling-body'));
+    assert.ok(at >= 0);
+    brokenBytes[at] ^= 0x20;
+    const brokenPayload = payloadWith({ ...presets, 'windows.zip/1ccb1df8c8f10745': windows, 'broken.zip/0123456789abcdef': brokenBytes });
+    assert.throws(() => binariesOf(brokenPayload), /を 7-Zip で一覧・検査できない/);
+
+    // depth 3: windows.zip holds a VST3 the row does not name, and a zip inside it; that zip would be level 3, so windows.zip is refused
+    const deepWindows = fs.readFileSync(makeZip(tmpDir, 'deep-windows-src.zip', { 'Other Measured.vst3_64': pe, 'deep.zip': windows }));
+    const outerDeep = makeZip(fs.mkdtempSync(path.join(tmpDir, 'outer-deep-')), 'Kilohearts Offline Installer.zip', {
+      'Kilohearts Installer.exe': loader,
+      'payload.dat': fs.readFileSync(payloadWith({ ...presets, 'windows.zip/1ccb1df8c8f10745': deepWindows })),
+    });
+    assert.throws(() => got(outerDeep, [row]), /最大深度 2/);
+
+    // depth 3 beside a direct match: windows.zip holds the row's own VST3 and a zip inside it, so it is refused although the row names an item of it
+    const directDeep = fs.readFileSync(makeZip(tmpDir, 'direct-deep-src.zip', { [vst3Name]: pe, 'deep.zip': windows }));
+    const outerDirectDeep = makeZip(fs.mkdtempSync(path.join(tmpDir, 'outer-direct-deep-')), 'Kilohearts Offline Installer.zip', {
+      'Kilohearts Installer.exe': loader,
+      'payload.dat': fs.readFileSync(payloadWith({ ...presets, 'windows.zip/1ccb1df8c8f10745': directDeep })),
+    });
+    assert.throws(() => got(outerDirectDeep, [row]), /最大深度 2/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('a top-level file or a root folder named as the installer does not double its folder in the item paths', () => {
+  const tmpDir = fs.mkdtempSync(path.join(ROOT, '.tmp-zip-exe-name-'));
+  try {
+    const pe = synthPe('KERNEL32.dll');
+    const vst3Name = 'Synth Name.vst3_64';
+    const row = { plugin: 'Synth Name', path: `extracted/Synth Name Installer/windows/${vst3Name}`, bytes: pe.length, sha256: sha256(pe), imports: 'KERNEL32.dll' };
+    const loader = synthPe('USER32.dll');
+    const windows = fs.readFileSync(makeZip(tmpDir, 'windows-src.zip', { [vst3Name]: pe }));
+    const preset = fs.readFileSync(makeZip(tmpDir, 'name-preset-src.zip', { 'README.txt': Buffer.from('preset') }));
+    const payload = fs.readFileSync(makeZip(tmpDir, 'payload-src.zip', { 'windows.zip/0123456789abcdef': windows, 'presets.zip/fedcba9876543210': preset, 'index.json': Buffer.from('{}\n') }));
+    const outerOf = (entries) => makeZip(fs.mkdtempSync(path.join(tmpDir, 'outer-')), 'Synth Name Installer.zip', entries);
+    const expected = [['Synth Name', vst3Name, sha256(pe)]];
+
+    // the payload zip is a top-level file of the installer, beside its PE loader: its folder is not added to the item paths
+    const topLevel = outerOf({ 'Loader.exe': loader, 'payload.dat': payload });
+    assert.deepEqual(installerBinaries(topLevel, [row]).map((b) => [b.plugin, b.base, b.sha256]), expected);
+
+    // the installer's root folder holds the loader and the payload zip: the folder is not added twice
+    const sameFolder = outerOf({ 'Synth Name Installer/Loader.exe': loader, 'Synth Name Installer/payload.dat': payload });
+    assert.deepEqual(installerBinaries(sameFolder, [row]).map((b) => [b.plugin, b.base, b.sha256]), expected);
+
+    // a PE loader named as the installer ("Synth Name Installer.exe") beside its one payload zip takes the payload zip
+    const sameFile = outerOf({ 'Synth Name Installer.exe': loader, 'payload.dat': payload });
+    assert.deepEqual(installerBinaries(sameFile, [row]).map((b) => [b.plugin, b.base, b.sha256]), expected);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('a dotted folder of an archive is named as the rows name it: "Synth 1.5.zip/<hash>" is the folder "Synth 1.5", not "Synth 1"', () => {
+  const tmpDir = fs.mkdtempSync(path.join(ROOT, '.tmp-zip-exe-dot-'));
+  try {
+    const pe = synthPe('KERNEL32.dll');
+    const vst3Name = 'Synth Dot.vst3';
+    const row = { plugin: 'Synth Dot', path: `extracted/Synth Dot Installer/Synth 1.5/${vst3Name}`, bytes: pe.length, sha256: sha256(pe), imports: 'KERNEL32.dll' };
+    const inner = fs.readFileSync(makeZip(tmpDir, 'dot-src.zip', { [vst3Name]: pe }));
+    const outer = makeZip(fs.mkdtempSync(path.join(tmpDir, 'outer-')), 'Synth Dot Installer.zip', {
+      'Loader.exe': synthPe('USER32.dll'),
+      'Synth 1.5.zip/0123456789abcdef': inner,
+      'index.json': Buffer.from('{}\n'),
+    });
+    assert.deepEqual(installerBinaries(outer, [row]).map((b) => [b.plugin, b.base, b.sha256]), [['Synth Dot', vst3Name, sha256(pe)]]);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('a single .exe wrapper that 7-Zip lists is read with its own item paths: no outer folder is added, so "Foo 1.0/data/Foo.vst3" names "data/Foo.vst3"', () => {
+  const tmpDir = fs.mkdtempSync(path.join(ROOT, '.tmp-zip-exe-raw-'));
+  try {
+    const pe = synthPe('KERNEL32.dll');
+    const row = { plugin: 'Foo', path: 'Foo 1.0/data/Foo.vst3', bytes: pe.length, sha256: sha256(pe), imports: 'KERNEL32.dll' };
+    const wrapped = fs.readFileSync(make7z(tmpDir, 'foo-wrapped.7z', { 'data/Foo.vst3': pe }));
+    const outer = makeZip(tmpDir, 'Foo.zip', { 'Foo.exe': wrapped });
+    assert.deepEqual(installerBinaries(outer, [row]).map((b) => [b.plugin, b.base, b.sha256]), [['Foo', 'Foo.vst3', sha256(pe)]]);
+    assert.deepEqual(binariesOf(outer).map((b) => [b.path, sha256(b.data)]), [['data/Foo.vst3', sha256(pe)]]);
+    // the row must still name the item: a row with another folder is refused, not taken
+    assert.throws(() => installerBinaries(outer, [{ ...row, path: 'Bar 1.0/data/Bar.vst3' }]), /に当たる項目が 0 件/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('a candidate that 7-Zip cannot extract refuses its level, whether it is an .exe or a zip', () => {
+  const tmpDir = fs.mkdtempSync(path.join(ROOT, '.tmp-zip-exe-corrupt-'));
+  try {
+    const pe = synthPe('KERNEL32.dll');
+    const vst3Name = 'Synth Corrupt.vst3';
+    const row = { plugin: 'Synth Corrupt', path: `extracted/Synth Corrupt Installer/${vst3Name}`, bytes: pe.length, sha256: sha256(pe), imports: 'KERNEL32.dll' };
+    const flipByte = (file, data) => {
+      const bytes = fs.readFileSync(file);
+      const at = bytes.indexOf(data);
+      assert.ok(at >= 0);
+      bytes[at] ^= 0x20;
+      fs.writeFileSync(file, bytes);
+    };
+    // the level's one candidate is a stored Setup.exe with one byte changed: its CRC fails in 7-Zip, so the level is refused and nothing is taken
+    const body = Buffer.from('corrupt-installer-body');
+    const exeLevel = makeZip(tmpDir, 'Synth Corrupt Installer.zip', { 'Setup.exe': body }, { store: true });
+    flipByte(exeLevel, body);
+    assert.throws(() => binariesOf(exeLevel), /Command failed: 7z x -so/);
+    assert.throws(() => installerBinaries(exeLevel, [row]), /Command failed: 7z x -so/);
+
+    // the level's one candidate is a stored zip whose VST3 has one byte changed: the zip is read through its items, so its CRC fails the same way
+    const vst3Src = makeZip(tmpDir, 'corrupt-level-vst3-src.zip', { [vst3Name]: pe }, { store: true });
+    flipByte(vst3Src, pe);
+    const zipLevel = makeZip(fs.mkdtempSync(path.join(tmpDir, 'zip-level-')), 'Synth Corrupt Installer.zip', { 'Loader.exe': synthPe('USER32.dll'), 'level.zip': fs.readFileSync(vst3Src) }, { store: true });
+    assert.throws(() => installerBinaries(zipLevel, [row]), /Command failed: 7z x -so/);
+    assert.throws(() => binariesOf(zipLevel), /Command failed: 7z x -so/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('an unreadable item beside an installer .exe refuses the level (its zip-format test fails), and so does a failed candidate probe', () => {
+  const tmpDir = fs.mkdtempSync(path.join(ROOT, '.tmp-zip-exe-data-'));
+  try {
+    const pe = synthPe('KERNEL32.dll');
+    const innoDest = '{code:GetDir|VST3x64}\\Synth Data.vst3';
+    const innoRow = { plugin: 'Synth Data', path: innoName(innoDest), bytes: pe.length, sha256: sha256(pe), imports: 'KERNEL32.dll' };
+    const body = Buffer.from('corrupt-data-file-body');
+    const corrupt = (zip) => {
+      const bytes = fs.readFileSync(zip);
+      const at = bytes.indexOf(body);
+      assert.ok(at >= 0);
+      bytes[at] ^= 0x20;
+      fs.writeFileSync(zip, bytes);
+      return zip;
+    };
+    // an item beside an installer .exe is read by its head to tell whether it is a zip, so an unreadable one refuses the level (fail closed), as a probed zip does
+    const beside = corrupt(makeZip(tmpDir, 'Synth Data Installer.zip', { 'Setup.exe': synthInno600(innoDest, pe), 'index.json': body }, { store: true }));
+    assert.throws(() => installerBinaries(beside, [innoRow]), /index\.json を 7-Zip で読めない/);
+    assert.throws(() => binariesOf(beside), /index\.json を 7-Zip で読めない/);
+    const intact = makeZip(tmpDir, 'Synth Data Intact.zip', { 'Setup.exe': synthInno600(innoDest, pe), 'index.json': Buffer.from('{}\n') });
+    assert.deepEqual(installerBinaries(intact, [innoRow]).map((b) => b.sha256), [sha256(pe)]);
+    assert.deepEqual(binariesOf(intact).map((b) => [b.path, sha256(b.data)]), [['Synth Data.vst3', sha256(pe)]]);
+    const probed = corrupt(makeZip(tmpDir, 'probe.zip', { 'index.json': body }, { store: true }));
+    assert.throws(() => installerBinaries(probed, [innoRow]), /index\.json を 7-Zip で読めない/);
+    assert.throws(() => binariesOf(probed), /index\.json を 7-Zip で読めない/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

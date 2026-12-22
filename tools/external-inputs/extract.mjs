@@ -14,13 +14,19 @@
 // tools/external-inputs/extract.mjs --extra GROUP OUT : takes the VST3 modules out of the additional installers of GROUP (ci/external-extra.tsv, read from
 // lift/out-app/external-extra/GROUP/), and writes each one to OUT/<plugin>/. The rows are the VST3 rows (format VST3, VST3(...)) of inputs/external-plugins.tsv for each
 // installer, plus VST2 and shared cores for the block-compressed NSIS variant. An Inno Setup loader (isInnoSetupFile) is read as Inno Setup (inno.mjs: Valhalla Room 5.5.7, Valhalla Freq Echo/Space Modulator/Supermassive 6.0.0, SublabXL 6.1.0, MAIM 6.4.0.1; a version it does not read is
-// refused, not read by 7-Zip), and its rows name its files by innoName ({code:GetDir|VST3x64}\X.vst3 is code$GetDir$VST3x64/X.vst3). A `.zip` wrapping a single `.exe`
-// installer (with zero direct row matches and zero nested `.zip` archives) is unwrapped up to depth 1 (fail closed on multi-`.exe`, non-installer, or nested zip-in-zip).
+// refused, not read by 7-Zip), and its rows name its files by innoName ({code:GetDir|VST3x64}\X.vst3 is code$GetDir$VST3x64/X.vst3). A `.zip` with no direct row match is opened
+// through its nested archives up to MAX_DEPTH (2), one archive per level (candidateOf): a PE loader with no archive inside, beside its one zip (Kilohearts: Installer.exe +
+// payload.dat), takes the zip. A level with no `.exe` takes the one zip that holds VST3 binaries, and only when exactly one of its zips holds VST3 (a single zip is probed
+// the same way). An installer `.exe` beside any zip is refused. Any level whose 7-Zip listing or read fails is refused, and a level at MAX_DEPTH that holds an archive
+// is refused (refuseDeeper). The zips of a level are its items in zip format, judged by their head (such as `windows.zip/<hash>` inside payload.dat) and not by their
+// names, whether or not the level has an `.exe`; a `.zip` named item is a zip too. An item beside an `.exe` that cannot be read is refused, since it cannot be told
+// apart from a zip. A single `.exe` that is read is read with its own item paths (no folder added), as before.
 // Any other (direct zip, NSIS, and InstallAware: Massive XL 2.0.1, whose archive inside has the item data/OFFLINE/A21B94E7/8BE99FC5/Massive XL.vst3) is read by its 7-Zip items. A row names an item when
 // the two paths agree segment by segment from their ends, and differ by at most one leading segment (the archive's root folder may be left out on either side:
 // Sylenth1's item has "Sylenth1 v3.075/", Fresh Air's row has "Fresh Air.Win/"). Each <...> in a row is the text of one segment (a vendor folder). Exactly one item
 // must match a row (fail closed). Each installer is checked against ci/artifacts.lock first, and nothing is written unless every row matches. Exit: 0 when every
 // row gives a binary, 1 when a check fails, 64 for a usage error.
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -33,8 +39,10 @@ import { sevenZipList, sevenZipRead } from './sevenzip.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const VST3 = /\.vst3$/i;
+const VST3_64 = /\.vst3_64$/i;
 const EXE = /\.exe$/i;
 const ZIP_EXT = /\.zip$/i;
+const MAX_DEPTH = 2;
 const PLUGIN_TSV = path.join(ROOT, 'inputs/external-plugins.tsv');
 const EXTRA_TSV = path.join(ROOT, 'ci/external-extra.tsv');
 const EXTRA_DIR = path.join(ROOT, 'lift/out-app/external-extra');
@@ -49,40 +57,154 @@ export function pluginName(used) {
   return used.replace(/ \(VST3\)$/, '').replace(/ \d[\d.]*$/, '');
 }
 
-/** extracts the single `.exe` entry of a zip archive into a temp dir (cleaned up on return/throw) for depth-1 inspection */
-function withExtractedZipExe(zipFile, exeEntry, fn) {
+const stemOf = (name) => name.replace(/\.[^./]*$/, '');
+
+/** the folder of an item of its archive, named by the item's first segment without a ".zip" extension: "windows.zip/<hash>" is in "windows", "Synth 1.5/x" in "Synth 1.5". An item with no "/" is at the archive's top and has no folder. */
+const folderOf = (item) => (item.includes('/') ? item.split('/')[0].replace(/\.zip$/i, '') : null);
+
+/** the item path of `p` under the folders `chain` (the installer's own folder, then the nested folders above the item), or `p` itself when there is no chain */
+const chainPath = (chain, p) => (chain ? [...chain, p].join('/') : p);
+
+/**
+ * extracts the item `item` of the archive `zipFile` into a temp file, which `fn` reads (the temp dir is removed on return or throw). 7-Zip writes the item straight to
+ * the file, so a large item (Kilohearts' payload.dat, 3817512248 bytes) is not held in memory.
+ */
+function withExtractedItem(zipFile, item, fn) {
   const tmpDir = fs.mkdtempSync(path.join(ROOT, '.tmp-extract-zip-'));
   try {
-    const innerFile = path.join(tmpDir, 'installer.exe');
-    fs.writeFileSync(innerFile, sevenZipRead(zipFile, exeEntry));
+    const innerFile = path.join(tmpDir, `installer${path.posix.extname(item)}`);
+    const fd = fs.openSync(innerFile, 'w');
+    try {
+      execFileSync('7z', ['x', '-so', '-bd', '--', zipFile, item], { stdio: ['ignore', fd, 'pipe'] });
+    } finally {
+      fs.closeSync(fd);
+    }
     return fn(innerFile);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
-/** validates that a zip archive wraps exactly one `.exe` installer with zero nested `.zip` archives (fail closed) */
-function singleZipExeEntry(list) {
-  const zips = list.files.filter((p) => ZIP_EXT.test(p));
-  if (zips.length > 0) throw new Error(`zip 内にネストした zip が ${zips.length} 件ある（最大深度 1 のため拒否）`);
-  const exes = list.files.filter((p) => EXE.test(p));
-  if (exes.length !== 1) throw new Error(`zip 内の .exe インストーラが ${exes.length} 件ある（単一 .exe でなければ拒否）`);
-  return exes[0];
+/** the items that 7-Zip lists for a PE's own parts (its sections, its resources, and the _RDATA and CERTIFICATE pseudo items): any other item is archive data */
+const PE_OWN_ITEM = /^(\.[A-Za-z_]+|\.rsrc\/.*|_RDATA|CERTIFICATE)$/;
+
+/**
+ * whether the `.exe` `file` is a PE loader with no archive inside (Kilohearts Installer.exe). An Inno Setup or NSIS installer, or a PE with an item beyond its own parts,
+ * is an installer. Throws when 7-Zip cannot list the file, so that the level is refused.
+ */
+function isPeLoader(file) {
+  if (!isPe(fs.readFileSync(file))) return false;
+  if (isInnoSetupFile(file) || nsisBlockFiles(file) !== null) return false;
+  const list = sevenZipList(file);
+  return !list.nsis && list.files.every((item) => PE_OWN_ITEM.test(item));
 }
 
-/** whether `file` begins with a ZIP signature (PK\x03\x04 or PK\x05\x06) so stored/uncompressed inner loaders are never misprobed directly */
+/**
+ * whether the zip `inner` (the item `item` of a level) holds VST3 binaries, by the names of its items in 7-Zip's listing. Every item is also tested (7z t), so a
+ * sibling that 7-Zip cannot read refuses the level, not just one that gives the VST3. `.vst3_64` counts here because a nested zip is always read at depth > 0 (see binariesOf).
+ * Cost: each sibling is written to a temp file in turn (withExtractedItem) and removed, so the temp space is one sibling at a time, while the reads add up to the
+ * level's size (Kilohearts' payload.dat: 89 zips, 3.8 GB in all; `--extra kilohearts` took 31.7 s on this host, with exit 0).
+ */
+function holdsVst3(inner, item) {
+  if (ZIP_EXT.test(item) && !isZipHeader(inner)) throw new Error(`zip 内の ${item} は ZIP 形式ではないため拒否`);
+  try {
+    execFileSync('7z', ['t', '-bd', '--', inner], { stdio: ['ignore', 'pipe', 'pipe'] });
+    return sevenZipList(inner).files.some((p) => VST3.test(p) || VST3_64.test(p));
+  } catch {
+    throw new Error(`${item} を 7-Zip で一覧・検査できないため、VST3 を含むか判定できない`);
+  }
+}
+
+/**
+ * the one item of a zip level that is read next (`exes` and `zips` are the level's items). Fail closed:
+ * - one `.exe` and no zip: the `.exe` (a single-exe wrapper).
+ * - one `.exe` and zips: a PE loader with no archive inside takes its one zip. An installer beside any zip is refused (fail closed, the spec's rule (a)). The zips here
+ *   are the named `.zip`s and the items in zip format (see nestedBinaries).
+ * - no `.exe`: each zip is probed (7z t, then its items), and the level takes the one that holds VST3 binaries, only when exactly one does. A single zip is probed too.
+ */
+function candidateOf(file, exes, zips) {
+  const [exe] = exes;
+  if (exe !== undefined) {
+    if (zips.length === 0) return exe;
+    const all = [exe, ...zips];
+    if (!withExtractedItem(file, exe, isPeLoader)) {
+      throw new Error(`zip 内の .exe と zip が ${all.length} 件ある（抽出可能なインストーラ .exe と zip の併存は拒否）: ${all.join(', ')}`);
+    }
+    if (zips.length === 1) return zips[0];
+    throw new Error(`zip 内の PE のみの .exe と zip が ${all.length} 件ある（ローダーと並存できる zip は 1 件だけ）: ${all.join(', ')}`);
+  }
+  if (zips.length === 0) throw new Error('zip 内に VST3 を取り出せる .exe か zip が無い（対応インストーラではない）');
+  const hits = zips.filter((item) => withExtractedItem(file, item, (inner) => holdsVst3(inner, item)));
+  if (hits.length !== 1) throw new Error(`zip 内の VST3 を含む zip が ${hits.length} 件ある（ちょうど 1 件でなければ拒否）: ${hits.join(', ')}`);
+  return hits[0];
+}
+
+/** whether an item of a zip level is an archive that a deeper level would read: an `.exe`, a `.zip`, or a zip-format item in a `*.zip` folder (`windows.zip/<hash>`) */
+const archiveItem = (item) => item.split('/').some((seg) => EXE.test(seg) || ZIP_EXT.test(seg));
+
+/**
+ * refuses a zip level at MAX_DEPTH that holds an archive, since that archive would be read one level deeper than the limit: an item named `.exe` or `.zip`, or an item
+ * in zip format by its head under any name (a `deep.bin` zip is an archive too). It is checked before the level's own VST3 items are taken, so the level is refused
+ * whether or not a row names those items (fail closed).
+ */
+function refuseDeeper(file, list, depth) {
+  if (!list.zip || depth < MAX_DEPTH) return;
+  if (list.files.some(archiveItem) || list.files.some((item) => isZipSignature(itemHead(file, item)))) {
+    throw new Error(`zip 内の入れ子は最大深度 ${MAX_DEPTH} を超えるため拒否`);
+  }
+}
+
+/**
+ * the binaries of a zip with no direct row match, read through exactly one nested candidate (see candidateOf). Each nested level is one zip deeper, up to MAX_DEPTH.
+ * `read(innerFile, next, item)` reads the candidate one level deeper. Add its folder to the item paths when the rows name it, unless it is the installer's own folder.
+ */
+function nestedBinaries(file, list, rows, depth, chain, read) {
+  const base = chain ?? [stemOf(path.basename(file))];
+  const exes = list.files.filter((item) => EXE.test(item));
+  if (exes.length > 1) throw new Error(`zip 内の .exe が ${exes.length} 件ある（単一の .exe でなければ拒否）: ${exes.join(', ')}`);
+  const zips = list.files.filter((item) => !EXE.test(item) && (ZIP_EXT.test(item) || isZipSignature(itemHead(file, item))));
+  const item = candidateOf(file, exes, zips);
+  const folder = folderOf(item);
+  const named = rows !== null && folder !== null && rows.some((r) => r.path.split('/').includes(folder));
+  // an `.exe` is read with its own item paths, as a single-exe wrapper always was: a folder added here would not match the rows (Foo 1.0/data/Foo.vst3)
+  const next = EXE.test(item) ? chain : named && folder !== base.at(-1) ? [...base, folder] : base;
+  return withExtractedItem(file, item, (innerFile) => {
+    if (ZIP_EXT.test(item) && !isZipHeader(innerFile)) throw new Error(`zip 内の ${item} は ZIP 形式ではないため拒否`);
+    return read(innerFile, next, item);
+  });
+}
+
+/** whether `head` (the first bytes of a file) begins with a ZIP signature (PK\x03\x04 or PK\x05\x06) so stored/uncompressed inner loaders are never misprobed directly */
+function isZipSignature(head) {
+  return head.length === 4 && head[0] === 0x50 && head[1] === 0x4b && ((head[2] === 0x03 && head[3] === 0x04) || (head[2] === 0x05 && head[3] === 0x06));
+}
+
+/** whether `file` begins with a ZIP signature */
 function isZipHeader(file) {
   const head = Buffer.alloc(4);
   const fd = fs.openSync(file, 'r');
   try {
     const n = fs.readSync(fd, head, 0, 4, 0);
-    return n === 4 && head[0] === 0x50 && head[1] === 0x4b && ((head[2] === 0x03 && head[3] === 0x04) || (head[2] === 0x05 && head[3] === 0x06));
+    return isZipSignature(head.subarray(0, n));
   } finally {
     fs.closeSync(fd);
   }
 }
 
-/** the VST3 binaries of one installer: [{ path, data }], with the path under the VST3 folder (the install prefix left out). Unwraps a single `.exe` in a `.zip` up to depth 1. */
+/**
+ * the first 4 bytes of the item `item` of the archive `zipFile`, read from 7-Zip's standard output: head closes the pipe after them, so a large item is not written out.
+ * 7-Zip ends with 141 (SIGPIPE) when head has closed the pipe; any other failure of 7-Zip throws, so an item that cannot be read refuses its level.
+ */
+function itemHead(zipFile, item) {
+  const script = '7z x -so -bd -- "$1" "$2" 2>/dev/null | head -c 4; s=${PIPESTATUS[0]}; [ "$s" -eq 0 ] || [ "$s" -eq 141 ] || exit "$s"';
+  try {
+    return execFileSync('bash', ['-c', script, 'bash', zipFile, item], { stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch {
+    throw new Error(`${item} を 7-Zip で読めないため、zip か判定できない`);
+  }
+}
+
+/** the VST3 binaries of one installer: [{ path, data }], with the path under the VST3 folder (the install prefix left out). Opens a zip's nested archives up to MAX_DEPTH. */
 export function binariesOf(file, depth = 0) {
   if (!isZipHeader(file)) {
     if (isInnoSetupFile(file)) {
@@ -94,19 +216,21 @@ export function binariesOf(file, depth = 0) {
     if (nsis !== null) return nsis.filter((f) => VST3.test(f.path));
   }
   const list = sevenZipList(file);
-  if (list.zip && depth >= 1) throw new Error('zip 内のネストした zip は最大深度 1 を超えるため拒否');
-  const direct = list.paths.filter((p) => VST3.test(p)).flatMap((p) => {
+  refuseDeeper(file, list, depth);
+  // `.vst3_64` items are read only in a nested zip (depth > 0, the Kilohearts windows.zip): a depth-0 zip keeps the `.vst3` rule, so the groups read there keep their results
+  const direct = list.paths.filter((p) => VST3.test(p) || (list.zip && depth > 0 && VST3_64.test(p))).flatMap((p) => {
     const data = sevenZipRead(file, p);
     if (!isPe(data)) return [];
     const i = p.toLowerCase().indexOf('/vst3/');
     if (list.nsis) return i >= 0 ? [{ path: p.slice(i + '/vst3/'.length), data }] : [];
     return [{ path: i >= 0 ? p.slice(i + '/vst3/'.length) : p, data }];
   });
-  if (direct.length > 0 || !list.zip) return direct;
-  const exeEntry = singleZipExeEntry(list);
-  const inner = withExtractedZipExe(file, exeEntry, (innerFile) => binariesOf(innerFile, depth + 1));
-  if (inner.length === 0) throw new Error(`zip 内の ${exeEntry} から VST3 バイナリが見つからない（対応インストーラではない）`);
-  return inner;
+  if (direct.length > 0 || !list.zip || depth >= MAX_DEPTH) return direct;
+  return nestedBinaries(file, list, null, depth, null, (inner, _next, item) => {
+    const bins = binariesOf(inner, depth + 1);
+    if (bins.length === 0) throw new Error(`zip 内の ${item} から VST3 バイナリが見つからない（対応インストーラではない）`);
+    return bins;
+  });
 }
 
 /**
@@ -328,11 +452,11 @@ export function extractInno(file, out, { lockPath = path.join(ROOT, 'ci/artifact
 }
 
 /**
- * the checked binaries of one installer. Inno and block NSIS are parsed directly;
- * zip archives wrapping a single `.exe` installer are unwrapped up to depth 1 (fail closed);
- * other installers are read by their 7-Zip items.
+ * the checked binaries of one installer. Inno and block NSIS are parsed directly; a zip with no direct row match is opened through its nested archives up to MAX_DEPTH
+ * (see nestedBinaries); other installers are read by their 7-Zip items. The item paths of a nested archive are under the installer's folder and the nested folders
+ * (`chain`: "Kilohearts Offline Installer/windows/<item>"), the form that the rows' paths name (namesItem).
  */
-export function installerBinaries(file, rows, blockRows = () => rows, depth = 0) {
+export function installerBinaries(file, rows, blockRows = () => rows, depth = 0, chain = null) {
   if (!isZipHeader(file)) {
     if (isInnoSetupFile(file)) return rows.length ? innoPlugins(fs.readFileSync(file), rows) : [];
     const nsis = nsisBlockFiles(file);
@@ -340,12 +464,13 @@ export function installerBinaries(file, rows, blockRows = () => rows, depth = 0)
   }
   if (!rows.length) return [];
   const list = sevenZipList(file);
-  if (list.zip && depth >= 1) throw new Error('zip 内のネストした zip は最大深度 1 を超えるため拒否');
-  if (list.zip && !rows.some((r) => list.paths.some((p) => namesItem(r.path, p)))) {
-    const exeEntry = singleZipExeEntry(list);
-    return withExtractedZipExe(file, exeEntry, (innerFile) => installerBinaries(innerFile, rows, blockRows, depth + 1));
+  refuseDeeper(file, list, depth);
+  const names = list.paths.map((p) => chainPath(chain, p));
+  if (list.zip && !rows.some((r) => names.some((n) => namesItem(r.path, n))) && depth < MAX_DEPTH) {
+    return nestedBinaries(file, list, rows, depth, chain, (inner, next) => installerBinaries(inner, rows, blockRows, depth + 1, next));
   }
-  return matchPathRows(rows, list.paths, (item) => sevenZipRead(file, item));
+  const itemOf = new Map(names.map((n, i) => [n, list.paths[i]]));
+  return matchPathRows(rows, names, (name) => sevenZipRead(file, itemOf.get(name)));
 }
 
 function nsisPlugins(files, rows) {
