@@ -507,13 +507,8 @@ function stamp(name: string, at = performance.now()): void {
   app.timeline = timeline.toJSON();
 }
 
-function showError(
-  what: string,
-  where: string,
-  stage: StageId | null = null,
-  kind: FailureKind = 'boot-exception',
-  extra: { stack?: string; engineStop?: ClientErrorEngineStop | null; plugin?: string | null } = {},
-): void {
+/** the page stops and says why in its error note; nothing is reported (showError does that for a failure) */
+function showStopNote(what: string, where: string, stage: StageId | null): void {
   app.error = { what, where };
   clock.error = true;
   failedStage = stage ?? failedStage ?? 'download';
@@ -538,6 +533,15 @@ function showError(
   wh.textContent = `where: ${where}`;
   errorEl.append(w, wh);
   addLog('error', `${what} [${where}]`);
+}
+function showError(
+  what: string,
+  where: string,
+  stage: StageId | null = null,
+  kind: FailureKind = 'boot-exception',
+  extra: { stack?: string; engineStop?: ClientErrorEngineStop | null; plugin?: string | null } = {},
+): void {
+  showStopNote(what, where, stage);
   beacons.end('error');
   void failures.report(kind, { stage: stage ?? failedStage, where, message: what }); // decision 0257: the small report of the failure, apart from the big beacon
   clientErrors.report({
@@ -1727,12 +1731,12 @@ async function boot(): Promise<void> {
       return;
     }
     // WEB-06: the tab that holds the session lock runs the engine; another tab stops here, before the storage is touched and before any download
+    // a second tab is not a failure: it is shown in the error note and reported to nobody (L-129 files the reports as issues)
     if (!(await takeSessionLock(navigator.locks))) {
-      showError(
-        'Signature Studio is already running in another tab of this browser: this tab stops here and downloads nothing. Use that tab.',
+      showStopNote(
+        'Signature Studio is already open in another tab of this browser. This tab stops here and downloads nothing: use that tab, or close it and reload this one.',
         'session lock (navigator.locks, before any download)',
         'download',
-        'boot-exception',
       );
       return;
     }
