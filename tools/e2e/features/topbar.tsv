@@ -68,7 +68,7 @@ topbar/rclick/song-position	rclick	Song Position(位置の右クリック)	コ�
 topbar/rclick/pattern-selector	rclick	Pattern Selector(パターン番号の右クリック)	コンテキストメニュー(Clone で番号が 1 → 2)	scenarios/topbar/rclick-pattern-selector.mjs (_value-menu.mjs: 部品の番号 6 の TQuickEditToolbarPanel。右クリックの点と項目は枠の割合。枠の画素の前後で判定)
 topbar/click/metronome	click	Metronome(点灯)	左クリックで点灯が変わる	scenarios/topbar/click-metronome-precount.mjs (PLACE.metronome の位置。clickChangesPicture: 左クリックで画素が変わり、二回目で戻る)
 topbar/click/precount	click	Precount(点灯)	左クリックで点灯が変わる	scenarios/topbar/click-metronome-precount.mjs (PLACE.countIn の位置。clickChangesPicture: 左クリックで画素が変わり、二回目で戻る)
-topbar/click/loop-record	click	Loop record(点灯)	左クリックで点灯が変わる	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)
+topbar/click/loop-record	click	Loop record(点灯)	左クリックで点灯が変わる	scenarios/topbar/click-loop-blend-start.mjs (PLACE.loop の位置。clickChangesPicture: 左クリックで画素が変わる)
 topbar/click/blend-record	click	Blend record(点灯)	左クリックで点灯が変わる	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)
 topbar/click/start-on-input	click	Start on input(点灯)	左クリックで点灯が変わる	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)
 topbar/click/view-pl	click	View pl(ウィンドウの切り替え)	対応するウィンドウが開く、または閉じる	scenarios/topbar/click-view-pl.mjs (下段の 4 番目のアイコンを画素から特定。TEventEditForm の題名 Playlist の有無で開閉を見る。前に開いていれば 1 回目で前に出るので、閉じてから判定する)
