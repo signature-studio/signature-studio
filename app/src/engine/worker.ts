@@ -262,6 +262,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
       post({ t: 'midi-out', id, bytes });
     },
     midiTake: (max) => midiDevices.take(max),
+    midiTable: midiDevices.table, // AUD-01: the same ports for the OS pthreads (pthread-worker.ts)
     inputPoll,
     inputDone,
     onOsWake: () => {

@@ -26,6 +26,7 @@ import { installHostFiles, type HostFiles } from './hostfiles.ts';
 import { hasJspi, wrapPromising, wrapSuspending } from './jspi.ts';
 import type { SavedRecords } from './regstore.ts';
 import { isValidGuestPath, type FileDlgAnswer } from './filedlg.ts';
+import { LongMidiMessage, shortMidiBytes } from './midi-ports.ts';
 import { guestPathToOpfsParts } from './reg-journal.ts';
 import { userFileFailure, type UserFileImports, type UserFileRequest } from './guest-user-files.ts';
 import { OpfsCommitError, OpfsDroppedOpenError, type OpfsUserFiles } from './opfs-stream.ts';
@@ -174,6 +175,8 @@ export interface WasmRuntimeOptions {
   midiPort?: (dir: number, index: number) => number;
   midiSend?: (token: number, bytes: Uint8Array) => void;
   midiTake?: (max: number) => { token: number; msg: number }[];
+  /** AUD-01: the page's MIDI ports as the OS pthreads read them (midi-ports.ts) */
+  midiTable?: SharedArrayBuffer;
   memoryOptions?: WasmMemoryOptions;
 }
 
@@ -233,7 +236,7 @@ export class WasmRuntime {
   private readonly decUtf8 = new TextDecoder();
   private readonly decUtf16 = new TextDecoder('utf-16le');
   /** AUD-01: the bytes of the long MIDI message the guest is sending (ss_midi_host_long_byte, then ss_midi_host_long_send) */
-  private midiLong: number[] = [];
+  private readonly midiLong = new LongMidiMessage();
   private readonly collators = new Map<string, Intl.Collator>();
   private readonly maxPages: number;
   private readonly initialPages: number;
@@ -686,11 +689,13 @@ export class WasmRuntime {
       ev: MessageEvent<
         | UserFileRequest
         | {
-            t?: 'wake' | 'xmod-module' | 'xmod-released' | 'stdout' | 'stderr' | 'done' | 'error';
+            t?: 'wake' | 'xmod-module' | 'xmod-released' | 'stdout' | 'stderr' | 'done' | 'error' | 'midi-out';
             line?: string;
             message?: string;
             lazyIdx?: number;
             module?: unknown;
+            token?: number;
+            bytes?: unknown;
           }
       >,
     ) => {
@@ -717,6 +722,9 @@ export class WasmRuntime {
         this.opts.stdout(m.line);
       } else if (m.t === 'stderr' && typeof m.line === 'string') {
         this.opts.stderr(m.line);
+      } else if (m.t === 'midi-out' && typeof m.token === 'number' && m.bytes instanceof Uint8Array) {
+        // AUD-01: a guest thread on this pthread sent a message to a MIDI output; it goes to the page as this Worker's own sends do
+        this.opts.midiSend?.(m.token >>> 0, m.bytes);
       } else if (m.t === 'done') {
         this.releaseOsWorker(tid, w);
       } else if (m.t === 'error') {
@@ -749,6 +757,7 @@ export class WasmRuntime {
       maxPages: this.maxPages,
       audioSab,
       xmod,
+      midi: this.opts.midiTable ?? null,
     };
     w.postMessage(initMsg);
     return 1;
@@ -1484,19 +1493,13 @@ export class WasmRuntime {
       ss_midi_host_port: (dir: number, index: number): number =>
         (this.opts.midiPort?.(dir >>> 0, index >>> 0) ?? 0) >>> 0,
       ss_midi_host_send: (token: number, msg: number, n: number): void => {
-        const m = msg >>> 0;
-        this.opts.midiSend?.(
-          token >>> 0,
-          Uint8Array.of(m & 0xff, (m >>> 8) & 0xff, (m >>> 16) & 0xff).slice(0, n >>> 0),
-        );
+        this.opts.midiSend?.(token >>> 0, shortMidiBytes(msg, n));
       },
       ss_midi_host_long_byte: (b: number): void => {
-        this.midiLong.push(b & 0xff);
+        this.midiLong.add(b);
       },
       ss_midi_host_long_send: (token: number): void => {
-        const bytes = Uint8Array.from(this.midiLong);
-        this.midiLong = [];
-        this.opts.midiSend?.(token >>> 0, bytes);
+        this.opts.midiSend?.(token >>> 0, this.midiLong.take());
       },
       ss_js_midi_poll: (buf: number, max: number): number => this.midiPoll(buf >>> 0, max >>> 0),
       // the browser's output devices (audio/worker-hook.ts): entry k is DirectSound device k (runtime/ss_dsound.c)

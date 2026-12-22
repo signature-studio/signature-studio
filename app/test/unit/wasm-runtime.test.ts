@@ -6,6 +6,7 @@ import { HostFiles } from '../../src/engine/hostfiles.ts';
 import type { SavedRecords } from '../../src/engine/regstore.ts';
 import { releaseThreadJoin } from '../../src/engine/thread-done.ts';
 import { hasJspi } from '../../src/engine/jspi.ts';
+import { makeMidiPortTable } from '../../src/engine/midi-ports.ts';
 import { DEFAULT_INITIAL_PAGES, WasmExitStatus, WasmRuntime } from '../../src/engine/wasm-runtime.ts';
 import { XmodLoader, type XmodSyncDescriptor } from '../../src/engine/xmod.ts';
 import {
@@ -384,6 +385,47 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     expect(noEnv.ss_midi_host_count!(0)).toBe(0);
     expect(noEnv.ss_midi_host_count!(1)).toBe(0);
     expect(noEnv.ss_js_midi_poll!(buf, 2)).toBe(0);
+  });
+
+  it('gives an OS pthread the page MIDI port table, and sends the messages a pthread posts to the page output (AUD-01)', async () => {
+    const created: Array<{ init: unknown; onmessage: ((ev: { data: unknown }) => void) | null }> = [];
+    class FakeOsWorker {
+      init: unknown = null;
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      constructor() {
+        created.push(this);
+      }
+      postMessage(msg: unknown): void {
+        this.init = msg;
+      }
+      terminate(): void {
+        /* the test does not end the worker */
+      }
+    }
+    vi.stubGlobal('Worker', FakeOsWorker);
+    const sent: Array<[number, number[]]> = [];
+    const table = makeMidiPortTable();
+    try {
+      const { rt, attachRefs } = makeRuntime({
+        midiSend: (token, bytes) => sent.push([token, [...bytes]]),
+        midiTable: table,
+      });
+      await attachRefs(makeSharedMemModule());
+      const spawn = (tid: number): number =>
+        (
+          rt as unknown as { spawnOsWorker(tid: number, c: number, t: number, p: number, d: number): number }
+        ).spawnOsWorker(tid, 0, 0, 0, 0);
+      expect(spawn(1)).toBe(1);
+      expect((created[0].init as { midi: unknown }).midi).toBe(table);
+      created[0].onmessage?.({ data: { t: 'midi-out', token: 70, bytes: Uint8Array.of(0x90, 0x3c, 0x40) } });
+      created[0].onmessage?.({ data: { t: 'midi-out', token: 71, bytes: Uint8Array.of(0xf8) } });
+      expect(sent).toEqual([
+        [70, [0x90, 0x3c, 0x40]],
+        [71, [0xf8]],
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('implements all audio SAB transport imports (ss_js_init, ss_js_publish, ss_js_consumed, ss_js_state)', async () => {

@@ -1,7 +1,27 @@
 import { describe, expect, it } from 'vitest';
 import { MidiDevices } from '../../src/engine/midi-devices.ts';
+import { MIDI_PORTS_MAX, MidiPortTable } from '../../src/engine/midi-ports.ts';
 
 describe('MidiDevices (AUD-01): the guest handles keep the port they were opened on', () => {
+  it("the page's ports reach the OS pthreads through the table: the counts and the tokens; past MIDI_PORTS_MAX the table stops, and the main thread keeps every port", () => {
+    const d = new MidiDevices();
+    const t = new MidiPortTable(d.table);
+    d.setPorts(['in-a'], ['out-a', 'out-b']);
+    expect([t.count(0), t.count(1)]).toEqual([1, 2]);
+    expect(t.port(0, 0)).toBe(d.port(0, 0));
+    expect(t.port(1, 1)).toBe(d.port(1, 1));
+    expect(t.port(1, 2)).toBe(0);
+
+    const many = Array.from({ length: MIDI_PORTS_MAX + 4 }, (_, i) => `out-${i}`);
+    d.setPorts([], many);
+    expect(d.count(1)).toBe(MIDI_PORTS_MAX + 4);
+    expect(d.idOf(d.port(1, MIDI_PORTS_MAX + 3))).toBe(`out-${MIDI_PORTS_MAX + 3}`);
+    expect(t.count(1)).toBe(MIDI_PORTS_MAX);
+    expect(t.port(1, MIDI_PORTS_MAX - 1)).toBe(d.port(1, MIDI_PORTS_MAX - 1));
+    expect(d.idOf(t.port(1, MIDI_PORTS_MAX - 1))).toBe(`out-${MIDI_PORTS_MAX - 1}`);
+    expect(t.port(1, MIDI_PORTS_MAX)).toBe(0);
+  });
+
   it('with no port the count is zero, a port asked for is token 0, and no token names a port', () => {
     const d = new MidiDevices();
     expect(d.count(0)).toBe(0);
