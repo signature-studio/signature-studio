@@ -74,7 +74,8 @@ void ss_imp_GetFileInformationByHandle(void)
 }
 
 /* kernel32!SetEndOfFile. Learn: 'Sets the physical file size for the specified file to the current position of the file pointer'; the handle must have GENERIC_WRITE access. The file is cut or (zero-filled)
- * extended at the file pointer. An invalid or closed handle fails with ERROR_INVALID_HANDLE (6); a handle opened without write access: the page names no code, the call stops by name. */
+ * extended at the file pointer. An invalid or closed handle fails with ERROR_INVALID_HANDLE (6); a cut that would cover a range locked by another handle fails with ERROR_LOCK_VIOLATION (33);
+ * a handle opened without write access: the page names no code, the call stops by name. */
 void ss_imp_SetEndOfFile(void)
 {
     static const char api[] = "SetEndOfFile";
@@ -82,6 +83,11 @@ void ss_imp_SetEndOfFile(void)
 
     if (r == 0) {
         ss_set_last_error(SS_ERR_INVALID_HANDLE);
+        R[0] = 0;
+        return;
+    }
+    if (r == -3) {
+        ss_set_last_error(33); /* ERROR_LOCK_VIOLATION */
         R[0] = 0;
         return;
     }

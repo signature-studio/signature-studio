@@ -11,8 +11,8 @@
 #include "ss_env.h"
 
 /* Handle regions (decision 0018). They are above the process heap token (ss_sys.h 0x7FF700000000), the module
- * handles (0x7FF800000000 + 0x10000 * N, N <= 25), and the response pseudo-VAs (0x7FF900000000 + 0x10 * k), and
- * they do not overlap each other. Handle i (0-based) of a region is BASE + 4 * (i + 1): a multiple of 4 like a
+ * handles (0x7FF800000000 + 0x10000 * N, N <= 25), the response pseudo-VAs (0x7FF900000000 + 0x10 * k), and the CRT
+ * FILE tokens (0x7FFC00000000 + 8 * k, ss_ucrt_stdio.h), and they do not overlap each other. Handle i (0-based) of a region is BASE + 4 * (i + 1): a multiple of 4 like a
  * Windows handle. A handle is only a token; nothing is mapped there. Values are never reused. */
 #define SS_VFS_FILE_BASE UINT64_C(0x7FFA00000000)
 #define SS_VFS_FIND_BASE UINT64_C(0x7FFA10000000)
@@ -93,7 +93,8 @@ void ss_vfs_add_close_hook(int (*hook)(uint64_t h));
 int ss_vfs_file_info(const char *api, uint64_t h, const uint8_t **data, uint64_t *size, unsigned *can_read, unsigned *can_write);
 
 /* Decision 0178 (PROVISIONAL), for ss_wall_dlg1.c: the node (opaque, stable while the file exists), attributes, creation / last access / last write time (FILETIME ticks) and size of an open file, 0 for an
- * invalid handle; and SetEndOfFile's effect on the file pointer's position (1 done, 0 invalid handle, -1 not opened for writing, -2 host I/O failure). */
+ * invalid handle; and SetEndOfFile's effect on the file pointer's position (1 done, 0 invalid handle, -1 not opened for writing, -2 host I/O failure,
+ * -3 a range past the new end is locked by another handle: ERROR_LOCK_VIOLATION (33), which the caller sets). */
 int ss_vfs_file_stat(const char *api, uint64_t h, const void **node, uint32_t *attrs, uint64_t *ct, uint64_t *at, uint64_t *wt, uint64_t *size);
 int ss_vfs_file_set_end(const char *api, uint64_t h);
 
@@ -201,5 +202,23 @@ void ss_vfs_host_set_io(const ss_vfs_host_io *io, void *ctx);
 /* 0 done; 1 invalid path; 2 directory; 5 a directory component is a file; 7 conflicting file; 8 no host store.
  * Re-registering the same ID refreshes an idle node. An OPFS profile file can supersede an idle profile default. */
 int ss_vfs_put_host_file(const uint16_t *wpath, unsigned file, uint64_t size, uint32_t attrs, uint64_t filetime);
+
+/* For ss_ucrt_stdio.c (the CRT fd and FILE layer), on host arguments: ss_vfs_crt_open takes a UTF-16 path of n units (no NUL) and a CreateFileW disposition (1 to 5); app: every write goes to the end.
+ * It returns a file handle, or 0 with *err set to the Win32 error. ss_vfs_crt_read, ss_vfs_crt_write and ss_vfs_crt_seek work on the file pointer of the handle (see ss_vfs_crt_seek for whence); ss_vfs_crt_close
+ * returns 1 for a handle that was open, 0 for a handle that is not open or a streamed file whose host refused the publish (ss_vfs_crt_flush is 1, or 0 for the same refusal). The rules of their guest
+ * counterparts (ReadFile, WriteFile, SetFilePointerEx, FlushFileBuffers, CloseHandle) apply, with the results documented in ss_vfs.c. */
+uint64_t ss_vfs_crt_open(const uint16_t *w, size_t n, unsigned rd, unsigned wr, unsigned app, unsigned disp, uint32_t *err);
+size_t ss_vfs_crt_read(uint64_t h, void *dst, size_t n, uint32_t *err);
+size_t ss_vfs_crt_write(uint64_t h, const void *src, size_t n, uint32_t *err);
+int64_t ss_vfs_crt_seek(uint64_t h, int64_t off, int whence);
+uint64_t ss_vfs_crt_dup(uint64_t h);
+uint64_t ss_vfs_crt_handle(uint64_t h);
+uint32_t ss_vfs_crt_resize(uint64_t h, uint64_t size);
+uint32_t ss_vfs_crt_lock(uint64_t h, uint32_t count, int unlock);
+int ss_vfs_crt_flush(uint64_t h);
+int ss_vfs_crt_close(uint64_t h);
+
+/* For ss_ucrt_stdio.c (_wstat64i32): the attributes, times (FILETIME ticks) and size of a path (n UTF-16 units, no NUL). 0 found; 2 or 3 missing; 123 invalid name, or a trailing separator on a file (the CRT gets the error, nothing stops); a trailing separator on a directory is 0. */
+uint32_t ss_vfs_path_stat(const char *api, const uint16_t *w, size_t n, uint32_t *attrs, uint64_t *ct, uint64_t *at, uint64_t *wt, uint64_t *size);
 
 #endif

@@ -1,0 +1,53 @@
+# Issue #2756: the function-level imports of api-ms-win-crt-stdio-l1-1-0.dll and api-ms-win-crt-filesystem-l1-1-0.dll in the two PE images that the engine lifts
+# (Shared\Python\python312.dll and Shared\Python\vcruntime140.dll, extracted to lift/out-app/host-extra/resources/Shared/Python/).
+# In-scope rows from ss-wasmgen audit-imports, verbatim: every stdio-l1 and filesystem-l1 row of each image, _kbhit included (its DLL is stdio-l1; the conio-l1 functions are #2743).
+# Regenerate: cargo build --release --locked --manifest-path lift/Cargo.toml -p ss-wasmgen, then for each image PE, run
+#   ss-wasmgen audit-imports --extra-imports lift/harness/seeds/ship6-imports.txt --out OUT PE
+#   grep -P '^api-ms-win-crt-(stdio|filesystem)-l1-1-0\.dll\t' OUT
+# Columns: dll, symbol, kind, resolved (yes when the wiring table answers it), handler. One block per image.
+# ss-pe/tests/python_crt_imports.rs checks the DLL, symbol and kind against both real PE images in the real-DLL CI gate.
+# python312.dll
+api-ms-win-crt-filesystem-l1-1-0.dll	_umask	static-name	yes	jmp_imp:_umask
+api-ms-win-crt-filesystem-l1-1-0.dll	_wstat64i32	static-name	yes	jmp_imp:_wstat64i32
+api-ms-win-crt-stdio-l1-1-0.dll	__acrt_iob_func	static-name	yes	jmp_imp:__acrt_iob_func
+api-ms-win-crt-stdio-l1-1-0.dll	__stdio_common_vfprintf	static-name	yes	jmp_imp:__stdio_common_vfprintf
+api-ms-win-crt-stdio-l1-1-0.dll	__stdio_common_vsprintf	static-name	yes	jmp_imp:__stdio_common_vsprintf
+api-ms-win-crt-stdio-l1-1-0.dll	__stdio_common_vswprintf	static-name	yes	jmp_imp:__stdio_common_vswprintf
+api-ms-win-crt-stdio-l1-1-0.dll	_chsize_s	static-name	yes	jmp_imp:_chsize_s
+api-ms-win-crt-stdio-l1-1-0.dll	_close	static-name	yes	jmp_imp:_close
+api-ms-win-crt-stdio-l1-1-0.dll	_commit	static-name	yes	jmp_imp:_commit
+api-ms-win-crt-stdio-l1-1-0.dll	_dup	static-name	yes	jmp_imp:_dup
+api-ms-win-crt-stdio-l1-1-0.dll	_dup2	static-name	yes	jmp_imp:_dup2
+api-ms-win-crt-stdio-l1-1-0.dll	_fileno	static-name	yes	jmp_imp:_fileno
+api-ms-win-crt-stdio-l1-1-0.dll	_get_osfhandle	static-name	yes	jmp_imp:_get_osfhandle
+api-ms-win-crt-stdio-l1-1-0.dll	_isatty	static-name	yes	jmp_imp:_isatty
+api-ms-win-crt-stdio-l1-1-0.dll	_kbhit	static-name	yes	jmp_imp:_kbhit
+api-ms-win-crt-stdio-l1-1-0.dll	_locking	static-name	yes	jmp_imp:_locking
+api-ms-win-crt-stdio-l1-1-0.dll	_lseek	static-name	yes	jmp_imp:_lseek
+api-ms-win-crt-stdio-l1-1-0.dll	_lseeki64	static-name	yes	jmp_imp:_lseeki64
+api-ms-win-crt-stdio-l1-1-0.dll	_open	static-name	yes	jmp_imp:_open
+api-ms-win-crt-stdio-l1-1-0.dll	_open_osfhandle	static-name	yes	jmp_imp:_open_osfhandle
+api-ms-win-crt-stdio-l1-1-0.dll	_read	static-name	yes	jmp_imp:_read
+api-ms-win-crt-stdio-l1-1-0.dll	_setmode	static-name	yes	jmp_imp:_setmode
+api-ms-win-crt-stdio-l1-1-0.dll	_wfopen	static-name	yes	jmp_imp:_wfopen
+api-ms-win-crt-stdio-l1-1-0.dll	_wopen	static-name	yes	jmp_imp:_wopen
+api-ms-win-crt-stdio-l1-1-0.dll	_write	static-name	yes	jmp_imp:_write
+api-ms-win-crt-stdio-l1-1-0.dll	clearerr	static-name	yes	jmp_imp:clearerr
+api-ms-win-crt-stdio-l1-1-0.dll	fclose	static-name	yes	jmp_imp:fclose
+api-ms-win-crt-stdio-l1-1-0.dll	feof	static-name	yes	jmp_imp:feof
+api-ms-win-crt-stdio-l1-1-0.dll	ferror	static-name	yes	jmp_imp:ferror
+api-ms-win-crt-stdio-l1-1-0.dll	fflush	static-name	yes	jmp_imp:fflush
+api-ms-win-crt-stdio-l1-1-0.dll	fgets	static-name	yes	jmp_imp:fgets
+api-ms-win-crt-stdio-l1-1-0.dll	fputc	static-name	yes	jmp_imp:fputc
+api-ms-win-crt-stdio-l1-1-0.dll	fputs	static-name	yes	jmp_imp:fputs
+api-ms-win-crt-stdio-l1-1-0.dll	fread	static-name	yes	jmp_imp:fread
+api-ms-win-crt-stdio-l1-1-0.dll	ftell	static-name	yes	jmp_imp:ftell
+api-ms-win-crt-stdio-l1-1-0.dll	fwrite	static-name	yes	jmp_imp:fwrite
+api-ms-win-crt-stdio-l1-1-0.dll	getc	static-name	yes	jmp_imp:getc
+api-ms-win-crt-stdio-l1-1-0.dll	puts	static-name	yes	jmp_imp:puts
+api-ms-win-crt-stdio-l1-1-0.dll	rewind	static-name	yes	jmp_imp:rewind
+api-ms-win-crt-stdio-l1-1-0.dll	setvbuf	static-name	yes	jmp_imp:setvbuf
+api-ms-win-crt-stdio-l1-1-0.dll	ungetc	static-name	yes	jmp_imp:ungetc
+# vcruntime140.dll
+api-ms-win-crt-stdio-l1-1-0.dll	__stdio_common_vsprintf	static-name	yes	jmp_imp:__stdio_common_vsprintf
+api-ms-win-crt-stdio-l1-1-0.dll	__stdio_common_vsprintf_s	static-name	yes	jmp_imp:__stdio_common_vsprintf_s

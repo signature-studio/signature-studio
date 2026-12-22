@@ -569,3 +569,9 @@ msvcp140.dll _Cnd_broadcast ss_imp__Cnd_broadcast
 # Issue #2894 (Vital.vst3): WinINet HTTP cursor and unsupported FTP handles (runtime/ss_act1_net.c).
 wininet.dll InternetSetFilePointer ss_imp_InternetSetFilePointer
 wininet.dll FtpOpenFileW ss_imp_FtpOpenFileW
+# Issue #2756: Python and its VC runtime's imported printf entry points. fd and FILE operations are registered in imports_table.rs TABLE, not here: parse_extra rejects an extra row that TABLE already answers.
+# So the TABLE rows are not repeated in this file, and these four printf rows are not in TABLE. Adding TABLE rows moves the extra-row pseudo-VAs (TABLE.len() + j) of the rows below.
+api-ms-win-crt-stdio-l1-1-0.dll __stdio_common_vfprintf ss_imp___stdio_common_vfprintf
+api-ms-win-crt-stdio-l1-1-0.dll __stdio_common_vsprintf ss_imp___stdio_common_vsprintf
+api-ms-win-crt-stdio-l1-1-0.dll __stdio_common_vsprintf_s ss_imp___stdio_common_vsprintf_s
+api-ms-win-crt-stdio-l1-1-0.dll __stdio_common_vswprintf ss_imp___stdio_common_vswprintf
