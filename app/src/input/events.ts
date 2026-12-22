@@ -14,6 +14,8 @@ export const IN = {
   DETACHED_HOST: 11,
   TEXT: 12,
   HWHEEL: 13,
+  /** Issue #2252: device motion by (x, y) under Pointer Lock, not an absolute host point. */
+  MOVE_REL: 14,
 } as const;
 /** the system commands the page may send (Learn WM_SYSCOMMAND; lift/runtime/ss_input.h ss_input_host_syscommand accepts SC_MINIMIZE 0xF020, SC_MAXIMIZE 0xF030, SC_CLOSE 0xF060 and SC_RESTORE 0xF120) */
 export const SC = { CLOSE: 0xf060, RESTORE: 0xf120 } as const;
@@ -25,7 +27,7 @@ export const SCREEN = { width: 1920, height: 1080 } as const;
 
 export type MouseRaw = {
   k: 'mouse';
-  kind: typeof IN.MOVE | typeof IN.BDOWN | typeof IN.BUP | typeof IN.WHEEL | typeof IN.HWHEEL;
+  kind: typeof IN.MOVE | typeof IN.MOVE_REL | typeof IN.BDOWN | typeof IN.BUP | typeof IN.WHEEL | typeof IN.HWHEEL;
   x: number;
   y: number;
   data: number;
@@ -51,6 +53,7 @@ export const describeRaw = (r: RawInput): string => {
   if (r.k === 'syscmd') return `system command 0x${r.cmd.toString(16)} for window ${r.lid}`;
   if (r.k === 'key')
     return `${r.kind === IN.KDOWN ? 'key down' : 'key up'} vk 0x${r.vk.toString(16)} scan 0x${r.scan.toString(16)}${r.ext ? ' ext' : ''}`;
+  if (r.kind === IN.MOVE_REL) return `relative move by (${r.x}, ${r.y})`;
   const name =
     r.kind === IN.MOVE
       ? 'move'
@@ -73,3 +76,13 @@ export const sameMoveTarget = (first: RawInput, later: RawInput): boolean =>
   isPointerMove(first) &&
   isPointerMove(later) &&
   (first.k === 'mouse' ? later.k === 'mouse' : later.k === 'detached' && later.hwnd === first.hwnd);
+
+/** Issue #2252: a relative motion of the desktop (MOVE_REL, under Pointer Lock) */
+export const isRelativeMove = (ev: RawInput): ev is MouseRaw => ev.k === 'mouse' && ev.kind === IN.MOVE_REL;
+
+/** Coalesce consecutive device deltas without losing their net motion. */
+export const sumRelativeMoves = (first: MouseRaw, later: MouseRaw): MouseRaw => ({
+  ...first,
+  x: first.x + later.x,
+  y: first.y + later.y,
+});

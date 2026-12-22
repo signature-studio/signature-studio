@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { FileDlgRequest } from '../../src/engine/filedlg.ts';
+import { MAX_FILE_BYTES, MAX_TOTAL_BYTES, type FileDlgRequest } from '../../src/engine/filedlg.ts';
 import { EngineFiles } from '../../src/files/engine-dialog.ts';
 import { OpfsFs } from '../../src/files/opfs.ts';
 import { FakeDir } from '../helpers/fake-opfs.ts';
@@ -146,5 +146,28 @@ describe('the Save target the person chose (A-16)', () => {
     files.forgetPendingSaves();
     expect(files.takePendingSave(GUEST)).toBeNull();
     expect(files.pendingSaves.size).toBe(0);
+  });
+});
+
+describe('an OS file drop (Issue #2252): the copies the engine takes', () => {
+  // a File of `size` bytes (the bytes themselves are one byte: only the size counts against the limits)
+  const sized = (name: string, size: number): File =>
+    Object.defineProperty(new File([new Uint8Array(1)], name), 'size', { value: size });
+  const DOWNLOADS = '/Users/user/Downloads';
+
+  it('copies each file into a new folder under Downloads and gives its guest path and bytes', async () => {
+    const files = new EngineFiles(() => {});
+    const dropped = await files.importDrop([new File([new Uint8Array([7, 8])], 'a.wav')]);
+    expect(dropped).toHaveLength(1);
+    expect(dropped[0]!.path).toMatch(/^C:\\Users\\user\\Downloads\\Drop-[^\\]+\\a\.wav$/);
+    expect(new Uint8Array(dropped[0]!.data)).toEqual(Uint8Array.of(7, 8));
+  });
+
+  it('a drop that would take the files dropped earlier in the session past the volume limit is refused, and writes nothing', async () => {
+    const files = new EngineFiles(() => {});
+    await files.importDrop([sized('a.wav', MAX_FILE_BYTES)]);
+    await expect(files.importDrop([sized('b.wav', MAX_TOTAL_BYTES - MAX_FILE_BYTES + 1)])).rejects.toThrow('earlier');
+    expect(await new OpfsFs(dir as never).list(DOWNLOADS, false)).toHaveLength(1);
+    await expect(files.importDrop([sized('c.wav', MAX_TOTAL_BYTES - MAX_FILE_BYTES)])).resolves.toHaveLength(1);
   });
 });

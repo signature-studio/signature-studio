@@ -582,6 +582,12 @@ uint32_t ss_ole_shchange_live(void)
 
 extern uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) __attribute__((weak));
 
+/* COM slot counts of the slot pseudo-VAs (ss_ole.h): IStream 0..13, IShellFolder 14..26, IDataObject 27..38 (ss_ole_hdrop_object_new). */
+#define SS_ISTREAM_SLOTS       14u
+#define SS_ISHELLFOLDER_SLOTS  13u
+#define SS_IDATAOBJECT_SLOTS   12u
+#define SS_OLE_TOTAL_SLOTS     (SS_ISTREAM_SLOTS + SS_ISHELLFOLDER_SLOTS + SS_IDATAOBJECT_SLOTS)
+
 static struct {
     uint64_t hwnd, target;
 } dragdrop[SS_DRAGDROP_MAX];
@@ -601,7 +607,7 @@ static void dragdrop_unknown(const char *api, uint64_t obj, unsigned slot)
 
     vt = ss_ld(obj, 8);
     fn = ss_ld(vt + 8u * slot, 8);
-    if (fn >= SS_OLE_SLOT_BASE && fn < SS_OLE_SLOT_BASE + 27u * SS_OLE_SLOT_STEP) {
+    if (fn >= SS_OLE_SLOT_BASE && fn < SS_OLE_SLOT_BASE + SS_OLE_TOTAL_SLOTS * SS_OLE_SLOT_STEP) {
         uint64_t s0 = R[0], s1 = R[1], s2 = R[2], s8 = R[8], s9 = R[9];
 
         R[1] = obj;
@@ -1136,9 +1142,6 @@ void ss_imp_IMalloc_unimplemented(void)
 }
 
 /* ---- ole32!CreateStreamOnHGlobal (IStream slots 0..13) and shell32!SHGetDesktopFolder (IShellFolder slots 14..26) ---- */
-#define SS_ISTREAM_SLOTS       14u
-#define SS_ISHELLFOLDER_SLOTS  13u
-#define SS_OLE_TOTAL_SLOTS     (SS_ISTREAM_SLOTS + SS_ISHELLFOLDER_SLOTS)
 #define SS_ISTREAM_MAGIC       0x4F4C4553u /* "OLES" */
 #define SS_ISHELLFOLDER_MAGIC  0x4F4C5346u /* "OLSF" */
 #define SS_MARSHAL_MAGIC       0x4D525348u /* "MRSH" */
@@ -1683,6 +1686,160 @@ static int ishellfolder_call_slot(uint64_t slot)
     }
 }
 
+/* ---- IDataObject of an OS file drop (ss_crash1_drag.c ss_drop_files_post; slots 27..38) ----
+ * Learn IDataObject::GetData: the STGMEDIUM of the requested format; pUnkForRelease (the IUnknown that ReleaseStgMedium Releases instead of freeing the handle)
+ * is this object with one AddRef, so the DROPFILES block lives as long as the object or any of its media are retained. Learn QueryGetData: S_OK
+ * for a format that GetData can give, DV_E_FORMATETC ("the specified FORMATETC structure is not valid") otherwise. Only CF_HDROP in TYMED_HGLOBAL is given; the
+ * other methods answer E_NOTIMPL (the page's "not implemented"; the shell's own IDataObject is not modelled). */
+#define SS_IDATAOBJECT_MAGIC  0x4F4C4454u /* "OLDT" */
+#define SS_HR_DV_E_FORMATETC  0x80040064u
+#define SS_CF_HDROP           15u
+#define SS_TYMED_HGLOBAL      1u
+
+static const uint8_t SS_IID_IDATAOBJECT[16] = {
+    0x0E, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
+};
+
+typedef struct {
+    uint64_t vt;
+    uint32_t magic;
+    uint32_t refs;
+    uint64_t hdrop;
+    void (*release_hdrop)(uint64_t);
+} ss_dataobj;
+
+static uint64_t idataobject_vtable[SS_IDATAOBJECT_SLOTS];
+static int idataobject_vt_ready;
+
+static ss_dataobj *dataobj_from_ptr(uint64_t p)
+{
+    ss_dataobj *d;
+
+    if (p == 0) return NULL;
+    d = (ss_dataobj *)(uintptr_t)p;
+    if (d->magic != SS_IDATAOBJECT_MAGIC) return NULL;
+    return d;
+}
+
+/* Releases one reference and frees the object with the last one; returns the references left. */
+static uint32_t dataobj_release(ss_dataobj *d)
+{
+    uint32_t n = d->refs > 0 ? d->refs - 1u : 0u;
+
+    d->refs = n;
+    if (n == 0) {
+        d->magic = 0;
+        d->release_hdrop(d->hdrop);
+        free(d);
+    }
+    return n;
+}
+
+/* The FORMATETC (Win64: cfFormat WORD +0, ptd +8, dwAspect +16, lindex +20, tymed DWORD +24) is CF_HDROP in TYMED_HGLOBAL. */
+static int dataobj_format_ok(uint64_t fe)
+{
+    if (fe == 0) return 0;
+    return ss_ld(fe, 2) == SS_CF_HDROP && (ss_ld(fe + 24u, 4) & SS_TYMED_HGLOBAL) != 0u;
+}
+
+static int dataobj_call_slot(uint64_t slot)
+{
+    ss_dataobj *d = dataobj_from_ptr(R[1]);
+
+    if (!d) {
+        R[0] = SS_HR_E_INVALIDARG;
+        return 1;
+    }
+    switch (slot) {
+    case 0: { /* QueryInterface(this, riid, ppv) */
+        uint64_t riid = R[2], ppv = R[8];
+        uint8_t g[16];
+        unsigned i;
+
+        if (ppv == 0) {
+            R[0] = SS_HR_E_POINTER;
+            return 1;
+        }
+        ss_st(ppv, 8, 0);
+        if (riid == 0) {
+            R[0] = SS_HR_E_INVALIDARG;
+            return 1;
+        }
+        for (i = 0; i < 16; i++) g[i] = (uint8_t)ss_ld(riid + i, 1);
+        if (memcmp(g, SS_IID_IUNKNOWN, 16) == 0 || memcmp(g, SS_IID_IDATAOBJECT, 16) == 0) {
+            d->refs++;
+            ss_st(ppv, 8, R[1]);
+            R[0] = SS_HR_S_OK;
+        } else {
+            R[0] = SS_HR_E_NOINTERFACE;
+        }
+        return 1;
+    }
+    case 1: /* AddRef */
+        d->refs++;
+        R[0] = d->refs;
+        return 1;
+    case 2: /* Release */
+        R[0] = dataobj_release(d);
+        return 1;
+    case 3: { /* GetData(this, pformatetc, pmedium) */
+        uint64_t fe = R[2], pm = R[8];
+
+        if (fe == 0 || pm == 0) {
+            R[0] = SS_HR_E_INVALIDARG;
+            return 1;
+        }
+        if (!dataobj_format_ok(fe)) {
+            R[0] = SS_HR_DV_E_FORMATETC;
+            return 1;
+        }
+        ss_st(pm, 4, SS_TYMED_HGLOBAL);
+        ss_st(pm + 8, 8, d->hdrop);
+        ss_st(pm + 16, 8, R[1]);
+        d->refs++;
+        R[0] = SS_HR_S_OK;
+        return 1;
+    }
+    case 5: /* QueryGetData(this, pformatetc) */
+        R[0] = dataobj_format_ok(R[2]) ? SS_HR_S_OK : SS_HR_DV_E_FORMATETC;
+        return 1;
+    default: /* GetDataHere, GetCanonicalFormatEtc, SetData, EnumFormatEtc, DAdvise, DUnadvise, EnumDAdvise */
+        R[0] = SS_HR_E_NOTIMPL;
+        return 1;
+    }
+}
+
+/* Host side (ss_crash1_drag.c): an IDataObject taking ownership of `hdrop`, with the host's reference (refs 1); 0 when it cannot be made. */
+uint64_t ss_ole_hdrop_object_new(uint64_t hdrop, void (*release_hdrop)(uint64_t))
+{
+    ss_dataobj *d;
+
+    if (hdrop == 0 || !release_hdrop) return 0;
+    if (!idataobject_vt_ready) {
+        unsigned i;
+
+        for (i = 0; i < SS_IDATAOBJECT_SLOTS; i++)
+            idataobject_vtable[i] = SS_OLE_SLOT_BASE + (uint64_t)(SS_ISTREAM_SLOTS + SS_ISHELLFOLDER_SLOTS + i) * SS_OLE_SLOT_STEP;
+        idataobject_vt_ready = 1;
+    }
+    d = calloc(1, sizeof *d);
+    if (!d) return 0;
+    d->vt = (uint64_t)(uintptr_t)idataobject_vtable;
+    d->magic = SS_IDATAOBJECT_MAGIC;
+    d->refs = 1;
+    d->hdrop = hdrop;
+    d->release_hdrop = release_hdrop;
+    return (uint64_t)(uintptr_t)d;
+}
+
+/* Host side: gives back the host's reference to `obj` (ss_ole_hdrop_object_new); the object goes when no guest reference is left. */
+void ss_ole_hdrop_object_release(uint64_t obj)
+{
+    ss_dataobj *d = dataobj_from_ptr(obj);
+
+    if (d) (void)dataobj_release(d);
+}
+
 int ss_ole_try_slot(uint64_t va)
 {
     uint64_t slot;
@@ -1691,6 +1848,7 @@ int ss_ole_try_slot(uint64_t va)
     if (va < SS_OLE_SLOT_BASE || va >= SS_OLE_SLOT_BASE + SS_OLE_TOTAL_SLOTS * SS_OLE_SLOT_STEP) return 0;
     if ((va - SS_OLE_SLOT_BASE) % SS_OLE_SLOT_STEP != 0) return 0;
     slot = (va - SS_OLE_SLOT_BASE) / SS_OLE_SLOT_STEP;
+    if (slot >= SS_ISTREAM_SLOTS + SS_ISHELLFOLDER_SLOTS) return dataobj_call_slot(slot - SS_ISTREAM_SLOTS - SS_ISHELLFOLDER_SLOTS);
     if (slot >= SS_ISTREAM_SLOTS) return ishellfolder_call_slot(slot - SS_ISTREAM_SLOTS);
     st = istream_from_ptr(R[1]);
     if (!st) {

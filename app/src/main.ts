@@ -845,10 +845,10 @@ function sendRaw(ev: RawInput, from: string, meta?: InputMeta, user = true): voi
   lastInput = {
     desc: `${describeRaw(ev)} (${from})`,
     at: tPage,
-    screen: ev.k === 'mouse' ? { x: ev.x, y: ev.y } : (lastInput?.screen ?? null),
+    screen: ev.k === 'mouse' && ev.kind !== IN.MOVE_REL ? { x: ev.x, y: ev.y } : (lastInput?.screen ?? null),
   };
   app.lastInputDesc = lastInput.desc;
-  if (ev.k === 'mouse') app.pointer = { x: ev.x, y: ev.y };
+  if (ev.k === 'mouse' && ev.kind !== IN.MOVE_REL) app.pointer = { x: ev.x, y: ev.y };
   client.sendInput(seq, tPage, ev);
 }
 // decision 0272: lazily mounted button that restores a minimized window; shown only while the engine reports one
@@ -856,12 +856,25 @@ app.taskbar = new TaskbarRestore(createLazyTaskbarButton($('stage')), {
   send: (ev) => sendRaw(ev, 'taskbar'),
   focusDesktop: () => $('desktop').focus({ preventScroll: true }),
 });
-attachDesktopInput($('desktop'), {
+let guestHasCapture = false;
+const desktopInput = attachDesktopInput($('desktop'), {
   enabled: inputEnabled,
   sendTab: () => false,
   onRaw: sendRaw,
   rect: () => view.rect(),
   screen: () => view.screenSize,
+  guestCursorHidden: () => guestCursor?.cursorShown === false,
+  guestHasCapture: () => guestHasCapture,
+  // Issue #2252: an OS file drop is copied into the OPFS first; the engine then puts the bytes on its volume at the copies' guest paths and posts WM_DROPFILES at the guest point
+  onFileDrop(point, files) {
+    personEdited = true;
+    void engineFiles
+      .importDrop(files)
+      .then((dropped) => client.dropFiles(point.x, point.y, dropped))
+      .catch((e: unknown) => {
+        addLog('warn', `File drop failed: ${String(e)}`);
+      });
+  },
 });
 
 function renderStatus(): void {
@@ -1228,7 +1241,7 @@ function recordCursor(c: CursorChoice): void {
 }
 
 /** the guest's cursor as the last osstate named it (applied again when the device pixel ratio changes: the image-set's resolution is the ratio, #1480) */
-let guestCursor: Pick<AppView, 'cursor' | 'cursorIdc' | 'cursorShared' | 'cursorMade'> | null = null;
+let guestCursor: Pick<AppView, 'cursor' | 'cursorIdc' | 'cursorShared' | 'cursorMade' | 'cursorShown'> | null = null;
 /** Issue #1481: the CSS of a cursor picture is a data: URL (the picture's PNG in Base64). The desktop gets the CSS; the page's state, its text and the tests' JSON name only its kind and length */
 function applyGuestCursor(): CursorChoice {
   const c = cursorCss(
@@ -1288,7 +1301,15 @@ const client = new EngineClient({
     });
   },
   osstate(m) {
-    guestCursor = { cursor: m.cursor, cursorIdc: m.cursorIdc, cursorShared: m.cursorShared, cursorMade: m.cursorMade };
+    guestCursor = {
+      cursor: m.cursor,
+      cursorIdc: m.cursorIdc,
+      cursorShared: m.cursorShared,
+      cursorMade: m.cursorMade,
+      cursorShown: m.cursorShown,
+    };
+    guestHasCapture = m.mouseCaptured;
+    desktopInput.guestPointerChanged();
     recordCursor(applyGuestCursor());
     osTitle = m.title;
     syncPageTitle();

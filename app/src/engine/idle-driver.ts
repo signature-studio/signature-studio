@@ -13,7 +13,14 @@
 // Input that arrives before the first idle waits in the queue like input that arrives while the engine is busy: the first idle gives it to the engine, in order, so the start-up does not swallow the keys and clicks the person made during it.
 // Input that arrives while the engine is busy (the Worker's event loop turns at thread switches too) is queued, consecutive moves of one target merged (S-move-merge, like the engine's own S-mousemove-coalesce; a detached window's moves merge per window), at most `maxQueue`.
 // Nothing here touches the DOM or the wasm module: the engine's exports and the clock are passed in, so the state machine is tested without a browser (test/unit/idle-driver.test.ts).
-import { sameMoveTarget, type DetachedRaw, type RawInput, type TextRaw } from '../input/events.ts';
+import {
+  isRelativeMove,
+  sameMoveTarget,
+  sumRelativeMoves,
+  type DetachedRaw,
+  type RawInput,
+  type TextRaw,
+} from '../input/events.ts';
 
 export const TICKS_PER_MS = 10000;
 /** why the engine was resumed: an input, its deadline, the end of the session, or a page change (Issue #1362: a WebView2 page has loaded) */
@@ -199,7 +206,15 @@ export class IdleDriver {
       this.queue[this.queue.length - 1] = { ev, seq, tPage };
       return 'queued';
     }
-    if (this.queue.length >= this.maxQueue) {
+    if (last && isRelativeMove(last.ev) && isRelativeMove(ev)) {
+      this.hooks.dropped?.(last.seq, 'merged into a later move');
+      this.stats.merged++;
+      this.queue[this.queue.length - 1] = { ev: sumRelativeMoves(last.ev, ev), seq, tPage };
+      return 'queued';
+    }
+    // a relative motion is not dropped at this bound: the guest would miss its distance, so it is queued past it (a later one merges into it above).
+    // The engine's own queue can still refuse one (apply); that distance is then lost and counted as rejected.
+    if (this.queue.length >= this.maxQueue && !isRelativeMove(ev)) {
       this.stats.dropped++;
       this.stats.overflow++;
       this.hooks.dropped?.(seq, `the input queue is full (${this.maxQueue})`);

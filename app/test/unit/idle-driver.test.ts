@@ -404,6 +404,56 @@ describe("IdleDriver: the page's rate of requestAnimationFrame (Issue #1402)", (
   });
 });
 
+describe('IdleDriver: relative motion while the engine runs (Issue #2252)', () => {
+  const rel = (x: number, y: number): RawInput => ({ k: 'mouse', kind: IN.MOVE_REL, x, y, data: 0 });
+  const mouseCalls = (calls: string[]) => calls.filter((c) => c.startsWith('mouse '));
+
+  it('a relative motion is queued past maxQueue, where a button or key is dropped', () => {
+    const r = rig({ maxQueue: 2 });
+    r.idle(1, 0, 0);
+    r.d.submit(kd, 1, 0);
+    expect(r.d.submit(kd, 2, 0)).toBe('queued');
+    expect(r.d.submit(kd, 3, 0)).toBe('queued');
+    expect(r.d.submit(kd, 4, 0)).toBe('dropped');
+    expect(r.d.submit(rel(5, 6), 5, 0)).toBe('queued');
+    expect(r.d.queued).toBe(3);
+    expect(r.d.stats.overflow).toBe(1);
+  });
+
+  it('consecutive relative motions merge into their sum, and the merged one keeps the last number', () => {
+    const r = rig();
+    r.idle(1, 0, 0);
+    r.d.submit(kd, 1, 0);
+    expect(r.d.submit(rel(1, 2), 2, 0)).toBe('queued');
+    expect(r.d.submit(rel(3, -1), 3, 0)).toBe('queued');
+    expect(r.d.queued).toBe(1);
+    expect(r.d.stats.merged).toBe(1);
+    r.idle(2, 10, 0);
+    expect(mouseCalls(r.calls)).toEqual(['mouse 14 4 1 0']);
+  });
+
+  it('a relative motion keeps its order against pointer moves of the same desktop', () => {
+    const r = rig();
+    r.idle(1, 0, 0);
+    r.d.submit(kd, 1, 0);
+    r.d.submit(move(1, 1), 2, 0);
+    r.d.submit(rel(5, 5), 3, 0);
+    r.d.submit(move(9, 9), 4, 0);
+    r.idle(2, 10, 0);
+    expect(mouseCalls(r.calls)).toEqual(['mouse 1 1 1 0', 'mouse 14 5 5 0', 'mouse 1 9 9 0']);
+  });
+
+  it('a pointer move after a relative motion is not merged into it', () => {
+    const r = rig();
+    r.idle(1, 0, 0);
+    r.d.submit(kd, 1, 0);
+    r.d.submit(rel(5, 5), 2, 0);
+    r.d.submit(move(9, 9), 3, 0);
+    expect(r.d.queued).toBe(2);
+    expect(r.d.stats.merged).toBe(0);
+  });
+});
+
 describe('IdleDriver: an end asked while the engine runs (A-03)', () => {
   it('end() while the engine runs is kept (true) and given at its next idle; nothing is resumed before that', () => {
     const r = rig();

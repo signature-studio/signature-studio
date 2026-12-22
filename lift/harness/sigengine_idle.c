@@ -160,6 +160,9 @@ EMSCRIPTEN_KEEPALIVE int ss_g3_key(int kind, unsigned vk, unsigned scan, int ext
 EMSCRIPTEN_KEEPALIVE int ss_g3_display(unsigned w, unsigned h) { return ss_input_host_display(w, h); }
 /* Issue #1947: one UTF-16 unit of text (lift/runtime/ss_input.h ss_input_host_text); 1 = queued. Called by the Worker when the idle path takes a record of the ring. */
 EMSCRIPTEN_KEEPALIVE int ss_g3_text(int op, unsigned unit, int first) { return ss_input_host_text(op, unit, first); }
+/* Issue #2252: one file of a drop put on the engine's volume as resident bytes (ss_vfs_put_file; the dialog answers of ss_filedlg.c use streamed host files instead). `wpath` is the guest path "C:\dir\name" and `data` the `size` bytes in a malloc block, which the volume takes over
+ * also when it refuses. 0 = done, else the ss_vfs_put_file code (ss_vfs.h). */
+EMSCRIPTEN_KEEPALIVE int ss_g3_drop_put(const uint16_t *wpath, uint8_t *data, uint32_t size) { return ss_vfs_put_file(wpath, data, size); }
 /* Issue #2252 (prerequisite): a file drop of the page at the screen point (x, y). The list is `units` UTF-16 units in the linear memory (sig-engine.ts dropFiles makes it with malloc and frees it after the call; ss_drop_files_post copies it into a DROPFILES block).
  * 1 = WM_DROPFILES is posted to the window there, 0 = refused (lift/runtime/ss_crash1_drag.h). */
 EMSCRIPTEN_KEEPALIVE int ss_g3_drop_files(int x, int y, const uint16_t *list, unsigned units) { return ss_drop_files_post(x, y, list, units); }

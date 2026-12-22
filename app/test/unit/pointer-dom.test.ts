@@ -640,3 +640,152 @@ describe('attachDesktopInput: the composition and the text the browser inserts (
     expect(raws.map(([r]) => r)).toEqual([{ k: 'key', kind: IN.KDOWN, vk: 0x41, scan: 0x1e, ext: 0 }]);
   });
 });
+
+// Issue #2252: a knob drag under Pointer Lock. The guest hides its cursor and holds a capture: the lock is asked for on the press, its motion is relative (MOVE_REL) and the lock is given back at the release
+describe('attachDesktopInput: Pointer Lock for a knob drag and OS file drops (issue #2252)', () => {
+  const lockable = (o: { hidden?: boolean; capture?: boolean; refuse?: boolean; enabled?: boolean } = {}) => {
+    const doc = docT as unknown as { pointerLockElement: unknown; exits: number; exitPointerLock(): void };
+    const el = Object.assign(new FakeEl(), {
+      asks: 0,
+      requestPointerLock(): void {
+        this.asks++;
+        if (o.refuse) throw new Error('refused');
+        doc.pointerLockElement = el;
+      },
+    });
+    doc.exits = 0;
+    doc.pointerLockElement = null;
+    doc.exitPointerLock = (): void => {
+      doc.exits++;
+      doc.pointerLockElement = null;
+    };
+    const raws: RawInput[] = [];
+    const drops: { point: { x: number; y: number }; files: unknown[] }[] = [];
+    const on = { enabled: o.enabled ?? true };
+    const input = attachDesktopInput(el as unknown as HTMLElement, {
+      enabled: () => on.enabled,
+      onRaw: (r) => raws.push(r),
+      rect: () => rect,
+      guestCursorHidden: () => o.hidden ?? true,
+      guestHasCapture: () => o.capture ?? true,
+      onFileDrop: (point, files) => drops.push({ point, files }),
+    });
+    return { el, raws, drops, doc, input };
+  };
+  const at = (x: number, y: number, buttons: number, o: Record<string, unknown> = {}) =>
+    ptr('pointermove', { clientX: rect.left + x, clientY: rect.top + y, buttons, pointerType: 'mouse', ...o });
+  const press = (x: number, y: number): Event & Record<string, unknown> =>
+    ptr('pointerdown', { clientX: rect.left + x, clientY: rect.top + y, buttons: 1, pointerType: 'mouse' });
+  const release = (x: number, y: number): Event & Record<string, unknown> =>
+    ptr('pointerup', { clientX: rect.left + x, clientY: rect.top + y, buttons: 0, pointerType: 'mouse' });
+
+  it('a press under a hidden cursor and a capture asks for the lock; the motion under it goes as relative moves; the release gives the lock back', () => {
+    const { el, raws, doc } = lockable();
+    el.dispatchEvent(press(480, 270));
+    expect(el.asks).toBe(1);
+    expect(doc.pointerLockElement).toBe(el);
+    el.dispatchEvent(at(480, 270, 1, { movementX: 30, movementY: -10 }));
+    // 30 x 10 CSS px of a 960 x 540 view are 60 x 20 units of the 1920 x 1080 guest screen
+    expect(raws.filter((r) => r.k === 'mouse' && r.kind === IN.MOVE_REL)).toEqual([
+      { k: 'mouse', kind: IN.MOVE_REL, x: 60, y: -20, data: 0 },
+    ]);
+    el.dispatchEvent(release(480, 270));
+    expect(doc.exits).toBe(1);
+    expect(doc.pointerLockElement).toBe(null);
+    expect(el.asks).toBe(1); // asked once per press
+  });
+
+  it('the lock is not asked for while the guest shows its cursor, and the motion stays absolute', () => {
+    const { el, raws, doc } = lockable({ hidden: false });
+    el.dispatchEvent(press(480, 270));
+    el.dispatchEvent(at(500, 280, 1, { movementX: 30, movementY: -10 }));
+    expect(el.asks).toBe(0);
+    expect(doc.pointerLockElement).toBe(null);
+    expect(raws.some((r) => r.k === 'mouse' && r.kind === IN.MOVE_REL)).toBe(false);
+    expect(raws.some((r) => r.k === 'mouse' && r.kind === IN.MOVE)).toBe(true);
+  });
+
+  it('a refused lock is not an error: the press goes on with the absolute path', () => {
+    const { el, raws, doc } = lockable({ refuse: true });
+    expect(() => el.dispatchEvent(press(480, 270))).not.toThrow();
+    expect(el.asks).toBe(1);
+    expect(doc.pointerLockElement).toBe(null);
+    el.dispatchEvent(at(500, 280, 1, { movementX: 30, movementY: -10 }));
+    expect(raws.some((r) => r.k === 'mouse' && r.kind === IN.MOVE_REL)).toBe(false);
+    // the absolute point: 500 x 280 CSS px into the view of 960 x 540 is (1000, 560) of the guest screen
+    expect(raws.some((r) => r.k === 'mouse' && r.kind === IN.MOVE && r.x === 1000 && r.y === 560)).toBe(true);
+  });
+
+  it('the browser may release the lock itself (Escape) during a press: the motion stays relative until the last button is up, and no second exit is asked', () => {
+    const { el, raws, doc } = lockable();
+    el.dispatchEvent(press(480, 270));
+    el.dispatchEvent(at(480, 270, 1, { movementX: 5, movementY: 0 }));
+    doc.pointerLockElement = null;
+    el.dispatchEvent(at(480, 270, 1, { movementX: 5, movementY: 0 }));
+    expect(raws.filter((r) => r.k === 'mouse' && r.kind === IN.MOVE_REL)).toEqual([
+      { k: 'mouse', kind: IN.MOVE_REL, x: 10, y: 0, data: 0 },
+      { k: 'mouse', kind: IN.MOVE_REL, x: 10, y: 0, data: 0 },
+    ]);
+    el.dispatchEvent(release(480, 270));
+    expect(doc.exits).toBe(0);
+  });
+
+  it.each(['hidden', 'capture'] as const)(
+    'ending guest %s during a press restores absolute coordinates without waiting for a move',
+    (state) => {
+      const guest = { hidden: true, capture: true };
+      const { el, raws, doc, input } = lockable(guest);
+      el.dispatchEvent(press(480, 270));
+      el.dispatchEvent(at(480, 270, 1, { movementX: 5, movementY: 0 }));
+      guest[state] = false;
+      input.guestPointerChanged();
+      expect(doc.exits).toBe(1);
+      el.dispatchEvent(release(500, 280));
+      expect(raws.at(-1)).toEqual({ k: 'mouse', kind: IN.BUP, x: 1000, y: 560, data: 0 });
+    },
+  );
+
+  it('a lock that is not held is not given back: a release without a press asks nothing', () => {
+    const { el, doc } = lockable();
+    el.dispatchEvent(release(480, 270));
+    expect(doc.exits).toBe(0);
+    expect(el.asks).toBe(0);
+  });
+
+  it('an OS file dragged over the desktop is accepted (the drop effect is copy); the drop gives the files and the guest point', () => {
+    const { el, drops } = lockable();
+    const over = new Event('dragover', { cancelable: true }) as Event & Record<string, unknown>;
+    Object.assign(over, { dataTransfer: { types: ['Files'], files: [], dropEffect: 'none' } });
+    el.dispatchEvent(over);
+    expect(over.defaultPrevented).toBe(true);
+    expect((over.dataTransfer as { dropEffect: string }).dropEffect).toBe('copy');
+
+    const files = [{ name: 'a.wav' }, { name: 'xy.flp' }];
+    const drop = new Event('drop', { cancelable: true }) as Event & Record<string, unknown>;
+    Object.assign(drop, { clientX: rect.left + 10, clientY: rect.top + 20, dataTransfer: { types: ['Files'], files } });
+    el.dispatchEvent(drop);
+    expect(drop.defaultPrevented).toBe(true); // the desktop's DOM takes none of it
+    expect(drops).toEqual([{ point: { x: 20, y: 40 }, files }]);
+  });
+
+  it('a drop outside the view, or while the engine takes no input, gives nothing; a drag without files is not taken', () => {
+    const { el, drops } = lockable({ enabled: false });
+    const drop = new Event('drop', { cancelable: true }) as Event & Record<string, unknown>;
+    Object.assign(drop, {
+      clientX: rect.left + 10,
+      clientY: rect.top + 20,
+      dataTransfer: { types: ['Files'], files: [{}] },
+    });
+    el.dispatchEvent(drop);
+    expect(drops).toEqual([]);
+    const outside = lockable();
+    const out = new Event('drop', { cancelable: true }) as Event & Record<string, unknown>;
+    Object.assign(out, { clientX: 5, clientY: 5, dataTransfer: { types: ['Files'], files: [{}] } });
+    outside.el.dispatchEvent(out);
+    expect(outside.drops).toEqual([]);
+    const text = new Event('dragover', { cancelable: true }) as Event & Record<string, unknown>;
+    Object.assign(text, { dataTransfer: { types: ['text/plain'], files: [], dropEffect: 'none' } });
+    outside.el.dispatchEvent(text);
+    expect(text.defaultPrevented).toBe(false);
+  });
+});

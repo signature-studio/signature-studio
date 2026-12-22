@@ -5562,6 +5562,8 @@ void ss_imp_GetCapture(void)
     R[0] = (inp[t].capture >= 0 && tab[inp[t].capture].live) ? handle_of(inp[t].capture) : 0;
 }
 
+static void end_relative_pointer(void);
+
 /* user32!ReleaseCapture: BOOL f(void). Learn: nonzero on success. "A window receives [WM_CAPTURECHANGED] even if it calls ReleaseCapture itself" (Learn WM_CAPTURECHANGED): the window that had the capture gets it with
  * lParam = NULL (the page: "A handle to the window gaining the mouse capture"; none gains it). With no capture: nothing is sent and the call succeeds (the page gives no failure condition). */
 void ss_imp_ReleaseCapture(void)
@@ -5574,6 +5576,7 @@ void ss_imp_ReleaseCapture(void)
     inp_ensure();
     prev = inp[t].capture;
     inp[t].capture = -1;
+    if (prev >= 0) end_relative_pointer();
     if (api_trace && ptr_depth > 0) fprintf(stderr, "window-api: ReleaseCapture prev=%#" PRIx64 "\n", prev >= 0 ? handle_of(prev) : 0);
     if (prev >= 0 && tab[prev].live) (void)send_to(api, prev, SS_WM_CAPTURECHANGED, 0, 0);
     R[0] = 1;
@@ -7065,6 +7068,7 @@ void ss_imp_GetAsyncKeyState(void)
  * equals the host's point, so nothing changes for a guest that never moves the cursor itself. */
 static int32_t ptr_x, ptr_y;
 static int32_t host_ptr_x, host_ptr_y;
+static int ptr_relative;
 
 void ss_imp_GetCursorPos(void)
 {
@@ -7099,6 +7103,7 @@ static void set_pointer(const char *api)
     ss_win_check_thread(api);
     ptr_x = clamp_x(x);
     ptr_y = clamp_y(y);
+    ptr_relative = 0;
     R[0] = 1;
 }
 
@@ -7131,12 +7136,15 @@ void ss_win_pointer_set(int32_t x, int32_t y)
 {
     ptr_x = x;
     ptr_y = y;
+    ptr_relative = 0;
 }
 void ss_win_host_pointer_set(int32_t x, int32_t y)
 {
     int32_t nx = clamp_x(x), ny = clamp_y(y);
 
     if (ss_gdi_cursor_display_count && ss_gdi_cursor_display_count() < 0) {
+        /* Buttons/wheel under lock carry the absolute anchor, not a new point. */
+        if (ptr_relative && nx == host_ptr_x && ny == host_ptr_y) return;
         ptr_x = clamp_x(ptr_x + (nx - host_ptr_x));
         ptr_y = clamp_y(ptr_y + (ny - host_ptr_y));
     } else {
@@ -7145,6 +7153,7 @@ void ss_win_host_pointer_set(int32_t x, int32_t y)
     }
     host_ptr_x = nx;
     host_ptr_y = ny;
+    ptr_relative = 0;
 }
 void ss_win_pointer_reclamp(void)
 {
@@ -7152,6 +7161,38 @@ void ss_win_pointer_reclamp(void)
     host_ptr_y = clamp_y(host_ptr_y);
     ptr_x = clamp_x(ptr_x);
     ptr_y = clamp_y(ptr_y);
+    ptr_relative = 0;
+}
+static void end_relative_pointer(void)
+{
+    if (ptr_relative) ss_win_pointer_reclamp();
+}
+/* Relative device motion moves only the guest cursor. The input source keeps the last absolute host
+ * point as an anchor for buttons during lock, so their coordinates do not add a second move. */
+static int32_t clamp_moved(int32_t v, int32_t d, int32_t min, int32_t max)
+{
+    int64_t n = (int64_t)v + d;
+
+    return n < min ? min : n > max ? max : (int32_t)n;
+}
+void ss_win_pointer_rel(int32_t dx, int32_t dy)
+{
+    unsigned thread;
+    uint64_t capture = 0;
+    int32_t ox, oy;
+
+    if (ss_gdi_cursor_display_count && ss_gdi_cursor_display_count() < 0)
+        capture = ss_win_input_capture_any(&thread);
+    ptr_relative = capture && ss_win_client_origin(capture, &ox, &oy);
+    if (ptr_relative) {
+        /* The invisible captured cursor can pass the desktop edge. Bound it only by the
+         * signed client coordinates WM_MOUSEMOVE can represent, rather than wrapping LPARAM. */
+        ptr_x = clamp_moved(ptr_x, dx, ox + INT16_MIN, ox + INT16_MAX);
+        ptr_y = clamp_moved(ptr_y, dy, oy + INT16_MIN, oy + INT16_MAX);
+    } else {
+        ptr_x = clamp_moved(ptr_x, dx, 0, SS_GDC_HORZRES - 1);
+        ptr_y = clamp_moved(ptr_y, dy, 0, SS_GDC_VERTRES - 1);
+    }
 }
 
 void ss_win_pointer_get(int32_t *x, int32_t *y)

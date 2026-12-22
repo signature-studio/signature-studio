@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import type { Manifest } from '../../src/bundle/manifest.ts';
 import { buildPack } from '../../src/bundle/pack.ts';
 import { AV_WINDOW_BYTES } from '../../src/engine/appview.ts';
+import { MAX_FILE_BYTES, MAX_FILES, MAX_TOTAL_BYTES } from '../../src/engine/filedlg.ts';
 import {
   classifyEngineError,
   dropFileList,
+  dropFilesValid,
   SigEngine,
   type EngineAssets,
   type EngineHost,
@@ -371,61 +373,151 @@ describe('SigEngine: a file drop (Issue #2252 prerequisite; ss_g3_drop_files)', 
     expect(dropFileList(['a.wav', ''])).toBeNull();
     expect(dropFileList(['a\0b.wav'])).toBeNull();
   });
-  it('dropFiles gives the list to ss_g3_drop_files in a malloc block, frees the block after the call, and answers whether the engine posted', async () => {
+  // a dropped file as the page gives it: a guest path and its bytes
+  const dropped = (path: string, bytes: number[] = []): { path: string; data: ArrayBuffer } => ({
+    path,
+    data: new Uint8Array(bytes).buffer,
+  });
+  // a heap of the test: malloc hands out blocks, free takes them back; `live` is what is not freed yet (a block the volume takes over is given back by its put)
+  const heap = () => {
+    const live = new Set<number>();
+    let next = 1024;
+    return {
+      live,
+      malloc: () => {
+        const p = next;
+        next += 4096;
+        live.add(p);
+        return p;
+      },
+      free: (p: number) => {
+        live.delete(p);
+      },
+    };
+  };
+  const wordsOf = (mem: WebAssembly.Memory, p: number, units: number): number[] =>
+    Array.from(new Uint16Array(mem.buffer, p, units));
+  it('dropFiles puts each file on the volume at its guest path with its bytes, then gives the path list to ss_g3_drop_files, and answers whether the engine posted', async () => {
     const mem = new WebAssembly.Memory({ initial: 1 });
-    const calls: string[] = [];
+    const h = heap();
+    const puts: { path: number[]; bytes: number[] }[] = [];
+    const drops: { x: number; y: number; list: number[] }[] = [];
     let accept = 1;
     const eng = await withExports(
       {
-        malloc: (n: number) => {
-          calls.push(`malloc ${n}`);
-          return 1024;
-        },
-        free: (p: number) => {
-          calls.push(`free ${p}`);
+        malloc: h.malloc,
+        free: h.free,
+        ss_g3_drop_put: (wpath: number, data: number, size: number) => {
+          const units = wordsOf(mem, wpath, 64);
+          puts.push({
+            path: units.slice(0, units.indexOf(0)),
+            bytes: size ? Array.from(new Uint8Array(mem.buffer, data, size)) : [],
+          });
+          if (data) h.free(data);
+          return 0;
         },
         ss_g3_drop_files: (x: number, y: number, list: number, units: number) => {
-          const words = Array.from(new Uint16Array(mem.buffer, list, units)).join(',');
-          calls.push(`drop ${x} ${y} ${list} ${units} ${words}`);
+          drops.push({ x, y, list: wordsOf(mem, list, units) });
           return accept;
         },
       },
       mem,
     );
-    expect(eng.dropFiles(150, 60, ['a.wav', 'xy.flp'])).toBe(true);
-    accept = 0;
-    expect(eng.dropFiles(150, 60, ['a.wav'])).toBe(false);
-    expect(calls).toEqual([
-      'malloc 28',
-      'drop 150 60 1024 14 97,46,119,97,118,0,120,121,46,102,108,112,0,0',
-      'free 1024',
-      'malloc 14',
-      'drop 150 60 1024 7 97,46,119,97,118,0,0',
-      'free 1024',
+    const a = 'C:\\Users\\user\\Downloads\\Drop-1\\a.wav';
+    const b = 'C:\\Users\\user\\Downloads\\Drop-1\\xy.flp';
+    expect(eng.dropFiles(150, 60, [dropped(a, [1, 2, 255]), dropped(b)])).toBe(true);
+    expect(puts).toEqual([
+      { path: Array.from(a, (c) => c.charCodeAt(0)), bytes: [1, 2, 255] },
+      { path: Array.from(b, (c) => c.charCodeAt(0)), bytes: [] },
     ]);
+    expect(drops).toEqual([{ x: 150, y: 60, list: Array.from(dropFileList([a, b])!) }]);
+    accept = 0;
+    expect(eng.dropFiles(150, 60, [dropped(a)])).toBe(false);
+    expect(h.live.size).toBe(0);
   });
-  it('dropFiles is false, and allocates nothing, when the wasm lacks the drop export or the names are refused', async () => {
+  it('dropFiles stops at a file the volume refuses: the engine gets no list, and every block is freed', async () => {
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    const h = heap();
+    let drops = 0;
+    let refuse = 0;
+    const eng = await withExports(
+      {
+        malloc: h.malloc,
+        free: h.free,
+        ss_g3_drop_put: (_wpath: number, data: number) => {
+          if (data) h.free(data);
+          return refuse;
+        },
+        ss_g3_drop_files: () => {
+          drops++;
+          return 1;
+        },
+      },
+      mem,
+    );
+    expect(eng.dropFiles(1, 2, [dropped('C:\\a.wav', [9]), dropped('C:\\b.wav')])).toBe(true);
+    refuse = 3; // the volume: the target is open
+    expect(eng.dropFiles(1, 2, [dropped('C:\\a.wav', [9]), dropped('C:\\b.wav')])).toBe(false);
+    expect(drops).toBe(1);
+    expect(h.live.size).toBe(0);
+  });
+  it('the drops of one engine stay within MAX_TOTAL_BYTES in all: the bytes of the earlier drops stay resident, so a drop past the limit is refused before any block is allocated', async () => {
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    const h = heap();
+    let puts = 0;
+    const eng = await withExports(
+      {
+        malloc: h.malloc,
+        free: h.free,
+        ss_g3_drop_put: (_wpath: number, data: number) => {
+          puts++;
+          if (data) h.free(data);
+          return 0;
+        },
+        ss_g3_drop_files: () => 1,
+      },
+      mem,
+    );
+    expect(eng.dropFiles(1, 2, [dropped('C:\\a.wav', [1, 2, 3])])).toBe(true);
+    expect((eng as unknown as { dropBytes: number }).dropBytes).toBe(3);
+    expect(dropFilesValid([dropped('C:\\b.wav', [1, 2, 3])], MAX_TOTAL_BYTES - 3)).toBe(true);
+    expect(dropFilesValid([dropped('C:\\b.wav', [1, 2, 3, 4])], MAX_TOTAL_BYTES - 3)).toBe(false);
+    (eng as unknown as { dropBytes: number }).dropBytes = MAX_TOTAL_BYTES - 2;
+    expect(eng.dropFiles(1, 2, [dropped('C:\\b.wav', [1, 2, 3])])).toBe(false);
+    expect(puts).toBe(1);
+    expect(h.live.size).toBe(0);
+  });
+  it('dropFiles is false, and allocates nothing, when the wasm lacks an export or a file is refused', async () => {
     const mem = new WebAssembly.Memory({ initial: 1 });
     let allocs = 0;
     const malloc = () => {
       allocs++;
       return 1024;
     };
-    const noExport = await withExports({ malloc, free: () => undefined }, mem);
-    expect(noExport.dropFiles(1, 2, ['a'])).toBe(false);
-    const eng = await withExports({ malloc, free: () => undefined, ss_g3_drop_files: () => 1 }, mem);
+    const exports = { malloc, free: () => undefined, ss_g3_drop_put: () => 0, ss_g3_drop_files: () => 1 };
+    const noPut = await withExports({ ...exports, ss_g3_drop_put: undefined }, mem);
+    expect(noPut.dropFiles(1, 2, [dropped('C:\\a.wav')])).toBe(false);
+    const noDrop = await withExports({ ...exports, ss_g3_drop_files: undefined }, mem);
+    expect(noDrop.dropFiles(1, 2, [dropped('C:\\a.wav')])).toBe(false);
+    const eng = await withExports(exports, mem);
     expect(eng.dropFiles(1, 2, [])).toBe(false);
-    expect(eng.dropFiles(1, 2, ['a', ''])).toBe(false);
+    expect(eng.dropFiles(1, 2, [dropped('a.wav')])).toBe(false); // not a guest path
+    expect(eng.dropFiles(1, 2, [dropped('C:\\a.wav'), dropped('C:\\b\\')])).toBe(false); // a trailing separator
     expect(allocs).toBe(0);
+    expect(dropFilesValid([dropped('C:\\a.wav')])).toBe(true);
+    expect(dropFilesValid(Array.from({ length: MAX_FILES + 1 }, (_, i) => dropped(`C:\\${i}.wav`)))).toBe(false);
+    expect(dropFilesValid([{ path: 'C:\\big.wav', data: new ArrayBuffer(MAX_FILE_BYTES + 1) }])).toBe(false);
   });
-  it('the block is freed even when the engine throws', async () => {
+  it('the blocks are freed even when the engine throws', async () => {
     const mem = new WebAssembly.Memory({ initial: 1 });
-    const freed: number[] = [];
+    const h = heap();
     const eng = await withExports(
       {
-        malloc: () => 2048,
-        free: (p: number) => {
-          freed.push(p);
+        malloc: h.malloc,
+        free: h.free,
+        ss_g3_drop_put: (_wpath: number, data: number) => {
+          if (data) h.free(data);
+          return 0;
         },
         ss_g3_drop_files: () => {
           throw new Error('trap');
@@ -433,7 +525,7 @@ describe('SigEngine: a file drop (Issue #2252 prerequisite; ss_g3_drop_files)', 
       },
       mem,
     );
-    expect(() => eng.dropFiles(1, 2, ['a'])).toThrow('trap');
-    expect(freed).toEqual([2048]);
+    expect(() => eng.dropFiles(1, 2, [dropped('C:\\a.wav', [1])])).toThrow('trap');
+    expect(h.live.size).toBe(0);
   });
 });

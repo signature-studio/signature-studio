@@ -29,10 +29,11 @@ int ss_drop_register(uint64_t hdrop, void (*release)(uint64_t hdrop));
 int ss_drop_is_live(uint64_t hdrop);
 
 /* Host side, not a guest import: a file drop at (x, y) of the host. `list` is the UTF-16 file names, each ended by NUL, and an empty name ends it; `units` counts its units with that end.
- * (x, y) is a screen point, as WindowFromPoint takes it. The window is the one WindowFromPoint gives for (x, y); when it has WS_EX_ACCEPTFILES, a DROPFILES block (pFiles 20, pt the point in the client
- * coordinates of that window, fNC 0, fWide 1, then the list) is made and registered,
- * and WM_DROPFILES (Msg 0x0233, wParam the HDROP, lParam 0) is posted to the owner's queue of the window. 1 when it is posted. Otherwise 0: no window, no WS_EX_ACCEPTFILES, a list without the
- * empty name at its end (or with one before it), or a post that is refused; the block and the registration are then given back. */
+ * (x, y) is a screen point, as WindowFromPoint takes it. A DROPFILES block (pFiles 20, pt the point in the client coordinates of the window of WindowFromPoint, fNC 0, fWide 1,
+ * then the list) is made and registered. When the window under (x, y) or one of its parents has a registered IDropTarget (RegisterDragDrop), that target gets DragEnter, DragOver and Drop
+ * with an IDataObject of CF_HDROP owning the block (ss_ole.c ss_ole_hdrop_object_new) and no WM_DROPFILES is posted. Otherwise the window must have WS_EX_ACCEPTFILES, and
+ * WM_DROPFILES (Msg 0x0233, wParam the HDROP, lParam 0) is posted to the owner's queue of the window. 1 when the drop is delivered to a target or posted. Otherwise 0: no window
+ * that takes the drop, a list without the empty name at its end (or with one before it), or a post that is refused; the block and the registration are then given back. */
 int ss_drop_files_post(int32_t x, int32_t y, const uint16_t *list, uint32_t units);
 
 /* shell32!DragAcceptFiles: void f(HWND rcx, BOOL edx). */

@@ -18,7 +18,16 @@ import {
   type SiblingFile,
 } from './select.ts';
 import { extractZip, planZip, scanFolder } from './ops.ts';
-import type { FileDlgAnswer, FileDlgItem, FileDlgRequest } from '../engine/filedlg.ts';
+import {
+  MAX_FILES,
+  MAX_FILE_BYTES,
+  MAX_TOTAL_BYTES,
+  sanitizeComponent,
+  type FileDlgAnswer,
+  type FileDlgItem,
+  type FileDlgRequest,
+} from '../engine/filedlg.ts';
+import type { DroppedFile } from '../engine/protocol.ts';
 
 export interface EngineDialogRecord {
   id: number;
@@ -53,6 +62,44 @@ export class EngineFiles {
       });
     }
     return this.fsP;
+  }
+
+  /** Issue #2252: the bytes of the OS drops copied in this page session; the engine keeps each drop resident, so the sum is limited like the person's own files (SigEngine.dropFiles) */
+  private dropBytes = 0;
+
+  /** Issue #2252: the files an OS drop put on the desktop, copied into the OPFS (one new folder per drop, so a repeat cannot overwrite a file the guest uses); returns each file's guest path and its bytes (the engine puts them on its volume). Throws when the copy is refused, and then removes what it made. The folder is kept after a successful drop on purpose: it is the user's Downloads folder, as a download is kept, and the guest reads the bytes from the engine's volume, not from it */
+  async importDrop(files: readonly File[]): Promise<DroppedFile[]> {
+    const total = files.reduce((n, f) => n + f.size, 0);
+    if (files.length > MAX_FILES || files.some((f) => f.size > MAX_FILE_BYTES) || total > MAX_TOTAL_BYTES)
+      throw new Error('The dropped files exceed the virtual volume’s import limits.');
+    if (this.dropBytes + total > MAX_TOTAL_BYTES)
+      throw new Error('The files dropped earlier in this session already use the virtual volume’s import limit.');
+    const dir = `/Users/user/Downloads/Drop-${crypto.randomUUID()}`;
+    const fs = await this.fs();
+    const names = new Set<string>();
+    const items: { opfs: string; path: string; file: File }[] = [];
+    for (const file of files) {
+      const name = uniqueName(sanitizeComponent(file.name), names);
+      names.add(name.toLowerCase());
+      const opfs = joinPath(dir, name);
+      const path = guestPathOfOpfs(opfs);
+      if (!path) throw new Error(`${file.name}: the name cannot be given to the virtual volume.`);
+      items.push({ opfs, path, file });
+    }
+    await fs.mkdir(dir);
+    try {
+      const dropped: DroppedFile[] = [];
+      for (const item of items) {
+        const data = await item.file.arrayBuffer();
+        await fs.write(item.opfs, new Uint8Array(data));
+        dropped.push({ path: item.path, data });
+      }
+      this.dropBytes += total;
+      return dropped;
+    } catch (e) {
+      await fs.remove(dir).catch(() => undefined);
+      throw e;
+    }
   }
 
   /** the hook FileDialogView calls instead of building its box: shows the selection window in `root` and calls `done` once with the engine's answer; returns what undoes it */

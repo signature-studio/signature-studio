@@ -84,7 +84,7 @@ uint64_t ss_ole_dragdrop_target(uint64_t hwnd);
 /* ole32!ReleaseStgMedium: void f(LPSTGMEDIUM rcx). Releases the storage medium (pUnkForRelease->Release, or GlobalFree/CoTaskMemFree/IUnknown::Release/DeleteObject by tymed) and clears it to TYMED_NULL. */
 void ss_imp_ReleaseStgMedium(void);
 
-/* COM method slot pseudo-VA range for OLE IStream (slots 0..13) and IShellFolder (slots 14..26) objects.
+/* COM method slot pseudo-VA range for OLE IStream (slots 0..13), IShellFolder (slots 14..26) and IDataObject of an OS file drop (slots 27..38) objects.
  * Collision-free slot range between SS_WIC_SLOT_BASE (0x7FF980000000) and SS_VFS_FILE_BASE (0x7FFA00000000). */
 #define SS_OLE_SLOT_BASE UINT64_C(0x7FF990000000)
 #define SS_OLE_SLOT_STEP UINT64_C(0x10)
@@ -106,6 +106,11 @@ void ss_imp_StgCreateDocfileOnILockBytes(void);
 
 /* Method slot hook called by ss_win_try_thunk (ss_win.c): returns 1 if `va` is an OLE COM slot and ran it, else 0. */
 int ss_ole_try_slot(uint64_t va);
+
+/* Host side of an OS file drop (ss_crash1_drag.c): creates the IDataObject (CF_HDROP in TYMED_HGLOBAL) with the host's reference and takes ownership of `hdrop` on success.
+ * ss_ole_hdrop_object_release gives that reference back. The last reference releases `hdrop` through `release_hdrop` and frees the object. */
+uint64_t ss_ole_hdrop_object_new(uint64_t hdrop, void (*release_hdrop)(uint64_t));
+void ss_ole_hdrop_object_release(uint64_t obj);
 
 /* References of the SHGetMalloc object not yet released (for tests and tools). */
 uint32_t ss_ole_shell_malloc_refs(void);

@@ -53,7 +53,7 @@ describe('the layout is the one of lift/runtime/ss_appview.h (read from the file
     );
     const st = /typedef struct \{([^}]*)\} ss_av_state;/.exec(h)?.[1] ?? '';
     expect(st.replace(/\/\*.*?\*\//g, '').replace(/\s+/g, ' ')).toContain(
-      'uint32_t magic, version, entry_size, max_windows; uint32_t seq; uint32_t cursor; uint32_t cursor_idc; uint32_t cursor_shared; int32_t pointer_x, pointer_y; uint32_t pending_events; uint32_t n_windows; uint32_t screen_w, screen_h; uint32_t cursor_made; uint32_t reserved[2]; ss_av_window windows[SS_AV_MAX_WINDOWS];',
+      'uint32_t magic, version, entry_size, max_windows; uint32_t seq; uint32_t cursor; uint32_t cursor_idc; uint32_t cursor_shared; int32_t pointer_x, pointer_y; uint32_t pending_events; uint32_t n_windows; uint32_t screen_w, screen_h; uint32_t cursor_made; uint32_t cursor_shown; uint32_t reserved[1]; ss_av_window windows[SS_AV_MAX_WINDOWS];',
     );
   });
 });

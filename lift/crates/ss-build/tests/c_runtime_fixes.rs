@@ -2515,6 +2515,7 @@ int ss_win_input_view(uint64_t hwnd, ss_win_iview *v) { (void)hwnd; (void)v; ret
 void ss_win_pointer_set(int32_t x, int32_t y) { (void)x; (void)y; }
 void ss_win_pointer_get(int32_t *x, int32_t *y) { (void)x; (void)y; }
 void ss_win_host_pointer_set(int32_t x, int32_t y) { (void)x; (void)y; }
+void ss_win_pointer_rel(int32_t dx, int32_t dy) { (void)dx; (void)dy; }
 void ss_win_pointer_reclamp(void) { }
 uint64_t ss_win_input_hit(int32_t x, int32_t y) { (void)x; (void)y; return 0; }
 unsigned ss_win_input_hit_list(int32_t x, int32_t y, uint64_t *out, unsigned max) { (void)x; (void)y; (void)out; (void)max; return 0; }
@@ -6707,6 +6708,7 @@ void ss_win_pointer_get(int32_t *x, int32_t *y) { *x = 0; *y = 0; }
 void ss_win_pointer_set(int32_t x, int32_t y) { (void)x; (void)y; }
 void ss_win_pointer_reclamp(void) { }
 void ss_win_host_pointer_set(int32_t x, int32_t y) { (void)x; (void)y; }
+void ss_win_pointer_rel(int32_t dx, int32_t dy) { (void)dx; (void)dy; }
 uint32_t ss_win_detached_group(uint64_t hwnd, int *hosted) { (void)hwnd; *hosted = 0; return 0; }
 int ss_win_detached_view(uint64_t hwnd, int32_t *x, int32_t *y, unsigned *thread) { (void)hwnd; (void)x; (void)y; (void)thread; return 0; }
 int ss_win_detached_host(uint64_t hwnd, int hosted) { (void)hwnd; (void)hosted; return 0; }
@@ -6874,6 +6876,218 @@ fn undo_redo_key_chords_round_trip_through_input() {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr),
     );
+}
+
+/* Issue #2252: the relative motion record (SS_IN_MOVE_REL, the pointer lock of a knob drag) moves the guest pointer by a delta and queues an ordinary MOVE. */
+const C_INPUT_MOVE_REL_HARNESS: &str = r#"
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_sys.h"
+#include "ss_gdc.h"
+#include "ss_screen.h"
+#include "ss_thread.h"
+#include "ss_win.h"
+#include "ss_cursor.h"
+#include "ss_input.h"
+#include "ss_sysmetrics.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+uint64_t ss_sys_clock_ticks(void) { return 0; }
+unsigned ss_thread_current(void) { return 0; }
+int ss_thread_in_message_wait(unsigned idx) { (void)idx; return 0; }
+void ss_thread_log_locks(const char *what) { (void)what; }
+void ss_thread_wake_check(void) { }
+
+static ss_tqueue g_q;
+ss_tqueue *ss_thread_queue(unsigned idx, int create)
+{
+    (void)idx;
+    (void)create;
+    return &g_q;
+}
+
+int ss_thread_post(unsigned idx, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp)
+{
+    (void)idx;
+    (void)hwnd;
+    (void)msg;
+    (void)wp;
+    (void)lp;
+    return 1;
+}
+
+/* The guest pointer: ss_win_pointer_rel moves it, and the host's absolute points leave it (a button needs no point of its own). */
+static int32_t g_px, g_py;
+static unsigned g_rel_calls;
+
+void ss_win_pointer_get(int32_t *x, int32_t *y) { *x = g_px; *y = g_py; }
+void ss_win_pointer_set(int32_t x, int32_t y) { (void)x; (void)y; }
+void ss_win_pointer_reclamp(void) { }
+void ss_win_host_pointer_set(int32_t x, int32_t y) { (void)x; (void)y; }
+void ss_win_pointer_rel(int32_t dx, int32_t dy)
+{
+    g_px += dx;
+    g_py += dy;
+    g_rel_calls++;
+}
+uint32_t ss_win_detached_group(uint64_t hwnd, int *hosted) { (void)hwnd; *hosted = 0; return 0; }
+int ss_win_detached_view(uint64_t hwnd, int32_t *x, int32_t *y, unsigned *thread) { (void)hwnd; (void)x; (void)y; (void)thread; return 0; }
+int ss_win_detached_host(uint64_t hwnd, int hosted) { (void)hwnd; (void)hosted; return 0; }
+void ss_win_detached_resize(uint64_t hwnd, int32_t w, int32_t h) { (void)hwnd; (void)w; (void)h; }
+int ss_win_input_view(uint64_t hwnd, ss_win_iview *v) { (void)hwnd; (void)v; return 0; }
+uint64_t ss_win_input_key_target(unsigned *thread) { *thread = 0; return 0; }
+enum ss_f12_scope ss_win_input_f12_scope(uint64_t target, uint64_t *main, unsigned *shown) { (void)target; (void)main; (void)shown; return SS_F12_OTHER; }
+uint64_t ss_win_input_capture_any(unsigned *thread) { (void)thread; return 0; }
+uint64_t ss_win_input_hit(int32_t x, int32_t y) { (void)x; (void)y; return 0; }
+unsigned ss_win_input_hit_list(int32_t x, int32_t y, uint64_t *out, unsigned max) { (void)x; (void)y; (void)out; (void)max; return 0; }
+unsigned ss_win_input_hit_group(uint64_t root, int32_t x, int32_t y, uint64_t *out, unsigned max) { (void)root; (void)x; (void)y; (void)out; (void)max; return 0; }
+uint64_t ss_win_input_active(void) { return 0; }
+unsigned ss_win_input_toplevels(uint64_t *handles, unsigned max) { (void)handles; (void)max; return 0; }
+void ss_win_input_note(const char *what, uint32_t target_lid) { (void)what; (void)target_lid; }
+uint64_t ss_win_input_send(const char *api, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) { (void)api; (void)hwnd; (void)msg; (void)wp; (void)lp; return 0; }
+void ss_win_input_showwindow(const char *api, uint64_t hwnd, int cmd) { (void)api; (void)hwnd; (void)cmd; }
+void ss_win_input_activate(const char *api, uint64_t hwnd, uint64_t how) { (void)api; (void)hwnd; (void)how; }
+unsigned ss_win_input_remaximize(int32_t dw, int32_t dh) { (void)dw; (void)dh; return 0; }
+int ss_win_input_call_hooks(int id, unsigned thread, int ncode, uint64_t wp, uint64_t lp, const void *blob, unsigned len, uint64_t *result)
+{
+    (void)id; (void)thread; (void)ncode; (void)wp; (void)lp; (void)blob; (void)len; (void)result;
+    return 0;
+}
+void ss_win_trace_wndproc(const char *phase, const char *api, uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp, uint64_t result, int has_result)
+{
+    (void)phase; (void)api; (void)h; (void)msg; (void)wp; (void)lp; (void)result; (void)has_result;
+}
+int ss_win_api_trace_on(void) { return 0; }
+
+/* Fills the queue of host events with button records (no move merges into them): 512 is the whole queue. */
+static void fill_with_buttons(unsigned n)
+{
+    unsigned i;
+
+    for (i = 0; i < n; i++) CHECK(ss_input_host_mouse(i % 2u == 0u ? SS_IN_BDOWN : SS_IN_BUP, 0, 0, SS_IN_BTN_L) == 1);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) return 2;
+    if (strcmp(argv[1], "merge") == 0) {
+        int32_t x, y;
+
+        CHECK(ss_input_host_mouse(SS_IN_MOVE_REL, 5, -3, 0) == 1);
+        CHECK(g_rel_calls == 1u && g_px == 5 && g_py == -3);
+        CHECK(ss_input_host_pending() == 1u);
+        CHECK(ss_input_host_mouse(SS_IN_MOVE_REL, 2, 2, 0) == 1);
+        CHECK(ss_input_host_pending() == 1u && g_rel_calls == 2u && g_px == 7 && g_py == -1);
+        fill_with_buttons(510u);
+        CHECK(ss_input_host_pending() == 511u);
+        CHECK(ss_input_host_mouse(SS_IN_MOVE_REL, 1, 0, 0) == 1);
+        CHECK(ss_input_host_pending() == 512u && g_rel_calls == 3u && g_px == 8 && g_py == -1);
+        /* the queue is full now, and its tail is the move just queued: a further move merges into it and needs no room */
+        CHECK(ss_input_host_mouse(SS_IN_MOVE_REL, 1, 1, 0) == 1);
+        CHECK(ss_input_host_pending() == 512u && g_rel_calls == 4u && g_px == 9 && g_py == 0);
+        ss_input_pointer(&x, &y);
+        CHECK(x == 9 && y == 0);
+    } else if (strcmp(argv[1], "full") == 0) {
+        fill_with_buttons(512u);
+        CHECK(ss_input_host_pending() == 512u);
+        /* a full queue whose tail is a button refuses the move, and the guest pointer does not move */
+        CHECK(ss_input_host_mouse(SS_IN_MOVE_REL, 9, 9, 0) == 0);
+        CHECK(ss_input_host_pending() == 512u && g_rel_calls == 0u && g_px == 0 && g_py == 0);
+    } else {
+        return 2;
+    }
+    return 0;
+}
+"#;
+
+fn run_input_move_rel_harness(scenario: &str) {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_input_move_rel_{pid}_{scenario}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_INPUT_MOVE_REL_HARNESS).expect("write C relative motion input harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_input.c"))
+        .arg(runtime_dir.join("ss_cursor.c"))
+        .arg("-lm")
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile relative motion input test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .arg(scenario)
+        .output()
+        .expect("run compiled relative motion input test");
+
+    assert!(
+        run.status.success(),
+        "relative motion input test `{scenario}` failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn input_relative_motion_moves_the_guest_pointer_and_merges_into_a_queued_move() {
+    run_input_move_rel_harness("merge");
+}
+
+#[test]
+fn input_relative_motion_is_refused_on_a_full_queue_and_moves_nothing() {
+    run_input_move_rel_harness("full");
 }
 
 const C_OS_WORKER_CAP_HARNESS: &str = r#"
@@ -14100,6 +14314,740 @@ fn drag_query_file_a_stops_by_name_on_a_name_above_ascii() {
         stderr.contains("UNEXPECTED ss_stop(DragQueryFileA): a file name with a unit above ASCII"),
         "{stderr}"
     );
+}
+
+/// Issue #2252: an OS file drop goes to the registered IDropTarget under the point (or of its parent) before any WM_DROPFILES. The harness links the
+/// real ss_crash1_drag.c, ss_win.c, ss_class.c, ss_glob.c and ss_ole.c (the RegisterDragDrop table and the CF_HDROP IDataObject, reached through
+/// ss_ole_try_slot). The IDropTarget is a C object whose vtable holds C functions; ss_call_guest and ss_call_guest_args are the guest calls (the
+/// fifth argument is the extra one of DragEnter, DragOver and Drop). The window procedure address of the class is not called (it is not a function).
+const C_DROP_TARGET_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_callback.h"
+#include "ss_dispatch.h"
+#include "ss_modules.h"
+#include "ss_class.h"
+#include "ss_win.h"
+#include "ss_glob.h"
+#include "ss_input.h"
+#include "ss_ole.h"
+#include "ss_crash1_drag.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define WS_POPUP_VISIBLE 0x90000000u
+#define WS_CHILD_VISIBLE 0x50000000u
+
+uint64_t R[16];
+static _Alignas(16) uint64_t gstack[512];
+static uint16_t class_name[] = { 'D', 'R', 'P', 0 };
+static const uint16_t names[] = { 'a', '.', 'w', 'a', 'v', 0, 'x', 'y', '.', 'f', 'l', 'p', 0, 0 };
+#define NAMES_UNITS (sizeof names / sizeof names[0])
+
+static unsigned g_posts;
+static uint64_t g_post_hwnd, g_post_wp;
+static char g_seq[32];
+static unsigned g_n;
+static uint64_t g_data, g_pt;
+static uint32_t g_drop_files;
+static uint32_t g_query_point;
+static int32_t g_point[2];
+
+static void seq(char c)
+{
+    if (g_n + 1u < sizeof g_seq) {
+        g_seq[g_n++] = c;
+        g_seq[g_n] = 0;
+    }
+}
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
+}
+
+unsigned ss_callback_depth(void)
+{
+    return 0;
+}
+
+const uint64_t ss_dispatch_count = 0;
+const ss_fn_entry ss_dispatch_table[1] = { { 0 } };
+
+typedef uint64_t (*fn5_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+
+/* A guest function is a C function here; the window procedure of the class (0x405000, not a C function) answers WM_NCCREATE TRUE and the rest 0. */
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    if (va == 0x405000u) return rdx == 0x0081u ? 1u : 0u;
+    return ((fn5_t)(uintptr_t)va)(rcx, rdx, r8, r9, 0);
+}
+
+uint64_t ss_call_guest_args(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9, const uint64_t *extra, unsigned n_extra)
+{
+    return ((fn5_t)(uintptr_t)va)(rcx, rdx, r8, r9, n_extra ? extra[0] : 0);
+}
+
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+int ss_w_icmp(const uint16_t *a, size_t an, const uint16_t *b, size_t bn)
+{
+    size_t i, n = an < bn ? an : bn;
+
+    for (i = 0; i < n; i++) {
+        uint16_t x = ss_w_fold(a[i]), y = ss_w_fold(b[i]);
+
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return an < bn ? -1 : (an > bn ? 1 : 0);
+}
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+
+    while (s[n]) n++;
+    return n;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = ss_w_len(s);
+    uint16_t *out;
+
+    if (n > maxlen) ss_stop(api, "too long");
+    out = (uint16_t *)malloc((n + 1u) * sizeof(uint16_t));
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof(uint16_t));
+    if (len) *len = n;
+    return out;
+}
+
+int ss_thread_post(unsigned idx, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp)
+{
+    (void)idx;
+    (void)lp;
+    if (msg != SS_WM_DROPFILES) return 1;
+    g_posts++;
+    g_post_hwnd = hwnd;
+    g_post_wp = wp;
+    return 1;
+}
+
+static void register_drop_class(void)
+{
+    uint8_t wc[SS_CLASS_WNDCLASSW_SIZE];
+    uint32_t style = 0x0003u;
+    uint64_t proc = 0x405000u, hinst = SS_EXE_HANDLE, nameptr = (uint64_t)(uintptr_t)class_name;
+
+    memset(wc, 0, sizeof wc);
+    memcpy(wc + 0, &style, 4);
+    memcpy(wc + 8, &proc, 8);
+    memcpy(wc + 24, &hinst, 8);
+    memcpy(wc + 64, &nameptr, 8);
+    R[1] = (uint64_t)(uintptr_t)wc;
+    ss_imp_RegisterClassW();
+    CHECK(R[0] != 0u);
+}
+
+/* user32!CreateWindowExW: the parent is the ninth argument (a[9]), the position and size the fifth to eighth. */
+static uint64_t create_window(uint32_t style, uint64_t parent, int32_t x, int32_t y, int32_t cx, int32_t cy)
+{
+    uint64_t sp = (uint64_t)(uintptr_t)&gstack[256];
+    uint64_t *a = (uint64_t *)(uintptr_t)sp;
+
+    memset(gstack, 0, sizeof gstack);
+    a[5] = (uint64_t)(uint32_t)x;
+    a[6] = (uint64_t)(uint32_t)y;
+    a[7] = (uint64_t)(uint32_t)cx;
+    a[8] = (uint64_t)(uint32_t)cy;
+    a[9] = parent;
+    a[11] = SS_EXE_HANDLE;
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)class_name;
+    R[4] = sp;
+    R[8] = 0;
+    R[9] = style;
+    ss_imp_CreateWindowExW();
+    CHECK(R[0] != 0u);
+    return R[0];
+}
+
+static uint64_t create_window_accepting(int32_t x, int32_t y)
+{
+    uint64_t h = create_window(WS_POPUP_VISIBLE, 0, x, y, 200, 100);
+
+    R[1] = h;
+    R[2] = 1u;
+    ss_imp_DragAcceptFiles();
+    return h;
+}
+
+static uint64_t obj_call(uint64_t obj, unsigned slot, uint64_t a2, uint64_t a8)
+{
+    R[1] = obj;
+    R[2] = a2;
+    R[8] = a8;
+    CHECK(ss_ole_try_slot(ss_ld(ss_ld(obj, 8) + 8u * (uint64_t)slot, 8)) == 1);
+    return R[0];
+}
+
+static void formatetc(uint8_t *fe, uint16_t cf)
+{
+    uint32_t tymed = 1u, aspect = 1u;
+
+    memset(fe, 0, 32);
+    memcpy(fe + 0, &cf, 2);
+    memcpy(fe + 16, &aspect, 4);
+    memcpy(fe + 24, &tymed, 4);
+}
+
+/* The fake IDropTarget: AddRef, Release, DragEnter, DragOver, DragLeave, Drop (the vtable order of IDropTarget). Drop reads the data object the way a
+ * target does: GetData of CF_HDROP (a TYMED_HGLOBAL medium over the file list), QueryGetData, then ReleaseStgMedium, which Releases the object. */
+static uint64_t fake_vt[7];
+static uint64_t fake_obj[1];
+static int keep_medium;
+static uint8_t held_medium[24];
+
+static uint64_t f_qi(uint64_t self, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    (void)self; (void)a; (void)b; (void)c; (void)d;
+    return 0x80004002u;
+}
+
+static uint64_t f_addref(uint64_t self, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    (void)self; (void)a; (void)b; (void)c; (void)d;
+    seq('A');
+    return 2u;
+}
+
+static uint64_t f_release(uint64_t self, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    (void)self; (void)a; (void)b; (void)c; (void)d;
+    seq('R');
+    return 1u;
+}
+
+static uint64_t f_enter(uint64_t self, uint64_t data, uint64_t ks, uint64_t pt, uint64_t pdw)
+{
+    (void)self;
+    seq('E');
+    CHECK(ks == 0u && pdw != 0u && ss_ld(pdw, 4) == 1u);
+    g_data = data;
+    g_pt = pt;
+    return 0u;
+}
+
+static uint64_t f_over(uint64_t self, uint64_t ks, uint64_t pt, uint64_t pdw)
+{
+    (void)self; (void)ks;
+    seq('O');
+    CHECK(pt == g_pt && ss_ld(pdw, 4) == 1u);
+    ss_st(pdw, 4, 1u);
+    return 0u;
+}
+
+static uint64_t f_leave(uint64_t self, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    (void)self; (void)a; (void)b; (void)c; (void)d;
+    seq('L');
+    return 0u;
+}
+
+static uint64_t f_drop(uint64_t self, uint64_t data, uint64_t ks, uint64_t pt, uint64_t pdw)
+{
+    uint8_t fe[32], text[32], pm[24];
+    uint64_t hdrop, pma = (uint64_t)(uintptr_t)pm;
+
+    (void)self;
+    seq('D');
+    CHECK(data == g_data && ks == 0u && pt == g_pt);
+    formatetc(fe, 15u);
+    formatetc(text, 1u);
+    memset(pm, 0, sizeof pm);
+    CHECK(obj_call(data, 3, (uint64_t)(uintptr_t)text, pma) == 0x80040064u);
+    CHECK(obj_call(data, 5, (uint64_t)(uintptr_t)text, 0) == 0x80040064u);
+    CHECK(obj_call(data, 5, (uint64_t)(uintptr_t)fe, 0) == 0u);
+    CHECK(obj_call(data, 3, (uint64_t)(uintptr_t)fe, pma) == 0u);
+    CHECK(ss_ld(pma, 4) == 1u && ss_ld(pma + 16, 8) == data);
+    hdrop = ss_ld(pma + 8, 8);
+    CHECK(ss_drop_is_live(hdrop) == 1);
+    R[1] = hdrop;
+    R[2] = 0xFFFFFFFFu;
+    ss_imp_DragQueryFileW();
+    g_drop_files = (uint32_t)R[0];
+    R[1] = hdrop;
+    R[2] = (uint64_t)(uintptr_t)g_point;
+    ss_imp_DragQueryPoint();
+    g_query_point = (uint32_t)R[0];
+    ss_st(pdw, 4, 1u);
+    if (keep_medium) {
+        memcpy(held_medium, pm, sizeof held_medium);
+        return 0u;
+    }
+    R[1] = pma;
+    ss_imp_ReleaseStgMedium();
+    CHECK(ss_ld(pma, 4) == 0u && ss_drop_is_live(hdrop) == 1);
+    return 0u;
+}
+
+static void fake_target_init(void)
+{
+    fake_vt[0] = (uint64_t)(uintptr_t)f_qi;
+    fake_vt[1] = (uint64_t)(uintptr_t)f_addref;
+    fake_vt[2] = (uint64_t)(uintptr_t)f_release;
+    fake_vt[3] = (uint64_t)(uintptr_t)f_enter;
+    fake_vt[4] = (uint64_t)(uintptr_t)f_over;
+    fake_vt[5] = (uint64_t)(uintptr_t)f_leave;
+    fake_vt[6] = (uint64_t)(uintptr_t)f_drop;
+    fake_obj[0] = (uint64_t)(uintptr_t)fake_vt;
+}
+
+static void reset(void)
+{
+    g_n = 0;
+    g_seq[0] = 0;
+    g_posts = 0;
+    g_query_point = 0;
+    g_point[0] = 0;
+    g_point[1] = 0;
+}
+
+static void register_target(uint64_t hwnd)
+{
+    R[1] = hwnd;
+    R[2] = (uint64_t)(uintptr_t)fake_obj;
+    ss_imp_RegisterDragDrop();
+    CHECK(R[0] == 0u);
+}
+
+static void revoke_target(uint64_t hwnd)
+{
+    R[1] = hwnd;
+    ss_imp_RevokeDragDrop();
+    CHECK(R[0] == 0u);
+}
+
+/* A window with a registered IDropTarget at the point gets AddRef, DragEnter, DragOver, Drop, Release, and no WM_DROPFILES; the block is given back.
+ * DragQueryPoint of the block in Drop gives the client point of the window under the point, (50, 10) of the window at (100, 50). */
+static void check_target_takes_the_drop(void)
+{
+    uint64_t acc = create_window_accepting(100, 50);
+    uint64_t blocks;
+
+    register_target(acc);
+    reset();
+    blocks = ss_glob_fixed_count();
+    CHECK(ss_drop_files_post(150, 60, names, NAMES_UNITS) == 1);
+    CHECK(g_posts == 0u);
+    CHECK(strcmp(g_seq, "AEODR") == 0);
+    CHECK(g_drop_files == 2u);
+    CHECK(g_query_point == 1u && g_point[0] == 50 && g_point[1] == 10);
+    CHECK(g_pt == ((uint64_t)150u | ((uint64_t)60u << 32)));
+    CHECK(ss_glob_fixed_count() == blocks);
+    revoke_target(acc);
+}
+
+/* GetData transfers a reference in STGMEDIUM. The target can consume it after Drop returns. */
+static void check_medium_outlives_drop(void)
+{
+    uint64_t acc = create_window_accepting(100, 50);
+    uint64_t medium = (uint64_t)(uintptr_t)held_medium, hdrop, blocks;
+
+    register_target(acc);
+    reset();
+    blocks = ss_glob_fixed_count();
+    keep_medium = 1;
+    CHECK(ss_drop_files_post(150, 60, names, NAMES_UNITS) == 1);
+    keep_medium = 0;
+    CHECK(g_posts == 0u && strcmp(g_seq, "AEODR") == 0);
+    hdrop = ss_ld(medium + 8, 8);
+    CHECK(ss_drop_is_live(hdrop) && ss_glob_fixed_count() == blocks + 1u);
+    R[1] = hdrop;
+    R[2] = 0xFFFFFFFFu;
+    ss_imp_DragQueryFileW();
+    CHECK(R[0] == 2u);
+    R[1] = medium;
+    ss_imp_ReleaseStgMedium();
+    CHECK(!ss_drop_is_live(hdrop) && ss_glob_fixed_count() == blocks);
+    revoke_target(acc);
+}
+
+/* The target of a parent: the point is on a child without a target (and without WS_EX_ACCEPTFILES), so the walk goes up to the parent that has one.
+ * The block's point is still the client point of that child, (50, 10): the origin is resolved whatever the window accepts. */
+static void check_parent_target_takes_the_drop(void)
+{
+    uint64_t par = create_window(WS_POPUP_VISIBLE, 0, 0, 0, 400, 300);
+    uint64_t child = create_window(WS_CHILD_VISIBLE, par, 100, 50, 200, 100);
+
+    CHECK(child != 0u && child != par);
+    register_target(par);
+    reset();
+    CHECK(ss_drop_files_post(150, 60, names, NAMES_UNITS) == 1);
+    CHECK(g_posts == 0u);
+    CHECK(strcmp(g_seq, "AEODR") == 0);
+    CHECK(g_query_point == 1u && g_point[0] == 50 && g_point[1] == 10);
+    revoke_target(par);
+}
+
+/* No target: an accepting window gets WM_DROPFILES, and the block stays with the drop until DragFinish; a point in a window that takes no files and has
+ * no target gets nothing. */
+static void check_fallback_without_target(void)
+{
+    uint64_t acc = create_window_accepting(600, 400);
+    uint64_t blocks = ss_glob_fixed_count();
+
+    reset();
+    CHECK(ss_drop_files_post(650, 420, names, NAMES_UNITS) == 1);
+    CHECK(g_posts == 1u && g_post_hwnd == acc && g_seq[0] == 0);
+    CHECK(ss_drop_is_live(g_post_wp) == 1 && ss_glob_fixed_count() == blocks + 1u);
+    R[1] = g_post_wp;
+    ss_imp_DragFinish();
+    CHECK(ss_glob_fixed_count() == blocks);
+
+    reset();
+    CHECK(ss_drop_files_post(5, 5, names, NAMES_UNITS) == 0);
+    CHECK(g_posts == 0u && g_seq[0] == 0 && ss_glob_fixed_count() == blocks);
+}
+
+int main(void)
+{
+    R[4] = (uint64_t)(uintptr_t)&gstack[400];
+    fake_target_init();
+    register_drop_class();
+    R[1] = 0;
+    ss_imp_OleInitialize();
+    check_target_takes_the_drop();
+    check_medium_outlives_drop();
+    check_parent_target_takes_the_drop();
+    check_fallback_without_target();
+    return 0;
+}
+"#;
+
+/// The OLE route of an OS file drop, the harness above: the target and its parent take the drop in the IDropTarget order, with the CF_HDROP data
+/// object, and only a window without a target gets WM_DROPFILES.
+#[test]
+fn os_file_drop_goes_to_the_registered_idroptarget_then_to_wm_dropfiles() {
+    run_linked_c_harness_full(
+        "drop_target",
+        C_DROP_TARGET_HARNESS,
+        &["ss_crash1_drag.c", "ss_win.c", "ss_class.c", "ss_glob.c", "ss_ole.c"],
+        "-O2",
+        &["-Wno-sign-compare"],
+        &["-Wl,--unresolved-symbols=ignore-all"],
+        &[],
+    );
+}
+
+/* Issue #2252: the guest pointer under a relative motion (ss_win_pointer_rel, ss_win.c) with the real window table. A shown cursor is bounded by the
+ * screen; a hidden cursor with a capture passes the screen edge, bounded by the signed client range of the capture window; ReleaseCapture ends the
+ * relative pointer (the screen clamp), and a host anchor equal to the last host point leaves the guest pointer where the motion put it. The display
+ * count of ShowCursor is the harness's (negative = hidden). */
+const C_POINTER_REL_HARNESS: &str = r#"
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_callback.h"
+#include "ss_dispatch.h"
+#include "ss_modules.h"
+#include "ss_class.h"
+#include "ss_win.h"
+#include "ss_glob.h"
+#include "ss_gdc.h"
+#include "ss_input.h"
+#include "ss_crash1_drag.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define WS_POPUP_VISIBLE 0x90000000u
+
+uint64_t R[16];
+static _Alignas(16) uint64_t gstack[512];
+static uint16_t class_name[] = { 'P', 'R', 'L', 0 };
+static int32_t g_show;
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
+}
+
+unsigned ss_callback_depth(void)
+{
+    return 0;
+}
+
+const uint64_t ss_dispatch_count = 0;
+const ss_fn_entry ss_dispatch_table[1] = { { 0 } };
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va;
+    (void)rcx;
+    (void)r8;
+    (void)r9;
+    return rdx == 0x0081u ? 1u : 0u;
+}
+
+int32_t ss_gdi_cursor_display_count(void)
+{
+    return g_show;
+}
+
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+int ss_w_icmp(const uint16_t *a, size_t an, const uint16_t *b, size_t bn)
+{
+    size_t i, n = an < bn ? an : bn;
+
+    for (i = 0; i < n; i++) {
+        uint16_t x = ss_w_fold(a[i]), y = ss_w_fold(b[i]);
+
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return an < bn ? -1 : (an > bn ? 1 : 0);
+}
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+
+    while (s[n]) n++;
+    return n;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = ss_w_len(s);
+    uint16_t *out;
+
+    if (n > maxlen) ss_stop(api, "too long");
+    out = (uint16_t *)malloc((n + 1u) * sizeof(uint16_t));
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof(uint16_t));
+    if (len) *len = n;
+    return out;
+}
+
+int ss_thread_post(unsigned idx, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp)
+{
+    (void)idx;
+    (void)hwnd;
+    (void)msg;
+    (void)wp;
+    (void)lp;
+    return 1;
+}
+
+static void register_pointer_class(void)
+{
+    uint8_t wc[SS_CLASS_WNDCLASSW_SIZE];
+    uint32_t style = 0x0003u;
+    uint64_t proc = 0x405000u, hinst = SS_EXE_HANDLE, nameptr = (uint64_t)(uintptr_t)class_name;
+
+    memset(wc, 0, sizeof wc);
+    memcpy(wc + 0, &style, 4);
+    memcpy(wc + 8, &proc, 8);
+    memcpy(wc + 24, &hinst, 8);
+    memcpy(wc + 64, &nameptr, 8);
+    R[1] = (uint64_t)(uintptr_t)wc;
+    ss_imp_RegisterClassW();
+    CHECK(R[0] != 0u);
+}
+
+static uint64_t create_window(uint32_t style, int32_t x, int32_t y, int32_t cx, int32_t cy)
+{
+    uint64_t sp = (uint64_t)(uintptr_t)&gstack[256];
+    uint64_t *a = (uint64_t *)(uintptr_t)sp;
+
+    memset(gstack, 0, sizeof gstack);
+    a[5] = (uint64_t)(uint32_t)x;
+    a[6] = (uint64_t)(uint32_t)y;
+    a[7] = (uint64_t)(uint32_t)cx;
+    a[8] = (uint64_t)(uint32_t)cy;
+    a[11] = SS_EXE_HANDLE;
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)class_name;
+    R[4] = sp;
+    R[8] = 0;
+    R[9] = style;
+    ss_imp_CreateWindowExW();
+    CHECK(R[0] != 0u);
+    return R[0];
+}
+
+static uint64_t g_win;
+static int32_t g_ox, g_oy;
+
+static void capture_window(void)
+{
+    g_win = create_window(WS_POPUP_VISIBLE, 100, 50, 200, 100);
+    CHECK(ss_win_client_origin(g_win, &g_ox, &g_oy) == 1);
+    R[1] = g_win;
+    ss_imp_SetCapture();
+}
+
+static void expect_pointer(int32_t x, int32_t y)
+{
+    int32_t px = 0, py = 0;
+
+    ss_win_pointer_get(&px, &py);
+    CHECK(px == x && py == y);
+}
+
+static void suite_visible(void)
+{
+    g_show = 0;
+    capture_window();
+    ss_win_pointer_set(10, 10);
+    ss_win_pointer_rel(5, -3);
+    expect_pointer(15, 7);
+    ss_win_pointer_rel(-100, -100);
+    expect_pointer(0, 0);
+    ss_win_pointer_rel(5000, 5000);
+    expect_pointer(SS_GDC_HORZRES - 1, SS_GDC_VERTRES - 1);
+}
+
+static void suite_hidden_capture(void)
+{
+    g_show = -1;
+    capture_window();
+    ss_win_pointer_set(10, 10);
+    ss_win_pointer_rel(-50, -20);
+    expect_pointer(-40, -10);
+    ss_win_pointer_rel(-100000, 0);
+    expect_pointer(g_ox + INT16_MIN, -10);
+    ss_win_pointer_rel(0, 100000);
+    expect_pointer(g_ox + INT16_MIN, g_oy + INT16_MAX);
+}
+
+static void suite_hidden_no_capture(void)
+{
+    g_show = -1;
+    ss_win_pointer_set(10, 10);
+    ss_win_pointer_rel(-50, -20);
+    expect_pointer(0, 0);
+    ss_win_pointer_rel(5000, 5000);
+    expect_pointer(SS_GDC_HORZRES - 1, SS_GDC_VERTRES - 1);
+}
+
+static void suite_release(void)
+{
+    g_show = -1;
+    capture_window();
+    ss_win_pointer_set(10, 10);
+    ss_win_pointer_rel(-50, -20);
+    expect_pointer(-40, -10);
+    ss_win_host_pointer_set(0, 0);
+    expect_pointer(-40, -10);
+    ss_imp_ReleaseCapture();
+    expect_pointer(0, 0);
+
+    capture_window();
+    ss_win_pointer_set(500, 300);
+    ss_imp_ReleaseCapture();
+    expect_pointer(500, 300);
+}
+
+int main(int argc, char **argv)
+{
+    const char *suite = argc > 1 ? argv[1] : "";
+
+    register_pointer_class();
+    if (strcmp(suite, "visible") == 0) suite_visible();
+    else if (strcmp(suite, "hidden_capture") == 0) suite_hidden_capture();
+    else if (strcmp(suite, "hidden_no_capture") == 0) suite_hidden_no_capture();
+    else if (strcmp(suite, "release") == 0) suite_release();
+    else {
+        fprintf(stderr, "unknown suite `%s`\n", suite);
+        return 2;
+    }
+    return 0;
+}
+"#;
+
+fn run_pointer_rel_suite(suite: &str) {
+    run_linked_c_harness_with(
+        &format!("pointer_rel_{suite}"),
+        C_POINTER_REL_HARNESS,
+        &["ss_crash1_drag.c", "ss_win.c", "ss_class.c", "ss_glob.c"],
+        "-O2",
+        &["-Wno-sign-compare"],
+        &[suite],
+    );
+}
+
+#[test]
+fn pointer_rel_moves_a_shown_pointer_and_clamps_it_to_the_screen() {
+    run_pointer_rel_suite("visible");
+}
+
+#[test]
+fn pointer_rel_passes_the_screen_edge_while_the_cursor_is_hidden_and_captured() {
+    run_pointer_rel_suite("hidden_capture");
+}
+
+#[test]
+fn pointer_rel_clamps_to_the_screen_while_hidden_without_a_capture() {
+    run_pointer_rel_suite("hidden_no_capture");
+}
+
+#[test]
+fn pointer_rel_ends_at_release_capture_and_a_host_anchor_keeps_the_motion() {
+    run_pointer_rel_suite("release");
 }
 
 /* ss_dsound.c is included whole, so the release and the routing rule are reached as the guest reaches them; the browser side (the output list, the route, the notice) is scripted here. */

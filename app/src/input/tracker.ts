@@ -101,6 +101,17 @@ export class InputTracker {
     this.pointer({ x: Math.max(0, this.lastX), y: Math.max(0, this.lastY), buttons: 0 });
   }
 
+  /** Last absolute host point, used for button events during a relative drag. */
+  get point(): { x: number; y: number } {
+    return { x: Math.max(0, this.lastX), y: Math.max(0, this.lastY) };
+  }
+
+  /** Do not clamp device deltas at the host edge: the guest may have moved its own cursor with SetCursorPos. */
+  relative(dx: number, dy: number): void {
+    if (dx === 0 && dy === 0) return;
+    this.emit({ k: 'mouse', kind: IN.MOVE_REL, x: dx, y: dy, data: 0 });
+  }
+
   /** a wheel on one axis: IN.WHEEL (vertical) or IN.HWHEEL (horizontal) */
   wheel(x: number, y: number, delta: number, kind: typeof IN.WHEEL | typeof IN.HWHEEL = IN.WHEEL): void {
     if (delta === 0) return;

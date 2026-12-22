@@ -9,6 +9,12 @@ import type { LazyFileMeta, LazyShared } from './lazy-file.ts';
 import type { CursorPictureMsg } from './cursor-picture.ts';
 import type { DetachedWindowInfo } from './detached-report.ts';
 
+/** Issue #2252: an OS file of a drop: its guest path on the engine's volume and its bytes (the page reads them; the Worker copies them into the guest) */
+export interface DroppedFile {
+  path: string;
+  data: ArrayBuffer;
+}
+
 /** decision 0223: what the page hands the engine Worker for the desktop: the input ring (shared), the handshake block with the render Worker (desk-link.ts) and the port to the render Worker. The engine composes; it does not draw. */
 export interface DeskHandover {
   ring: SharedArrayBuffer;
@@ -108,8 +114,8 @@ export type ToWorker =
   | { cmd: 'midi-ports'; inputs: string[]; outputs: string[] }
   /** AUD-01: a message an input port of the page received (the bytes as the browser gives them, the port's id) */
   | { cmd: 'midi-in'; id: string; bytes: Uint8Array }
-  /** Issue #2252 (prerequisite): files dropped on the page at the screen point (x, y), by name; the engine posts WM_DROPFILES to the window there (sig-engine.ts dropFiles) */
-  | { cmd: 'drop-files'; x: number; y: number; names: string[] }
+  /** Issue #2252: files dropped on the page at the screen point (x, y): each one goes onto the engine's volume at its guest path, then the engine posts WM_DROPFILES to the window there (sig-engine.ts dropFiles) */
+  | { cmd: 'drop-files'; x: number; y: number; files: DroppedFile[] }
   | { cmd: 'ping'; id: number };
 
 /** C-2: the messages the page sends the render Worker (the canvas is drawn only here) */
@@ -221,6 +227,9 @@ export type FromWorker =
       cursorIdc: number;
       cursorShared: boolean;
       cursorMade: boolean;
+      /** Issue #2252: false while the guest hides its cursor */
+      cursorShown: boolean;
+      mouseCaptured: boolean;
       title: string;
       /** the size of the virtual screen the guest is told (0 from a build that does not report it) */ screenW: number;
       screenH: number;

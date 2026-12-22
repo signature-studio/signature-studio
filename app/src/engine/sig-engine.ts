@@ -22,6 +22,8 @@ import {
 import type { EngineInput } from './idle-driver.ts';
 import type { LazyFileSource } from './lazy-file.ts';
 import type { DetachedWindowInfo } from './detached-report.ts';
+import { isValidGuestPath, MAX_FILE_BYTES, MAX_FILES, MAX_TOTAL_BYTES } from './filedlg.ts';
+import type { DroppedFile } from './protocol.ts';
 import type { SavedRecords } from './regstore.ts';
 import type { OpfsUserFiles } from './opfs-stream.ts';
 import { hasJspi } from './jspi.ts';
@@ -103,6 +105,8 @@ export class SigEngine {
   private onExitHook: ((code: number, fatal?: string) => void) | null = null;
   /** #1347: the window-API trace as last asked (windowApiTrace); the start applies it */
   private traceOn = false;
+  /** Issue #2252: the bytes of the OS drops the volume keeps resident in this engine's wasm heap (ss_vfs_put_file; nothing frees them before the engine ends), summed over all drops */
+  private dropBytes = 0;
 
   private constructor(manifest: Manifest, assets: EngineAssets, host: EngineHost) {
     this.options = manifest.engine.options as unknown as EngineOptions;
@@ -322,27 +326,53 @@ export class SigEngine {
     return true;
   }
 
-  /** Issue #2252 (prerequisite; lift/harness/sigengine_idle.c ss_g3_drop_files): a file drop of the page at the screen point (x, y). The list is written to a block of the wasm's malloc, given to the engine, and freed after the call (the engine copies it). true when the engine posted WM_DROPFILES; false when the wasm lacks the exports, the names are refused (dropFileList), or the engine refuses the drop. */
-  dropFiles(x: number, y: number, names: readonly string[]): boolean {
+  /** Issue #2252 (lift/harness/sigengine_idle.c ss_g3_drop_put, ss_g3_drop_files): a file drop of the page at the screen point (x, y). Each file's bytes go onto the engine's volume at its guest path (the malloc block is copied into the wasm heap and the volume takes it over, ss_vfs_put_file, so it stays resident: the bytes of all drops are counted in dropBytes and limited to MAX_TOTAL_BYTES; the dialog answers use streamed host files instead), then the paths go to the engine as the DROPFILES list (copied; freed after the call), and it posts WM_DROPFILES there. true when the engine posted; false when the wasm lacks the exports, a file is refused (dropFilesValid) or the volume refuses it (the drop then stops there), the names are refused (dropFileList), or the engine refuses the drop. */
+  dropFiles(x: number, y: number, files: readonly DroppedFile[]): boolean {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
     if (
       !ex ||
       typeof ex.ss_g3_drop_files !== 'function' ||
+      typeof ex.ss_g3_drop_put !== 'function' ||
       typeof ex.malloc !== 'function' ||
       typeof ex.free !== 'function' ||
       !this.memory
     )
       return false;
-    const list = dropFileList(names);
+    if (!dropFilesValid(files, this.dropBytes)) return false;
+    const list = dropFileList(files.map((f) => f.path));
     if (!list) return false;
-    const ptr = (ex.malloc as (n: number) => number)(list.byteLength) >>> 0;
+    const malloc = ex.malloc as (n: number) => number;
+    const free = ex.free as (p: number) => void;
+    const put = ex.ss_g3_drop_put as (wpath: number, data: number, size: number) => number;
+    for (const f of files) {
+      const wpath = malloc((f.path.length + 1) * 2) >>> 0;
+      if (wpath === 0) return false;
+      const w = new Uint16Array(this.memory.buffer, wpath, f.path.length + 1);
+      for (let i = 0; i < f.path.length; i++) w[i] = f.path.charCodeAt(i);
+      w[f.path.length] = 0;
+      const size = f.data.byteLength;
+      let data = 0;
+      if (size > 0) {
+        data = malloc(size) >>> 0;
+        if (data === 0) {
+          free(wpath);
+          return false;
+        }
+        new Uint8Array(this.memory.buffer, data, size).set(new Uint8Array(f.data)); // after malloc: the memory may have grown
+      }
+      const rc = put(wpath, data, size); // the volume takes the data block also when it refuses
+      free(wpath);
+      if (rc !== 0) return false;
+      this.dropBytes += size;
+    }
+    const ptr = malloc(list.byteLength) >>> 0;
     if (ptr === 0) return false;
     const drop = ex.ss_g3_drop_files as (x: number, y: number, list: number, units: number) => number;
     try {
       new Uint16Array(this.memory.buffer, ptr, list.length).set(list); // after malloc: the memory may have grown
       return drop(x, y, ptr, list.length) === 1;
     } finally {
-      (ex.free as (p: number) => void)(ptr);
+      free(ptr);
     }
   }
 
@@ -539,6 +569,17 @@ export function dropFileList(names: readonly string[]): Uint16Array | null {
     list[at++] = 0;
   }
   return list;
+}
+
+/** Issue #2252: the files of a drop the engine takes: at least one and at most MAX_FILES, each within MAX_FILE_BYTES, each guest path one the volume takes (isValidGuestPath), and the total with `kept` (the bytes of the drops before, which stay resident) within MAX_TOTAL_BYTES */
+export function dropFilesValid(files: readonly DroppedFile[], kept = 0): boolean {
+  if (files.length === 0 || files.length > MAX_FILES) return false;
+  let total = kept;
+  for (const f of files) {
+    if (f.data.byteLength > MAX_FILE_BYTES || !isValidGuestPath(f.path)) return false;
+    total += f.data.byteLength;
+  }
+  return total <= MAX_TOTAL_BYTES;
 }
 
 /** what a thrown error from the engine's start-up means for the user: out of memory is told apart from the rest */

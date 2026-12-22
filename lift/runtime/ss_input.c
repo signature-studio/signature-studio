@@ -159,9 +159,20 @@ static int host_mouse(uint64_t hwnd, int kind, int32_t x, int32_t y, int32_t dat
     hwev *e;
     unsigned b;
 
-    if (kind != SS_IN_MOVE && kind != SS_IN_BDOWN && kind != SS_IN_BUP && kind != SS_IN_WHEEL && kind != SS_IN_HWHEEL) return 0;
-    /* S-pointer-clamp: the pointer cannot leave the virtual screen (the page of SetCursorPos adjusts a point outside the clip rectangle; the screen is the rectangle, as ss_win.c's setter does) */
-    if (!hwnd) {
+    if (kind != SS_IN_MOVE && kind != SS_IN_MOVE_REL && kind != SS_IN_BDOWN && kind != SS_IN_BUP && kind != SS_IN_WHEEL && kind != SS_IN_HWHEEL) return 0;
+    /* Issue #2252: device motion moves the guest cursor by (x, y) (past the desktop edge while captured and hidden), then an ordinary MOVE goes to that position */
+    if (kind == SS_IN_MOVE_REL) {
+        /* a refused record moves nothing: the room of the queue is checked before the delta, unless the move merges into its tail (no room needed) */
+        if (ev_n >= EV_MAX) {
+            hwev *tail = &evq[(ev_head + ev_n - 1u) % EV_MAX];
+
+            if (tail->kind != SS_IN_MOVE || tail->hwnd != 0 || tail->mk != mk_flags()) return 0;
+        }
+        ss_win_pointer_rel(x, y);
+        ss_win_pointer_get(&x, &y);
+        kind = SS_IN_MOVE;
+    } else if (!hwnd) {
+        /* S-pointer-clamp: the pointer cannot leave the virtual screen (the page of SetCursorPos adjusts a point outside the clip rectangle; the screen is the rectangle, as ss_win.c's setter does) */
         if (x < 0) x = 0;
         if (y < 0) y = 0;
         if (x > SS_GDC_HORZRES - 1) x = SS_GDC_HORZRES - 1;

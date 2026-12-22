@@ -3,7 +3,15 @@
 // the driver's queue holds input); at the engine's idle the Worker takes the rest (giveToDriver, takeAtIdle) and hands it to the IdleDriver as one batch. Each function keeps the order of the records it takes, and a pointer move
 // that waits for the next input of its target is held in a MoveMerger, which is the oldest thing taken and goes first. An input the page sends before the driver exists waits in EarlyInputs, in the same order.
 // No DOM, no wasm: the functions take the ring and a sink (test/unit/worker-input.test.ts).
-import { isPointerMove, sameMoveTarget, type DetachedRaw, type MouseRaw, type RawInput } from '../input/events.ts';
+import {
+  isPointerMove,
+  isRelativeMove,
+  sameMoveTarget,
+  sumRelativeMoves,
+  type DetachedRaw,
+  type MouseRaw,
+  type RawInput,
+} from '../input/events.ts';
 import { takenAtSchedulerPoint, type RingRecord } from '../input/ring.ts';
 import type { IdleDriver, Injected } from './idle-driver.ts';
 
@@ -32,6 +40,7 @@ export class MoveMerger {
 
   /** how many inputs `offer(r)` hands on at most (for the room the caller needs before it takes the record) */
   slotsFor(ev: RawInput): number {
+    if (isRelativeMove(ev)) return this.held !== null && !isRelativeMove(this.held.ev) ? 1 : 0;
     if (isPointerMove(ev)) return this.held !== null && !sameMoveTarget(this.held.ev, ev) ? 1 : 0;
     return this.held !== null ? 2 : 1;
   }
@@ -40,6 +49,16 @@ export class MoveMerger {
   offer(r: RingRecord, emit: (t: Taken) => void): void {
     const ev = r.ev,
       s = { seq: r.seq, tPage: r.tPage };
+    if (isRelativeMove(ev)) {
+      if (this.held !== null && isRelativeMove(this.held.ev)) {
+        this.held.ev = sumRelativeMoves(this.held.ev, ev);
+        this.held.seqs.push(s);
+        return;
+      }
+      this.flush(emit);
+      this.held = { ev, seqs: [s] };
+      return;
+    }
     if (isPointerMove(ev)) {
       if (this.held !== null && !sameMoveTarget(this.held.ev, ev)) this.flush(emit);
       if (this.held === null) this.held = { ev, seqs: [s] };

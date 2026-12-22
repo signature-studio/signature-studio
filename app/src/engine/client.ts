@@ -7,6 +7,7 @@ import { parseRequest, type FileDlgAnswer, type FileDlgRequest } from './filedlg
 import type {
   BundleAssets,
   DeskHandover,
+  DroppedFile,
   FromWorker,
   GuestTextBest,
   GuestTextNear,
@@ -305,9 +306,12 @@ export class EngineClient {
   midiIn(id: string, bytes: Uint8Array): void {
     this.worker?.postMessage({ cmd: 'midi-in', id, bytes } satisfies ToWorker);
   }
-  /** Issue #2252 (prerequisite): files dropped on the page at the screen point (x, y); the engine Worker posts them to the window there */
-  dropFiles(x: number, y: number, names: string[]): void {
-    this.worker?.postMessage({ cmd: 'drop-files', x, y, names } satisfies ToWorker);
+  /** Issue #2252: files dropped on the page at the screen point (x, y); the engine Worker puts them on its volume and posts them to the window there. The bytes are moved, not copied */
+  dropFiles(x: number, y: number, files: DroppedFile[]): void {
+    this.worker?.postMessage(
+      { cmd: 'drop-files', x, y, files } satisfies ToWorker,
+      files.map((f) => f.data),
+    );
   }
   answerFileDlg(id: number, answer: FileDlgAnswer): void {
     this.worker?.postMessage({ cmd: 'filedlg-answer', id, answer } satisfies ToWorker);
@@ -318,8 +322,9 @@ export class EngineClient {
     // An event the ring refuses goes by message, and so does each event after it until the Worker has handled that message (RingWriter.push): the order of the page's input is kept (#2040)
     if (this.ring) {
       if (this.ring.push(seq, tPage, ev)) {
-        if (ev.k !== 'mouse' || ev.kind !== IN.MOVE) this.ringStats.wakes += this.ring.notify();
-        else this.wakeOnFrame();
+        // a move (absolute, or relative under Pointer Lock: issue #2252) wakes the Worker once per frame, not per event
+        if (ev.k === 'mouse' && (ev.kind === IN.MOVE || ev.kind === IN.MOVE_REL)) this.wakeOnFrame();
+        else this.ringStats.wakes += this.ring.notify();
         return;
       }
       this.ring.noteMessage();

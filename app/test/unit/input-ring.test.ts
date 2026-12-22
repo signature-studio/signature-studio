@@ -244,3 +244,21 @@ describe('the input ring: text (issue #1947)', () => {
     expect(r.pending).toBe(2);
   });
 });
+
+// Issue #2252: a relative motion (MOVE_REL, under Pointer Lock) is a distance, not a point: its signed x and y go through the ring unchanged
+describe('the input ring: relative motion (issue #2252)', () => {
+  it('carries MOVE_REL with its signed distance, in order with the other mouse records', () => {
+    const sab = newRingBuffer(),
+      w = new RingWriter(sab),
+      r = new RingReader(sab);
+    const evs: RawInput[] = [
+      { k: 'mouse', kind: IN.MOVE_REL, x: -60, y: 20, data: 0 },
+      { k: 'mouse', kind: IN.MOVE, x: 1000, y: 560, data: 0 },
+      { k: 'mouse', kind: IN.MOVE_REL, x: 0, y: -1, data: 0 },
+    ];
+    evs.forEach((e, i) => expect(w.push(i + 1, 2.5, e)).toBe(true));
+    const got: RawInput[] = [];
+    expect(r.drain((x) => got.push(x.ev))).toBe(3);
+    expect(got).toEqual(evs);
+  });
+});
