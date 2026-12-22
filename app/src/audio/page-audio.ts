@@ -317,7 +317,14 @@ export class PageAudio {
     this.worker = worker;
     void this.refreshOutputs();
     const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
-    md?.addEventListener?.('devicechange', () => void this.refreshOutputs());
+    const doc = typeof document !== 'undefined' ? document : undefined;
+    // While the page is hidden, a devicechange is not listed at once: the list is refreshed when the page becomes visible again (visibilitychange).
+    // watch() runs once per engine Worker (install.ts), so these two listeners are added once.
+    const refreshWhenVisible = (): void => {
+      if (!doc || doc.visibilityState === 'visible') void this.refreshOutputs();
+    };
+    md?.addEventListener?.('devicechange', refreshWhenVisible);
+    doc?.addEventListener('visibilitychange', refreshWhenVisible);
     worker.addEventListener('message', (ev: MessageEvent) => {
       const m = ev.data as { type?: string; t?: string; guid?: Uint8Array | null; seq?: number } | null;
       if (!m || typeof m !== 'object') return;

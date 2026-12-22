@@ -418,6 +418,63 @@ describe('the list reaches the guest: the engine Worker keeps the page list, the
     expect(posted[1]?.outputs).toHaveLength(3);
   });
 
+  it('refreshes the guest device list on becoming visible even without a devicechange event', async () => {
+    const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+    const mediaDevices = new EventTarget();
+    let devices = [device('audiooutput', 'spk-a', 'Speakers')];
+    const enumerateDevices = vi.fn(async () => devices);
+    vi.stubGlobal('document', doc);
+    vi.stubGlobal('navigator', { mediaDevices: Object.assign(mediaDevices, { enumerateDevices }) });
+    const postMessage = vi.fn();
+    const a = new PageAudio({ workletUrl: '/w.js' });
+    const ctx = fakeContext(async () => undefined);
+    a.attachContext(ctx as unknown as AudioContext);
+    a.watch({ addEventListener: () => undefined, postMessage } as unknown as Worker);
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+
+    doc.visibilityState = 'hidden';
+    doc.dispatchEvent(new Event('visibilitychange'));
+    mediaDevices.dispatchEvent(new Event('devicechange'));
+    expect(enumerateDevices).toHaveBeenCalledTimes(1);
+    expect(a.outputs.map((o) => o.id)).toEqual([DEFAULT_OUTPUT_ID, 'spk-a']);
+
+    devices = [device('audiooutput', 'usb-b', 'USB headset')];
+    doc.visibilityState = 'visible';
+    doc.dispatchEvent(new Event('visibilitychange'));
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(2));
+    expect(postMessage).toHaveBeenLastCalledWith({
+      cmd: 'audio-outputs',
+      outputs: [
+        { id: DEFAULT_OUTPUT_ID, label: 'Default' },
+        { id: 'usb-b', label: 'USB headset', guid: await deviceGuid('usb-b') },
+      ],
+    });
+    expect(ctx.setSinkId).not.toHaveBeenCalled();
+    expect(ctx.suspend).not.toHaveBeenCalled();
+    expect(ctx.close).not.toHaveBeenCalled();
+  });
+
+  it('lists the devices at start-up while the page is hidden, as it does while visible', async () => {
+    vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'hidden' }));
+    vi.stubGlobal('navigator', {
+      mediaDevices: { enumerateDevices: async () => [device('audiooutput', 'usb-b', 'USB headset')] },
+    });
+    const posted: { outputs: unknown[] }[] = [];
+    const a = new PageAudio({ workletUrl: '/w.js' });
+    a.watch({
+      addEventListener: () => undefined,
+      postMessage: (m: { outputs: unknown[] }) => {
+        posted.push(m);
+      },
+    } as unknown as Worker);
+    await vi.waitFor(() => expect(posted.length).toBe(1));
+    expect(posted[0]?.outputs).toEqual([
+      { id: DEFAULT_OUTPUT_ID, label: 'Default' },
+      { id: 'usb-b', label: 'USB headset', guid: await deviceGuid('usb-b') },
+    ]);
+    expect(a.outputs.map((o) => o.id)).toEqual([DEFAULT_OUTPUT_ID, 'usb-b']);
+  });
+
   it('a device stored by its GUID before a reload is found after it, though the browser lists the devices in another order', async () => {
     const speakers = device('audiooutput', 'spk-a', 'Speakers');
     const headset = device('audiooutput', 'usb-b', 'USB headset');
