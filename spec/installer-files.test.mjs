@@ -602,8 +602,11 @@ try {
     ['installer-only', '', '$TEMP\\b.exe'],
   ]);
   ok('分類: 展開ツリーと同じ sha256 は in-tree(guest はツリーの物)', classOf([residual({ target: 'a.dll', sha256: sha256(Buffer.from('aaa')) })]), [['in-tree', 'Plugins\\Fruity\\a.dll', 'a.dll']]);
-  ok('分類: 既定の OS 用の集合は空(出典の無い sha256 を code に置かない。値は実測の成果物から注入する)', m.OS_ONLY_SHA256.size, 0);
-  ok('分類: 既定の集合が空なら、OS 用の物も installer-or-os-only にならず unplaced-fl-payload(fail-closed)', classOf([residual({ target: 'registerAsioDriver.bat', sha256: sha256(Buffer.from('bat')) })]), [['unplaced-fl-payload', '', 'registerAsioDriver.bat']]);
+  ok('分類: 既定の OS 用の集合は、実測で Windows 専用と判断した 5 件(entry 24・26・28・30・58)。名前はファイル名だけ', [
+    [...m.OS_ONLY_SHA256.values()],
+    [...m.OS_ONLY_SHA256.keys()].every((k) => /^[0-9a-f]{64}$/.test(k)),
+  ], [['ILWASAPI2ASIO.dll', 'ILWASAPI2ASIO_x64.dll', 'registerAsioDriver.bat', 'unregisterAsioDriver.bat', 'uninstall.exe'], true]);
+  ok('分類: 既定の集合に無い物は、OS 用でなければ unplaced-fl-payload(fail-closed)', classOf([residual({ target: 'registerAsioDriver.bat', sha256: sha256(Buffer.from('bat')) })]), [['unplaced-fl-payload', '', 'registerAsioDriver.bat']]);
   ok('分類: $TEMPLATES(SHELL の別の変数)の残余は $TEMP と取り違えず、宛先未導出の unplaced-fl-payload(黙って捨てない)', classOf([residual({ target: '$0 -> $TEMPLATES\\x.flp' })]), [['unplaced-fl-payload', '', '$TEMPLATES\\x.flp']]);
   const osBytes = Buffer.from('synthetic os-only payload');
   ok('分類: 注入した OS 用の集合で installer-or-os-only(規則の検証。値は合成)', classOf([residual({ target: 'x.bat', sha256: sha256(osBytes) })], inventory, new Map([[sha256(osBytes), 'synthetic.bat']])), [

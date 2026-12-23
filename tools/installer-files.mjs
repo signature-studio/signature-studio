@@ -215,9 +215,21 @@ const OPCODE_EXTRACTFILE = 20;
 const RESIDUAL_CLASS_NOTE = '# RESIDUALS.tsv(未展開の OP_EXTRACTFILE)の機械分類。class: installer-only = $PLUGINSDIR・$TEMP 宛て(インストーラ専用)、in-tree = 展開ツリーに同じ sha256 の物がある、installer-or-os-only = Windows OS 用の物(OS_ONLY_SHA256 の sha256。ブラウザで動かないので同梱しない)、placed-fl-payload = セクション外の関数内の SetOutPath と登録変数の代入から導出した宛先(guest 列。outsideSectionGuest。展開済みで表にも入る)、unplaced-fl-payload = 宛先が未導出(1 件でもあれば生成は止まる)。生成: node tools/installer-files.mjs --classify-residuals DIR inputs/installer-residuals.tsv';
 const RESIDUAL_CLASS_HEADER = ['entry', 'location', 'reason', 'target', 'offset', 'bytes', 'sha256', 'class', 'guest', 'evidence', 'window'];
 export const RESIDUAL_CLASSES = ['installer-only', 'in-tree', 'installer-or-os-only', 'placed-fl-payload', 'unplaced-fl-payload'];
-// Windows OS 用の物(installer-or-os-only)の sha256 → 名前。既定は空。値は実測の RESIDUALS.tsv から与え、出典の無い値は書かない。
+// Windows OS 用の物(installer-or-os-only)の sha256 → 名前。値は実測の RESIDUALS.tsv(復元ツリー)から取り、出典の entry 番号を直前のコメントに書く。
+// ブラウザで動かない Windows 専用の物だけを入れる。FL の機能に要る物(プラグイン・データ・言語・テーマ・テンプレート)は入れない。
 // 試験は注入した集合で規則を確かめる。
-export const OS_ONLY_SHA256 = new Map();
+export const OS_ONLY_SHA256 = new Map([
+  // entry 24: ASIO ドライバ DLL
+  ['e3f85e294d5eda3bd214ef7f3c0f05e739cc4176786be37f0b6b815e766c9930', 'ILWASAPI2ASIO.dll'],
+  // entry 26: ASIO ドライバ DLL
+  ['ddaabd91595866ddb75557d692a535c82dc439e07bf02b2bbf74f484e5a6696d', 'ILWASAPI2ASIO_x64.dll'],
+  // entry 28: ASIO ドライバの登録用の .bat
+  ['b1302952885a60ba1cfabb47f088c8e77d65904283fe7b87f28ce082d97c658d', 'registerAsioDriver.bat'],
+  // entry 30: ASIO ドライバの解除用の .bat
+  ['56f966050a5bd7ca86cce447aef88fa28ab0f8982491eb0946238c7f2f51926b', 'unregisterAsioDriver.bat'],
+  // entry 58: Windows 用のアンインストーラ(949976 バイト)。展開ツリーの同名の uninstall.exe(4128008 バイト)とは別の物
+  ['9745970649bcd0046a13045abe18a3cf485964a5e59712a86ee7e9b4663a9a41', 'uninstall.exe'],
+]);
 
 // The guest of the first inventory row (in inventory order) with each sha256. classifyResiduals uses this rule for a duplicate sha256.
 export function treeGuestBySha(inventory) {
