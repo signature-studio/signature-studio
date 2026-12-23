@@ -936,11 +936,13 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     const hi = 0x8000_0000;
     const puts: number[][] = [];
     const clips: string[] = [];
+    const pngs: number[][] = [];
     const { rt, attachRefs } = makeRuntime({
       memoryOptions: { initial: top / 65536 + 1, maximum: 65536, shared: true },
       regSaved: () => savedOf(new Uint8Array([7, 8, 9])),
       regPut: (r) => puts.push([...r]),
       clipWrite: (t) => clips.push(t),
+      clipWritePng: (p) => pngs.push([...p]),
     });
     const { memory } = await attachRefs(makeWideMemModule(top / 65536 + 1, 65536));
     const u8 = new Uint8Array(memory.buffer);
@@ -973,6 +975,9 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     putUtf16(hi + 0x300, 'ab');
     env.ss_clip_host_write!(i32(hi + 0x300), 4);
     expect(clips).toEqual(['ab']);
+
+    env.ss_clip_host_write_png!(i32(hi + 0x300), 4);
+    expect(pngs).toEqual([[0x61, 0x00, 0x62, 0x00]]);
   });
 
   it('publishes the audio that the guest writes above 2 GiB (ss_js_publish reads its frames unsigned)', async () => {

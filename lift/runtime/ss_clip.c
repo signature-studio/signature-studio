@@ -10,16 +10,24 @@
 #include "ss_callback.h"
 #include "ss_glob.h"
 #include "ss_clip.h"
+#include "ss_png.h"
 
 /* The page's side (harness/web/clip/ss_clip_lib.js). ss_clip_host_write: the text of a SetClipboardData(CF_UNICODETEXT), `bytes` bytes of UTF-16 without the NUL,
  * handed to the page, which writes it to the operating system's clipboard. ss_clip_host_read: an ASYNC import (JSPI, as ss_filedlg_host_pick): the engine waits until
  * the page answers with the operating system's text as a malloc'd NUL-terminated UTF-16LE string, or NULL (refused, unavailable, no text, no answer in time). The browser
  * build links the library that defines both; a native build defines them in its test link. ss_win_api_trace_on: the window-API trace (ss_win.h).
  * ss_clip_host_probe (#1406): an ASYNC import too. The question of a format (IsClipboardFormatAvailable, CountClipboardFormats, EnumClipboardFormats) asks the page whether
- * the operating system's clipboard holds text: 1 or 0, and no content is read for it. */
+ * the operating system's clipboard holds text: 1 or 0, and no content is read for it.
+ * ss_clip_host_write_png (image): the PNG of a SetClipboardData(CF_DIB) (ss_png.c: ss_png_from_dib), `bytes` bytes, handed to the page, which writes it to the operating
+ * system's clipboard as image/png (the page copies them at once). ss_clip_host_read_png (image, a paste) is an ASYNC import too: the operating system's image as the
+ * page's malloc'd PNG, its count written to *bytes (NULL: none, refused, no answer in time), decoded here into a DIB (ss_png_to_dib). ss_clip_host_probe_png asks whether
+ * the operating system's clipboard holds an image: 1 or 0, and no content is read for it. */
 extern void ss_clip_host_write(const void *units, uint32_t bytes);
 extern void *ss_clip_host_read(void);
 extern int ss_clip_host_probe(void);
+extern void ss_clip_host_write_png(const void *png, uint32_t bytes);
+extern void *ss_clip_host_read_png(uint32_t *bytes);
+extern int ss_clip_host_probe_png(void);
 extern int ss_win_api_trace_on(void) __attribute__((weak));
 
 /* winerror.h: ERROR_CLIPBOARD_NOT_OPEN (Learn, System Error Codes 1400-1699: "Thread does not have a clipboard open.") */
@@ -78,18 +86,54 @@ static uint64_t os_text_session(void)
 }
 
 /* The session's handle is released when the next session starts, unless the guest put it on the clipboard itself (SetClipboardData with that handle). */
-static void os_text_release(void)
+static void os_release(uint64_t *h)
 {
     unsigned i;
 
-    if (clip_os_h == 0) return;
-    for (i = 0; i < clip_n; i++) if (clip_items[i].handle == clip_os_h) { clip_os_h = 0; return; }
-    ss_glob_movable_drop(clip_os_h);
-    clip_os_h = 0;
+    if (*h == 0) return;
+    for (i = 0; i < clip_n; i++) if (clip_items[i].handle == *h) { *h = 0; return; }
+    ss_glob_movable_drop(*h);
+    *h = 0;
 }
+
+static void os_text_release(void) { os_release(&clip_os_h); }
 
 /* A question about the formats (#1406): whether the operating system's clipboard holds text, as the page answers ss_clip_host_probe (no content is read). */
 static int os_text_probe(void) { return ss_clip_host_probe() != 0; }
+
+/* The operating system's image (a paste of CF_DIB, #1389 for the image): read once in an open session, as the text is, and decoded into a DIB (ss_png_to_dib).
+ * clip_osimg_h is its handle (0: none, or the read was refused). */
+static int clip_osimg_done;
+static uint64_t clip_osimg_h;
+
+static uint64_t os_image_read(void)
+{
+    uint32_t n = 0;
+    uint8_t *png = ss_clip_host_read_png(&n), *dib;
+    uint64_t dib_n = 0, h;
+
+    if (!png) return 0;
+    dib = ss_png_to_dib(png, n, &dib_n);
+    free(png);
+    if (!dib) return 0;
+    h = ss_glob_movable_from(dib, dib_n);
+    free(dib);
+    return h;
+}
+
+static uint64_t os_image_session(void)
+{
+    if (!clip_osimg_done) {
+        clip_osimg_h = os_image_read();
+        clip_osimg_done = 1;
+    }
+    return clip_osimg_h;
+}
+
+static void os_image_release(void) { os_release(&clip_osimg_h); }
+
+/* A question about the formats: whether the operating system's clipboard holds an image (ss_clip_host_probe_png: no content is read). */
+static int os_image_probe(void) { return ss_clip_host_probe_png() != 0; }
 
 /* the handle of the guest's own CF_UNICODETEXT on the virtual clipboard (0: none) */
 static uint64_t virtual_text_handle(void)
@@ -132,6 +176,20 @@ static void clip_send_text(uint64_t h)
     s = (const uint16_t *)p;
     while (2 * (k + 1) <= n && s[k]) k++;
     ss_clip_host_write(p, (uint32_t)(2 * k));
+}
+
+/* The bitmap of a SetClipboardData(CF_DIB), as a PNG (the page writes it as image/png). */
+static void clip_send_dib(uint64_t h)
+{
+    const uint8_t *p;
+    uint64_t n, png_n = 0;
+    uint8_t *png;
+
+    if (!ss_glob_movable_bytes(h, &p, &n)) return;
+    png = ss_png_from_dib(p, n, &png_n);
+    if (!png) return;
+    ss_clip_host_write_png(png, (uint32_t)png_n);
+    free(png);
 }
 
 /* the first 120 units of a clipboard text for the trace: printable ASCII as it is, anything else as '?' */
@@ -194,8 +252,10 @@ void ss_imp_OpenClipboard(void)
         R[0] = 0;
         return;
     }
-    os_text_release();   /* the previous session's text: the guest has finished with it */
+    os_text_release();   /* the previous session's text and image: the guest has finished with them */
+    os_image_release();
     clip_os_done = 0;
+    clip_osimg_done = 0;
     clip_open = 1;
     clip_open_hwnd = hwnd;
     R[0] = 1;
@@ -213,6 +273,7 @@ void ss_imp_CloseClipboard(void)
     clip_open = 0;
     clip_open_hwnd = 0;
     clip_os_done = 0;
+    clip_osimg_done = 0;
     R[0] = 1;
     if (clip_trace()) fprintf(stderr, "window-api: CloseClipboard\n");
 }
@@ -229,33 +290,42 @@ void ss_imp_EmptyClipboard(void)
     clip_n = 0;
     os_text_release();
     clip_os_done = 1;
+    os_image_release();
+    clip_osimg_done = 1;
     R[0] = 1;
     if (clip_trace()) fprintf(stderr, "window-api: EmptyClipboard\n");
 }
 
-/* The formats as a question sees them: all_formats, and the operating system's text formats (CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT) when it holds text (#1406). */
+/* The formats as a question sees them: all_formats, and the operating system's formats when it holds them: the text formats (CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT)
+ * (#1406), and CF_DIB for an image. */
 static unsigned formats_now(uint32_t *out, unsigned cap)
 {
     static const uint32_t text[3] = { CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT };
-    unsigned n = all_formats(out, cap - 3), k, j;
+    unsigned n = all_formats(out, cap - 4), k, j;
 
-    if (!os_text_probe()) return n;
-    for (k = 0; k < 3; k++) {
+    if (os_text_probe()) {
+        for (k = 0; k < 3; k++) {
+            int dup = 0;
+            for (j = 0; j < n; j++) if (out[j] == text[k]) dup = 1;
+            if (!dup) out[n++] = text[k];
+        }
+    }
+    if (os_image_probe()) {
         int dup = 0;
-        for (j = 0; j < n; j++) if (out[j] == text[k]) dup = 1;
-        if (!dup) out[n++] = text[k];
+        for (j = 0; j < n; j++) if (out[j] == CF_DIB) dup = 1;
+        if (!dup) out[n++] = CF_DIB;
     }
     return n;
 }
 
 /* Learn IsClipboardFormatAvailable: "Determines whether the clipboard contains data in the specified format." Zero when the format is not there. No
  * clipboard open is needed. The page gives no last-error for "not available": it is left unchanged (S-ia1-clip-4). CF_UNICODETEXT is available when the
- * operating system's clipboard holds text (#1389); the question does not read the text (#1406: ss_clip_host_probe). */
+ * operating system's clipboard holds text (#1389) or an image (CF_DIB); the question does not read them (#1406: ss_clip_host_probe, ss_clip_host_probe_png). */
 void ss_imp_IsClipboardFormatAvailable(void)
 {
     uint32_t f = (uint32_t)R[1], all[CLIP_MAX * 3];
     unsigned n = all_formats(all, CLIP_MAX * 3), i;
-    int os = (f == CF_UNICODETEXT || f == CF_TEXT || f == CF_OEMTEXT) && os_text_probe();
+    int os = ((f == CF_UNICODETEXT || f == CF_TEXT || f == CF_OEMTEXT) && os_text_probe()) || (f == CF_DIB && os_image_probe());
     R[0] = os ? 1 : 0;
     for (i = 0; i < n; i++) if (all[i] == f) R[0] = 1;
     if (clip_trace()) fprintf(stderr, "window-api: IsClipboardFormatAvailable fmt=%u -> %u (os text %d, open %d)\n", f, (unsigned)R[0], os, clip_open);
@@ -264,22 +334,22 @@ void ss_imp_IsClipboardFormatAvailable(void)
 /* Learn CountClipboardFormats: "the number of different data formats currently on the clipboard" (0 for an empty one). */
 void ss_imp_CountClipboardFormats(void)
 {
-    uint32_t all[CLIP_MAX * 3 + 3];
-    R[0] = formats_now(all, CLIP_MAX * 3 + 3);
+    uint32_t all[CLIP_MAX * 3 + 4];
+    R[0] = formats_now(all, CLIP_MAX * 3 + 4);
 }
 
 /* Learn EnumClipboardFormats: "format 0 to start the enumeration; the next format is returned; 0 at the end (GetLastError ERROR_SUCCESS)". The clipboard must
  * be open (the page: "you must open the clipboard before enumerating its formats"; ERROR_CLIPBOARD_NOT_OPEN when not, S-ia1-clip-3). */
 void ss_imp_EnumClipboardFormats(void)
 {
-    uint32_t f = (uint32_t)R[1], all[CLIP_MAX * 3 + 3];
+    uint32_t f = (uint32_t)R[1], all[CLIP_MAX * 3 + 4];
     unsigned n, i;
     if (!clip_open) {
         ss_set_last_error(SS_CLIP_ERR_NOT_OPEN);
         R[0] = 0;
         return;
     }
-    n = formats_now(all, CLIP_MAX * 3 + 3);
+    n = formats_now(all, CLIP_MAX * 3 + 4);
     if (f == 0) {
         ss_set_last_error(SS_W32_ERR_SUCCESS);
         R[0] = n ? all[0] : 0;
@@ -333,6 +403,14 @@ void ss_imp_GetClipboardData(void)
         if (clip_trace()) fprintf(stderr, "window-api: GetClipboardData fmt=%u -> %#llx (from the guest's text)\n", f, (unsigned long long)R[0]);
         return;
     }
+    if (f == CF_DIB) {   /* the operating system's image, when the guest holds none of its own */
+        uint64_t h = os_image_session();
+        if (h) {
+            R[0] = h;
+            if (clip_trace()) fprintf(stderr, "window-api: GetClipboardData fmt=%u -> %#llx (os image)\n", f, (unsigned long long)R[0]);
+            return;
+        }
+    }
     {
         uint32_t all[CLIP_MAX * 3];
         unsigned n = all_formats(all, CLIP_MAX * 3), k;
@@ -361,6 +439,7 @@ void ss_imp_SetClipboardData(void)
         fprintf(stderr, "\n");
     }
     if (f == CF_UNICODETEXT && h) clip_send_text(h);   /* #1389: the page writes the text to the operating system's clipboard */
+    if (f == CF_DIB && h) clip_send_dib(h);            /* the page writes the bitmap to the operating system's clipboard as a PNG */
     for (i = 0; i < clip_n; i++) {
         if (clip_items[i].format == f) {
             clip_items[i].handle = h;

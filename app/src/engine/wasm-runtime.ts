@@ -169,8 +169,14 @@ export interface WasmRuntimeOptions {
   regPut?: (record: Uint8Array) => void;
   fileDlg?: (id: number, request: unknown) => void;
   clipWrite?: (text: string) => void;
+  /** the engine's Copy of a bitmap (CF_DIB), made a PNG by the engine: the PNG's bytes, copied out of the guest's memory */
+  clipWritePng?: (png: Uint8Array) => void;
   clipRead?: (id: number) => void;
   clipProbe?: (id: number) => void;
+  /** the engine's Paste of a bitmap (CF_DIB) asks for the operating system's image as a PNG: answered with answerClipReadPng */
+  clipReadPng?: (id: number) => void;
+  /** the engine asks whether the operating system's clipboard holds an image: answered with answerClipProbe */
+  clipProbePng?: (id: number) => void;
   midiPortCount?: (dir: number) => number;
   midiPort?: (dir: number, index: number) => number;
   midiSend?: (token: number, bytes: Uint8Array) => void;
@@ -272,6 +278,7 @@ export class WasmRuntime {
   private clipCount = 0;
   private readonly clipPending = new Map<number, { finish: (text: string | null) => void }>();
   private readonly clipProbes = new Map<number, { finish: (has: boolean) => void }>();
+  private readonly clipPngPending = new Map<number, { finish: (png: Uint8Array | null) => void }>();
 
   // File dialog async state
   private fileDlgCount = 0;
@@ -589,6 +596,12 @@ export class WasmRuntime {
     if (!Number.isSafeInteger(id) || id <= 0) return;
     const pending = this.clipPending.get(id);
     if (pending && typeof pending.finish === 'function') pending.finish(text);
+  }
+
+  answerClipReadPng(id: number, png: Uint8Array | null): void {
+    if (!Number.isSafeInteger(id) || id <= 0) return;
+    const pending = this.clipPngPending.get(id);
+    if (pending && typeof pending.finish === 'function') pending.finish(png);
   }
 
   answerClipProbe(id: number, has: boolean): void {
@@ -1009,6 +1022,57 @@ export class WasmRuntime {
         this.clipProbes.set(id, { finish: done });
         timer = setTimeout(() => done(false), CLIP_TIMEOUT_MS);
         if (this.opts.clipProbe) this.opts.clipProbe(id);
+        else done(false);
+      });
+    });
+
+    // the operating system's image (a paste of CF_DIB): the page's PNG is copied into the guest's memory, and its count written to *bytes (0: no image)
+    const fleClipHostReadPng = wrapSuspending((bytes: number): Promise<number> => {
+      const id = ++this.clipCount;
+      return new Promise<number>((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const done = (png: Uint8Array | null): void => {
+          if (!this.clipPngPending.has(id)) return;
+          this.clipPngPending.delete(id);
+          if (timer !== null) clearTimeout(timer);
+          if (!png || png.length === 0) {
+            resolve(0);
+            return;
+          }
+          const p = this.callMalloc(png.length);
+          if (!p) {
+            resolve(0);
+            return;
+          }
+          const { u8 } = this.views();
+          u8.set(png, p);
+          const b = bytes >>> 0;
+          u8[b] = png.length & 0xff;
+          u8[b + 1] = (png.length >>> 8) & 0xff;
+          u8[b + 2] = (png.length >>> 16) & 0xff;
+          u8[b + 3] = png.length >>> 24;
+          resolve(p);
+        };
+        this.clipPngPending.set(id, { finish: done });
+        timer = setTimeout(() => done(null), CLIP_TIMEOUT_MS);
+        if (this.opts.clipReadPng) this.opts.clipReadPng(id);
+        else done(null);
+      });
+    });
+
+    const fleClipHostProbePng = wrapSuspending((): Promise<number> => {
+      const id = ++this.clipCount;
+      return new Promise<number>((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const done = (has: boolean): void => {
+          if (!this.clipProbes.has(id)) return;
+          this.clipProbes.delete(id);
+          if (timer !== null) clearTimeout(timer);
+          resolve(has === true ? 1 : 0);
+        };
+        this.clipProbes.set(id, { finish: done });
+        timer = setTimeout(() => done(false), CLIP_TIMEOUT_MS);
+        if (this.opts.clipProbePng) this.opts.clipProbePng(id);
         else done(false);
       });
     });
@@ -1495,8 +1559,15 @@ export class WasmRuntime {
         const b = bytes >>> 0;
         this.opts.clipWrite(this.decUtf16.decode(this.views().u8.slice(u, u + b)));
       },
+      ss_clip_host_write_png: (png: number, bytes: number): void => {
+        if (!this.opts.clipWritePng) return;
+        const p = png >>> 0;
+        this.opts.clipWritePng(this.views().u8.slice(p, p + (bytes >>> 0)));
+      },
       ss_clip_host_read: fleClipHostRead,
       ss_clip_host_probe: fleClipHostProbe,
+      ss_clip_host_read_png: fleClipHostReadPng,
+      ss_clip_host_probe_png: fleClipHostProbePng,
 
       // ---- MIDI (AUD-01): the ports of the page; a handle keeps the token (ss_midi_host_port) of the port it was opened on ----
       ss_midi_host_count: (dir: number): number => (this.opts.midiPortCount?.(dir >>> 0) ?? 0) >>> 0,
