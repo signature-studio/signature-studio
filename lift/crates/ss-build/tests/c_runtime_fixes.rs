@@ -13244,9 +13244,60 @@ static void suite_sendnotifyw(void)
     CHECK(g_posts == 2);
 }
 
+/* CreateWindowExW with the class `cls` as given (the stack and hInstance of create_window, no check of the result): the return value. */
+static uint64_t create_window_any(uint64_t cls)
+{
+    uint64_t sp = ptr(&gstack[256]);
+    uint64_t *a = (uint64_t *)(uintptr_t)sp;
+
+    memset(gstack, 0, sizeof gstack);
+    a[11] = SS_EXE_HANDLE;
+    R[1] = 0;
+    R[2] = cls;
+    R[4] = sp;
+    R[8] = 0;
+    R[9] = SS_WS_POPUP;
+    ss_imp_CreateWindowExW();
+    return R[0];
+}
+
+/* CreateWindowExW with lpClassName an atom (Learn CreateWindowExW: a class atom of RegisterClass or RegisterClassEx; the high-order word is 0): the atom
+ * of a class of this hInstance makes the window, and FindWindowExW finds the windows of that class by the same atom. An atom that no class of this
+ * hInstance has (0xC0FF is above the atoms issued in this run) fails with NULL, without a stop and without the last error; so does the atom of a
+ * class that UnregisterClassW removed. */
+static void suite_createwindow_atom(void)
+{
+    static const uint16_t cls_atom[] = { 'S', 'S', 'A', 'T', 'M', 0 };
+    static const uint16_t cls_gone[] = { 'S', 'S', 'G', 'O', 'N', 'E', 0 };
+    uint64_t atom, gone, w1, w2, out[8];
+    uint32_t n;
+
+    atom = register_class(cls_atom);
+    w1 = create_window(atom, NULL, 0, 0, SS_WS_POPUP);
+    w2 = create_window(atom, NULL, 0, 0, SS_WS_POPUP);
+    n = collect(0, atom, 0, out, 8);
+    CHECK(n == 2 && has(out, n, w1) && has(out, n, w2));
+    CHECK(find_window_ex(0, 0, atom, 0) == w2);
+    CHECK(find_window_ex(0, w2, atom, 0) == w1);
+
+    CHECK(ss_class_count() <= 0xFFu);
+    g_last_error = 0u;
+    CHECK(create_window_any(0xC0FFu) == 0u && g_last_error == 0u);
+
+    gone = register_class(cls_gone);
+    R[1] = gone;
+    R[2] = SS_EXE_HANDLE;
+    ss_imp_UnregisterClassW();
+    CHECK(R[0] == 1u);
+    CHECK(create_window_any(gone) == 0u);
+
+    CHECK(collect(0, atom, 0, out, 8) == 2);
+}
+
 int main(void)
 {
     suite_findexw();
+    suite_createwindow_atom();
     suite_getdlgitem();
     suite_defframeproc();
     suite_sendnotifyw();

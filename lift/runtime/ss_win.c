@@ -1575,8 +1575,8 @@ void ss_imp_ImmSetOpenStatus(void)
  * Decision 0121 (wall 20) adds a third form: a message-only window (hWndParent HWND_MESSAGE, dwExStyle 0, dwStyle 0, the rest as the first form); see the code.
  * Answered: dwExStyle WS_EX_TOOLWINDOW, dwStyle WS_POPUP (the whole DWORD), X = Y = nWidth = nHeight = 0 (the low 32 bits of each
  * stack slot: the guest stores them as DWORDs), hWndParent NULL, hMenu NULL, hInstance the lifted DLL, lpParam NULL, lpWindowName
- * NULL or an empty string, lpClassName a string that ss_class_lookup resolves. A class of the guest's own static names that is not
- * registered yet makes the function fail: NULL, the table untouched. Everything else stops.
+ * NULL or an empty string, lpClassName a string or a class atom that ss_class_lookup resolves. A class of the guest's own static names that is not
+ * registered yet, and an atom that no class of hInstance has, makes the function fail: NULL, the table untouched. Everything else stops.
  *
  * The window enters the table (handle SS_WIN_HANDLE_BASE + 4 * (index + 1), live) before the first message, so the window
  * procedure may use it (SetWindowLongPtrW, DefWindowProcW). WM_NCCREATE (wParam 0, lParam the CREATESTRUCTW), WM_NCCALCSIZE (wParam

@@ -52,10 +52,12 @@ uint64_t ss_class_count(void);
 /* Added by decision 0071 (virtual windows, ss_win.c): the question CreateWindowExW asks of the table. `name` is the guest's
  * lpClassName, `hinst` the hInstance of the window being created, `api` the name used in a stop message. Returns 1 and fills
  * *atom and *wndproc (the lpfnWndProc of the registered WNDCLASSW, as a number) when a class of exactly that name is registered by
- * hinst; returns 0 when the name is one of the guest's own static names (the list of GetClassInfoW) and is not registered yet
- * (CreateWindowExW then fails with NULL). Every other form stops the run by name: hinst other than SS_EXE_HANDLE, an atom or
- * NULL or empty or too long or non-ASCII name, a name that differs from a registered one only in case, any other unregistered
- * name (a predefined class? another module's class?). No state moves, the last error is not touched. */
+ * hinst. An atom (lpClassName with the high-order word 0, Learn CreateWindowExW) is looked up by value among the classes that hinst
+ * registered and resolves the same way; an atom that no such class has, and a name that is one of the guest's own static names
+ * (the list of GetClassInfoW) and is not registered yet, return 0 (CreateWindowExW then fails with NULL). Every other form stops
+ * the run by name: hinst other than SS_EXE_HANDLE, NULL or empty or too long or non-ASCII name, a name that differs from a
+ * registered one only in case, any other unregistered name (a predefined class? another module's class?). No state moves, the
+ * last error is not touched. */
 int ss_class_lookup(const char *api, uint64_t name, uint64_t hinst, uint16_t *atom, uint64_t *wndproc);
 
 /* Decision 0119 (wall 15): WNDCLASSW.hIcon is at offset 32 (the layout above), and the one value of a registered class that ss_win.c's SetClassLongPtrW replaces:
