@@ -477,6 +477,7 @@ try {
   ok('installTree: 節の中の代入が無い $0 の理由は no-assignment', reasonOf('stop-none', [{ dir: '', name: '$0', data: Buffer.from('x') }]), ['no-assignment']);
   ok('installTree: 間の未知の番号 99 で代入が打ち切られれば、理由は番号を含む unknown-opcode:99', reasonOf('stop-unknown', [{ dir: '', name: '$0', assignVar: [0, 'a.bin'], betweenOps: [[99, 0, 0, 0, 0, 0, 0]], data: Buffer.from('x') }]), ['unknown-opcode:99']);
   ok('installTree: 部分代入(開始位置あり)の理由は partial-assignment', reasonOf('stop-partial', [{ dir: '', name: '$0', betweenOps: [[27, 0, 0, 5, 0, 0, 0]], data: Buffer.from('x') }]), ['partial-assignment']);
+  ok('installTree: 代入と抽出の間の番号 10（属性の設定）は登録変数を変えないので、$0 は解決でき unresolved に積まない', reasonOf('stop-setattr', [{ dir: '', name: '$0', assignVar: [0, 'a.bin'], betweenOps: [[10, 0, 3, 0, 0, 0, 0]], data: Buffer.from('x') }]), []);
   ok('installTree: 節の外の未知の番号 2 の飛び先が、代入の後の抽出(命令 2)なら、理由は jump-target:2', reasonOf('stop-jump', [{ dir: '', name: '$0', assignVar: [0, 'a.bin'], data: Buffer.from('x') }], { outsideOps: [() => [2, 2, 0, 0, 0, 0, 0]] }), ['jump-target:2']);
   ok('installTree: 解決できた $0 は unresolved に積まない', reasonOf('stop-ok', [{ dir: '', name: '$0', assignVar: [0, 'a.bin'], data: Buffer.from('x') }]), []);
   const thrownStop = (() => {

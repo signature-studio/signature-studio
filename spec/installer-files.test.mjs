@@ -731,6 +731,14 @@ try {
     const partial = (str) => [27, 0, str('a.bin'), 5, 0, 0, 0];
     ok('(i) stop: SetOutPath の下の文字列の宛先が導けたら、stop は空', stops([setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]), ['']);
     ok('(i) stop: SetOutPath と抽出の間の未知の命令(99)は unknown-opcode:99', stops([setOut('$INSTDIR\\Data\\Func'), unknownOp, extract('x.wav')]), ['unknown-opcode:99']);
+    // 番号 10(EW_SETFILEATTRIBUTES)は [文字列, 属性値] で、飛ばず、$OUTDIR も登録変数も変えない(spec/nsis-source-evidence.tsv の用途 2)
+    ok('(i) stop: SetOutPath と抽出の間の番号 10 は、属性の設定なので stop は空', stops([setOut('$INSTDIR\\Data\\Func'), (str) => [10, str('x.wav'), 32, 0, 0, 0, 0], extract('x.wav')]), ['']);
+    ok('(i) outside: SetOutPath・番号 10・抽出の並びは、宛先を導出して placed-outside-section になる', outside([setOut('$INSTDIR\\Data\\Func'), (str) => [10, str('x.wav'), 32, 0, 0, 0, 0], extract('x.wav')]), [
+      ['placed-outside-section', 'x.wav -> Data\\Func\\x.wav'],
+    ]);
+    // 番号 10 の操作数が抽出の位置(2)と一致しても、非ジャンプのオペランドは飛び先にならない(偽の jump-target を立てない)
+    ok('(i) stop: 番号 10 の文字列の操作数が抽出の位置(2)と一致しても、飛び先にならず stop は空', stops([setOut('$INSTDIR\\Data\\Func'), (str) => [10, 2, 32, 0, 0, 0, 0], extract('x.wav')]), ['']);
+    ok('(i) stop: 番号 10 の属性値の操作数が抽出の位置(2)と一致しても、飛び先にならず stop は空', stops([setOut('$INSTDIR\\Data\\Func'), (str) => [10, str('x.wav'), 2, 0, 0, 0, 0], extract('x.wav')]), ['']);
     ok('(i) stop: SetOutPath と抽出の間の $OUTDIR への代入は outdir-assigned', stops([setOut('$INSTDIR\\Data\\Func'), assign(22, 'z.bin'), extract('x.wav')]), ['outdir-assigned']);
     ok('(i) stop: SetOutPath と抽出の間へ飛ぶ分岐は jump-target:2', stops([(str, at) => [2, at + 2, 0, 0, 0, 0, 0], setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]), ['jump-target:2']);
     ok('(i) stop: SetOutPath の先が $OUTDIR 依存なら outdir-token', stops([setOut('$OUTDIR\\Sub'), extract('x.wav')]), ['outdir-token']);

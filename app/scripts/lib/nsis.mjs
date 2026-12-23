@@ -6,11 +6,14 @@ import { lzmaDecode } from './lzma1.mjs';
 const MAGIC = Buffer.concat([Buffer.from([0xef, 0xbe, 0xad, 0xde]), Buffer.from('NullsoftInst')]);
 
 // このインストーラの既知の命令だけを分類する。標準 NSIS 3.13 では代入は 25 だが、このインストーラでは 27 なので、標準の表は流用しない。
+// 10 は標準と同じ番号と見なす（11 と 20 は標準と一致する。根拠と未確認の点は spec/nsis-source-evidence.tsv の用途 2）。
+export const EW_SETFILEATTRIBUTES = 10;
 export const EW_CREATEDIR = 11;
 export const EW_EXTRACTFILE = 20;
 export const OP_ASSIGNVAR = 27;
 
 export const OPCODE_TABLE = Object.freeze([
+  { number: EW_SETFILEATTRIBUTES, name: 'EW_SETFILEATTRIBUTES', cls: 'a' }, // 属性だけを変える。$OUTDIR も登録変数も変えず、飛ばない。操作数は [文字列, 属性値]。
   { number: EW_CREATEDIR, name: 'EW_CREATEDIR', cls: 'a' }, // $OUTDIR を変え得るが登録変数は書かない。
   { number: EW_EXTRACTFILE, name: 'EW_EXTRACTFILE', cls: 'a' }, // 正常に次の命令へ進む際に登録変数を変えない。
   { number: OP_ASSIGNVAR, name: 'OP_ASSIGNVAR', cls: 'c' },
