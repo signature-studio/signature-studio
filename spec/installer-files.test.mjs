@@ -744,7 +744,10 @@ try {
     ok('(i) stop: 番号 10 の属性値の操作数が抽出の位置(2)と一致しても、飛び先にならず stop は空', stops([setOut('$INSTDIR\\Data\\Func'), (str) => [10, str('x.wav'), 2, 0, 0, 0, 0], extract('x.wav')]), ['']);
     ok('(i) stop: SetOutPath と抽出の間の $OUTDIR への代入は outdir-assigned', stops([setOut('$INSTDIR\\Data\\Func'), assign(22, 'z.bin'), extract('x.wav')]), ['outdir-assigned']);
     ok('(i) stop: SetOutPath と抽出の間へ飛ぶ分岐は jump-target:2', stops([(str, at) => [2, at + 2, 0, 0, 0, 0, 0], setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]), ['jump-target:2']);
-    ok('(i) stop: SetOutPath の先が $OUTDIR 依存なら outdir-token', stops([setOut('$OUTDIR\\Sub'), extract('x.wav')]), ['outdir-token']);
+    ok('(i) stop: 先行の SetOutPath が無い $OUTDIR は no-setoutpath', stops([setOut('$OUTDIR\\Sub'), extract('x.wav')]), ['no-setoutpath']);
+    ok('(i) stop: SetOutPath の先が $_OUTDIR なら outdir-token', stops([setOut('$_OUTDIR\\Sub'), extract('x.wav')]), ['outdir-token']);
+    ok('(i) stop: $OUTDIR の SetOutPath と抽出の間へ飛ぶ分岐は jump-target:2', stops([(str, at) => [2, at + 2, 0, 0, 0, 0, 0], setOut('$OUTDIR\\Sub'), extract('x.wav')]), ['jump-target:2']);
+    ok('(i) stop: $OUTDIR の先の SetOutPath の範囲へ飛ぶ分岐は、再帰の先で jump-target:2', stops([(str, at) => [2, at + 2, 0, 0, 0, 0, 0], setOut('$INSTDIR\\Data'), setOut('$OUTDIR\\Sub'), extract('x.wav')]), ['jump-target:2']);
     ok('(i) stop: SetOutPath の先が $INSTDIR の外なら outside-instdir', stops([setOut('D:\\Elsewhere'), extract('x.wav')]), ['outside-instdir']);
     ok('(i) stop: SetOutPath の段が .. なら unsafe-segment', stops([setOut('$INSTDIR\\..\\Evil'), extract('x.wav')]), ['unsafe-segment']);
     ok('(i) stop: 代入の値が $_OUTDIR を指せば underscore-outdir', stops([setOut('$INSTDIR\\Data\\Func'), assign(0, '$_OUTDIR\\x.dll'), extract('$0')]), ['underscore-outdir']);
@@ -770,6 +773,8 @@ try {
     ok('outsideSectionGuest: SetOutPath が無ければ { guest: null, stop: no-setoutpath }', guestOf([extract('x.wav')], 0), { guest: null, stop: 'no-setoutpath' });
     ok('outsideSectionGuest: 代入の無い登録変数は { guest: null, stop: no-assignment }', guestOf([setOut('$INSTDIR\\Data\\Func'), extract('$0')], 1), { guest: null, stop: 'no-assignment' });
     ok('outsideSectionGuest: 代入の値が $_OUTDIR を指せば { guest: null, stop: underscore-outdir }', guestOf([setOut('$INSTDIR\\Data\\Func'), assign(0, '$_OUTDIR\\x.dll'), extract('$0')], 2), { guest: null, stop: 'underscore-outdir' });
+    ok('outsideSectionGuest: $INSTDIR\\Data の下の $OUTDIR\\Sub は Data\\Sub の下へ導く({ guest, stop: "" })', guestOf([setOut('$INSTDIR\\Data'), setOut('$OUTDIR\\Sub'), extract('x.wav')], 2), { guest: 'Data\\Sub\\x.wav', stop: '' });
+    ok('outsideSectionGuest: 2 段の $OUTDIR の連鎖は Data\\A\\B へ導く({ guest, stop: "" })', guestOf([setOut('$INSTDIR\\Data'), setOut('$OUTDIR\\A'), setOut('$OUTDIR\\B'), extract('x.wav')], 3), { guest: 'Data\\A\\B\\x.wav', stop: '' });
     ok('(g) セクション外: 登録変数の代入(相対名)は、抽出の時点の SetOutPath の下に入る', outside([setOut('$INSTDIR\\Data\\Func'), assign(0, 'y.bin'), extract('$0')]), [
       ['placed-outside-section', '$0 -> Data\\Func\\y.bin'],
     ]);
@@ -778,7 +783,13 @@ try {
     ]);
     ok('(g) 未知の命令(99)が SetOutPath と抽出の間にあれば、導けず残余のまま', outside([setOut('$INSTDIR\\Data\\Func'), unknown, extract('x.wav')]), [['outside-section', 'x.wav']]);
     ok('(g) SetOutPath が無ければ導けない', outside([extract('x.wav')]), [['outside-section', 'x.wav']]);
-    ok('(g) SetOutPath の先が $OUTDIR 依存なら導けない', outside([setOut('$OUTDIR\\Sub'), extract('x.wav')]), [['outside-section', 'x.wav']]);
+    ok('(g) 先行の SetOutPath が無い $OUTDIR 依存は導けない', outside([setOut('$OUTDIR\\Sub'), extract('x.wav')]), [['outside-section', 'x.wav']]);
+    ok('(j) SetOutPath の先が $OUTDIR なら、その直前の SetOutPath の $OUTDIR で導く(連鎖の 1 段)', outside([setOut('$INSTDIR\\Data'), setOut('$OUTDIR\\Sub'), extract('x.wav')]), [
+      ['placed-outside-section', 'x.wav -> Data\\Sub\\x.wav'],
+    ]);
+    ok('(j) SetOutPath の連鎖が 2 段(Data, A, B)なら、$INSTDIR 配下の Data\\A\\B へ導く', outside([setOut('$INSTDIR\\Data'), setOut('$OUTDIR\\A'), setOut('$OUTDIR\\B'), extract('x.wav')]), [
+      ['placed-outside-section', 'x.wav -> Data\\A\\B\\x.wav'],
+    ]);
     ok('(g) SetOutPath の先が $INSTDIR の外なら導けない', outside([setOut('D:\\Elsewhere'), extract('x.wav')]), [['outside-section', 'x.wav']]);
     ok('(g) SetOutPath が .. で $INSTDIR の外へ出れば導けない(パストラバーサル)', outside([setOut('$INSTDIR\\..\\Evil'), extract('x.wav')]), [['outside-section', 'x.wav']]);
     ok('(g) SetOutPath の段が . なら導けない', outside([setOut('$INSTDIR\\.\\Data'), extract('x.wav')]), [['outside-section', 'x.wav']]);
