@@ -84,6 +84,19 @@ static cls *find(const uint16_t *name, uint16_t nlen, uint64_t hinst, int ci)
     return 0;
 }
 
+/* The registered class of hinst whose atom is `atom` (Learn CreateWindowExW: lpClassName may be an atom of RegisterClass or RegisterClassEx). A class
+ * that UnregisterClassW removed is not found. */
+static cls *find_atom(uint16_t atom, uint64_t hinst)
+{
+    uint64_t i;
+
+    for (i = 0; i < tab_n; i++) {
+        if (tab[i].removed || tab[i].hinst != hinst) continue;
+        if (tab[i].atom == atom) return &tab[i];
+    }
+    return 0;
+}
+
 /* The class name as ASCII for a stop message (decision 0123: the message names the class that was asked for). */
 static void name_for_message(const uint16_t *name, uint16_t nlen, char *out, size_t cap)
 {
@@ -308,6 +321,13 @@ int ss_class_lookup(const char *api, uint64_t np, uint64_t hinst, uint16_t *atom
 
     ss_class_check_thread(api);
     if (!ss_class_hinst_known(hinst)) ss_stop(api, "the window's hInstance is not the lifted DLL (0x400000): the class lookup is not answered");
+    if (np != 0 && (np >> 16) == 0) {
+        c = find_atom((uint16_t)np, hinst);
+        if (!c) return 0;
+        *atom = c->atom;
+        memcpy(wndproc, c->wc + 8, 8);
+        return 1;
+    }
     nlen = read_name(api, np, name);
     c = find(name, nlen, hinst, 0);
     if (!c) {
