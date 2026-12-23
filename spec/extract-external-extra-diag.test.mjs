@@ -224,6 +224,38 @@ test('L-133c: pre-download guards reject oversized ContentLength, control-char E
   });
 });
 
+test('Issue #3049: a non-kilohearts group (massive-xl, whose installer holds the 共有コア DLL onnxruntime.dll) is verified fail-closed: a SHA-256 mismatch takes nothing and removes group_dir', () => {
+  withFixture(({ tmpDir, storeDir, outRoot, cpLogPath, writeAwsStub, runExtract }) => {
+    const key = 'installers/Massive XL 2.0.1 Setup PC.exe';
+    const buf = Buffer.from('massive-xl-installer-bytes-with-onnxruntime-core');
+    const sha = sha256Hex(buf);
+    const etag = 'f'.repeat(32);
+    fs.writeFileSync(path.join(storeDir, 'installers', 'Massive XL 2.0.1 Setup PC.exe'), buf);
+    writeAwsStub({
+      storeDir,
+      cpLogPath,
+      heads: {
+        [key]: { ContentLength: buf.length, ETag: `"${etag}"`, Metadata: {} },
+      },
+    });
+
+    const manifestPath = path.join(tmpDir, 'external-extra.tsv');
+    const lockPath = path.join(tmpDir, 'artifacts.lock');
+    fs.writeFileSync(manifestPath, `massive-xl\tmassive-xl\t${key}\t${buf.length}\tMassive XL 2.0.1\n`);
+    fs.writeFileSync(lockPath, `${key}\t${buf.length}\t${sha}\t${etag}\tMassive XL 2.0.1\n`);
+
+    const res = runExtract(manifestPath, lockPath, 'massive-xl');
+    assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual(fs.readFileSync(path.join(outRoot, 'massive-xl', 'Massive XL 2.0.1 Setup PC.exe')), buf);
+
+    fs.writeFileSync(lockPath, `${key}\t${buf.length}\t${'0'.repeat(64)}\t${etag}\tMassive XL 2.0.1\n`);
+    const bad = runExtract(manifestPath, lockPath, 'massive-xl');
+    assert.equal(bad.status, 1, 'must fail closed with exit 1 on SHA-256 mismatch');
+    assert.match(bad.stderr, /lock mismatch/);
+    assert.equal(fs.existsSync(path.join(outRoot, 'massive-xl')), false, 'group_dir must be removed on mismatch');
+  });
+});
+
 test('L-133c: happy path writes verified installers + .meta.txt and script contains zero forbidden bootstrap tokens', () => {
   const src = fs.readFileSync(SCRIPT, 'utf8');
   assert.doesNotMatch(src, /BOOTSTRAP|LOCK_ROW|lock-verified:\s*false/);
