@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // tools/installer-files.mjs INSTALLER OUT.tsv
 // tools/installer-files.mjs --from-dir DIR OUT.tsv
-// FL Studio のインストーラ(NSIS)または展開済みディレクトリ(MANIFEST.tsv)から、全セクションの $INSTDIR 配下ファイルの表を作る（未展開の OP_EXTRACTFILE 残余は collectResidualExtracts / RESIDUALS.tsv で機械出力する。未解決の登録変数の残余は window 列に、代入から当該命令までの生の命令列を、stop 列に宛先の導出が止まった理由を持つ。指示一覧 L-033・L-127）。
+// FL Studio のインストーラ(NSIS)または展開済みディレクトリ(MANIFEST.tsv)から、全セクションの $INSTDIR 配下ファイルの表を作る（未展開の OP_EXTRACTFILE 残余は collectResidualExtracts / RESIDUALS.tsv で機械出力する。未解決の登録変数の残余は window 列に、代入から当該命令までの生の命令列を、stop 列に宛先の導出が止まった理由を持つ。stop が jump-target の残余は source 列に、その飛び先を作った命令と操作数を持つ。指示一覧 L-033・L-127）。
 // 読みは app/scripts/extract-installer.mjs と同じ(lib/nsis.mjs と lib/nsis-script.mjs)。インストーラは読むだけで、app/ は変えない。
 // 表(TAB 区切り): 先頭は # で始まる方針のコメント、次が見出し、残りが行。列は guest(インストール先からの相対パス)・bytes(展開後の大きさ)・sha256(展開後)・kind(dll・exe・other)・imports。
 // L-127 により全行で bytes と sha256 を計算する。imports は dll・exe・pyd の PE が import する DLL の名前(小文字、; 区切り)。
@@ -12,12 +12,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EW_EXTRACTFILE, Installer, OP_ASSIGNVAR, streamFile } from '../app/scripts/lib/nsis.mjs';
-import { Script, assertSameBytesAcrossSections, installTree, outsideSectionGuest, registerAssignment, registerIndex } from '../app/scripts/lib/nsis-script.mjs';
+import { Script, assertSameBytesAcrossSections, installTree, landingSourcesOf, outsideSectionGuest, registerAssignment, registerIndex } from '../app/scripts/lib/nsis-script.mjs';
 
 const ROOT = 'install';
 const NOTE = '# 全セクションの $INSTDIR 配下ファイル(接頭辞を外した相対パス)。L-127 により全行で bytes と sha256 を計算する。imports は dll・exe・pyd が import する DLL の名前(小文字、; 区切り)';
 const HEADER = ['guest', 'bytes', 'sha256', 'kind', 'imports'];
-const RESIDUAL_HEADER = ['entry', 'location', 'reason', 'target', 'offset', 'bytes', 'sha256', 'window', 'stop'];
+const RESIDUAL_HEADER = ['entry', 'location', 'reason', 'target', 'offset', 'bytes', 'sha256', 'window', 'stop', 'source'];
 const OPCODE_HEADER = ['opcode', 'count'];
 // Note: app/scripts/lib/nsis-script.mjs Script.string() decodes both NSIS u===3 variable tokens and literal '$' into text,
 // so NSIS_VAR_RE matches known NSIS register/variable token syntax while allowing literal filenames such as '$100 Bill.wav'.
@@ -131,6 +131,7 @@ function instructionWindow(script, n, floor, regIdx) {
 // The stop is why the destination stopped resolving (see assignmentOf) in a section, and why it is not placed outside every section (see
 // placedGuestOf); '' when it resolved or is placed. A destination outside every section that is not placed keeps reason 'outside-section'.
 // osOnly files outside every section are not placed (placedGuestOf), so they stay 'outside-section' here, with stop 'os-only'.
+// The source is set only when the stop is jump-target:<t> (see jumpSourceOf); '' otherwise.
 export function collectResidualExtracts(script, includedEntryNums, read = null, osOnly = OS_ONLY_SHA256) {
   const secs = script.sections();
   const sectionOf = (n) => secs.find((x) => x.codeSize > 0 && n >= x.code && n < x.code + x.codeSize);
@@ -176,9 +177,17 @@ export function collectResidualExtracts(script, includedEntryNums, read = null, 
       bytes = String(data.length);
       digest = sha256(data);
     }
-    out.push({ entry: n, location, reason, target: sanitizeResidualString(target), offset: String(off), bytes, sha256: digest, window: sanitizeResidualString(windowText), stop });
+    out.push({ entry: n, location, reason, target: sanitizeResidualString(target), offset: String(off), bytes, sha256: digest, window: sanitizeResidualString(windowText), stop, source: jumpSourceOf(script, stop) });
   }
   return out;
+}
+
+// The source of a residual whose stop is jump-target:<t>: the instructions and operands that make t a jump target (landingSourcesOf), as
+// 'n:op:operandIndex=value' joined by ';'. '' for any other stop.
+function jumpSourceOf(script, stop) {
+  const hit = /^jump-target:(\d+)$/.exec(stop);
+  if (hit === null) return '';
+  return landingSourcesOf(script, Number(hit[1])).map((s) => `${s.n}:${s.op}:${s.operandIndex}=${s.value}`).join(';');
 }
 
 // The raw opcode counts across script.words, in the order of the opcode number: [opcode, count][] (no opcode names).
@@ -206,7 +215,7 @@ export function opcodesTsv(script) {
 }
 
 export function residualsTsv(rows) {
-  return [RESIDUAL_HEADER, ...rows.map((r) => [String(r.entry), r.location, r.reason, r.target, r.offset, r.bytes, r.sha256, r.window, r.stop])]
+  return [RESIDUAL_HEADER, ...rows.map((r) => [String(r.entry), r.location, r.reason, r.target, r.offset, r.bytes, r.sha256, r.window, r.stop, r.source])]
     .map((cols) => `${cols.join('\t')}\n`)
     .join('');
 }

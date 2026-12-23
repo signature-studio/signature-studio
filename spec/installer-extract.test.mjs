@@ -306,14 +306,14 @@ try {
   ].sort());
   const residualsLines = fs.readFileSync(path.join(allOut, 'RESIDUALS.tsv'), 'utf8').replace(/\n$/, '').split('\n');
   const tmpSha = sha256(Buffer.from('tmp'));
-  ok('CLI --all: RESIDUALS.tsv に 9 列見出しと未展開 EXTRACTFILE 2 件(bytes/sha256 付き、window と stop は空)を機械出力し生 opcode ヒストグラムを標準出力する', [
+  ok('CLI --all: RESIDUALS.tsv に 10 列見出しと未展開 EXTRACTFILE 2 件(bytes/sha256 付き、window・stop・source は空)を機械出力し生 opcode ヒストグラムを標準出力する', [
     residualsLines[0],
     residualsLines.length,
-    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$PLUGINSDIR\\tmp.dll\t`) && l.endsWith(`\t3\t${tmpSha}\t\t`)),
-    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$0 -> $TEMP\\bootstrap.exe\t`) && l.endsWith(`\t3\t${tmpSha}\t\t`)),
+    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$PLUGINSDIR\\tmp.dll\t`) && l.endsWith(`\t3\t${tmpSha}\t\t\t`)),
+    residualsLines.some((l) => l.includes(`temp-or-pluginsdir\t$0 -> $TEMP\\bootstrap.exe\t`) && l.endsWith(`\t3\t${tmpSha}\t\t\t`)),
     allRun.stdout.includes('opcodes: 11:14,20:14,27:1'),
     fs.readFileSync(path.join(allOut, 'OPCODES.tsv'), 'utf8'),
-  ], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256\twindow\tstop', 3, true, true, true, 'opcode\tcount\n11\t14\n20\t14\n27\t1\n']);
+  ], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256\twindow\tstop\tsource', 3, true, true, true, 'opcode\tcount\n11\t14\n20\t14\n27\t1\n']);
   // 展開した命令は畳む前に数える: Plugins\Fruity\Effects\Dup.dll と DUP.dll は表で 1 件だが、命令は 2 件
   ok('CLI --all: EXTRACTS.tsv は展開した命令数を畳む前に数える(同じ guest の 2 命令も 2 件)', fs.readFileSync(path.join(allOut, 'EXTRACTS.tsv'), 'utf8'), 'written\n12\n');
 
@@ -543,6 +543,31 @@ try {
     stopRun.status,
     stopRows.map((c) => [c[0], c[2], c[8]]),
   ], [0, [['1', 'placed-outside-section', ''], ['3', 'outside-section', 'unknown-opcode:99']]]);
+
+  // 4a'''. 飛び先の出所(source 列): 節の外の未分類の命令 2(エントリ 2・操作数 0)が、SetOutPath の後の抽出 x.wav(エントリ 4)へ飛ぶ。x.wav の stop は jump-target:4、source は 2:2:0=4。導けた y.wav(エントリ 6)の source は空
+  const jumpInst = path.join(T, 'jump-source.exe');
+  fs.writeFileSync(jumpInst, nsisInstaller([{ dir: 'Data', name: 'a.dat', data: Buffer.from('section a') }], {
+    outsideData: [Buffer.from('jumped'), Buffer.from('placed')],
+    outsideOps: [
+      () => [2, 4, 0, 0, 0, 0, 0],
+      (str) => [11, str('$INSTDIR\\Data\\Func'), 1, 0, 0, 0, 0],
+      (str, n, offs) => [20, 1, str('x.wav'), offs[0], 0, 0, 0],
+      (str) => [11, str('$INSTDIR\\Data\\Other'), 1, 0, 0, 0, 0],
+      (str, n, offs) => [20, 1, str('y.wav'), offs[1], 0, 0, 0],
+    ],
+  }));
+  const jumpOut = path.join(T, 'jump-source-out');
+  const jumpRun = spawnSync(process.execPath, [TOOL, jumpInst, jumpOut, '--all'], { encoding: 'utf8' });
+  const jumpRows = fs.readFileSync(path.join(jumpOut, 'RESIDUALS.tsv'), 'utf8').replace(/\n$/, '').split('\n');
+  ok('CLI --all: 飛び先の残余は、見出しの末尾が source で、stop の jump-target:4 の行に飛び先を作った命令・操作数・値(2:2:0=4)を書く。導けた行の source は空', [
+    jumpRun.status,
+    jumpRows[0].split('\t').at(-1),
+    jumpRows.slice(1).map((l) => {
+      const c = l.split('\t');
+      return [c[0], c[2], c[8], c[9]];
+    }),
+  ], [0, 'source', [['4', 'outside-section', 'jump-target:4', '2:2:0=4'], ['6', 'placed-outside-section', '', '']]]);
+  ok('CLI --all: 飛び先で止まった x.wav は書かず、導けた y.wav は書く', [fs.existsSync(path.join(jumpOut, 'Data/Func/x.wav')), fs.readFileSync(path.join(jumpOut, 'Data/Other/y.wav'), 'utf8')], [false, 'placed']);
 
   // 4b. 未解決の登録変数(宛先が名前不明)は、要求された範囲に入るときだけ止める。無関係な未解決では全体を止めない
   const scopeInst = path.join(T, 'scope.exe');

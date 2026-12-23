@@ -346,7 +346,7 @@ try {
       ],
     );
     const rText = m.residualsTsv(residuals);
-    ok('residualsTsv: 9 列見出し(window と stop を含む)で会社名や Program Files を伏せている', [rText.split('\n')[0], /Image-Line|Program Files/.test(rText)], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256\twindow\tstop', false]);
+    ok('residualsTsv: 10 列見出し(window・stop・source を含む)で会社名や Program Files を伏せている', [rText.split('\n')[0], /Image-Line|Program Files/.test(rText)], ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256\twindow\tstop\tsource', false]);
     ok('residualsTsv: 未解決の登録変数の行以外は window 列が空(節の外の残余も、解決した登録変数は空)', residuals.filter((r) => r.reason !== 'unresolved-register').map((r) => r.window), ['', '', '', '', '']);
     ok('residualsTsv: 解決済み $0 -> $TEMP(セクション 0 と 1 の両方)と非 section0 対象を記録する', [
       rText.includes('$0 -> $TEMP\\bootstrap.exe'),
@@ -652,8 +652,8 @@ try {
         fs.writeFileSync(p, data);
       }
       fs.writeFileSync(path.join(d, 'MANIFEST.tsv'), ['guest\tbytes\tsha256', ...manifest.map(([guest, data]) => `${guest}\t${data.length}\t${sha256(data)}`)].join('\n') + '\n');
-      const rows = residuals.map((r) => [r.entry, 'outside-section', r.reason, r.target, '0', '3', sha256(Buffer.from('zzz')), r.window ?? '', r.stop ?? ''].join('\t'));
-      fs.writeFileSync(path.join(d, 'RESIDUALS.tsv'), ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256\twindow\tstop', ...rows].join('\n') + '\n');
+      const rows = residuals.map((r) => [r.entry, 'outside-section', r.reason, r.target, '0', '3', sha256(Buffer.from('zzz')), r.window ?? '', r.stop ?? '', r.source ?? ''].join('\t'));
+      fs.writeFileSync(path.join(d, 'RESIDUALS.tsv'), ['entry\tlocation\treason\ttarget\toffset\tbytes\tsha256\twindow\tstop\tsource', ...rows].join('\n') + '\n');
       fs.writeFileSync(path.join(d, 'OPCODES.tsv'), `opcode\tcount\n20\t${extractCount}\n`);
       fs.writeFileSync(path.join(d, 'EXTRACTS.tsv'), `written\n${written}\n`);
       return d;
@@ -700,7 +700,7 @@ try {
 // 8. セクション外の関数内の宛先(outsideSectionGuest): 直前の SetOutPath と登録変数の代入から導く。導けない物は残余のまま(outside-section)
 {
   const { Installer, streamFile } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis.mjs')).href);
-  const { Script, outsideSectionGuest } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis-script.mjs')).href);
+  const { Script, landingSourcesOf, outsideSectionGuest } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/nsis-script.mjs')).href);
   const O = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-fi-outside-'));
   let seqOut = 0;
   const outsideRows = (outsideOps) => {
@@ -758,6 +758,29 @@ try {
     ok('(i) stop: 導いた宛先に ":" が入れば unsafe-guest(assertSafeGuest。placedGuestOf の段)', stops([setOut('$INSTDIR\\Data\\Func'), extract('x:y.wav')]), ['unsafe-guest']);
     ok('(i) stop: 導いた宛先に未解決の登録変数($R0)が残れば unsafe-guest', stops([setOut('$INSTDIR\\Data\\$R0'), extract('x.wav')]), ['unsafe-guest']);
     ok('(i) stop: 導いた宛先が伏せ字の対象の名前(Image-Line)を含めば masked-name', stops([setOut('$INSTDIR\\Image-Line\\Data'), extract('x.wav')]), ['masked-name']);
+    // 飛び先の出所(source 列): stop が jump-target:<t> の行だけ、飛び先を作った命令・操作数・値を持つ。他の stop の行は空
+    const sources = (ops) => outsideRows(ops).map((r) => [r.stop, r.source]);
+    ok('(i) source: 飛び先 2 の残余は、飛び先を作った未知の命令(番号 2・操作数 0・値 2)を持つ', sources([(str, at) => [2, at + 2, 0, 0, 0, 0, 0], setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]), [['jump-target:2', '0:2:0=2']]);
+    ok('(i) source: 飛び先でない stop(unknown-opcode:99)の残余は、source が空', sources([setOut('$INSTDIR\\Data\\Func'), unknown, extract('x.wav')]), [['unknown-opcode:99', '']]);
+    ok('(i) source: 導けた宛先の行は、source が空', sources([setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]), [['', '']]);
+    // landingSourcesOf: 飛び先 t を作った未分類の命令と操作数を、命令の順に返す。分類済みの命令(11)の操作数は飛び先を作らない
+    const landingFile = path.join(O, `landing-${seqOut++}.exe`);
+    fs.writeFileSync(landingFile, nsisInstaller([], {
+      outsideOps: [() => [2, 2, 0, 0, 0, 0, 0], () => [2, 0, 2, 0, 0, 0, 0], () => [99, 0, 0, 0, 0, 0, 0], () => [11, 2, 1, 0, 0, 0, 0]],
+    }));
+    const landingInst = new Installer(landingFile);
+    let landing;
+    try {
+      const sc = new Script(landingInst);
+      landing = [2, 1, 0].map((t) => landingSourcesOf(sc, t));
+    } finally {
+      landingInst.close();
+    }
+    ok('landingSourcesOf: 飛び先 2 を作るのは未分類の命令 0(操作数 0)と 1(操作数 1)で、命令の順。分類済みの 11 の操作数は含めない', landing[0], [
+      { n: 0, op: 2, operandIndex: 0, value: 2 },
+      { n: 1, op: 2, operandIndex: 1, value: 2 },
+    ]);
+    ok('landingSourcesOf: 飛び先でない 1 と、範囲外の 0 は []', [landing[1], landing[2]], [[], []]);
     // outsideSectionGuest の戻り値 { guest, stop } を直接確かめる。導けない物は guest が null で、stop に止まった理由を持つ
     const guestOf = (outsideOps, n) => {
       const file = path.join(O, `g-${seqOut++}.exe`);
