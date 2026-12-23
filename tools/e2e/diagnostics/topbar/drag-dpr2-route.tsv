@@ -1,0 +1,26 @@
+scenario	display	line
+topbar/drag-splitter-1	4k-dpr2	hit: move btn=0 first=0x7f990148 final=0x7f990148 ht=1 captured=0 ptr=2712,41
+topbar/drag-splitter-1	4k-dpr2	hit: down btn=0 first=0x7f990148 final=0x7f990148 ht=1 captured=0 ptr=2712,41
+topbar/drag-splitter-1	4k-dpr2	hit: move btn=0 first=0x7f990148 final=0x7f990148 ht=1 captured=0 ptr=2778,41
+topbar/drag-splitter-1	4k-dpr2	hit: move btn=0 first=0x7f990148 final=0x7f990148 ht=1 captured=0 ptr=2844,41
+topbar/drag-splitter-1	4k-dpr2	hit: move btn=0 first=0x7f990148 final=0x7f990148 ht=1 captured=0 ptr=2910,41
+topbar/drag-splitter-1	4k-dpr2	hit: move btn=0 first=0x7f990148 final=0x7f990148 ht=1 captured=0 ptr=2976,41
+topbar/drag-splitter-1	4k-dpr2	hit: move btn=0 first=0x7f990148 final=0x7f990148 ht=1 captured=0 ptr=3043,41
+topbar/drag-splitter-1	4k-dpr2	hit: move btn=0 first=0x7f990148 final=0x7f990148 ht=1 captured=0 ptr=3109,41
+topbar/drag-splitter-1	4k-dpr2	hit: move btn=0 first=0x7f990148 final=0x7f990148 ht=1 captured=0 ptr=3175,41
+topbar/drag-splitter-1	4k-dpr2	hit: move btn=0 first=0x7f990148 final=0x7f990148 ht=1 captured=0 ptr=3241,41
+topbar/drag-splitter-1	4k-dpr2	hit: move btn=0 first=0x7f990148 final=0x7f990148 ht=1 captured=0 ptr=3307,41
+topbar/drag-splitter-1	4k-dpr2	hit: move btn=0 first=0x7f990148 final=0x7f990148 ht=1 captured=0 ptr=3373,41
+topbar/drag-splitter-1	4k-dpr2	hit: up btn=0 first=0x7f990148 final=0x7f990148 ht=1 captured=0 ptr=3373,41
+topbar/drag-twpcontrol	4k-dpr2	hit: move btn=0 first=0x7f990158 final=0x7f990158 ht=1 captured=0 ptr=1520,1162
+topbar/drag-twpcontrol	4k-dpr2	hit: down btn=0 first=0x7f990158 final=0x7f990158 ht=1 captured=0 ptr=1520,1162
+topbar/drag-twpcontrol	4k-dpr2	hit: move btn=0 first=0x7f990158 final=0x7f990158 ht=1 captured=1 ptr=1675,1162
+topbar/drag-twpcontrol	4k-dpr2	hit: move btn=0 first=0x7f990158 final=0x7f990158 ht=1 captured=1 ptr=1830,1162
+topbar/drag-twpcontrol	4k-dpr2	hit: move btn=0 first=0x7f990158 final=0x7f990158 ht=1 captured=1 ptr=1984,1162
+topbar/drag-twpcontrol	4k-dpr2	hit: move btn=0 first=0x7f990158 final=0x7f990158 ht=1 captured=1 ptr=2294,1162
+topbar/drag-twpcontrol	4k-dpr2	hit: move btn=0 first=0x7f990158 final=0x7f990158 ht=1 captured=1 ptr=2448,1162
+topbar/drag-twpcontrol	4k-dpr2	hit: move btn=0 first=0x7f990158 final=0x7f990158 ht=1 captured=1 ptr=2603,1162
+topbar/drag-twpcontrol	4k-dpr2	hit: move btn=0 first=0x7f990158 final=0x7f990158 ht=1 captured=1 ptr=2757,1162
+topbar/drag-twpcontrol	4k-dpr2	hit: move btn=0 first=0x7f990158 final=0x7f990158 ht=1 captured=1 ptr=2912,1162
+topbar/drag-twpcontrol	4k-dpr2	hit: move btn=0 first=0x7f990158 final=0x7f990158 ht=1 captured=1 ptr=3067,1162
+topbar/drag-twpcontrol	4k-dpr2	hit: up btn=0 first=0x7f990158 final=0x7f990158 ht=1 captured=1 ptr=3067,1162
