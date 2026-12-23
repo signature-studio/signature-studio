@@ -2251,6 +2251,95 @@ mod tests {
         assert!(!Path::new(&dir.path("host2")).join(missing[0].host_file()).exists());
     }
 
+    /// A PE32+ (Issue #3022) with one code section `.text` at RVA 0x1000 that holds `code`, and a `.reloc` section (data directory 5) of one block with
+    /// two ABSOLUTE entries, at `image_base`: a rebase changes its ImageBase and nothing else.
+    fn synthetic_pe(image_base: u64, code: &[u8]) -> Vec<u8> {
+        fn put(b: &mut [u8], at: usize, bytes: &[u8]) {
+            b[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        let mut b = vec![0u8; 0x800];
+        let (lf, opt, sec) = (0x80usize, 0x80 + 24, 0x80 + 24 + 240);
+        put(&mut b, 0, b"MZ");
+        put(&mut b, 0x3c, &(lf as u32).to_le_bytes());
+        put(&mut b, lf, b"PE\0\0");
+        let f = lf + 4;
+        put(&mut b, f, &0x8664u16.to_le_bytes());
+        put(&mut b, f + 2, &2u16.to_le_bytes());
+        put(&mut b, f + 16, &240u16.to_le_bytes());
+        put(&mut b, f + 18, &0x2022u16.to_le_bytes());
+        put(&mut b, opt, &0x20bu16.to_le_bytes());
+        put(&mut b, opt + 16, &0x1000u32.to_le_bytes());
+        put(&mut b, opt + 24, &image_base.to_le_bytes());
+        put(&mut b, opt + 32, &0x1000u32.to_le_bytes());
+        put(&mut b, opt + 36, &0x200u32.to_le_bytes());
+        put(&mut b, opt + 56, &0x3000u32.to_le_bytes());
+        put(&mut b, opt + 60, &0x400u32.to_le_bytes());
+        put(&mut b, opt + 68, &3u16.to_le_bytes());
+        put(&mut b, opt + 108, &16u32.to_le_bytes());
+        put(&mut b, opt + 112 + 5 * 8, &0x2000u32.to_le_bytes());
+        put(&mut b, opt + 112 + 5 * 8 + 4, &12u32.to_le_bytes());
+        let sections: [(&[u8], u32, u32, u32, u32, u32); 2] = [
+            (b".text", code.len() as u32, 0x1000, 0x200, 0x400, 0x6000_0020),
+            (b".reloc", 12, 0x2000, 0x200, 0x600, 0x4200_0040),
+        ];
+        for (i, (name, vs, rva, rs, rp, ch)) in sections.into_iter().enumerate() {
+            let s = sec + 40 * i;
+            put(&mut b, s, name);
+            put(&mut b, s + 8, &vs.to_le_bytes());
+            put(&mut b, s + 12, &rva.to_le_bytes());
+            put(&mut b, s + 16, &rs.to_le_bytes());
+            put(&mut b, s + 20, &rp.to_le_bytes());
+            put(&mut b, s + 36, &ch.to_le_bytes());
+        }
+        put(&mut b, 0x400, code);
+        put(&mut b, 0x600, &0x1000u32.to_le_bytes());
+        put(&mut b, 0x604, &12u32.to_le_bytes());
+        b
+    }
+
+    /// Issue #3022: an external module whose code is at or above 4 GiB at its own ImageBase is placed at its host file, and its lift reads a copy of
+    /// that file rebased to the image's base (lift_source). ss-wasmgen lifts the copy and stops at the placed file (`code above 4 GiB`). The host file
+    /// keeps the installer's bytes and its SHA-256, which the copy is not checked against.
+    #[test]
+    fn an_external_module_at_or_above_4_gib_is_lifted_from_a_copy_at_its_base() {
+        const BASE: u64 = 0x2956_0000;
+        let ret = [0xc3u8; 4];
+        let raw = synthetic_pe(0x1_8000_0000, &ret);
+        let dir = Scratch::new("external-rebase");
+        fs::create_dir_all(dir.path("modules")).expect("modules");
+        fs::write(dir.path("modules/Synth.vst3"), &raw).expect("the module");
+        let sha = crate::sha256_hex(&dir.path("modules/Synth.vst3")).expect("SHA-256");
+        let dlls = external_row("effects.synth.synth.dll", "Synth.vst3", &sha, raw.len() as u64);
+        place_external_modules(&dlls, &dir.path("modules"), &dir.path("host")).expect("placed");
+        let host = dir.path("host");
+        let src = plugins::lift_source(&host, &dlls[0], BASE).expect("the lift source");
+        assert_eq!(src, "lift/out-rebased/effects.synth.synth.dll");
+        let copy = fs::read(Path::new(&host).join(&src)).expect("the copy");
+        assert_eq!(plugins::pe_image(&copy).expect("the copy"), (BASE, 0x3000));
+        assert!(plugins::code_va_end(&copy).expect("the copy's code") < 1 << 32);
+        let placed = fs::read(Path::new(&host).join(dlls[0].host_file())).expect("the host file");
+        assert_eq!(placed, raw, "the host file keeps the installer's bytes");
+        let raw_err = ss_wasmgen::compile(&placed, &[0x1_8000_1000], &[], &ss_wasmgen::Config::default())
+            .err()
+            .expect("the raw module stops");
+        assert!(raw_err.contains("code above 4 GiB"), "{raw_err}");
+        ss_wasmgen::compile(&copy, &[BASE + 0x1000], &[], &ss_wasmgen::Config::default()).expect("the copy is lifted");
+    }
+
+    /// Issue #3022: an external module whose code is below 4 GiB keeps its host file as its lift source, and no copy is made.
+    #[test]
+    fn an_external_module_below_4_gib_is_lifted_from_its_host_file() {
+        let raw = synthetic_pe(0x40_0000, &[0xc3u8; 4]);
+        let dir = Scratch::new("external-low");
+        let host = dir.path("host");
+        let dlls = external_row("effects.low.low.dll", "Low.vst3", &"0".repeat(64), raw.len() as u64);
+        fs::create_dir_all(Path::new(&host).join("lift/out-plugins")).expect("host");
+        fs::write(Path::new(&host).join(dlls[0].host_file()), &raw).expect("the module");
+        let src = plugins::lift_source(&host, &dlls[0], 0x2956_0000).expect("the lift source");
+        assert_eq!(src, dlls[0].host_file());
+        assert!(!Path::new(&host).join("lift/out-rebased").exists());
+    }
+
     /// Issue #2814: a row whose module is missing, of another SHA-256 or of another size stops the placement, and nothing is placed, not even for
     /// the row whose module is there.
     #[test]

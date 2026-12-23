@@ -17,6 +17,11 @@ pub const OUT_DIR: &str = "lift/out-app/plugins";
 pub const EXTERNAL_MODULES_DIR: &str = "lift/out-app/external-vst3";
 const HOST_DIR: &str = "lift/out-app/host";
 const HOST_EXTRA_DIR: &str = "lift/out-app/host-extra";
+/// The folder (in the host tree) of the copies that ss-wasmgen lifts for an external module whose code is at or above 4 GiB at its own ImageBase
+/// (lift_source, Issue #3022). The host file keeps the installer's bytes, which seed_copies checks; the copy has the name of the host file.
+const LIFT_REBASED_DIR: &str = "lift/out-rebased";
+/// The 4 GiB limit of a lifted module's code (ss-wasmgen: `code above 4 GiB`).
+const FOUR_GIB: u64 = 1 << 32;
 const GUEST_ROOT: &str = "C:\\Program Files\\Image-Line\\FL Studio 21\\";
 /// The folder above the VST3 modules of the external installers (Issue #1838): `C:\Program Files\Common Files\VST3\<file>.vst3`. A row whose guest
 /// path starts with EXTERNAL_PREFIX is such a module; its guest path is the part after this folder.
@@ -1011,9 +1016,9 @@ fn hook_file(d: &Dll) -> Result<Option<String>, String> {
     }
 }
 
-/// The module row of an image (Issue #2243, PIN-27): its lead's name, file and arguments, and the path suffixes of all its DLLs (SUFFIX_SEP between
-/// them), so that each guest path finds the one realmod.
-pub fn module_row_of(image: &[&Dll], base: u64, hook: Option<&str>) -> String {
+/// The module row of an image (Issue #2243, PIN-27): its lead's name, the file that ss-wasmgen lifts (`src`, lift_source), its base and arguments, and
+/// the path suffixes of all its DLLs (SUFFIX_SEP between them), so that each guest path finds the one realmod.
+pub fn module_row_of(src: &str, image: &[&Dll], base: u64, hook: Option<&str>) -> String {
     let d = image[0];
     let mut args = d.args.clone();
     if let Some(h) = hook {
@@ -1026,11 +1031,47 @@ pub fn module_row_of(image: &[&Dll], base: u64, hook: Option<&str>) -> String {
     format!(
         "{}\t{}\t0x{:x}\t{}\t{}",
         d.name(),
-        d.host_file(),
+        src,
         base,
         args.join(" "),
         suffixes.join(SUFFIX_SEP)
     )
+}
+
+/// The end of the code of a PE at its ImageBase (Issue #3022): the highest end of its executable sections, as a VA. ss-wasmgen lifts the code at these VAs
+/// and stops a module whose code ends at or above 4 GiB (`code above 4 GiB`).
+pub fn code_va_end(data: &[u8]) -> Result<u64, String> {
+    let pe = ss_pe::Pe::parse(data).map_err(|e| format!("{e}"))?;
+    let end = pe
+        .sections
+        .iter()
+        .filter(|s| s.characteristics & ss_pe::IMAGE_SCN_CNT_CODE != 0)
+        .map(|s| s.virtual_address as u64 + s.virtual_size as u64)
+        .max()
+        .unwrap_or(0);
+    Ok(pe.optional.image_base + end)
+}
+
+/// The file that ss-wasmgen lifts for the image of `d` at `base` (the source of its modules.tsv row, Issue #3022). It is the host file, unless `d` is an
+/// external module whose code is at or above 4 GiB at its own ImageBase: then it is a copy of the host file rebased to `base` (ss_pe::rebase), under
+/// LIFT_REBASED_DIR with the host file's name. The host file was checked by seed_copies and stays as it is; the copy is not checked against the installer.
+pub fn lift_source(host: &str, d: &Dll, base: u64) -> Result<String, String> {
+    if !d.is_external() {
+        return Ok(d.host_file());
+    }
+    let path = format!("{host}/{}", d.host_file());
+    let data = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    if code_va_end(&data).map_err(|e| format!("{path}: {e}"))? < FOUR_GIB {
+        return Ok(d.host_file());
+    }
+    let (rebased, _) = ss_pe::rebase::rebase(&data, base).map_err(|e| format!("{path}: {e}"))?;
+    let src = format!("{LIFT_REBASED_DIR}/{}", d.name());
+    let dst = format!("{host}/{src}");
+    if let Some(dir) = Path::new(&dst).parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    fs::write(&dst, rebased).map_err(|e| format!("{dst}: {e}"))?;
+    Ok(src)
 }
 
 /// The images of the DLLs (Issue #2243, PIN-27): the DLLs with the same sha256, hook, args and omit are one image, the same bytes lifted the same
@@ -1919,13 +1960,18 @@ pub fn generate(with_base: bool) -> Result<(), String> {
         dlls[i].args.push(path);
     }
     let pairs: Vec<(&Dll, u64)> = leads.iter().map(|&i| &dlls[i]).zip(bases.iter().copied()).collect();
+    let rebased = format!("{HOST_DIR}/{LIFT_REBASED_DIR}");
+    if Path::new(&rebased).exists() {
+        fs::remove_dir_all(&rebased).map_err(|e| format!("{rebased}: {e}"))?;
+    }
     let mut modules = read_text(FIXED_MODULES)?;
     let mut hyb = read_text(FIXED_HYB_ARGS)?;
     let mut plan = String::new();
     for (image, (d, base)) in images.iter().zip(&pairs) {
         let members: Vec<&Dll> = image.iter().map(|&i| &dlls[i]).collect();
         let hook = hook_file(d)?;
-        modules.push_str(&format!("{}\n", module_row_of(&members, *base, hook.as_deref())));
+        let src = lift_source(HOST_DIR, d, *base)?;
+        modules.push_str(&format!("{}\n", module_row_of(&src, &members, *base, hook.as_deref())));
         hyb.push_str(&format!("{}\n", hyb_row(d, *base, hook.as_deref())));
         let hooks = vas_text(&hook_vas(d, *base)?);
         let omit = vas_text(&d.omit.iter().map(|r| base + r).collect::<Vec<u64>>());
@@ -2042,7 +2088,7 @@ mod tests {
         assert_eq!(seeds.len(), 755);
         assert!(seeds.iter().all(|(key, _)| key == &dll.key));
         assert!(seeds.contains(&(dll.key.clone(), 0x2844c0)));
-        let module = module_row_of(&[dll], 0x23b40000, None);
+        let module = module_row_of(&dll.host_file(), &[dll], 0x23b40000, None);
         assert!(module.contains("--pdata --hle-entries lift/harness/hooks/elastique-hle-entries.txt"));
         assert!(module.ends_with("\tshared/elastique_x64.dll"));
         let pack = pack_args(
@@ -2101,7 +2147,7 @@ mod tests {
             d.suffix(),
             "plugins/fruity/effects/fruity balance/fruity balance_x64.dll"
         );
-        assert_eq!(module_row_of(&[&d], 0x6800000, Some("lift/harness/hooks/sigengine-delphi-effect-hook-points.txt")), "effects.fruity-balance.fruity_balance_x64.dll\tlift/out-plugins/effects.fruity-balance.fruity_balance_x64.dll\t0x6800000\t--pdata --hook-points lift/harness/hooks/sigengine-delphi-effect-hook-points.txt --extra-imports lift/harness/seeds/ship6-imports.txt\tplugins/fruity/effects/fruity balance/fruity balance_x64.dll");
+        assert_eq!(module_row_of(&d.host_file(), &[&d], 0x6800000, Some("lift/harness/hooks/sigengine-delphi-effect-hook-points.txt")), "effects.fruity-balance.fruity_balance_x64.dll\tlift/out-plugins/effects.fruity-balance.fruity_balance_x64.dll\t0x6800000\t--pdata --hook-points lift/harness/hooks/sigengine-delphi-effect-hook-points.txt --extra-imports lift/harness/seeds/ship6-imports.txt\tplugins/fruity/effects/fruity balance/fruity balance_x64.dll");
         assert_eq!(
             hyb_row(&d, 0x6800000, None),
             format!(
@@ -2344,7 +2390,7 @@ mod tests {
         let d = &dlls[0];
         assert!(d.is_exe());
         assert_eq!(d.rebased(0x6a00000), "plugin-manager.pluginmanager.6a00000.dll");
-        assert_eq!(module_row_of(&[d], 0x6a00000, None), "plugin-manager.pluginmanager.dll\tlift/out-plugins/plugin-manager.pluginmanager.dll\t0x6a00000\t--pdata --extra-imports lift/harness/seeds/ship6-imports.txt\tsystem/tools/plugin manager/pluginmanager.exe");
+        assert_eq!(module_row_of(&d.host_file(), &[d], 0x6a00000, None), "plugin-manager.pluginmanager.dll\tlift/out-plugins/plugin-manager.pluginmanager.dll\t0x6a00000\t--pdata --extra-imports lift/harness/seeds/ship6-imports.txt\tsystem/tools/plugin manager/pluginmanager.exe");
         assert!(plugin_db_names(&dlls).unwrap().is_empty());
         assert_eq!(seed_table("", &dlls, &[]), "");
         let pack = pack_args(
@@ -2383,7 +2429,7 @@ mod tests {
         let base = 0x6800000;
         let members: Vec<&Dll> = dlls.iter().collect();
         assert_eq!(
-            module_row_of(&members, base, None),
+            module_row_of(&lead.host_file(), &members, base, None),
             "generators.wasp-xt.wasp_xt_x64.dll\tlift/out-plugins/generators.wasp-xt.wasp_xt_x64.dll\t0x6800000\t--pdata --extra-imports lift/harness/seeds/ship6-imports.txt\tplugins/fruity/generators/wasp xt/wasp xt_x64.dll|plugins/fruity/generators/wasp/wasp_x64.dll"
         );
         let pack = pack_args(
@@ -3798,7 +3844,7 @@ mod tests {
             "lift/plugins/lame/rva-tables.txt",
         ];
         assert_eq!(d.args, want);
-        let row = module_row_of(&[&d], 0x6800000, None);
+        let row = module_row_of(&d.host_file(), &[&d], 0x6800000, None);
         assert!(
             row.contains("\t--pdata --reloc-seeds --rva-tables lift/plugins/lame/rva-tables.txt --extra-imports "),
             "{row}"

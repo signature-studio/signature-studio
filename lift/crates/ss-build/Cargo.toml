@@ -10,5 +10,8 @@ publish.workspace = true
 name = "ss-build"
 path = "src/main.rs"
 
+[dependencies]
+ss-pe = { path = "../ss-pe" }
+
 [dev-dependencies]
 ss-wasmgen = { path = "../ss-wasmgen" }
