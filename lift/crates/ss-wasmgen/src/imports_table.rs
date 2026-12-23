@@ -3969,7 +3969,13 @@ fn call_handlers() -> &'static [&'static str] {
 /// Like `lookup`, for a `call` that reaches the IAT slot: the runtime function (the same row, so the
 /// same `ss_imp_*` as the `jmp [IAT]` thunk) and the handler name `call_imp:<API>`.
 pub fn lookup_call(import: &str) -> Option<(&'static str, &'static str)> {
-    let (dll, name) = import.rsplit_once('!')?;
-    let k = rows().position(|(d, n, _, _)| d.eq_ignore_ascii_case(dll) && n == name)?;
+    let k = row_index(import)?;
     Some((rows().nth(k)?.2, call_handlers()[k]))
+}
+
+/// The position of the row that answers `import` (`dll!name`) in `rows()`, which is also its entry in `ss_resp_table`
+/// (`dispatch_and_resp_tables`). The DLL name is compared without case, as Windows does.
+pub fn row_index(import: &str) -> Option<usize> {
+    let (dll, name) = import.rsplit_once('!')?;
+    rows().position(|(d, n, _, _)| d.eq_ignore_ascii_case(dll) && n == name)
 }

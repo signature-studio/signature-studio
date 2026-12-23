@@ -1850,7 +1850,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
             "c",
             "ss_trap_stop",
             FuncType {
-                params: vec![Ty::I64, Ty::I32],
+                params: vec![Ty::I64, Ty::I32, Ty::I32],
                 results: vec![],
             },
         )
