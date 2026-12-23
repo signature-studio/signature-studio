@@ -18446,7 +18446,7 @@ fn crt_heap_convert_locale_time_and_utility_answer_like_the_c_library() {
     );
 }
 
-/// Issue #2915: the vcruntime140 entries that stop by name (the C++ exception objects, RTTI, setjmp and longjmp are not modelled). The run ends with the
+/// Issue #2915: the vcruntime140 entries that stop by name (the C++ exception objects, setjmp and longjmp are not modelled). The run ends with the
 /// name of the entry in the message, so a guest that reaches one of them is named in the log and nothing goes on past it.
 const C_VCRUNTIME_STOP_HARNESS: &str = r#"
 #include <stdint.h>
@@ -18897,7 +18897,6 @@ int main(void)
     expect_stop("_invoke_watson", ss_imp__invoke_watson, 0);
     expect_stop("_seh_filter_dll", ss_imp__seh_filter_dll, 0);
     expect_stop("__C_specific_handler", ss_imp___C_specific_handler, 0);
-    expect_stop("__RTDynamicCast", ss_imp___RTDynamicCast, 0);
     expect_stop("__current_exception", ss_imp___current_exception, 0);
     expect_stop("__current_exception_context", ss_imp___current_exception_context, 0);
     expect_stop("_setjmp", ss_imp___intrinsic_setjmp, 0);
@@ -18929,6 +18928,172 @@ fn crt_vital_entries_that_end_the_run_or_are_not_modelled_stop_by_name() {
         "crt_vital_stop_entries",
         C_CRT_VITAL_STOP_HARNESS,
         &["ss_crt_vital.c", "ss_wall_net.c", "ss_ucrt_stdio.c"],
+        "-O0",
+        &[
+            "-Wno-unused-parameter",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+        ],
+        &["-lm", "-Wl,--unresolved-symbols=ignore-all"],
+        &[],
+    );
+}
+
+/// Issue #3034: __RTDynamicCast reads the x64 RTTI of a synthetic complete object. The image is one byte array; its base is the COL's pSelf (the RVA of the
+/// COL), so the RVAs of the COL, the Class Hierarchy Descriptor and the Base Class Descriptors are offsets from img. Class D has the base B at mdisp 0x10 and
+/// a virtual base VB (vbptr at 8, the vbtable entry at 4 holds 0x38, so VB is at 0x40). Class E has B twice, which is ambiguous.
+const C_CRT_VITAL_RTTI_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_imports.h"
+#include "ss_crt_vital.h"
+#include "ss_xmm.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define TD_D  0x180u
+#define TD_B  0x1A0u
+#define TD_VB 0x1C0u
+#define TD_X  0x1E0u
+#define TD_E  0x4C0u
+
+uint64_t R[16];
+ss_xmm X[16];
+
+static jmp_buf stop_jmp;
+static char stop_api[64];
+static uint8_t img[0x800] __attribute__((aligned(16)));
+
+void ss_set_last_error(uint32_t code) { (void)code; }
+void ss_ucrt_set_errno(int e) { (void)e; }
+
+void ss_stop(const char *api, const char *why)
+{
+    (void)why;
+    snprintf(stop_api, sizeof stop_api, "%s", api ? api : "");
+    longjmp(stop_jmp, 1);
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va; (void)rcx; (void)rdx; (void)r8; (void)r9;
+    return 0;
+}
+
+struct base_desc { uint32_t td; int32_t mdisp, pdisp, vdisp; };
+
+static uint64_t va(uint32_t off)
+{
+    return (uint64_t)(uintptr_t)(img + off);
+}
+
+static void put(uint32_t off, uint64_t v, unsigned n)
+{
+    memcpy(img + off, &v, n);
+}
+
+/* The COL at col (its pTypeDescriptor is b[0], the class itself), the Class Hierarchy Descriptor at chd and its base array at bca; the Base Class
+ * Descriptor of base i follows the array. */
+static void put_class(uint32_t col, uint32_t chd, uint32_t bca, uint32_t n, const struct base_desc *b)
+{
+    uint32_t i;
+
+    put(col, 1, 4);
+    put(col + 4, 0, 4);
+    put(col + 8, 0, 4);
+    put(col + 12, b[0].td, 4);
+    put(col + 16, chd, 4);
+    put(col + 20, col, 4);
+    put(chd, 0, 4);
+    put(chd + 4, 0, 4);
+    put(chd + 8, n, 4);
+    put(chd + 12, bca, 4);
+    for (i = 0; i < n; i++) {
+        uint32_t bcd = bca + 4u * n + 28u * i;
+
+        put(bca + 4u * i, bcd, 4);
+        put(bcd, b[i].td, 4);
+        put(bcd + 4, 1, 4);
+        put(bcd + 8, (uint32_t)b[i].mdisp, 4);
+        put(bcd + 12, (uint32_t)b[i].pdisp, 4);
+        put(bcd + 16, (uint32_t)b[i].vdisp, 4);
+        put(bcd + 20, 0, 4);
+        put(bcd + 24, chd, 4);
+    }
+}
+
+static uint64_t cast(uint64_t obj, int32_t vfdelta, uint64_t target, uint32_t is_reference)
+{
+    uint64_t stack[8] = { 0 };
+
+    stack[5] = is_reference;
+    R[1] = obj;
+    R[2] = (uint64_t)(int64_t)vfdelta;
+    R[8] = 0;
+    R[9] = target;
+    R[4] = (uint64_t)(uintptr_t)stack;
+    ss_imp___RTDynamicCast();
+    return R[0];
+}
+
+static void expect_stop_cast(uint64_t obj, uint64_t target, uint32_t is_reference)
+{
+    stop_api[0] = 0;
+    if (setjmp(stop_jmp) == 0) {
+        cast(obj, 0, target, is_reference);
+        fprintf(stderr, "FAIL __RTDynamicCast returned\n");
+        exit(1);
+    }
+    CHECK(strcmp(stop_api, "__RTDynamicCast") == 0);
+}
+
+int main(void)
+{
+    static const struct base_desc d_bases[3] = { { TD_D, 0, -1, 0 }, { TD_B, 0x10, -1, 0 }, { TD_VB, 0, 8, 4 } };
+    static const struct base_desc e_bases[3] = { { TD_E, 0, -1, 0 }, { TD_B, 0x10, -1, 0 }, { TD_B, 0x30, -1, 0 } };
+    uint64_t d = va(0x300), e = va(0x500);
+
+    put_class(0x100, 0x200, 0x220, 3, d_bases);
+    put_class(0x400, 0x440, 0x460, 3, e_bases);
+    put(0x2A0, va(0x100), 8);
+    put(0x300, va(0x2A8), 8);
+    put(0x308, va(0x3C0), 8);
+    put(0x3C4, 0x38, 4);
+    put(0x4E0, va(0x400), 8);
+    put(0x500, va(0x4E8), 8);
+
+    CHECK(cast(d, 0, va(TD_D), 0) == d);
+    CHECK(cast(d, 0, va(TD_B), 0) == va(0x310));
+    CHECK(cast(d, 0, va(TD_VB), 0) == va(0x340));
+    CHECK(cast(d, 0, va(TD_X), 0) == 0);
+    CHECK(cast(0, 0, va(TD_B), 0) == 0);
+    CHECK(cast(va(0x310), -0x10, va(TD_B), 0) == va(0x310));
+    CHECK(cast(e, 0, va(TD_E), 0) == e);
+    CHECK(cast(e, 0, va(TD_B), 0) == 0);
+
+    expect_stop_cast(d, va(TD_X), 1);
+    put(0x100, 0, 4);
+    expect_stop_cast(d, va(TD_B), 0);
+    return 0;
+}
+"#;
+
+#[test]
+fn crt_vital_dynamic_cast_answers_from_the_x64_class_hierarchy() {
+    run_linked_c_harness_full(
+        "crt_vital_rtti_dynamic_cast",
+        C_CRT_VITAL_RTTI_HARNESS,
+        &["ss_crt_vital.c"],
         "-O0",
         &[
             "-Wno-unused-parameter",
