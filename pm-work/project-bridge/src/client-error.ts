@@ -755,6 +755,7 @@ export const handleClientErrorReport = async (
             }),
           },
         );
+        let closedDuplicate: number | undefined;
         try {
           await ghRest(
             token,
@@ -769,6 +770,7 @@ export const handleClientErrorReport = async (
             `/repos/${BRIDGE_CONFIG.repoFull}/issues/${created.number}`,
             { state: "closed", state_reason: "not_planned" },
           );
+          closedDuplicate = created.number;
         } catch {
           /* winner count is already persisted; duplicate close is best-effort */
         }
@@ -778,12 +780,37 @@ export const handleClientErrorReport = async (
           fingerprint: fp,
           issueNumber: lowerWinner.number,
           count: nextWinnerCount,
-          closedDuplicate: created.number,
+          ...(closedDuplicate !== undefined ? { closedDuplicate } : {}),
         };
       }
 
-      const closedHigherDuplicates: number[] = [];
+      // Higher-numbered open duplicates: PATCH surviving created.number FIRST (outside best-effort
+      // so transient PATCH errors return retryable: true BEFORE any duplicate is closed, preventing
+      // permanent occurrence loss on retry), then best-effort close the duplicates!
       let mergedHigherCount = 0;
+      for (const liveCand of higherLiveCandidates) {
+        const dupStats = parseStatsFromIssueBody(
+          liveCand.body ?? "",
+          liveCand.created_at ?? nowIso,
+        );
+        mergedHigherCount += Math.max(dupStats.count, 1);
+      }
+      if (higherLiveCandidates.length > 0) {
+        await ghRest(token, "PATCH", `/repos/${BRIDGE_CONFIG.repoFull}/issues/${created.number}`, {
+          body: updateClientErrorStatsBlock(
+            buildIssueBody(payload, fp!, nowIso, priorIssue, priorTargetIssue),
+            {
+              fingerprint: fp!,
+              count: 1 + mergedHigherCount,
+              firstSeen: nowIso,
+              lastSeen: nowIso,
+              latestBuild: ver,
+              seenBuilds: ver ? [ver] : [],
+            },
+          ),
+        });
+      }
+      const closedHigherDuplicates: number[] = [];
       for (const liveCand of higherLiveCandidates) {
         if (typeof liveCand.number !== "number") continue;
         try {
@@ -803,30 +830,10 @@ export const handleClientErrorReport = async (
               state_reason: "not_planned",
             },
           );
-          const dupStats = parseStatsFromIssueBody(
-            liveCand.body ?? "",
-            liveCand.created_at ?? nowIso,
-          );
-          mergedHigherCount += Math.max(dupStats.count, 1);
           closedHigherDuplicates.push(liveCand.number);
         } catch {
-          /* best-effort duplicate close */
+          /* surviving count is already persisted; duplicate close is best-effort */
         }
-      }
-      if (closedHigherDuplicates.length > 0) {
-        await ghRest(token, "PATCH", `/repos/${BRIDGE_CONFIG.repoFull}/issues/${created.number}`, {
-          body: updateClientErrorStatsBlock(
-            buildIssueBody(payload, fp!, nowIso, priorIssue, priorTargetIssue),
-            {
-              fingerprint: fp!,
-              count: 1 + mergedHigherCount,
-              firstSeen: nowIso,
-              lastSeen: nowIso,
-              latestBuild: ver,
-              seenBuilds: ver ? [ver] : [],
-            },
-          ),
-        });
       }
 
       await dispatchWorkflow(token, resolveDispatchMode(env.DISPATCH_MODE), {

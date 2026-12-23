@@ -733,6 +733,94 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
       },
     );
 
+    // (a4) Higher-duplicate merge: PATCH surviving #701 BEFORE closing higher #709!
+    // If PATCH #701 fails (503), #709 MUST stay open (never closed with lost Occurrences);
+    // once PATCH succeeds, #701 persists merged Occurrences (1 + 3 = 4) and #709 is closed!
+    let failSurvivorPatch = true;
+    const higherOps = [];
+    const liveHigher709 = {
+      number: 709,
+      state: 'open',
+      body: `${marker}\n${updateClientErrorStatsBlock('dup', {
+        fingerprint: fp,
+        count: 3,
+        firstSeen: new Date(T0 - 5000).toISOString(),
+        lastSeen: new Date(T0 - 2000).toISOString(),
+        latestBuild: '2026.12.17-1',
+        seenBuilds: ['2026.12.17-1'],
+      })}`,
+      created_at: new Date(T0 - 5000).toISOString(),
+      user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+    };
+    const runHigherDupScenario = async () => {
+      let sCalls = 0;
+      return withMockFetch(
+        async (url, init) => {
+          const u = String(url);
+          const method = init?.method ?? 'GET';
+          if (u.includes('/access_tokens')) {
+            return Response.json({ token: 'ghs_hi', expires_at: new Date(T0 + 3600_000).toISOString() });
+          }
+          if (u.includes('/search/issues')) {
+            if (u.includes('created%3A%3E%3D')) return Response.json({ total_count: 0, items: [] });
+            sCalls++;
+            if (sCalls === 1) return Response.json({ total_count: 0, items: [] });
+            return Response.json({
+              total_count: 2,
+              items: [
+                {
+                  number: 701,
+                  state: 'open',
+                  body: `${marker}\nsurvivor`,
+                  user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+                },
+                liveHigher709,
+              ],
+            });
+          }
+          if (method === 'POST' && u.endsWith('/issues')) return Response.json({ number: 701 });
+          if (method === 'GET' && u.endsWith('/issues/709')) return Response.json(liveHigher709);
+          if (method === 'PATCH' && u.endsWith('/issues/701')) {
+            const parsed = JSON.parse(String(init.body));
+            higherOps.push({ op: 'patch-survivor', body: parsed.body });
+            if (failSurvivorPatch) return new Response('transient 503', { status: 503 });
+            return Response.json({ number: 701 });
+          }
+          if (method === 'PATCH' && u.endsWith('/issues/709')) {
+            higherOps.push({ op: 'close-higher-709', body: JSON.parse(String(init.body)) });
+            return Response.json({ number: 709, state: 'closed' });
+          }
+          if (method === 'POST' && u.includes('/comments')) {
+            higherOps.push({ op: 'comment', u });
+            return Response.json({ id: 1 });
+          }
+          return Response.json({});
+        },
+        () => handleClientErrorReport(basePayload({ message: 'race-crash-unique' }), env, { nowMs: T0 }),
+      );
+    };
+    const hiFail = await runHigherDupScenario();
+    assert.equal(hiFail.ok, false);
+    assert.equal(hiFail.retryable, true);
+    assert.equal(
+      higherOps.some((x) => x.op === 'close-higher-709'),
+      false,
+      'higher duplicate #709 MUST NOT be closed when survivor PATCH fails',
+    );
+    higherOps.length = 0;
+    failSurvivorPatch = false;
+    const hiOk = await runHigherDupScenario();
+    assert.equal(hiOk.ok, true);
+    assert.equal(hiOk.issueNumber, 701);
+    assert.equal(hiOk.count, 4, 'surviving #701 must persist 1 + 3 = 4 merged Occurrences');
+    assert.deepEqual(hiOk.closedDuplicates, [709]);
+    assert.equal(higherOps[0].op, 'patch-survivor', 'survivor PATCH must precede closing higher duplicate');
+    assert.equal(higherOps[0].body.includes('| Occurrences | 4 |'), true);
+    assert.equal(
+      higherOps.some((x) => x.op === 'close-higher-709'),
+      true,
+    );
+
     // (b) & (c) Closed issue with >100 comments (verdict will_fix_at_other_issues on page 2 targeting open #850)
     // -> posts merged-target occurrence note on #850 and throttles repeats within 60m.
     const target850Comments = [];

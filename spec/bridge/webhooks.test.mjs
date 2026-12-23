@@ -123,6 +123,19 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
     for (const ok of ['success', 'neutral']) {
       assert.equal(mkSuite(ok).mode, 'recheck', `expected recheck for ${ok}`);
     }
+    // Agent PR check_suite always enables inspectRestChecks so CodeQL annotations are inspected via REST
+    const agentSuite = normalizeWebhook('check_suite', {
+      action: 'completed',
+      repository: REPO,
+      check_suite: {
+        head_sha: SHA40,
+        conclusion: 'success',
+        head_branch: 'agent/issue-77',
+        pull_requests: [{ number: 91, head: { ref: 'agent/issue-77' } }],
+      },
+    });
+    assert.equal(agentSuite.trigger, 'check_suite');
+    assert.equal(agentSuite.inspectRestChecks, true);
 
     // Trust-boundary negatives: untrusted drain/codeql/restack, closed typed, non-main Dependabot, stacked agent PRs, oc-pm review gate
     assert.equal(
@@ -1015,9 +1028,56 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
     assert.equal(unblockFormerHalted.desiredStatus, 'In progress');
     assert.equal(
       unblockFormerHalted.effects.some(
-        (e) => e.kind === 'dispatch-worker' && e.attempt === 11 && e.reason === 'unblocked',
+        (e) =>
+          e.kind === 'dispatch-worker' && e.attempt === 11 && e.modelTier === 'primary' && e.reason === 'unblocked',
       ),
       true,
+      '#1453: unblockFormerHalted must dispatch attempt 11 on primary tier',
+    );
+    // #1453 / L-113 slow_used carryover: 4 consecutive identical failures post-unblock MUST halt
+    // immediately with identical_failure and NEVER re-escalate to slow!
+    const postUnblock4Fail = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In progress',
+        comments: [
+          ...formerHaltedComments,
+          ...[11, 12, 13, 14].flatMap((a) => [
+            {
+              authorLogin: BOT_LOGINS.bridge,
+              body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 77, attempt: a, model_tier: 'primary', reason: a === 11 ? 'unblocked' : 'retry', idempotency_key: `worker:77:${a}` })} -->`,
+              createdAtMs: T0 + (a - 11) * 60_000,
+            },
+            mkWorkerRep(
+              {
+                event: 'worker.failed',
+                issue: 77,
+                attempt: a,
+                stage: 'judge',
+                signature: 'post-unblock-repeat',
+                idempotency_key: `worker:77:${a}`,
+              },
+              T0 + (a - 11) * 60_000 + 5_000,
+            ),
+          ]),
+        ],
+        openPr: null,
+      },
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 + 300_000 },
+    );
+    assert.equal(postUnblock4Fail.haltedReason, 'identical_failure');
+    assert.equal(
+      postUnblock4Fail.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
+      false,
+      'L-113: must NEVER re-escalate to slow after slow_used',
     );
     const unblockNeedsOwner = reconcileIssue(
       {
@@ -1125,6 +1185,246 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       );
     } finally {
       globalThis.fetch = prevFetch;
+    }
+  });
+
+  it('verifies L-119 kill-switch resume (deferred drain replay, 0 KV writes), transient dependent-lookup cron recovery, and stateless client-error-drain safety (ADR-017 2-attempt cap / label-failure 503)', async () => {
+    // ADR-017 replaces DO's 5-attempt dead-letter table & resumePending flags with stateless GitHub
+    // comment inspection: maxClientErrorRedrives = 2 + 60s cooldown + needs-owner + cron Step 1/5 recovery.
+    const ksKv = createMemoryKv({ agent_kill_switch: 'on' });
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh-safe',
+      KILL_SWITCH_KV: ksKv,
+    };
+    const T0 = Date.now();
+    let failDepLookup = true;
+    let failLabelAdd = false;
+    const drainComments = [];
+    const postedWorkerComments = [];
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_safe', expires_at: new Date(T0 + 3600_000).toISOString() });
+      }
+      if (u.includes('/graphql')) {
+        const q = String(body?.query ?? '');
+        if (q.includes('blocking(first: 50')) {
+          if (failDepLookup) return Response.json({ errors: [{ message: 'transient GraphQL outage' }] });
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  blocking: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        number: 920,
+                        state: 'OPEN',
+                        issueType: { name: 'Task' },
+                        author: { __typename: 'User', login: 'pycabbage' },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
+        if (q.includes('updateProjectV2ItemFieldValue')) {
+          return Response.json({
+            data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: body.variables.item } } },
+          });
+        }
+        if (q.includes('issue(number: $num)')) {
+          const num = body.variables.num;
+          const isClosed = num === 910;
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  id: `I_${num}`,
+                  number: num,
+                  state: isClosed ? 'CLOSED' : 'OPEN',
+                  stateReason: isClosed ? 'COMPLETED' : null,
+                  body: 'Task',
+                  author: { __typename: 'User', login: 'pycabbage' },
+                  issueType: { name: 'Task' },
+                  labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  projectItems: {
+                    nodes: [
+                      {
+                        id: `PVTI_${num}`,
+                        project: { id: BRIDGE_CONFIG.projectId },
+                        fieldValueByName: { name: isClosed ? 'In review' : 'Backlog' },
+                      },
+                    ],
+                  },
+                  comments: { totalCount: 0, nodes: [] },
+                },
+                pullRequests: { nodes: [] },
+              },
+            },
+          });
+        }
+        return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
+      }
+      if (method === 'GET' && u.includes('/search/issues')) return Response.json({ total_count: 0, items: [] });
+      if (method === 'GET' && u.endsWith('/issues/811')) {
+        return Response.json({
+          number: 811,
+          state: 'open',
+          user: { login: BOT_LOGINS.bridge },
+          body: `${BRIDGE_CONFIG.clientErrorTriageMarker}\nErr`,
+          labels: [],
+        });
+      }
+      if (method === 'GET' && u.includes('/issues/811/comments')) return Response.json(drainComments);
+      if (method === 'POST' && u.endsWith('/issues/811/labels')) {
+        if (failLabelAdd) return new Response('label api outage', { status: 500 });
+        return Response.json([{ name: BRIDGE_CONFIG.needsOwnerLabel }]);
+      }
+      if (method === 'POST' && u.endsWith('/issues/811/comments')) {
+        drainComments.push({
+          id: drainComments.length + 1,
+          user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+          body: body.body,
+          created_at: new Date(T0 + 120_000).toISOString(),
+        });
+        return Response.json({ id: drainComments.length });
+      }
+      if (method === 'POST' && u.includes('/comments')) {
+        postedWorkerComments.push({ u, body: body.body });
+        return Response.json({ id: 1 });
+      }
+      return Response.json({});
+    };
+
+    try {
+      // 1. L-119: client-error-drain while kill-switch ON defers to cron; flipping OFF replays it ONCE with 0 KV writes!
+      const drainPayload = JSON.stringify({
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+        issue: { number: 811, state: 'open' },
+        comment: { body: '<!-- harness-v3:client-error-drain -->' },
+      });
+      const deferRes = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: { 'x-hub-signature-256': sign('wh-safe', drainPayload), 'x-github-event': 'issue_comment' },
+          body: drainPayload,
+        }),
+        env,
+      );
+      assert.equal((await deferRes.json()).deferred, 'cron-on-resume');
+      assert.equal(drainComments.length, 0);
+
+      // 2. Dependent lookup fails on issue.closed -> defers Done (dependentUnblockDeferred: true)
+      ksKv.store.set('agent_kill_switch', 'off');
+      const closePayload = JSON.stringify({
+        action: 'closed',
+        repository: REPO,
+        issue: { number: 910, state: 'closed', state_reason: 'completed' },
+      });
+      const failCloseRes = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: { 'x-hub-signature-256': sign('wh-safe', closePayload), 'x-github-event': 'issues' },
+          body: closePayload,
+        }),
+        env,
+      );
+      assert.equal((await failCloseRes.json()).dependentUnblockDeferred, true);
+
+      // 3. Subsequent cron tick recovers BOTH: replays deferred drain #811 ONCE AND unblocks #920 -> In progress + worker!
+      failDepLookup = false;
+      const tick = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+        nowMs: T0 + 120_000,
+        fetchSnapshot: async (_t, b) => {
+          b.used += 2;
+          return {
+            openIssuesTruncated: false,
+            openPrsTruncated: false,
+            closedIssuesTruncated: false,
+            closedNeedsDone: [{ issueNumber: 910, nodeId: 'I_910', projectItemId: 'PVTI_910' }],
+            orphanAgentPrs: [],
+            openIssues: [
+              {
+                issueNumber: 811,
+                nodeId: 'I_811',
+                state: 'OPEN',
+                stateReason: null,
+                isTask: false,
+                authorTrusted: false,
+                hasNeedsOwnerLabel: false,
+                openBlockedBy: [],
+                projectItemId: null,
+                projectStatus: null,
+                isClientErrorTriage: true,
+                comments: [
+                  { authorLogin: BOT_LOGINS.worker, body: '<!-- harness-v3:client-error-drain -->', createdAtMs: T0 },
+                ],
+                commentsTruncated: false,
+                openPr: null,
+              },
+            ],
+            dependabotPrs: [],
+          };
+        },
+      });
+      assert.deepEqual(tick.reconciled.clientErrorRedrives, [811]);
+      assert.deepEqual(tick.reconciled.workersDispatched, [920]);
+      assert.deepEqual(tick.reconciled.doneSynced, [910]);
+      assert.equal(drainComments.length, 1);
+      assert.equal(ksKv.writes.length, 0);
+
+      // 4. Exhaustion cap (2 redrives) + label-add failure returns 503 retryable so cron retries cleanly!
+      drainComments.push({
+        id: 2,
+        user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+        body: `${BRIDGE_CONFIG.dispatchMarkerPrefix}{"target":"pm","issue":811,"mode":"client-error","idempotency_key":"pm:client-error:811:redrive:2"} -->`,
+        created_at: new Date(T0 - 120_000).toISOString(),
+      });
+      drainComments[0].created_at = new Date(T0 - 240_000).toISOString();
+      failLabelAdd = true;
+      const labelFailResp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: { 'x-hub-signature-256': sign('wh-safe', drainPayload), 'x-github-event': 'issue_comment' },
+          body: drainPayload,
+        }),
+        env,
+      );
+      assert.equal(labelFailResp.status, 503);
+      assert.equal((await labelFailResp.json()).retryable, true);
+
+      failLabelAdd = false;
+      const exhResp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: { 'x-hub-signature-256': sign('wh-safe', drainPayload), 'x-github-event': 'issue_comment' },
+          body: drainPayload,
+        }),
+        env,
+      );
+      assert.equal(exhResp.status, 200);
+      assert.equal((await exhResp.json()).action, 'exhausted');
+      assert.equal(
+        drainComments.some((c) => c.body.includes(BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker)),
+        true,
+      );
+      assert.equal(ksKv.writes.length, 0);
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
     }
   });
 

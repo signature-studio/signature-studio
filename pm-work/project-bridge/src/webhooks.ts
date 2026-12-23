@@ -263,7 +263,14 @@ export const normalizeWebhook = (
       const comment = isRecord(payload.comment) ? payload.comment : null;
       const issueNumber = issue ? asNum(issue.number) : null;
       const body = comment ? asStr(comment.body) : null;
-      if (!issue || !issueNumber || !body || issue.pull_request || issue.state !== "open") {
+      if (
+        !issue ||
+        !comment ||
+        !issueNumber ||
+        !body ||
+        issue.pull_request ||
+        issue.state !== "open"
+      ) {
         return { kind: "ignore", reason: "comment-ineligible" };
       }
       const senderType = isRecord(payload.sender) ? asStr(payload.sender.type) : null;
@@ -271,7 +278,7 @@ export const normalizeWebhook = (
         authorLogin: senderLogin,
         authorType: senderType,
         body,
-        createdAtMs: commentTsMs(comment!, nowMs),
+        createdAtMs: commentTsMs(comment, nowMs),
       };
 
       if (senderLogin === BOT_LOGINS.worker && (senderType === null || senderType === "Bot")) {
@@ -437,10 +444,9 @@ export const normalizeWebhook = (
       if (reviewer !== BOT_LOGINS.review || !issueNumber || !headSha) {
         return { kind: "ignore", reason: "review-ineligible" };
       }
-      const submittedAtMs =
-        asStr(review?.submitted_at) && !Number.isNaN(Date.parse(asStr(review?.submitted_at)!))
-          ? Date.parse(asStr(review?.submitted_at)!)
-          : nowMs;
+      const submittedAtRaw = asStr(review?.submitted_at);
+      const parsedSubmittedAt = submittedAtRaw ? Date.parse(submittedAtRaw) : Number.NaN;
+      const submittedAtMs = Number.isNaN(parsedSubmittedAt) ? nowMs : parsedSubmittedAt;
       if (reviewState === "changes_requested") {
         return {
           kind: "reconcile-issue",

@@ -1110,6 +1110,50 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
         'Step 4 must cap eligible Dependabot PR dispatches at maxDependabotSweepPerTick = 3 per tick',
       );
       assert.deepEqual(retryTick.dependabotSweep?.dispatched, [7011, 7012, 7013]);
+
+      // 4. Exception-path Step 1 -> Step 3 dedup regression:
+      // (a) Dependent #820 throws on set-project-status AFTER dispatch-worker succeeded;
+      // (b) Closed #810 throws inside closedResult reconcileLiveIssue AFTER #820 succeeded.
+      // In BOTH exception paths, step1Reconciled was populated BEFORE awaiting reconcileLiveIssue,
+      // so Step 3 MUST NEVER double-dispatch #820 from stale board.openIssues in the same tick!
+      for (const failTarget of ['PVTI_820', 'PVTI_810']) {
+        postedComments.length = 0;
+        globalThis.fetch = async (url, init) => {
+          const u = String(url);
+          const body = init?.body ? JSON.parse(String(init.body)) : null;
+          if (
+            u.includes('/graphql') &&
+            String(body?.query ?? '').includes('updateProjectV2ItemFieldValue') &&
+            body?.variables?.item === failTarget
+          ) {
+            return Response.json({ errors: [{ message: `simulated status error on ${failTarget}` }] });
+          }
+          return origFetchR6(url, init);
+        };
+        await handleScheduled({ cron: '*/2 * * * *' }, env, {
+          nowMs: T0 + 240_000,
+          fetchSnapshot: async (_t, b) => {
+            b.used += 2;
+            return {
+              openIssuesTruncated: false,
+              openPrsTruncated: false,
+              closedIssuesTruncated: false,
+              closedNeedsDone: [{ issueNumber: 810, nodeId: 'I_810', projectItemId: 'PVTI_810' }],
+              orphanAgentPrs: [],
+              openIssues: [
+                makeIssue({ issueNumber: 820, projectItemId: 'PVTI_820', projectStatus: 'Backlog', openBlockedBy: [] }),
+              ],
+              dependabotPrs: [],
+            };
+          },
+        });
+        assert.equal(
+          postedComments.filter((c) => c.u.endsWith('/issues/820/comments') && c.body.includes('"target":"worker"'))
+            .length,
+          1,
+          `Step 3 MUST NOT double-dispatch #820 when Step 1 throws on ${failTarget}`,
+        );
+      }
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();

@@ -142,6 +142,8 @@ export const reconcileClosedIssueWithDependents = async (
     killSwitch: boolean;
     nowMs: number;
     budget?: SubrequestBudget;
+    /** Shared set populated BEFORE awaiting reconcileLiveIssue so Step 3 never double-dispatches on exception paths. */
+    reconciledSet?: Set<number>;
   },
 ): Promise<{
   dependentUnblockDeferred: boolean;
@@ -150,7 +152,8 @@ export const reconcileClosedIssueWithDependents = async (
   unblockedWorkers: number[];
   closedResult: Awaited<ReturnType<typeof reconcileLiveIssue>> | null;
 }> => {
-  const { closedTrigger, killSwitch, nowMs, budget } = options;
+  const { closedTrigger, killSwitch, nowMs, budget, reconciledSet } = options;
+  reconciledSet?.add(closedIssueNumber);
   const unblocked: number[] = [];
   const reconciledDependents: number[] = [];
   const unblockedWorkers: number[] = [];
@@ -163,6 +166,9 @@ export const reconcileClosedIssueWithDependents = async (
         dependentUnblockDeferred = true;
         break;
       }
+      // Record BEFORE awaiting reconcileLiveIssue so even if dispatch-worker succeeds and a later
+      // effect (e.g. set-project-status) throws, Step 3 will NOT double-dispatch in the same tick.
+      reconciledSet?.add(depNum);
       try {
         const depRes = await reconcileLiveIssue(token, env, depNum, {
           trigger: "blocker.closed",
@@ -377,9 +383,8 @@ export const handleScheduled = async (
         killSwitch: false,
         nowMs,
         budget,
+        reconciledSet: step1Reconciled,
       });
-      step1Reconciled.add(closed.issueNumber);
-      for (const depNum of stepRes.reconciledDependents) step1Reconciled.add(depNum);
       for (const depNum of stepRes.unblockedWorkers) {
         workersDispatched.push(depNum);
         actionsTaken++;

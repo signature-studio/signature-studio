@@ -1062,6 +1062,78 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       '#1453 / L-113: attempt after slow_used must NEVER re-escalate to slow',
     );
 
+    // #1453 unblocked CR reset: prior-cycle 10 CHANGES_REQUESTED reviews before unblock MUST NOT
+    // carry over to cause immediate cr_pingpong on the 1st CR of the resumed cycle (while preserving slowUsed=true)!
+    const priorCrReviews = Array.from({ length: 10 }, (_, idx) => ({
+      authorLogin: BOT_LOGINS.review,
+      state: 'CHANGES_REQUESTED',
+      commitOid: SHA(idx + 1),
+      submittedAtMs: T0 - (60 - idx) * 60_000,
+    }));
+    const unblockedCrComments = [
+      dispatchComment(
+        { target: 'worker', issue: 101, attempt: 1, model_tier: 'slow', idempotency_key: 'worker:101:1' },
+        T0 - 45 * 60_000,
+      ),
+      {
+        authorLogin: BOT_LOGINS.bridge,
+        body: `${BRIDGE_CONFIG.haltMarkerPrefix}${JSON.stringify({ reason: 'cr_pingpong', attempt: 1 })} -->\nHalted`,
+        createdAtMs: T0 - 40 * 60_000,
+      },
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 2,
+          model_tier: 'primary',
+          reason: 'unblocked',
+          idempotency_key: 'worker:101:2',
+        },
+        T0 - 30 * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.pr_opened',
+          issue: 101,
+          attempt: 2,
+          pr: 505,
+          head_sha: SHA(20),
+          idempotency_key: 'worker:101:2',
+        },
+        T0 - 20 * 60_000,
+      ),
+    ];
+    const firstCrAfterUnblock = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        historicalPrReviews: priorCrReviews,
+        comments: unblockedCrComments,
+        openPr: makePr({
+          prNumber: 505,
+          headSha: SHA(20),
+          reviews: [
+            {
+              authorLogin: BOT_LOGINS.review,
+              state: 'CHANGES_REQUESTED',
+              commitOid: SHA(20),
+              submittedAtMs: T0 - 5_000,
+            },
+          ],
+        }),
+      }),
+      { trigger: 'review.changes_requested', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(firstCrAfterUnblock.haltedReason, undefined, 'unblocked resume must clear prior-cycle CR count');
+    assert.equal(
+      firstCrAfterUnblock.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'primary'),
+      true,
+    );
+    assert.equal(
+      parseIssueTimeline(unblockedCrComments, priorCrReviews, T0).slowUsed,
+      true,
+      'unblocked resume must still preserve slowUsed=true',
+    );
+
     // (b) review.changes_requested SHA de-duplication (same SHA twice counts as 1) and stale-SHA ignore (CR on SHA1 when head is SHA2)
     const dupCrTl = parseIssueTimeline(
       [],
@@ -1200,7 +1272,88 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       nowMs: T0,
     });
     assert.equal(
-      reopened.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'reopened'),
+      reopened.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.reason === 'reopened' && e.modelTier === 'primary',
+      ),
+      true,
+    );
+
+    // Reopening from Done after prior substantive/identical/slow/decompose history starts a clean fresh cycle
+    // (launches primary with reset marker, and subsequent 1st failure retries cleanly on primary without halting/slow!)
+    const priorClosedHistory = Array.from({ length: 11 }, (_, idx) => [
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: idx + 1,
+          model_tier: idx === 10 ? 'slow' : 'primary',
+          idempotency_key: `worker:101:${idx + 1}`,
+        },
+        T0 - (120 - idx) * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: idx + 1,
+          stage: 'judge',
+          signature: 'prior-closed-identical',
+          idempotency_key: `worker:101:${idx + 1}`,
+        },
+        T0 - (120 - idx) * 60_000 + 5_000,
+      ),
+    ]).flat();
+    const reopenedDirty = reconcileIssue(
+      makeSnap({ projectStatus: 'Done', openPr: null, comments: priorClosedHistory }),
+      { trigger: 'issue.reopened', killSwitch: false, nowMs: T0 - 20 * 60_000 },
+    );
+    assert.equal(reopenedDirty.haltedReason, undefined);
+    assert.equal(
+      reopenedDirty.effects.some((e) => e.kind === 'post-comment' && e.body.includes(BRIDGE_CONFIG.resetMarkerPrefix)),
+      true,
+    );
+    assert.equal(
+      reopenedDirty.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.attempt === 12 && e.modelTier === 'primary' && e.reason === 'reopened',
+      ),
+      true,
+    );
+    const failAfterReopen = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        comments: [
+          ...priorClosedHistory,
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 12,
+              model_tier: 'primary',
+              reason: 'reopened',
+              idempotency_key: 'worker:101:12',
+            },
+            T0 - 20 * 60_000,
+          ),
+          reportComment(
+            {
+              event: 'worker.failed',
+              issue: 101,
+              attempt: 12,
+              stage: 'judge',
+              signature: 'prior-closed-identical',
+              idempotency_key: 'worker:101:12',
+            },
+            T0 - 10 * 60_000,
+          ),
+        ],
+      }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(failAfterReopen.haltedReason, undefined, 'reopened cycle must not inherit prior failure counters');
+    assert.equal(
+      failAfterReopen.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.attempt === 13 && e.modelTier === 'primary',
+      ),
       true,
     );
 

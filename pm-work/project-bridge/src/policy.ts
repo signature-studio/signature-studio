@@ -240,9 +240,11 @@ export const parseIssueTimeline = (
     decomposedSinceLastFailure = false;
     hasHaltComment = false;
     workerDispatchesByReason.clear();
+    // Always advance the CR cutoff so prior-cycle CHANGES_REQUESTED reviews do not carry over
+    // into a fresh unblock/decompose/reset cycle (while preserveSlowUsed keeps slowUsed=true per L-113).
+    lastResetAt = ts;
     if (!preserveSlowUsed) {
       slowUsed = false;
-      lastResetAt = ts;
     }
   };
 
@@ -278,9 +280,12 @@ export const parseIssueTimeline = (
         const tier = d.model_tier ?? "primary";
         if (tier === "slow") slowUsed = true;
         const reason = d.reason ?? "";
-        if (hasHaltComment && reason === "unblocked") {
+        if (reason === "reopened") {
+          // Reopened from Done starts a clean full cycle (including primary modelTier).
+          resetCycle(false, c.createdAtMs);
+        } else if (hasHaltComment && reason === "unblocked") {
           // #1453 / L-113: blocker.closed auto-resumed a former-Halted task -> start a fresh
-          // failure cycle while strictly preserving slowUsed = true (never re-escalates to slow).
+          // failure cycle & CR cutoff while strictly preserving slowUsed = true.
           resetCycle(true, c.createdAtMs);
         }
         if (reason) {
@@ -1199,6 +1204,20 @@ export const reconcileIssue = (
     };
   }
 
+  // Issue reopened from Done -> start a fresh execution cycle on primary (matching base
+  // state-machine.ts: resets prior substantive/identical/CR/decompose/slow counters cleanly).
+  if (trigger === "issue.reopened") {
+    const reopenPrefix: BridgeEffect[] = [
+      {
+        kind: "post-comment",
+        issueNumber: snap.issueNumber,
+        body: `${BRIDGE_CONFIG.resetMarkerPrefix}reason="reopened" -->\nReset execution cycle on issue reopen.`,
+        idempotencyKey: `reset:${snap.issueNumber}:reopened:${nowMs}`,
+      },
+    ];
+    return launchOrReady(snap, timeline, "primary", "reopened", killSwitch, nowMs, reopenPrefix);
+  }
+
   // Former Halted issue whose needs-owner label was cleared and whose last blocker just closed:
   // auto-resume directly with next attempt (preserving slowUsed in comment history).
   if (trigger === "blocker.closed" && timeline.hasHaltComment) {
@@ -1297,19 +1316,17 @@ export const reconcileIssue = (
       ? "opened"
       : trigger === "issue.typed"
         ? "typed"
-        : trigger === "issue.reopened"
-          ? "reopened"
-          : trigger === "blocker.closed"
-            ? "unblocked"
-            : trigger === "pr.closed_unmerged"
-              ? "pr-closed-unmerged"
-              : timeline.staleWorkerDispatch
-                ? "stale-recovery"
-                : timeline.lastInfraFailureAt !== null
-                  ? "infra-retry"
-                  : timeline.maxAttempt === 0
-                    ? "ready-launch"
-                    : "retry";
+        : trigger === "blocker.closed"
+          ? "unblocked"
+          : trigger === "pr.closed_unmerged"
+            ? "pr-closed-unmerged"
+            : timeline.staleWorkerDispatch
+              ? "stale-recovery"
+              : timeline.lastInfraFailureAt !== null
+                ? "infra-retry"
+                : timeline.maxAttempt === 0
+                  ? "ready-launch"
+                  : "retry";
 
   return launchOrReady(snap, timeline, "primary", launchReason, killSwitch, nowMs);
 };

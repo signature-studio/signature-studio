@@ -313,8 +313,9 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
   });
 
   it('fetchBlockingDependentNumbers fails closed on missing/truncated connection and fetchLiveIssueSnapshot propagates SubrequestBudget', async () => {
+    let blockingGqlCalls = 0;
     await withMockFetch(
-      async (url) => {
+      async (url, init) => {
         if (String(url).includes('/search/issues')) {
           return Response.json({
             total_count: 3,
@@ -325,6 +326,41 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
             ],
           });
         }
+        blockingGqlCalls++;
+        const vars = JSON.parse(String(init?.body ?? '{}')).variables ?? {};
+        if (vars.cursor === null) {
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  blocking: {
+                    pageInfo: { hasNextPage: true, endCursor: 'p2' },
+                    nodes: [
+                      {
+                        number: 301,
+                        state: 'OPEN',
+                        issueType: { name: 'Task' },
+                        author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                      },
+                      {
+                        number: 302,
+                        state: 'CLOSED',
+                        issueType: { name: 'Task' },
+                        author: { __typename: 'User', login: 'pycabbage' },
+                      },
+                      {
+                        number: 303,
+                        state: 'OPEN',
+                        issueType: { name: 'Task' },
+                        author: { __typename: 'User', login: 'untrusted' },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
         return Response.json({
           data: {
             repository: {
@@ -333,22 +369,10 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
                   pageInfo: { hasNextPage: false, endCursor: null },
                   nodes: [
                     {
-                      number: 301,
+                      number: 304,
                       state: 'OPEN',
-                      issueType: { name: 'Task' },
-                      author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
-                    },
-                    {
-                      number: 302,
-                      state: 'CLOSED',
                       issueType: { name: 'Task' },
                       author: { __typename: 'User', login: 'pycabbage' },
-                    },
-                    {
-                      number: 303,
-                      state: 'OPEN',
-                      issueType: { name: 'Task' },
-                      author: { __typename: 'User', login: 'untrusted' },
                     },
                   ],
                 },
@@ -358,10 +382,12 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         });
       },
       async () => {
+        const deps = await fetchBlockingDependentNumbers('tok', 100);
+        assert.equal(blockingGqlCalls, 2, 'must paginate multiple GraphQL blocking pages via endCursor');
         assert.deepEqual(
-          await fetchBlockingDependentNumbers('tok', 100),
-          [301, 305],
-          'must combine native GraphQL blocking (#301) with trusted body-only Blocked by #100 (#305)',
+          deps,
+          [301, 304, 305],
+          'must combine multi-page GraphQL blocking (#301, #304) with trusted body-only Blocked by #100 (#305)',
         );
       },
     );
@@ -462,6 +488,41 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         assert.equal(snap.historicalPrReviews?.[0]?.commitOid, SHA);
       },
     );
+
+    // 1a. Explicit needs-owner label detection positive & negative assertions (non-truncated labels!)
+    for (const [labelNodes, expected] of [
+      [[{ name: 'needs-owner' }], true],
+      [[{ name: 'bug' }], false],
+      [[], false],
+    ]) {
+      await withMockFetch(
+        async () =>
+          Response.json({
+            data: {
+              repository: {
+                issue: {
+                  id: 'I_52',
+                  number: 52,
+                  state: 'OPEN',
+                  stateReason: null,
+                  body: 'Task',
+                  author: { __typename: 'User', login: 'pycabbage' },
+                  issueType: { name: 'Task' },
+                  labels: { pageInfo: { hasNextPage: false }, nodes: labelNodes },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  projectItems: { nodes: [] },
+                  comments: { totalCount: 0, nodes: [] },
+                },
+                pullRequests: { nodes: [] },
+              },
+            },
+          }),
+        async () => {
+          const snap = await fetchLiveIssueSnapshot('tok', 52);
+          assert.equal(snap.hasNeedsOwnerLabel, expected);
+        },
+      );
+    }
 
     // 1b. Repository-level NOT_FOUND (path: ["repository"], data.repository: null) AND omitted alias key MUST throw fail-closed!
     for (const badBodyBlockerResp of [
