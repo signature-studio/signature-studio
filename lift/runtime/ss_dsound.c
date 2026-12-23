@@ -240,7 +240,7 @@ struct ds_dev {
     uint32_t coop;           /* 0 = SetCooperativeLevel not called */
     uint64_t hwnd;
     ds_buf *primary;
-    wfmt fmt;                /* the primary format = the device format */
+    wfmt fmt;                /* the device format: its rate is the output's (ss_tp_sample_rate, S-ds-primary-default); SetFormat of the primary buffer does not change it */
 };
 
 struct ds_buf {
@@ -332,6 +332,19 @@ static unsigned play_count(void)
 
 static uint32_t size_frames(const ds_buf *b) { return b->size / b->fmt.align; }
 
+/* The rate the buffer's data plays at: the SetFrequency rate, or the buffer's own rate (DSBFREQUENCY_ORIGINAL is 0). The device rate is the output's rate (the device format, set when the device is made). A buffer whose rate differs is resampled
+ * in the mixer (S-ds-resample); the read position of every buffer is the same rational map from device frames (abs_pos_at), so the cursors, the notifications and the end of the buffer follow the mixer. */
+static uint32_t src_rate(const ds_buf *b) { return b->freq ? b->freq : b->fmt.rate; }
+static uint32_t dev_rate(const ds_buf *b) { return b->dev->fmt.rate; }
+
+/* a count of source frames as device frames, rounded up (the same count when the rates are equal) */
+static uint64_t to_dev(const ds_buf *b, uint64_t src)
+{
+    uint64_t sr = src_rate(b), dr = dev_rate(b);
+
+    return sr == dr ? src : (src * dr + sr - 1u) / sr;
+}
+
 static float sample_at(const ds_buf *b, uint32_t frame, unsigned ch)
 {
     const uint8_t *p = b->data + (size_t)frame * b->fmt.align;
@@ -370,6 +383,30 @@ static void gains(ds_buf *b, float *gl, float *gr)
     *gr = b->cached_gr;
 }
 
+static float lerp(float a, float b, float t) { return a + (b - a) * t; }
+
+/* S-ds-resample: a buffer at another rate than the device's is read at the rate ratio. The device frame i reads the source position start_pos + (i - base) * src / dev (exact integer arithmetic, so there is no drift) and the output is the linear
+ * interpolation between that source frame and the next (the next of the last frame is the first one when looping, else the last one itself). Only the rates that differ come here: a buffer at the device's rate keeps the one-to-one path of mix_chunk. */
+static void mix_resampled(const ds_buf *b, uint64_t i0, uint32_t j0, uint32_t n_eff, float gl, float gr, float *out)
+{
+    uint32_t sf = size_frames(b), j;
+    uint64_t sr = src_rate(b), dr = dev_rate(b);
+
+    for (j = j0; j < n_eff; j++) {
+        uint64_t num = (i0 + j - b->base) * sr, p = (uint64_t)b->start_pos + num / dr, q, q1;
+        float frac = (float)(num % dr) / (float)dr;
+
+        if (p >= sf) {
+            if (!b->looping) break;
+            p %= sf;
+        }
+        q = p;
+        q1 = q + 1u < sf ? q + 1u : (b->looping ? 0u : q);
+        out[2u * j] += gl * lerp(sample_at(b, (uint32_t)q, 0), sample_at(b, (uint32_t)q1, 0), frac);
+        out[2u * j + 1u] += gr * lerp(sample_at(b, (uint32_t)q, 1), sample_at(b, (uint32_t)q1, 1), frac);
+    }
+}
+
 /* Mixes the playing buffers for the device frames [i0, i0 + n) into out (interleaved L R). A buffer that has not started (index < base) adds nothing; a buffer that is not looping and reaches its end stops there. */
 static void mix_chunk(uint64_t i0, uint32_t n, float *out)
 {
@@ -398,6 +435,10 @@ static void mix_chunk(uint64_t i0, uint32_t n, float *out)
 
             if (skip >= n_eff) continue;
             j0 = (uint32_t)skip;
+        }
+        if (src_rate(b) != dev_rate(b)) {
+            mix_resampled(b, i0, j0, n_eff, gl, gr, out);
+            continue;
         }
         pos = (uint64_t)b->start_pos + (i0 + j0 - b->base);
         if (pos >= sf) {
@@ -452,7 +493,30 @@ static void mix_chunk(uint64_t i0, uint32_t n, float *out)
 /* The unrolled play position of a playing buffer at device frame index i (frames since the start of the buffer's data, not reduced modulo the size). */
 static uint64_t abs_pos_at(const ds_buf *b, uint64_t i)
 {
-    return (uint64_t)b->start_pos + (i > b->base ? i - b->base : 0u);
+    uint64_t k = i > b->base ? i - b->base : 0u;
+
+    if (src_rate(b) != dev_rate(b)) k = k * src_rate(b) / dev_rate(b);
+    return (uint64_t)b->start_pos + k;
+}
+
+/* The source frame that the device frame d frames after the consumed position c reads (pos0: the source frame of c): one to one at the device's rate, else by the rate ratio */
+static uint64_t span_pos(const ds_buf *b, uint64_t pos0, uint64_t c, uint64_t d)
+{
+    return src_rate(b) == dev_rate(b) ? pos0 + d : abs_pos_at(b, c + d);
+}
+
+/* The play position moves to pos_frames (source frames) at the hand-over point: the frames already given to the output are not changed */
+static void restart_geometry(ds_buf *b, uint32_t pos_frames)
+{
+    ss_audio_ring_t *r = ss_audio_ring_get();
+    uint64_t c = ss_audio_consumed();
+
+    b->start_pos = pos_frames;
+    b->base = r->write_frames > c ? r->write_frames : c;   /* frames already handed to the output are not changed */
+    b->pulled = b->base;
+    b->prev_abs = pos_frames;
+    b->buffered_until = 0;
+    audio_dirty = 1;
 }
 
 #define MIX_CHUNK_MAX 4096u
@@ -482,7 +546,7 @@ static void rewrite_unread(const ds_buf *b, uint32_t off_f, uint32_t n1_f, uint3
     if (wf0 <= c || sf == 0) return;
     span_len = wf0 - c;
     for (d = 0; d < span_len; d++) {
-        uint64_t q = pos0 + d;
+        uint64_t q = span_pos(b, pos0, c, d);
 
         if (b->looping) q %= sf;
         else if (q >= sf) break;
@@ -504,7 +568,7 @@ static void rewrite_unread(const ds_buf *b, uint32_t off_f, uint32_t n1_f, uint3
         if (b->looping && b->buffered_until > 0 && rw_end > b->buffered_until) rw_end = b->buffered_until;
         if (rw_end <= c + guard) return;
         for (d = guard; d < rw_end - c; d++) {
-            uint64_t q = pos0 + d;
+            uint64_t q = span_pos(b, pos0, c, d);
             int hit;
 
             if (b->looping) q %= sf;
@@ -587,7 +651,7 @@ static uint32_t effective_lead_frames(void)
             uint32_t sf;
 
             if (!b || !b->live || !b->playing || b->primary || !b->looping) continue;
-            sf = size_frames(b);
+            sf = (uint32_t)to_dev(b, size_frames(b));
             if (sf > 512u && (min_sf == 0 || sf < min_sf)) min_sf = sf;
         }
         if (min_sf > 512u && lead > min_sf - 256u) lead = min_sf - 256u;
@@ -732,7 +796,7 @@ int ss_audio_next_tick(uint64_t *out)
         }
         if (have) {
             uint64_t i_now = c > b->base ? c : b->base;
-            uint64_t t = ss_audio_tick_of_frame(i_now + (best - cur));
+            uint64_t t = ss_audio_tick_of_frame(i_now + to_dev(b, best - cur));
 
             if (t != 0 && (!found || t < *out)) {
                 *out = t;
@@ -1015,7 +1079,6 @@ static void m_ds_createsoundbuffer(void)
             ret(HR_OUTOFMEMORY);
             return;
         }
-        if (f.rate != d->fmt.rate) ss_stop(mname[M_DS_CREATESOUNDBUFFER], "a secondary buffer whose rate differs from the device's: resampling is not modeled (S-ds-no-resample)");
         b = new_buf(d);
         if (!b) {
             ret(HR_OUTOFMEMORY);
@@ -1170,7 +1233,7 @@ static void cursors(ds_buf *b, uint32_t *play, uint32_t *write)
     c = ss_audio_consumed();
     pl = abs_pos_at(b, c);
     {
-        uint64_t vis = (uint64_t)b->fmt.rate * DS_WRITE_CURSOR_MS / 1000u, handed = b->pulled > c ? b->pulled - c : 0;   /* never beyond what was handed to the output */
+        uint64_t vis = (uint64_t)dev_rate(b) * DS_WRITE_CURSOR_MS / 1000u, handed = b->pulled > c ? b->pulled - c : 0;   /* device frames; never beyond what was handed to the output */
         wr = abs_pos_at(b, c + (vis < handed ? vis : handed));
     }
     if (b->looping) {
@@ -1305,8 +1368,16 @@ static void m_b_setfreq(void)
     if (b->primary) { ret(HR_INVALIDCALL); return; }                       /* Learn SetFrequency: "not valid for the primary buffer" (S-ds-primary-call: DSERR_INVALIDCALL) */
     if (!(b->flags & DSBCAPS_CTRLFREQUENCY)) { ret(0x8878001Eu); return; }
     if (f != DSBFREQUENCY_ORIGINAL && (f < DSBFREQUENCY_MIN || f > DSBFREQUENCY_MAX)) { ret(HR_INVALIDPARAM); return; }
-    if (f != DSBFREQUENCY_ORIGINAL && f != b->fmt.rate) ss_stop(mname[M_B_SETFREQ], "a frequency other than the buffer's own: resampling is not modeled (S-ds-no-resample)");
-    b->freq = f;
+    if (b->playing && (f ? f : b->fmt.rate) != src_rate(b)) {   /* S-ds-freq-play: while the buffer plays, the new rate takes effect at the hand-over point (as SetCurrentPosition): the frames already given to the output keep the old rate */
+        uint64_t at, sf = size_frames(b);
+
+        audio_sync();
+        at = abs_pos_at(b, ss_audio_ring_get()->write_frames);
+        b->freq = f;
+        restart_geometry(b, (uint32_t)(b->looping ? at % sf : (at < sf ? at : sf)));
+    } else {
+        b->freq = f;
+    }
     ret(HR_OK);
 }
 
@@ -1392,20 +1463,20 @@ static void m_b_unlock(void)
         uint64_t raw_pl = abs_pos_at(b, c);
         uint64_t pl_f = sf ? (b->looping ? raw_pl % sf : (raw_pl > sf ? sf : raw_pl)) % sf : 0u;
 
-        d = sf ? ((off_f + sf - pl_f) % sf) : 0u;
+        d = sf ? ((off_f + sf - pl_f) % sf) : 0u;   /* source frames */
         if (n_f > 0 && sf > 0) {
             uint64_t end_d;
 
             if (n_f >= sf) end_d = sf;
             else if (d + n_f <= sf) end_d = d + n_f;
-            else if (b->buffered_until >= c + d || (b->buffered_until == 0 && (sf - d) > n_f / 2u)) end_d = sf;
+            else if (b->buffered_until >= c + to_dev(b, d) || (b->buffered_until == 0 && (sf - d) > n_f / 2u)) end_d = sf;
             else end_d = d + n_f - sf;
 
-            if (c + end_d > b->buffered_until) b->buffered_until = c + end_d;
+            if (c + to_dev(b, end_d) > b->buffered_until) b->buffered_until = c + to_dev(b, end_d);
             if (b->looping && !b->primary) unlock_gen++;
         }
         cursors(b, &pl, &wr);
-        ss_audio_unlock_note((double)(c + d), (uint32_t)n_f);
+        ss_audio_unlock_note((double)(c + to_dev(b, d)), (uint32_t)to_dev(b, n_f));
         rewrite_unread(b, (uint32_t)off_f, n1 / b->fmt.align, n2 / b->fmt.align, wf0);
     }
     ret(HR_OK);
@@ -1436,7 +1507,7 @@ double ss_audio_slack_ms(void)
         any = 1;
         sf = size_frames(b);
         if (sf < 1024u || b->buffered_until <= c) return 0.0;
-        ms = (double)(b->buffered_until - c) * 1000.0 / (double)b->fmt.rate;
+        ms = (double)(b->buffered_until - c) * 1000.0 / (double)dev_rate(b);
         if (ms < min_ms) min_ms = ms;
     }
     return any ? min_ms : 0.0;
@@ -1446,19 +1517,6 @@ double ss_audio_slack_ms(void)
 int ss_audio_has_slack(void)
 {
     return ss_audio_slack_ms() >= 28.0;
-}
-
-static void restart_geometry(ds_buf *b, uint32_t pos_frames)
-{
-    ss_audio_ring_t *r = ss_audio_ring_get();
-    uint64_t c = ss_audio_consumed();
-
-    b->start_pos = pos_frames;
-    b->base = r->write_frames > c ? r->write_frames : c;   /* frames already handed to the output are not changed */
-    b->pulled = b->base;
-    b->prev_abs = pos_frames;
-    b->buffered_until = 0;
-    audio_dirty = 1;
 }
 
 /* IDirectSoundBuffer::Play(this, dwReserved1 edx, dwPriority r8d, dwFlags r9d) */
@@ -1552,10 +1610,7 @@ static void m_b_setformat(void)
         ret(HR_BADFORMAT);
         return;
     }
-    if (play_count() != 0 && f.rate != b->dev->fmt.rate) ss_stop(mname[M_B_SETFORMAT], "the device rate is changed while a buffer plays (S-ds-rate-change)");
-    b->dev->fmt = f;
-    b->fmt = f;
-    ss_audio_ring_open(f.rate);
+    b->fmt = f;   /* S-ds-primary-rate: the primary buffer's format only; the output keeps the device's rate (the ring is not reopened, and secondary buffers at another rate are resampled) */
     ret(HR_OK);
 }
 

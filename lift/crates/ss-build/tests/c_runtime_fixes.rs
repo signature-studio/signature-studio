@@ -15206,14 +15206,15 @@ int main(int argc, char **argv)
 }
 "#;
 
-fn run_dsound_output_harness() {
+/// Compiles `source` (a C harness that includes ss_dsound.c) with the runtime headers, runs it, and returns its stderr.
+fn run_dsound_c_harness(source: &str, stem: &str) -> String {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let runtime_dir = crate_dir.join("../../runtime");
-    let base = env::temp_dir().join(format!("ss_dsound_output_{}", std::process::id()));
+    let base = env::temp_dir().join(format!("{stem}_{}", std::process::id()));
     let c_path = base.with_extension("c");
     let bin_path = base.with_extension("bin");
     let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
-    fs::write(&c_path, C_DSOUND_OUTPUT_HARNESS).expect("write DirectSound C harness");
+    fs::write(&c_path, source).expect("write DirectSound C harness");
     let compile = Command::new("cc")
         .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(format!("-I{}", runtime_dir.display()))
@@ -15236,7 +15237,11 @@ fn run_dsound_output_harness() {
         run.status,
         String::from_utf8_lossy(&run.stderr),
     );
-    let stderr = String::from_utf8_lossy(&run.stderr);
+    String::from_utf8_lossy(&run.stderr).into_owned()
+}
+
+fn run_dsound_output_harness() {
+    let stderr = run_dsound_c_harness(C_DSOUND_OUTPUT_HARNESS, "ss_dsound_output");
     assert!(
         stderr.contains(
             "audio-output: switch failed requested=1112131415161718191a1b1c1d1e1f20 reason=1 (refused by the browser) fallback=default\n"
@@ -15266,6 +15271,186 @@ fn run_dsound_output_harness() {
 #[test]
 fn dsound_output_follows_the_listed_device_and_a_default_create_never_displaces_it() {
     run_dsound_output_harness();
+}
+
+/// Issue #2869: the device runs at 48000 Hz (ss_tp_sample_rate); a float secondary buffer at 44100 Hz is resampled in the mixer (S-ds-resample), and the output ring is captured here.
+const C_DSOUND_RATE_HARNESS: &str = r#"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_dsound.c"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define CAPTURE_CAP 200000u
+#define BUF_FRAMES 44100u
+#define DEVICE_FRAMES 48000u
+
+uint64_t R[16];
+
+typedef struct { uint16_t tag, channels; uint32_t rate, avg; uint16_t align, bits, cb; } wfx_t;
+typedef struct { uint32_t size, flags, bytes, reserved; uint64_t fmt; uint8_t guid[16]; } desc_t;
+
+static ss_audio_ring_t ring;
+static uint32_t opened_rate;
+static float captured[2u * CAPTURE_CAP];
+
+uint32_t ss_js_audio_output_count(void) { return 0; }
+uint32_t ss_js_audio_output_name(uint32_t k, uint16_t *dst, uint32_t cap) { (void)k; (void)dst; (void)cap; return 0; }
+void ss_js_audio_output_guid(uint32_t k, uint8_t *dst) { (void)k; memset(dst, 0, 16); }
+void ss_js_audio_output_route(const uint8_t *guid) { (void)guid; }
+int32_t ss_js_audio_output_result(void) { return 1; }
+int32_t ss_js_audio_output_fallback(void) { return 1; }
+uint32_t ss_js_audio_output_wait(uint32_t ms) { return ms; }
+void ss_msgbox_notice(const char *text) { (void)text; }
+void ss_stop(const char *api, const char *why) { fprintf(stderr, "fle: %s: %s\n", api, why); abort(); }
+uint32_t ss_tp_sample_rate(void) { return DEVICE_FRAMES; }
+void ss_audio_ring_open(uint32_t rate) { opened_rate = rate; }
+void ss_audio_ring_set_state(uint32_t state) { (void)state; }
+uint64_t ss_audio_consumed(void) { return ring.read_frames; }
+void ss_audio_clock_start(void) {}
+uint64_t ss_audio_tick_of_frame(uint64_t frames) { (void)frames; return 0; }
+uint32_t ss_audio_lead_frames(void) { return 512; }
+uint32_t ss_audio_ring_append(const float *lr, uint32_t frames)
+{
+    uint64_t at = ring.write_frames;
+
+    CHECK(at + frames <= CAPTURE_CAP);
+    memcpy(captured + 2u * at, lr, 2u * frames * sizeof(float));
+    ring.write_frames += frames;
+    return frames;
+}
+ss_audio_ring_t *ss_audio_ring_get(void) { return &ring; }
+void ss_audio_ring_rewrite(const float *lr, uint32_t frames, uint64_t first) { (void)lr; (void)frames; (void)first; }
+void ss_audio_ring_sync_consumer(void) {}
+int ss_audio_external(void) { return 0; }
+void ss_audio_unlock_note(double first_frame, uint32_t frames) { (void)first_frame; (void)frames; }
+uint32_t ss_audio_rewrite_guard_frames(void) { return 256; }
+void ss_audio_rewrite_note(uint32_t applied, uint32_t lost) { (void)applied; (void)lost; }
+int ss_event_host_set(uint64_t h) { (void)h; return 0; }
+int ss_event_state(uint64_t h) { (void)h; return 0; }
+void ss_sys_clock_advance_to(uint64_t ticks) { (void)ticks; }
+uint64_t ss_sys_clock_ticks(void) { return 0; }
+
+static wfx_t format(uint16_t tag, uint32_t rate, uint16_t bits)
+{
+    wfx_t f;
+
+    f.tag = tag;
+    f.channels = 2;
+    f.rate = rate;
+    f.align = (uint16_t)(2 * bits / 8);
+    f.avg = rate * f.align;
+    f.bits = bits;
+    f.cb = 0;
+    return f;
+}
+
+int main(void)
+{
+    wfx_t wf_float = format(WAVE_FORMAT_IEEE_FLOAT_, 44100u, 32), wf_prim = format(WAVE_FORMAT_PCM_, 44100u, 16);
+    desc_t dp = { DSBUFFERDESC_SIZE, DSBCAPS_PRIMARYBUFFER, 0, 0, 0, { 0 } };
+    desc_t ds = { DSBUFFERDESC_SIZE, DSBCAPS_CTRLFREQUENCY, BUF_FRAMES * 8u, 0, (uint64_t)(uintptr_t)&wf_float, { 0 } };
+    uint64_t out = 0, dev, prim = 0, sec = 0, c, i;
+    ds_dev *d;
+    ds_buf *b;
+    float *s;
+
+    ring.capacity = SS_AUDIO_RING_FRAMES;
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)&out;
+    R[8] = 0;
+    ss_imp_DirectSoundCreate();
+    CHECK(R[0] == HR_OK && out != 0);
+    dev = out;
+    CHECK(opened_rate == DEVICE_FRAMES);
+    d = (ds_dev *)(uintptr_t)dev;
+
+    R[1] = dev;
+    R[2] = 0x1000u;
+    R[8] = DSSCL_PRIORITY;
+    m_ds_setcoop();
+    CHECK(R[0] == HR_OK);
+
+    R[1] = dev;
+    R[2] = (uint64_t)(uintptr_t)&dp;
+    R[8] = (uint64_t)(uintptr_t)&prim;
+    R[9] = 0;
+    m_ds_createsoundbuffer();
+    CHECK(R[0] == HR_OK && prim != 0);
+
+    /* (a) a secondary buffer at 44100 Hz on the 48000 Hz device is made and plays: no stop, no BADFORMAT */
+    R[1] = dev;
+    R[2] = (uint64_t)(uintptr_t)&ds;
+    R[8] = (uint64_t)(uintptr_t)&sec;
+    R[9] = 0;
+    m_ds_createsoundbuffer();
+    CHECK(R[0] == HR_OK && sec != 0);
+    b = (ds_buf *)(uintptr_t)sec;
+    CHECK(b->fmt.rate == 44100u && b->dev->fmt.rate == DEVICE_FRAMES);
+    s = (float *)(void *)b->data;
+    for (i = 0; i < BUF_FRAMES; i++) s[2u * i] = s[2u * i + 1u] = 0.5f + (float)i / 88200.0f;
+
+    /* SetFrequency at the buffer's own rate, at the device's rate, and back, on the stopped buffer: accepted (no stop, no BADFORMAT) */
+    R[1] = sec;
+    R[2] = 44100u;
+    m_b_setfreq();
+    CHECK(R[0] == HR_OK);
+    R[2] = DEVICE_FRAMES;
+    m_b_setfreq();
+    CHECK(R[0] == HR_OK);
+    R[2] = 44100u;
+    m_b_setfreq();
+    CHECK(R[0] == HR_OK);
+
+    R[1] = sec;
+    R[2] = 0;
+    R[8] = 0;
+    R[9] = 0;
+    m_b_play();
+    CHECK(R[0] == HR_OK && b->playing);
+
+    /* the device pulls the output to the end of the buffer; in the middle a primary SetFormat at 44100 Hz (c) is accepted while the buffer plays, and the output ring keeps the device's rate */
+    for (c = 0; c < DEVICE_FRAMES + 12000u; c += 1024u) {
+        if (c == 20480u) {
+            R[1] = prim;
+            R[2] = (uint64_t)(uintptr_t)&wf_prim;
+            m_b_setformat();
+            CHECK(R[0] == HR_OK && b->playing);
+            CHECK(opened_rate == DEVICE_FRAMES && d->fmt.rate == DEVICE_FRAMES && ((ds_buf *)(uintptr_t)prim)->fmt.rate == 44100u);
+        }
+        ring.read_frames = c + 1024u;
+        audio_sync();
+    }
+
+    /* (b) 1 s of 44100 Hz data is 48000 device frames of output: every one of them is non-silent and reads the buffer at the rate ratio (a ramp is interpolated exactly), then the output is silent */
+    CHECK(!b->playing);
+    CHECK(ring.write_frames >= DEVICE_FRAMES);
+    for (i = 0; i < DEVICE_FRAMES; i++) {
+        float expect = 0.5f + (float)i / 96000.0f;
+
+        CHECK(fabsf(captured[2u * i] - expect) < 1e-5f && fabsf(captured[2u * i + 1u] - expect) < 1e-5f);
+    }
+    for (i = DEVICE_FRAMES; i < ring.write_frames; i++) CHECK(captured[2u * i] == 0.0f && captured[2u * i + 1u] == 0.0f);
+    fprintf(stderr, "ok\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn dsound_resamples_a_secondary_buffer_at_another_rate_than_the_device() {
+    let stderr = run_dsound_c_harness(C_DSOUND_RATE_HARNESS, "ss_dsound_rate");
+    assert!(
+        stderr.ends_with("ok\n"),
+        "the rate harness did not finish:\nstderr:\n{stderr}"
+    );
 }
 
 /// The OpenGL bridge (ss_opengl.c, Issue #2516): the WGL contexts, the state calls as command records, and the frame SwapBuffers publishes.
