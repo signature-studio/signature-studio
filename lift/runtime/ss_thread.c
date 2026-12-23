@@ -158,7 +158,7 @@ typedef struct {
     uint8_t reserved;       /* 1 while create_thread_core takes this place: another CreateThread does not take it and the scheduler does not run it */
     int is_os;
     uint8_t os_pool;        /* 1 when the dedicated OS worker was given to a Pro Audio pool thread (SS_OS_POOL_WORKERS) */
-    uint32_t os_done_futex; /* 0 = live, 1 = C body done, 2 = JS worker returned, 3 = reaped */
+    uint32_t os_done_futex; /* 0 = live, 1 = C body done, 2 = JS worker returned, 3 = reaped, 4 = reaping */
     uint8_t is_dwm;
     uint8_t is_dwm_timer;        /* 1 once this thread calls DwmFlush (cleared if it calls UpdateLayeredWindow) */
     int8_t prog_slot;   /* sub-program slot (ss_realmod.c), inherited on CreateThread; -1 = main FL process */
@@ -228,14 +228,18 @@ static int has_live_os_thread(void)
     return 0;
 }
 
+enum { OS_RETURNED = 2u, OS_REAPED = 3u, OS_REAPING = 4u };
+
 static void reap_os_threads(void)
 {
     unsigned i, n = __atomic_load_n(&nthr, __ATOMIC_ACQUIRE);
 
     for (i = 1; i < n; i++) {
-        if (T[i].is_os && __atomic_load_n(&T[i].os_done_futex, __ATOMIC_ACQUIRE) == 2u) {
+        uint32_t expected = OS_RETURNED;
+        /* Claim before freeing: another reaper must not free the same resources or release this slot while free is still in progress. */
+        if (T[i].is_os && __atomic_compare_exchange_n(&T[i].os_done_futex, &expected, OS_REAPING, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             ss_thread_wasm_os_free(i);
-            __atomic_store_n(&T[i].os_done_futex, 3u, __ATOMIC_RELEASE);
+            __atomic_store_n(&T[i].os_done_futex, OS_REAPED, __ATOMIC_RELEASE);
         }
     }
 }
@@ -252,7 +256,7 @@ static unsigned os_pool_live(void)
     unsigned i, n = __atomic_load_n(&nthr, __ATOMIC_ACQUIRE), c = 0;
 
     for (i = 1; i < n; i++)
-        if (T[i].is_os && T[i].os_pool && __atomic_load_n(&T[i].os_done_futex, __ATOMIC_ACQUIRE) < 3u) c++;
+        if (T[i].is_os && T[i].os_pool && __atomic_load_n(&T[i].os_done_futex, __ATOMIC_ACQUIRE) != OS_REAPED) c++;
     return c;
 }
 
@@ -392,7 +396,7 @@ static unsigned reusable_slot(void)
         const thr *t = &T[i];
 
         if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != T_DONE || t == pending_free || t->reserved || t->teb != NULL) continue;
-        if (t->is_os && __atomic_load_n(&t->os_done_futex, __ATOMIC_ACQUIRE) < 3u) continue;
+        if (t->is_os && __atomic_load_n(&t->os_done_futex, __ATOMIC_ACQUIRE) != OS_REAPED) continue;
         if (!t->closed && !t->nbody) continue;
         if (best == 0 || t->done_seq < T[best].done_seq) best = i;
     }
@@ -2375,7 +2379,11 @@ static int promote_asio_thread(thr *t, int kind)
 {
     if (kind == SS_ASIO_NONE) return 0;
     if (t->ps.prio < 15) t->ps.prio = 15;
-    if (!os_promote_admitted(kind)) return 0;
+    /* ResumeThread can admit a pool thread without another scheduler turn to reclaim returned workers. */
+    if (!os_promote_admitted(kind)) {
+        reap_os_threads();
+        if (!os_promote_admitted(kind)) return 0;
+    }
     t->os_pool = kind == SS_ASIO_POOL;
     return try_promote_os(t);
 }

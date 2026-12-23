@@ -514,7 +514,7 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
       expect(rt.osThreadsAlive).toBe(0);
       expect(rt.osThreadSpawns).toBe(2);
       created[1].onmessage?.({ data: { t: 'done', tid: 2 } });
-      expect(created[1].terminated).toBe(2);
+      expect(created[1].terminated).toBe(1);
       expect(rt.osThreadsAlive).toBe(0);
     } finally {
       vi.unstubAllGlobals();
@@ -837,15 +837,24 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
       const { rt, attachRefs } = makeRuntime({ onOsWake: () => woke++ });
       const { memory } = await attachRefs(makeSharedMemModule());
       const doneFutexPtr = 64;
-      (
-        rt as unknown as { spawnOsWorker(tid: number, c: number, t: number, p: number, d: number): number }
-      ).spawnOsWorker(3, 0, 0, 0, doneFutexPtr);
+      const spawn = (): number =>
+        (
+          rt as unknown as { spawnOsWorker(tid: number, c: number, t: number, p: number, d: number): number }
+        ).spawnOsWorker(3, 0, 0, 0, doneFutexPtr);
+      expect(spawn()).toBe(1);
       const word = new Int32Array(memory.buffer);
       expect(Atomics.load(word, doneFutexPtr >>> 2)).toBe(0);
       created[0]?.onerror?.({ message: 'the worker crashed' });
       expect(Atomics.load(word, doneFutexPtr >>> 2)).toBe(2);
       expect(woke).toBe(1);
       expect(rt.osThreadsAlive).toBe(0);
+      Atomics.store(word, doneFutexPtr >>> 2, 0); // C has reaped and is reusing the slot.
+      expect(spawn()).toBe(1);
+      created[0]?.onerror?.({ message: 'stale worker error' });
+      created[0]?.onmessage?.({ data: { t: 'done', tid: 3 } });
+      expect(Atomics.load(word, doneFutexPtr >>> 2)).toBe(0);
+      expect(woke).toBe(1);
+      expect(rt.osThreadsAlive).toBe(1);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -859,6 +868,11 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     releaseThreadJoin(memory, 128);
     releaseThreadJoin(memory, 128);
     expect(word[32]).toBe(2);
+    for (const state of [3, 4]) {
+      Atomics.store(word, 32, state);
+      releaseThreadJoin(memory, 128);
+      expect(word[32]).toBe(state);
+    }
   });
 
   it('a cooperative thread that fails ends the run once, as a failure (not an exit of the guest): the exit is told with the failure, and an idle that is still pending is not resumed (A-03)', async () => {

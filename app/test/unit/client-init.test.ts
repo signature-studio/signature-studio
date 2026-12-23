@@ -476,3 +476,32 @@ describe('engineFaultPlan: what the page does with an error the engine reports (
     );
   });
 });
+
+describe('the page rate reaches both Workers (Issue #2517)', () => {
+  it('can update the render Worker without changing the engine pacing', () => {
+    g.Worker = FakeWorker;
+    const c = new EngineClient({ ...events, ...canvasOf() });
+    void c.init(manifest, assets);
+    const engine = made[made.length - 2] as FakeWorker;
+    const render = made[made.length - 1] as FakeWorker;
+    const engineInit = engine.posted.length;
+    const renderInit = render.posted.length;
+    c.setRenderHz(120);
+    expect(engine.posted).toHaveLength(engineInit);
+    expect(render.posted.slice(renderInit)).toEqual([{ cmd: 'hz', hz: 120 }]);
+    c.setHz(144);
+    expect(engine.posted.slice(engineInit)).toEqual([{ cmd: 'hz', hz: 144 }]);
+    expect(render.posted).toHaveLength(renderInit + 1);
+  });
+  it('the render Worker starts at the rate in the environment (SS_DWM_HZ, set by applyHz), and at the default without one', () => {
+    g.Worker = FakeWorker;
+    const at = (env: Record<string, string>): number => {
+      const t = { engine: { kind: 'signature-studio-v1', env } } as unknown as Manifest;
+      void new EngineClient({ ...events, ...canvasOf() }).init(t, assets);
+      const render = made[made.length - 1] as FakeWorker;
+      return (render.posted[0] as Extract<ToRender, { cmd: 'init' }>).desk.hz;
+    };
+    expect(at({ SS_DWM_HZ: '120', SS_DISPLAYSETTINGS_FREQUENCY: '120' })).toBe(120);
+    expect(at({})).toBe(60);
+  });
+});

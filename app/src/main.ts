@@ -24,9 +24,9 @@ import { asksBeforeLeaving, stateAfterFirstPixel, takeSessionLock } from './engi
 import {
   applyHz,
   HZ_DEFAULT,
+  HzRecheck,
   hzEnv,
   hzUpdate,
-  measureFrameRate,
   measureStartHz,
   type FrameHost,
   type HzMeasurement,
@@ -617,6 +617,8 @@ function askLazyByteWorker(
 }
 /** A-04: the engine has ended (or never started): the audio output (its AudioContext and timers) and the lazy byte server are let go */
 function releaseEngineResources(): void {
+  hzTrackEnabled = false;
+  hzRecheck.cancel();
   audio?.close();
   lazyByteWorker?.terminate();
   lazyByteWorker = null;
@@ -1350,7 +1352,7 @@ const client = new EngineClient({
       'info',
       `the guest took ${hz} Hz for its animation pace (DwmGetCompositionTimingInfo): DwmFlush keeps that pace from now on, a later change of the screen's rate does not change it (Issue #1848)`,
     );
-    hzLatched = hz;
+    hzLatched = true;
     if (app.hz.hz !== hz) {
       app.hz.hz = hz;
       if (app.manifest) Object.assign(app.manifest.engine.env, hzEnv(hz));
@@ -1431,7 +1433,7 @@ const client = new EngineClient({
       runPendingFirstIdle(); // the OPFS clean-up and its asset report wait for the first idle; the lazy downloads began at the engine's start (Issue #2501)
       if (app.screen.asked) followRoom(measureRoom()); // decision 0212: the room may have changed while the engine started
       // the guest may not have taken its rate yet: a re-check once idle settles can still put the screen's rate in (until the guest takes it, Issue #1848)
-      scheduleHzRecheck(150);
+      if (!hzRecheck.pending) scheduleHzRecheck(150);
     }
     app.idles.push({
       at,
@@ -1657,65 +1659,51 @@ function applyHzParam(manifest: Manifest, measured: HzMeasurement | null): void 
   const r = applyHz(measured, manifest.engine.env);
   app.hz.measurement = measured;
   app.hz.hz = r.hz;
+  renderHz = r.hz;
   app.hz.warning = r.warning;
   for (const l of r.lines) addLog(l.level, l.text);
 }
 
-// Event-driven refresh rate re-check: re-measure ONLY on monitor/DPR/resize/visibility changes (eliminates continuous main-thread rAF polling which coalesced pointermove events
-// and added 10-20 ms input latency). Until the guest takes its rate (dwmLatched) a new rate is put into the engine; after that it is not (Issue #1848).
-const HZ_RECHECK_WINDOW_MS = 350;
 let hzTrackEnabled = false;
-let hzRechecking = false;
-let hzRecheckTimer: ReturnType<typeof setTimeout> | null = null;
 let pointerHzMeasured = false;
-let hzLatched: number | null = null;
-function recheckHz(): void {
-  if (!hzTrackEnabled || hzRechecking || document.visibilityState === 'hidden') return;
-  hzRechecking = true;
-  void measureFrameRate(hzFrames, {
-    skipIntervals: 3,
-    windowMs: HZ_RECHECK_WINDOW_MS,
-    minIntervals: 12,
-    giveUpMs: 1000,
-  })
-    .then((m) => {
-      if (m.measuredHz === null) return;
-      pointerHzMeasured = true;
-      app.hz.measurement = m;
-      const hz = hzUpdate(app.hz.hz, m, hzLatched);
-      if (hz === null) return;
-      addLog(
-        'info',
-        `display refresh rate ${hz} Hz for the engine (the page's requestAnimationFrame measures ${m.measuredHz.toFixed(1)} Hz now)`,
-      );
-      app.hz.hz = hz;
-      if (app.manifest) Object.assign(app.manifest.engine.env, hzEnv(hz));
-      client.setHz(hz);
-    })
-    .finally(() => {
-      hzRechecking = false;
-    });
+let hzLatched = false;
+let renderHz = HZ_DEFAULT;
+const hzRecheck = new HzRecheck(hzFrames, () => document.visibilityState !== 'hidden', applyHzRecheck);
+function applyHzRecheck(m: HzMeasurement): void {
+  if (m.measuredHz === null) return;
+  pointerHzMeasured = true;
+  app.hz.measurement = m;
+  const update = hzUpdate({ render: renderHz, guest: app.hz.hz, latched: hzLatched }, m);
+  if (update.render !== null) {
+    renderHz = update.render;
+    client.setRenderHz(renderHz);
+  }
+  const hz = update.guest;
+  if (hz === null) return;
+  addLog(
+    'info',
+    `display refresh rate ${hz} Hz for the engine (the page's requestAnimationFrame measures ${m.measuredHz.toFixed(1)} Hz now)`,
+  );
+  app.hz.hz = hz;
+  if (app.manifest) Object.assign(app.manifest.engine.env, hzEnv(hz));
+  client.setHz(hz);
 }
-function scheduleHzRecheck(delayMs = 400): void {
-  if (!hzTrackEnabled) return;
-  if (hzRecheckTimer !== null) clearTimeout(hzRecheckTimer);
-  hzRecheckTimer = setTimeout(() => {
-    hzRecheckTimer = null;
-    recheckHz();
-  }, delayMs);
+function scheduleHzRecheck(delayMs?: number): void {
+  if (hzTrackEnabled) hzRecheck.schedule(delayMs);
 }
 function installHzTracking(): void {
   if (hzTrackEnabled) return;
   hzTrackEnabled = true;
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') scheduleHzRecheck();
+    else hzRecheck.cancel();
   });
   window.addEventListener('resize', () => scheduleHzRecheck());
   window.addEventListener('focus', () => scheduleHzRecheck());
   window.addEventListener(
     'pointerdown',
     () => {
-      if (!pointerHzMeasured && !hzRechecking && hzRecheckTimer === null) {
+      if (!pointerHzMeasured && !hzRecheck.pending) {
         scheduleHzRecheck();
       }
     },
@@ -1978,6 +1966,7 @@ async function boot(): Promise<void> {
     const startEngineWithDownloads = wireLazyDownloads(lazyRefs, lazyShared, store, recorder, keep);
     startEngineWithDownloads(() => client.start()); // Issue #2501 (L-035): the background downloads begin with the engine's start, before its first idle
     installHzTracking();
+    if (app.hz.measurement?.measuredHz === null) scheduleHzRecheck();
   } catch (e) {
     releaseEngineResources(); // the start failed: nothing of the engine's runs on (no exit is told for a start that did not begin)
     if (e instanceof LoadError) {

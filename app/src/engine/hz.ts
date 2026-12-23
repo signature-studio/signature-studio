@@ -1,6 +1,5 @@
-// The refresh rate of the virtual display the guest is paced by (decision 0182; the runtime side is decision 0166: lift/runtime/ss_thread.c reads SS_DWM_HZ and SS_DISPLAYSETTINGS_FREQUENCY from the engine's
-// environment, 24..1000, default 60). The page measures the rate of requestAnimationFrame for `windowMs` and rounds it to the nearest standard rate (STANDARD_HZ, nearest in the ratio sense; the highest standard rate is 120, so a faster screen gets 120: decision 0268); if requestAnimationFrame
-// does not deliver enough frames (a hidden tab, a browser that stops it) the answer is the default and the page says so. It passes the SAME value for both variables.
+// The page measures requestAnimationFrame and rounds it to the nearest standard rate. The result initializes both the renderer and the virtual display's
+// SS_DWM_HZ and SS_DISPLAYSETTINGS_FREQUENCY (decision 0182). A later measurement can update the renderer even after the guest has cached its virtual refresh rate.
 // Everything here is pure: the frame clock and the timer are passed in (test/unit/hz.test.ts), the page wires them to requestAnimationFrame and setTimeout (main.ts).
 
 export const HZ_MIN = 24;
@@ -27,12 +26,17 @@ export function roundToStandardHz(measured: number): number {
   return best;
 }
 
-/** the update after a re-measurement (the page's frame clock, once the engine runs): the rate to put into the engine, or null when there is nothing to put. A measurement that found too few frames puts nothing (the rate in use stands); so does the rate in use.
- * `latched`: the rate the guest has taken (parseDwmLatch); once it has, nothing is put, because the guest's cached tick fixes the pace it was given (Issue #1848). */
-export function hzUpdate(current: number | null, measured: HzMeasurement, latched: number | null): number | null {
-  if (latched !== null || measured.measuredHz === null) return null;
-  const hz = roundToStandardHz(measured.measuredHz);
-  return hz === current ? null : hz;
+/** The renderer tracks the physical refresh independently of the guest's cached animation tick (Issue #1848). */
+export function hzUpdate(
+  current: { render: number; guest: number | null; latched: boolean },
+  measured: HzMeasurement,
+): { render: number | null; guest: number | null } {
+  if (measured.measuredHz === null) return { render: null, guest: null };
+  const hz = measured.hz;
+  return {
+    render: hz === current.render ? null : hz,
+    guest: current.latched || hz === current.guest ? null : hz,
+  };
 }
 
 // The prefix is not "fle: ": the harness reads the newest "fle: " line as the engine's stop reason (exit-message.ts), and this line is not a reason.
@@ -50,6 +54,17 @@ export function hzEnv(hz: number): Record<string, string> {
   return { SS_DWM_HZ: String(hz), SS_DISPLAYSETTINGS_FREQUENCY: String(hz) };
 }
 
+/** the time between two frames of the desktop's render loop, ms, for a rate (a rate out of 24..1000 or not a number is the default: 60 Hz is 16.67 ms, 120 Hz is 8.33 ms) */
+export function framePeriodMs(hz: number): number {
+  const rate = Number.isFinite(hz) && hz >= HZ_MIN && hz <= HZ_MAX ? hz : HZ_DEFAULT;
+  return 1000 / rate;
+}
+
+/** the time a timer-paced frame is due (ms): one period after the last due time, but not before `now`, so a late frame is not repaid with a burst of frames */
+export function nextFrameDue(lastDue: number, now: number, period: number): number {
+  return Math.max(lastDue + period, now);
+}
+
 export interface FrameHost {
   /** calls `cb` with the frame's timestamp (ms, DOMHighResTimeStamp) at the next frame */
   frame(cb: (t: number) => void): void;
@@ -65,6 +80,8 @@ export interface MeasureOptions {
   minIntervals?: number;
   /** S-hz-giveup: after this many ms without enough intervals the answer is the default */
   giveUpMs?: number;
+  /** End sampling early when the caller no longer needs this window. */
+  signal?: AbortSignal;
 }
 export interface HzMeasurement {
   /** the median frame interval's rate, Hz; null when there were not enough frames */
@@ -88,6 +105,7 @@ export function measureFrameRate(host: FrameHost, opts: MeasureOptions = {}): Pr
       if (done) return;
       done = true;
       host.clearTimer(timer);
+      opts.signal?.removeEventListener('abort', finish);
       const iv: number[] = [];
       for (let i = 1; i < stamps.length; i++) iv.push((stamps[i] as number) - (stamps[i - 1] as number));
       const used = iv.slice(skip);
@@ -123,6 +141,11 @@ export function measureFrameRate(host: FrameHost, opts: MeasureOptions = {}): Pr
       });
     };
     const timer = host.setTimer(finish, giveUp);
+    if (opts.signal?.aborted) {
+      finish();
+      return;
+    }
+    opts.signal?.addEventListener('abort', finish, { once: true });
     const tick = (t: number): void => {
       if (done) return;
       stamps.push(t);
@@ -137,16 +160,69 @@ export function measureFrameRate(host: FrameHost, opts: MeasureOptions = {}): Pr
   });
 }
 
+/** Debounce display events and retry a missed sample, without publishing a window from before the latest event. */
+export class HzRecheck {
+  private timer: unknown = null;
+  private attempt: AbortController | null = null;
+  private readonly host: FrameHost;
+  private readonly visible: () => boolean;
+  private readonly measured: (m: HzMeasurement) => void;
+
+  constructor(host: FrameHost, visible: () => boolean, measured: (m: HzMeasurement) => void) {
+    this.host = host;
+    this.visible = visible;
+    this.measured = measured;
+  }
+
+  get pending(): boolean {
+    return this.attempt !== null;
+  }
+
+  schedule(delayMs = 400): void {
+    this.cancel();
+    this.queue(delayMs, 3);
+  }
+
+  cancel(): void {
+    if (this.timer !== null) this.host.clearTimer(this.timer);
+    this.timer = null;
+    this.attempt?.abort();
+    this.attempt = null;
+  }
+
+  private queue(delayMs: number, retries: number): void {
+    const attempt = new AbortController();
+    this.attempt = attempt;
+    this.timer = this.host.setTimer(() => {
+      this.timer = null;
+      if (!this.visible()) {
+        this.attempt = null;
+        return;
+      }
+      void measureFrameRate(this.host, {
+        skipIntervals: 3,
+        windowMs: 350,
+        minIntervals: 12,
+        giveUpMs: 1000,
+        signal: attempt.signal,
+      }).then((m) => {
+        if (attempt.signal.aborted) return;
+        this.attempt = null;
+        if (!this.visible()) return;
+        if (m.measuredHz !== null) this.measured(m);
+        else if (retries > 0) this.queue(2000, retries - 1);
+      });
+    }, delayMs);
+  }
+}
+
 /** the page's visibility for the start measurement: a hidden page delivers no animation frames */
 export interface StartPage {
   hidden(): boolean;
   /** resolves when the page is visible */
   whenVisible(): Promise<void>;
 }
-/** Measures the rate before the engine starts (Issue #1848). The guest takes the rate it is given at its first DwmGetCompositionTimingInfo and keeps that pace for the session,
- * so the engine must not start on a guess. A hidden page is not measured: it waits until it is visible (also when it was hidden at the deadline, and measured again then).
- * A visible page that delivers too few frames by the 900 ms deadline gets the default (60 Hz): the one fallback. The guest then keeps 60 Hz for the session, so on a 120-240 Hz
- * screen its DwmFlush pace is 60 Hz (P2 cost), and a later clean measurement cannot correct it. */
+/** Give a visible page one 900 ms startup window. Further attempts happen off the startup path. A hidden page still waits for visibility. */
 export async function measureStartHz(host: FrameHost, page: StartPage): Promise<HzMeasurement> {
   for (;;) {
     if (page.hidden()) await page.whenVisible();

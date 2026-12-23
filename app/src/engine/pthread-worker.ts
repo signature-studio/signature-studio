@@ -78,12 +78,18 @@ self.onmessage = (ev: MessageEvent<PthreadWorkerInit | XmodModuleMessage | XmodR
     else activeXmod?.receiveCompiledModule(msg.lazyIdx, msg.module);
     return;
   }
-  // a failure before the guest runs is reported to the page as the guest's own errors are (runPthread's try), so the page is never left waiting for this thread
-  runPthread(msg).catch((err: unknown) => {
+  // Publish completion once, including failures during setup, after the last use of the WASM stack and TLS.
+  const finish = (): void => {
     releaseThreadJoin(msg.memory, msg.doneFutexPtr);
-    self.postMessage({ t: 'error', tid: msg.tid, message: String((err as Error)?.stack ?? err) });
     self.postMessage({ t: 'done', tid: msg.tid });
     self.close();
+  };
+  void runPthread(msg).then(finish, (err: unknown) => {
+    try {
+      self.postMessage({ t: 'error', tid: msg.tid, message: String((err as Error)?.stack ?? err) });
+    } finally {
+      finish();
+    }
   });
 };
 
@@ -95,7 +101,6 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     cStackTop,
     tlsPtr,
     pthreadPtr,
-    doneFutexPtr,
     maxPages,
     audioSab,
     midi: midiSab,
@@ -606,13 +611,7 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     if (typeof entry !== 'function') throw new Error('pthread-worker: export ss_os_thread_entry is missing');
     // promising: the guest may suspend in ss_js_xmod_wait, and the thread ends when its body returns
     await wrapPromising(entry)(tid >>> 0);
-  } catch (err: unknown) {
-    flushStreams();
-    self.postMessage({ t: 'error', tid, message: String((err as Error)?.stack ?? err) });
   } finally {
     flushStreams();
-    releaseThreadJoin(memory, doneFutexPtr);
-    self.postMessage({ t: 'done', tid });
-    self.close();
   }
 }

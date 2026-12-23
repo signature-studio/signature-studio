@@ -20,6 +20,8 @@ export interface RenderHandover {
   canvas: OffscreenCanvas;
   port: MessagePort;
   ctl: SharedArrayBuffer;
+  /** the page's refresh rate (24..1000, hz.ts): the pace of the render loop when the Worker has no requestAnimationFrame */
+  hz: number;
 }
 
 /** #1358 (a test aid): a text the engine's memory holds, the one with the most lines: the marker it was found by, its encoding (ASCII, or UTF-16LE), the place (byte offset in the memory), and its non-empty lines */
@@ -118,6 +120,8 @@ export type ToRender =
   | { cmd: 'detached-add'; lid: number; id: number; canvas: OffscreenCanvas }
   | { cmd: 'detached-remove'; lid: number; id: number }
   | { cmd: 'opener-visibility'; hidden: boolean }
+  /** the page's refresh rate (24..1000, hz.ts): the pace of the render loop when the Worker has no requestAnimationFrame */
+  | { cmd: 'hz'; hz: number }
   | { cmd: 'readback'; key: string };
 
 /** C-2: on the MessagePort, the engine Worker to the render Worker. `desk-ready`: the engine has the compositor (scene: the description is drawn with WebGL when the canvas can; glQueue: the plugin GL command queue, which the render Worker replays into each window's WebGL2 canvas, desk-gl.ts replayGl). `frame`: the picture was composed (changed) or the render Worker asked and nothing changed;

@@ -736,14 +736,17 @@ export class WasmRuntime {
         // AUD-01: a guest thread on this pthread sent a message to a MIDI output; it goes to the page as this Worker's own sends do
         this.opts.midiSend?.(m.token >>> 0, m.bytes);
       } else if (m.t === 'done') {
-        this.releaseOsWorker(tid, w);
+        if (this.osWorkers.get(tid) === w) this.releaseOsWorker(tid, w);
       } else if (m.t === 'error') {
+        if (this.osWorkers.get(tid) !== w) return;
         const msg = typeof m.message === 'string' ? m.message : 'OS pthread error';
         this.opts.stderr(`[os-pthread ${tid}] ${msg}`);
         this.opts.onThreadFailed(tid, new Error(msg), msg);
       }
     };
     w.onerror = (ev: ErrorEvent) => {
+      // A queued error from a previous occupant must not mark the new thread's shared done word.
+      if (this.osWorkers.get(tid) !== w) return;
       const msg = ev.message || `OS pthread ${tid} worker error`;
       this.opts.stderr(`[os-pthread ${tid}] ${msg}`);
       this.releaseOsWorker(tid, w);

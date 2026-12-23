@@ -6898,7 +6898,7 @@ static unsigned resident_os(void)
     unsigned i, n = 0;
 
     for (i = 1; i < nthr; i++)
-        if (T[i].is_os && T[i].os_done_futex < 3u) n++;
+        if (T[i].is_os && T[i].os_done_futex != OS_REAPED) n++;
     return n;
 }
 
@@ -7000,11 +7000,30 @@ int main(void)
     CHECK(os_pool_live() == 1u);
     CHECK(os_promote_admitted(SS_ASIO_POOL));
     T[3].os_done_futex = 0u;
-    T[4].os_done_futex = 2u;
+    T[4].state = T_DONE;
+    T[4].closed = 1;
+    T[4].os_done_futex = OS_RETURNED;
     CHECK(os_pool_live() == 2u);
     CHECK(!os_promote_admitted(SS_ASIO_POOL));
-    T[4].os_done_futex = 3u;
+    CHECK(reusable_slot() == 0u);
+    /* A concurrent reaper has claimed the slot but has not finished freeing it. */
+    T[4].os_done_futex = OS_REAPING;
+    reap_os_threads();
+    CHECK(T[4].os_done_futex == OS_REAPING);
+    CHECK(os_pool_live() == 2u);
+    CHECK(reusable_slot() == 0u);
+    CHECK(!os_promote_admitted(SS_ASIO_POOL));
+    /* A promotion at the pool cap must reclaim the returned worker immediately, without a scheduler turn.
+     * The native spawn stub fails, but the completed claim/free/publish must remain visible. */
+    T[4].os_done_futex = OS_RETURNED;
+    CHECK(!promote_asio_thread(&T[5], SS_ASIO_POOL));
+    CHECK(T[4].os_done_futex == OS_REAPED);
+    reap_os_threads();
+    CHECK(T[4].os_done_futex == OS_REAPED);
     CHECK(os_pool_live() == 1u);
+    CHECK(resident_os() <= 4u);
+    CHECK(reusable_slot() == 4u);
+    CHECK(os_promote_admitted(SS_ASIO_POOL));
 
     return 0;
 }

@@ -17,6 +17,7 @@ import type {
 } from './protocol.ts';
 import { newRingBuffer, RingWriter } from '../input/ring.ts';
 import { newDeskControl } from './desk-link.ts';
+import { HZ_DEFAULT } from './hz.ts';
 
 /** the stack of a browser error, when it has one (the event's `error` is any: only a string `stack` is taken) */
 const stackOf = (e: unknown): string | undefined => {
@@ -159,12 +160,15 @@ export class EngineClient {
   windowApiTrace(on: boolean): void {
     this.worker?.postMessage({ cmd: 'window-api-trace', on } satisfies ToWorker);
   }
-  /** Issue #1402: the page's measured rate of requestAnimationFrame; the engine is paced at it from its next idle */
+  /** Issue #1402: the virtual display rate is updated at the engine's next idle unless the guest has latched it. */
   setHz(hz: number): void {
     this.worker?.postMessage({ cmd: 'hz', hz } satisfies ToWorker);
   }
   setFrameRate(fps: number): void {
     this.send({ cmd: 'frame-rate', fps });
+  }
+  setRenderHz(hz: number): void {
+    this.renderSend({ cmd: 'hz', hz });
   }
   /** Issue #1816: a pack the engine started from as bytes is stored now; the engine reads the stored copy from here on */
   packStored(which: 'seed' | 'dll', location: StoredPackLocation): void {
@@ -235,7 +239,13 @@ export class EngineClient {
     this.ring = new RingWriter(sab);
     const ctl = newDeskControl();
     const link = new MessageChannel();
-    const renderDesk: RenderHandover = { canvas: off, port: link.port1, ctl };
+    // the rate the page put into the engine's environment (applyHzParam, hz.ts); a missing one is the default
+    const renderDesk: RenderHandover = {
+      canvas: off,
+      port: link.port1,
+      ctl,
+      hz: Number(manifest.engine.env.SS_DWM_HZ ?? HZ_DEFAULT),
+    };
     r.postMessage({ cmd: 'init', desk: renderDesk } satisfies ToRender, [off, link.port1]);
     const desk: DeskHandover = { ring: sab, ctl, port: link.port2 };
     transfer.push(link.port2);

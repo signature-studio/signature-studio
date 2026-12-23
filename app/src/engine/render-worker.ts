@@ -19,9 +19,14 @@ import { QuietClock } from './desk-sleep.ts';
 import { decodeGlRecords, GlQueueReader } from './gl-bridge.ts';
 import { GlRecovery } from './gl-recovery.ts';
 import { resyncAfterFailure, resyncWait, watchContextLoss, type ContextLossTarget } from './ctx-resync.ts';
+import { framePeriodMs, HZ_DEFAULT, nextFrameDue } from './hz.ts';
 import type { EngineToRender, FromWorker, RenderToEngine, ToRender } from './protocol.ts';
 
-declare const self: DedicatedWorkerGlobalScope;
+declare const self: {
+  onmessage: ((ev: MessageEvent<ToRender>) => void) | null;
+  postMessage(message: FromWorker, transfer: Transferable[]): void;
+  requestAnimationFrame?(callback: FrameRequestCallback): number;
+};
 
 const TIME_ORIGIN = performance.timeOrigin;
 const nowAbs = (): number => TIME_ORIGIN + performance.now();
@@ -104,7 +109,7 @@ let lastReport = 0;
 const presentedAt: number[] = [];
 const displayedAt: number[] = [];
 let answers: number[] = [];
-const hasRaf = typeof (self as unknown as { requestAnimationFrame?: unknown }).requestAnimationFrame === 'function';
+const hasRaf = typeof self.requestAnimationFrame === 'function';
 let displayFrames: number | null = hasRaf ? 0 : null;
 let pendingCommit = false;
 const pendingAnswers: number[] = [];
@@ -129,17 +134,25 @@ function ask(): boolean {
     toEngine({ cmd: 'want' });
     return true;
   }
-  if (!waiting || (gate && !gate.busy)) gate?.request();
+  // The scheduler can consume WANT even while a previous MessagePort question is still in flight.
+  gate?.request();
   if (waiting) return false;
   waiting = true;
   toEngine({ cmd: 'want' });
   return true;
 }
 
+/** the render loop's frame period (ms) and the time its next frame is due: a Worker without requestAnimationFrame paces the loop by timers at the page's rate (120 Hz: 8.33 ms, not a fixed 16 ms) */
+let framePeriod = framePeriodMs(HZ_DEFAULT);
+let nextFrameAt = 0;
 function nextFrame(): void {
-  const g = self as unknown as { requestAnimationFrame?: (cb: () => void) => number };
-  if (g.requestAnimationFrame) g.requestAnimationFrame(frame);
-  else setTimeout(frame, 16);
+  if (self.requestAnimationFrame) {
+    self.requestAnimationFrame(frame);
+    return;
+  }
+  const now = performance.now();
+  nextFrameAt = nextFrameDue(nextFrameAt, now, framePeriod);
+  setTimeout(frame, nextFrameAt - now);
 }
 
 /** Commits uploaded WebGL2 textures to the drawing buffer strictly inside requestAnimationFrame so swapchain presentation stays vsync-aligned and tear-free. */
@@ -276,25 +289,10 @@ function replayPluginGl(): void {
 function frame(): void {
   if (!loopOn) return;
   replayPluginGl();
+  // Compose can overlap the GPU commit: only upload reads the shared scene and holds its gate.
+  if (ask()) counters.ticks++;
   commitPending();
   if (detached.size) commitDetached();
-  if (softwareRender) {
-    const now = performance.now();
-    if (!waiting && now - lastSwWantAt >= SW_WANT_MS) {
-      lastSwWantAt = now;
-      gate?.request();
-      waiting = true;
-      counters.ticks++;
-      toEngine({ cmd: 'want' });
-    }
-  } else {
-    gate?.request();
-    if (!waiting) {
-      waiting = true;
-      counters.ticks++;
-      toEngine({ cmd: 'want' });
-    }
-  }
   if (quiet.sleepAfterFrame(performance.now())) {
     loopOn = false;
     sleepPoll();
@@ -350,6 +348,9 @@ self.onmessage = (ev: MessageEvent<ToRender>) => {
     case 'opener-visibility':
       openerHidden = m.hidden;
       syncHiddenPoll();
+      break;
+    case 'hz':
+      framePeriod = framePeriodMs(m.hz);
       break;
   }
 };
@@ -421,6 +422,7 @@ function addDetached(lid: number, id: number, surface: OffscreenCanvas): void {
 function init(desk: Extract<ToRender, { cmd: 'init' }>['desk']): void {
   canvas = desk.canvas;
   port = desk.port;
+  framePeriod = framePeriodMs(desk.hz);
   gate = new DeskGate(desk.ctl);
   port.onmessage = (ev: MessageEvent<EngineToRender>) => onEngine(ev.data);
   watchContextLoss(canvas as unknown as ContextLossTarget, {
