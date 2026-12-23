@@ -15,6 +15,13 @@ import { fileURLToPath } from 'node:url';
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const RUN_WORKER = path.join(REPO, 'tools', 'harness', 'run-worker.sh');
 
+const GIT_ENV = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_TERMINAL_PROMPT: '0',
+};
+
 const FAKE_OPENCODE = `#!/usr/bin/env bash
 set -euo pipefail
 cat > /dev/null
@@ -37,7 +44,7 @@ case "$MODE" in
   nonzero-clean-commit)
     echo "fixed" > work.txt
     git add work.txt
-    git commit -qm "work"
+    git -c commit.gpgsign=false -c tag.gpgsign=false commit -qm "work"
     echo "Committed clean fix and ran tests."
     echo "post-turn telemetry disconnect" >&2
     exit 1
@@ -45,7 +52,7 @@ case "$MODE" in
   nonzero-dirty-commit)
     echo "part1" > work.txt
     git add work.txt
-    git commit -qm "part1"
+    git -c commit.gpgsign=false -c tag.gpgsign=false commit -qm "part1"
     echo "halfway" > partial.txt
     echo "stream terminated mid-edit" >&2
     exit 1
@@ -62,11 +69,17 @@ function setupRepo(dir) {
   const tmp = path.join(dir, 'tmp');
   fs.mkdirSync(repo);
   fs.mkdirSync(tmp);
-  const git = (...a) => execFileSync('git', a, { cwd: repo, encoding: 'utf8' }).trim();
+  const git = (...a) =>
+    execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...a], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: GIT_ENV,
+    }).trim();
   git('init', '-q', '-b', 'main');
   git('config', 'user.email', 't@example.com');
   git('config', 'user.name', 'T');
   git('config', 'commit.gpgsign', 'false');
+  git('config', 'tag.gpgsign', 'false');
   fs.writeFileSync(path.join(repo, 'AGENTS.md'), 'AGENTS\n');
   git('add', 'AGENTS.md');
   git('commit', '-qm', 'init');
@@ -89,7 +102,7 @@ function runWorker(ctx, mode, extraEnv = {}) {
     cwd: ctx.repo,
     encoding: 'utf8',
     env: {
-      ...process.env,
+      ...GIT_ENV,
       ISSUE: '2497',
       MAIN_SHA: ctx.mainSha,
       RUNNER_TEMP: ctx.tmp,

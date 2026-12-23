@@ -30,17 +30,33 @@ function withTempDir(fn) {
   }
 }
 
+const GIT_ENV = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_TERMINAL_PROMPT: '0',
+};
+
+function runGit(cwd, args, opts = {}) {
+  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], {
+    cwd,
+    env: GIT_ENV,
+    ...opts,
+  });
+}
+
 function initGitRepo(repoDir) {
-  execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
-  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
-  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
-  execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: repoDir });
+  runGit(repoDir, ['init', '-b', 'main'], { stdio: 'ignore' });
+  runGit(repoDir, ['config', 'user.email', 'test@example.com']);
+  runGit(repoDir, ['config', 'user.name', 'Test']);
+  runGit(repoDir, ['config', 'commit.gpgsign', 'false']);
+  runGit(repoDir, ['config', 'tag.gpgsign', 'false']);
   fs.mkdirSync(path.join(repoDir, 'guard'), { recursive: true });
   fs.writeFileSync(path.join(repoDir, 'guard', 'scan.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
-  execFileSync('git', ['add', 'guard/scan.sh'], { cwd: repoDir });
-  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
-  execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: repoDir });
-  return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+  runGit(repoDir, ['add', 'guard/scan.sh']);
+  runGit(repoDir, ['commit', '-m', 'init'], { stdio: 'ignore' });
+  runGit(repoDir, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+  return runGit(repoDir, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 }
 
 describe('worker stage=spec producer -> redact -> report -> BridgeStateDO fast-halt', () => {
@@ -105,7 +121,7 @@ exit 0
         cwd: repoDir,
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...GIT_ENV,
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: REPO_FULL,
           GH_TOKEN: 'tok',
@@ -128,7 +144,7 @@ exit 0
         cwd: repoDir,
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...GIT_ENV,
           HOME: fakeHome,
           XDG_CONFIG_HOME: path.join(fakeHome, '.config'),
           ISSUE: '2662',
@@ -237,7 +253,7 @@ exit 0
         cwd: repoDir,
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...GIT_ENV,
           HOME: fakeHome,
           XDG_CONFIG_HOME: path.join(fakeHome, '.config'),
           ISSUE: '2662',

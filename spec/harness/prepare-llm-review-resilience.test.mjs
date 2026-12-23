@@ -26,18 +26,30 @@ const REPO = resolve(HERE, '..', '..');
 const PREPARE_SH = join(REPO, 'tools', 'harness', 'prepare-llm-review.sh');
 const RESOLVE_MJS = join(REPO, 'tools', 'harness', 'resolve-review-pr.mjs');
 
+const GIT_ENV = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_TERMINAL_PROMPT: '0',
+};
+
 function createGitFixture(workDir, prNumber) {
   const originDir = join(workDir, 'origin.git');
   const seedDir = join(workDir, 'seed');
   const checkoutDir = join(workDir, 'checkout');
   const gitEnv = {
-    ...process.env,
+    ...GIT_ENV,
     GIT_AUTHOR_NAME: 'Test',
     GIT_AUTHOR_EMAIL: 'test@example.com',
     GIT_COMMITTER_NAME: 'Test',
     GIT_COMMITTER_EMAIL: 'test@example.com',
   };
-  const git = (cwd, args) => execFileSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' }).trim();
+  const git = (cwd, args) =>
+    execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], {
+      cwd,
+      env: gitEnv,
+      encoding: 'utf8',
+    }).trim();
 
   mkdirSync(originDir, { recursive: true });
   git(originDir, ['init', '--bare', '-b', 'main']);
@@ -125,7 +137,7 @@ exit 1
       cwd: checkoutDir,
       encoding: 'utf8',
       env: {
-        ...process.env,
+        ...GIT_ENV,
         PATH: `${fakeBin}:${process.env.PATH}`,
         GH_REPO: 'signature-studio/signature-studio',
         PR_NUMBER: String(prNumber),
@@ -203,7 +215,7 @@ exit 1
       cwd: checkoutDir,
       encoding: 'utf8',
       env: {
-        ...process.env,
+        ...GIT_ENV,
         PATH: `${fakeBin}:${process.env.PATH}`,
         GH_REPO: 'signature-studio/signature-studio',
         PR_NUMBER: String(prNumber),
@@ -302,7 +314,7 @@ exit 1
       cwd: checkoutDir,
       encoding: 'utf8',
       env: {
-        ...process.env,
+        ...GIT_ENV,
         PATH: `${fakeBin}:${process.env.PATH}`,
         GH_REPO: 'signature-studio/signature-studio',
         PR_NUMBER: String(prNumber),
@@ -338,7 +350,7 @@ exit 1
       cwd: checkoutDir,
       encoding: 'utf8',
       env: {
-        ...process.env,
+        ...GIT_ENV,
         PATH: `${fakeBin}:${process.env.PATH}`,
         GH_REPO: 'signature-studio/signature-studio',
         PR_NUMBER: String(prNumber),
