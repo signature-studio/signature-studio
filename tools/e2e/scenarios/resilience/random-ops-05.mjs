@@ -8,8 +8,6 @@ const ID = 'resilience/random-ops-05';
 
 export default defineScenario({
   id: ID,
-  expectFail: 'new',
-  expectStop: 'new',
   covers: INPUT_FEATURES,
   displays: ['4k-dpr1', '4k-random'],
   async run({ guest, page, log }) {
