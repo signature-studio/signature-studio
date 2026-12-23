@@ -376,8 +376,15 @@ export async function openRegState(log: Log, onFault?: (message: string) => void
     if (run) await run;
   }
 
-  const userStore = opfsStreamStore(async () => root as OpfsDirLike);
-  const userFiles = new OpfsUserFiles(userStore, new OpfsFs(root as unknown as FileSystemDirectoryHandle), onFault);
+  // WEB-07: a cleanup that fails after its change was decided is the page's log only (no storage notice)
+  const cleanupFault = (message: string): void => log('warn', message);
+  const userStore = opfsStreamStore(async () => root as OpfsDirLike, cleanupFault);
+  const userFiles = new OpfsUserFiles(
+    userStore,
+    new OpfsFs(root as unknown as FileSystemDirectoryHandle),
+    onFault,
+    cleanupFault,
+  );
   try {
     await userStore.sweepStages();
   } catch (e) {

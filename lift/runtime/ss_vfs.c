@@ -1011,9 +1011,11 @@ void ss_imp_CreateFileW(void)
         }
         if (n->host && !n->opens && host_io.open) {
             uint64_t stored = n->size;
+            int writes = wr || app || disp == 2 || disp == 5;
             if (!host_io.open(host_ctx, n->host - 1u, &stored)) {
                 vp_free(&v);
-                fail(30, SS_INVALID_HANDLE_VALUE);
+                /* an open that writes (or truncates) fails as the other host writes do: ERROR_WRITE_FAULT; a read-only open keeps ERROR_READ_FAULT */
+                fail(writes ? 29 : 30, SS_INVALID_HANDLE_VALUE);
                 return;
             }
             /* a truncation still pending (host_cut_old) keeps the logical size: the host bytes past it are the old file's, not the file's */
@@ -1275,9 +1277,10 @@ uint64_t ss_vfs_crt_open(const uint16_t *w, size_t n, unsigned rd, unsigned wr, 
         }
         if (node->host && !node->opens && host_io.open) {
             uint64_t stored = node->size;
+            int writes = wr || app || disp == 2 || disp == 5;
             if (!host_io.open(host_ctx, node->host - 1u, &stored)) {
                 vp_free(&v);
-                *err = 30;
+                *err = writes ? 29 : 30;
                 return 0;
             }
             if (!node->trunc) node->size = stored;

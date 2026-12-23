@@ -56,6 +56,8 @@ uint64_t ss_gdi_cursor_current(void) __attribute__((weak));
 uint64_t ss_monitor_resolve(const char *api, int intersects, uint32_t flags) __attribute__((weak));
 int ss_monitor_rect_intersects(int32_t l, int32_t t, int32_t r, int32_t b) __attribute__((weak));
 int ss_gdi_region_set_rect(uint64_t h, int32_t l, int32_t t, int32_t r, int32_t b) __attribute__((weak));
+/* WEB-07: the storage notice the page asked for is shown by the owner thread's message retrieval (ss_wall_ia2.c); weak, so that a unit-test link of this file without ss_wall_ia2.c still links */
+int ss_msgbox_storage_notice_take(void) __attribute__((weak));
 int ss_gdi_region_pieces(uint64_t h, int32_t (*out)[4], uint32_t max, uint32_t *n) __attribute__((weak));   /* decision 0247 */
 int ss_gdi_region_set_pieces(uint64_t h, const int32_t (*p)[4], uint32_t n) __attribute__((weak));   /* decision 0247 */
 int ss_gdi_region_covers(uint64_t h, int32_t l, int32_t t, int32_t r, int32_t b) __attribute__((weak));
@@ -2449,6 +2451,7 @@ void ss_imp_GetMessageW(void)
         int pos;
         ss_tmsg m;
 
+        if (ss_msgbox_storage_notice_take) ss_msgbox_storage_notice_take();
         ss_win_process_sent(api);
         if (ss_thread_queue_lock) ss_thread_queue_lock();
         pos = ss_thread_queue_find(q, fh, fmin, fmax);
@@ -2540,6 +2543,7 @@ void ss_imp_PeekMessageW(void)
     }
     q = ss_thread_queue(ss_thread_current(), 1);
     if (!filter_ok(fh)) ss_stop(api, "hWnd is not a live window of the calling thread, NULL or -1: the page gives no failure value for PeekMessage (decision 0122)");
+    if (ss_msgbox_storage_notice_take) ss_msgbox_storage_notice_take();
     if (want_sent) ss_win_process_sent(api);
     {
         ss_tmsg m;

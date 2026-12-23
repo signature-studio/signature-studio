@@ -56,10 +56,11 @@ export function describeError(e: unknown): string {
   return `${n ?? 'Error'}: ${m}`;
 }
 
-/** where the page's files live: always the browser's persistent OPFS (no ramfs fallback). */
+/** where the page's files live: always the browser's persistent OPFS (no ramfs fallback). `leftover` names the probe file the check could not remove: the storage works, so it is reported, not a failure (ADR-010). */
 export interface StorageRoot {
   root: Dir;
   persistent: true;
+  leftover?: string;
 }
 
 export interface OpfsNavigator {
@@ -73,18 +74,34 @@ export async function detectRoot(nav: OpfsNavigator = navigator): Promise<Storag
   try {
     const d = await nav.storage.getDirectory();
     const probe = `.ss-probe-${Math.random().toString(36).slice(2, 10)}`; // unique per tab: Firefox allows one writable per file
+    let failure: { error: unknown } | null = null;
+    let leftover: string | undefined;
     try {
       const w = await (await d.getFileHandle(probe, { create: true })).createWritable();
-      await w.write(new Uint8Array([1]));
-      await w.close();
+      try {
+        await w.write(new Uint8Array([1]));
+        await w.close();
+      } catch (error) {
+        // an open writable keeps the probe locked: it is given up here, so that the removal below can run
+        await w.abort().catch(() => {
+          /* the write has failed already: its error is the one reported */
+        });
+        throw error;
+      }
       if ((await (await d.getFileHandle(probe)).getFile()).size !== 1)
         throw new FsError('failed', 'The browser stored a different number of bytes than were written.');
-    } finally {
-      await d.removeEntry(probe).catch(() => {
-        /* nothing to remove */
-      });
+    } catch (error) {
+      failure = { error };
     }
-    return { root: d, persistent: true };
+    try {
+      await d.removeEntry(probe);
+    } catch (error) {
+      // a probe that was never created has nothing to remove: that is not a failure of the removal
+      if ((error as { name?: string })?.name !== 'NotFoundError')
+        leftover = `${probe} could not be removed (${describeError(error)})`;
+    }
+    if (failure) throw failure.error;
+    return leftover === undefined ? { root: d, persistent: true } : { root: d, persistent: true, leftover };
   } catch (e) {
     if (e instanceof FsError) throw e;
     const name = (e as { name?: string })?.name;

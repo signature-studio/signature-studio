@@ -3466,6 +3466,7 @@ static int host_refuse_writes;
 static int host_partial_write;
 static int host_writes_ok = -1;   /* -1: no limit; else the writes that still succeed before the next one fails */
 static int host_refuse_close;
+static int host_refuse_open;
 static int host_reads_left = -1;   /* -1: no limit; else the reads that still succeed before the next one fails */
 
 static int host_close_commit;
@@ -3527,6 +3528,7 @@ static int host_open_fn(void *ctx, unsigned file, uint64_t *size)
     struct stat st;
     (void)ctx;
     (void)file;
+    if (host_refuse_open) return 0;
     if (fstat(host_fd, &st) != 0) return 0;
     *size = (uint64_t)st.st_size;
     return 1;
@@ -4875,6 +4877,39 @@ static void test_host_delete_on_close(void)
     fclose(tmp);
 }
 
+/* Issue #2786 (WEB-07): a streamed user file the host refuses to open reaches the guest as ERROR_WRITE_FAULT (29) for a write open and as ERROR_READ_FAULT (30) for a read open;
+ * the file is not opened by the failed call, and a later open that the host accepts works. */
+static void test_host_open_refused(void)
+{
+    static const char path[] = "C:\\Users\\user\\refused.flp";
+    ss_vfs_host_io io = { .read = host_read_fn, .write = host_write_fn, .truncate = host_truncate_fn, .close = host_close_fn, .open = host_open_fn };
+    const uint32_t share = FILE_SHARE_READ_ | FILE_SHARE_WRITE_;
+    uint16_t w[260];
+    uint64_t h, size, wt;
+    unsigned opens;
+    FILE *tmp = tmpfile();
+
+    CHECK(tmp != NULL);
+    host_fd = fileno(tmp);
+    CHECK(ftruncate(host_fd, (off_t)4096) == 0);
+    ss_vfs_host_set_io(&io, NULL);
+    to_utf16(path, w, 260u);
+    CHECK(ss_vfs_put_host_file(w, 0, 4096, 0x20u, SS_VFS_CLOCK_START) == 0);
+
+    host_refuse_open = 1;
+    h = call_create_file(path, GENERIC_WRITE_, share, OPEN_EXISTING_);
+    CHECK(h == SS_INVALID_HANDLE_VALUE && g_last_err == 29u);
+    h = call_create_file(path, GENERIC_READ_, share, OPEN_EXISTING_);
+    CHECK(h == SS_INVALID_HANDLE_VALUE && g_last_err == 30u);
+    host_refuse_open = 0;
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 2 && size == 4096 && opens == 0);
+
+    h = call_create_file(path, GENERIC_WRITE_, share, OPEN_EXISTING_);
+    CHECK(h != SS_INVALID_HANDLE_VALUE);
+    call_close(h);
+    fclose(tmp);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "watch") == 0) {
@@ -4951,6 +4986,10 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && strcmp(argv[1], "host-delete") == 0) {
         test_host_delete_on_close();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "host-open-refused") == 0) {
+        test_host_open_refused();
         return 0;
     }
     test_vfs_save();
@@ -5120,6 +5159,12 @@ fn vfs_reopen_after_a_refused_truncating_save_cuts_the_old_bytes() {
 #[test]
 fn vfs_delete_on_close_removes_a_streamed_user_file_at_its_last_close() {
     run_vfs_suite("host-delete");
+}
+
+/// Issue #2786 (WEB-07): a streamed user file the host refuses to open reaches the guest as ERROR_WRITE_FAULT for a write open and as ERROR_READ_FAULT for a read open.
+#[test]
+fn vfs_refused_open_of_a_streamed_user_file_is_a_write_fault_for_a_write_open_and_a_read_fault_for_a_read_open() {
+    run_vfs_suite("host-open-refused");
 }
 
 /// Issue #2253: a listing writes `enum-dir` (the count and the request), and under Plugin database\Installed also `enum-dir-entries` (the count and
@@ -10362,6 +10407,29 @@ static void suite_osnotice(void)
     CHECK(call_box(0, 0, "t", "c") == 1);
 }
 
+/* WEB-07: a storage notice the page asked for is shown by the owner thread's next message retrieval (GetMessageW): the box takes the Enter of the script, the retrieval
+ * then returns the message the script posts, and a notice that was shown is not shown again */
+static void suite_storagenotice(void)
+{
+    static const step seq[2] = { { OP_KEY, 0, 0x0D, 0 }, { OP_TIMER, 0, 0, 0 } };
+    uint8_t msg[64];
+
+    memset(msg, 0, sizeof msg);
+    set_script(seq, 2);
+    ss_msgbox_storage_notice_request();
+    R[1] = (uint64_t)(uintptr_t)msg;
+    R[2] = 0;
+    R[8] = 0;
+    R[9] = 0;
+    R[4] = (uint64_t)(uintptr_t)&gstack[256];
+    ss_imp_GetMessageW();
+    CHECK(R[0] == 1);
+    CHECK(cur == 2);
+    CHECK(g_outer != 0 && !ss_win_hwnd_is_live(g_outer));
+    CHECK(*(uint32_t *)(msg + SS_MSG_OFF_MESSAGE) == SS_WM_TIMER);
+    CHECK(ss_msgbox_storage_notice_take() == 0);
+}
+
 /* a guest's MessageBox on an OS worker thread stops by name (the child process ends with 0 at the stop, see ss_stop) */
 static void suite_osstop(void)
 {
@@ -10399,6 +10467,7 @@ int main(int argc, char **argv)
     else if (strcmp(suite, "sentmsg") == 0) suite_sentmsg();
     else if (strcmp(suite, "osnotice") == 0) suite_osnotice();
     else if (strcmp(suite, "osstop") == 0) suite_osstop();
+    else if (strcmp(suite, "storagenotice") == 0) suite_storagenotice();
     else if (strcmp(suite, "title") == 0) suite_title();
     else {
         fprintf(stderr, "unknown suite `%s`\n", suite);
@@ -10539,6 +10608,12 @@ fn msgbox_modal_notice_from_an_os_worker_thread_is_not_stopped_and_leaves_the_ow
 #[test]
 fn msgbox_modal_box_from_an_os_worker_thread_stops_by_name() {
     run_msgbox_suite("osstop");
+}
+
+/// Issue #2786 (WEB-07): a storage notice the page asked for is shown at the owner thread's next GetMessageW, and only once.
+#[test]
+fn msgbox_storage_notice_requested_by_the_page_is_shown_at_the_next_message_retrieval() {
+    run_msgbox_suite("storagenotice");
 }
 
 #[test]

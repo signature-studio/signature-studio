@@ -237,6 +237,18 @@ export async function extractZip(
   const created = (await ctx.fs.stat(destDir)) === null;
   const written: string[] = [];
   const made: string[] = [];
+  /** a removal that fails leaves its part of the unpack in the folder: it is kept here and reported, never dropped (a file that was never written has nothing to remove) */
+  const stuck: { path: string; reason: string }[] = [];
+  /** a stuck path is reported as the other failures are: relative to the unpack's folder, as the archive names it */
+  const within = (p: string): string => (p.startsWith(destDir + '/') ? p.slice(destDir.length + 1) : p);
+  const tidy = (p: string): Promise<void> =>
+    ctx.fs.remove(p).then(
+      () => {},
+      (r: unknown) => {
+        if ((r as { name?: string })?.name !== 'NotFoundError')
+          stuck.push({ path: within(p), reason: `could not be removed: ${describe(r)}` });
+      },
+    );
   const ensured = new Set<string>();
   const ensure = async (dir: string): Promise<void> => {
     if (ensured.has(dir)) return;
@@ -295,7 +307,7 @@ export async function extractZip(
           if (got !== e.size) throw new ZipError(`size ${got} instead of ${e.size}`);
           if (crc !== e.crc32) throw new ZipError(`CRC-32 mismatch (the zip is damaged)`);
         } catch (err) {
-          await ctx.fs.remove(path).catch(() => {});
+          await tidy(path);
           bytes -= got;
           throw err;
         }
@@ -312,14 +324,19 @@ export async function extractZip(
     if (e instanceof Cancelled) {
       result.cancelled = true;
     } else {
-      if (created) await ctx.fs.remove(destDir).catch(() => {});
+      if (created) await tidy(destDir);
       else {
-        for (const f of written) await ctx.fs.remove(f).catch(() => {});
-        for (const d of made.reverse()) await ctx.fs.remove(d).catch(() => {});
+        for (const f of written) await tidy(f);
+        for (const d of made.reverse()) await tidy(d);
+      }
+      if (stuck.length > 0) {
+        const Failure = e instanceof ZipLimitError ? ZipLimitError : ZipError;
+        throw new Failure(`${describe(e)}; ${stuck.map((s) => `${s.path} ${s.reason}`).join('; ')}`, { cause: e });
       }
       throw e;
     }
   }
+  result.failed.push(...stuck);
   result.bytes = bytes;
   return result;
 }

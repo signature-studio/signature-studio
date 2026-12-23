@@ -371,6 +371,14 @@ export class SigEngine {
     return true;
   }
 
+  /** WEB-07 (lift/harness/sigengine_idle.c ss_g3_storage_notice): the engine shows its notice of a storage write that was not kept; false when the wasm has no such export */
+  storageNotice(): boolean {
+    const ex = this.instance?.exports as Record<string, unknown> | undefined;
+    if (typeof ex?.ss_g3_storage_notice !== 'function') return false;
+    (ex.ss_g3_storage_notice as () => void)();
+    return true;
+  }
+
   /** decision 0193: hands the person's answer to the suspended engine; false when the engine is not waiting for this dialog */
   answerFileDlg(id: number, answer: unknown): boolean {
     return this.runtime.answerFileDlg(id, answer);

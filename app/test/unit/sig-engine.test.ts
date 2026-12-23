@@ -10,6 +10,7 @@ import {
   type EngineHost,
 } from '../../src/engine/sig-engine.ts';
 import { hostPackFromBytes } from '../../src/engine/hostfiles.ts';
+import { StorageNotice } from '../../src/engine/storage-notice.ts';
 
 const u32 = (v: number): number[] => {
   const out: number[] = [];
@@ -435,5 +436,46 @@ describe('SigEngine: a file drop (Issue #2252 prerequisite; ss_g3_drop_files)', 
     );
     expect(() => eng.dropFiles(1, 2, ['a'])).toThrow('trap');
     expect(freed).toEqual([2048]);
+  });
+});
+
+describe('SigEngine: the storage notice (WEB-07; ss_g3_storage_notice)', () => {
+  const withExports = async (ex: Record<string, unknown>) => {
+    const eng = await SigEngine.create(manifest(), await assets(), host().h);
+    (eng as unknown as { instance: unknown }).instance = { exports: ex };
+    return eng;
+  };
+  it('storageNotice calls ss_g3_storage_notice once and answers true', async () => {
+    let calls = 0;
+    const eng = await withExports({
+      ss_g3_storage_notice: () => {
+        calls++;
+      },
+    });
+    expect(eng.storageNotice()).toBe(true);
+    expect(calls).toBe(1);
+  });
+  it('storageNotice is false, and calls nothing, when the wasm lacks the export', async () => {
+    const eng = await withExports({ ss_g3_mouse: () => 1 });
+    expect(eng.storageNotice()).toBe(false);
+  });
+  it('a queued notice reaches the engine at the idle that takes it, once; a wasm without the export keeps it queued', async () => {
+    let calls = 0;
+    const tell = (): void => {};
+    const notice = new StorageNotice(tell);
+    const eng = await withExports({
+      ss_g3_storage_notice: () => {
+        calls++;
+      },
+    });
+    notice.fault('OPFS file I/O failed: a write');
+    notice.fault('OPFS file I/O failed: another write');
+    expect(notice.deliver(() => eng.storageNotice())).toBe(true);
+    expect(notice.deliver(() => eng.storageNotice())).toBe(false);
+    expect(calls).toBe(1);
+    const old = await withExports({});
+    notice.fault('OPFS file I/O failed: a later write');
+    expect(notice.deliver(() => old.storageNotice())).toBe(false);
+    expect(notice.pending).toBe(1);
   });
 });
