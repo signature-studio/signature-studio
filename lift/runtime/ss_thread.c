@@ -185,6 +185,9 @@ typedef struct {
     ss_tqueue q;
     uint64_t tr_site;   /* Issue #1502: the return address of the last traced wait of this thread (the trace prints a wait when its call site changes) */
     uint64_t slices;    /* Issue #2694: the progress slices that this thread ran (counted with pst.slices; a place that is given to a new thread starts at 0), shown by boot_sched_note */
+    uint64_t wall_us;   /* Issue #3030: the whole microseconds of the boot wall clock that this thread had the processor (boot_acct_point), shown by boot_sched_note */
+    unsigned depth_max; /* Issue #3030: the deepest callback depth seen at a scheduler point of this thread (boot_acct_point) */
+    uint64_t loop_slices; /* Issue #3030: the ss_loop_slice calls of this thread */
 } thr;
 
 static thr T[SS_THREAD_MAX];
@@ -688,6 +691,9 @@ void ss_thread_wake_event(uint64_t h)
 }
 
 /* ---- the switch ---- */
+static void boot_acct_point(double now_ms);
+static int boot_idle_seen;
+
 static void free_pending(void)
 {
     thr *p = pending_free;
@@ -719,6 +725,8 @@ static void switch_to(unsigned to)
     if (from->state != T_DONE) save_ctx(&from->g);
     if (!t->started) t->g.tdepth = trace_depth ? trace_depth() : 0;
     tlog("switch", cur, to);
+    /* Charge the tail of the scheduler turn to the outgoing thread before changing cur. */
+    if (!boot_idle_seen && ss_audio_now_ms) boot_acct_point(ss_audio_now_ms());
     cur = to;
     t->state = T_RUNNING;
     load_ctx(&t->g);
@@ -738,7 +746,6 @@ static void switch_to(unsigned to)
  * priority level of the thread (the same page); all threads of this environment are in ONE process, so only the level orders them: for every class the table of the page is non-decreasing in the level (IDLE -15, LOWEST -2, BELOW_NORMAL -1, NORMAL 0,
  * ABOVE_NORMAL 1, HIGHEST 2, TIME_CRITICAL 15; the REALTIME levels -7..6 between them), so the level stands for the base priority. Off by default (ss_thread_set_priorities): every thread then counts as priority 0 and the rotation of decision 0122 is unchanged. Not modelled: the dynamic boosts (Learn "Priority Boosts"), THREAD_MODE_BACKGROUND_BEGIN's effect on the CPU priority (the pages say nothing about its value). */
 static int prio_on;
-static int boot_idle_seen;
 static int boot_wall_clock;
 static unsigned low_prio_rr;
 void ss_thread_set_priorities(int on) { prio_on = on; }
@@ -1165,10 +1172,34 @@ static const char *boot_sched_state(const thr *t)
     }
 }
 
+/* Issue #3030: the accounting behind the acct and T0 wait fields of boot_sched_note. While no idle has been seen, each scheduler point charges the whole microseconds of the wall clock (ss_audio_now_ms)
+ * since the previous point to the thread that was running (cur), and keeps the deepest callback depth of that thread. An audio wait is charged to the thread that made it. The counters only add integers. */
+static int boot_acct_on;
+static uint64_t boot_acct_us;
+
+static void boot_acct_point(double now_ms)
+{
+    uint64_t us;
+    unsigned depth;
+
+    if (boot_idle_seen) return;
+    depth = ss_callback_depth();
+    if (depth > T[cur].depth_max) T[cur].depth_max = depth;
+    if (now_ms < 0.0) {
+        boot_acct_on = 0;
+        return;
+    }
+    us = (uint64_t)(now_ms * 1000.0 + 0.5);
+    /* The clock does not go back (ss_audio_now_ms): a step back is not charged, so the sum would differ from the advance */
+    if (boot_acct_on && us >= boot_acct_us) T[cur].wall_us += us - boot_acct_us;
+    boot_acct_on = 1;
+    boot_acct_us = us;
+}
+
 static void boot_sched_note(double now_ms)
 {
-    char list[2048];
-    size_t k = 0;
+    char list[2048], acct[2048], wait0[400];
+    size_t k = 0, a = 0;
     unsigned i;
     int paced;
     uint64_t now = now_ticks();
@@ -1183,8 +1214,14 @@ static void boot_sched_note(double now_ms)
     for (i = 0; i < nthr && k + 64u < sizeof list; i++)
         k += (size_t)snprintf(list + k, sizeof list - k, " %u:%d:%s:%" PRIu64, i, (int)prio_of(i), boot_sched_state(&T[i]), T[i].slices);
     if (i < nthr) snprintf(list + k, sizeof list - k, " +%u more", nthr - i);
-    fprintf(stderr, "boot-sched: vclock %" PRIu64 " ms, audio %.1f ms, paced %d, running thread %u, waits %" PRIu64 " (%.1f ms real), min_dt skips %" PRIu64 ", low turns %" PRIu64 ", low gate closed %" PRIu64 "; threads index:priority:state:slices%s\n",
-            now / SS_TICKS_PER_MS, now_ms, paced, cur, boot_sched_waits, (double)boot_sched_wait_us / 1000.0, boot_sched_mindt_skips, boot_sched_lowprio_turns, boot_sched_lowprio_gate_closed, list);
+    acct[0] = 0;
+    for (i = 0; i < nthr && a + 80u < sizeof acct; i++)
+        a += (size_t)snprintf(acct + a, sizeof acct - a, " %u:%" PRIu64 ":%u:%" PRIu64, i, T[i].wall_us, T[i].depth_max, T[i].loop_slices);
+    if (i < nthr) snprintf(acct + a, sizeof acct - a, " +%u more", nthr - i);
+    if (T[0].state == T_WAITING) describe_wait(&T[0], wait0, sizeof wait0);
+    else snprintf(wait0, sizeof wait0, "none (%s)", boot_sched_state(&T[0]));
+    fprintf(stderr, "boot-sched: vclock %" PRIu64 " ms, audio %.1f ms, paced %d, running thread %u, waits %" PRIu64 " (%.1f ms real), min_dt skips %" PRIu64 ", low turns %" PRIu64 ", low gate closed %" PRIu64 "; threads index:priority:state:slices%s; acct index:wall_us:depth:loop_slices%s; T0 wait: %s\n",
+            now / SS_TICKS_PER_MS, now_ms, paced, cur, boot_sched_waits, (double)boot_sched_wait_us / 1000.0, boot_sched_mindt_skips, boot_sched_lowprio_turns, boot_sched_lowprio_gate_closed, list, acct, wait0);
 }
 
 static int schedule_ex(int slice)
@@ -1205,6 +1242,7 @@ static int schedule_ex(int slice)
         now_ms = ss_audio_now_ms ? ss_audio_now_ms() : -1.0;
         boot_wall_clock = now_ms >= 0.0;
         if (now_ms >= 0.0) last_sched_ms = now_ms;
+        boot_acct_point(now_ms);
         if (!boot_idle_seen) boot_sched_note(now_ms);
         audio_block_update(now_ms, cur != 0 && !T[cur].is_dwm && prio_of(cur) > 0);
         vclock_wall_sync(now_ms);
@@ -1547,6 +1585,7 @@ static int try_deep_callback_step(thr *t, unsigned depth, int count_deferred)
     if (ss_audio_poll_in_callback) ss_audio_poll_in_callback();
     desk_offer_in_callback();
     now_ms = ss_audio_now_ms ? ss_audio_now_ms() : -1.0;
+    boot_acct_point(now_ms);
     if (now_ms >= 0.0 && ss_thread_wall_paced()) {
         double frame_ms = 1000.0 / (double)ss_display_hz();
         double ui_poll = frame_ms < 4.0 ? frame_ms : 4.0;
@@ -1614,6 +1653,7 @@ void ss_thread_dwm_catchup(void)
     vclock_wall_sync(now_ms);
     poll_waiters();
     dwm = pick_other_dwm();
+    boot_acct_point(now_ms);
     if (dwm >= 0) {
         T[cur].state = T_READY;
         switch_to((unsigned)dwm);
@@ -1675,6 +1715,7 @@ void ss_loop_slice(void)
     unsigned depth;
 
     if (ss_is_os_worker) return;
+    T[cur].loop_slices++;
     ss_loop_limit = ss_loop_count + SS_LOOP_SLICE_BACKEDGES;
     if (!preempt_armed || nthr < 2) return;
     t = &T[cur];

@@ -7194,9 +7194,12 @@ static pthread_mutex_t M = PTHREAD_MUTEX_INITIALIZER;
 static int lock_in_switch;
 static int fin_seen;
 static unsigned fidx;
+static unsigned switch_delay_us;
 
 void ss_audio_switch_note(unsigned from, unsigned to)
 {
+    g_wall_ms += switch_delay_us / 1000.0;
+    switch_delay_us = 0;
     if (fin_seen && to == fidx) {
         fprintf(stderr, "a finished thread (%u) was scheduled again\n", fidx);
         abort();
@@ -7646,6 +7649,96 @@ static void scenario_boot_first_wait_ready_workers(void)
             fw_elapsed_ms(), g_wall_ms - 100.0, (g_wall_ms - 100.0) / fw_elapsed_ms());
 }
 
+/* Issue #3030: the boot accounting (boot_acct_point) of a paced boot window. The first thread waits for FW_WAIT_MS of virtual time while ACCT_WORKERS ready threads of the same priority run
+ * ss_loop_slice, each slice moving the fake wall clock by FW_SLICE_MS. The first scheduler point opens the window, and every whole microsecond after it is charged to one
+ * thread: the sum over all threads is exactly the fake time that the window advanced. Each thread records the callback depth it runs at (the first thread 1, a new thread 0, as load_ctx gives it),
+ * and each ss_loop_slice call is counted for its thread. */
+#define ACCT_WORKERS 3u
+#define ACCT_FIRST_SWITCH_US 250u
+static unsigned acct_calls[ACCT_WORKERS + 1u];
+static int acct_stop;
+
+static void acct_worker(uint64_t arg)
+{
+    if (arg) CHECK(T[0].wall_us == arg); /* The first handoff still belongs to T[0], not to the worker. */
+    while (!acct_stop) {
+        acct_calls[cur]++;
+        g_wall_ms += FW_SLICE_MS;
+        ss_loop_slice();
+    }
+}
+
+static int acct_all_done(void)
+{
+    unsigned i;
+
+    for (i = 1; i <= ACCT_WORKERS; i++)
+        if (!ss_thread_is_done(i)) return 0;
+    return 1;
+}
+
+static void scenario_boot_accounting(void)
+{
+    uint64_t h[ACCT_WORKERS + 1u], charged = 0, base_us, end_us;
+    unsigned i, waits;
+
+    g_audio_playing = 1;
+    g_wall_ms = 100.0;
+    base_us = (uint64_t)(g_wall_ms * 1000.0 + 0.5);
+    fw_t0 = ss_sys_clock_ticks();
+    ss_thread_set_priorities(1);
+    for (i = 1; i <= ACCT_WORKERS; i++) {
+        h[i] = ss_thread_spawn(acct_worker, i == 1u ? ACCT_FIRST_SWITCH_US : 0);
+        CHECK(h[i] != 0 && handle_index(h[i]) == (int)i);
+    }
+    switch_delay_us = ACCT_FIRST_SWITCH_US;
+    fw_wait_until_3s("CloseSplash");
+    CHECK(fw_elapsed_ms() >= (double)FW_WAIT_MS);
+    acct_stop = 1;
+    for (waits = 0; !acct_all_done() && waits < 100000u; waits++) ss_thread_sleep("wait for the workers", 1);
+    CHECK(acct_all_done());
+
+    end_us = (uint64_t)(g_wall_ms * 1000.0 + 0.5);
+    for (i = 0; i <= ACCT_WORKERS; i++) charged += T[i].wall_us;
+    fprintf(stderr, "boot-accounting: the window advanced %llu us of fake wall time, the threads were charged %llu us\n",
+            (unsigned long long)(end_us - base_us), (unsigned long long)charged);
+    CHECK(charged == end_us - base_us);
+    CHECK(T[0].depth_max == 1u);
+    for (i = 1; i <= ACCT_WORKERS; i++) CHECK(T[i].depth_max == 0u);
+    for (i = 1; i <= ACCT_WORKERS; i++) CHECK(acct_calls[i] > 0 && T[i].loop_slices == acct_calls[i] && T[i].wall_us > 0);
+}
+
+/* Issue #3030: a scheduler point inside nested callbacks (depth 3: ss_loop_slice -> try_deep_callback_step, which gives no processor there) is recorded in the depth of its thread,
+ * and its wall time is charged to that thread. */
+#define NESTED_SLICES 4u
+static void nested_callbacks_body(uint64_t arg)
+{
+    unsigned k;
+
+    (void)arg;
+    ss_callback_depth_set(3u);
+    for (k = 0; k < NESTED_SLICES; k++) {
+        g_wall_ms += FW_SLICE_MS;
+        ss_loop_slice();
+    }
+    ss_callback_depth_set(0u);
+}
+
+static void scenario_boot_accounting_nested_callbacks(void)
+{
+    uint64_t h;
+    unsigned waits;
+
+    g_audio_playing = 1;
+    g_wall_ms = 100.0;
+    h = ss_thread_spawn(nested_callbacks_body, 0);
+    CHECK(h != 0 && handle_index(h) == 1);
+    for (waits = 0; !ss_thread_is_done(1) && waits < 100000u; waits++) ss_thread_sleep("wait for the nested callbacks", 1);
+    CHECK(ss_thread_is_done(1));
+    CHECK(T[1].depth_max == 3u);
+    CHECK(T[1].loop_slices == NESTED_SLICES && T[1].wall_us > 0);
+}
+
 /* Issue #2999: the back edge of a spin-wait (ss_spin_tick) at depth 1 keeps the scheduler points of ss_loop_slice: a point that is not yet due (less than 0.8 ms after the last one) is skipped. */
 static void idle_body(uint64_t arg)
 {
@@ -7734,6 +7827,8 @@ int main(int argc, char **argv)
     else if (argc == 2 && strcmp(argv[1], "boot-splash-behind-spinning-first-thread") == 0) scenario_boot_splash_behind_spinning_first_thread(1);
     else if (argc == 2 && strcmp(argv[1], "boot-floor-keeps-higher-priority") == 0) scenario_boot_floor_keeps_higher_priority();
     else if (argc == 2 && strcmp(argv[1], "boot-first-wait-ready-workers") == 0) scenario_boot_first_wait_ready_workers();
+    else if (argc == 2 && strcmp(argv[1], "boot-accounting") == 0) scenario_boot_accounting();
+    else if (argc == 2 && strcmp(argv[1], "boot-accounting-nested-callbacks") == 0) scenario_boot_accounting_nested_callbacks();
     else if (argc == 2 && strcmp(argv[1], "spin-keeps-loop-interval") == 0) scenario_spin_keeps_the_loop_interval();
     else if (argc == 2 && strcmp(argv[1], "spin-deep-yields-after-the-long-spin") == 0) scenario_spin_deep_yields_after_the_long_spin();
     else if (argc == 2 && strcmp(argv[1], "first-thread-exit") == 0) scenario_first_thread_exit_ends_the_process();
@@ -7871,6 +7966,51 @@ fn boot_first_thread_is_released_after_its_wait_while_ready_threads_loop() {
     assert!(
         run.status.success(),
         "the first thread wait with ready threads failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+/// Issue #3030: in a paced boot window the wall time that the threads were charged adds up to the fake time that the window advanced (exact, the clock is in whole
+/// microseconds), and the boot-sched line ends with the per-thread accounting (acct) and the wait of the first thread (T0 wait).
+#[test]
+fn boot_sched_line_accounts_the_wall_time_of_each_thread() {
+    let run = run_native_thread_harness_output("boot_accounting", "boot-accounting");
+    eprint!("{}", String::from_utf8_lossy(&run.stderr));
+    assert!(
+        run.status.success(),
+        "the boot accounting failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let line = stderr
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("boot-sched:"))
+        .unwrap_or_else(|| panic!("no boot-sched line:\n{stderr}"));
+    assert!(
+        line.contains("; acct index:wall_us:depth:loop_slices 0:") && line.contains("; T0 wait: "),
+        "the boot-sched line lacks the accounting fields:\n{line}",
+    );
+    assert!(
+        stderr.lines().any(|l| l.starts_with("boot-sched:")
+            && l.contains(", paced 1,")
+            && l.contains("; T0 wait: CloseSplash: sleep, deadline ")),
+        "the paced boot-sched line lacks the actual T0 wait:\n{stderr}",
+    );
+}
+
+/// Issue #3030: a scheduler point inside nested callbacks (depth 3) records that depth for its thread, although ss_loop_slice gives no processor there.
+#[test]
+fn boot_accounting_records_the_depth_of_nested_callbacks() {
+    let run = run_native_thread_harness_output("boot_accounting_nested", "boot-accounting-nested-callbacks");
+    eprint!("{}", String::from_utf8_lossy(&run.stderr));
+    assert!(
+        run.status.success(),
+        "the nested callback accounting failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
         run.status,
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr),
