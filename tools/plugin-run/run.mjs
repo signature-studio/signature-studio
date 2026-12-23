@@ -121,14 +121,27 @@ const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** the name as the lookup compares it: case, spaces and hyphens do not count */
 export const keyOf = (s) => String(s).toLowerCase().replace(/[\s-]+/g, '');
 
+const isSafeVst3Stem = (stem) =>
+  stem.length > 0 &&
+  stem !== '.' &&
+  stem !== '..' &&
+  !stem.includes('..') &&
+  !/[<>:"|?*]/.test(stem) &&
+  [...stem].every((c) => c.charCodeAt(0) >= 0x20);
+
+/** extracts the safe display stem `<Name>` from an external VST3 guest path (`VST3\<Name>.vst3` under Common Files\VST3, matching plugins.rs and plugin-rows.mjs, Issue #1838); returns null otherwise */
+export function externalVst3Stem(guest) {
+  const raw = String(guest ?? '');
+  if (raw.includes('/')) return null;
+  const dirs = raw.split('\\');
+  if (dirs.length !== 2 || !/^VST3$/i.test(dirs[0] ?? '') || !/\.vst3$/i.test(dirs[1])) return null;
+  const stem = dirs[1].slice(0, -5);
+  return isSafeVst3Stem(stem) ? stem : null;
+}
+
 /** whether a plugin.tsv guest path names an external VST3 module (`VST3\<Name>.vst3` under Common Files\VST3, Issue #1838) with a safe single-segment filename stem */
 export function isExternalVst3Guest(guest) {
-  const raw = String(guest ?? '');
-  if (raw.includes('/')) return false;
-  const dirs = raw.split('\\');
-  if (dirs.length !== 2 || !/^VST3$/i.test(dirs[0]) || !/\.vst3$/i.test(dirs[1])) return false;
-  const stem = dirs[1].slice(0, -5);
-  return stem.length > 0 && stem !== '.' && stem !== '..' && !stem.includes('..') && !/[<>:"|?*]/.test(stem) && [...stem].every((c) => c.charCodeAt(0) >= 0x20);
+  return externalVst3Stem(guest) !== null;
 }
 
 /** the effect and instrument rows of lift/plugins: one per main DLL (role 本体) whose key starts with effects. or generators.; `name` is the plug-in's folder in the guest ("Fruity Balance", "Sytrus") or the .vst3 stem for external VST3 rows ("OTT", "Vital", "kHs Filter"), `stem` the DLL's key without .dll, `isExternal` true for external VST3 rows */
@@ -144,8 +157,9 @@ export function effectRows(pluginsDir = PLUGINS_DIR) {
       if (r.role !== '本体' || !/^(effects|generators)\./.test(r.key ?? '')) continue;
       const guest = String(r.guest ?? '');
       const dirs = guest.split('\\');
-      const isExternal = isExternalVst3Guest(guest);
-      const name = isExternal ? dirs[1].replace(/\.vst3$/i, '') : (dirs.length >= 2 ? dirs[dirs.length - 2] : folder);
+      const vst3Stem = externalVst3Stem(guest);
+      const isExternal = vst3Stem !== null;
+      const name = isExternal ? vst3Stem : (dirs.length >= 2 ? dirs[dirs.length - 2] : folder);
       rows.push({ folder, name, key: r.key, stem: r.key.replace(/\.dll$/i, ''), isExternal });
     }
   }

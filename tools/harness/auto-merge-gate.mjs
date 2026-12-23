@@ -76,12 +76,17 @@ export const REVIEW_GATE_FILES = new Set([
   '.github/workflows/dispatch.yml',
   '.github/actions/run-e2e/action.yml',
   '.github/actions/setup-external-extra/action.yml',
+  '.github/actions/setup-external-extra/manifest-groups.sh',
+  '.github/actions/restore-external-extra/action.yml',
+  '.github/actions/restore-external-extra/verify-restored.sh',
   'tools/harness/mint-app-token.sh',
   'tools/harness/mint-app-token.mjs',
   'tools/harness/extract-external-extra.sh',
   'tools/harness/external-extra-mode.mjs',
   'ci/external-extra.tsv',
+  'ci/external-installers.txt',
   'ci/artifacts.lock',
+  'inputs/external-plugins.tsv',
   'tools/e2e/run.mjs',
   'tools/e2e/judge.jq',
   'tools/e2e/judge-coverage.jq',
@@ -200,8 +205,41 @@ export function isDependabotAllowedFiles(files = []) {
   });
 }
 
+const PLUGIN_TSV_RE = /^lift\/plugins\/(?:.+\/)?plugin\.tsv$/;
+const BUILTIN_PLUGIN_GUEST_RE = /^(?:Plugins|Shared|System)\\/i;
+
+/**
+ * Fail-closed human-merge hold for external plugin manifest activations (OP-B4 / ADR-016):
+ * Returns true if any PR file adds/modifies a non-FL-builtin row (outside Plugins\, Shared\, System\)
+ * in lift/plugins/<folder>/plugin.tsv, renames a plugin.tsv, or omits/truncates its diff patch.
+ * Built-in FL Studio plugin.tsv edits and pure removals remain eligible for auto-merge.
+ */
+export function touchesExternalPluginManifest(files = []) {
+  for (const f of files ?? []) {
+    const names = fileNames(f);
+    if (!names.some((name) => PLUGIN_TSV_RE.test(name))) continue;
+    if (typeof f !== 'object' || f === null) return true;
+    const status = String(f.status ?? '').toLowerCase();
+    if (status === 'removed') continue;
+    if (status === 'renamed') return true;
+    if (typeof f.patch !== 'string' || f.patch.trim().length === 0) return true;
+    for (const line of f.patch.split(/\r?\n/)) {
+      if (!line.startsWith('+') || line.startsWith('+++')) continue;
+      const body = line.slice(1);
+      if (!body || /^\s*$/.test(body) || body.startsWith('#')) continue;
+      const cols = body.split('\t');
+      if (cols[0] === 'key' && cols[1] === 'guest') continue;
+      if (cols.length < 5) return true;
+      if (!BUILTIN_PLUGIN_GUEST_RE.test(cols[1] ?? '')) return true;
+    }
+  }
+  return false;
+}
+
 export function touchesReviewGateFiles(files = []) {
-  return files.some((f) => fileNames(f).some((name) => REVIEW_GATE_FILES.has(name)));
+  return (
+    files.some((f) => fileNames(f).some((name) => REVIEW_GATE_FILES.has(name))) || touchesExternalPluginManifest(files)
+  );
 }
 
 export function touchesProtectedHarness(files = []) {

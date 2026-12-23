@@ -39,7 +39,7 @@ runs:
         path: lift/out-app/external-extra/small
         key: external-extra-small-${{ steps.extra-keys.outputs.small }}
         lookup-only: ${{ steps.extra-keys.outputs.need_small != 'true' && 'true' || 'false' }}
-    - id: ext-massive
+    - id: ext-massive-xl
       if: github.event_name != 'merge_group' || steps.extra-keys.outputs.need_massive_xl == 'true'
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -81,7 +81,7 @@ runs:
         lookup-only: ${{ steps.extra-keys.outputs.need_softube != 'true' && 'true' || 'false' }}
     - name: Extract missing external-extra groups from R2_ARTIFACT
       if: >-
-        github.event_name != 'merge_group' && (steps.ext-small.outputs.cache-hit != 'true' || steps.ext-massive.outputs.cache-hit != 'true'
+        github.event_name != 'merge_group' && (steps.ext-small.outputs.cache-hit != 'true' || steps.ext-massive-xl.outputs.cache-hit != 'true'
         || steps.ext-kilohearts.outputs.cache-hit != 'true' || steps.ext-bundles.outputs.cache-hit != 'true'
         || steps.ext-softube.outputs.cache-hit != 'true')
       shell: bash
@@ -89,7 +89,7 @@ runs:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-art-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-art-secret-key }}
         HIT_SMALL: ${{ steps.ext-small.outputs.cache-hit }}
-        HIT_MASSIVE_XL: ${{ steps.ext-massive.outputs.cache-hit }}
+        HIT_MASSIVE_XL: ${{ steps.ext-massive-xl.outputs.cache-hit }}
         HIT_KILOHEARTS: ${{ steps.ext-kilohearts.outputs.cache-hit }}
         HIT_BUNDLES: ${{ steps.ext-bundles.outputs.cache-hit }}
         HIT_SOFTUBE: ${{ steps.ext-softube.outputs.cache-hit }}
@@ -102,7 +102,7 @@ runs:
       with:
         path: lift/out-app/external-extra/small
         key: external-extra-small-${{ steps.extra-keys.outputs.small }}
-    - if: github.event_name != 'merge_group' && steps.ext-massive.outputs.cache-hit != 'true'
+    - if: github.event_name != 'merge_group' && steps.ext-massive-xl.outputs.cache-hit != 'true'
       uses: runs-on/cache/save@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
@@ -138,6 +138,7 @@ runs:
       if: github.event_name != 'merge_group' || steps.extra-keys.outputs.need_any == 'true'
       shell: bash
       env:
+        EXTRA_GROUPS: ${{ steps.extra-keys.outputs.groups }}
         NEED_SMALL: ${{ steps.extra-keys.outputs.need_small }}
         NEED_MASSIVE_XL: ${{ steps.extra-keys.outputs.need_massive_xl }}
         NEED_KILOHEARTS: ${{ steps.extra-keys.outputs.need_kilohearts }}
