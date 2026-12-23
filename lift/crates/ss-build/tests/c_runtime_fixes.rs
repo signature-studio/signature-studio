@@ -19105,6 +19105,119 @@ fn crt_vital_dynamic_cast_answers_from_the_x64_class_hierarchy() {
     );
 }
 
+/// Issue #3093: the throw stop of _CxxThrowException names the thrown type. The objects live in one guest array whose start is the image base, so an RVA is an
+/// offset into it; each object's vtable[-1] holds a synthetic COL (signature 1) with the TypeDescriptor's name 0x10 bytes past its RVA. The probe accepts the
+/// array only, so a vfptr outside it and a NULL object both give "型名不明". The stop is caught by ss_plugin_guard_fault and the stop lines go to stderr.
+const C_CXX_THROW_TYPE_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+uint64_t R[16];
+
+void ss_imp__CxxThrowException(void);
+
+static jmp_buf stop_point;
+static const char *stop_api;
+static uint8_t guest[0x1000] __attribute__((aligned(16)));
+
+#define GUEST_BASE ((uint64_t)(uintptr_t)guest)
+
+int ss_guest_readable(uint64_t a)
+{
+    return a >= GUEST_BASE && a < GUEST_BASE + sizeof guest;
+}
+
+void ss_plugin_guard_fault(const char *api)
+{
+    stop_api = api;
+    longjmp(stop_point, 1);
+}
+
+static void put(uint32_t off, uint64_t v, unsigned n)
+{
+    memcpy(guest + off, &v, n);
+}
+
+/* The object at obj has the vfptr of the vtable at vt; vtable[-1] is the COL at col, whose pTypeDescriptor (an RVA) is td, and the name is at td + 0x10. */
+static void put_throwable(uint32_t obj, uint32_t vt, uint32_t col, uint32_t td, const char *name)
+{
+    put(obj, GUEST_BASE + vt, 8);
+    put(vt - 8, GUEST_BASE + col, 8);
+    put(col, 1, 4);
+    put(col + 4, 0, 4);
+    put(col + 8, 0, 4);
+    put(col + 12, td, 4);
+    put(col + 16, 0, 4);
+    put(col + 20, col, 4);
+    memcpy(guest + td + 0x10, name, strlen(name) + 1);
+}
+
+static int expect_stop(uint64_t obj)
+{
+    R[1] = obj;
+    if (setjmp(stop_point) == 0) {
+        ss_imp__CxxThrowException();
+        fprintf(stderr, "FAIL _CxxThrowException returned instead of stopping\n");
+        return 1;
+    }
+    if (strcmp(stop_api, "_CxxThrowException") != 0) {
+        fprintf(stderr, "FAIL _CxxThrowException stopped by the name %s\n", stop_api);
+        return 1;
+    }
+    return 0;
+}
+
+int main(void)
+{
+    int failed = 0;
+
+    put_throwable(0x000, 0x100, 0x200, 0x300, ".?AVlength_error@std@@");
+    put(0x008, GUEST_BASE + 0x400, 8);
+    memcpy(guest + 0x400, "vector too long", 16);
+    put_throwable(0x500, 0x600, 0x700, 0x800, ".?AVVitalError@@");
+    put(0x900, 0x20000, 8);
+
+    failed |= expect_stop(GUEST_BASE + 0x000);
+    failed |= expect_stop(GUEST_BASE + 0x500);
+    failed |= expect_stop(GUEST_BASE + 0x900);
+    failed |= expect_stop(0);
+    return failed;
+}
+"#;
+
+#[test]
+fn cxx_throw_stop_line_names_the_thrown_type() {
+    let run = run_linked_c_harness_output(
+        "cxx_throw_type",
+        C_CXX_THROW_TYPE_HARNESS,
+        &["ss_env.c"],
+        "-O1",
+        &[],
+        &["-no-pie", "-Wl,--unresolved-symbols=ignore-all"],
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "C harness `cxx_throw_type` failed (status {:?}):\nstderr:\n{stderr}",
+        run.status,
+    );
+    for line in [
+        "fle: _CxxThrowException: a C++ exception is thrown (type .?AVlength_error@std@@, what \"vector too long\"): C++ exception unwinding is not modelled, the run stops here\n",
+        "fle: _CxxThrowException: a C++ exception is thrown (type .?AVVitalError@@): C++ exception unwinding is not modelled, the run stops here\n",
+    ] {
+        assert!(stderr.contains(line), "stop line missing: {line}stderr:\n{stderr}");
+    }
+    let unknown = "fle: _CxxThrowException: a C++ exception is thrown (型名不明): C++ exception unwinding is not modelled, the run stops here\n";
+    assert_eq!(
+        stderr.matches(unknown).count(),
+        2,
+        "an unreadable vfptr and a NULL object must both give 型名不明:\nstderr:\n{stderr}",
+    );
+}
+
 /// Issue #2892 (HeartCore): the answers of the ws2_32, user32 and kernel32 walls that HeartCore.core_64 imports and that no row answered before,
 /// run natively (ss_wall_net.c, ss_wall_heartcore.c). The values are the ones the pages give: ntohl and ntohs reverse the bytes, inet_pton and
 /// inet_ntop convert the a.b.c.d form (a short buffer gives WSAENOBUFS, a choice of the runtime), the Winsock calls answer WSANOTINITIALISED or

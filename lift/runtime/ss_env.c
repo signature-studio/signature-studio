@@ -725,9 +725,67 @@ void ss_imp__purecall(void)
     ss_stop("_purecall", "a pure virtual function is called: the run stops here");
 }
 
+/* Issue #3093: the stop line of a throw names the thrown type. The type is read as __RTDynamicCast reads it (ss_crt_vital.c): vtable[-1] of the
+ * exception object is the Complete Object Locator (signature 1, the x64 layout), and its pTypeDescriptor gives the name ".?AV<class>@@" 0x10 bytes past the
+ * descriptor's start. A guest address is read only when the probe ss_guest_readable accepts it (guest_read_ok, ss_thread.c), so a NULL or wild pointer
+ * gives no name. */
+#define CXX_TYPE_NAME_MAX 512u
+#define CXX_WHAT_MAX 256u
+#define CXX_WHY_MAX 1024u
+
+int ss_guest_readable(uint64_t a) __attribute__((weak));
+
+static int cxx_readable(uint64_t a, uint64_t n)
+{
+    if (a < UINT64_C(0x10000) || a > UINT64_C(0xFFFF0000) - n) return 0;
+    return ss_guest_readable != NULL && ss_guest_readable(a) != 0 && ss_guest_readable(a + n - 1u) != 0;
+}
+
+/* Copies the NUL-terminated string at the guest address a into dst (cap bytes at most; a longer string is cut). 0 when a byte is not readable. */
+static int cxx_read_cstr(uint64_t a, char *dst, size_t cap)
+{
+    size_t i;
+
+    for (i = 0; i + 1 < cap; i++) {
+        if (!cxx_readable(a + i, 1)) return 0;
+        dst[i] = (char)ss_ld(a + i, 1);
+        if (dst[i] == '\0') return 1;
+    }
+    dst[cap - 1] = '\0';
+    return 1;
+}
+
+static int cxx_type_name(uint64_t obj, char *name, size_t cap)
+{
+    uint64_t vfptr, col, base;
+
+    if (!cxx_readable(obj, 8)) return 0;
+    vfptr = ss_ld(obj, 8);
+    if (!cxx_readable(vfptr - 8u, 8)) return 0;
+    col = ss_ld(vfptr - 8u, 8);
+    if (!cxx_readable(col, 24) || ss_ld(col, 4) != 1) return 0;
+    base = col - ss_ld(col + 20u, 4);
+    return cxx_read_cstr(base + ss_ld(col + 12u, 4) + 0x10u, name, cap);
+}
+
+/* std::exception::_Data._What (obj + 8): the char* that what() returns. */
+static int cxx_what(uint64_t obj, char *what, size_t cap)
+{
+    if (!cxx_readable(obj + 8u, 8)) return 0;
+    return cxx_read_cstr(ss_ld(obj + 8u, 8), what, cap);
+}
+
 void ss_imp__CxxThrowException(void)
 {
-    cxx_throw_stop("_CxxThrowException");
+    char name[CXX_TYPE_NAME_MAX], what[CXX_WHAT_MAX], why[CXX_WHY_MAX];
+
+    if (!cxx_type_name(R[1], name, sizeof name))
+        ss_stop("_CxxThrowException", "a C++ exception is thrown (型名不明): C++ exception unwinding is not modelled, the run stops here");
+    if (strstr(name, "std@@") != NULL && cxx_what(R[1], what, sizeof what))
+        snprintf(why, sizeof why, "a C++ exception is thrown (type %s, what \"%s\"): C++ exception unwinding is not modelled, the run stops here", name, what);
+    else
+        snprintf(why, sizeof why, "a C++ exception is thrown (type %s): C++ exception unwinding is not modelled, the run stops here", name);
+    ss_stop("_CxxThrowException", why);
 }
 
 /* vcruntime140_1!__CxxFrameHandler4 (Issue #2894): the EH4 frame handler, which the unwinder calls for a C++ frame while it dispatches an exception through
