@@ -70,6 +70,11 @@ int ss_ucrt_errno(void)
     return last_errno;
 }
 
+void ss_ucrt_set_errno(int e)
+{
+    last_errno = e;
+}
+
 static uint64_t file_token(int i)
 {
     return SS_UCRT_FILE_BASE + 8u * ((uint64_t)i + 1u);
@@ -505,7 +510,30 @@ void ss_imp__write(void)
     R[0] = put == (size_t)-1 ? (uint64_t)-1 : put;
 }
 
-/* whence: SEEK_SET 0, SEEK_CUR 1, SEEK_END 2. The standard streams cannot seek (ESPIPE). */
+/* whence: SEEK_SET 0, SEEK_CUR 1, SEEK_END 2. The standard streams cannot seek (ESPIPE). Returns the new position, or -1 with errno set. */
+static int64_t seek_index(int i, int64_t off, int32_t whence)
+{
+    int64_t p;
+
+    if (streams[i].kind != S_FILE) {
+        last_errno = E_SPIPE;
+        return -1;
+    }
+    if (whence < 0 || whence > 2) {
+        last_errno = E_INVAL;
+        return -1;
+    }
+    /* A byte that ungetc pushed back is before the file pointer, so a relative seek counts from one byte back (as ftell does); a successful seek drops the byte. */
+    if (whence == 1 && streams[i].pushback && off != INT64_MIN) off--;
+    p = ss_vfs_crt_seek(streams[i].h, off, whence);
+    if (p < 0) {
+        last_errno = E_INVAL;
+        return -1;
+    }
+    streams[i].pushback = 0;
+    return p;
+}
+
 static void seek_fd(int64_t off, int32_t whence)
 {
     int i = index_of_fd((int32_t)R[1]);
@@ -516,26 +544,8 @@ static void seek_fd(int64_t off, int32_t whence)
         R[0] = (uint64_t)-1;
         return;
     }
-    if (streams[i].kind != S_FILE) {
-        last_errno = E_SPIPE;
-        R[0] = (uint64_t)-1;
-        return;
-    }
-    if (whence < 0 || whence > 2) {
-        last_errno = E_INVAL;
-        R[0] = (uint64_t)-1;
-        return;
-    }
-    /* A byte that ungetc pushed back is before the file pointer, so a relative seek counts from one byte back (as ftell does); a successful seek drops the byte. */
-    if (whence == 1 && streams[i].pushback && off != INT64_MIN) off--;
-    p = ss_vfs_crt_seek(streams[i].h, off, whence);
-    if (p < 0) {
-        last_errno = E_INVAL;
-        R[0] = (uint64_t)-1;
-        return;
-    }
-    streams[i].pushback = 0;
-    R[0] = (uint64_t)p;
+    p = seek_index(i, off, whence);
+    R[0] = p < 0 ? (uint64_t)-1 : (uint64_t)p;
 }
 
 void ss_imp__lseek(void)
@@ -901,6 +911,84 @@ void ss_imp_ftell(void)
     R[0] = (uint64_t)p;
 }
 
+/* _errno (Issue #2915): the address of this layer's errno, so the guest reads and writes the value the other answers set. One thread, so one errno. */
+void ss_imp__errno(void)
+{
+    R[0] = (uint64_t)(uintptr_t)&last_errno;
+}
+
+/* fseek(FILE *rcx, long offset rdx, int whence r8) and _fseeki64 (the offset is 64 bits): 0 on success, -1 on failure. A successful seek clears the end-of-file flag. */
+static void fseek_stream(int64_t off, int32_t whence)
+{
+    int i = index_of_file(R[1]);
+    int64_t p;
+
+    if (i < 0) {
+        last_errno = E_BADF;
+        R[0] = (uint64_t)-1;
+        return;
+    }
+    p = seek_index(i, off, whence);
+    if (p < 0) {
+        R[0] = (uint64_t)-1;
+        return;
+    }
+    streams[i].eof = 0;
+    R[0] = 0;
+}
+
+void ss_imp_fseek(void)
+{
+    fseek_stream((int32_t)R[2], (int32_t)R[8]);
+}
+
+void ss_imp__fseeki64(void)
+{
+    fseek_stream((int64_t)R[2], (int32_t)R[8]);
+}
+
+/* _ftelli64 is ftell with a 64-bit result, which ss_imp_ftell already gives. */
+void ss_imp__ftelli64(void)
+{
+    ss_imp_ftell();
+}
+
+/* A narrow name or mode as a wide string (the ASCII units only): a byte of 0x80 or over has no code page here, so it stops the run (see the header). */
+static uint16_t *narrow_to_wide(const char *api, const char *s, size_t n)
+{
+    uint16_t *w = malloc((n + 1u) * sizeof *w);
+    size_t i;
+
+    if (!w) ss_stop(api, "out of memory");
+    for (i = 0; i < n; i++) {
+        if ((uint8_t)s[i] >= 0x80) ss_stop(api, "a narrow name or mode with a byte of 0x80 or over is not modelled (no code page)");
+        w[i] = (uint16_t)(uint8_t)s[i];
+    }
+    w[n] = 0;
+    return w;
+}
+
+/* fopen(const char *name rcx, const char *mode rdx): the narrow form of _wfopen. The same access rules and the same stream table. */
+void ss_imp_fopen(void)
+{
+    static const char api[] = "fopen";
+    size_t nl, ml;
+    char *name = guest_narrow(api, R[1], PATH_MAX_UNITS, &nl);
+    char *mode = guest_narrow(api, R[2], 16u, &ml);
+    uint16_t *wn = narrow_to_wide(api, name, nl);
+    uint16_t *wm = narrow_to_wide(api, mode, ml);
+    unsigned rd, wr, app, disp;
+    int i = -1;
+
+    if (!fopen_access(wm, &rd, &wr, &app, &disp)) last_errno = E_INVAL;
+    else i = open_file(wn, nl, rd, wr, app, disp, O_BINARY_);
+    free(name);
+    free(mode);
+    free(wn);
+    free(wm);
+    R[0] = i < 0 ? 0 : file_token(i);
+}
+
 /* setvbuf answers 0 and keeps no buffer: the writes reach the volume (or the engine's stderr) at once. */
 void ss_imp_setvbuf(void)
 {
@@ -1166,3 +1254,14 @@ static void print_to_guest(unsigned unit, int secure)
 void ss_imp___stdio_common_vsprintf(void) { print_to_guest(1, 0); }
 void ss_imp___stdio_common_vsprintf_s(void) { print_to_guest(1, 1); }
 void ss_imp___stdio_common_vswprintf(void) { print_to_guest(2, 0); }
+
+/* The scanf engine (Issue #2915): the conversions of the input text are not modelled, so a call stops the run by name. */
+void ss_imp___stdio_common_vsscanf(void)
+{
+    ss_stop("__stdio_common_vsscanf", "the scanf engine is not modelled: the run stops here");
+}
+
+void ss_imp___stdio_common_vswscanf(void)
+{
+    ss_stop("__stdio_common_vswscanf", "the wide scanf engine is not modelled: the run stops here");
+}

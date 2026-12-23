@@ -23,6 +23,12 @@ void ss_imp_socket(void);          /* ws2_32!#23 */
 void ss_imp_gethostname(void);     /* ws2_32!#57 */
 void ss_imp_WSAStartup(void);      /* ws2_32!#115 */
 void ss_imp_WSACleanup(void);      /* ws2_32!#116 */
+void ss_imp_getsockopt(void);      /* ws2_32!#7 */
+void ss_imp_ioctlsocket(void);     /* ws2_32!#10 */
+void ss_imp_inet_ntoa(void);       /* ws2_32!#12 */
+void ss_imp___WSAFDIsSet(void);    /* ws2_32!#151 */
+void ss_imp_getaddrinfo(void);     /* ws2_32!getaddrinfo */
+void ss_imp_freeaddrinfo(void);    /* ws2_32!freeaddrinfo */
 
 /* iphlpapi by name. */
 void ss_imp_GetAdaptersInfo(void);

@@ -21,6 +21,8 @@ impl Drop for TempFiles {
 /// A byte pushed back by ungetc is read first by _read (stdin too), a SEEK_CUR _lseek counts it as read back, and a successful seek or a write drops it.
 /// SetEndOfFile (ss_wall_dlg1.c) on a range that another handle has locked fails with ERROR_LOCK_VIOLATION (33), and the cut is done once the lock is released.
 /// ReadFile (ss_vfs.c) reads zero bytes at a locked position with success, but a one-byte read there fails with 33.
+/// fseek, _fseeki64 and _ftelli64 move the pointer for SEEK_SET, SEEK_CUR and SEEK_END and clear the end-of-file flag; a bad whence or a position before the start
+/// is -1 with errno 22, and a closed stream is -1 with errno 9. The narrow fopen and _errno (the address of the errno) are checked with them.
 /// ss_ucrt_stdio_harness.c has the checks; the stderr of a passing run carries the stdout and stderr lines.
 #[test]
 fn crt_fd_and_file_layer_reads_and_writes_the_volume() {

@@ -738,6 +738,49 @@ static void check_narrow_open_and_stream_calls(void)
     CHECK(call4(ss_imp_fclose, f, 0, 0, 0) == 0);
 }
 
+/* fseek, _fseeki64 and _ftelli64 move the file pointer (SEEK_SET, SEEK_CUR, SEEK_END); a successful seek clears the end-of-file flag. A whence that is not
+ * 0 to 2 and a position before the start are -1 with errno 22, and a stream that is not open is -1 with errno 9. fopen takes a narrow name and mode, and
+ * _errno is the address of the errno of this layer. */
+static void check_seek_and_narrow_fopen(void)
+{
+    uint64_t f, e;
+    char got[8] = { 0 };
+
+    f = call4(ss_imp_fopen, A("C:\\sk.txt"), A("wb"), 0, 0);
+    CHECK(f != 0);
+    CHECK(call4(ss_imp_fwrite, A("0123456789"), 1, 10, f) == 10);
+    CHECK(call4(ss_imp_fclose, f, 0, 0, 0) == 0);
+
+    f = call4(ss_imp_fopen, A("C:\\sk.txt"), A("rb"), 0, 0);
+    CHECK(f != 0);
+    CHECK(call4(ss_imp_fseek, f, 3, 0, 0) == 0);
+    CHECK(call4(ss_imp_ftell, f, 0, 0, 0) == 3);
+    CHECK(call4(ss_imp_fread, (uint64_t)(uintptr_t)got, 1, 2, f) == 2 && memcmp(got, "34", 2) == 0);
+    CHECK(call4(ss_imp__fseeki64, f, (uint64_t)(int64_t)-2, 2, 0) == 0);
+    CHECK(call4(ss_imp__ftelli64, f, 0, 0, 0) == 8);
+    CHECK(call4(ss_imp_fread, (uint64_t)(uintptr_t)got, 1, 8, f) == 2 && memcmp(got, "89", 2) == 0);
+    CHECK(call4(ss_imp_feof, f, 0, 0, 0) == 1);
+    CHECK(call4(ss_imp_fseek, f, 0, 0, 0) == 0);
+    CHECK(call4(ss_imp_feof, f, 0, 0, 0) == 0);
+    CHECK(call4(ss_imp__fseeki64, f, 5, 0, 0) == 0);
+    CHECK(call4(ss_imp__fseeki64, f, (uint64_t)(int64_t)-2, 1, 0) == 0);
+    CHECK(call4(ss_imp__ftelli64, f, 0, 0, 0) == 3);
+
+    CHECK(call4(ss_imp_fseek, f, (uint64_t)(int64_t)-1, 0, 0) == (uint64_t)-1);
+    CHECK(ss_ucrt_errno() == 22);
+    CHECK(call4(ss_imp_fseek, f, 0, 3, 0) == (uint64_t)-1);
+    CHECK(ss_ucrt_errno() == 22);
+    CHECK(call4(ss_imp_fclose, f, 0, 0, 0) == 0);
+
+    CHECK(call4(ss_imp_fseek, 0x1234, 0, 0, 0) == (uint64_t)-1);
+    CHECK(ss_ucrt_errno() == 9);
+
+    e = call4(ss_imp__errno, 0, 0, 0, 0);
+    CHECK(e != 0 && *(int *)(uintptr_t)e == ss_ucrt_errno());
+    *(int *)(uintptr_t)e = 0;
+    CHECK(ss_ucrt_errno() == 0);
+}
+
 /* A file handle opened through the volume (the handle kernel32 and the CRT layer share). */
 static uint64_t open_handle(const char *path, unsigned rd, unsigned wr, unsigned disp)
 {
@@ -865,6 +908,7 @@ int main(void)
     check_lazy_file();
     check_read_only_file();
     check_narrow_open_and_stream_calls();
+    check_seek_and_narrow_fopen();
     check_umask_and_stat();
     check_profile_journal();
     check_descriptor_interop();

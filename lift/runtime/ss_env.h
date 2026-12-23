@@ -138,6 +138,23 @@ void ss_imp_strchr(void);
 void ss_imp_strcmp(void);
 void ss_imp_strncmp(void);
 void ss_imp_strlen(void);
+/* api-ms-win-crt-string, -utility and -convert (Issue #2915): the wide character classes, rand, and the string-to-number conversions; see runtime/ss_env.c. */
+void ss_imp_iswalnum(void);
+void ss_imp_iswalpha(void);
+void ss_imp_getenv(void);
+void ss_imp_iswdigit(void);
+void ss_imp_iswlower(void);
+void ss_imp_iswspace(void);
+void ss_imp_iswupper(void);
+void ss_imp_towlower(void);
+void ss_imp_towupper(void);
+void ss_imp_rand(void);
+void ss_imp_strtoll(void);
+void ss_imp_strtoull(void);
+void ss_imp_atoi(void);
+void ss_imp__atoi64(void);
+void ss_imp_strtod(void);
+void ss_imp__strtod_l(void);
 /* api-ms-win-crt-math (Issue #2894): the C library's functions; see runtime/ss_env.c. */
 void ss_imp_sin(void);
 void ss_imp_cos(void);

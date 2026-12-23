@@ -138,3 +138,62 @@ msvcp140.dll:
 ```
 
 </details>
+
+## #2915 の結果（厳格監査 0 件）
+
+抽出した `Vital.vst3`（15,571,240 B、SHA-256 `a622a2c9…576e1`）を、`ss-wasmgen audit-imports --extra-imports lift/harness/seeds/ship6-imports.txt --max-unresolved 0` で監査した。
+
+```text
+audit-imports: 1 PE images, 501 distinct imports, 501 resolved, 0 unresolved
+```
+
+| 時点 | resolved | unresolved |
+|---|---:|---:|
+| #2915 着手時の HEAD（#2711・#2756 の着地後） | 428 | 73 |
+| 前回の作業（`api-ms-win-crt-string`・`rand`・`atoi` 系の 15 件） | 443 | 58 |
+| 本作業（残り 58 件の行の登録。値を返す実装と、停止で答える entry を含む） | 501 | 0 |
+
+再実行（この作業の runner、`lift/target/release/ss-wasmgen` の実行結果）: `lift/target/release/ss-wasmgen audit-imports --extra-imports lift/harness/seeds/ship6-imports.txt --max-unresolved 0 lift/out-app/external-vst3/vital/Vital.vst3` は `audit-imports: 1 PE images, 501 distinct imports, 501 resolved, 0 unresolved` を出力し、終了コードは 0 だった。この検査は受け入れコマンドには含まれないため、ゲートでは再現されない。
+
+本作業で `ship6-imports.txt` の末尾へ追加した 58 行の内訳と登録先（値を返す実装、または停止）:
+
+| DLL（CRT API セットは短縮表記） | 件数 | 実装先 |
+|---|---:|---|
+| api-ms-win-crt-heap | 8 | `runtime/ss_crt_vital.c`（`malloc`・`calloc`・`realloc`・`free`・`_aligned_*`・`_callnewh`） |
+| api-ms-win-crt-runtime | 18 | `runtime/ss_crt_vital.c`（onexit・init・スレッド・終了系）、`_errno` は `runtime/ss_ucrt_stdio.c` |
+| api-ms-win-crt-stdio | 6 | `runtime/ss_ucrt_stdio.c`（`fopen`・`fseek`・`_fseeki64`・`_ftelli64`、scanf 2 件は停止） |
+| api-ms-win-crt-convert | 2 | `runtime/ss_crt_vital.c`（`mbstowcs`・`wcstombs`、C ロケールの ASCII） |
+| api-ms-win-crt-environment | 1 | `runtime/ss_env.c`（`getenv`、`GetEnvironmentVariableW` と同じブロック） |
+| api-ms-win-crt-locale | 2 | `runtime/ss_crt_vital.c`（`_create_locale`・`localeconv`） |
+| api-ms-win-crt-time | 5 | `runtime/ss_crt_vital.c`（`_gmtime64_s`・`_localtime64_s`・`_mktime64`・`_ftime64_s`・`wcsftime`） |
+| api-ms-win-crt-utility | 1 | `runtime/ss_crt_vital.c`（`qsort`、比較関数はゲストを `ss_call_guest` で呼ぶ） |
+| vcruntime140 | 9 | `runtime/ss_crt_vital.c`（C++ 例外・RTTI・setjmp の 8 件は停止、`__std_type_info_destroy_list` は空の一覧の解放） |
+| ws2_32 | 6 | `runtime/ss_wall_net.c`（`getaddrinfo`・`freeaddrinfo`、序数 `#7`・`#10`・`#12`・`#151`） |
+
+序数の名前は Wine の `dlls/ws2_32/ws2_32.spec`（`getsockopt`・`ioctlsocket`・`inet_ntoa`・`__WSAFDIsSet`）による。`lift/crates/ss-build/tests/fixtures/wine-ws2_32-ordinals.txt` は序数 1〜23・57・115・116 だけを持つため、`#7`・`#10`・`#12`・`#151` はこの fixture に無く、spec の行を本作業で確かめた。
+
+### 停止で答える entry（行は解決するが、値は返さない）
+
+監査が数えるのは「行があるか」だけなので、次の entry は行と関数を持つが、実行に入ると `ss_stop` で名前を出して止まる。これは製品の既存の方針（`cxx_throw_stop`、`ss_seh.c` の未モデル化）に合わせた選択であり、値の実装ではない。
+
+Issue #2915 の本文は残存 import の「全件実装」を求めている。本作業はそれを満たしていない。vcruntime140 の 9 件のうち値を返すのは `__std_type_info_destroy_list` だけで、残りの 8 件（`__C_specific_handler`・`__RTDynamicCast`・`__current_exception`・`__current_exception_context`・`__intrinsic_setjmp`・`longjmp`・`__std_exception_copy`・`__std_exception_destroy`）は停止のまま残す。C++ 例外・RTTI・setjmp の値の実装は、ss_seh.c と別の設計を要するため本 Issue の時間内には入れられなかった。範囲を縮小するか、停止を実装に置き換えるかは Issue 起票者の判断が必要であり、承認は得ていない。
+
+`__std_type_info_destroy_list` は、Vital.vst3 の import 表に `__std_type_info_name` も `type_info::name` の entry も無い（抽出したファイルの文字列検査による）ため、一覧が作られず、解放するものは無い。
+
+- `__stdio_common_vsscanf`・`__stdio_common_vswscanf`: scanf の変換は未モデル化。
+- `_seh_filter_dll`・`_invoke_watson`・`exit`・`abort`・`terminate`: DLL の SEH フィルタ、無効パラメータ処理、プロセス終了は未モデル化（後の 3 件は `ss_stop_process_end`）。
+- `__C_specific_handler`・`__RTDynamicCast`・`__current_exception`・`__current_exception_context`・`__intrinsic_setjmp`・`longjmp`・`__std_exception_copy`・`__std_exception_destroy`: C++ の例外オブジェクト、RTTI、setjmp/longjmp は未モデル化。
+- `wcsftime`: 変換の `Y y m d H M S j %` 以外、および非 ASCII の書式単位は停止する。
+- `fopen`: 名前またはモードに 0x80 以上の byte があれば停止する（コードページが無い）。テキストモード（`b` が無い）は `fopen_access` が停止する。
+- `freeaddrinfo`: `getaddrinfo` が返さない（失敗する）ため、非 NULL の引数は停止する。
+
+`_crt_atexit` の登録はプロセス全体の表に入り、`_cexit` だけが実行する（`_execute_onexit_table` は渡された表だけを実行する）。プロセス終了（`exit`）が未モデル化なので、終了時に登録関数が走る経路は無い。
+
+### 実装の検証
+
+- 単体の C ハーネス（`lift/crates/ss-build/tests/c_runtime_fixes.rs`）: `crt_heap_convert_locale_time_and_utility_answer_like_the_c_library`（ヒープ・整列ヒープ・変換・`getenv`・C ロケール・`qsort`・onexit と init の表・`gmtime`・`mktime`・`wcsftime`）、`vcruntime_entries_that_are_not_modelled_stop_by_name`（停止の名前）、`ws2_32_answers_for_vital_are_no_network_answers`（`getaddrinfo`・序数の答え・`__WSAFDIsSet`）。
+- 呼び出し後のレジスタ: `ss_call_guest` のスタブは、呼び出し後に volatile レジスタ（`R[1]`・`R[2]`・`R[8]`・`R[9]`）を書き換える（実物の `ss_call_guest_args` は callee-saved だけを戻す）。`crt_vital_aligned_heap_fpreset_atexit_and_thread_entries_answer_like_the_c_library` は 3 件の非 NULL 要素を通す `_initterm_e`・`_initterm` を検査する。修正前の `_initterm` は終端を呼び出し後の `R[2]` から読んでいたため、この検査は修正前のコードで失敗することを確認した。
+- 書式の大きさ: `wcsftime` の `max` は 64 bit のまま比較する。`crt_heap_convert_locale_time_and_utility_answer_like_the_c_library` は `2^32 + 4` で 19 単位を返すことを検査する（32 bit の `size_t` で切り詰めると 0 になる）。この検査は 64 bit の検査機では切り詰めを再現しない。
+- 大きさとポインタの検査: heap・整列ヒープの大きさ、`mbstowcs`・`wcstombs` の件数、`qsort` の件数と大きさは、`size_t` に切り詰める前に検査する（`ss_host_size_fits`、`ss_host.h`）。ゲストのポインタは `ss_addr_opt` を通し、wasm 版では 4 GiB 以上の値で停止する。回帰は `crt_vital_heap_pointers_above_4_gib_stop_and_null_passes_through`（`SS_CHECK_HI32`）、`crt_vital_entries_that_end_the_run_or_are_not_modelled_stop_by_name`（`qsort` の停止名）、`crt_vital_aligned_heap_fpreset_atexit_and_thread_entries_answer_like_the_c_library`（2^32 + 16 の大きさ、件数）。2^32 + 16 の「失敗」の検査は `size_t` が 32 bit の環境でだけ実行され、この runner（`cc -m32` が使えない）では実行されない。
+- 行と実装の対応は `crt_registrations_match_the_audit_snapshot`（`ss_ucrt_stdio_imports.tsv` の Vital のブロック）と `plans_match_recorded_texts`（`tests/plan/engine.txt` に `ss_crt_vital.c` を追加）が検査する。
+- 実物の Vital の動作（`plugin.tsv` への追加、Fruity Wrapper の起動）は本 Issue の範囲外で、`#2895` で扱う。

@@ -2,7 +2,9 @@
  * docs/investigations/import-vfs-spec.md for the sources). The host environment is never read. */
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <wctype.h>
 
 #include "ss_runtime.h"
 #include "ss_imports.h"
@@ -518,6 +520,58 @@ void ss_imp_strlen(void)
     R[0] = strlen((const char *)ss_guest_cstr(R[1], SIZE_MAX));
 }
 
+/* api-ms-win-crt-string (Issue #2915): the wide character classes and the case mapping of the C library, under the C locale. A wint_t is in rcx, the answer in eax. */
+void ss_imp_iswalnum(void) { R[0] = (uint32_t)iswalnum((wint_t)(uint32_t)R[1]); }
+void ss_imp_iswalpha(void) { R[0] = (uint32_t)iswalpha((wint_t)(uint32_t)R[1]); }
+void ss_imp_iswdigit(void) { R[0] = (uint32_t)iswdigit((wint_t)(uint32_t)R[1]); }
+void ss_imp_iswlower(void) { R[0] = (uint32_t)iswlower((wint_t)(uint32_t)R[1]); }
+void ss_imp_iswspace(void) { R[0] = (uint32_t)iswspace((wint_t)(uint32_t)R[1]); }
+void ss_imp_iswupper(void) { R[0] = (uint32_t)iswupper((wint_t)(uint32_t)R[1]); }
+void ss_imp_towlower(void) { R[0] = (uint32_t)towlower((wint_t)(uint32_t)R[1]); }
+void ss_imp_towupper(void) { R[0] = (uint32_t)towupper((wint_t)(uint32_t)R[1]); }
+
+/* api-ms-win-crt-utility!rand (Issue #2915): the Microsoft C run-time's sequence (the seed is 1 until srand, which is not answered), so the guest sees the
+ * same 15-bit values that the run-time gives. */
+static uint32_t crt_rand_state = 1;
+
+void ss_imp_rand(void)
+{
+    crt_rand_state = crt_rand_state * 214013u + 2531011u;
+    R[0] = (crt_rand_state >> 16) & 0x7fffu;
+}
+
+/* api-ms-win-crt-convert (Issue #2915): strtoll(nptr rcx, endptr rdx, base r8) and strtoull, the same arguments. When endptr is not NULL it gets the guest
+ * address of the first byte that was not converted. atoi and _atoi64 read base 10 and no end pointer; atoi returns an int. */
+static void crt_strto_int(int is_unsigned)
+{
+    uintptr_t hp = ss_guest_cstr(R[1], SIZE_MAX);
+    char *end = NULL;
+    uint64_t v;
+
+    v = is_unsigned ? (uint64_t)strtoull((const char *)hp, &end, (int)R[8]) : (uint64_t)strtoll((const char *)hp, &end, (int)R[8]);
+    if (R[2]) ss_st(R[2], 8, R[1] + ((uintptr_t)end - hp));
+    R[0] = v;
+}
+
+void ss_imp_strtoll(void) { crt_strto_int(0); }
+void ss_imp_strtoull(void) { crt_strto_int(1); }
+void ss_imp_atoi(void) { R[0] = (uint32_t)(int32_t)strtoll((const char *)ss_guest_cstr(R[1], SIZE_MAX), NULL, 10); }
+void ss_imp__atoi64(void) { R[0] = (uint64_t)strtoll((const char *)ss_guest_cstr(R[1], SIZE_MAX), NULL, 10); }
+
+/* api-ms-win-crt-convert: double strtod(nptr rcx, endptr rdx), the result in xmm0. _strtod_l takes a locale in r8; the C locale is the only one answered,
+ * so it is ignored. The decimal point is '.', as in the C locale. */
+static void crt_strto_double(void)
+{
+    uintptr_t hp = ss_guest_cstr(R[1], SIZE_MAX);
+    char *end = NULL;
+
+    X[0].f64[0] = strtod((const char *)hp, &end);
+    if (R[2]) ss_st(R[2], 8, R[1] + ((uintptr_t)end - hp));
+}
+
+void ss_imp_strtod(void) { crt_strto_double(); }
+void ss_imp__strtod_l(void) { crt_strto_double(); }
+
 /* api-ms-win-crt-math (the C standard, and the MS names _copysign and _finite): a double argument is in xmm0 (the second in xmm1), a float is the low lane
  * of xmm0, and the result is in xmm0 (an int result in eax). The answer is the C library's own function on the same arguments. */
 static void crt_math_d1(double (*f)(double))
@@ -936,6 +990,30 @@ void ss_imp_FreeEnvironmentStringsA(void)
         }
     }
     ss_stop(api, "a pointer that GetEnvironmentStrings did not return (or that was already freed); the page names no error code");
+}
+
+/* api-ms-win-crt-environment!getenv, the C standard's function (Issue #2915): char *f(const char *name rcx). The name is narrow (ASCII; the bytes are the characters),
+ * the value is read from the same block as GetEnvironmentVariableW and narrowed with the same table as GetEnvironmentStrings. A name that is not there gives
+ * NULL. The C standard lets a later call overwrite the string, so one buffer is kept and replaced by the next call. */
+void ss_imp_getenv(void)
+{
+    static const char api[] = "getenv";
+    static char *last;
+    uint16_t *wname = ss_w_from_ascii((const char *)ss_guest_cstr(R[1], SIZE_MAX));
+    const uint16_t *val = ss_env_get(wname);
+    size_t vl, i;
+
+    free(wname);
+    free(last);
+    last = NULL;
+    if (val) {
+        vl = ss_w_len(val);
+        last = malloc(vl + 1);
+        if (!last) ss_stop(api, "out of memory");
+        for (i = 0; i < vl; i++) last[i] = env_w_to_cp1252(val[i]);
+        last[vl] = 0;
+    }
+    R[0] = (uint64_t)(uintptr_t)last;
 }
 
 /* shell32!SHGetFolderPathW and shfolder!SHGetFolderPathW (MSDN: SHGetFolderPathW, CSIDL; decisions 0103 and 0107, PROVISIONAL). hwnd rcx
