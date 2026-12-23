@@ -165,6 +165,7 @@ export interface IssueTimeline {
   lastSpecFailure: { signature: string; at: number } | null;
   decomposeRequestCount: number;
   pmDecomposedCount: number;
+  lastWorkerReportEvent: "pr_opened" | "failed" | null;
   lastReportWasSubstantiveFailure: boolean;
   decomposedSinceLastFailure: boolean;
   changesRequestedShas: string[];
@@ -214,6 +215,7 @@ export const parseIssueTimeline = (
   let lastSpecFailure: { signature: string; at: number } | null = null;
   let decomposeRequestCount = 0;
   let pmDecomposedCount = 0;
+  let lastWorkerReportEvent: "pr_opened" | "failed" | null = null;
   let lastReportWasSubstantiveFailure = false;
   let decomposedSinceLastFailure = false;
   let lastWorkerDispatch: IssueTimeline["lastWorkerDispatch"] = null;
@@ -236,6 +238,7 @@ export const parseIssueTimeline = (
     lastInfraFailureAt = null;
     lastSpecFailure = null;
     decomposeRequestCount = 0;
+    lastWorkerReportEvent = null;
     lastReportWasSubstantiveFailure = false;
     decomposedSinceLastFailure = false;
     hasHaltComment = false;
@@ -308,6 +311,7 @@ export const parseIssueTimeline = (
           createdAtMs: c.createdAtMs,
           completed: false,
         };
+        lastWorkerReportEvent = null;
         lastReportWasSubstantiveFailure = false;
         continue;
       }
@@ -366,11 +370,13 @@ export const parseIssueTimeline = (
         }
       }
       if (r.event === "worker.pr_opened") {
+        lastWorkerReportEvent = "pr_opened";
         consecutiveInfraFailures = 0;
         lastInfraSignature = null;
         lastInfraFailureAt = null;
         lastReportWasSubstantiveFailure = false;
       } else if (r.event === "worker.failed") {
+        lastWorkerReportEvent = "failed";
         const sig = normalizeOrKeepHash(r.signature ?? "unknown-failure");
         if (r.stage === "spec") {
           lastSpecFailure = { signature: sig, at: c.createdAtMs };
@@ -451,6 +457,7 @@ export const parseIssueTimeline = (
     lastSpecFailure,
     decomposeRequestCount,
     pmDecomposedCount,
+    lastWorkerReportEvent,
     lastReportWasSubstantiveFailure,
     decomposedSinceLastFailure,
     changesRequestedShas: [...crShaSet],
@@ -839,7 +846,7 @@ export const reconcileIssue = (
       };
     }
     const reviewsForGate = pr.reviews.map((r, i) => ({
-      id: r.id ?? i + 1,
+      id: r.id ?? (r.submittedAtMs > 0 ? r.submittedAtMs : i + 1),
       state: r.state,
       commit_id: r.commitOid,
       user: r.authorLogin ? { login: r.authorLogin, type: "Bot" } : null,
@@ -886,6 +893,13 @@ export const reconcileIssue = (
     const isDequeuedNeedsFix =
       trigger === "pr.dequeued" && !isManualDequeue && !eligibleCleanDequeueRecheck;
     const isOperatorSendback = trigger === "operator.sendback" && options.senderTrusted === true;
+    // Bug B defense-in-depth: a matching-attempt worker.failed while an open PR already exists
+    // MUST move back to In progress and run halt / decompose / retry rules instead of idling in In review,
+    // while stale worker.failed webhooks from older attempts (after worker.pr_opened) stay ignored!
+    const isWorkerFailedOnPr =
+      trigger === "worker.failed" &&
+      !timeline.activeRun &&
+      timeline.lastWorkerReportEvent === "failed";
 
     const needsWorkerFix =
       isConflicting ||
@@ -893,6 +907,7 @@ export const reconcileIssue = (
       isCiFailing ||
       isDequeuedNeedsFix ||
       isOperatorSendback ||
+      isWorkerFailedOnPr ||
       isHaltedResetOnPr;
 
     if (needsWorkerFix) {
@@ -1034,6 +1049,31 @@ export const reconcileIssue = (
         );
       }
 
+      if (
+        isWorkerFailedOnPr &&
+        effectiveSubstantive > 0 &&
+        effectiveSubstantive % FSM_THRESHOLDS.decomposeCadence === 0 &&
+        timeline.lastReportWasSubstantiveFailure &&
+        !timeline.decomposedSinceLastFailure &&
+        timeline.decomposeRequestCount < FSM_THRESHOLDS.maxDecomposeRequests &&
+        timeline.pmDecomposedCount < FSM_THRESHOLDS.maxPmDecomposed
+      ) {
+        const nextDecompose = timeline.decomposeRequestCount + 1;
+        return {
+          desiredStatus: "In progress",
+          effects: [
+            {
+              kind: "dispatch-pm",
+              mode: "decompose",
+              triggerIssue: snap.issueNumber,
+              idempotencyKey: `pm:decompose:${snap.issueNumber}:${timeline.maxAttempt}:${nextDecompose}`,
+            },
+            ...statusFxIfNeeded(snap, "In progress"),
+          ],
+          reason: "dispatch-pm-decompose",
+        };
+      }
+
       const fixReason = isOperatorSendback
         ? "operator-sendback"
         : isChangesRequested
@@ -1042,7 +1082,9 @@ export const reconcileIssue = (
             ? "merge-conflict"
             : codeqlBlocked
               ? codeqlReasonKey
-              : `ci-failure:${pr.headSha.slice(0, 12)}`;
+              : isCiFailing
+                ? `ci-failure:${pr.headSha.slice(0, 12)}`
+                : "retry";
       return launchOrReady(snap, timeline, "primary", fixReason, false, nowMs);
     }
 
@@ -1226,7 +1268,17 @@ export const reconcileIssue = (
     };
   }
 
-  // Reject/no-op worker.pr_opened and operator.sendback when no live open agent PR exists
+  // Stale-run (>180m) operator.sendback without an open PR relaunches attempt N+1
+  // (docs/HARNESS_V3.md §2: In progress sendback is allowed strictly after lease expiry).
+  if (
+    trigger === "operator.sendback" &&
+    options.senderTrusted === true &&
+    timeline.staleWorkerDispatch
+  ) {
+    return launchOrReady(snap, timeline, "primary", "operator-sendback", killSwitch, nowMs);
+  }
+
+  // Reject/no-op worker.pr_opened and non-stale operator.sendback when no live open agent PR exists
   // (prevents bogus transitions from Ready/Backlog or double-launch when PR visibility lags report comment).
   if (trigger === "worker.pr_opened" || trigger === "operator.sendback") {
     return {

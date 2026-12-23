@@ -144,6 +144,8 @@ export const reconcileClosedIssueWithDependents = async (
     budget?: SubrequestBudget;
     /** Shared set populated BEFORE awaiting reconcileLiveIssue so Step 3 never double-dispatches on exception paths. */
     reconciledSet?: Set<number>;
+    /** Dependents already active (`In progress`/`In review`/`needs-owner`) from board snapshot; skipped at 0 subrequests so large fan-out converges within <= 2 ticks. */
+    alreadyActiveDependents?: ReadonlySet<number>;
   },
 ): Promise<{
   dependentUnblockDeferred: boolean;
@@ -152,7 +154,8 @@ export const reconcileClosedIssueWithDependents = async (
   unblockedWorkers: number[];
   closedResult: Awaited<ReturnType<typeof reconcileLiveIssue>> | null;
 }> => {
-  const { closedTrigger, killSwitch, nowMs, budget, reconciledSet } = options;
+  const { closedTrigger, killSwitch, nowMs, budget, reconciledSet, alreadyActiveDependents } =
+    options;
   reconciledSet?.add(closedIssueNumber);
   const unblocked: number[] = [];
   const reconciledDependents: number[] = [];
@@ -162,8 +165,8 @@ export const reconcileClosedIssueWithDependents = async (
   try {
     const depNums = await fetchBlockingDependentNumbers(token, closedIssueNumber, budget);
     for (const depNum of depNums) {
-      if (reconciledSet?.has(depNum)) continue;
-      if (budget && budget.used + 3 > budget.limit) {
+      if (reconciledSet?.has(depNum) || alreadyActiveDependents?.has(depNum)) continue;
+      if (budget && budget.used + 4 > budget.limit) {
         dependentUnblockDeferred = true;
         break;
       }
@@ -237,7 +240,7 @@ export const reconcileClosedIssueWithDependents = async (
 const findPendingClientErrorDrain = (
   snap: LiveIssueSnapshot,
 ): { pending: boolean; rearm: boolean } => {
-  if (!snap.isClientErrorTriage || snap.hasNeedsOwnerLabel) {
+  if (!snap.isClientErrorTriage || snap.hasNeedsOwnerLabel || snap.commentsTruncated) {
     return { pending: false, rearm: false };
   }
   let latestDrainAt = 0;
@@ -363,6 +366,17 @@ export const handleScheduled = async (
   // when > MAX_CLOSED_INSPECT_PER_TICK so permanently failing cards never starve later items).
   // Track every issue reconciled in Step 1 so Step 3 never double-dispatches from the older snapshot.
   const step1Reconciled = new Set<number>();
+  const closedNeedsDoneSet = new Set<number>(board.closedNeedsDone.map((c) => c.issueNumber));
+  const alreadyActiveDependents = new Set<number>();
+  for (const snap of board.openIssues) {
+    if (
+      snap.projectStatus === "In progress" ||
+      snap.projectStatus === "In review" ||
+      snap.hasNeedsOwnerLabel
+    ) {
+      alreadyActiveDependents.add(snap.issueNumber);
+    }
+  }
   const closedStartOffset =
     board.closedNeedsDone.length > MAX_CLOSED_INSPECT_PER_TICK
       ? Math.floor(nowMs / 120_000) % board.closedNeedsDone.length
@@ -385,6 +399,7 @@ export const handleScheduled = async (
         nowMs,
         budget,
         reconciledSet: step1Reconciled,
+        alreadyActiveDependents,
       });
       for (const depNum of stepRes.unblockedWorkers) {
         workersDispatched.push(depNum);
@@ -410,11 +425,14 @@ export const handleScheduled = async (
   }
 
   // 2. Orphan open agent/issue-* PRs (strictly skipped when openIssuesTruncated=true to fail closed,
-  // and skipping issues already handled/deferred by Step 1 so deferred Done is never overwritten).
+  // and skipping any issue in step1Reconciled OR board.closedNeedsDone so Step 2 never writes Done
+  // ahead of Step 1's reconcileClosedIssueWithDependents dependent-unblock ordering!).
   if (!board.openIssuesTruncated) {
     let orphanInspected = 0;
     for (const orphan of board.orphanAgentPrs) {
-      if (step1Reconciled.has(orphan.issueNumber)) continue;
+      if (step1Reconciled.has(orphan.issueNumber) || closedNeedsDoneSet.has(orphan.issueNumber)) {
+        continue;
+      }
       if (
         actionsTaken >= CRON_LIMITS.maxActionsPerTick ||
         orphanInspected >= MAX_ORPHAN_INSPECT_PER_TICK ||

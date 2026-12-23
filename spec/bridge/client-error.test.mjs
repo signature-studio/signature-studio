@@ -692,7 +692,7 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
           });
         }
         if (method === 'GET' && u.endsWith('/issues/790')) {
-          // Live REST GET has the fresh Occurrences = 2!
+          // Live REST GET has the fresh Occurrences = 2 and New-build hits metadata!
           return Response.json({
             number: 790,
             state: 'open',
@@ -703,6 +703,7 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
               lastSeen: new Date(T0 - 5_000).toISOString(),
               latestBuild: '2026.12.17-1',
               seenBuilds: ['2026.12.17-1'],
+              newBuildHits: { version: '2026.12.17-1', count: 2 },
             })}`,
             created_at: new Date(T0 - 60_000).toISOString(),
             user: { login: BOT_LOGINS.bridge, type: 'Bot' },
@@ -730,6 +731,11 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
         assert.equal(res.count, 3, 'live REST GET count=2 must increment to 3, never revert from stale Search count=1');
         assert.equal(staleSearchPatches.length, 1);
         assert.equal(staleSearchPatches[0].includes('| Occurrences | 3 |'), true);
+        assert.equal(
+          staleSearchPatches[0].includes('| New-build hits | `2026.12.17-1=2` |'),
+          true,
+          'live open issue PATCH must preserve existing New-build hits metadata',
+        );
       },
     );
 

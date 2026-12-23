@@ -1222,11 +1222,13 @@ export const fetchBoardSnapshot = async (
   const rawPrs: GqlPrNode[] = [];
   let prCursor: string | null = null;
   let openPrsTruncated = false;
+  let prPagesFetched = 0;
   for (let p = 0; p < CRON_LIMITS.maxOpenPrPages; p++) {
     if (budget.used + 1 > budget.limit) {
       openPrsTruncated = true;
       break;
     }
+    prPagesFetched++;
     const data: {
       repository?: {
         pullRequests?: {
@@ -1431,6 +1433,47 @@ export const fetchBoardSnapshot = async (
     }
   }
 
+  // Verify body-only blocker refs absent from rawIssues (e.g., skipped by mid-pagination UPDATED_AT
+  // drift or older than maxOpenIssuePages) in one batched GraphQL call so open blockers are never
+  // misclassified as closed!
+  const closedNeedsDoneNums = new Set<number>(closedNeedsDone.map((c) => c.issueNumber));
+  const unverifiedBodyRefs = new Set<number>();
+  for (const node of rawIssues) {
+    if (typeof node.number !== "number") continue;
+    const bbNodes = node.blockedBy?.nodes;
+    const bbTruncated = !Array.isArray(bbNodes) || node.blockedBy?.pageInfo?.hasNextPage === true;
+    const knownClosed = new Set<number>();
+    if (!bbTruncated) {
+      for (const b of bbNodes) {
+        if (b && typeof b.number === "number" && b.state?.toUpperCase() === "CLOSED") {
+          knownClosed.add(b.number);
+        }
+      }
+    }
+    for (const bodyRef of parseBlockedByFromBody(node.body)) {
+      if (
+        bodyRef === node.number ||
+        knownClosed.has(bodyRef) ||
+        openIssueNums.has(bodyRef) ||
+        closedNeedsDoneNums.has(bodyRef)
+      ) {
+        continue;
+      }
+      unverifiedBodyRefs.add(bodyRef);
+    }
+  }
+  let verifiedOpenBodyRefs: Set<number> | null = null;
+  if (unverifiedBodyRefs.size > 0 && !openIssuesTruncated && budget.used + 1 <= budget.limit) {
+    try {
+      verifiedOpenBodyRefs = new Set(
+        await fetchOpenIssueNumbersBatch(token, [...unverifiedBodyRefs], budget),
+      );
+    } catch {
+      /* fail closed below: treat unverified body refs as potentially open */
+      verifiedOpenBodyRefs = null;
+    }
+  }
+
   const openIssues: LiveIssueSnapshot[] = [];
   for (const node of rawIssues) {
     if (typeof node.number !== "number") continue;
@@ -1457,8 +1500,14 @@ export const fetchBoardSnapshot = async (
     }
     for (const bodyRef of parseBlockedByFromBody(node.body)) {
       if (bodyRef === node.number || knownClosedBlockers.has(bodyRef)) continue;
-      // Fail closed if openIssues was truncated: treat unverified body blockers as potentially open.
-      if (openIssueNums.has(bodyRef) || openIssuesTruncated) {
+      if (closedNeedsDoneNums.has(bodyRef)) continue;
+      // Fail closed when openIssues truncated or batch verification unavailable/confirmed open.
+      if (
+        openIssueNums.has(bodyRef) ||
+        openIssuesTruncated ||
+        verifiedOpenBodyRefs === null ||
+        verifiedOpenBodyRefs.has(bodyRef)
+      ) {
         openBlockers.add(bodyRef);
       }
     }
@@ -1485,7 +1534,8 @@ export const fetchBoardSnapshot = async (
         authorLogin === BOT_LOGINS.bridge &&
         typeof node.body === "string" &&
         node.body.includes(BRIDGE_CONFIG.clientErrorTriageMarker),
-      openPrUnknown: openPrsTruncated && !agentPrByIssue.has(node.number),
+      // Multi-page UPDATED_AT DESC cursor pagination can skip a PR updated mid-scan -> fail closed!
+      openPrUnknown: (openPrsTruncated || prPagesFetched > 1) && !agentPrByIssue.has(node.number),
       openPr: agentPrByIssue.get(node.number) ?? null,
     });
   }
@@ -1799,16 +1849,46 @@ export const dispatchWorkflow = async (
   );
 };
 
+/**
+ * Reads the newest 100 comments via GraphQL (`comments(last: 100)`) in 1 subrequest so pre-POST
+ * idempotency dedup works identically even on 300+ comment threads (paired with dispatch.yml dedup).
+ */
 const hasExistingDispatchKey = async (
   token: string,
   issueNumber: number,
   idempotencyKey: string,
   budget?: SubrequestBudget,
 ): Promise<boolean> => {
-  const { items } = await fetchAllIssueComments(token, issueNumber, 3, budget);
-  for (const c of items) {
-    if (c.user?.login !== BOT_LOGINS.bridge) continue;
-    if (c.user?.type !== undefined && c.user.type !== "Bot") continue;
+  const data = await ghGraphql<{
+    repository?: {
+      issue?: {
+        comments?: {
+          nodes?: Array<{
+            author?: { __typename?: string | null; login?: string | null } | null;
+            body?: string | null;
+          } | null>;
+        } | null;
+      } | null;
+    } | null;
+  }>(
+    token,
+    `query($owner: String!, $repo: String!, $issueNum: Int!) {
+      repository(owner: $owner, name: $repo) {
+        issue(number: $issueNum) {
+          comments(last: 100) {
+            nodes {
+              author { __typename login }
+              body
+            }
+          }
+        }
+      }
+    }`,
+    { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, issueNum: issueNumber },
+    budget,
+  );
+  for (const c of data.repository?.issue?.comments?.nodes ?? []) {
+    if (!c || normalizeGraphqlActorLogin(c.author) !== BOT_LOGINS.bridge) continue;
     const firstLine = String(c.body ?? "")
       .split("\n", 1)[0]
       ?.replace(/\r$/, "");

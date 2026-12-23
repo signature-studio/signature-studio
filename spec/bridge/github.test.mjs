@@ -734,6 +734,115 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         );
       },
     );
+
+    // Mid-pagination UPDATED_AT DESC drift protection (even when openIssuesTruncated=false and openPrsTruncated=false):
+    // (a) body-only Blocked by #998 absent from rawIssues is batch-verified via GraphQL and kept OPEN;
+    // (b) pullRequests spanning 2 pages (prPagesFetched > 1) marks openPrUnknown=true fail-closed!
+    const midBudget = { used: 0, limit: 20 };
+    let batchQueried = false;
+    await withMockFetch(
+      async (_url, init) => {
+        const parsed = JSON.parse(String(init.body));
+        const q = String(parsed.query);
+        if (q.includes('issues(states: [OPEN]')) {
+          return Response.json({
+            data: {
+              repository: {
+                issues: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      id: 'I_10',
+                      number: 10,
+                      state: 'OPEN',
+                      body: 'Blocked by #998',
+                      author: { __typename: 'User', login: 'pycabbage' },
+                      issueType: { name: 'Task' },
+                      labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      projectItems: { nodes: [] },
+                      comments: { totalCount: 0, nodes: [] },
+                    },
+                  ],
+                },
+              },
+            },
+          });
+        }
+        if (q.includes('pullRequests(states: [OPEN]')) {
+          const cursor = parsed.variables?.cursor ?? null;
+          if (cursor === null) {
+            return Response.json({
+              data: {
+                repository: {
+                  pullRequests: {
+                    pageInfo: { hasNextPage: true, endCursor: 'pr-p2' },
+                    nodes: [
+                      {
+                        number: 801,
+                        isDraft: false,
+                        headRefName: 'agent/issue-701',
+                        headRefOid: SHA,
+                        baseRefName: 'main',
+                        mergeable: 'MERGEABLE',
+                        updatedAt: new Date().toISOString(),
+                        changedFiles: 1,
+                        isCrossRepository: false,
+                        headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+                        author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                        autoMergeRequest: null,
+                        mergeQueueEntry: null,
+                        reviews: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+                        comments: { totalCount: 0, nodes: [] },
+                        commits: { nodes: [] },
+                      },
+                    ],
+                  },
+                },
+              },
+            });
+          }
+          return Response.json({
+            data: {
+              repository: {
+                pullRequests: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [],
+                },
+              },
+            },
+          });
+        }
+        if (q.includes('is:closed -status:Done')) {
+          return Response.json({
+            data: { node: { items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+          });
+        }
+        if (q.includes('i0: issue(number: 998)')) {
+          batchQueried = true;
+          return Response.json({
+            data: { repository: { i0: { number: 998, state: 'OPEN' } } },
+          });
+        }
+        return Response.json({ data: { repository: { issues: { nodes: [] } } } });
+      },
+      async () => {
+        const snap = await fetchBoardSnapshot('tok', midBudget);
+        assert.equal(snap.openIssuesTruncated, false);
+        assert.equal(snap.openPrsTruncated, false);
+        assert.equal(batchQueried, true, 'must batch-verify unknown body-only blocker #998 absent from rawIssues');
+        assert.deepEqual(
+          snap.openIssues[0].openBlockedBy,
+          [998],
+          'mid-pagination skipped open blocker #998 must never be misclassified as closed',
+        );
+        assert.equal(
+          snap.openIssues[0].openPrUnknown,
+          true,
+          'multi-page pullRequests scan (prPagesFetched > 1) must fail closed with openPrUnknown=true',
+        );
+      },
+    );
   });
 
   it('executeEffects guards dispatch-worker against live queued PRs and uses 1-mutation Project status update when projectItemId known', async () => {
@@ -859,24 +968,41 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
       },
     );
 
-    // Concurrent webhook + cron idempotency guard: if worker:2252:21 was already posted by oc-bridge,
-    // executeEffects MUST skip posting a duplicate dispatch comment!
+    // Concurrent webhook + cron idempotency guard: if worker:2252:21 was already posted by oc-bridge
+    // (even as the 350th comment on a long thread!), GraphQL comments(last: 100) detects it in 1 subrequest
+    // and executeEffects MUST skip posting a duplicate dispatch comment!
     const dupWorkerPosts = [];
+    let commentsLast100Queried = false;
     await withMockFetch(
       async (url, init) => {
         const u = String(url);
         const method = init?.method ?? 'GET';
         if (u.includes('/graphql')) {
+          const q = String(JSON.parse(String(init.body)).query ?? '');
+          if (q.includes('comments(last: 100)')) {
+            commentsLast100Queried = true;
+            return Response.json({
+              data: {
+                repository: {
+                  issue: {
+                    comments: {
+                      nodes: [
+                        ...Array.from({ length: 99 }, (_, idx) => ({
+                          author: { __typename: 'User', login: 'pycabbage' },
+                          body: `comment #${251 + idx}`,
+                        })),
+                        {
+                          author: { __typename: 'Bot', login: 'oc-bridge-for-signature-studio' },
+                          body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 2252, attempt: 21, model_tier: 'primary', reason: 'merge-conflict', idempotency_key: 'worker:2252:21' })} -->`,
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            });
+          }
           return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
-        }
-        if (method === 'GET' && u.includes('/issues/2252/comments')) {
-          return Response.json([
-            {
-              id: 500,
-              user: { login: BOT_LOGINS.bridge, type: 'Bot' },
-              body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 2252, attempt: 21, model_tier: 'primary', reason: 'merge-conflict', idempotency_key: 'worker:2252:21' })} -->`,
-            },
-          ]);
         }
         if (method === 'POST' && u.endsWith('/issues/2252/comments')) {
           dupWorkerPosts.push(u);
@@ -895,6 +1021,7 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
             idempotencyKey: 'worker:2252:21',
           },
         ]);
+        assert.equal(commentsLast100Queried, true, 'hasExistingDispatchKey must query GraphQL comments(last: 100)');
         assert.equal(dupWorkerPosts.length, 0, 'pre-POST idempotency check must suppress duplicate worker:2252:21');
       },
     );

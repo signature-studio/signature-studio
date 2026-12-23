@@ -738,6 +738,190 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       nowMs: T0,
     });
     assertFullHaltEffects(infraLoopHalt, 'infra_loop');
+
+    // Infra defense-in-depth #1: after infra_loop halt + trusted @oc-bridge reset comment,
+    // the next stage='infra' failure does NOT re-halt (enters infra-backoff and retries after 60s!).
+    const postResetInfraComments = [
+      ...infraLoopComments,
+      {
+        authorLogin: BOT_LOGINS.bridge,
+        body: `${BRIDGE_CONFIG.haltMarkerPrefix}${JSON.stringify({ reason: 'infra_loop', attempt: 8 })} -->\nHalted`,
+        createdAtMs: T0 - 15 * 60_000,
+      },
+      { authorLogin: 'pycabbage', body: '@oc-bridge reset', createdAtMs: T0 - 10 * 60_000 },
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 9,
+          model_tier: 'primary',
+          reason: 'operator-reset',
+          idempotency_key: 'worker:101:9',
+        },
+        T0 - 5 * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 9,
+          stage: 'infra',
+          signature: '9999888877776666',
+          idempotency_key: 'worker:101:9',
+        },
+        T0 - 20_000,
+      ),
+    ];
+    const postResetInfraWait = reconcileIssue(
+      makeSnap({ projectStatus: 'In progress', comments: postResetInfraComments }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(postResetInfraWait.haltedReason, undefined, 'post-reset infra failure must NOT re-halt infra_loop');
+    assert.equal(postResetInfraWait.desiredStatus, 'Ready');
+    assert.equal(postResetInfraWait.reason, 'infra-backoff');
+    const postResetInfraRetry = reconcileIssue(makeSnap({ projectStatus: 'Ready', comments: postResetInfraComments }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0 - 20_000 + FSM_THRESHOLDS.infraRetryBackoffMs,
+    });
+    assert.equal(
+      postResetInfraRetry.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 10),
+      true,
+    );
+
+    // Infra defense-in-depth #2: opening a PR (worker.pr_opened) resets the consecutive infra streak!
+    // 7x identical infra + worker.pr_opened + 1x same infra MUST NOT halt infra_loop.
+    const prResetsInfraComments = [];
+    for (let i = 1; i <= FSM_THRESHOLDS.maxIdenticalInfraFailures - 1; i++) {
+      prResetsInfraComments.push(
+        dispatchComment(
+          { target: 'worker', issue: 101, attempt: i, model_tier: 'primary', idempotency_key: `worker:101:${i}` },
+          T0 - (30 - i) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: i,
+            stage: 'infra',
+            signature: '9999888877776666',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (30 - i) * 60_000 + 5_000,
+        ),
+      );
+    }
+    prResetsInfraComments.push(
+      dispatchComment(
+        { target: 'worker', issue: 101, attempt: 8, model_tier: 'primary', idempotency_key: 'worker:101:8' },
+        T0 - 15 * 60_000,
+      ),
+      reportComment(
+        { event: 'worker.pr_opened', issue: 101, attempt: 8, pr: 501, idempotency_key: 'worker:101:8' },
+        T0 - 14 * 60_000,
+      ),
+      dispatchComment(
+        { target: 'worker', issue: 101, attempt: 9, model_tier: 'primary', idempotency_key: 'worker:101:9' },
+        T0 - 10 * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 9,
+          stage: 'infra',
+          signature: '9999888877776666',
+          idempotency_key: 'worker:101:9',
+        },
+        T0 - 9 * 60_000,
+      ),
+    );
+    const prResetInfraRes = reconcileIssue(
+      makeSnap({ projectStatus: 'In progress', comments: prResetsInfraComments }),
+      {
+        trigger: 'worker.failed',
+        killSwitch: false,
+        nowMs: T0,
+      },
+    );
+    assert.equal(prResetInfraRes.haltedReason, undefined, 'worker.pr_opened must reset consecutive infra streak');
+    assert.equal(
+      prResetInfraRes.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 10),
+      true,
+    );
+
+    // Bug B defense-in-depth #3: matching-attempt worker.failed (3rd substantive failure) while PR #501
+    // is already open moves back to In progress and dispatches pm (mode='decompose'), while a STALE
+    // worker.failed from an older attempt after worker.pr_opened stays cleanly in In review with 0 dispatches!
+    const failedOnOpenPrComments = [1, 2, 3].flatMap((a) => [
+      dispatchComment(
+        { target: 'worker', issue: 101, attempt: a, model_tier: 'primary', idempotency_key: `worker:101:${a}` },
+        T0 - (20 - a) * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: a,
+          stage: 'judge',
+          signature: `open-pr-fail-${a}`,
+          idempotency_key: `worker:101:${a}`,
+        },
+        T0 - (20 - a) * 60_000 + 5_000,
+      ),
+    ]);
+    const decomposeOnOpenPr = reconcileIssue(
+      makeSnap({ projectStatus: 'In review', openPr: makePr(), comments: failedOnOpenPrComments }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(decomposeOnOpenPr.desiredStatus, 'In progress');
+    assert.equal(decomposeOnOpenPr.reason, 'dispatch-pm-decompose');
+    assert.equal(
+      decomposeOnOpenPr.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose'),
+      true,
+      '3rd matching-attempt worker.failed with open PR must dispatch pm decompose',
+    );
+
+    const staleFailedAfterPrOpened = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({
+          checkRuns: [{ id: 1, name: BRIDGE_CONFIG.llmReviewCheckName, status: 'in_progress', conclusion: null }],
+        }),
+        comments: [
+          dispatchComment(
+            { target: 'worker', issue: 101, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:101:1' },
+            T0 - 20 * 60_000,
+          ),
+          dispatchComment(
+            { target: 'worker', issue: 101, attempt: 2, model_tier: 'primary', idempotency_key: 'worker:101:2' },
+            T0 - 10 * 60_000,
+          ),
+          reportComment(
+            { event: 'worker.pr_opened', issue: 101, attempt: 2, pr: 501, idempotency_key: 'worker:101:2' },
+            T0 - 5 * 60_000,
+          ),
+          reportComment(
+            {
+              event: 'worker.failed',
+              issue: 101,
+              attempt: 1,
+              stage: 'judge',
+              signature: 'stale-attempt-1',
+              idempotency_key: 'worker:101:1',
+            },
+            T0 - 1_000,
+          ),
+        ],
+      }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(staleFailedAfterPrOpened.desiredStatus, 'In review');
+    assert.deepEqual(
+      staleFailedAfterPrOpened.effects,
+      [],
+      'stale older-attempt worker.failed after worker.pr_opened must not dispatch a bogus retry',
+    );
   });
 
   it('enforces L-119 kill-switch PR deferral, MQ dequeue cap (maxMqRecheckPerSha=1 -> merge-conflict), MQ protection, CR pingpong (10), and review ensure', () => {
@@ -1022,8 +1206,9 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       );
     }
 
-    // Non-halted open PR (hasNeedsOwnerLabel: false) MUST reject operator.reset & project.moved_to_ready
-    // (matching base state-machine.ts activePrNumber guard; use operator.sendback for active open PRs!)
+    // Per docs/HARNESS_V3.md §2: non-halted open PRs (hasNeedsOwnerLabel: false) reject operator.reset &
+    // project.moved_to_ready (use operator.sendback for active open PRs), whereas halted (needs-owner)
+    // open PRs allow reset onto the existing agent/issue-N branch!
     const activeOpenPrSnap = makeSnap({
       projectStatus: 'In review',
       hasNeedsOwnerLabel: false,
@@ -1522,7 +1707,8 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       false,
     );
 
-    // (f) operator.sendback eligibility: trusted sends open PR to In progress + worker; untrusted ignored
+    // (f) operator.sendback eligibility: trusted sends open PR OR stale-lease (>180m) In progress (no PR)
+    // to In progress + worker (docs/HARNESS_V3.md §2); untrusted ignored!
     const sendbackOk = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: makePr() }), {
       trigger: 'operator.sendback',
       senderTrusted: true,
@@ -1533,6 +1719,27 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     assert.equal(
       sendbackOk.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'operator-sendback'),
       true,
+    );
+    const sendbackStaleNoPr = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: null,
+        comments: [
+          dispatchComment(
+            { target: 'worker', issue: 101, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:101:1' },
+            T0 - FSM_THRESHOLDS.staleRecoveryMs - 60_000,
+          ),
+        ],
+      }),
+      { trigger: 'operator.sendback', senderTrusted: true, killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(sendbackStaleNoPr.desiredStatus, 'In progress');
+    assert.equal(
+      sendbackStaleNoPr.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.attempt === 2 && e.reason === 'operator-sendback',
+      ),
+      true,
+      'stale-lease (>180m) In progress without open PR must allow trusted operator.sendback relaunch',
     );
     const sendbackUntrusted = reconcileIssue(
       makeSnap({

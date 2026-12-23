@@ -2141,10 +2141,13 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
 
       // 4. L-119 kill-switch deferral + bounded stateless resume across multiple cron ticks
       // (replaces DO resumePending/maxResumeTicks):
-      // First enable kill-switch ON -> verify cron skips with 0 dispatches & 0 KV writes;
-      // then switch kill-switch OFF -> tick 1 launches strictly <= maxActionsPerTick (12)
-      // with 0 KV writes, and tick 2 finishes draining all 15 tasks cleanly!
+      // First enable kill-switch ON -> verify BOTH cron skips AND approved green PR #710 out of MQ
+      // emit 0 dispatches, 0 GitHub API calls, & 0 KV writes while ON;
+      // then switch kill-switch OFF -> tick 1 launches strictly <= maxActionsPerTick (12) AND
+      // dispatches review-recheck (auto-merge) for approved green PR #710, and tick 2 finishes
+      // draining all 15 tasks cleanly with 0 KV writes!
       const dispatchedSet = new Set();
+      let pr710Dispatched = false;
       const pendingIssues = Array.from({ length: 15 }, (_, idx) => ({
         issueNumber: 600 + idx,
         nodeId: `I_${600 + idx}`,
@@ -2160,6 +2163,47 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         commentsTruncated: false,
         openPr: null,
       }));
+      const approvedPr710Issue = {
+        issueNumber: 310,
+        nodeId: 'I_310',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_310',
+        projectStatus: 'In review',
+        comments: [],
+        commentsTruncated: false,
+        openPr: {
+          prNumber: 710,
+          headRef: 'agent/issue-310',
+          headSha: SHA40,
+          baseRef: 'main',
+          isDraft: false,
+          mergeable: 'MERGEABLE',
+          autoMergeEnabled: false,
+          inMergeQueue: false,
+          updatedAtMs: Date.now() - 30_000,
+          reviews: [
+            {
+              authorLogin: BOT_LOGINS.review,
+              state: 'APPROVED',
+              commitOid: SHA40,
+              submittedAtMs: Date.now() - 300_000,
+            },
+          ],
+          reviewsTruncated: false,
+          checkRuns: [
+            { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+          ],
+          checkRunsTruncated: false,
+          comments: [],
+          commentsTruncated: false,
+          hasCodeQlAnnotations: false,
+        },
+      };
       let apiCallsWhileIgnored = 0;
       const prev2 = globalThis.fetch;
       globalThis.fetch = async (url, init) => {
@@ -2175,6 +2219,9 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
               data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: body.variables.item } } },
             });
           }
+          if (String(body?.query ?? '').includes('comments(last: 100)')) {
+            return Response.json({ data: { repository: { issue: { comments: { nodes: [] } } } } });
+          }
           return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
         }
         return Response.json({ id: 1 });
@@ -2188,7 +2235,10 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
             closedIssuesTruncated: false,
             closedNeedsDone: [],
             orphanAgentPrs: [],
-            openIssues: pendingIssues.filter((i) => !dispatchedSet.has(i.issueNumber)),
+            openIssues: [
+              ...(pr710Dispatched ? [] : [approvedPr710Issue]),
+              ...pendingIssues.filter((i) => !dispatchedSet.has(i.issueNumber)),
+            ],
             dependabotPrs: [],
           };
         };
@@ -2205,12 +2255,19 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         assert.equal(apiCallsWhileIgnored, 0);
         assert.equal(ksKv.writes.length, 0);
 
-        // Flip kill-switch OFF -> bounded multi-tick stateless resume drains all 15 Ready tasks!
+        // Flip kill-switch OFF -> tick 1 resumes approved green PR #710 (auto-merge recheck) AND stays
+        // bounded on Ready tasks; tick 2 finishes draining all 15 Ready tasks!
         ksKv.store.set('agent_kill_switch', 'off');
         const tick1 = await handleScheduled({ cron: '*/2 * * * *' }, env, {
           nowMs: Date.now() + 120_000,
           fetchSnapshot: mkRemainingSnapshot,
         });
+        assert.deepEqual(
+          tick1.reconciled.reviewsDispatched,
+          [710],
+          'L-119 resume must dispatch review-recheck (auto-merge) for approved green PR #710 out of MQ',
+        );
+        pr710Dispatched = true;
         assert.ok(tick1.reconciled.workersDispatched.length > 0);
         assert.ok(tick1.reconciled.workersDispatched.length <= CRON_LIMITS.maxActionsPerTick);
         assert.ok(tick1.reconciled.workersDispatched.length < 15, 'tick 1 must stay bounded below total backlog');
@@ -2371,6 +2428,134 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
     assert.equal(
       crAfterUnblock2338.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'primary'),
       true,
+    );
+
+    // (a2) Bug 2 (#1443) CodeQL bounce E2E on PR #2339:
+    //      (1) Trusted worker codeql-blocked marker moves In review -> In progress + dispatches codeql-blocked:<sha12>;
+    //      (2) Duplicate codeql-blocked on same PR+SHA is a strict no-op (0 worker dispatch);
+    //      (3) check_suite with hasCodeQlAnnotations: true after initial auto-merge dispatches review-recheck
+    //          under distinct review:recheck:codeql:2339:<sha> key!
+    const codeqlSha = shaN(21);
+    const codeqlMarkerComment = {
+      authorLogin: BOT_LOGINS.worker,
+      body: `<!-- harness-v3:codeql-blocked pr=#2339 sha=${codeqlSha} -->`,
+      createdAtMs: T0 - 5_000,
+    };
+    const codeqlPr2339 = {
+      prNumber: 2339,
+      headRef: 'agent/issue-2338',
+      headSha: codeqlSha,
+      baseRef: 'main',
+      isDraft: false,
+      mergeable: 'MERGEABLE',
+      autoMergeEnabled: false,
+      inMergeQueue: false,
+      updatedAtMs: T0 - 10_000,
+      reviews: [
+        { authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: codeqlSha, submittedAtMs: T0 - 30_000 },
+      ],
+      checkRuns: [{ id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' }],
+      comments: [],
+      hasCodeQlAnnotations: false,
+    };
+    const codeqlBounce1 = reconcileIssue(
+      {
+        issueNumber: 2338,
+        nodeId: 'I_2338',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_2338',
+        projectStatus: 'In review',
+        comments: [codeqlMarkerComment],
+        openPr: codeqlPr2339,
+      },
+      { trigger: 'codeql.blocked', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(codeqlBounce1.desiredStatus, 'In progress');
+    assert.equal(
+      codeqlBounce1.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.reason === `codeql-blocked:${codeqlSha.slice(0, 12)}`,
+      ),
+      true,
+      '#1443: trusted codeql-blocked must bounce PR #2339 to In progress with codeql-blocked:<sha12> worker',
+    );
+    const codeqlBounceDup = reconcileIssue(
+      {
+        issueNumber: 2338,
+        nodeId: 'I_2338',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_2338',
+        projectStatus: 'In review',
+        comments: [
+          codeqlMarkerComment,
+          {
+            authorLogin: BOT_LOGINS.bridge,
+            body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 2338, attempt: 1, model_tier: 'primary', reason: `codeql-blocked:${codeqlSha.slice(0, 12)}`, idempotency_key: 'worker:2338:1' })} -->`,
+            createdAtMs: T0 - 4_000,
+          },
+          {
+            authorLogin: BOT_LOGINS.worker,
+            body: `<!-- harness-v3:report ${JSON.stringify({ event: 'worker.pr_opened', issue: 2338, attempt: 1, pr: 2339, head_sha: codeqlSha, idempotency_key: 'worker:2338:1' })} -->`,
+            createdAtMs: T0 - 3_000,
+          },
+        ],
+        openPr: {
+          ...codeqlPr2339,
+          autoMergeEnabled: true,
+        },
+      },
+      { trigger: 'codeql.blocked', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      codeqlBounceDup.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+      '#1443: duplicate codeql-blocked on same PR+SHA must not re-dispatch worker',
+    );
+    const codeqlAnnotRecheck = reconcileIssue(
+      {
+        issueNumber: 2338,
+        nodeId: 'I_2338',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_2338',
+        projectStatus: 'In review',
+        comments: [],
+        openPr: {
+          ...codeqlPr2339,
+          hasCodeQlAnnotations: true,
+          comments: [
+            {
+              authorLogin: BOT_LOGINS.bridge,
+              body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'review-recheck', pr: 2339, head_sha: codeqlSha, mode: 'auto-merge', idempotency_key: `review:recheck:2339:${codeqlSha}` })} -->`,
+              createdAtMs: T0 - 180_000,
+            },
+          ],
+        },
+      },
+      { trigger: 'check_suite', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      codeqlAnnotRecheck.effects.some(
+        (e) =>
+          e.kind === 'dispatch-review' &&
+          e.reason === 'codeql-annotations' &&
+          e.idempotencyKey === `review:recheck:codeql:2339:${codeqlSha}`,
+      ),
+      true,
+      '#1443: check_suite with CodeQL annotations after initial auto-merge must dispatch distinct codeql recheck key',
     );
 
     // (b) Dependent reconcile GraphQL outage on blocker #2521 -> defers Done, then next cron tick recovers #2523!
