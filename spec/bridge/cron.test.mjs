@@ -1251,14 +1251,32 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
                   issueType: { name: 'Task' },
                   author: { __typename: 'User', login: 'pycabbage' },
                 }))
-              : [];
+              : num === 860
+                ? [
+                    {
+                      number: 861,
+                      state: 'OPEN',
+                      issueType: { name: 'Task' },
+                      author: { __typename: 'User', login: 'pycabbage' },
+                    },
+                    {
+                      number: 862,
+                      state: 'OPEN',
+                      issueType: { name: 'Task' },
+                      author: { __typename: 'User', login: 'pycabbage' },
+                    },
+                  ]
+                : [];
           return Response.json({
             data: { repository: { issue: { blocking: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } } },
           });
         }
         if (q.includes('issue(number: $num)')) {
           const num = body.variables.num;
-          const isClosed = num === 830 || (num >= 850 && num <= 855);
+          if (num === 861) {
+            return Response.json({ errors: [{ message: 'permanent error on dependent #861' }] });
+          }
+          const isClosed = num === 830 || num === 860 || (num >= 850 && num <= 855);
           const isPr960 = num === 960;
           return Response.json({
             data: {
@@ -1479,21 +1497,33 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
       });
       assert.deepEqual(drainTick2.reconciled.reviewsDispatched, [], 'subsequent tick must not loop dequeued-recheck');
 
-      // 2. >1-tick dependent fan-out convergence: closed #830 blocks 10 open dependents (#831..#840).
-      //    Tick 1 exhausts subrequest budget partway through and defers Done;
-      //    Tick 2 sees already-unblocked dependents as In progress in board.openIssues (alreadyActiveDependents
-      //    skips them at 0 subrequests!), unblocks the remaining dependents, and marks #830 Done + pm replenish!
+      // 2. >1-tick dependent fan-out convergence AND permanently failing dependent non-starvation:
+      //    (a) Closed #830 blocks 10 open dependents (#831..#840) exceeding 1 tick's budget:
+      //        Tick 1 unblocks first batch AND marks #830 Done + pm replenish without starving;
+      //        Tick 2 Step 3 finishes unblocking remaining dependents -> ALL 10 unblocked & #830 Done within <= 2 ticks!
       postedComments.length = 0;
       statusUpdates.length = 0;
       const buildDepOpenIssues = () =>
-        Array.from({ length: 10 }, (_, idx) =>
-          makeIssue({
-            issueNumber: 831 + idx,
-            projectItemId: `PVTI_${831 + idx}`,
-            projectStatus: depStatusMap.get(831 + idx),
+        Array.from({ length: 10 }, (_, idx) => {
+          const num = 831 + idx;
+          const st = depStatusMap.get(num);
+          return makeIssue({
+            issueNumber: num,
+            projectItemId: `PVTI_${num}`,
+            projectStatus: st,
             openBlockedBy: [],
-          }),
-        );
+            comments:
+              st === 'In progress'
+                ? [
+                    {
+                      authorLogin: BOT_LOGINS.bridge,
+                      body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: num, attempt: 1, model_tier: 'primary', reason: 'unblocked', idempotency_key: `worker:${num}:1` })} -->`,
+                      createdAtMs: T0 + 600_000,
+                    },
+                  ]
+                : [],
+          });
+        });
       const fanTick1 = await handleScheduled({ cron: '*/2 * * * *' }, env, {
         nowMs: T0 + 600_000,
         fetchSnapshot: async (_t, b) => {
@@ -1510,7 +1540,8 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
         },
       });
       assert.ok(fanTick1.reconciled.workersDispatched.length > 0 && fanTick1.reconciled.workersDispatched.length < 10);
-      assert.deepEqual(fanTick1.reconciled.doneSynced, [], 'Tick 1 must defer #830 Done while dependents remain');
+      assert.deepEqual(fanTick1.reconciled.doneSynced, [830], 'Tick 1 must complete #830 Done without starvation');
+      assert.deepEqual(fanTick1.reconciled.pmDispatched, [830], 'Tick 1 must emit #830 pm replenish');
 
       const fanTick2 = await handleScheduled({ cron: '*/2 * * * *' }, env, {
         nowMs: T0 + 720_000,
@@ -1520,7 +1551,7 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
             openIssuesTruncated: false,
             openPrsTruncated: false,
             closedIssuesTruncated: false,
-            closedNeedsDone: [{ issueNumber: 830, nodeId: 'I_830', projectItemId: 'PVTI_830' }],
+            closedNeedsDone: [],
             orphanAgentPrs: [],
             openIssues: buildDepOpenIssues(),
             dependabotPrs: [],
@@ -1531,45 +1562,92 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
         ...fanTick1.reconciled.workersDispatched,
         ...fanTick2.reconciled.workersDispatched,
       ]);
-      assert.equal(allUnblocked.size, 10, 'all 10 dependents must converge within strictly 2 ticks');
-      assert.deepEqual(fanTick2.reconciled.doneSynced, [830], 'Tick 2 must finish #830 Done');
-      assert.deepEqual(fanTick2.reconciled.pmDispatched, [830], 'Tick 2 must emit #830 pm replenish');
+      assert.equal(allUnblocked.size, 10, 'all 10 dependents must converge within strictly <= 2 ticks');
 
-      // 3. Step 2 closedNeedsDoneSet exclusion: closed non-Done #850 sits beyond Step 1's 4-card cap
-      //    (index 4 in closedNeedsDone when closedStartOffset === 0) AND also appears in orphanAgentPrs ->
-      //    Step 2 MUST skip #850 so it never writes Done ahead of Step 1's dependent unblock!
-      statusUpdates.length = 0;
-      closedOrphans.length = 0;
-      const offset0NowMs = 5 * 120_000 * 100; // Math.floor(nowMs / 120_000) % 5 === 0
-      const step2Tick = await handleScheduled({ cron: '*/2 * * * *' }, env, {
-        nowMs: offset0NowMs,
+      //    (b) Permanently failing dependent (#861 throws GraphQL error every tick while #862 is healthy):
+      //        Closed #860 STILL unblocks #862 AND converges to Done + pm replenish within 1 tick (<= 2 ticks)!
+      const permFailTick = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+        nowMs: T0 + 840_000,
         fetchSnapshot: async (_t, b) => {
           b.used += 2;
           return {
             openIssuesTruncated: false,
             openPrsTruncated: false,
             closedIssuesTruncated: false,
-            closedNeedsDone: [851, 852, 853, 854, 850].map((n) => ({
-              issueNumber: n,
-              nodeId: `I_${n}`,
-              projectItemId: `PVTI_${n}`,
-            })),
-            orphanAgentPrs: [{ prNumber: 9850, issueNumber: 850, headRef: 'agent/issue-850' }],
+            closedNeedsDone: [{ issueNumber: 860, nodeId: 'I_860', projectItemId: 'PVTI_860' }],
+            orphanAgentPrs: [],
+            openIssues: [
+              makeIssue({ issueNumber: 861, projectItemId: 'PVTI_861', projectStatus: 'Backlog', openBlockedBy: [] }),
+              makeIssue({ issueNumber: 862, projectItemId: 'PVTI_862', projectStatus: 'Backlog', openBlockedBy: [] }),
+            ],
+            dependabotPrs: [],
+          };
+        },
+      });
+      assert.equal(permFailTick.reconciled.workersDispatched.includes(862), true, 'healthy dependent #862 unblocks');
+      assert.deepEqual(
+        permFailTick.reconciled.doneSynced,
+        [860],
+        'permanently failing dependent #861 must NEVER block #860 from reaching Done',
+      );
+      assert.deepEqual(permFailTick.reconciled.pmDispatched, [860], '#860 must still emit pm replenish');
+
+      // 3. Step 2 close-orphan-pr isolation (even when closedIssuesTruncated=true!):
+      //    Closed non-Done #850 is omitted from board.closedNeedsDone due to closedIssuesTruncated=true
+      //    AND appears in orphanAgentPrs -> Step 2 closes PR #9850 via close-orphan-pr ONLY, and writes
+      //    ZERO Done status updates and ZERO pm replenish comments ahead of Step 1's dependent unblock!
+      statusUpdates.length = 0;
+      postedComments.length = 0;
+      closedOrphans.length = 0;
+      const step2Tick = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+        nowMs: T0 + 960_000,
+        fetchSnapshot: async (_t, b) => {
+          b.used += 2;
+          return {
+            openIssuesTruncated: false,
+            openPrsTruncated: false,
+            closedIssuesTruncated: true,
+            closedNeedsDone: [],
+            orphanAgentPrs: [
+              {
+                issueNumber: 850,
+                pr: {
+                  prNumber: 9850,
+                  headRef: 'agent/issue-850',
+                  headSha: SHA,
+                  baseRef: 'main',
+                  isDraft: false,
+                  mergeable: 'MERGEABLE',
+                  autoMergeEnabled: false,
+                  inMergeQueue: false,
+                  updatedAtMs: T0,
+                  reviews: [],
+                  checkRuns: [],
+                  comments: [],
+                },
+              },
+            ],
             openIssues: [],
             dependabotPrs: [],
           };
         },
       });
+      assert.deepEqual(step2Tick.reconciled.orphanPrsClosed, [9850], 'Step 2 closes orphan PR #9850 directly');
+      assert.deepEqual(closedOrphans, [9850]);
       assert.equal(
         step2Tick.reconciled.doneSynced.includes(850),
         false,
-        'Step 2 MUST NOT write Done for #850 while #850 is queued in closedNeedsDone',
+        'Step 2 MUST NEVER write Done for #850 (even under closedIssuesTruncated=true)',
       );
       assert.equal(
         statusUpdates.some((s) => s.item === 'PVTI_850' && s.option === BRIDGE_CONFIG.statusOptions.Done),
         false,
       );
-      assert.equal(closedOrphans.includes(9850), false, 'Step 2 must leave #850 for Step 1 dependent unblock');
+      assert.equal(
+        postedComments.some((c) => c.u.endsWith('/issues/850/comments') && c.body.includes('"mode":"replenish"')),
+        false,
+        'Step 2 MUST NEVER emit pm replenish ahead of Step 1 dependent unblock',
+      );
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();

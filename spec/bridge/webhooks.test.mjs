@@ -1860,8 +1860,8 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
     }
   });
 
-  it('enforces full client-error-drain redrive sequence via /webhook: :1, 60s cooldown, :2, cap exhaustion (+needs-owner & marker), idempotent re-trigger, and closed-issue ignore', async () => {
-    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+  it('enforces full stateless client-error-drain redrive sequence via /webhook + cron: kill-switch defer/resume, 502 retry without duplicates, :1/:2 + 60s cooldown, >5 consecutive escalation 502 durability (+needs-owner & marker), idempotent re-trigger, and closed-issue ignore', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'on' });
     const env = {
       GITHUB_APP_ID: '123',
       GITHUB_APP_INSTALLATION_ID: '456',
@@ -1869,6 +1869,7 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       GITHUB_WEBHOOK_SECRET: 'wh-ce',
       KILL_SWITCH_KV: ksKv,
     };
+    const T0 = Date.now();
     const issue809 = {
       number: 809,
       state: 'open',
@@ -1878,6 +1879,8 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
     };
     const comments809 = [];
     const labelsAdded = [];
+    let failCommentPost502 = false;
+    let failLabelPost502 = false;
     const prevFetch = globalThis.fetch;
     clearTokenCache();
     globalThis.fetch = async (url, init) => {
@@ -1885,16 +1888,18 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       const method = init?.method ?? 'GET';
       const body = init?.body ? JSON.parse(String(init.body)) : null;
       if (u.includes('/access_tokens')) {
-        return Response.json({ token: 'ghs_ce', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+        return Response.json({ token: 'ghs_ce', expires_at: new Date(T0 + 3600_000).toISOString() });
       }
       if (method === 'GET' && u.endsWith('/issues/809')) return Response.json(issue809);
       if (method === 'GET' && u.includes('/issues/809/comments')) return Response.json(comments809);
       if (method === 'POST' && u.endsWith('/issues/809/labels')) {
+        if (failLabelPost502) return new Response('bad gateway', { status: 502 });
         labelsAdded.push(...body.labels);
         for (const l of body.labels) issue809.labels.push({ name: l });
         return Response.json(issue809.labels);
       }
       if (method === 'POST' && u.endsWith('/issues/809/comments')) {
+        if (failCommentPost502) return new Response('bad gateway', { status: 502 });
         comments809.push({
           id: comments809.length + 1,
           user: { login: BOT_LOGINS.bridge, type: 'Bot' },
@@ -1906,7 +1911,7 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       return Response.json({});
     };
 
-    const postDrain = async (issueState = 'open') => {
+    const postDrainRaw = async (issueState = 'open') => {
       const payload = JSON.stringify({
         action: 'created',
         repository: REPO,
@@ -1922,15 +1927,79 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         }),
         env,
       );
-      return r.json();
+      return { status: r.status, json: await r.json() };
     };
+    const postDrain = async (issueState = 'open') => (await postDrainRaw(issueState)).json;
+    const runCronDrainTick = (nowMs, drainCreatedAtMs) =>
+      handleScheduled({ cron: '*/2 * * * *' }, env, {
+        nowMs,
+        fetchSnapshot: async (_t, b) => {
+          b.used += 1;
+          return {
+            openIssuesTruncated: false,
+            openPrsTruncated: false,
+            closedIssuesTruncated: false,
+            closedNeedsDone: [],
+            orphanAgentPrs: [],
+            openIssues: [
+              {
+                issueNumber: 809,
+                nodeId: 'I_809',
+                state: 'OPEN',
+                stateReason: null,
+                isTask: false,
+                authorTrusted: false,
+                hasNeedsOwnerLabel: issue809.labels.some((l) => l.name === BRIDGE_CONFIG.needsOwnerLabel),
+                openBlockedBy: [],
+                projectItemId: null,
+                projectStatus: null,
+                isClientErrorTriage: true,
+                comments: [
+                  {
+                    authorLogin: BOT_LOGINS.worker,
+                    body: '<!-- harness-v3:client-error-drain -->',
+                    createdAtMs: drainCreatedAtMs,
+                  },
+                  ...comments809.map((c) => ({
+                    authorLogin: c.user.login,
+                    body: c.body,
+                    createdAtMs: Date.parse(c.created_at),
+                  })),
+                ],
+                commentsTruncated: false,
+                openPr: null,
+              },
+            ],
+            dependabotPrs: [],
+          };
+        },
+      });
 
     try {
-      // 1. Redrive :1 dispatched
-      const d1 = await postDrain();
-      assert.equal(d1.action, 'dispatched');
-      assert.equal(d1.redriveAttempt, 1);
-      assert.equal(d1.idempotencyKey, 'pm:client-error:809:redrive:1');
+      // (a) Kill-switch ON: drain webhook defers to cron ('cron-on-resume') with 0 dispatches & 0 KV writes;
+      //     flip kill-switch OFF -> next cron tick replays pending drain comment ONCE as redrive :1!
+      const ksDeferred = await postDrainRaw();
+      assert.equal(ksDeferred.status, 200);
+      assert.equal(ksDeferred.json.deferred, 'cron-on-resume');
+      assert.equal(comments809.length, 0);
+      assert.equal(ksKv.writes.length, 0);
+
+      // (b) Flip kill-switch OFF + inject transient 502 on redrive POST -> returns 503 retryable with
+      //     0 comments/labels persisted; subsequent cron Step 5 tick retries and dispatches redrive :1
+      //     EXACTLY ONCE with zero duplicate comments/labels!
+      ksKv.store.set('agent_kill_switch', 'off');
+      failCommentPost502 = true;
+      const transient502 = await postDrainRaw();
+      assert.equal(transient502.status, 503);
+      assert.equal(transient502.json.retryable, true);
+      assert.equal(comments809.length, 0);
+      assert.equal(labelsAdded.length, 0);
+
+      failCommentPost502 = false;
+      const resumedTick = await runCronDrainTick(T0 + 60_000, T0);
+      assert.deepEqual(resumedTick.reconciled.clientErrorRedrives, [809]);
+      assert.equal(comments809.length, 1);
+      assert.equal(comments809[0].body.includes('"idempotency_key":"pm:client-error:809:redrive:1"'), true);
 
       // 2. Immediate repeat within 60s cooldown ignored
       const cool = await postDrain();
@@ -1944,15 +2013,32 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       assert.equal(d2.redriveAttempt, 2);
       assert.equal(d2.idempotencyKey, 'pm:client-error:809:redrive:2');
 
-      // 4. Cap (2) reached -> escalates needs-owner label + exhausted marker comment
+      // (c) Escalation durability across >5 consecutive 502 failures (stateless replacement of DO
+      //     dead-letter persistence): 6 consecutive label POST 502 failures return 503 retryable and
+      //     NEVER drop the pending drain comment; on attempt 7 when GitHub recovers, adds needs-owner
+      //     + posts exhausted marker ONCE, and subsequent re-triggers post 0 duplicates!
       comments809[1].created_at = new Date(Date.now() - 120_000).toISOString();
-      const exh1 = await postDrain();
-      assert.equal(exh1.action, 'exhausted');
+      failLabelPost502 = true;
+      for (let attempt = 1; attempt <= 6; attempt++) {
+        const failEsc = await postDrainRaw();
+        assert.equal(failEsc.status, 503, `escalation 502 attempt ${attempt}/6 must return 503 retryable`);
+        assert.equal(failEsc.json.retryable, true);
+      }
+      assert.equal(labelsAdded.length, 0, 'failed 502 escalations must not persist partial labels');
+      assert.equal(
+        comments809.filter((c) => c.body.includes(BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker)).length,
+        0,
+        'failed 502 escalations must not post exhausted marker before label succeeds',
+      );
+
+      failLabelPost502 = false;
+      const exhTick = await runCronDrainTick(Date.now() + 10_000, Date.now());
+      assert.deepEqual(exhTick.reconciled.clientErrorRedrives, [809]);
       assert.deepEqual(labelsAdded, [BRIDGE_CONFIG.needsOwnerLabel]);
-      const exhMarkerCount1 = comments809.filter((c) =>
-        c.body.includes(BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker),
-      ).length;
-      assert.equal(exhMarkerCount1, 1);
+      assert.equal(
+        comments809.filter((c) => c.body.includes(BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker)).length,
+        1,
+      );
 
       // 5. Idempotent re-trigger after exhaustion posts 0 duplicate labels/comments
       const exh2 = await postDrain();
@@ -1966,6 +2052,7 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       // 6. Closed issue drain comment ignored
       const closedIgn = await postDrain('closed');
       assert.equal(closedIgn.kind, 'ignore');
+      assert.equal(ksKv.writes.length, 0);
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();

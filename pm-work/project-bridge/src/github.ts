@@ -1157,7 +1157,7 @@ export const fetchBoardSnapshot = async (
   token: string,
   budget: SubrequestBudget,
 ): Promise<BoardSnapshot> => {
-  const rawIssues: GqlIssueNode[] = [];
+  const rawIssuesByNum = new Map<number, GqlIssueNode>();
   let issueCursor: string | null = null;
   let openIssuesTruncated = false;
   for (let p = 0; p < CRON_LIMITS.maxOpenIssuePages; p++) {
@@ -1209,7 +1209,9 @@ export const fetchBoardSnapshot = async (
     );
     const conn = data.repository?.issues;
     for (const n of conn?.nodes ?? []) {
-      if (n && typeof n.number === "number") rawIssues.push(n);
+      if (n && typeof n.number === "number" && !rawIssuesByNum.has(n.number)) {
+        rawIssuesByNum.set(n.number, n);
+      }
     }
     if (!conn?.pageInfo?.hasNextPage) break;
     if (!conn.pageInfo.endCursor || p + 1 >= CRON_LIMITS.maxOpenIssuePages) {
@@ -1218,8 +1220,9 @@ export const fetchBoardSnapshot = async (
     }
     issueCursor = conn.pageInfo.endCursor;
   }
+  const rawIssues = [...rawIssuesByNum.values()];
 
-  const rawPrs: GqlPrNode[] = [];
+  const rawPrsByNum = new Map<number, GqlPrNode>();
   let prCursor: string | null = null;
   let openPrsTruncated = false;
   let prPagesFetched = 0;
@@ -1295,7 +1298,9 @@ export const fetchBoardSnapshot = async (
     );
     const conn = data.repository?.pullRequests;
     for (const n of conn?.nodes ?? []) {
-      if (n && typeof n.number === "number") rawPrs.push(n);
+      if (n && typeof n.number === "number" && !rawPrsByNum.has(n.number)) {
+        rawPrsByNum.set(n.number, n);
+      }
     }
     if (!conn?.pageInfo?.hasNextPage) break;
     if (!conn.pageInfo.endCursor || p + 1 >= CRON_LIMITS.maxOpenPrPages) {
@@ -1304,9 +1309,11 @@ export const fetchBoardSnapshot = async (
     }
     prCursor = conn.pageInfo.endCursor;
   }
+  const rawPrs = [...rawPrsByNum.values()];
 
   // Query Project #3 directly with cursor pagination for ALL closed issues whose Status != Done (zero recency window!).
   const closedNeedsDone: BoardSnapshot["closedNeedsDone"] = [];
+  const seenClosedNums = new Set<number>();
   let closedIssuesTruncated = false;
   let closedCursor: string | null = null;
   for (let p = 0; p < CRON_LIMITS.maxClosedIssuePages; p++) {
@@ -1374,7 +1381,8 @@ export const fetchBoardSnapshot = async (
       if (c.repository?.nameWithOwner && c.repository.nameWithOwner !== BRIDGE_CONFIG.repoFull) {
         continue;
       }
-      if (item.fieldValueByName?.name !== "Done") {
+      if (item.fieldValueByName?.name !== "Done" && !seenClosedNums.has(c.number)) {
+        seenClosedNums.add(c.number);
         closedNeedsDone.push({ issueNumber: c.number, nodeId: c.id, projectItemId: item.id });
       }
     }
@@ -1543,7 +1551,9 @@ export const fetchBoardSnapshot = async (
   const orphanAgentPrs: BoardSnapshot["orphanAgentPrs"] = [];
   if (!openIssuesTruncated) {
     for (const [issueNum, pr] of agentPrByIssue.entries()) {
-      if (!openIssueNums.has(issueNum) && !pr.isDraft) {
+      // Align with policy.ts CLOSED branch: any open agent/issue-N PR (including drafts) whose
+      // linked issue is confirmed CLOSED is an orphan PR to close via close-orphan-pr.
+      if (!openIssueNums.has(issueNum)) {
         orphanAgentPrs.push({ issueNumber: issueNum, pr });
       }
     }

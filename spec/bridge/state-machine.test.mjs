@@ -1161,8 +1161,10 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     );
     assertFullHaltEffects(crHalt, 'cr_pingpong');
 
-    // Operator reset and project.moved_to_ready BOTH succeed on a cr_pingpong-halted issue!
-    const crHaltedSnap = makeSnap({
+    // Per base state-machine.ts (activePrNumber !== null) & docs/HARNESS_V3.md §2 (`no PR` guard):
+    // operator.reset & project.moved_to_ready ALWAYS no-op while an open PR exists (both halted and
+    // non-halted open PRs); once the PR is closed (openPr: null), BOTH clear needs-owner and launch primary!
+    const crHaltedWithOpenPrSnap = makeSnap({
       projectStatus: 'Backlog',
       hasNeedsOwnerLabel: true,
       openPr: crPr,
@@ -1182,11 +1184,27 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
         },
       ],
     });
+    for (const trig of ['operator.reset', 'project.moved_to_ready']) {
+      const blockedByOpenPr = reconcileIssue(crHaltedWithOpenPrSnap, {
+        trigger: trig,
+        senderTrusted: true,
+        killSwitch: false,
+        nowMs: T0,
+      });
+      assert.equal(blockedByOpenPr.desiredStatus, 'Backlog');
+      assert.equal(
+        blockedByOpenPr.effects.some((e) => e.kind === 'dispatch-worker'),
+        false,
+        `${trig} must obey no-PR guard when halted issue still has an open PR`,
+      );
+    }
+
+    const crHaltedClosedPrSnap = { ...crHaltedWithOpenPrSnap, openPr: null };
     for (const [trig, expectedReason] of [
       ['operator.reset', 'operator-reset'],
       ['project.moved_to_ready', 'moved-to-ready'],
     ]) {
-      const resReset = reconcileIssue(crHaltedSnap, {
+      const resReset = reconcileIssue(crHaltedClosedPrSnap, {
         trigger: trig,
         senderTrusted: true,
         killSwitch: false,
@@ -1202,13 +1220,11 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
           (e) => e.kind === 'dispatch-worker' && e.modelTier === 'primary' && e.reason === expectedReason,
         ),
         true,
-        `${trig} must recover cr_pingpong-halted issue cleanly`,
+        `${trig} must recover cr_pingpong-halted issue cleanly once open PR is closed`,
       );
     }
 
-    // Per docs/HARNESS_V3.md §2: non-halted open PRs (hasNeedsOwnerLabel: false) reject operator.reset &
-    // project.moved_to_ready (use operator.sendback for active open PRs), whereas halted (needs-owner)
-    // open PRs allow reset onto the existing agent/issue-N branch!
+    // Non-halted open PRs also reject operator.reset & project.moved_to_ready (use operator.sendback).
     const activeOpenPrSnap = makeSnap({
       projectStatus: 'In review',
       hasNeedsOwnerLabel: false,
@@ -1740,6 +1756,71 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       ),
       true,
       'stale-lease (>180m) In progress without open PR must allow trusted operator.sendback relaunch',
+    );
+    // L-119 kill-switch preservation on PR path:
+    // (1) killSwitch ON + trusted operator.sendback on open PR -> parks Project Status = Ready (0 dispatches);
+    //     killSwitch OFF + cron (seeing Ready + open PR) -> moves In progress + dispatches operator-sendback!
+    const sendbackKsOn = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: makePr() }), {
+      trigger: 'operator.sendback',
+      senderTrusted: true,
+      killSwitch: true,
+      nowMs: T0,
+    });
+    assert.equal(sendbackKsOn.desiredStatus, 'Ready');
+    assert.equal(sendbackKsOn.reason, 'operator-sendback-kill-switch');
+    assert.deepEqual(
+      sendbackKsOn.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
+      ['set-project-status:Ready'],
+    );
+    const sendbackKsResumed = reconcileIssue(makeSnap({ projectStatus: 'Ready', openPr: makePr() }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0 + 120_000,
+    });
+    assert.equal(sendbackKsResumed.desiredStatus, 'In progress');
+    assert.equal(
+      sendbackKsResumed.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'operator-sendback'),
+      true,
+      'cron after kill-switch OFF must resume deferred Ready operator.sendback on open PR',
+    );
+    // (2) killSwitch ON + matching-attempt worker.failed on open PR -> parks Ready (0 dispatches);
+    //     killSwitch OFF + cron -> moves In progress + dispatches retry!
+    const wfOnPrComments = [
+      dispatchComment(
+        { target: 'worker', issue: 101, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:101:1' },
+        T0 - 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 1,
+          stage: 'judge',
+          signature: 'ks-pr-fail',
+          idempotency_key: 'worker:101:1',
+        },
+        T0 - 5_000,
+      ),
+    ];
+    const wfPrKsOn = reconcileIssue(
+      makeSnap({ projectStatus: 'In review', openPr: makePr(), comments: wfOnPrComments }),
+      { trigger: 'worker.failed', killSwitch: true, nowMs: T0 },
+    );
+    assert.equal(wfPrKsOn.desiredStatus, 'Ready');
+    assert.equal(wfPrKsOn.reason, 'worker-failed-kill-switch');
+    assert.equal(
+      wfPrKsOn.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+    const wfPrKsResumed = reconcileIssue(
+      makeSnap({ projectStatus: 'Ready', openPr: makePr(), comments: wfOnPrComments }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 + 120_000 },
+    );
+    assert.equal(wfPrKsResumed.desiredStatus, 'In progress');
+    assert.equal(
+      wfPrKsResumed.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 2 && e.reason === 'retry'),
+      true,
+      'cron after kill-switch OFF must resume deferred Ready worker.failed on open PR',
     );
     const sendbackUntrusted = reconcileIssue(
       makeSnap({

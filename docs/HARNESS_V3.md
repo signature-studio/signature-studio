@@ -23,7 +23,7 @@ GitHub ITSELF is the sole source of truth. Both webhooks and the `*/2` cron reco
 | Open trusted `Task` + `openBlockers == 0` + no open PR + no `needs-owner` | `Ready` → `In progress` | When `killSwitch == true`: park in `Ready`. When `killSwitch == false` and no active run (`< 180m` unmatched dispatch): enforce §3 caps/escalation/decompose from comments, then dispatch `worker` and move to `In progress`. |
 | Open `agent/issue-N` PR exists | `In review` / `In progress` | In Merge Queue → `In review` (never dispatch worker). `CONFLICTING` / `CHANGES_REQUESTED` on live `headSha` / failing required check (or `codeql-blocked`) → move `In progress` and dispatch fix/rebase `worker` (respecting §3 caps & 5m conflict cooldown). `oc-pm APPROVED` + checks green + `auto_merge == null` → dispatch `review-recheck` (`auto-merge`). Otherwise `In review` (+ ensure `review.yml` via `review-recheck` `mode=review` if missing/crashed). |
 
-Untrusted authors, non-`Task` issues, and `needs-owner` issues are never auto-launched. Trusted operator (`pycabbage`) `@oc-bridge reset` or Project move to `Ready` clears `needs-owner` and starts a fresh cycle: non-halted open PRs ignore reset (use `operator.sendback` instead), while halted (`needs-owner`, e.g., `cr_pingpong`) tasks with an open `agent/issue-N` PR explicitly allow reset to re-run on the existing branch/PR (replacing base's DO `activePrNumber = null` reset). On `In progress` without an open PR, `operator.sendback` is allowed strictly after lease expiry (`> 180m`).
+Untrusted authors, non-`Task` issues, and `needs-owner` issues are never auto-launched. Trusted operator (`pycabbage`) `@oc-bridge reset` or Project move to `Ready` clears `needs-owner` and starts a fresh cycle strictly when **no open PR** exists (matching base `HARNESS_V3.md` §2; for active open PRs use `operator.sendback`, or close the open PR before resetting a `cr_pingpong` halt). On `In progress` without an open PR, `operator.sendback` is allowed strictly after lease expiry (`> 180m`). Under `killSwitch == true`, `operator.sendback` and `worker.failed` on an open PR park Project Status in `Ready` so the first cron tick after resume relaunches cleanly.
 
 ## 3. Halts and escalation
 
@@ -31,7 +31,7 @@ Untrusted authors, non-`Task` issues, and `needs-owner` issues are never auto-la
 - `L-113` single slow escalation: first substantive/CR threshold hit on `primary` runs 1 attempt with `OPENCODE_MODEL_SLOW` (`model_tier: slow`); next hit halts (`needs-owner` label, `<!-- harness-v3:halt ... -->` summary comment, Project → `Backlog`).
 - Decompose (`L-126`): at `substantive_failures % 3 == 0` (`decompose_request_count < 3`, `pm_decomposed_count < 3`), dispatch `pm` (`mode=decompose`).
 - Infra failures (`stage=infra`) never count as substantive; 60s backoff parks in `Ready` until the next cron tick; 8 consecutive identical infra failures halt (`infra_loop`).
-- Stale unmatched worker dispatches (`>= 180m`, `L-130`) recover automatically via `policy.ts` + cron.
+- Stale unmatched worker dispatches (`> 180m`, `L-130`, `ADR-002`) recover automatically via `policy.ts` + cron.
 
 ## 4. Workflow topology (Path B, ADR-008/ADR-011)
 
@@ -104,6 +104,7 @@ Public routes only: `GET /health`, `GET /kill-switch`, `POST /webhook` (HMAC-SHA
 
 - The kill switch is an emergency brake only (`L-122`): runaway loops, mass corruption or quota burn, or an unavoidable short production cutover. Never flip it for routine harness development, CI waits or debugging.
 - Harness maintainers do not intervene in product Issues, Project #3 fields or `agent/issue-*` PRs (`L-116`). Protected paths need a human merge.
+- Event-chain transitions must never leave silent dead-ends (`L-116`): every blocked/deferred/failed step converges cleanly via stateless live-GitHub cron reconciliation.
 - Owner directives go in the ledger only. Agent designs go in `docs/DECISIONS.md` only (`HRN-12`).
 
 ## 9. Secrets and variables (names only)

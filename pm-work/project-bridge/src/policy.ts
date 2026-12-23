@@ -1,10 +1,4 @@
-import {
-  BOT_LOGINS,
-  BRIDGE_CONFIG,
-  FSM_THRESHOLDS,
-  isNonBlockingCheckName,
-  isTrustedOperator,
-} from "./config.ts";
+import { BOT_LOGINS, BRIDGE_CONFIG, FSM_THRESHOLDS, isTrustedOperator } from "./config.ts";
 import { hasOcPmApproval, inspectCommitChecks } from "./github.ts";
 import type {
   BridgeEffect,
@@ -608,7 +602,9 @@ const makeHaltResult = (
       `**Autonomous execution halted** (\`${haltedReason}\`)`,
       `- Detail: ${detail}`,
       `- Counters: attempts=${timeline.maxAttempt}, substantive=${timeline.substantiveFailures}, identical=${timeline.consecutiveIdenticalFailures}, infra=${timeline.consecutiveInfraFailures}, crShas=${timeline.changesRequestedShas.length}, slowUsed=${timeline.slowUsed}`,
-      `- Trusted operator recovery: move Project Status to **Ready** or comment \`@oc-bridge reset\`.`,
+      haltedReason === "cr_pingpong" || snap.openPr
+        ? `- Trusted operator recovery: close the open PR (or fix and remove \`needs-owner\`) and move Project Status to **Ready** or comment \`@oc-bridge reset\`.`
+        : `- Trusted operator recovery: move Project Status to **Ready** or comment \`@oc-bridge reset\`.`,
     ].join("\n");
     effects.push({
       kind: "post-comment",
@@ -814,16 +810,21 @@ export const reconcileIssue = (
       };
     }
 
-    // Non-halted open PRs ignore operator.reset / project.moved_to_ready (matching base
-    // state-machine.ts; use operator.sendback for active open PRs). Only Halted PRs (needs-owner,
-    // e.g. cr_pingpong) allow operator reset to clear needs-owner and re-run on the existing branch.
-    const isHaltedResetOnPr = isOperatorReset && snap.hasNeedsOwnerLabel;
-
-    if (snap.hasNeedsOwnerLabel && !isHaltedResetOnPr) {
+    // Match base state-machine.ts (activePrNumber !== null -> no-op) & docs/HARNESS_V3.md §2
+    // (`no PR` guard): operator.reset & project.moved_to_ready ALWAYS no-op while an open PR exists.
+    // Use operator.sendback for active open PRs, or close the PR before resetting a halted issue.
+    if (snap.hasNeedsOwnerLabel) {
       return {
         desiredStatus: "Backlog",
         effects: statusFxIfNeeded(snap, "Backlog"),
         reason: "halted-needs-owner",
+      };
+    }
+    if (isOperatorReset) {
+      return {
+        desiredStatus: "In review",
+        effects: statusFxIfNeeded(snap, "In review"),
+        reason: "open-pr-reset-ignored",
       };
     }
 
@@ -838,7 +839,7 @@ export const reconcileIssue = (
     }
     // Bug B (#2381/#2387): while a newer worker attempt is actively in-flight, keep the issue in
     // "In progress" with 0 effects even if an older open PR exists (never rewind to "In review").
-    if (timeline.activeRun && !isHaltedResetOnPr) {
+    if (timeline.activeRun) {
       return {
         desiredStatus: "In progress",
         effects: statusFxIfNeeded(snap, "In progress"),
@@ -868,14 +869,14 @@ export const reconcileIssue = (
       checks.failedCheckName === BRIDGE_CONFIG.llmReviewCheckName;
     const codeqlReasonKey = `codeql-blocked:${pr.headSha.slice(0, 12)}`;
     const codeqlAlreadyDispatchedForSha = timeline.workerDispatchesByReason.has(codeqlReasonKey);
+    // CodeQL is a required blocking security signal, never suppressed as a non-blocking check.
     const codeqlBlocked =
       !codeqlAlreadyDispatchedForSha &&
       (trigger === "codeql.blocked" ||
         (timeline.codeqlBlockedSha === pr.headSha.toLowerCase() &&
           timeline.codeqlBlockedAt !== null &&
           (!timeline.lastWorkerDispatch ||
-            timeline.codeqlBlockedAt > timeline.lastWorkerDispatch.createdAtMs))) &&
-      !isNonBlockingCheckName("CodeQL");
+            timeline.codeqlBlockedAt > timeline.lastWorkerDispatch.createdAtMs)));
     const isCiFailing = (checks.state === "failing" && !isReviewInfraFailure) || codeqlBlocked;
     const isConflicting =
       pr.mergeable === "CONFLICTING" ||
@@ -893,13 +894,22 @@ export const reconcileIssue = (
     const isDequeuedNeedsFix =
       trigger === "pr.dequeued" && !isManualDequeue && !eligibleCleanDequeueRecheck;
     const isOperatorSendback = trigger === "operator.sendback" && options.senderTrusted === true;
+    // L-119 stateless kill-switch preservation: operator.sendback or worker.failed arriving while
+    // killSwitch=true persists Project Status = "Ready" (matching base launchWorker); the first cron
+    // tick after killSwitch=false resumes it directly from Project Status = "Ready"!
+    const isDeferredPrFix =
+      trigger === "cron" &&
+      snap.projectStatus === "Ready" &&
+      !timeline.activeRun &&
+      !isManualDequeue;
     // Bug B defense-in-depth: a matching-attempt worker.failed while an open PR already exists
     // MUST move back to In progress and run halt / decompose / retry rules instead of idling in In review,
     // while stale worker.failed webhooks from older attempts (after worker.pr_opened) stay ignored!
     const isWorkerFailedOnPr =
-      trigger === "worker.failed" &&
+      (trigger === "worker.failed" || isDeferredPrFix) &&
       !timeline.activeRun &&
       timeline.lastWorkerReportEvent === "failed";
+    const isDeferredSendbackOnPr = isDeferredPrFix && timeline.lastWorkerReportEvent !== "failed";
 
     const needsWorkerFix =
       isConflicting ||
@@ -907,50 +917,34 @@ export const reconcileIssue = (
       isCiFailing ||
       isDequeuedNeedsFix ||
       isOperatorSendback ||
-      isWorkerFailedOnPr ||
-      isHaltedResetOnPr;
+      isDeferredSendbackOnPr ||
+      isWorkerFailedOnPr;
 
     if (needsWorkerFix) {
-      if (timeline.activeRun && !isHaltedResetOnPr) {
+      if (timeline.activeRun) {
         return {
           desiredStatus: "In progress",
           effects: statusFxIfNeeded(snap, "In progress"),
           reason: "pr-fix-active-run",
         };
       }
-      if (killSwitch && !isHaltedResetOnPr) {
+      if (killSwitch) {
+        // Persist trigger-only requests (operator.sendback / worker.failed) as Project Status "Ready"
+        // so the first cron tick after kill-switch OFF resumes them cleanly (L-119, zero DO/KV!).
+        if (isOperatorSendback || isWorkerFailedOnPr) {
+          return {
+            desiredStatus: "Ready",
+            effects: statusFxIfNeeded(snap, "Ready"),
+            reason: isOperatorSendback
+              ? "operator-sendback-kill-switch"
+              : "worker-failed-kill-switch",
+          };
+        }
         return {
           desiredStatus: "In review",
           effects: statusFxIfNeeded(snap, "In review"),
           reason: "pr-fix-kill-switch",
         };
-      }
-      const prefixEffects: BridgeEffect[] = [];
-      if (isHaltedResetOnPr) {
-        if (snap.hasNeedsOwnerLabel) {
-          prefixEffects.push({
-            kind: "remove-label",
-            issueNumber: snap.issueNumber,
-            label: BRIDGE_CONFIG.needsOwnerLabel,
-          });
-        }
-        if (trigger === "project.moved_to_ready") {
-          prefixEffects.push({
-            kind: "post-comment",
-            issueNumber: snap.issueNumber,
-            body: `${BRIDGE_CONFIG.resetMarkerPrefix}reason="moved-to-ready" -->\nReset execution cycle on operator Project move to Ready.`,
-            idempotencyKey: `reset:${snap.issueNumber}:${nowMs}`,
-          });
-        }
-        return launchOrReady(
-          snap,
-          timeline,
-          "primary",
-          trigger === "operator.reset" ? "operator-reset" : "moved-to-ready",
-          killSwitch,
-          nowMs,
-          prefixEffects,
-        );
       }
 
       if (timeline.lastSpecFailure) {
@@ -984,7 +978,9 @@ export const reconcileIssue = (
         (isConflicting || isDequeuedNeedsFix) &&
         !isChangesRequested &&
         !isCiFailing &&
-        !isOperatorSendback;
+        !isOperatorSendback &&
+        !isDeferredSendbackOnPr &&
+        !isWorkerFailedOnPr;
       if (
         conflictOnly &&
         timeline.lastConflictDispatchAt !== null &&
@@ -1074,17 +1070,18 @@ export const reconcileIssue = (
         };
       }
 
-      const fixReason = isOperatorSendback
-        ? "operator-sendback"
-        : isChangesRequested
-          ? `review-sendback:${pr.headSha.toLowerCase()}`
-          : isConflicting || isDequeuedNeedsFix
-            ? "merge-conflict"
-            : codeqlBlocked
-              ? codeqlReasonKey
-              : isCiFailing
-                ? `ci-failure:${pr.headSha.slice(0, 12)}`
-                : "retry";
+      const fixReason =
+        isOperatorSendback || isDeferredSendbackOnPr
+          ? "operator-sendback"
+          : isChangesRequested
+            ? `review-sendback:${pr.headSha.toLowerCase()}`
+            : isConflicting || isDequeuedNeedsFix
+              ? "merge-conflict"
+              : codeqlBlocked
+                ? codeqlReasonKey
+                : isCiFailing
+                  ? `ci-failure:${pr.headSha.slice(0, 12)}`
+                  : "retry";
       return launchOrReady(snap, timeline, "primary", fixReason, false, nowMs);
     }
 

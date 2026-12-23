@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -35,7 +35,7 @@ const walkFiles = (dir) => {
 
 describe('L-140 permanent binding & zero-DO guard (pm-work/project-bridge)', () => {
   it('cloudflare.config.ts declares strictly KILL_SWITCH_KV in env and zero Durable Objects in exports/env', async () => {
-    const mod = await import(CONFIG_PATH);
+    const mod = await import(pathToFileURL(CONFIG_PATH).href);
     const cfg = mod.default;
     assert.ok(cfg && typeof cfg === 'object' && cfg.worker, 'cloudflare.config.ts must default-export worker config');
 

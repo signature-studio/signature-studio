@@ -144,8 +144,11 @@ export const reconcileClosedIssueWithDependents = async (
     budget?: SubrequestBudget;
     /** Shared set populated BEFORE awaiting reconcileLiveIssue so Step 3 never double-dispatches on exception paths. */
     reconciledSet?: Set<number>;
-    /** Dependents already active (`In progress`/`In review`/`needs-owner`) from board snapshot; skipped at 0 subrequests so large fan-out converges within <= 2 ticks. */
-    alreadyActiveDependents?: ReadonlySet<number>;
+    /**
+     * Optional 0-subrequest predicate to skip dependents already active/halted/still-blocked/closed
+     * based on the board snapshot so large fan-outs converge within <= 2 ticks.
+     */
+    shouldSkipDependent?: (depNum: number) => boolean;
   },
 ): Promise<{
   dependentUnblockDeferred: boolean;
@@ -154,19 +157,22 @@ export const reconcileClosedIssueWithDependents = async (
   unblockedWorkers: number[];
   closedResult: Awaited<ReturnType<typeof reconcileLiveIssue>> | null;
 }> => {
-  const { closedTrigger, killSwitch, nowMs, budget, reconciledSet, alreadyActiveDependents } =
-    options;
+  const { closedTrigger, killSwitch, nowMs, budget, reconciledSet, shouldSkipDependent } = options;
   reconciledSet?.add(closedIssueNumber);
   const unblocked: number[] = [];
   const reconciledDependents: number[] = [];
   const unblockedWorkers: number[] = [];
   let dependentUnblockDeferred = false;
+  // On cron ticks, leave >= 4 subrequests reserved for closedResult itself so large dependent
+  // fan-outs or permanently failing dependents never starve closed Done + pm replenish
+  // (Step 3 independently reconciles all open unblocked dependents on subsequent ticks!).
+  const depBudgetReserve = closedTrigger === "cron" ? 8 : 4;
 
   try {
     const depNums = await fetchBlockingDependentNumbers(token, closedIssueNumber, budget);
     for (const depNum of depNums) {
-      if (reconciledSet?.has(depNum) || alreadyActiveDependents?.has(depNum)) continue;
-      if (budget && budget.used + 4 > budget.limit) {
+      if (reconciledSet?.has(depNum) || shouldSkipDependent?.(depNum)) continue;
+      if (budget && budget.used + depBudgetReserve > budget.limit) {
         dependentUnblockDeferred = true;
         break;
       }
@@ -197,22 +203,19 @@ export const reconcileClosedIssueWithDependents = async (
       } catch (err) {
         if (err instanceof SubrequestBudgetError) throw err;
         dependentUnblockDeferred = true;
-        console.error(
-          `reconcile dependent #${depNum} failed after #${closedIssueNumber}; deferring Done for cron retry:`,
-          err,
-        );
+        console.error(`reconcile dependent #${depNum} failed after #${closedIssueNumber}:`, err);
       }
     }
   } catch (err) {
     if (err instanceof SubrequestBudgetError) throw err;
     dependentUnblockDeferred = true;
-    console.error(
-      `fetchBlockingDependentNumbers(#${closedIssueNumber}) failed; deferring Done for cron retry:`,
-      err,
-    );
+    console.error(`fetchBlockingDependentNumbers(#${closedIssueNumber}) failed:`, err);
   }
 
-  if (dependentUnblockDeferred) {
+  // On webhook issue.closed, defer Done when dependent lookup/reconcile failed so cron Step 1 retries.
+  // On cron Step 1, Step 3 owns live open-issue convergence across all open unblocked dependents,
+  // so dependent budget exhaustion or a permanently failing dependent NEVER blocks Done + replenish!
+  if (dependentUnblockDeferred && closedTrigger === "issue.closed") {
     return {
       dependentUnblockDeferred: true,
       unblocked,
@@ -229,7 +232,7 @@ export const reconcileClosedIssueWithDependents = async (
     budget,
   });
   return {
-    dependentUnblockDeferred: false,
+    dependentUnblockDeferred,
     unblocked,
     reconciledDependents,
     unblockedWorkers,
@@ -366,16 +369,9 @@ export const handleScheduled = async (
   // when > MAX_CLOSED_INSPECT_PER_TICK so permanently failing cards never starve later items).
   // Track every issue reconciled in Step 1 so Step 3 never double-dispatches from the older snapshot.
   const step1Reconciled = new Set<number>();
-  const closedNeedsDoneSet = new Set<number>(board.closedNeedsDone.map((c) => c.issueNumber));
-  const alreadyActiveDependents = new Set<number>();
+  const openIssueByNum = new Map<number, LiveIssueSnapshot>();
   for (const snap of board.openIssues) {
-    if (
-      snap.projectStatus === "In progress" ||
-      snap.projectStatus === "In review" ||
-      snap.hasNeedsOwnerLabel
-    ) {
-      alreadyActiveDependents.add(snap.issueNumber);
-    }
+    openIssueByNum.set(snap.issueNumber, snap);
   }
   const closedStartOffset =
     board.closedNeedsDone.length > MAX_CLOSED_INSPECT_PER_TICK
@@ -399,7 +395,18 @@ export const handleScheduled = async (
         nowMs,
         budget,
         reconciledSet: step1Reconciled,
-        alreadyActiveDependents,
+        shouldSkipDependent: (depNum) => {
+          const openSnap = openIssueByNum.get(depNum);
+          if (!openSnap) return false;
+          // Skip dependents already active, halted, or still blocked by another open issue at 0 cost
+          // (fetchBlockingDependentNumbers already filters strictly to OPEN trusted Tasks).
+          return (
+            openSnap.projectStatus === "In progress" ||
+            openSnap.projectStatus === "In review" ||
+            openSnap.hasNeedsOwnerLabel ||
+            openSnap.openBlockedBy.some((b) => b !== closed.issueNumber)
+          );
+        },
       });
       for (const depNum of stepRes.unblockedWorkers) {
         workersDispatched.push(depNum);
@@ -424,31 +431,42 @@ export const handleScheduled = async (
     }
   }
 
-  // 2. Orphan open agent/issue-* PRs (strictly skipped when openIssuesTruncated=true to fail closed,
-  // and skipping any issue in step1Reconciled OR board.closedNeedsDone so Step 2 never writes Done
-  // ahead of Step 1's reconcileClosedIssueWithDependents dependent-unblock ordering!).
-  if (!board.openIssuesTruncated) {
+  // 2. Orphan open agent/issue-* PRs (strictly skipped when openIssuesTruncated=true to fail closed).
+  // Executes ONLY close-orphan-pr (never Done or pm replenish!) so Step 2 can NEVER write Done
+  // ahead of Step 1's dependent-unblock ordering — even when board.closedIssuesTruncated=true!
+  // Rotates starting offset so transient no-op orphans never starve later orphan PRs.
+  if (!board.openIssuesTruncated && board.orphanAgentPrs.length > 0) {
+    const orphanStartOffset =
+      board.orphanAgentPrs.length > MAX_ORPHAN_INSPECT_PER_TICK
+        ? Math.floor(nowMs / 120_000) % board.orphanAgentPrs.length
+        : 0;
     let orphanInspected = 0;
-    for (const orphan of board.orphanAgentPrs) {
-      if (step1Reconciled.has(orphan.issueNumber) || closedNeedsDoneSet.has(orphan.issueNumber)) {
-        continue;
-      }
+    for (let i = 0; i < board.orphanAgentPrs.length; i++) {
+      const orphan = board.orphanAgentPrs[(orphanStartOffset + i) % board.orphanAgentPrs.length]!;
+      if (step1Reconciled.has(orphan.issueNumber)) continue;
       if (
         actionsTaken >= CRON_LIMITS.maxActionsPerTick ||
         orphanInspected >= MAX_ORPHAN_INSPECT_PER_TICK ||
-        !hasBudget(5)
+        !hasBudget(4)
       ) {
         break;
       }
       orphanInspected++;
       try {
-        const res = await reconcileLiveIssue(token, env, orphan.issueNumber, {
-          trigger: "cron",
-          killSwitch: false,
-          nowMs,
-          budget,
-        });
-        if (res.closedOrphanPrs.includes(orphan.pr.prNumber)) {
+        const exec = await executeEffects(
+          token,
+          env,
+          [
+            {
+              kind: "close-orphan-pr",
+              issueNumber: orphan.issueNumber,
+              prNumber: orphan.pr.prNumber,
+              headRef: orphan.pr.headRef,
+            },
+          ],
+          { budget },
+        );
+        if (exec.closedOrphanPrs.includes(orphan.pr.prNumber)) {
           orphanPrsClosed.push(orphan.pr.prNumber);
           actionsTaken++;
         }
