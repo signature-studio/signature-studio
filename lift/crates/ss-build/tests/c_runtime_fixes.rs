@@ -13323,6 +13323,7 @@ const C_WRP1_WINDOW_HARNESS: &str = r#"
 #include "ss_dispatch.h"
 #include "ss_modules.h"
 #include "ss_class.h"
+#include "ss_monitor.h"
 #include "ss_thread.h"
 #include "ss_win.h"
 
@@ -13724,6 +13725,81 @@ static void suite_createwindow_atom(void)
     CHECK(collect(0, atom, 0, out, 8) == 2);
 }
 
+static void move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t width, int32_t height)
+{
+    uint64_t *sp = &gstack[256];
+
+    R[4] = ptr(sp);
+    sp[5] = (uint32_t)height;
+    sp[6] = 0;
+    R[1] = hwnd;
+    R[2] = (uint32_t)x;
+    R[8] = (uint32_t)y;
+    R[9] = (uint32_t)width;
+    ss_imp_MoveWindow();
+    CHECK(R[0] != 0u);
+}
+
+static void show_window(uint64_t hwnd, int cmd)
+{
+    R[1] = hwnd;
+    R[2] = (uint32_t)cmd;
+    ss_imp_ShowWindow();
+    CHECK(R[0] != 0u);
+}
+
+static void check_window_rect(uint64_t hwnd, int32_t left, int32_t top, int32_t right, int32_t bottom)
+{
+    int32_t rect[4];
+
+    R[1] = hwnd;
+    R[2] = ptr(rect);
+    ss_imp_GetWindowRect();
+    CHECK(R[0] != 0u);
+    CHECK(rect[0] == left && rect[1] == top && rect[2] == right && rect[3] == bottom);
+}
+
+/* Issue #2404: a child window (the Piano roll under TWPControl) fills the client area of its direct parent when it is maximized, and gets its own
+ * rectangle back on SW_RESTORE; a top-level window keeps the work area of the monitor. */
+static void suite_showwindow_maximize(void)
+{
+    static const uint16_t cls[] = { 'S', 'S', 'M', 'A', 'X', 0 };
+    uint64_t desk, workspace, child;
+
+    register_class(cls);
+    desk = create_window(ptr(cls), NULL, 0, 0, SS_WS_POPUP | SS_WS_VISIBLE);
+    workspace = create_window(ptr(cls), NULL, desk, 0, SS_WS_CHILD | SS_WS_VISIBLE);
+    child = create_window(ptr(cls), NULL, workspace, 0, SS_WS_CHILD | SS_WS_VISIBLE);
+
+    move_window(desk, 80, 60, 900, 700);
+    move_window(workspace, 140, 90, 650, 520);
+    move_window(child, 150, 100, 390, 270);
+    check_window_rect(child, 370, 250, 760, 520);
+    show_window(child, SS_SW_SHOWMAXIMIZED);
+    check_window_rect(child, 220, 150, 870, 670);
+    check_window_rect(workspace, 220, 150, 870, 670);
+    check_window_rect(desk, 80, 60, 980, 760);
+    show_window(child, SS_SW_RESTORE);
+    check_window_rect(child, 370, 250, 760, 520);
+
+    /* A minimized child keeps its rectangle. The first restore returns it to the
+     * maximized state using the current workspace, and the next restores its original bounds. */
+    show_window(child, SS_SW_SHOWMAXIMIZED);
+    show_window(child, SS_SW_MINIMIZE);
+    check_window_rect(child, 220, 150, 870, 670);
+    show_window(child, SS_SW_MINIMIZE);
+    move_window(workspace, 140, 90, 600, 480);
+    show_window(child, SS_SW_RESTORE);
+    check_window_rect(child, 220, 150, 820, 630);
+    show_window(child, SS_SW_RESTORE);
+    check_window_rect(child, 370, 250, 760, 520);
+
+    show_window(desk, SS_SW_SHOWMAXIMIZED);
+    check_window_rect(desk, SS_MONITOR_WORK_LEFT, SS_MONITOR_WORK_TOP, SS_MONITOR_WORK_RIGHT, SS_MONITOR_WORK_BOTTOM);
+    show_window(desk, SS_SW_RESTORE);
+    check_window_rect(desk, 80, 60, 980, 760);
+}
+
 int main(void)
 {
     suite_findexw();
@@ -13731,6 +13807,7 @@ int main(void)
     suite_getdlgitem();
     suite_defframeproc();
     suite_sendnotifyw();
+    suite_showwindow_maximize();
     printf("ok\n");
     return 0;
 }

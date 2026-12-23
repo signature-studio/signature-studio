@@ -4843,29 +4843,40 @@ void ss_imp_ShowWindow(void)
      * window in its most recent size and position"; "SW_MINIMIZE: Minimizes the specified window"; Learn WM_SIZE "SIZE_MAXIMIZED 2 The window has been maximized", "SIZE_MINIMIZED 1", "SIZE_RESTORED 0"; "The DefWindowProc function sends the
      * WM_SIZE and WM_MOVE messages when it processes the WM_WINDOWPOSCHANGED message". The order (UNOFFICIAL, Wine 10.0 win32u/window.c show_window / window_min_maximize): the maximized rectangle is asked first (WM_GETMINMAXINFO),
      * then WM_SHOWWINDOW when the visibility changes (Learn), then the SetWindowPos of the new rectangle with SWP_FRAMECHANGED. The rectangle of a minimized window is the one it had (the model has no icon position: S-minimized-rect),
-     * and its WM_SIZE carries the client size it has. A restore of a window that was maximized when it was minimized gives the maximized rectangle back (Wine WIN_RESTORE_MAX; UNOFFICIAL). A child window keeps the flags only (no MDI). */
+     * and its WM_SIZE carries the client size it has. A restore of a window that was maximized when it was minimized gives the maximized rectangle back (Wine WIN_RESTORE_MAX; UNOFFICIAL). A child window (an FL form under a parent window, e.g. the Piano roll
+     * under TWPControl) fills the client area of its parent when it is maximized (the rectangle (0, 0) and the parent's size, in the parent's client coordinates: the workspace that the Piano roll's "□" fills in FL Studio; UNOFFICIAL, the page gives no default for a child)
+     * and gets back the rectangle it had (rest_*) when it is restored; its minimize keeps the rectangle (no icon is modelled for it), and its restore gives the maximized rectangle back when it was maximized when it was minimized. */
     {
         int top = tab[i].parent < 0 && !tab[i].msgonly;
+        int child = tab[i].parent >= 0 && !tab[i].msgonly;
         int cur = was_iconic ? 1 : was_zoomed ? 2 : 0, want = -1, fin;
         int32_t rx = tab[i].px, ry = tab[i].py, rcx = tab[i].pcx, rcy = tab[i].pcy;
-        int change, do_rect = 0, restore_max = tab[i].restore_max;
+        int change, rect_ok, do_rect = 0, restore_max = tab[i].restore_max;
         int diag = api_trace && !top && cmd == SS_SW_SHOWMAXIMIZED;
 
         if (cmd == SS_SW_SHOWMINIMIZED || cmd == SS_SW_MINIMIZE || cmd == SS_SW_SHOWMINNOACTIVE) want = 1;
         else if (cmd == SS_SW_SHOWMAXIMIZED) want = 2;
         else if (cmd == SS_SW_SHOWNORMAL || cmd == SS_SW_RESTORE || (top && cmd == SS_SW_SHOWNOACTIVATE)) want = 0;
         fin = want;
-        if (top && want == 0 && was_iconic && restore_max) fin = 2;
-        change = top && want >= 0 && (fin != cur || (fin == 2 && !was));
+        if ((top || child) && want == 0 && was_iconic && restore_max) fin = 2;
+        rect_ok = top || (child && fin != 1 && (fin == 2 || cur == 2));
+        change = rect_ok && want >= 0 && (fin != cur || (fin == 2 && !was));
         if (change) {
             if (fin == 2) {
                 int32_t mm[8];
 
-                get_min_max_info(api, i, mm);
-                rx = mm[2];
-                ry = mm[3];
-                rcx = mm[0];
-                rcy = mm[1];
+                if (top) {
+                    get_min_max_info(api, i, mm);
+                    rx = mm[2];
+                    ry = mm[3];
+                    rcx = mm[0];
+                    rcy = mm[1];
+                } else {
+                    rx = 0;
+                    ry = 0;
+                    rcx = tab[tab[i].parent].pcx;
+                    rcy = tab[tab[i].parent].pcy;
+                }
                 do_rect = 1;
             } else if (fin == 0) {
                 rx = tab[i].rest_x;
@@ -4885,12 +4896,12 @@ void ss_imp_ShowWindow(void)
                 do_rect = 1;
                 tab[i].min_set = 1;
             }
-            restore_max = fin == 1 ? was_zoomed : 0;
         }
         if (fin >= 0) {
             tab[i].iconic = fin == 1;
             tab[i].zoomed = fin == 2;
-            if (change) tab[i].restore_max = restore_max;
+            /* A child has no minimized rectangle, but still needs to remember whether it was maximized. */
+            if (change || (child && fin == 1 && cur != 1)) tab[i].restore_max = fin == 1 && was_zoomed;
         }
         if (was != now || change) {
             ss_win_table_begin();   /* Issue #1578: the flags of the change are written before WM_SHOWWINDOW */
