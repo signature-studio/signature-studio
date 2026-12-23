@@ -7,15 +7,27 @@
 
 #include "ss_runtime.h"
 #include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_res.h"
 #include "ss_cursor.h"
 #include "ss_monitor.h"
 
-/* The thirteen identifiers of the guest's LoadImageW(NULL, ...) calls (decision 0061). */
-static const uint32_t image_ids[] = {
+/* The sixteen standard cursors (Learn "About Cursors"; decisions 0059 and 0061). */
+static const uint32_t std_ids[] = {
     SS_CURSOR_IDC_ARROW, SS_CURSOR_IDC_IBEAM, SS_CURSOR_IDC_WAIT, SS_CURSOR_IDC_CROSS, SS_CURSOR_IDC_UPARROW,
     SS_CURSOR_IDC_SIZENWSE, SS_CURSOR_IDC_SIZENESW, SS_CURSOR_IDC_SIZEWE, SS_CURSOR_IDC_SIZENS, SS_CURSOR_IDC_SIZEALL,
-    SS_CURSOR_IDC_NO, SS_CURSOR_IDC_APPSTARTING, SS_CURSOR_IDC_HELP,
+    SS_CURSOR_IDC_NO, SS_CURSOR_IDC_HAND, SS_CURSOR_IDC_APPSTARTING, SS_CURSOR_IDC_HELP, SS_CURSOR_IDC_PIN,
+    SS_CURSOR_IDC_PERSON,
 };
+
+static int is_std_idc(uint32_t idc)
+{
+    size_t i;
+    for (i = 0; i < sizeof std_ids / sizeof std_ids[0]; i++) {
+        if (std_ids[i] == idc) return 1;
+    }
+    return 0;
+}
 
 static uint64_t std_handle(uint32_t idc)
 {
@@ -24,26 +36,8 @@ static uint64_t std_handle(uint32_t idc)
 
 uint64_t ss_cursor_handle_of(uint32_t idc)
 {
-    if (idc != SS_CURSOR_IDC_ARROW) return 0;
+    if (!is_std_idc(idc)) return 0;
     return std_handle(idc);
-}
-
-uint64_t ss_cursor_image_handle_of(uint32_t idc)
-{
-    size_t i;
-    for (i = 0; i < sizeof image_ids / sizeof image_ids[0]; i++) {
-        if (image_ids[i] == idc) return std_handle(idc);
-    }
-    return 0;
-}
-
-uint32_t ss_cursor_image_idc_of(uint64_t h)
-{
-    size_t i;
-    for (i = 0; i < sizeof image_ids / sizeof image_ids[0]; i++) {
-        if (h == std_handle(image_ids[i])) return image_ids[i];
-    }
-    return 0;
 }
 
 /* The form of the handles that LoadImageW answers for a module's cursor (decisions 0061 and 0104). This file does not use the module that makes them (the source test of tests/cursor.rs
@@ -62,7 +56,7 @@ int ss_cursor_is_shared_handle(uint64_t h)
 {
     uint64_t off, q;
 
-    if (ss_cursor_image_idc_of(h) != 0) return 1;
+    if (ss_cursor_idc_of(h) != 0) return 1;
     if (h <= SHARED_MODULE_BASE) return 0;
     off = h - SHARED_MODULE_BASE;
     if (off / SHARED_MODULE_STRIDE > SHARED_MODULE_REALMODS || off % 4u != 0) return 0;
@@ -73,7 +67,10 @@ int ss_cursor_is_shared_handle(uint64_t h)
 
 uint32_t ss_cursor_idc_of(uint64_t h)
 {
-    if (h == ss_cursor_handle_of(SS_CURSOR_IDC_ARROW)) return SS_CURSOR_IDC_ARROW;
+    size_t i;
+    for (i = 0; i < sizeof std_ids / sizeof std_ids[0]; i++) {
+        if (h == std_handle(std_ids[i])) return std_ids[i];
+    }
     return 0;
 }
 
@@ -82,10 +79,12 @@ uint32_t ss_cursor_idc_of(uint64_t h)
  * failure; "The LoadCursor function loads the cursor resource only if it has not been loaded; otherwise, it retrieves the
  * handle to the existing resource" (one handle for every call). Learn (About Cursors): IDC_ARROW is MAKEINTRESOURCE(32512);
  * LoadCursor "always uses LR_SHARED internally regardless of the instance parameter", so the handle is shared and is not
- * passed to DestroyCursor by its owner. Only IDC_ARROW is answered (the one identifier of the guest's static call sites).
+ * passed to DestroyCursor by its owner. The sixteen identifiers of std_ids are answered. Another identifier (Learn: "the
+ * handle to the cursor" is not given for it) fails with NULL and ERROR_RESOURCE_TYPE_NOT_FOUND (1813, the code Learn gives for a
+ * resource type that the image does not have; a choice here, the page names no code for a missing standard cursor).
  * A non-NULL hInstance needs the resources of a module (the guest's other call sites do that, with a string name); a string
- * name and another identifier are not answered: all stop. The whole 64 bits of rcx and rdx are compared (a value of rdx that
- * has bits above the low 16 is a pointer to a name, not an identifier: Learn IS_INTRESOURCE). The last error is left alone. */
+ * name is not answered: it stops. The whole 64 bits of rcx and rdx are compared (a value of rdx that has bits above the low 16
+ * is a pointer to a name, not an identifier: Learn IS_INTRESOURCE). The last error is left alone for a found identifier. */
 /* Decision 0125 (PROVISIONAL), wall 54: a non-NULL hInstance loads the cursor of the guest's own resources by name or ordinal (ss_res.c; a weak reference: a build without it keeps the stop below). */
 extern int ss_cursor_load_named(const char *api, uint64_t inst, uint64_t name, uint64_t *handle) __attribute__((weak));
 
@@ -93,20 +92,21 @@ void ss_imp_LoadCursorW(void)
 {
     static const char api[] = "LoadCursorW";
     uint64_t inst = R[1], name = R[2], h;
-    char why[160];
 
     if (inst != 0) {
-        if (ss_cursor_load_named == NULL) ss_stop(api, "hInstance is not NULL: cursor resources of a module are not implemented (decision 0059; only IDC_ARROW is answered)");
+        if (ss_cursor_load_named == NULL) ss_stop(api, "hInstance is not NULL: cursor resources of a module are not implemented (decision 0059)");
         (void)ss_cursor_load_named(api, inst, name, &h);
         R[0] = h;
         return;
     }
     if ((name >> 16) != 0) ss_stop(api, "lpCursorName is a pointer to a name, not an integer identifier: not answered (decision 0059)");
-    if (name != SS_CURSOR_IDC_ARROW) {
-        snprintf(why, sizeof why, "lpCursorName MAKEINTRESOURCE(%u) is not IDC_ARROW (32512): not answered (decision 0059)", (unsigned)name);
-        ss_stop(api, why);
+    h = ss_cursor_handle_of((uint32_t)name);
+    if (h == 0) {
+        ss_set_last_error(SS_ERROR_RESOURCE_TYPE_NOT_FOUND);
+        R[0] = 0;
+        return;
     }
-    R[0] = ss_cursor_handle_of((uint32_t)name);
+    R[0] = h;
 }
 
 /* user32!GetClipCursor (decision 0098, PROVISIONAL): BOOL f(LPRECT lpRect rcx). Learn (GetClipCursor): "A pointer to a RECT structure that

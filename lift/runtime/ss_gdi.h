@@ -28,12 +28,14 @@
 
 /* Slots 0..SS_GDI_STOCK_SLOTS-1: the stock objects, slot = the GetStockObject index, so a stock object has the same handle on
  * every call (choice: the page says "retrieves a handle to one of the stock ..." and does not say that two calls return the same
- * value). Slot SS_GDI_ICON_SLOT: the icon of LoadIconW(NULL, IDI_APPLICATION), one value for every call (the LoadIconW page:
- * "LoadIcon loads the icon resource only if it has not been loaded; otherwise, it retrieves a handle to the existing resource").
- * Created palettes take the slots from SS_GDI_FIRST_CREATED_SLOT up and are never reused. */
+ * value). Slots SS_GDI_ICON_SLOT .. SS_GDI_ICON_SLOT + SS_GDI_STD_ICONS - 1: the seven standard icons of LoadIconW(NULL, IDI_*), one
+ * value per identifier for every call (the LoadIconW page: "LoadIcon loads the icon resource only if it has not been loaded;
+ * otherwise, it retrieves a handle to the existing resource"). Created palettes take the slots from SS_GDI_FIRST_CREATED_SLOT up
+ * and are never reused. */
 #define SS_GDI_STOCK_SLOTS         32
 #define SS_GDI_ICON_SLOT           32
-#define SS_GDI_FIRST_CREATED_SLOT  33
+#define SS_GDI_STD_ICONS           7
+#define SS_GDI_FIRST_CREATED_SLOT  (SS_GDI_ICON_SLOT + SS_GDI_STD_ICONS)
 
 /* GetStockObject indexes that the guest uses (call sites 0x5d26ba, 0x5d26cb, 0x5d26dc). The Learn page lists names only; the
  * numbers are from the Windows SDK header copy of mingw-w64 (wingdi.h): UNOFFICIAL (decision 0054). Every other index stops. */
@@ -41,8 +43,16 @@
 #define SS_GDI_STOCK_BLACK_PEN    7
 #define SS_GDI_STOCK_SYSTEM_FONT  13
 
-/* The icon: LoadIconW(NULL, IDI_APPLICATION). Learn "About Icons": IDI_APPLICATION is MAKEINTRESOURCE(32512). */
+/* The standard icons: LoadIconW(NULL, IDI_*). Learn "About Icons": IDI_APPLICATION is MAKEINTRESOURCE(32512). The other six are the
+ * numbers of winuser.h (UNOFFICIAL: the page names the constants, the numbers are the header's). The aliases IDI_ERROR (IDI_HAND),
+ * IDI_WARNING (IDI_EXCLAMATION) and IDI_INFORMATION (IDI_ASTERISK) have the numbers of the icon they name. */
 #define SS_GDI_IDI_APPLICATION 32512
+#define SS_GDI_IDI_HAND        32513
+#define SS_GDI_IDI_QUESTION    32514
+#define SS_GDI_IDI_EXCLAMATION 32515
+#define SS_GDI_IDI_ASTERISK    32516
+#define SS_GDI_IDI_WINLOGO     32517
+#define SS_GDI_IDI_SHIELD      32518
 
 /* Decision 0069 (provisional): LoadIconW(NULL, L"MAINICON") returns NULL. The name is read as UTF-16 through ss_ld, at most this
  * many units (the string has to end with a NUL inside them, otherwise the run stops). */
@@ -86,6 +96,9 @@ void ss_imp_GetStockObject(void);
 void ss_imp_LoadIconW(void);
 void ss_imp_CreateFontIndirectW(void);
 void ss_imp_GetObjectW(void);
+/* user32!LoadImageW(NULL, IDI_*, IMAGE_ICON, ...) (ss_loadimage.c): the handle LoadIconW gives for the standard identifier id (one of
+ * the seven SS_GDI_IDI_*), 0 for any other value. */
+uint64_t ss_gdi_std_icon_handle(uint64_t id);
 
 /* gdi32!CreateBitmap (decision 0106, PROVISIONAL): HBITMAP f(int nWidth ecx, int nHeight edx, UINT nPlanes r8d, UINT nBitCount r9d, const VOID *lpBits
  * [stack 5th]). The guest's form only (ILTools' bitmap-to-cursor function f_625ee30 makes the 1-bit mask of a cursor): nWidth and nHeight not negative

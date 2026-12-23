@@ -68,7 +68,7 @@ Issue #2892 の完了条件 1・2・4 は、このブランチのコードと単
 - `GetDialogBaseUnits` の 8 × 16 は、ページが定めない値の固定である。HeartCore が本当にこの値へ依存するかは確かめていない。依存して寸法が狂う場合は、この取り決めが原因として最初に疑う箇所である。
 - `SetupDiGetClassDevsW` は、空のデバイス情報セットを返す（ハンドル `0x7FFAE0000001`。ゲストの番地ではない）。この実行環境にはデバイスの列挙元がないため、列挙の結果は 0 件とする。`SetupDiEnumDeviceInfo` と `SetupDiEnumDeviceInterfaces` は `ERROR_NO_MORE_ITEMS` を返す。HeartCore がこの列挙結果に依存するかは確かめていない。
 - `CreateWaitableTimerA` は、タイマーを作らないことによる失敗である。
-- `SleepConditionVariableCS` は `SleepConditionVariableSRW`（decision 0092）と同じく停止し、待機や時間切れを模擬しない。`CryptGenRandom`・`BCryptGenRandom` はエントロピー源がないため、長さ 0 以外では停止する（decision 0078）。
+- `SleepConditionVariableCS` は、待機と時間切れを協調スケジューラ（`ss_thread_wait_cv`、`lift/runtime/ss_thread.c`）で模擬する。この模擬は、待つスレッドを起こす `WakeConditionVariable`・`WakeAllConditionVariable` と組で動く。変数が NULL のとき、またはスケジューラがリンクされていないときだけ停止する（`SleepConditionVariableSRW` は decision 0092 のとおり停止したままである）。`CryptGenRandom`・`BCryptGenRandom` はエントロピー源がないため、長さ 0 以外では停止する（decision 0078）。
 
 ## 名前付き停止の一覧
 
@@ -76,16 +76,15 @@ Issue #2892 の完了条件 1・2・4 は、このブランチのコードと単
 
 本 Issue より前からの既存の停止（例: `SleepConditionVariableSRW`（decision 0092、`lift/runtime/ss_sys.c`）、`GetModuleHandleExW`（decision 0078、`lift/runtime/ss_modules.c`））は、HeartCore の import にあっても、この一覧の対象外である。ほかのランタイムの既存の停止も同様に対象外である。
 
-### 無条件（4 件）
+### 無条件（3 件）
 
 | API | 根拠 |
 |---|---|
 | `SHCreateStdEnumFmtEtc` | Issue 本文 |
 | `DialogBoxIndirectParamW` | Issue 本文 |
 | `LoadStringA` | Issue 本文 |
-| `SleepConditionVariableCS` | Issue 本文（decision 0092 と同じ理由。待ちを起こすスレッドがなく、時間切れを模擬しない） |
 
-### 条件付き（26 件）
+### 条件付き（27 件）
 
 | API | 停止する条件 | 根拠 |
 |---|---|---|
@@ -110,6 +109,7 @@ Issue #2892 の完了条件 1・2・4 は、このブランチのコードと単
 | `OpenEventA` | 名前が NULL のとき。名前に 0x80 以上の単位があるとき | 追加追記（NULL 名・非 ASCII） |
 | `RegGetValueW` | `dwFlags` が 0 でも `RRF_RT_ANY`（0xFFFF）でもないとき | Issue 本文（未対応フラグ・型） |
 | `SetRectEmpty` | `lprc` が NULL のとき（`lift/runtime/ss_user_nowin.c`） | 追加追記（NULL rect） |
+| `SleepConditionVariableCS` | 条件変数が NULL のとき、またはスケジューラがリンクされていないとき（ページが記述しない・協調スケジューラがない） | Issue #3045（待機・時間切れの模擬、`ss_thread_wait_cv`） |
 | `WaitNamedPipeA` | 名前が NULL のとき（ページが記述しない） | Issue 本文（NULL 名） |
 | `__WSAFDIsSet` | `fd_set` が NULL のとき、または `fd_count` が `FD_SETSIZE`（64）を超えるとき | Issue 本文（fd_count）・追加追記（NULL 引数） |
 | `inet_ntop` | `AF_INET6`（23）のとき。または文字列・バッファ（R[2]・R[8]）が NULL のとき | Issue 本文（`AF_INET6`・NULL） |

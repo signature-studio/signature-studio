@@ -6,8 +6,10 @@
 
 #include "ss_runtime.h"
 #include "ss_env.h"
+#include "ss_imports.h"
 #include "ss_modules.h"
 #include "ss_cursor.h"
+#include "ss_gdi.h"
 #include "ss_res.h"
 #include "ss_realmod.h"
 #include "ss_loadimage.h"
@@ -34,20 +36,33 @@ uint32_t ss_loadimage_module_id_of(uint64_t h)
  * you must use LR_SHARED or the function will fail to load the resource". Success returns the handle, failure NULL (GetLastError;
  * the page names no value). IS_INTRESOURCE(name) true: an integer identifier; otherwise a pointer to a string (Learn: Remarks).
  *
- * Answered: the guest's form only, (type IMAGE_CURSOR, cx 32, cy 32, fuLoad exactly LR_SHARED) and
- *  (a) hInst NULL, name one of the 13 identifiers of ss_cursor.h (ss_cursor_image_handle_of): that cursor's handle, the same
+ * Answered: (cx 32, cy 32, fuLoad exactly LR_SHARED) with type IMAGE_CURSOR, and
+ *  (a) hInst NULL, name one of the 16 identifiers of ss_cursor.h (ss_cursor_handle_of): that cursor's handle, the same
  *      as LoadCursorW(NULL, IDC_ARROW) gives for IDC_ARROW (LoadCursorW "retrieves the handle to the existing resource", it
  *      "always uses LR_SHARED internally": one shared object per identifier; decision 0061);
+ *  (c) type IMAGE_ICON, hInst NULL, name one of the seven standard IDI_* identifiers (ss_gdi.h): the handle LoadIconW gives for
+ *      it (ss_gdi_std_icon_handle; the same shared object, Learn: "When loading a system icon or cursor, you must use LR_SHARED");
+ *      another identifier fails with NULL and ERROR_RESOURCE_TYPE_NOT_FOUND, as in (a). IMAGE_ICON with hInst non-NULL stops;
  *  (b) hInst the lifted DLL (SS_EXE_HANDLE), name 32762..32767, each an RT_GROUP_CURSOR of the DLL (ss_res_cursor_group_ok
  *      checks it and its RT_CURSOR components): a handle of SS_LI_MODULE_HANDLE_BASE + 4 * (id - 32762 + 1). The cursor's
  *      image and hot spot are not read.
- * Everything else stops: another type (IMAGE_BITMAP, IMAGE_ICON, other values), another size, another fuLoad (including
- * LR_SHARED with another flag), a string name, a hInst that is neither NULL nor the DLL, an identifier outside (a) / (b), and
+ * An identifier with hInst NULL that is not one of the sixteen (a) or the seven (c) fails with NULL and ERROR_RESOURCE_TYPE_NOT_FOUND (1813; see
+ * ss_cursor.c). Everything else stops: another type (IMAGE_BITMAP, other values), another size, another fuLoad (including
+ * LR_SHARED with another flag), a string name, a hInst that is neither NULL nor the DLL, an identifier outside (b), and
  * a DLL id that the DLL does not have (real Windows fails with NULL there, but the page gives no GetLastError value, so a
  * failure is not invented), except SS_LI_MODULE_MISSING: decision 0062 (PROVISIONAL) returns NULL there, the failure value
  * Learn names, and leaves the last error alone (the page gives no value for it). All 64 bits of rcx and rdx are compared; type, cx, cy and fuLoad are 32-bit values (UINT, int,
  * int, UINT), so only the low 32 bits of their registers count (x64 convention: the upper bits of a 32-bit argument are not
  * defined). The last error is left alone. */
+/* user32!LoadImageA: the arguments of LoadImageW (the same registers and stack slots). An integer identifier (the high word zero) is the same
+ * call as LoadImageW. A name string is ANSI text, and the string names of LoadImageW already stop, so this one stops by name too (the
+ * page's string form is not converted here). */
+void ss_imp_LoadImageA(void)
+{
+    if ((R[2] >> 16) != 0) ss_stop("LoadImageA", "name is a pointer to an ANSI string, not an integer identifier: not answered (decision 0061)");
+    ss_imp_LoadImageW();
+}
+
 void ss_imp_LoadImageW(void)
 {
     static const char api[] = "LoadImageW";
@@ -60,8 +75,8 @@ void ss_imp_LoadImageW(void)
     cy = (int32_t)(uint32_t)ss_arg(5);
     fu = (uint32_t)ss_arg(6);
 
-    if (type != SS_IMAGE_CURSOR) {
-        snprintf(why, sizeof why, "type %u is not IMAGE_CURSOR (2): bitmaps and icons are not answered (decision 0061)", (unsigned)type);
+    if (type != SS_IMAGE_CURSOR && type != SS_IMAGE_ICON) {
+        snprintf(why, sizeof why, "type %u is not IMAGE_CURSOR (2) or IMAGE_ICON (1): bitmaps are not answered (decision 0061)", (unsigned)type);
         ss_stop(api, why);
     }
     if (fu != SS_LR_SHARED) {
@@ -74,11 +89,24 @@ void ss_imp_LoadImageW(void)
     }
     if ((name >> 16) != 0) ss_stop(api, "name is a pointer to a string, not an integer identifier: not answered (decision 0061)");
 
-    if (inst == 0) {
-        h = ss_cursor_image_handle_of((uint32_t)name);
+    if (type == SS_IMAGE_ICON) {
+        if (inst != 0) ss_stop(api, "IMAGE_ICON with hInst non-NULL: the icon resources of a module are not answered here (LoadIconW answers them, decision 0118)");
+        h = ss_gdi_std_icon_handle(name);
         if (h == 0) {
-            snprintf(why, sizeof why, "hInst is NULL and name MAKEINTRESOURCE(%u) is not one of the 13 standard cursors the guest loads: not answered (decision 0061)", (unsigned)name);
-            ss_stop(api, why);
+            ss_set_last_error(SS_ERROR_RESOURCE_TYPE_NOT_FOUND);
+            R[0] = 0;
+            return;
+        }
+        R[0] = h;
+        return;
+    }
+
+    if (inst == 0) {
+        h = ss_cursor_handle_of((uint32_t)name);
+        if (h == 0) {
+            ss_set_last_error(SS_ERROR_RESOURCE_TYPE_NOT_FOUND);
+            R[0] = 0;
+            return;
         }
         R[0] = h;
         return;

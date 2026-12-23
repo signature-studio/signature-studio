@@ -1,29 +1,26 @@
 /* user32!SystemParametersInfoW (docs/decisions/0058-virtual-spi.md; the page read is listed there and in
- * docs/investigations/spi-caller.md). Stateless. One uiAction is answered; the others the guest uses are named and stop, and
- * every other uiAction stops. Nothing here reads the host: no settings, no registry, no mouse, no theme, no font, no window,
- * no clock, no file. Nothing is written either: no parameter is set and no user profile is touched. */
+ * docs/investigations/spi-caller.md). Stateless. The uiActions that this environment has a value for are answered; every
+ * other uiAction, a NULL pvParam where the page needs one, and a cbSize or uiParam that does not match the structure fail with
+ * FALSE and ERROR_INVALID_PARAMETER (Learn: "an invalid parameter value" is a reason of failure; the page gives no other code
+ * for these forms, so it is the code of the rule the runtime applies). Nothing here reads the host: no settings, no registry,
+ * no mouse, no theme, no font, no window, no clock, no file. Only the process-local values of SPI_SETANIMATION and
+ * SPI_SETFONTSMOOTHING are kept; no user profile is touched and nothing is broadcast. */
 #include <stdint.h>
-#include <stdio.h>
 
 #include "ss_runtime.h"
 #include "ss_env.h"
+#include "ss_imports.h"
 #include "ss_spi.h"
 #include "ss_monitor.h"
 
-/* The uiActions that the guest's call sites pass (the literal in `mov ecx, imm`) and that are not answered. The names and the
- * numbers are the page's. `set` is 1 for a SPI_SET* action: it would change a system parameter, which this environment does
- * not keep (decision 0058). A GET action is listed because the page gives no default value for it. */
-static const struct {
-    uint32_t action;
-    const char *name;
-    int set;
-} listed[] = {
-    { 0x0026, "SPI_GETDRAGFULLWINDOWS", 0 },
-    { 0x004B, "SPI_SETFONTSMOOTHING", 1 }, { 0x1016, "SPI_GETTOOLTIPANIMATION", 0 }, { 0x1018, "SPI_GETTOOLTIPFADE", 0 },
-};
+/* Learn, System Error Codes: ERROR_INVALID_PARAMETER is 87 (OFFICIAL). */
+#define SS_SPI_ERROR_INVALID_PARAMETER 87u
 
 /* iMinAnimate of SPI_GETANIMATION / SPI_SETANIMATION (decision 0242): the value of this process, starting at the desktop default. */
 static uint32_t min_animate = SS_SPI_MINANIMATE;
+
+/* The font smoothing flag of SPI_SETFONTSMOOTHING / SPI_GETFONTSMOOTHING: the value of this process only, starting at the provisional default. */
+static uint32_t font_smoothing = SS_SPI_FONTSMOOTHING;
 
 /* The provisional system font of decision 0066 as the 92 bytes of a LOGFONTW (little-endian fields, lfFaceName as UTF-16). */
 static void build_font(uint8_t *lf)
@@ -55,38 +52,61 @@ static void put_bytes(uint64_t a, const uint8_t *b, unsigned n)
         ss_st(a + i, 4, (uint64_t)b[i] | (uint64_t)b[i + 1] << 8 | (uint64_t)b[i + 2] << 16 | (uint64_t)b[i + 3] << 24);
 }
 
+/* FALSE with ERROR_INVALID_PARAMETER: the result of every form that is not answered. */
+static void fail_invalid(void)
+{
+    ss_set_last_error(SS_SPI_ERROR_INVALID_PARAMETER);
+    R[0] = 0;
+}
+
+/* A get action that writes one 4-byte value at pvParam: uiParam must be zero and pvParam must not be NULL (Learn: "If not otherwise indicated,
+ * you must specify zero" for uiParam); otherwise FALSE with ERROR_INVALID_PARAMETER. */
+static void answer_get_dword(uint32_t ui, uint64_t p, uint32_t value)
+{
+    if (p == 0 || ui != 0) { fail_invalid(); return; }
+    ss_st(p, 4, value);
+    R[0] = 1;
+}
+
 /* user32!SystemParametersInfoW: BOOL f(UINT uiAction ecx, UINT uiParam edx, PVOID pvParam r8, UINT fWinIni r9d). Learn: the
- * return value is nonzero on success; on failure 0 and GetLastError gives the extended error information. The page does not say
- * which argument forms fail, so a form it does not define stops instead of returning 0.
+ * return value is nonzero on success; on failure 0 and GetLastError gives the extended error information.
  * Answered:
  *  - SPI_GETWHEELSCROLLLINES (0x68): "The pvParam parameter must point to a UINT variable that receives the number of lines.
- *    The default value is 3." uiParam is not used ("If not otherwise indicated, you must specify zero"); fWinIni is only for a
- *    set action. Writes the 4 bytes at pvParam and returns 1. The last error is left alone.
- *  - SPI_GETICONTITLELOGFONT (0x1f), decision 0066 (PROVISIONAL values): "The uiParam parameter specifies the size of a LOGFONT
- *    structure, and the pvParam parameter must point to the LOGFONT structure to fill in." The guest passes 0x5c and a LOGFONTW;
- *    uiParam other than 0x5c, a NULL pvParam and a fWinIni other than 0 are forms the page does not define: they stop. Writes the 92
- *    bytes of the provisional system font and returns 1. The last error is left alone.
- *  - SPI_GETNONCLIENTMETRICS (0x29), decision 0066: "pvParam must point to a NONCLIENTMETRICS structure ... Set the cbSize member of
- *    this structure and the uiParam parameter to sizeof(NONCLIENTMETRICS)". cbSize must be 0x1f8 or 0x1f4 (the structure with and
- *    without iPaddedBorderWidth); uiParam is cbSize (the page's rule) or 0 (the guest's form at 0x840045, 0x866493 and 0x991d3d;
- *    the page does not say 0 fails); another uiParam stops. Writes the four fonts the guest reads (caption, menu, status, message),
- *    iBorderWidth = 1 and, for cbSize 0x1f8 only, iPaddedBorderWidth = 4 (both the page's defaults). Every other field is
- *    undecided (the guest reads none of them as far as the static reading goes) and is written as 0 so that no stack garbage
- *    is read; cbSize and the bytes after the structure are not touched.
+ *    The default value is 3." uiParam must be zero ("If not otherwise indicated, you must specify zero"). Writes the 4 bytes at
+ *    pvParam and returns 1. The last error is left alone.
+ *  - SPI_GETWORKAREA (0x30), decision 0098: uiParam zero, the work area of the primary monitor (ss_monitor.h).
+ *  - SPI_GETFONTSMOOTHINGCONTRAST (0x200C), SPI_GETCURSORSHADOW (0x101A), SPI_GETFONTSMOOTHINGTYPE (0x200A) and
+ *    SPI_GETFONTSMOOTHINGORIENTATION (0x2012): one UINT or BOOL at pvParam, uiParam zero (decisions 0102, 0103, 0106).
+ *  - SPI_GETANIMATION (0x48) and SPI_SETANIMATION (0x49), decision 0126 and 0242: uiParam and cbSize are sizeof(ANIMATIONINFO) = 8.
+ *  - SPI_GETICONTITLELOGFONT (0x1f), decision 0066: uiParam is sizeof(LOGFONTW) = 0x5c; writes the provisional font.
+ *  - SPI_GETNONCLIENTMETRICS (0x29), decision 0066: cbSize is 0x1f8 or 0x1f4; uiParam is cbSize (the page's rule) or 0 (the
+ *    guest's form). Writes the four fonts, iBorderWidth = 1 and, for cbSize 0x1f8 only, iPaddedBorderWidth = 4.
+ * fWinIni is for a set action only (Learn), so it is not looked at for a get action. Every other uiAction (the set actions that
+ * this environment does not keep: decision 0058), a NULL pvParam where the page needs one, and a uiParam or cbSize that does not
+ * match fail with FALSE and ERROR_INVALID_PARAMETER.
+ *  - SPI_GETDRAGFULLWINDOWS (0x26), SPI_GETTOOLTIPANIMATION (0x1016), SPI_GETTOOLTIPFADE (0x1018), SPI_GETFONTSMOOTHING (0x4A): one BOOL at
+ *    pvParam, uiParam zero (ss_spi.h: PROVISIONAL values, no default on the page).
+ *  - SPI_SETFONTSMOOTHING (0x4B): uiParam TRUE or FALSE ("TRUE to enable font smoothing, FALSE to disable it"); pvParam is not used. The flag is
+ *    kept for this process (as SPI_SETANIMATION keeps iMinAnimate), fWinIni's SPIF_UPDATEINIFILE / SPIF_SENDCHANGE write nothing; returns 1.
+ *    uiParam other than 0 or 1 fails with FALSE and ERROR_INVALID_PARAMETER.
  * Only the low DWORD of rcx, rdx and r9 is an argument (UINT). */
 void ss_imp_SystemParametersInfoW(void)
 {
-    static const char api[] = "SystemParametersInfoW";
     uint32_t action = (uint32_t)R[1];
     uint32_t ui = (uint32_t)R[2];
-    uint32_t ini = (uint32_t)R[9];
-    char why[200];
-    unsigned i;
 
+    if (action == SS_SPI_GETDRAGFULLWINDOWS) { answer_get_dword(ui, R[8], SS_SPI_DRAGFULLWINDOWS); return; }
+    if (action == SS_SPI_GETTOOLTIPANIMATION) { answer_get_dword(ui, R[8], SS_SPI_TOOLTIPANIMATION); return; }
+    if (action == SS_SPI_GETTOOLTIPFADE) { answer_get_dword(ui, R[8], SS_SPI_TOOLTIPFADE); return; }
+    if (action == SS_SPI_GETFONTSMOOTHING) { answer_get_dword(ui, R[8], font_smoothing); return; }
+    if (action == SS_SPI_SETFONTSMOOTHING) {
+        if (ui > 1) { fail_invalid(); return; }
+        font_smoothing = ui;
+        R[0] = 1;
+        return;
+    }
     if (action == SS_SPI_GETWHEELSCROLLLINES) {
-        if (R[8] == 0) ss_stop(api, "SPI_GETWHEELSCROLLLINES with pvParam NULL: the page does not define it");
-        if (ui != 0) ss_stop(api, "SPI_GETWHEELSCROLLLINES with uiParam not zero: the page says to specify zero, the result is not defined");
-        if (ini != 0) ss_stop(api, "SPI_GETWHEELSCROLLLINES with fWinIni not zero: the page gives fWinIni for a set action only");
+        if (R[8] == 0 || ui != 0) { fail_invalid(); return; }
         ss_st(R[8], 4, SS_SPI_WHEELSCROLLLINES);
         R[0] = 1;
         return;
@@ -94,9 +114,7 @@ void ss_imp_SystemParametersInfoW(void)
     if (action == SS_SPI_GETWORKAREA) {
         /* Decision 0098 (PROVISIONAL; the condition is the one decision 0065 wrote down): the RECT is the work area of the primary monitor,
          * the same four numbers as rcWork of GetMonitorInfoW (ss_monitor.h), which has no taskbar. */
-        if (R[8] == 0) ss_stop(api, "SPI_GETWORKAREA with pvParam NULL: the page does not define it");
-        if (ui != 0) ss_stop(api, "SPI_GETWORKAREA with uiParam not zero: the page says to specify zero, the result is not defined");
-        if (ini != 0) ss_stop(api, "SPI_GETWORKAREA with fWinIni not zero: the page gives fWinIni for a set action only");
+        if (R[8] == 0 || ui != 0) { fail_invalid(); return; }
         ss_st(R[8], 4, (uint32_t)SS_MONITOR_WORK_LEFT);
         ss_st(R[8] + 4, 4, (uint32_t)SS_MONITOR_WORK_TOP);
         ss_st(R[8] + 8, 4, (uint32_t)SS_MONITOR_WORK_RIGHT);
@@ -107,21 +125,15 @@ void ss_imp_SystemParametersInfoW(void)
     if (action == SS_SPI_GETFONTSMOOTHINGCONTRAST) {
         /* Decision 0102 W13 (provisional): "Retrieves a contrast value that is used in ClearType smoothing. The pvParam parameter must
          * point to a UINT that receives the information. Valid contrast values are from 1000 to 2200. The default value is 1400." The
-         * default is written (nothing in this environment sets another); the value of a real machine is not known. uiParam and fWinIni
-         * are not defined for a get action, as for the wheel lines. */
-        if (R[8] == 0) ss_stop(api, "SPI_GETFONTSMOOTHINGCONTRAST with pvParam NULL: the page does not define it");
-        if (ui != 0) ss_stop(api, "SPI_GETFONTSMOOTHINGCONTRAST with uiParam not zero: the page says to specify zero, the result is not defined");
-        if (ini != 0) ss_stop(api, "SPI_GETFONTSMOOTHINGCONTRAST with fWinIni not zero: the page gives fWinIni for a set action only");
+         * default is written (nothing in this environment sets another); the value of a real machine is not known. */
+        if (R[8] == 0 || ui != 0) { fail_invalid(); return; }
         ss_st(R[8], 4, SS_SPI_FONTSMOOTHINGCONTRAST);
         R[0] = 1;
         return;
     }
     if (action == SS_SPI_GETCURSORSHADOW) {
-        /* Decision 0106 (PROVISIONAL value, none on the page): a BOOL at pvParam (4 bytes). FALSE (see ss_spi.h). The same argument rules as the
-         * contrast: uiParam and fWinIni are not defined for a get action. */
-        if (R[8] == 0) ss_stop(api, "SPI_GETCURSORSHADOW with pvParam NULL: the page does not define it");
-        if (ui != 0) ss_stop(api, "SPI_GETCURSORSHADOW with uiParam not zero: the page says to specify zero, the result is not defined");
-        if (ini != 0) ss_stop(api, "SPI_GETCURSORSHADOW with fWinIni not zero: the page gives fWinIni for a set action only");
+        /* Decision 0106 (PROVISIONAL value, none on the page): a BOOL at pvParam (4 bytes). FALSE (see ss_spi.h). */
+        if (R[8] == 0 || ui != 0) { fail_invalid(); return; }
         ss_st(R[8], 4, SS_SPI_CURSORSHADOW);
         R[0] = 1;
         return;
@@ -129,11 +141,8 @@ void ss_imp_SystemParametersInfoW(void)
     if (action == SS_SPI_GETFONTSMOOTHINGTYPE) {
         /* Decision 0103 (PROVISIONAL value): "Retrieves the type of font smoothing. The pvParam parameter must point to a UINT that
          * receives the information. The possible values are FE_FONTSMOOTHINGSTANDARD and FE_FONTSMOOTHINGCLEARTYPE." The GET entry names
-         * no default (decision 0102 left this action a stop for that reason); the SET entry (0x200B) says "The default is
-         * FE_FONTSMOOTHINGSTANDARD", which is the value answered (see ss_spi.h). The same argument rules as the contrast. */
-        if (R[8] == 0) ss_stop(api, "SPI_GETFONTSMOOTHINGTYPE with pvParam NULL: the page does not define it");
-        if (ui != 0) ss_stop(api, "SPI_GETFONTSMOOTHINGTYPE with uiParam not zero: the page says to specify zero, the result is not defined");
-        if (ini != 0) ss_stop(api, "SPI_GETFONTSMOOTHINGTYPE with fWinIni not zero: the page gives fWinIni for a set action only");
+         * no default; the SET entry (0x200B) says "The default is FE_FONTSMOOTHINGSTANDARD", which is the value answered (see ss_spi.h). */
+        if (R[8] == 0 || ui != 0) { fail_invalid(); return; }
         ss_st(R[8], 4, SS_SPI_FONTSMOOTHING_STANDARD);
         R[0] = 1;
         return;
@@ -141,10 +150,8 @@ void ss_imp_SystemParametersInfoW(void)
     if (action == SS_SPI_GETFONTSMOOTHINGORIENTATION) {
         /* Decision 0103 (PROVISIONAL value, none on the page): "Retrieves the font smoothing orientation. The pvParam parameter must point
          * to a UINT that receives the information. The possible values are FE_FONTSMOOTHINGORIENTATIONBGR and
-         * FE_FONTSMOOTHINGORIENTATIONRGB." Neither is named the default; RGB (1) is answered (see ss_spi.h). The same argument rules. */
-        if (R[8] == 0) ss_stop(api, "SPI_GETFONTSMOOTHINGORIENTATION with pvParam NULL: the page does not define it");
-        if (ui != 0) ss_stop(api, "SPI_GETFONTSMOOTHINGORIENTATION with uiParam not zero: the page says to specify zero, the result is not defined");
-        if (ini != 0) ss_stop(api, "SPI_GETFONTSMOOTHINGORIENTATION with fWinIni not zero: the page gives fWinIni for a set action only");
+         * FE_FONTSMOOTHINGORIENTATIONRGB." Neither is named the default; RGB (1) is answered (see ss_spi.h). */
+        if (R[8] == 0 || ui != 0) { fail_invalid(); return; }
         ss_st(R[8], 4, SS_SPI_FONTSMOOTHINGORIENTATION_RGB);
         R[0] = 1;
         return;
@@ -153,11 +160,8 @@ void ss_imp_SystemParametersInfoW(void)
         /* Decision 0126 wall 92 (PROVISIONAL, S-spi-animation, a CHOICE WITHOUT A SOURCE): Learn SPI_GETANIMATION: "Retrieves the animation effects associated with user actions. The pvParam parameter must point to an
          * ANIMATIONINFO structure that receives the information. Set the cbSize member of this structure and the uiParam parameter to sizeof(ANIMATIONINFO)"; ANIMATIONINFO { UINT cbSize; int iMinAnimate }: "If this
          * member is nonzero, minimize and restore animation is enabled; otherwise it is disabled". The pages give no default. 0 is answered: the virtual machine has no minimize / restore animation (nothing in the
-         * model animates a window; withdrawn when a measurement of a real configuration is available). uiParam and cbSize other than 8, a NULL pvParam and fWinIni not 0 stop (the page does not define them). */
-        if (R[8] == 0) ss_stop(api, "SPI_GETANIMATION with pvParam NULL: the page does not define it");
-        if (ui != SS_SPI_ANIMATIONINFO_SIZE) ss_stop(api, "SPI_GETANIMATION with uiParam not sizeof(ANIMATIONINFO) = 8: the page says to set it, the result is not defined");
-        if (ini != 0) ss_stop(api, "SPI_GETANIMATION with fWinIni not zero: the page gives fWinIni for a set action only");
-        if ((uint32_t)ss_ld(R[8], 4) != SS_SPI_ANIMATIONINFO_SIZE) ss_stop(api, "SPI_GETANIMATION with cbSize not 8: the page says the caller sets it to sizeof(ANIMATIONINFO)");
+         * model animates a window; withdrawn when a measurement of a real configuration is available). */
+        if (R[8] == 0 || ui != SS_SPI_ANIMATIONINFO_SIZE || (uint32_t)ss_ld(R[8], 4) != SS_SPI_ANIMATIONINFO_SIZE) { fail_invalid(); return; }
         ss_st(R[8] + 4, 4, min_animate);
         R[0] = 1;
         return;
@@ -166,10 +170,8 @@ void ss_imp_SystemParametersInfoW(void)
         /* Decision 0242 (pick1): Learn SPI_SETANIMATION: "Sets the animation effects associated with user actions. The pvParam parameter must point to an ANIMATIONINFO structure that contains the new
          * parameters. Set the cbSize member of this structure and the uiParam parameter to sizeof(ANIMATIONINFO), and set the iMinAnimate member to specify whether minimize/restore animation is enabled";
          * the return value is nonzero on success. The new iMinAnimate is kept for SPI_GETANIMATION (this process only: fWinIni's SPIF_UPDATEINIFILE / SPIF_SENDCHANGE write no user profile and send no
-         * broadcast, as everywhere in this file). The same argument rules as the get action. */
-        if (R[8] == 0) ss_stop(api, "SPI_SETANIMATION with pvParam NULL: the page does not define it");
-        if (ui != SS_SPI_ANIMATIONINFO_SIZE) ss_stop(api, "SPI_SETANIMATION with uiParam not sizeof(ANIMATIONINFO) = 8: the page says to set it, the result is not defined");
-        if ((uint32_t)ss_ld(R[8], 4) != SS_SPI_ANIMATIONINFO_SIZE) ss_stop(api, "SPI_SETANIMATION with cbSize not 8: the page says the caller sets it to sizeof(ANIMATIONINFO)");
+         * broadcast, as everywhere in this file). */
+        if (R[8] == 0 || ui != SS_SPI_ANIMATIONINFO_SIZE || (uint32_t)ss_ld(R[8], 4) != SS_SPI_ANIMATIONINFO_SIZE) { fail_invalid(); return; }
         min_animate = (uint32_t)ss_ld(R[8] + 4, 4) != 0;
         R[0] = 1;
         return;
@@ -177,9 +179,7 @@ void ss_imp_SystemParametersInfoW(void)
     if (action == SS_SPI_GETICONTITLELOGFONT) {
         uint8_t lf[SS_SPI_LOGFONTW_SIZE];
 
-        if (R[8] == 0) ss_stop(api, "SPI_GETICONTITLELOGFONT with pvParam NULL: the page does not define it");
-        if (ui != SS_SPI_LOGFONTW_SIZE) ss_stop(api, "SPI_GETICONTITLELOGFONT with uiParam not sizeof(LOGFONTW) = 0x5c: the page does not define it");
-        if (ini != 0) ss_stop(api, "SPI_GETICONTITLELOGFONT with fWinIni not zero: the page gives fWinIni for a set action only");
+        if (R[8] == 0 || ui != SS_SPI_LOGFONTW_SIZE) { fail_invalid(); return; }
         build_font(lf);
         put_bytes(R[8], lf, SS_SPI_LOGFONTW_SIZE);
         R[0] = 1;
@@ -189,15 +189,12 @@ void ss_imp_SystemParametersInfoW(void)
         uint8_t lf[SS_SPI_LOGFONTW_SIZE], zero[SS_SPI_LOGFONTW_SIZE];
         uint64_t p = R[8];
         uint32_t cb;
+        unsigned i;
         static const uint32_t fonts[4] = { SS_SPI_NCM_CAPTIONFONT, SS_SPI_NCM_MENUFONT, SS_SPI_NCM_STATUSFONT, SS_SPI_NCM_MESSAGEFONT };
 
-        if (p == 0) ss_stop(api, "SPI_GETNONCLIENTMETRICS with pvParam NULL: the page does not define it");
-        if (ini != 0) ss_stop(api, "SPI_GETNONCLIENTMETRICS with fWinIni not zero: the page gives fWinIni for a set action only");
+        if (p == 0) { fail_invalid(); return; }
         cb = (uint32_t)ss_ld(p, 4);
-        if (cb != SS_SPI_NCM_SIZE && cb != SS_SPI_NCM_SIZE_NO_PADDED)
-            ss_stop(api, "SPI_GETNONCLIENTMETRICS with cbSize not 0x1f8 or 0x1f4: the page says cbSize is sizeof(NONCLIENTMETRICS) and defines no other");
-        if (ui != 0 && ui != cb)
-            ss_stop(api, "SPI_GETNONCLIENTMETRICS with uiParam neither 0 (the guest's form) nor cbSize (the page's): not defined");
+        if ((cb != SS_SPI_NCM_SIZE && cb != SS_SPI_NCM_SIZE_NO_PADDED) || (ui != 0 && ui != cb)) { fail_invalid(); return; }
         build_font(lf);
         for (i = 0; i < SS_SPI_LOGFONTW_SIZE; i++) zero[i] = 0;
         ss_st(p + SS_SPI_NCM_BORDERWIDTH, 4, SS_SPI_BORDERWIDTH);
@@ -210,14 +207,5 @@ void ss_imp_SystemParametersInfoW(void)
         R[0] = 1;
         return;
     }
-    for (i = 0; i < sizeof listed / sizeof listed[0]; i++) {
-        if (listed[i].action != action) continue;
-        if (listed[i].set)
-            snprintf(why, sizeof why, "uiAction 0x%x (%s) is used by the guest and sets a system parameter: this environment keeps and writes no setting (decision 0058)", (unsigned)action, listed[i].name);
-        else
-            snprintf(why, sizeof why, "uiAction 0x%x (%s) is used by the guest but no value is decided (decision 0058)", (unsigned)action, listed[i].name);
-        ss_stop(api, why);
-    }
-    snprintf(why, sizeof why, "uiAction 0x%x is not answered (the guest's call sites do not use it)", (unsigned)action);
-    ss_stop(api, why);
+    fail_invalid();
 }

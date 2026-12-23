@@ -15,12 +15,14 @@
 #include "ss_callback.h"
 #include "ss_env.h"
 #include "ss_reg.h"
+#include "ss_thread.h"
 #include "ss_wall_heartcore.h"
 
 #define SS_ERROR_FILE_NOT_FOUND       2u
 #define SS_ERROR_INVALID_HANDLE       6u
 #define SS_ERROR_NOT_SUPPORTED        50u
 #define SS_ERROR_INVALID_PARAMETER    87u
+#define SS_ERROR_TIMEOUT              1460u
 #define SS_ERROR_INSUFFICIENT_BUFFER  122u
 #define SS_ERROR_NO_MORE_ITEMS        259u
 #define SS_INVALID_HANDLE             UINT64_MAX
@@ -75,13 +77,18 @@ void ss_imp_InitializeConditionVariable(void)
     ss_st(R[1], 8, 0);
 }
 
-/* kernel32!SleepConditionVariableCS: BOOL f(PCONDITION_VARIABLE rcx, PCRITICAL_SECTION rdx, DWORD dwMilliseconds r8d). Every call stops the run, the rule of
- * SleepConditionVariableSRW (ss_sys.c, decision 0092): no other thread can wake the wait; a finite time-out needs a wait that advances the virtual clock, and
- * this wait has no such entry point (decision 0050 C); and the page does not settle the ERROR_TIMEOUT result or whether the section is taken again on a
- * time-out (it states the re-acquire for a wake-up). */
+/* kernel32!SleepConditionVariableCS: BOOL f(PCONDITION_VARIABLE rcx, PCRITICAL_SECTION rdx, DWORD dwMilliseconds r8d). The section is left once and taken again
+ * before the return (ss_thread_wait_cv, ss_thread.c). TRUE for a wake; FALSE with ERROR_TIMEOUT for a time-out, and dwMilliseconds 0 gives that result at once.
+ * A NULL variable and a run without a scheduler stop by name. */
 void ss_imp_SleepConditionVariableCS(void)
 {
-    named_stop("SleepConditionVariableCS", "the wait is not modelled (no thread can wake it; a finite time-out needs a clock-advancing wait; decision 0092, as SleepConditionVariableSRW)");
+    uint64_t cv = R[1], cs = R[2];
+    uint32_t ms = (uint32_t)R[8];
+
+    if (cv == 0) named_stop("SleepConditionVariableCS", "ConditionVariable is NULL (not described by the page)");
+    if (!ss_thread_wait_cv) named_stop("SleepConditionVariableCS", "no scheduler is linked: the wait cannot be parked");
+    if (ss_thread_wait_cv("SleepConditionVariableCS", cv, cs, ms)) R[0] = 1;
+    else fail(SS_ERROR_TIMEOUT, 0);
 }
 
 /* kernel32 activation contexts. No context is created (no manifest is read), so CreateActCtxW gives INVALID_HANDLE_VALUE and the others fail. */

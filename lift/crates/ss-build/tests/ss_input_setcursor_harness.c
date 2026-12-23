@@ -32,6 +32,7 @@ void ss_imp_SetCursor(void) { sent = R[1]; nset++; }
 
 uint64_t ss_sys_clock_ticks(void) { return 1000000u; }
 void ss_stop(const char *api, const char *why) { fprintf(stderr, "ss_stop %s %s\n", api, why); exit(2); }
+void ss_set_last_error(uint32_t code) { (void)code; }
 void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
 int ss_win_api_trace_on(void) { return 0; }
 void ss_win_trace_wndproc(const char *phase, const char *api, uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp, uint64_t result, int has_result) { (void)phase; (void)api; (void)h; (void)msg; (void)wp; (void)lp; (void)result; (void)has_result; }
@@ -111,12 +112,12 @@ static void sizing_borders(void)
     for (i = 0; i < sizeof edges / sizeof edges[0]; i++) {
         unsigned calls = 0;
         uint64_t h = set_cursor((uint32_t)edges[i].ht, &calls);
-        uint64_t want = ss_cursor_image_handle_of(edges[i].idc);
+        uint64_t want = ss_cursor_handle_of(edges[i].idc);
 
         CHECK(calls == 1u);
         CHECK(want != 0u);
         CHECK(h == want);
-        CHECK(ss_cursor_image_idc_of(h) == edges[i].idc);
+        CHECK(ss_cursor_idc_of(h) == edges[i].idc);
     }
 }
 

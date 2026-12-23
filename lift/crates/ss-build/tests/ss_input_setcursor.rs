@@ -15,7 +15,7 @@ impl Drop for TempFiles {
 
 /// Issue #2345 (#2301): the default processing of WM_SETCURSOR shows the sizing cursor of a sizing border (HTLEFT ... HTBOTTOMRIGHT): IDC_SIZEWE for the left and right edges,
 /// IDC_SIZENS for the top and bottom edges, IDC_SIZENWSE and IDC_SIZENESW for the corners. A point of the client area keeps the class cursor, and the other non-client points keep the arrow.
-/// The handles come from ss_cursor_image_handle_of, so the test compiles ss_cursor.c with ss_input.c and the harness.
+/// The handles come from ss_cursor_handle_of, so the test compiles ss_cursor.c with ss_input.c and the harness.
 #[test]
 fn default_set_cursor_shows_the_sizing_cursor_of_each_sizing_border() {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");

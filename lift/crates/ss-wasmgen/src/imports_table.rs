@@ -1193,16 +1193,16 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
         "ss_imp_GetSystemMetrics",
         "jmp_imp:GetSystemMetrics",
     ),
-    // Virtual SystemParametersInfoW (decision 0058): runtime/ss_spi.c. Only SPI_GETWHEELSCROLLLINES is answered; the other uiActions stop by name.
+    // Virtual SystemParametersInfoW (decision 0058): runtime/ss_spi.c. The uiActions that have a value in ss_spi.h are answered; every other uiAction fails with FALSE and ERROR_INVALID_PARAMETER (no stop).
     (
         "user32.dll",
         "SystemParametersInfoW",
         "ss_imp_SystemParametersInfoW",
         "jmp_imp:SystemParametersInfoW",
     ),
-    // Virtual standard cursor (decision 0059): runtime/ss_cursor.c. Only LoadCursorW(NULL, IDC_ARROW) is answered; every other form stops by name.
+    // Virtual standard cursor (decision 0059): runtime/ss_cursor.c. The sixteen IDC_* identifiers with hInstance NULL are answered; another identifier fails with NULL and ERROR_RESOURCE_TYPE_NOT_FOUND; a string name stops by name.
     ("user32.dll", "LoadCursorW", "ss_imp_LoadCursorW", "jmp_imp:LoadCursorW"),
-    // Virtual LoadImageW (decision 0061): runtime/ss_loadimage.c. Only (IMAGE_CURSOR, 32, 32, LR_SHARED) with the guest's identifiers; every other form stops by name.
+    // Virtual LoadImageW (decision 0061): runtime/ss_loadimage.c. (IMAGE_CURSOR, 32, 32, LR_SHARED) with the sixteen IDC_* and the DLL's cursors, and (IMAGE_ICON, 32, 32, LR_SHARED) with the seven standard IDI_* (hInst NULL, the LoadIconW handles); every other form stops by name.
     ("user32.dll", "LoadImageW", "ss_imp_LoadImageW", "jmp_imp:LoadImageW"),
     // Virtual input locale (decision 0063, provisional): runtime/ss_kbd.c. Only GetKeyboardLayout(0) is answered; every other idThread stops by name.
     (
@@ -1233,7 +1233,7 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
     ),
     // Virtual GetObjectW (decision 0068, provisional): runtime/ss_gdi.c. Only a live created font with c == 0x5c and a non-NULL pv is answered (the 92-byte LOGFONTW copy of decision 0066); every other form stops by name.
     ("gdi32.dll", "GetObjectW", "ss_imp_GetObjectW", "jmp_imp:GetObjectW"),
-    // Virtual window class table (decision 0070, provisional): runtime/ss_class.c. RegisterClassW keeps a copy of the 72-byte WNDCLASSW (the window procedure is never called); GetClassInfoW answers the guest's own module (0x400000) only. UnregisterClassW and every other form stop by name.
+    // Virtual window class table (decision 0070, provisional): runtime/ss_class.c. RegisterClassW keeps a copy of the 72-byte WNDCLASSW (the window procedure is never called); GetClassInfoW answers any module that owns classes (the lifted DLL 0x400000 or a loaded real module). UnregisterClassW and every other form stop by name.
     (
         "user32.dll",
         "RegisterClassW",
@@ -3757,6 +3757,8 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
         "ss_imp_midiOutMessage",
         "jmp_imp:midiOutMessage",
     ),
+    // Virtual LoadImageA (decision 0061): runtime/ss_loadimage.c. An integer identifier is the LoadImageW call; a string name stops by name. Appended at the end of TABLE, so the TABLE rows before it keep their pseudo-VAs (decision 0015); the extra rows (row TABLE.len() + j, ship6-imports.txt) move by one row.
+    ("user32.dll", "LoadImageA", "ss_imp_LoadImageA", "jmp_imp:LoadImageA"),
 ];
 
 /// First pseudo-VA handed out by GetProcAddress (docs/decisions/0015-virtual-modules.md). Row `k` of

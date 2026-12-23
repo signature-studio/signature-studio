@@ -97,7 +97,7 @@ void ss_imp_InterlockedPopEntrySList(void);
  * entry is an unlocked lock). rcx = the PSRWLOCK (Acquire/Release) or the PCONDITION_VARIABLE (Wake/WakeAll).
  * Acquire: an unlocked lock is taken; exclusive over exclusive or shared, and shared over exclusive, stop the run (the page: deadlock);
  * shared over shared adds one holder. Release: the same mode as the acquisition, else the run stops (also for a lock not held).
- * Wake, WakeAll: nothing waits, nothing happens, R[0] is not touched.
+ * Wake, WakeAll: signal the threads that wait in SleepConditionVariableCS (ss_wall_heartcore.c, ss_thread.c); R[0] is not touched.
  * kernel32!SleepConditionVariableSRW: BOOL f(PCONDITION_VARIABLE rcx, PSRWLOCK rdx, DWORD dwMilliseconds r8d, ULONG Flags r9d).
  * It stops the run for every input (INFINITE, finite, 0, and a lock that is not held); the message holds the two values. */
 void ss_imp_AcquireSRWLockExclusive(void);

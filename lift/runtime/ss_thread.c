@@ -111,7 +111,7 @@ void ss_sys_clock_advance_to(uint64_t ticks);
 #define PENDING            0xFFFFFFFEu   /* "not satisfied yet" inside this file (never a Win32 result) */
 
 enum { T_READY = 0, T_RUNNING, T_WAITING, T_DONE };
-enum { W_NONE = 0, W_SLEEP, W_OBJECTS, W_MSG_GET, W_MSG_WAIT, W_CS, W_SENT, W_SUSPEND };
+enum { W_NONE = 0, W_SLEEP, W_OBJECTS, W_MSG_GET, W_MSG_WAIT, W_CS, W_SENT, W_SUSPEND, W_CV };
 
 typedef struct {
     uint64_t r[16];
@@ -142,6 +142,8 @@ typedef struct {
     uint64_t fhwnd;
     uint32_t fmin, fmax;
     uint64_t cs_addr;
+    uint64_t cv_addr;
+    int cv_signaled;
     ss_sent *sent;
     uint32_t result;
     uint64_t seq;
@@ -196,7 +198,7 @@ static unsigned nthr;
 static uint64_t next_hser = 2, done_clock;   /* decision 0196: serial 1 is the first thread's, which is never issued: the serial of table index i was i + 1 */
 static uint64_t wait_seq;
 #define COOP_EV_STRIPES 64u
-static uint32_t wait_cnt_total, wait_cnt_cs, wait_cnt_obj;
+static uint32_t wait_cnt_total, wait_cnt_cs, wait_cnt_obj, wait_cnt_cv;
 static uint32_t coop_ev_waiters[COOP_EV_STRIPES];
 static int idle_stop, trace_on;
 static int hook_registered;
@@ -526,7 +528,8 @@ static void wait_count_add(const twait *w)
 {
     uint32_t i;
 
-    if (w->kind == W_CS) __atomic_fetch_add(&wait_cnt_cs, 1u, __ATOMIC_SEQ_CST);
+    if (w->kind == W_CS || w->kind == W_CV) __atomic_fetch_add(&wait_cnt_cs, 1u, __ATOMIC_SEQ_CST);
+    if (w->kind == W_CV) __atomic_fetch_add(&wait_cnt_cv, 1u, __ATOMIC_SEQ_CST);
     else if (w->kind == W_OBJECTS) {
         __atomic_fetch_add(&wait_cnt_obj, 1u, __ATOMIC_SEQ_CST);
         for (i = 0; i < w->n; i++)
@@ -540,7 +543,8 @@ static void wait_count_sub(const twait *w)
     uint32_t i;
 
     __atomic_fetch_sub(&wait_cnt_total, 1u, __ATOMIC_RELEASE);
-    if (w->kind == W_CS) __atomic_fetch_sub(&wait_cnt_cs, 1u, __ATOMIC_RELEASE);
+    if (w->kind == W_CS || w->kind == W_CV) __atomic_fetch_sub(&wait_cnt_cs, 1u, __ATOMIC_RELEASE);
+    if (w->kind == W_CV) __atomic_fetch_sub(&wait_cnt_cv, 1u, __ATOMIC_RELEASE);
     else if (w->kind == W_OBJECTS) {
         for (i = 0; i < w->n; i++)
             __atomic_fetch_sub(&coop_ev_waiters[coop_ev_stripe(w->h[i])], 1u, __ATOMIC_RELEASE);
@@ -583,6 +587,17 @@ static int try_wake(thr *t)
         ok = msg_ready(t);
         break;
     case W_CS:
+        ok = ss_sys_cs_try_take(t->w.cs_addr, t->idx) != 0;
+        break;
+    case W_CV:
+        /* A waiter that was signalled, or whose time-out passed, has left the condition variable: its result is set (1 for a signal, 0 for a time-out) and
+         * it has no deadline any more, so it waits for the section alone (as W_CS) and does not hold the virtual clock back while the section is held. It
+         * takes its section back before it runs (SleepConditionVariableCS). */
+        if (!t->w.cv_signaled) {
+            if (!(t->w.has_deadline && now_ticks() >= t->w.deadline)) break;
+            t->w.cv_signaled = 1;
+            t->w.has_deadline = 0;
+        }
         ok = ss_sys_cs_try_take(t->w.cs_addr, t->idx) != 0;
         break;
     case W_SENT:
@@ -648,7 +663,7 @@ void ss_thread_wake_cs(uint64_t addr)
     for (i = 0; i < nthr; i++) {
         thr *t = &T[i];
 
-        if (t->is_os || t->state != T_WAITING || t->w.kind != W_CS || t->w.cs_addr != addr) continue;
+        if (t->is_os || t->state != T_WAITING || (t->w.kind != W_CS && t->w.kind != W_CV) || t->w.cs_addr != addr) continue;
         j = nw++;
         while (j > 0 && wlist[j - 1u]->w.seq > t->w.seq) {
             wlist[j] = wlist[j - 1u];
@@ -867,6 +882,7 @@ static void describe_wait(const thr *t, char *out, size_t n)
     case W_MSG_GET: snprintf(out, n, "%s: GetMessage, filter hwnd %#" PRIx64 " ids %#x..%#x, nothing matches", w->api ? w->api : "?", w->fhwnd, (unsigned)w->fmin, (unsigned)w->fmax); break;
     case W_MSG_WAIT: snprintf(out, n, "%s: WaitMessage", w->api ? w->api : "?"); break;
     case W_CS: snprintf(out, n, "%s: critical section %#" PRIx64 " owned by another thread", w->api ? w->api : "?", w->cs_addr); break;
+    case W_CV: snprintf(out, n, "%s: condition variable %#" PRIx64 " (section %#" PRIx64 "), %s, %s", w->api ? w->api : "?", w->cv_addr, w->cs_addr, !w->cv_signaled ? "not signalled" : (w->result ? "signalled, section not free" : "time-out passed, section not free"), dl); break;
     case W_SENT: snprintf(out, n, "%s: a message it sent is not processed yet", w->api ? w->api : "?"); break;
     case W_SUSPEND: snprintf(out, n, "%s: suspended itself", w->api ? w->api : "?"); break;
     default: snprintf(out, n, "-");
@@ -1524,7 +1540,7 @@ static void begin_wait(int kind, const char *api, uint32_t ms)
         n = snprintf(buf, sizeof buf, "fle-thread: wait %s thread %u kind %d ms %u%s\n", api, cur, kind, ms, sw);
         if (n > 0 && (size_t)n < sizeof buf && write(2, buf, (size_t)n) < 0) { /* the line is lost; the wait is the same */ }
     }
-    if (ms != INFINITE_ && (kind == W_SLEEP || kind == W_OBJECTS)) {
+    if (ms != INFINITE_ && (kind == W_SLEEP || kind == W_OBJECTS || kind == W_CV)) {
         w->has_deadline = 1;
         w->deadline = ms_deadline(ms);
     }
@@ -2989,6 +3005,65 @@ void ss_thread_wait_cs(const char *api, uint64_t addr)
     begin_wait(W_CS, api, INFINITE_);
     T[cur].w.cs_addr = addr;
     park();
+}
+
+/* ss_sys.c. Weak so that a program that links this file without ss_sys.c (a test harness) links; such a program never reaches ss_thread_wait_cv. */
+void ss_imp_LeaveCriticalSection(void) __attribute__((weak));
+void ss_imp_EnterCriticalSection(void) __attribute__((weak));
+
+/* kernel32!SleepConditionVariableCS: the section `cs` (owned by the running thread) is left once, the thread waits until ss_thread_wake_cv signals `cv` or the
+ * time-out `ms` passes, and the section is taken again before the return (by try_wake on a signal or a time-out, by EnterCriticalSection for ms 0). Returns 1 for a
+ * signal, 0 for the time-out. A finite time-out with no other thread moves the virtual clock through the scheduler, as a wait does; INFINITE with no other thread
+ * would never return. */
+int ss_thread_wait_cv(const char *api, uint64_t cv, uint64_t cs, uint32_t ms)
+{
+    if (ss_is_os_worker) ss_stop(api, "a dedicated OS worker thread does not wait on a condition variable (not modelled)");
+    ensure_init();
+    if (nthr < 2 && ms == INFINITE_) ss_stop(api, "INFINITE would never return (no other thread exists to call WakeConditionVariable or WakeAllConditionVariable)");
+    R[1] = cs;
+    ss_imp_LeaveCriticalSection();
+    if (ms == 0) {
+        ss_imp_EnterCriticalSection();
+        return 0;
+    }
+    begin_wait(W_CV, api, ms);
+    T[cur].w.cv_addr = cv;
+    T[cur].w.cs_addr = cs;
+    park();
+    return T[cur].w.result != 0;
+}
+
+/* kernel32!WakeConditionVariable (all = 0) and WakeAllConditionVariable (all = 1): the waiters on `cv` that have not been signalled yet are signalled in the
+ * order they began to wait. Each one takes its section again when the section is free (try_wake, or ss_thread_wake_cs when it is left). */
+void ss_thread_wake_cv(uint64_t cv, int all)
+{
+    thr *wlist[SS_THREAD_MAX];
+    unsigned i, j, nw = 0;
+
+    if (ss_is_os_worker) {
+        /* A signal is written into a waiter record of the cooperative scheduler, which an OS worker does not touch: with no CV waiter there is nothing to signal. */
+        if (__atomic_load_n(&wait_cnt_cv, __ATOMIC_SEQ_CST) == 0u) return;
+        ss_stop(all ? "WakeAllConditionVariable" : "WakeConditionVariable", "a dedicated OS worker thread wakes a condition variable that a cooperative thread waits on (not modelled: the waiter record belongs to the cooperative scheduler)");
+    }
+    if (nthr < 2 || wait_cnt_cv == 0) return;
+    for (i = 0; i < nthr; i++) {
+        thr *t = &T[i];
+
+        if (t->is_os || t->state != T_WAITING || t->w.kind != W_CV || t->w.cv_addr != cv || t->w.cv_signaled) continue;
+        j = nw++;
+        while (j > 0 && wlist[j - 1u]->w.seq > t->w.seq) {
+            wlist[j] = wlist[j - 1u];
+            j--;
+        }
+        wlist[j] = t;
+    }
+    for (i = 0; i < nw; i++) {
+        wlist[i]->w.cv_signaled = 1;
+        wlist[i]->w.result = 1;
+        wlist[i]->w.has_deadline = 0;
+        if (!all) break;
+    }
+    ss_thread_wake_check();
 }
 
 /* ---- the message queues ---- */

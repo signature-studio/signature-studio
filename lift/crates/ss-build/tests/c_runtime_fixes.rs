@@ -6659,6 +6659,8 @@ const C_INPUT_UNDO_REDO_HARNESS: &str = r#"
 
 uint64_t R[16];
 
+void ss_set_last_error(uint32_t code) { (void)code; }
+
 #define WIN_H 0x1000u
 
 void ss_stop(const char *api, const char *why)

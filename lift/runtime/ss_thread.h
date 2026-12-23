@@ -205,6 +205,11 @@ uint32_t ss_thread_wait_objects(const char *api, uint32_t n, const uint64_t *h, 
 int ss_thread_owns_handle(uint64_t h) SS_THREAD_REF;
 /* ss_sys.c: the running thread found the critical section at `addr` owned by another thread; returns with the section acquired. */
 void ss_thread_wait_cs(const char *api, uint64_t addr) SS_THREAD_REF;
+/* kernel32!SleepConditionVariableCS: the running thread waits on the condition variable `cv` after the section `cs` was left, with the time-out `ms`
+ * (0xFFFFFFFF = INFINITE). Returns 1 when a wake signalled it, 0 on the time-out; the section is taken again before the return. */
+int ss_thread_wait_cv(const char *api, uint64_t cv, uint64_t cs, uint32_t ms) SS_THREAD_REF;
+/* kernel32!WakeConditionVariable (all = 0) and WakeAllConditionVariable (all = 1): signals the threads that wait on `cv`. */
+void ss_thread_wake_cv(uint64_t cv, int all) SS_THREAD_REF;
 /* Something that a waiting thread may wait for happened (an event was set, a section left, a message posted ...): the waiting threads are tested now, in the order they began to wait. */
 void ss_thread_wake_check(void) SS_THREAD_REF;
 void ss_thread_wake_cs(uint64_t addr) SS_THREAD_REF;

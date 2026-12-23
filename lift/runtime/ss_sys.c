@@ -844,19 +844,18 @@ void ss_imp_ReleaseSRWLockShared(void)
 }
 
 /* kernel32!WakeConditionVariable, WakeAllConditionVariable: VOID f(PCONDITION_VARIABLE rcx). MSDN: they wake one (all) of the
- * threads waiting on the variable. There is one thread and it is the caller, so nothing waits and nothing happens: R[0] is left
- * alone and no signal is kept for a later Sleep. The page does not say what a Wake with no waiter does (it compares one wake to
- * "setting an auto-reset event", which would keep the signal, but names no such case), so doing nothing is an assumption; the
- * event of decision 0050 keeps its signal because the SetEvent page says so, and the Wake pages have no such sentence. The
- * variable's bytes are not read or written. */
-static void ss_cv_wake(const char *api)
+ * threads waiting on the variable (SleepConditionVariableCS, ss_thread.c). A Wake with no waiter keeps no signal: the page does
+ * not say so, and doing nothing is an assumption (the event of decision 0050 keeps its signal because the SetEvent page says so).
+ * R[0] is not touched and the variable's bytes are not read or written. */
+static void ss_cv_wake(const char *api, int all)
 {
     ss_sys_check_thread(api);
     if (R[1] == 0) STOP("%s(NULL) is not defined\n", api);
+    if (ss_thread_wake_cv) ss_thread_wake_cv(R[1], all);
 }
 
-void ss_imp_WakeConditionVariable(void) { ss_cv_wake("WakeConditionVariable"); }
-void ss_imp_WakeAllConditionVariable(void) { ss_cv_wake("WakeAllConditionVariable"); }
+void ss_imp_WakeConditionVariable(void) { ss_cv_wake("WakeConditionVariable", 0); }
+void ss_imp_WakeAllConditionVariable(void) { ss_cv_wake("WakeAllConditionVariable", 1); }
 
 /* kernel32!SleepConditionVariableSRW: BOOL f(PCONDITION_VARIABLE rcx, PSRWLOCK rdx, DWORD dwMilliseconds r8d, ULONG Flags r9d).
  * Every call stops the run (decision 0092). MSDN: "If the lock is unlocked when this function is called, the function behavior is

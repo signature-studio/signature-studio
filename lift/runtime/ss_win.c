@@ -145,7 +145,7 @@ typedef struct {
     uint64_t rgn;                               /* decision 0171: the window region set by SetWindowRgn (a GDI region handle owned by the system; 0 = none); decision 0244: the compositor shows only the part of the window inside it (ss_win_window_region_box) */
     int32_t dwm_margins[4];                     /* decision 0244: DwmExtendFrameIntoClientArea's MARGINS (left, right, top, bottom), all 0 = the frame is not extended into the client area (ss_win_frame_margins) */
     int sop_hidden;                             /* decision 0171: hidden by ShowOwnedPopups(FALSE) (ShowOwnedPopups(TRUE) shows only those; Learn)*/
-    uint64_t hmenu;                             /* decision 0123: the menu handle set by SetMenu (0 = none; a handle other than NULL is not modelled: SetMenu stops) */
+    uint64_t hmenu;                             /* decision 0123: the menu handle of a top-level window, as given to CreateWindowExW (0 = none; SetMenu clears it, and a menu other than NULL stops there) */
     uint32_t nprops;                            /* R7: the property list (SetPropW / GetPropW / RemovePropW) */
     struct wprop *props;
     ss_win_host_paint_fn host_paint;            /* Issue #2566: the painter of a host window (ss_win_host_create); NULL for every other window */
@@ -875,6 +875,8 @@ static void w2_ztrace(const char *what, int64_t i, int64_t after)
 /* The window `i` is visible in the sense of Learn IsWindowVisible: it and all its parents have WS_VISIBLE. */
 static int is_visible(int64_t i)
 {
+    /* a message-only window is never visible, whatever its WS_VISIBLE bit (Learn: Message-Only Windows) */
+    if (tab[i].msgonly) return 0;
     for (;;) {
         if (!(tab[i].style & SS_WS_VISIBLE)) return 0;
         if (tab[i].parent < 0) return 1;
@@ -1652,7 +1654,8 @@ void ss_imp_CreateWindowExW(void)
      * CW_USEDEFAULT: valid only for overlapped windows (Learn); for a pop-up or child window x and y (and the size) are set to zero; for an overlapped window the default position and size are a choice (below).
      * Styles and extended styles are kept as given (the page lists the values; an unknown bit is kept). WS_VISIBLE makes the window visible at creation (Learn CreateWindowExW / ShowWindow: "Applications create
      * their main window by calling CreateWindow with the WS_VISIBLE flag set"); WM_SHOWWINDOW is then sent after WM_CREATE (Learn WM_SHOWWINDOW: "If a window has the WS_VISIBLE style when it is created, the window
-     * receives this message after it is created, but before it is displayed"). hMenu: a child window's hMenu is its identifier (kept, GWLP_ID); for any other window a non-NULL hMenu stops (menus are not modelled). */
+     * receives this message after it is created, but before it is displayed"). hMenu: a child window's hMenu is its identifier (kept, GWLP_ID); for any other window it is the window's menu (kept as the handle
+     * GetMenu gives back, as SetMenu keeps it; the menu is not drawn). A message-only window takes any dwStyle and dwExStyle (they are kept as given). */
     {
         int64_t par = -1;
         int is_child = (style & SS_WS_CHILD) != 0;
@@ -1671,14 +1674,7 @@ void ss_imp_CreateWindowExW(void)
             R[0] = 0;
             return;
         }
-        if (msg_form) {
-            if (ex != 0 || style != 0) {
-                snprintf(why, sizeof why, "a message-only window (hWndParent HWND_MESSAGE) with dwExStyle 0x%x and dwStyle 0x%x: only dwExStyle 0 and dwStyle 0 are answered (decision 0121)", (unsigned)ex, (unsigned)style);
-                ss_stop(api, why);
-            }
-        }
-        if (menu != 0 && !is_child) ss_stop(api, "hMenu is not NULL for a window that is not a child: menus are not modelled (decision 0071)");
-        if (!ss_class_hinst_known(hinst)) ss_stop(api, "hInstance is not the lifted DLL (0x400000): not answered (decision 0071)");
+        if (!ss_class_hinst_known(hinst)) ss_stop(api, "hInstance is neither the lifted DLL nor a loaded module: not answered (decision 0071)");
         /* lpParam (Learn CreateWindowExW): "Pointer to a value to be passed to the window through the CREATESTRUCT structure (lpCreateParams member) pointed to by the lParam param of the WM_CREATE message": any value is passed as it is
          * (decision 0123: the value is not looked at; MDI client/child structures are not modelled: the classes of those two are not answered). */
         if (wname != 0) {
@@ -1733,6 +1729,7 @@ void ss_imp_CreateWindowExW(void)
     memset(&tab[idx], 0, sizeof tab[idx]);
     tab[idx].lid = next_lid++;
     tab[idx].wid = cw_is_child ? menu : 0;
+    tab[idx].hmenu = cw_is_child ? 0 : menu;
     tab[idx].parent = cw_is_child ? cw_parent : -1;
     tab[idx].owner_win = (!cw_is_child && cw_parent >= 0) ? root_of(cw_parent) : -1;
     tab[idx].enabled = !(style & SS_WS_DISABLED);
@@ -1854,7 +1851,8 @@ void ss_imp_CreateWindowExW(void)
             z_place((int64_t)idx, 0, -1);
         }
     }
-    if (style & SS_WS_VISIBLE) {
+    /* a message-only window is never visible, so WS_VISIBLE neither shows it nor sends WM_SHOWWINDOW (Learn: Message-Only Windows) */
+    if ((style & SS_WS_VISIBLE) && !msg_form) {
         tab[idx].visible = 1;
         tab[idx].ever_shown = 1;
         /* Learn WM_SHOWWINDOW: a window created with WS_VISIBLE "receives this message after it is created, but before it is displayed": wParam TRUE, lParam 0 */
@@ -4829,6 +4827,11 @@ void ss_imp_ShowWindow(void)
     else if (cmd == 11) cmd = SS_SW_MINIMIZE;
     else if (cmd < 0 || cmd > 9) {
         ss_warn(api, (uint32_t)cmd);
+        R[0] = 0;
+        return;
+    }
+    /* Like CreateWindowExW, ShowWindow never changes the visibility of a message-only window, regardless of WS_VISIBLE. */
+    if (tab[i].msgonly) {
         R[0] = 0;
         return;
     }
@@ -8960,8 +8963,8 @@ static int menu_row_item(void *ctx, const uint16_t *text, size_t units)
 /* #1358 (the measurement's view of the child windows; read only, nothing is changed): one line for each live child window of the table, in table order, written into out (whole lines only, cap bytes):
  * "child lid N parent lid M at (x, y) WxH vis V class \"C\" text \"T\"". (x, y) is the window's rectangle in its parent's client coordinates; vis is 1 when the window and all its parents have WS_VISIBLE.
  * The text is the one the window kept (WM_SETTEXT, SetWindowTextW, the name given at creation); the class is the name of its atom. The quote and the backslash become '?' (the line is read back by a regular expression). Returns the number of lines.
- * The text of a TNewMenu row (the menu bar) is followed by the texts of the menu items (menu_row_item). The menus are not tied to a window: SetMenu stops on a menu other than NULL, so no window has one
- * (tab[i].hmenu stays 0), and the items are those of every live menu (the popups too) in creation order. So each TNewMenu row lists the same items, and a window table with two TNewMenu windows repeats them. */
+ * The text of a TNewMenu row (the menu bar) is followed by the texts of the menu items (menu_row_item). The items are not tied to a window's hmenu (tab[i].hmenu, which CreateWindowExW sets for a top-level window):
+ * the items are those of every live menu (the popups too) in creation order. So each TNewMenu row lists the same items, and a window table with two TNewMenu windows repeats them. */
 unsigned ss_win_child_lines(char *out, size_t cap)
 {
     int64_t i;

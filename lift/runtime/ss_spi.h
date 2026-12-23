@@ -2,14 +2,12 @@
  * (docs/decisions/0058-virtual-spi.md; the page read and the source of every number and value are listed there and in
  * docs/investigations/spi-caller.md). Same convention as ss_imports.h: the arguments in R[1] (ecx, uiAction), R[2] (edx,
  * uiParam), R[8] (r8, pvParam), R[9] (r9d, fWinIni); the Win32 return value in R[0]; the guest return address stays on the
- * stack for the caller's ret. Stateless, so there is no thread rule.
+ * stack for the caller's ret. The only state is the process-local SPI_SETANIMATION and SPI_SETFONTSMOOTHING values (ss_spi.c).
  *
  * Nothing is read from the host: no settings, no registry, no mouse, no theme, no font. The values below are values of this
  * lift environment, fixed, so that a run does not depend on the machine it runs on. Nothing is written either: a call that
- * would set a parameter or write the user profile stops.
- *
- * Every other call stops the run through ss_stop (ss_env.h): "fle: SystemParametersInfoW: <why>" and abort(). A value is
- * never made up for it. */
+ * would set a parameter fails (FALSE, ERROR_INVALID_PARAMETER; ss_spi.c), as does every uiAction that has no value here. A value
+ * is never made up for it. */
 #ifndef SS_SPI_H
 #define SS_SPI_H
 
@@ -17,8 +15,8 @@
 
 #include "ss_gdc.h"
 
-/* SPI_* numbers: the Learn page of SystemParametersInfoW lists each name with its number (OFFICIAL). Only the one answered
- * has a macro here; the names the guest uses and the run stops on are in ss_spi.c. */
+/* SPI_* numbers: the Learn page of SystemParametersInfoW lists each name with its number (OFFICIAL). Only the uiActions that
+ * are answered have a macro here; every other uiAction fails (ss_spi.c). */
 #define SS_SPI_GETWHEELSCROLLLINES 0x0068
 /* Decision 0102 W13 (provisional): SPI_GETFONTSMOOTHINGCONTRAST and the page's default value. */
 #define SS_SPI_GETFONTSMOOTHINGCONTRAST 0x200C
@@ -51,6 +49,19 @@
 #define SS_SPI_SETANIMATION        0x0049   /* decision 0242: the engine's ShowWindow wrapper (va 0x8672a0) reads SPI_GETANIMATION and, when iMinAnimate is not 0, sets it to 0 around ShowWindow and back */
 #define SS_SPI_MINANIMATE          1        /* decision 0242 (S-pick1-spi-2, replaces S-spi-animation = 0): the initial iMinAnimate; Learn names no default, a Windows desktop and Wine 10.0 start with minimize / restore animation on; SPI_SETANIMATION changes it for this process */
 #define SS_SPI_CURSORSHADOW        0
+
+/* PROVISIONAL, values with NO default on the page: the BOOL queries of the drag and tooltip settings, and the font smoothing pair (SET 0x004B keeps its
+ * value for this process, as SPI_SETANIMATION does; GET 0x004A reads it back). The defaults are choices made here (Windows enables tooltip animation,
+ * tooltip fade and font smoothing by default; full-window dragging is answered off). No user setting of a real machine was read. */
+#define SS_SPI_GETDRAGFULLWINDOWS   0x0026
+#define SS_SPI_DRAGFULLWINDOWS      0
+#define SS_SPI_GETTOOLTIPANIMATION  0x1016
+#define SS_SPI_TOOLTIPANIMATION     1
+#define SS_SPI_GETTOOLTIPFADE       0x1018
+#define SS_SPI_TOOLTIPFADE          1
+#define SS_SPI_GETFONTSMOOTHING     0x004A
+#define SS_SPI_SETFONTSMOOTHING     0x004B
+#define SS_SPI_FONTSMOOTHING        1
 
 /* Decision 0098 (PROVISIONAL): SPI_GETWORKAREA 0x0030 (the Learn table lists the number): "Retrieves the size of the work area on the
  * primary display monitor ... The pvParam parameter must point to a RECT structure that receives the coordinates of the work area". */

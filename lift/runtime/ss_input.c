@@ -582,13 +582,13 @@ static uint64_t sizing_cursor(uint32_t ht)
 {
     switch (ht) {
     case SS_HTLEFT:
-    case SS_HTRIGHT: return ss_cursor_image_handle_of(SS_CURSOR_IDC_SIZEWE);
+    case SS_HTRIGHT: return ss_cursor_handle_of(SS_CURSOR_IDC_SIZEWE);
     case SS_HTTOP:
-    case SS_HTBOTTOM: return ss_cursor_image_handle_of(SS_CURSOR_IDC_SIZENS);
+    case SS_HTBOTTOM: return ss_cursor_handle_of(SS_CURSOR_IDC_SIZENS);
     case SS_HTTOPLEFT:
-    case SS_HTBOTTOMRIGHT: return ss_cursor_image_handle_of(SS_CURSOR_IDC_SIZENWSE);
+    case SS_HTBOTTOMRIGHT: return ss_cursor_handle_of(SS_CURSOR_IDC_SIZENWSE);
     case SS_HTTOPRIGHT:
-    case SS_HTBOTTOMLEFT: return ss_cursor_image_handle_of(SS_CURSOR_IDC_SIZENESW);
+    case SS_HTBOTTOMLEFT: return ss_cursor_handle_of(SS_CURSOR_IDC_SIZENESW);
     default: return 0;
     }
 }

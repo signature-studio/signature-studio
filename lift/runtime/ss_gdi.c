@@ -15,6 +15,7 @@
 #include "ss_host.h"
 #include "ss_imports.h"
 #include "ss_env.h"
+#include "ss_res.h"
 #include "ss_gdi.h"
 #include "ss_gdc.h"
 #include "ss_desk.h"
@@ -941,12 +942,43 @@ void ss_imp_GetStockObject(void)
     R[0] = slot_handle(idx);
 }
 
+static const uint32_t std_icon_ids[SS_GDI_STD_ICONS] = {
+    SS_GDI_IDI_APPLICATION, SS_GDI_IDI_HAND, SS_GDI_IDI_QUESTION, SS_GDI_IDI_EXCLAMATION,
+    SS_GDI_IDI_ASTERISK, SS_GDI_IDI_WINLOGO, SS_GDI_IDI_SHIELD,
+};
+
+/* The slot of the shared standard icon with identifier id, or -1 (id is the whole rdx: a pointer or another value is not one). */
+static int64_t std_icon_slot(uint64_t id)
+{
+    size_t i;
+
+    for (i = 0; i < SS_GDI_STD_ICONS; i++) {
+        if (id == std_icon_ids[i]) return (int64_t)(SS_GDI_ICON_SLOT + i);
+    }
+    return -1;
+}
+
+/* The shared handle of the standard icon id (issued on first use), or 0 when id is not one of the seven. LoadIconW and LoadImageW
+ * (IMAGE_ICON, hInst NULL) both answer with it, so the two calls give the same value for the same identifier. */
+static uint64_t std_icon_handle(const char *api, uint64_t id)
+{
+    int64_t slot = std_icon_slot(id);
+    gdi_obj *o;
+
+    if (slot < 0) return 0;
+    o = slot_get(api, (uint64_t)slot);
+    if (o->state == ST_NEVER) issue(o, SS_GDI_KIND_ICON);
+    return slot_handle((uint64_t)slot);
+}
+
 /* user32!LoadIconW: HICON f(HINSTANCE hInstance rcx, LPCWSTR lpIconName rdx). Learn (LoadIconW): with hInstance NULL, lpIconName
  * is the IDI_ identifier of a predefined system icon; the return value is a handle to the icon, NULL on failure; "LoadIcon loads
  * the icon resource only if it has not been loaded; otherwise, it retrieves a handle to the existing resource" (one handle for
- * every call). Learn (About Icons): IDI_APPLICATION is MAKEINTRESOURCE(32512). Only that one is answered. A non-NULL hInstance
- * needs the resources of a module, another identifier needs another icon: both stop. The whole 64 bits of rdx are compared (a
- * value that is not 32512 as a pointer is a name, not an identifier). The last error is left alone.
+ * every call). Learn (About Icons): IDI_APPLICATION is MAKEINTRESOURCE(32512). The seven standard identifiers of ss_gdi.h
+ * (SS_GDI_IDI_*) are answered with one shared handle each. Another identifier fails with NULL and ERROR_RESOURCE_TYPE_NOT_FOUND
+ * (1813, the code of ss_res.h; the page gives no code for it, as ss_cursor.c). A non-NULL hInstance needs the resources of a
+ * module (load_icon_of_module). The whole 64 bits of rdx are compared (a value that is not an identifier as a pointer is a
+ * name, not an identifier). The last error is left alone for a found identifier.
  * Decision 0069 (provisional): hInstance NULL and lpIconName a string (not IS_INTRESOURCE: a bit above the low 16 is set) that is
  * exactly L"MAINICON" (read through ss_ld, at most SS_GDI_ICON_NAME_MAX_UNITS units) returns NULL; Learn gives NULL for a
  * failure and does not say what this form returns. Any other string, or a string without a NUL in the first 16 units, stops. */
@@ -995,7 +1027,7 @@ void ss_imp_LoadIconW(void)
 {
     static const char api[] = "LoadIconW";
     static const char mainicon[] = "MAINICON";
-    gdi_obj *o;
+    uint64_t h;
 
     ss_gdi_check_thread(api);
     if (R[1] != 0) {
@@ -1021,10 +1053,19 @@ void ss_imp_LoadIconW(void)
         R[0] = 0;
         return;
     }
-    if (R[2] != SS_GDI_IDI_APPLICATION) ss_stop(api, "lpIconName is not IDI_APPLICATION (MAKEINTRESOURCE(32512)): not answered");
-    o = slot_get(api, SS_GDI_ICON_SLOT);
-    if (o->state == ST_NEVER) issue(o, SS_GDI_KIND_ICON);
-    R[0] = slot_handle(SS_GDI_ICON_SLOT);
+    h = std_icon_handle(api, R[2]);
+    if (h == 0) {
+        ss_set_last_error(SS_ERROR_RESOURCE_TYPE_NOT_FOUND);
+        R[0] = 0;
+        return;
+    }
+    R[0] = h;
+}
+
+uint64_t ss_gdi_std_icon_handle(uint64_t id)
+{
+    ss_gdi_check_thread("LoadImageW");
+    return std_icon_handle("LoadImageW", id);
 }
 
 /* gdi32!EnumFontFamiliesExW (decision 0098, PROVISIONAL). Learn (EnumFontFamiliesExW): "enumerates all uniquely-named fonts in the system that match
@@ -3692,7 +3733,7 @@ void ss_imp_GetPaletteEntries(void)
 }
 
 /* ss_cursor.c is linked in the full runtime; a build without it has no standard cursor, so SetCursor stops on one (a weak reference, like ss_call_guest above). */
-extern uint32_t ss_cursor_image_idc_of(uint64_t h) __attribute__((weak));
+extern uint32_t ss_cursor_idc_of(uint64_t h) __attribute__((weak));
 /* ss_cursor.c (decision 0113 wall 8): the shared cursors of LoadCursorW, LoadImageW(NULL, ...) and LoadImageW(hInst, id, ...) of the lifted DLL and the real modules; weak like the one above. */
 extern int ss_cursor_is_shared_handle(uint64_t h) __attribute__((weak));
 
@@ -3811,7 +3852,7 @@ void ss_imp_SetCursor(void)
 {
     static const char api[] = "SetCursor";
     uint64_t h = R[1], prev;
-    int standard = ss_cursor_image_idc_of != NULL && h != 0 && ss_cursor_image_idc_of(h) != 0;
+    int standard = ss_cursor_idc_of != NULL && h != 0 && ss_cursor_idc_of(h) != 0;
 
     /* decision 0125 (wall 54): a cursor that LoadCursorW or LoadImageW loaded from a module (the shared handle forms of ss_cursor.h) is a cursor "loaded by either the LoadCursor or the LoadImage function" (the page) */
     if (!standard && h != 0 && ss_cursor_is_shared_handle != NULL && ss_cursor_is_shared_handle(h)) standard = 1;
@@ -3820,7 +3861,7 @@ void ss_imp_SetCursor(void)
         ss_stop(api, "hCursor is not a cursor of LoadCursorW, LoadImageW or CreateIconIndirect (an icon of LoadIconW, a deleted handle, another kind of handle): the page lists those four sources");
     prev = cur_cursor;
     cur_cursor = h;
-    if (ss_win_api_trace_on()) fprintf(stderr, "window-api: SetCursor %#" PRIx64 " idc=%u prev=%#" PRIx64 "\n", h, (h != 0 && ss_cursor_image_idc_of != NULL) ? (unsigned)ss_cursor_image_idc_of(h) : 0u, prev);
+    if (ss_win_api_trace_on()) fprintf(stderr, "window-api: SetCursor %#" PRIx64 " idc=%u prev=%#" PRIx64 "\n", h, (h != 0 && ss_cursor_idc_of != NULL) ? (unsigned)ss_cursor_idc_of(h) : 0u, prev);
     R[0] = prev;
 }
 

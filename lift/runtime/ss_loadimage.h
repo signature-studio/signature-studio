@@ -7,11 +7,13 @@
  * Nothing is read from the host: no cursor, no theme, no mouse setting, no display. The only data read is the guest's own PE
  * resource directory, to check that an RT_GROUP_CURSOR exists (ss_res.h). No cursor image or hot spot is read.
  *
- * Two forms are answered:
- *  (a) hInst NULL, name MAKEINTRESOURCE(one of the 13 standard IDC_ identifiers the guest loads): the handle of that cursor in
- *      ss_cursor.h (the same one LoadCursorW(NULL, IDC_ARROW) gives for IDC_ARROW);
+ * Three forms are answered:
+ *  (a) hInst NULL, name MAKEINTRESOURCE(one of the 16 standard IDC_ identifiers): the handle of that cursor in ss_cursor.h
+ *      (the same one LoadCursorW(NULL, IDC_ARROW) gives for IDC_ARROW); another identifier fails with NULL and 1813;
  *  (b) hInst the lifted DLL (0x400000), name MAKEINTRESOURCE(32762..32767) (RT_GROUP_CURSOR ids of the DLL): a handle in the
- *      region below.
+ *      region below;
+ *  (c) IMAGE_ICON, hInst NULL, name MAKEINTRESOURCE(one of the 7 standard IDI_ identifiers of ss_gdi.h): the handle LoadIconW
+ *      gives for it (ss_gdi.h); another identifier fails with NULL and 1813.
  * Every other argument stops the run through ss_stop (ss_env.h): "fle: LoadImageW: <why>" and abort(). A value is never made up. */
 #ifndef SS_LOADIMAGE_H
 #define SS_LOADIMAGE_H
@@ -59,6 +61,7 @@
 /* user32!LoadImageW: HANDLE f(HINSTANCE hInst rcx, LPCWSTR name rdx, UINT type r8, int cx r9, int cy [rsp+0x28], UINT fuLoad
  * [rsp+0x30]). */
 void ss_imp_LoadImageW(void);
+void ss_imp_LoadImageA(void);
 
 /* Inspection (for tests and tools; pure). The handle that LoadImageW answers for a DLL cursor id (0 when that id is not
  * answered), and the id of a handle of that region that LoadImageW answers (0 when h is not such a handle). */

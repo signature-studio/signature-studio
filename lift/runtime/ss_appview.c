@@ -1,5 +1,5 @@
 /* Decision 0141 (PROVISIONAL): the read-only view of the engine for the browser front end (see ss_appview.h). Reads the window table and the cursor state through the accessors that already exist
- * (ss_win_input_*, ss_gdi_cursor_current, ss_cursor_image_idc_of) and two small ones added to ss_win.c; changes nothing. */
+ * (ss_win_input_*, ss_gdi_cursor_current, ss_cursor_idc_of) and two small ones added to ss_win.c; changes nothing. */
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -93,7 +93,7 @@ EMSCRIPTEN_KEEPALIVE const ss_av_state *ss_av_poll(void)
     cur = ss_gdi_cursor_current ? ss_gdi_cursor_current() : 0;
     st.cursor = (uint32_t)cur;
     if (cur) {
-        st.cursor_idc = ss_cursor_image_idc_of(cur);
+        st.cursor_idc = ss_cursor_idc_of(cur);
         st.cursor_shared = st.cursor_idc == 0 && ss_cursor_is_shared_handle && ss_cursor_is_shared_handle(cur) ? 1u : 0u;
         st.cursor_made = st.cursor_idc == 0 && st.cursor_shared == 0 && ss_gdi_kind && ss_gdi_kind(cur) == SS_GDI_KIND_ICONCUR ? 1u : 0u;
     }
