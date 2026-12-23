@@ -21,11 +21,16 @@ manifest_groups=$(awk -F'\t' '
   $0 == "" || /^#/ { next }
   {
     if (NF != 5 || $5 == "") { err = 1; exit 1 }
+    if ($1 !~ /^[a-z0-9][a-z0-9-]*$/ || ($1 in seen_slug)) { err = 1; exit 1 }
+    seen_slug[$1] = 1
     g = $2
     if (g !~ /^[a-z0-9][a-z0-9-]*$/ || g == "any") { err = 1; exit 1 }
+    if ($3 !~ /^installers\// || index($3, "..") > 0 || substr($3, length($3), 1) == "/") { err = 1; exit 1 }
     base = $3
     sub(/^.*\//, "", base)
-    if (base == "" || base == "." || base == "..") { err = 1; exit 1 }
+    if (base == "" || base == "." || base == ".." || (base in seen_base)) { err = 1; exit 1 }
+    seen_base[base] = 1
+    if ($4 !~ /^[1-9][0-9]*$/) { err = 1; exit 1 }
     norm = g
     gsub(/-/, "_", norm)
     if ((norm in norm_owner) && norm_owner[norm] != g) { err = 1; exit 1 }

@@ -46,6 +46,7 @@ function parseManifest(manifestPath) {
   assertRegularNonSymlink(manifestPath, 'external-extra manifest');
   const groups = [];
   const seenGroup = new Set();
+  const seenSlug = new Set();
   const normOwner = new Map();
   const instGroup = new Map();
   const keyRows = new Map();
@@ -55,9 +56,18 @@ function parseManifest(manifestPath) {
     if (!line || line.startsWith('#')) continue;
     const cols = line.split('\t');
     assert.equal(cols.length, 5, `malformed external-extra.tsv row (expected 5 TAB fields): ${line}`);
-    const [, group, r2Key, sizeBytes, desc] = cols;
+    const [slug, group, r2Key, sizeBytes, desc] = cols;
     assert.ok(desc.length > 0, `empty description in external-extra.tsv row: ${line}`);
+    assert.ok(
+      GROUP_NAME_RE.test(slug) && !seenSlug.has(slug),
+      `invalid or duplicate slug in external-extra.tsv: ${slug}`,
+    );
+    seenSlug.add(slug);
     assert.ok(GROUP_NAME_RE.test(group) && group !== 'any', `invalid external-extra group name: ${group}`);
+    assert.ok(
+      r2Key.startsWith('installers/') && !r2Key.includes('..') && !r2Key.endsWith('/'),
+      `invalid r2_key in external-extra.tsv: ${r2Key}`,
+    );
     assert.ok(POS_INT_RE.test(sizeBytes), `invalid size_bytes in external-extra.tsv row: ${line}`);
     const norm = groupToKey(group);
     if (normOwner.has(norm)) {
@@ -67,6 +77,11 @@ function parseManifest(manifestPath) {
     }
     const base = r2Key.replace(/^.*\//, '');
     assert.ok(base && base !== '.' && base !== '..', `invalid r2_key basename in external-extra.tsv: ${r2Key}`);
+    assert.equal(
+      instGroup.has(base),
+      false,
+      `duplicate installer basename in external-extra.tsv (${base}: ${instGroup.get(base)} vs ${group})`,
+    );
     if (!seenGroup.has(group)) {
       seenGroup.add(group);
       groups.push(group);
@@ -807,7 +822,9 @@ describe('setup-external-extra retention, dynamic manifest groups & ci.yml build
       assert.equal(empty6Res.status, 0, empty6Res.stderr);
       assert.equal(parseOutputs(empty6Res.stdout).need_synth_pack, 'false');
 
-      // manifest-groups.sh and needed-groups.sh fail closed on reserved group name 'any' even when plugins_dir is empty.
+      // manifest-groups.sh, needed-groups.sh, extract-external-extra.sh, verify-restored.sh, and parseManifest
+      // enforce identical schema rules: reject reserved group 'any', duplicate slugs, bad r2_key prefix, and
+      // duplicate installer basenames across groups.
       const badAnyManifest = path.join(tmp, 'bad-any.tsv');
       fs.writeFileSync(badAnyManifest, 'foo\tany\tinstallers/Foo.zip\t1234\tFoo\n');
       assert.notEqual(spawnSync('bash', [MANIFEST_GROUPS_SCRIPT, badAnyManifest], { encoding: 'utf8' }).status, 0);
@@ -816,6 +833,23 @@ describe('setup-external-extra retention, dynamic manifest groups & ci.yml build
         0,
         'needed-groups.sh must fail closed on malformed manifest even with empty plugins dir',
       );
+      const dupBaseManifest = path.join(tmp, 'dup-base.tsv');
+      fs.writeFileSync(
+        dupBaseManifest,
+        'foo-a\tsmall\tinstallers/a/Same.zip\t1234\tFoo A\nfoo-b\tbundles\tinstallers/b/Same.zip\t1234\tFoo B\n',
+      );
+      assert.notEqual(spawnSync('bash', [MANIFEST_GROUPS_SCRIPT, dupBaseManifest], { encoding: 'utf8' }).status, 0);
+      assert.notEqual(
+        spawnSync('bash', [NEEDED_SCRIPT, dupBaseManifest, extPlugins6, emptyPluginsDir], { encoding: 'utf8' }).status,
+        0,
+      );
+      assert.notEqual(
+        spawnSync('bash', [EXTRACT_EXTRA_SCRIPT, '--keys', dupBaseManifest, lockWith6, EXTRACT_EXTRA_SCRIPT], {
+          encoding: 'utf8',
+        }).status,
+        0,
+      );
+      assert.throws(() => parseManifest(dupBaseManifest), /duplicate installer basename/);
 
       // Fail-closed symlink rejection.
       const symLink = path.join(tmp, 'sym-plugins.tsv');

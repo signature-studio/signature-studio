@@ -26,7 +26,8 @@ list_manifest_groups() {
       if ($3 !~ /^installers\// || index($3, "..") > 0 || substr($3, length($3), 1) == "/") { err = 1; exit 1 }
       base = $3
       sub(/^.*\//, "", base)
-      if (base == "" || base == "." || base == "..") { err = 1; exit 1 }
+      if (base == "" || base == "." || base == ".." || (base in seen_base)) { err = 1; exit 1 }
+      seen_base[base] = 1
       if ($4 !~ /^[1-9][0-9]*$/) { err = 1; exit 1 }
       norm = g
       gsub(/-/, "_", norm)

@@ -19,16 +19,33 @@ awk -F'\t' '
       err = 1
       exit 1
     }
+    if ($1 !~ /^[a-z0-9][a-z0-9-]*$/ || ($1 in seen_slug)) {
+      printf "setup-external-extra: invalid or duplicate slug in manifest: %s\n", $1 > "/dev/stderr"
+      err = 1
+      exit 1
+    }
+    seen_slug[$1] = 1
     g = $2
     if (g !~ /^[a-z0-9][a-z0-9-]*$/ || g == "any") {
       printf "setup-external-extra: invalid group name in manifest: %s\n", g > "/dev/stderr"
       err = 1
       exit 1
     }
+    if ($3 !~ /^installers\// || index($3, "..") > 0 || substr($3, length($3), 1) == "/") {
+      printf "setup-external-extra: invalid r2_key in manifest: %s\n", $3 > "/dev/stderr"
+      err = 1
+      exit 1
+    }
     base = $3
     sub(/^.*\//, "", base)
-    if (base == "" || base == "." || base == "..") {
-      printf "setup-external-extra: invalid r2_key basename in manifest: %s\n", $3 > "/dev/stderr"
+    if (base == "" || base == "." || base == ".." || (base in seen_base)) {
+      printf "setup-external-extra: invalid or duplicate r2_key basename in manifest: %s\n", $3 > "/dev/stderr"
+      err = 1
+      exit 1
+    }
+    seen_base[base] = 1
+    if ($4 !~ /^[1-9][0-9]*$/) {
+      printf "setup-external-extra: invalid size_bytes in manifest: %s\n", $4 > "/dev/stderr"
       err = 1
       exit 1
     }

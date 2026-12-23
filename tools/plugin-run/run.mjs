@@ -129,7 +129,7 @@ const isSafeVst3Stem = (stem) =>
   !/[<>:"|?*]/.test(stem) &&
   [...stem].every((c) => c.charCodeAt(0) >= 0x20);
 
-/** extracts the safe display stem `<Name>` from an external VST3 guest path: flat `VST3\<Name>.vst3` or standard Steinberg bundle `VST3\<Name>.vst3\Contents\x86_64-win\<File>.vst3` (Issue #1838, OP-B4); returns null otherwise */
+/** extracts the safe display stem `<Name>` from an external VST3 guest path: flat `VST3\<Name>.vst3` or standard Steinberg bundle `VST3\<Name>.vst3\Contents\x86_64-win\<File>.vst3` (Issue #1838; ADR-016 Phase-1 locked-runner prerequisite ahead of unlocked product Task #3053 B4-2 extending plugins.rs & plugin-rows.mjs); returns null otherwise */
 export function externalVst3Stem(guest) {
   const raw = String(guest ?? '');
   if (raw.includes('/')) return null;
