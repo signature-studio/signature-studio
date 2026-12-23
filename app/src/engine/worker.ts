@@ -48,6 +48,7 @@ import { MidiDevices } from './midi-devices.ts';
 import { recentAfterOpen, recentListOf } from './recent.ts';
 import { readGuestText } from './guest-text.ts';
 import { frameRateLabel, putGuestFrameRate, readFrameRateCaption } from './guest-frame-rate.ts';
+import { cpuLoadCaption } from './guest-cpu-load.ts';
 import { setAsioStatsReader, stopAudioReport, type AsioStatsSnapshot } from '../audio/worker-hook.ts'; // decision 0175: listens for { cmd: 'audio-init' } (the page sends it)
 
 declare const self: DedicatedWorkerGlobalScope;
@@ -769,6 +770,16 @@ function pollFrameRateLabel(): void {
   fpsCaption = caption;
 }
 
+let cpuCaption: string | null = null;
+
+function pollCpuLoadLabel(): void {
+  const memory = frameRateMemory();
+  if (!memory) return;
+  const caption = cpuLoadCaption(memory);
+  if (caption !== cpuCaption) post({ t: 'cpu-load-label', caption });
+  cpuCaption = caption;
+}
+
 // the engine is waiting: then let the driver decide (give queued input, or wait for the engine's next deadline). The picture is not composed here (C-2): the render Worker asks for it (onRender 'want'), and its own frame loop
 // is not held back by the engine's business, which is what the idle used to do with a compose every 20 ms while nothing moved
 function onEngineIdle(n: number, nowTicks: number, nextTicks: number): void {
@@ -788,6 +799,7 @@ function onEngineIdle(n: number, nowTicks: number, nextTicks: number): void {
   serviceRenderWant();
   pollSavedFiles();
   pollFrameRateLabel();
+  pollCpuLoadLabel();
   ensureDriver();
   drainRing(); // the page's input waits in the ring: it is queued now, in order, and given to the engine by onIdle below
   if (driver) driver.onIdle(n, nowTicks, nextTicks);
