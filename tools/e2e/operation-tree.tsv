@@ -428,7 +428,7 @@ window/browser/tab-5	window/browser	action	Browser tab 5	windows/browser/tab-5	f
 window/browser/tab-6	window/browser	action	Browser tab 6	windows/browser/tab-6	features/windows.tsv	press slot 1, then slot 6 (cloud); compare strip hashes with the pointer off the tabs; the run fails on any console error (the cloud page's CSP errors are removed by withoutCspBlocked, #1419)	index
 window/browser/tab-7	window/browser	action	Browser tab 7	windows/browser/tab-7	features/windows.tsv	press slot 1, then slot 7 (the right side of the cloud tab in the default layout); compare strip hashes with the pointer off the tabs	index
 window/browser/tab-8	window/browser	action	Browser tab 8	windows/browser/tab-8	features/windows.tsv	press the tab (the hash of the strip)	index
-window/browser/search	window/browser	action	Browser: search (type a text)	windows/browser/search	features/windows.tsv	not covered: the Browser's list is not drawn (the web view is not in the runtime)	index
+window/browser/search	window/browser	action	Browser: search (type a text)	windows/browser/search	features/windows.tsv	type a text that no row has into the Browser's search field: the row count drops below the count before the typing; clear the field: the count is back to the count before	index
 window/browser/preview	window/browser	action	Browser: preview (a sound)	windows/browser/preview	features/windows.tsv	click Play and Stop on the same Browser row; verify audible output and return to silence	index
 window/event	root	window	Event editor				index
 window/event/open	window/event	action	Event editor: open	windows/event/open	features/windows.tsv	F7 (the piano roll is the event editor's window)	index
