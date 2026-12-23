@@ -1545,20 +1545,14 @@ try {
         }
       };
 
-      // q1: externalVst3Stem, isExternalVst3Guest & effectRows() derive .vst3 stem + isExternal=true for both flat VST3\<Name>.vst3 (OTT, kHs Filter, Vital) and nested VST3 bundles VST3\<Name>.vst3\Contents\x86_64-win\<File>.vst3 (Serum2, Flow Mixing Suite) while rejecting path traversal, malformed bundles, and leaving built-in Fruity plugins unchanged
-      ok('external VST3: isExternalVst3Guest and externalVst3Stem match flat and nested Steinberg VST3 bundle paths and reject path traversal, slashes, malformed bundles, and built-in paths',
+      // q1: externalVst3Stem, isExternalVst3Guest & effectRows() derive .vst3 stem + isExternal=true for OTT, kHs Filter, Vital while rejecting path traversal, nested paths, and leaving built-in Fruity plugins unchanged
+      ok('external VST3: isExternalVst3Guest and externalVst3Stem match VST3\\<Name>.vst3 and reject path traversal, slashes, malformed, nested, and built-in paths',
         isExternalVst3Guest('VST3\\OTT.vst3') === true &&
         externalVst3Stem('VST3\\OTT.vst3') === 'OTT' &&
         isExternalVst3Guest('VST3\\kHs Filter.vst3') === true &&
         externalVst3Stem('VST3\\kHs Filter.vst3') === 'kHs Filter' &&
         isExternalVst3Guest('VST3\\Vital.vst3') === true &&
         externalVst3Stem('VST3\\Vital.vst3') === 'Vital' &&
-        isExternalVst3Guest('VST3\\Serum2.vst3\\Contents\\x86_64-win\\Serum2.vst3') === true &&
-        externalVst3Stem('VST3\\Serum2.vst3\\Contents\\x86_64-win\\Serum2.vst3') === 'Serum2' &&
-        isExternalVst3Guest('VST3\\Flow Mixing Suite.vst3\\Contents\\x86_64-win\\Flow Mixing Suite.vst3') === true &&
-        externalVst3Stem('VST3\\Flow Mixing Suite.vst3\\Contents\\x86_64-win\\Flow Mixing Suite.vst3') === 'Flow Mixing Suite' &&
-        isExternalVst3Guest('vst3\\Chroma.VST3\\contents\\X86_64-WIN\\Chroma_x64.VST3') === true &&
-        externalVst3Stem('vst3\\Chroma.VST3\\contents\\X86_64-WIN\\Chroma_x64.VST3') === 'Chroma' &&
         isExternalVst3Guest('VST3\\.vst3') === false &&
         externalVst3Stem('VST3\\.vst3') === null &&
         isExternalVst3Guest('VST3\\..vst3') === false &&
@@ -1566,15 +1560,6 @@ try {
         isExternalVst3Guest('VST3\\a..b.vst3') === false &&
         isExternalVst3Guest('VST3\\sub\\OTT.vst3') === false &&
         isExternalVst3Guest('VST3\\OTT.dll') === false &&
-        isExternalVst3Guest('VST3\\Serum2.vst3\\Other\\x86_64-win\\Serum2.vst3') === false &&
-        isExternalVst3Guest('VST3\\Serum2.vst3\\Contents\\x86-win\\Serum2.vst3') === false &&
-        isExternalVst3Guest('VST3\\Serum2.vst3\\Contents\\x86_64-win\\Serum2.dll') === false &&
-        isExternalVst3Guest('VST3\\Serum2.vst3\\Contents\\x86_64-win\\.vst3') === false &&
-        isExternalVst3Guest('VST3\\Serum2.vst3\\Contents\\x86_64-win\\a..b.vst3') === false &&
-        isExternalVst3Guest('VST3\\a..b.vst3\\Contents\\x86_64-win\\Serum2.vst3') === false &&
-        isExternalVst3Guest('VST3\\Serum2.vst3/Contents/x86_64-win/Serum2.vst3') === false &&
-        isExternalVst3Guest('VST3\\Serum2.vst3\\Contents\\x86_64-win\\sub\\Serum2.vst3') === false &&
-        isExternalVst3Guest('VST3\\Serum2.vst3\\Contents\\x86_64-win') === false &&
         isExternalVst3Guest('Plugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll') === false &&
         externalVst3Stem('Plugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll') === null);
 
@@ -1591,25 +1576,23 @@ try {
         `effects.khs-filter.heartcore.dll\tProgramData\\Kilohearts\\HeartCore.core_64\t補助\t${sha}\t76642304\tnone\t--pdata\t-`,
       ]);
       writePluginTsv('vital', [`generators.vital.vital.dll\tVST3\\Vital.vst3\t本体\t${sha}\t15571240\tnone\t--pdata\t-`]);
-      writePluginTsv('serum2', [`generators.serum2.serum2.dll\tVST3\\Serum2.vst3\\Contents\\x86_64-win\\Serum2.vst3\t本体\t${sha}\t19236864\tnone\t--pdata\t-`]);
       writePluginTsv('fruity-balance', [`effects.fruity-balance.fruity_balance_x64.dll\tPlugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll\t本体\t${sha}\t1000\texisting\t--pdata\t-`]);
       writePluginTsv('sytrus', [`generators.sytrus.sytrus_x64.dll\tPlugins\\Fruity\\Generators\\Sytrus\\Sytrus_x64.dll\t本体\t${sha}\t2000\tnone\t--pdata\t-`]);
 
       const qRows = effectRows(synthPluginsDir);
       const qByFolder = Object.fromEntries(qRows.map((r) => [r.folder, r]));
-      ok('external VST3: effectRows derives display name from flat and nested .vst3 stem (OTT, kHs Filter, Vital, Serum2, never "VST3" or "x86_64-win"), flags isExternal=true, skips 補助 rows, and preserves built-in rows with isExternal=false',
-        qRows.length === 6 &&
+      ok('external VST3: effectRows derives display name from .vst3 stem (OTT, kHs Filter, Vital, never "VST3"), flags isExternal=true, skips 補助 rows, and preserves built-in rows with isExternal=false',
+        qRows.length === 5 &&
         qByFolder.ott?.name === 'OTT' && qByFolder.ott?.isExternal === true && qByFolder.ott?.stem === 'effects.ott.ott' && pluginKindOf(qByFolder.ott) === 'effect' &&
         qByFolder['khs-filter']?.name === 'kHs Filter' && qByFolder['khs-filter']?.isExternal === true && qByFolder['khs-filter']?.stem === 'effects.khs-filter.khs_filter' &&
         qByFolder.vital?.name === 'Vital' && qByFolder.vital?.isExternal === true && qByFolder.vital?.stem === 'generators.vital.vital' && pluginKindOf(qByFolder.vital) === 'generator' &&
-        qByFolder.serum2?.name === 'Serum2' && qByFolder.serum2?.isExternal === true && qByFolder.serum2?.stem === 'generators.serum2.serum2' && pluginKindOf(qByFolder.serum2) === 'generator' &&
         qByFolder['fruity-balance']?.name === 'Fruity Balance' && qByFolder['fruity-balance']?.isExternal === false &&
         qByFolder.sytrus?.name === 'Sytrus' && qByFolder.sytrus?.isExternal === false,
         JSON.stringify(qRows));
 
-      const qResolved = resolveNames(['ott', 'kHs Filter', 'Vital', 'Serum2'], qRows);
-      ok('external VST3: resolveNames resolves OTT, kHs Filter, Vital, and bundled Serum2 by folder name with display names intact',
-        qResolved.length === 4 && qResolved.map((r) => r.name).join(',') === 'OTT,kHs Filter,Vital,Serum2',
+      const qResolved = resolveNames(['ott', 'kHs Filter', 'Vital'], qRows);
+      ok('external VST3: resolveNames resolves OTT, kHs Filter, and Vital by folder name with display names intact',
+        qResolved.length === 3 && qResolved.map((r) => r.name).join(',') === 'OTT,kHs Filter,Vital',
         JSON.stringify(qResolved));
 
       const liveGuestByRow = new Map();
@@ -1629,8 +1612,8 @@ try {
       }
       const liveBuiltinRows = rows.filter((r) => !isExternalVst3Guest(liveGuestByRow.get(`${r.folder}\0${r.key}`)));
       const liveExternalRows = rows.filter((r) => isExternalVst3Guest(liveGuestByRow.get(`${r.folder}\0${r.key}`)));
-      const independentVst3Re = /^VST3\\([^\\/.][^\\]*)\.vst3(?:\\Contents\\x86_64-win\\[^\\/.][^\\]*\.vst3)?$/i;
-      ok('external VST3: real repo built-in rows have isExternal=false, live external VST3 rows match independent flat/bundle path oracle (including OTT), and absent external names fail closed in resolveNames',
+      const independentVst3Re = /^VST3\\([^\\/.][^\\]*)\.vst3$/i;
+      ok('external VST3: real repo built-in rows have isExternal=false, live external VST3 rows match independent 2-segment path oracle (including OTT), and absent external names fail closed in resolveNames',
         rows.every((r) => liveGuestByRow.has(`${r.folder}\0${r.key}`)) &&
         liveBuiltinRows.some((r) => r.folder === 'fruity-balance') &&
         liveBuiltinRows.some((r) => r.folder === 'sytrus') &&

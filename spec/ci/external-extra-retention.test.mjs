@@ -512,7 +512,7 @@ describe('setup-external-extra retention, dynamic manifest groups & ci.yml build
       });
       assertManifestBackedExternalPlugins({ pluginsDir: emptyPluginsDir, neededOutputs: emptyOutputs });
 
-      // Core external installers (OTT flat + Serum 2 nested VST3 bundle) belong to ci/external-installers.txt, NOT external-extra.
+      // Core external installers (OTT + Serum 2) belong to ci/external-installers.txt, NOT external-extra.
       const pluginsDir = path.join(tmp, 'plugins');
       fs.mkdirSync(path.join(pluginsDir, 'ott'), { recursive: true });
       fs.writeFileSync(
@@ -522,7 +522,7 @@ describe('setup-external-extra retention, dynamic manifest groups & ci.yml build
       fs.mkdirSync(path.join(pluginsDir, 'serum2'), { recursive: true });
       fs.writeFileSync(
         path.join(pluginsDir, 'serum2', 'plugin.tsv'),
-        `${header}generators.serum2.serum2.dll\tVST3\\Serum2.vst3\\Contents\\x86_64-win\\Serum2.vst3\t本体\t501e7bb3dd9cafe416b3412df3d4e084c01b7468201e5690b9009d7ecd4e5283\t19236864\tnone\t\t-\n`,
+        `${header}generators.serum2.serum2.dll\tVST3\\Serum2.vst3\t本体\t501e7bb3dd9cafe416b3412df3d4e084c01b7468201e5690b9009d7ecd4e5283\t19236864\tnone\t\t-\n`,
       );
       const coreRes = spawnSync('bash', [NEEDED_SCRIPT, MANIFEST, EXT_PLUGINS, pluginsDir], { encoding: 'utf8' });
       assert.equal(coreRes.status, 0, coreRes.stderr);
@@ -671,7 +671,7 @@ describe('setup-external-extra retention, dynamic manifest groups & ci.yml build
       fs.mkdirSync(path.join(chromaOnlyDir, 'chroma'), { recursive: true });
       fs.writeFileSync(
         path.join(chromaOnlyDir, 'chroma', 'plugin.tsv'),
-        `${header}effects.chroma.chroma.dll\tVST3\\Chroma.vst3\\Contents\\x86_64-win\\Chroma.vst3\t本体\t${chromaSha}\t11875328\tnone\t\t-\n`,
+        `${header}effects.chroma.chroma.dll\tVST3\\Chroma.vst3\t本体\t${chromaSha}\t11875328\tnone\t\t-\n`,
       );
       const chromaRes = spawnSync('bash', [NEEDED_SCRIPT, MANIFEST, extWithBundles, chromaOnlyDir], {
         encoding: 'utf8',
@@ -746,7 +746,7 @@ describe('setup-external-extra retention, dynamic manifest groups & ci.yml build
       fs.mkdirSync(path.join(synthOnlyDir, 'synth-one'), { recursive: true });
       fs.writeFileSync(
         path.join(synthOnlyDir, 'synth-one', 'plugin.tsv'),
-        `${header}generators.synth-one.synth_one.dll\tVST3\\SynthOne.vst3\\Contents\\x86_64-win\\SynthOne.vst3\t本体\t${synthSha}\t987654\tnone\t\t-\n`,
+        `${header}generators.synth-one.synth_one.dll\tVST3\\SynthOne.vst3\t本体\t${synthSha}\t987654\tnone\t\t-\n`,
       );
       const grpRes = spawnSync('bash', [MANIFEST_GROUPS_SCRIPT, extManifest6], { encoding: 'utf8' });
       assert.equal(grpRes.status, 0, grpRes.stderr);

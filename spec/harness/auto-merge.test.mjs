@@ -231,7 +231,7 @@ describe('auto-merge-gate: HRN-01 locked paths & TST-12 anti-ratchet', () => {
     assert.match(nonWorkerE2e.reason, /non-worker PR modifies tools\/e2e\//);
 
     // OP-B4 / ADR-016: Worker PRs adding external plugin.tsv rows (e.g. carve-eq reusing an existing kilohearts SHA,
-    // ProgramData shared cores, nested VST3 bundles), renaming plugin.tsv, or omitting patches require human merge,
+    // ProgramData shared cores, or other VST3 paths), renaming plugin.tsv, or omitting patches require human merge,
     // while built-in FL Studio plugin.tsv edits (Plugins\, Shared\, System\) remain eligible for auto-merge.
     const externalPatches = [
       {
@@ -250,7 +250,7 @@ describe('auto-merge-gate: HRN-01 locked paths & TST-12 anti-ratchet', () => {
         filename: 'lift/plugins/serum2/plugin.tsv',
         status: 'added',
         patch:
-          '@@ -0,0 +1,1 @@\n+generators.serum2.serum2.dll\tVST3\\Serum2.vst3\\Contents\\x86_64-win\\Serum2.vst3\t本体\t501e7bb3dd9cafe416b3412df3d4e084c01b7468201e5690b9009d7ecd4e5283\t19236864\tnone\t--pdata\t-',
+          '@@ -0,0 +1,1 @@\n+generators.serum2.serum2.dll\tVST3\\Serum2.vst3\t本体\t501e7bb3dd9cafe416b3412df3d4e084c01b7468201e5690b9009d7ecd4e5283\t19236864\tnone\t--pdata\t-',
       },
       {
         filename: 'lift/plugins/opaque/plugin.tsv',
