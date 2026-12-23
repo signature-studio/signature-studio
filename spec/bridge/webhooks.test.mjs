@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { describe, it } from 'node:test';
-import { BOT_LOGINS, BRIDGE_CONFIG, resolveDispatchMode } from '../../pm-work/project-bridge/src/config.ts';
+import {
+  BOT_LOGINS,
+  BRIDGE_CONFIG,
+  isTrustedTaskAuthor,
+  parseBlockedByFromBody,
+  resolveDispatchMode,
+} from '../../pm-work/project-bridge/src/config.ts';
 import { parseDispatch } from '../../tools/harness/dispatch.mjs';
-import { clearTokenCache, formatDispatchComment } from '../../pm-work/project-bridge/src/github.ts';
+import { clearTokenCache, dispatchWorkflow, formatDispatchComment } from '../../pm-work/project-bridge/src/github.ts';
 import { reconcileIssue } from '../../pm-work/project-bridge/src/policy.ts';
 import { createMemoryKv, installCloudflareShim } from './_helpers.mjs';
 
@@ -247,7 +253,84 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       'ignore',
     );
 
-    // run_id-scoped pm.done dedup key & stale-attempt / infra-loop / per-SHA codeql-blocked regressions
+    // Positive normalizations: body Blocked by parsing & author trust, trusted restack-conflict,
+    // trusted client-error-drain (with & without rearm), review approved, PR enqueued/dequeued
+    assert.deepEqual(parseBlockedByFromBody('Task\nBlocked by #12, #34'), [12, 34]);
+    assert.equal(isTrustedTaskAuthor('pycabbage'), true);
+    assert.equal(isTrustedTaskAuthor(BOT_LOGINS.worker), true);
+    assert.equal(isTrustedTaskAuthor(BOT_LOGINS.bridge), false);
+    assert.equal(isTrustedTaskAuthor('random-outsider'), false);
+
+    assert.equal(
+      normalizeWebhook('issue_comment', {
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+        issue: { number: 77, state: 'open' },
+        comment: { body: '<!-- harness-v3:restack-conflict pr=#99 -->' },
+      }).trigger,
+      'pr.conflict',
+    );
+    assert.deepEqual(
+      normalizeWebhook('issue_comment', {
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+        issue: { number: 808, state: 'open' },
+        comment: { body: '<!-- harness-v3:client-error-drain -->' },
+      }),
+      { kind: 'client-error-redrive', issueNumber: 808, rearm: false },
+    );
+    assert.deepEqual(
+      normalizeWebhook('issue_comment', {
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+        issue: { number: 808, state: 'open' },
+        comment: { body: '<!-- harness-v3:client-error-drain rearm -->' },
+      }),
+      { kind: 'client-error-redrive', issueNumber: 808, rearm: true },
+    );
+    const revApp = normalizeWebhook('pull_request_review', {
+      action: 'submitted',
+      repository: REPO,
+      review: { id: 7, user: { login: BOT_LOGINS.review }, state: 'approved', commit_id: SHA40 },
+      pull_request: { number: 91, head: { ref: 'agent/issue-77', sha: SHA40 } },
+    });
+    assert.equal(revApp.trigger, 'review.approved');
+    assert.equal(revApp.inspectRestChecks, true);
+
+    assert.equal(
+      normalizeWebhook('pull_request', {
+        action: 'enqueued',
+        repository: REPO,
+        pull_request: {
+          number: 91,
+          draft: false,
+          user: { login: BOT_LOGINS.worker },
+          head: { ref: 'agent/issue-77', sha: SHA40, repo: REPO },
+          base: { ref: 'main', repo: REPO },
+        },
+      }).trigger,
+      'pr.enqueued',
+    );
+    const prDeq = normalizeWebhook('pull_request', {
+      action: 'dequeued',
+      reason: 'MERGE_CONFLICT',
+      repository: REPO,
+      pull_request: {
+        number: 91,
+        draft: false,
+        user: { login: BOT_LOGINS.worker },
+        head: { ref: 'agent/issue-77', sha: SHA40, repo: REPO },
+        base: { ref: 'main', repo: REPO },
+      },
+    });
+    assert.equal(prDeq.trigger, 'pr.dequeued');
+    assert.equal(prDeq.dequeueReason, 'MERGE_CONFLICT');
+    assert.equal(prDeq.releaseDependabot, true);
+
+    // run_id-scoped pm.done dedup key exact format (strict check)
     const pmDone1 = parseStructuredReport(
       { event: 'pm.done', issue: 77, prereqs: [], idempotency_key: 'pm:decompose:77:3:1', run_id: 501 },
       77,
@@ -256,7 +339,8 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       { event: 'pm.done', issue: 77, prereqs: [], idempotency_key: 'pm:decompose:77:3:1', run_id: 502 },
       77,
     );
-    assert.notEqual(pmDone1.idempotencyKey, pmDone2.idempotencyKey);
+    assert.equal(pmDone1.idempotencyKey, 'report:pm:decompose:77:3:1:run-501:pm-done');
+    assert.equal(pmDone2.idempotencyKey, 'report:pm:decompose:77:3:1:run-502:pm-done');
 
     const T0 = 1_765_000_000_000;
     const mkWorkerDisp = (attempt, ts) => ({
@@ -269,7 +353,7 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       body: `<!-- harness-v3:report ${JSON.stringify(payload)} -->`,
       createdAtMs: ts,
     });
-    // Late attempt-1 worker.pr_opened ignored during attempt 2; attempt-2 worker.failed launches attempt 3
+    // Late attempt-1 worker.pr_opened ignored during attempt 2 (strict empty effects assertion); attempt-2 worker.failed launches attempt 3
     const attempt2Active = reconcileIssue(
       {
         issueNumber: 77,
@@ -295,6 +379,7 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       { trigger: 'worker.pr_opened', killSwitch: false, nowMs: T0 },
     );
     assert.equal(attempt2Active.reason, 'active-run-in-flight');
+    assert.deepEqual(attempt2Active.effects, []);
     const attempt2Failed = reconcileIssue(
       {
         issueNumber: 77,
@@ -454,7 +539,136 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       'per-SHA codeql-blocked must not re-dispatch on the same SHA',
     );
 
-    // Full dispatch.mjs contract round-trip across ALL 4 bridge dispatch targets
+    // Clean MQ dequeue is NOT swallowed by an earlier review.approved auto-merge cooldown!
+    const deqNotSwallowed = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In review',
+        comments: [],
+        openPr: {
+          ...codeqlPr,
+          reviews: [
+            { authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA40, submittedAtMs: T0 - 30_000 },
+          ],
+          checkRuns: [
+            { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+          ],
+          comments: [
+            {
+              authorLogin: BOT_LOGINS.bridge,
+              body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'review-recheck', pr: 91, head_sha: SHA40, mode: 'auto-merge', idempotency_key: `review:recheck:91:${SHA40}` })} -->`,
+              createdAtMs: T0 - 15_000,
+            },
+          ],
+        },
+      },
+      { trigger: 'pr.dequeued', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      deqNotSwallowed.effects.some(
+        (e) =>
+          e.kind === 'dispatch-review' &&
+          e.reason === 'dequeued-recheck' &&
+          e.idempotencyKey === `review:recheck:deq:91:${SHA40}:1`,
+      ),
+      true,
+    );
+
+    // CodeQL follow-up annotations after initial auto-merge dispatch re-fires review-recheck with distinct codeql key!
+    const codeQlFollowup = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In review',
+        comments: [],
+        openPr: {
+          ...codeqlPr,
+          hasCodeQlAnnotations: true,
+          reviews: [
+            { authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA40, submittedAtMs: T0 - 300_000 },
+          ],
+          checkRuns: [
+            { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+          ],
+          comments: [
+            {
+              authorLogin: BOT_LOGINS.bridge,
+              body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'review-recheck', pr: 91, head_sha: SHA40, mode: 'auto-merge', idempotency_key: `review:recheck:91:${SHA40}` })} -->`,
+              createdAtMs: T0 - 180_000,
+            },
+          ],
+        },
+      },
+      { trigger: 'check_suite', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      codeQlFollowup.effects.some(
+        (e) =>
+          e.kind === 'dispatch-review' &&
+          e.reason === 'codeql-annotations' &&
+          e.idempotencyKey === `review:recheck:codeql:91:${SHA40}`,
+      ),
+      true,
+    );
+
+    // Blocker closed auto-resumes unblocked Backlog without needs-owner, while holding needs-owner Halted in Backlog
+    const unblockFree = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'Backlog',
+        comments: [],
+        openPr: null,
+      },
+      { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      unblockFree.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'unblocked'),
+      true,
+    );
+    const unblockNeedsOwner = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: true,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'Backlog',
+        comments: [],
+        openPr: null,
+      },
+      { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(unblockNeedsOwner.desiredStatus, 'Backlog');
+    assert.deepEqual(unblockNeedsOwner.effects, []);
+
+    // Full dispatch.mjs contract round-trip across ALL 4 bridge dispatch targets (strict idempotency_key assertion!)
     const roundTrips = [
       {
         payload: {
@@ -502,10 +716,48 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       });
       assert.equal(parsed.ok, true, `dispatch round-trip failed for ${rt.payload.target}`);
       assert.equal(parsed.outputs.target, rt.payload.target);
+      assert.equal(parsed.outputs.idempotency_key, rt.payload.idempotency_key);
     }
   });
 
-  it('executes end-to-end issue.closed (+ dependent unblock), orphan PR close, client-error-drain redrive, L-111 zero /collaborators/, and server-side kill-switch override', async () => {
+  it('verifies dispatchWorkflow wire format (comment-router POST /issues/<n>/comments) and fails closed on workflow-dispatch', async () => {
+    const wirePosts = [];
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      wirePosts.push({ url: String(url), method: init?.method, body: JSON.parse(String(init?.body ?? '{}')) });
+      return Response.json({ id: 1 });
+    };
+    try {
+      await dispatchWorkflow('tok', 'comment-router', {
+        target: 'worker',
+        issue: 77,
+        attempt: 1,
+        model_tier: 'primary',
+        reason: 'opened',
+        idempotency_key: 'worker:77:1',
+      });
+      assert.equal(wirePosts.length, 1);
+      assert.equal(wirePosts[0].method, 'POST');
+      assert.equal(wirePosts[0].url.endsWith(`/repos/${BRIDGE_CONFIG.repoFull}/issues/77/comments`), true);
+      assert.equal(wirePosts[0].body.body.startsWith(BRIDGE_CONFIG.dispatchMarkerPrefix), true);
+      await assert.rejects(
+        () =>
+          dispatchWorkflow('tok', 'workflow-dispatch', {
+            target: 'worker',
+            issue: 77,
+            attempt: 1,
+            model_tier: 'primary',
+            reason: 'opened',
+            idempotency_key: 'worker:77:1',
+          }),
+        /Unsupported DISPATCH_MODE/,
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  it('executes end-to-end issue.closed (+ dependent unblock + live MQ guard), orphan PR close, client-error-drain redrive, L-111 zero /collaborators/, and server-side kill-switch override', async () => {
     const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
     const env = {
       GITHUB_APP_ID: '123',
@@ -515,6 +767,7 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       KILL_SWITCH_KV: ksKv,
     };
 
+    const fetchedUrls = [];
     const postedComments = [];
     const statusUpdates = [];
     const closedPrs = [];
@@ -522,9 +775,9 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
     clearTokenCache();
     globalThis.fetch = async (url, init) => {
       const u = String(url);
+      fetchedUrls.push(u);
       const method = init?.method ?? 'GET';
       const body = init?.body ? JSON.parse(String(init.body)) : null;
-      assert.equal(u.includes('/collaborators/'), false, 'L-111: zero /collaborators/ fetches allowed');
 
       if (u.includes('/access_tokens')) {
         return Response.json({ token: 'ghs_wh', expires_at: new Date(Date.now() + 3600_000).toISOString() });
@@ -545,6 +798,12 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
                         issueType: { name: 'Task' },
                         author: { __typename: 'User', login: 'pycabbage' },
                       },
+                      {
+                        number: 205,
+                        state: 'OPEN',
+                        issueType: { name: 'Task' },
+                        author: { __typename: 'User', login: 'pycabbage' },
+                      },
                     ],
                   },
                 },
@@ -559,6 +818,27 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
           });
         }
         if (q.includes('mergeQueueEntry') && !q.includes('issue(number:')) {
+          // Live MQ guard: dependent #205 already has a queued PR -> MUST NOT dispatch worker, snaps to In review!
+          if (body?.variables?.headRefName === 'agent/issue-205') {
+            return Response.json({
+              data: {
+                repository: {
+                  pullRequests: {
+                    nodes: [
+                      {
+                        number: 905,
+                        headRefOid: SHA40,
+                        isCrossRepository: false,
+                        author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                        headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+                        mergeQueueEntry: { position: 1, state: 'QUEUED' },
+                      },
+                    ],
+                  },
+                },
+              },
+            });
+          }
           return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
         }
         if (q.includes('issue(number: $num)')) {
@@ -664,10 +944,19 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         env,
       );
       assert.equal(resp.status, 200);
-      assert.deepEqual((await resp.json()).unblocked, [202]);
+      assert.deepEqual((await resp.json()).unblocked, [202, 205]);
       assert.equal(
         statusUpdates.some((s) => s.item === 'PVTI_202' && s.option === BRIDGE_CONFIG.statusOptions['In progress']),
         true,
+      );
+      // Live MQ guard: dependent #205 had a live queued PR -> intercepted to In review with zero worker dispatch!
+      assert.equal(
+        statusUpdates.some((s) => s.item === 'PVTI_205' && s.option === BRIDGE_CONFIG.statusOptions['In review']),
+        true,
+      );
+      assert.equal(
+        postedComments.some((c) => c.u.endsWith('/issues/205/comments')),
+        false,
       );
 
       // 2. Orphan PR opened on already-closed issue #204 -> closes PR #904 with marker comment
@@ -744,6 +1033,11 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       );
       assert.equal(ksKv.writes.length, 0);
       assert.equal(ksKv.deletes.length, 0);
+      assert.equal(
+        fetchedUrls.some((u) => u.includes('/collaborators/')),
+        false,
+        'L-111: zero /collaborators/ fetches allowed (verified fail-closed post-run)',
+      );
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();

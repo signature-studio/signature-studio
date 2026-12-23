@@ -418,8 +418,56 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
       assert.deepEqual(singlePrGets, [43]);
       assert.equal(postedComments.at(-1).body.includes('"target":"review-recheck"'), true);
 
+      // Second releaseDeferredDependabotAfterAgent inside 120s cooldown posts 0 comments!
+      commentsFor43.push({
+        user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+        body: postedComments.at(-1).body,
+        created_at: new Date(T0 + 180_000).toISOString(),
+      });
+      const beforeCooldownCount = postedComments.length;
+      const relDepCool = await releaseDeferredDependabotAfterAgent('tok', {}, T0 + 200_000);
+      assert.deepEqual(relDepCool, []);
+      assert.equal(postedComments.length, beforeCooldownCount);
+
       const relAgents = await releaseDeferredAgentPrsAfterDependabot('tok', {}, T0 + 180_000);
       assert.deepEqual(relAgents, [500]);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+
+    // Transient 502 on dependabot-ci dispatch comment rejects; next run dispatches once (total 2 comment POSTs)
+    let commentPosts = 0;
+    const savedComments = [];
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && u.endsWith('/pulls/44')) return Response.json(validPr({ number: 44, changed_files: 1 }));
+      if (method === 'GET' && u.includes('/pulls/44/files')) {
+        return Response.json([{ filename: 'app/package.json', status: 'modified' }]);
+      }
+      if (method === 'GET' && u.includes('/issues/44/comments')) return Response.json(savedComments);
+      if (method === 'GET' && u.includes('/check-runs')) return Response.json({ total_count: 0, check_runs: [] });
+      if (method === 'POST' && u.endsWith('/issues/44/comments')) {
+        commentPosts++;
+        if (commentPosts === 1) return new Response('bad gateway', { status: 502 });
+        savedComments.push({
+          user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+          body: JSON.parse(String(init.body)).body,
+          created_at: new Date(T0 + 5_000).toISOString(),
+        });
+        return Response.json({ id: commentPosts });
+      }
+      return Response.json({});
+    };
+    try {
+      await assert.rejects(() => processDependabotWebhook('tok', {}, 'run', 44, SHA1, T0), /502/);
+      const retried = await processDependabotWebhook('tok', {}, 'run', 44, SHA1, T0 + 5_000);
+      assert.equal(retried.dispatch, 'ci');
+      assert.equal(commentPosts, 2);
+      const dupAfterSuccess = await processDependabotWebhook('tok', {}, 'run', 44, SHA1, T0 + 10_000);
+      assert.equal(dupAfterSuccess.dispatch, null);
+      assert.equal(dupAfterSuccess.reason, 'already-dispatched');
+      assert.equal(commentPosts, 2);
     } finally {
       globalThis.fetch = prevFetch;
     }

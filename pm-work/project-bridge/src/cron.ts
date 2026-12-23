@@ -8,6 +8,7 @@ import {
   mintInstallationToken,
   SubrequestBudgetError,
   type BoardSnapshot,
+  type FetchLiveIssueOptions,
   type SubrequestBudget,
 } from "./github.ts";
 import { reconcileIssue } from "./policy.ts";
@@ -50,6 +51,7 @@ export interface CronResult {
     clientErrorRedrives?: number[];
   };
   dependabotSweep?: { dispatched: number[]; disarmed: number[] };
+  truncated?: { openIssues: boolean; openPrs: boolean; closedIssues: boolean };
   subrequestsUsed: number;
   budgetExhausted?: boolean;
 }
@@ -70,24 +72,12 @@ export const reconcileLiveIssue = async (
   token: string,
   env: Pick<Env, "DISPATCH_MODE">,
   issueNumber: number,
-  options: {
+  options: FetchLiveIssueOptions & {
     trigger: ReconcileTrigger;
     killSwitch: boolean;
     nowMs?: number;
     senderTrusted?: boolean;
     dequeueReason?: string | null;
-    inspectRestChecks?: boolean;
-    incomingComment?: Parameters<typeof fetchLiveIssueSnapshot>[2] extends infer O
-      ? O extends { incomingComment?: infer C }
-        ? C
-        : never
-      : never;
-    incomingReview?: Parameters<typeof fetchLiveIssueSnapshot>[2] extends infer O
-      ? O extends { incomingReview?: infer R }
-        ? R
-        : never
-      : never;
-    budget?: SubrequestBudget;
   },
 ): Promise<{
   snapshot: LiveIssueSnapshot | null;
@@ -467,6 +457,8 @@ export const handleScheduled = async (
     }
   }
 
+  const hasTruncation =
+    board.openIssuesTruncated || board.openPrsTruncated || board.closedIssuesTruncated;
   return {
     scheduled: true,
     cron,
@@ -483,6 +475,15 @@ export const handleScheduled = async (
     },
     ...(dependabotDispatched.length > 0 || dependabotDisarmed.length > 0
       ? { dependabotSweep: { dispatched: dependabotDispatched, disarmed: dependabotDisarmed } }
+      : {}),
+    ...(hasTruncation
+      ? {
+          truncated: {
+            openIssues: board.openIssuesTruncated,
+            openPrs: board.openPrsTruncated,
+            closedIssues: board.closedIssuesTruncated,
+          },
+        }
       : {}),
     subrequestsUsed: budget.used,
     ...(budgetExhausted ? { budgetExhausted: true } : {}),

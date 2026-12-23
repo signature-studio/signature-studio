@@ -77,11 +77,16 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
       'eyJhbGci',
       'alice@example.com',
       '@pycabbage',
+      'cdn.example.invalid',
+      'C:\\Users\\alice',
+      '/home/alice',
+      'MyBeat.flp',
+      'secret.wav',
       '192.168.1.42',
       '<!--',
       '```',
     ]) {
-      assert.equal(res.payload.message.includes(forbidden), false);
+      assert.equal(res.payload.message.includes(forbidden), false, `expected ${forbidden} to be redacted`);
     }
     assert.equal(res.payload.pagePath, null);
 
@@ -90,6 +95,12 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
       basePayload({
         message: 'unreachable executed at 0x9999ffff',
         stack: ['at run (https://other.example.org/assets/main-Zz99Yy88.js:999:12)'],
+        engineStop: {
+          lastEngine: 'ss_load',
+          stopLine: 'stop at 0xcafebabe',
+          abortKind: 'trap',
+          memoryBytes: 8_388_608,
+        },
       }),
     ).payload;
     const fp1 = await computeClientErrorFingerprint(p1);
@@ -202,7 +213,11 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
         assert.equal(r3.action, 'updated-stats');
         assert.equal(issues.get(700).body.includes('| Occurrences | 2 |'), true);
 
-        // 4. Close issue as not_planned -> suppressed immediately; after 14d on new build -> refiled-regression
+        // 4. Close issue as not_planned:
+        //    - same-build suppressed-not-planned;
+        //    - new-build hits 1 & 2 inside 14d stay suppressed-not-planned while persisting incremented count + New-build hits;
+        //    - new-build hit 3 (NEW_BUILD_REFILE_HITS=3) refiles immediately inside 14d window!
+        //    - after 14d expiry on another new build -> refiles immediately on hit 1!
         issues.get(700).state = 'closed';
         issues.get(700).state_reason = 'not_planned';
         issues.get(700).closed_at = new Date(T0).toISOString();
@@ -211,18 +226,45 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
           user: { login: BOT_LOGINS.worker, type: 'Bot' },
           body: '<!-- harness-v3:client-error:verdict=not_planned --> closing',
         });
-        const sup = await handleClientErrorReport(basePayload(), env, { nowMs: T0 + 60_000 });
-        assert.equal(sup.ok, true);
-        assert.equal(sup.action, 'suppressed-not-planned');
+        const supSame = await handleClientErrorReport(basePayload(), env, { nowMs: T0 + 60_000 });
+        assert.equal(supSame.ok, true);
+        assert.equal(supSame.action, 'suppressed-not-planned');
 
-        const refiled = await handleClientErrorReport(
+        const newBuild1Payload = basePayload({ bundle: { version: '2026.12.20-1', sha: '2222222' } });
+        const nbHit1 = await handleClientErrorReport(newBuild1Payload, env, { nowMs: T0 + 2 * 60_000 });
+        assert.equal(nbHit1.ok, true);
+        assert.equal(nbHit1.action, 'suppressed-not-planned');
+        assert.equal(nbHit1.count, 3);
+        assert.equal(issues.get(700).body.includes('| New-build hits | `2026.12.20-1=1` |'), true);
+
+        const nbHit2 = await handleClientErrorReport(newBuild1Payload, env, { nowMs: T0 + 3 * 60_000 });
+        assert.equal(nbHit2.ok, true);
+        assert.equal(nbHit2.action, 'suppressed-not-planned');
+        assert.equal(nbHit2.count, 4);
+        assert.equal(issues.get(700).body.includes('| New-build hits | `2026.12.20-1=2` |'), true);
+
+        const nbHit3 = await handleClientErrorReport(newBuild1Payload, env, { nowMs: T0 + 4 * 60_000 });
+        assert.equal(nbHit3.ok, true);
+        assert.equal(nbHit3.action, 'refiled-regression');
+        assert.equal(nbHit3.priorIssue, 700);
+
+        // Close the refiled #701 as not_planned too, then test 15-day expiry refile on hit 1
+        issues.get(nbHit3.issueNumber).state = 'closed';
+        issues.get(nbHit3.issueNumber).state_reason = 'not_planned';
+        issues.get(nbHit3.issueNumber).closed_at = new Date(T0).toISOString();
+        comments.get(nbHit3.issueNumber).push({
+          id: 100,
+          user: { login: BOT_LOGINS.worker, type: 'Bot' },
+          body: '<!-- harness-v3:client-error:verdict=not_planned --> closing',
+        });
+        const refiledExpired = await handleClientErrorReport(
           basePayload({ bundle: { version: '2026.12.31-1', sha: '1111111' } }),
           env,
           { nowMs: T0 + 15 * 24 * 60 * 60_000 },
         );
-        assert.equal(refiled.ok, true);
-        assert.equal(refiled.action, 'refiled-regression');
-        assert.equal(refiled.priorIssue, 700);
+        assert.equal(refiledExpired.ok, true);
+        assert.equal(refiledExpired.action, 'refiled-regression');
+        assert.equal(refiledExpired.priorIssue, nbHit3.issueNumber);
 
         // 5. Stateless burst cap (>=10 recent issues in 10m window -> rate-limited)
         burstTotalCount = 10;
@@ -590,6 +632,73 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
         assert.equal(m2.ok, true);
         assert.equal(m2.action, 'merged-target-throttled');
         assert.equal(m2.targetIssue, 850);
+      },
+    );
+
+    // (d) Transient 502 on PM dispatch comment POST returns ok:false + retryable:true; next hit redrives PM dispatch!
+    let pmPostAttempts = 0;
+    const retryIssues = new Map();
+    const retryComments = new Map();
+    await withMockFetch(
+      async (url, init) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (u.includes('/access_tokens')) {
+          return Response.json({ token: 'ghs_502', expires_at: new Date(T0 + 3600_000).toISOString() });
+        }
+        if (u.includes('/search/issues')) {
+          if (u.includes('created%3A%3E%3D')) return Response.json({ total_count: 0, items: [] });
+          return Response.json({ total_count: retryIssues.size, items: [...retryIssues.values()] });
+        }
+        if (method === 'POST' && u.endsWith('/issues')) {
+          const parsed = JSON.parse(String(init.body));
+          retryIssues.set(780, {
+            number: 780,
+            state: 'open',
+            body: parsed.body,
+            created_at: new Date(T0).toISOString(),
+            user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+          });
+          retryComments.set(780, []);
+          return Response.json({ number: 780 });
+        }
+        if (method === 'GET' && u.includes('/issues/780/comments')) {
+          return Response.json(retryComments.get(780) ?? []);
+        }
+        if (method === 'POST' && u.endsWith('/issues/780/comments')) {
+          pmPostAttempts++;
+          if (pmPostAttempts === 1) {
+            return new Response('bad gateway', { status: 502 });
+          }
+          const body = JSON.parse(String(init.body)).body;
+          retryComments.get(780).push({
+            id: pmPostAttempts,
+            user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+            body,
+            created_at: new Date(T0 + 10_000).toISOString(),
+          });
+          return Response.json({ id: pmPostAttempts });
+        }
+        return Response.json({});
+      },
+      async () => {
+        const failRes = await handleClientErrorReport(basePayload({ message: 'pm-502-retry-case' }), env, {
+          nowMs: T0,
+        });
+        assert.equal(failRes.ok, false);
+        assert.equal(failRes.action, 'error');
+        assert.equal(failRes.retryable, true);
+        assert.equal(pmPostAttempts, 1);
+
+        // Next report finds open #780 with 0 PM dispatch comments and redrives PM dispatch cleanly!
+        const okRes = await handleClientErrorReport(basePayload({ message: 'pm-502-retry-case' }), env, {
+          nowMs: T0 + 10_000,
+        });
+        assert.equal(okRes.ok, true);
+        assert.equal(okRes.action, 'deduped-github');
+        assert.equal(okRes.issueNumber, 780);
+        assert.equal(pmPostAttempts, 2);
+        assert.equal((retryComments.get(780) ?? []).length, 1);
       },
     );
   });

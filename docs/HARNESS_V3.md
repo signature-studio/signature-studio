@@ -72,12 +72,12 @@ Validation (any violation → reject, no dispatch):
 
 `scheduled()` (`*/2 * * * *`) enforces `MAX_SCHEDULED_SUBREQUESTS = 40` (counting all GraphQL/REST calls and retries, with reserve) and runs strictly while `agent_kill_switch == "off"`:
 1. Fetches live board snapshot (open issues + open PRs + recently closed issues) in ~5 GraphQL subrequests, tracking pagination truncation fail-closed.
-2. Reconciles recently closed issues whose Project #3 Status ≠ `Done` (syncs `Done` + dispatches `pm` `replenish` for `completed` trusted Tasks) and closes orphan `agent/issue-*` PRs (`L-126`, skipped fail-closed when open issues are truncated).
-3. Reconciles open trusted `Task` issues & open agent PRs via pure `policy.ts` (refetching full issue/PR comment ledgers whenever truncated, prioritizing auto-merge/review dispatches, unblocked launches, PR fixes, strict `> 180m` stale recoveries, and Project #3 status drift fixes such as fake `Ready` blocked cards → `Backlog`). Never restarts `needs-owner` tasks.
-4. Sweeps open same-repo `dependabot/*` → `main` non-draft PRs with `auto_merge == null` (max 3 real dispatches/tick; terminal/disarmed PRs do not consume the dispatch cap) via stateless `dependabot.ts`.
-5. Replays pending `client-error-drain` comments missed while kill-switch was enabled or during transient webhook failures (`L-129`; stateless `client-error.ts` uses live GitHub Search dedup, 30m stats PATCH throttle, 10m Search burst cap, 14d `not_planned` suppression, and comment-timestamp redrive cooldowns).
+2. Reconciles closed Project #3 issues whose Status ≠ `Done` via `ProjectV2.items(query: "is:closed -status:Done")` (no recency window; emits `pm` `replenish` before `Done` so transient failures replay cleanly) and closes orphan `agent/issue-*` PRs (`L-126`, live-checked & skipped fail-closed when open issues are truncated).
+3. Reconciles open trusted `Task` issues & open agent PRs via pure `policy.ts` (refetching full issue/PR comment ledgers whenever truncated or `openPrUnknown`, preserving per-issue `cr_pingpong` across closed same-issue PRs + `review-sendback:<sha>` markers, prioritizing auto-merge/review dispatches, unblocked launches, PR fixes, strict `> 180m` stale recoveries, and Project #3 status drift fixes such as fake `Ready` blocked cards → `Backlog`). Never restarts `needs-owner` tasks.
+4. Sweeps open same-repo `dependabot/*` → `main` non-draft PRs with `auto_merge == null` (max 3 real dispatches/tick; in-memory fast-paths cost 0 inspect slots) via stateless `dependabot.ts`.
+5. Replays pending `client-error-drain` comments missed while kill-switch was enabled or during transient webhook failures (`L-129`, `ADR-017`: live GitHub Search dedup, `NEW_BUILD_REFILE_HITS = 3` persisted in issue stats, lower-bound `Occurrences` across 30m/60m throttles, best-effort 10m Search burst cap, 14d `not_planned` suppression, comment-timestamp redrive cooldowns).
 
-Retiring the legacy shadow-state modules (`src/issue-do.ts`, `src/state-machine.ts`, `spec/bridge/issue-do.test.mjs`) uses exact 3-file exclusions in `guard/flags.sh` alongside the existing `wrangler.jsonc` exclusion (`spec/ci/guard.test.mjs`).
+Retiring the legacy shadow-state modules (`src/issue-do.ts`, `src/state-machine.ts`, `spec/bridge/issue-do.test.mjs`) uses exact 3-file exclusions in `guard/flags.sh` alongside `wrangler.jsonc` (`spec/ci/guard.test.mjs`, `ADR-017`).
 
 ## 7. Bridge deploy and rollback (`cf` CLI only)
 

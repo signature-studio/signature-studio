@@ -377,6 +377,11 @@ export const parseIssueTimeline = (
   }
 
   const crShaSet = new Set<string>();
+  // Include Bridge review-sendback dispatch markers (persists per-issue cr_pingpong across PR replacement & cron ticks).
+  for (const reasonKey of workerDispatchesByReason.keys()) {
+    const m = /^review-sendback(?:-slow)?:([0-9a-f]{12,40})$/i.exec(reasonKey);
+    if (m?.[1]) crShaSet.add(m[1].toLowerCase());
+  }
   for (const rev of reviews) {
     if (rev.authorLogin !== BOT_LOGINS.review) continue;
     if (rev.state.toUpperCase() !== "CHANGES_REQUESTED") continue;
@@ -658,7 +663,10 @@ export const reconcileIssue = (
 ): ReconcileResult => {
   const { trigger, killSwitch, nowMs } = options;
   const pr = snap.openPr;
-  const timeline = parseIssueTimeline(snap.comments, pr?.reviews ?? [], nowMs);
+  const allReviews = snap.historicalPrReviews?.length
+    ? [...snap.historicalPrReviews, ...(pr?.reviews ?? [])]
+    : (pr?.reviews ?? []);
+  const timeline = parseIssueTimeline(snap.comments, allReviews, nowMs);
 
   // 1. Closed issue -> Done (+ L-126 orphan PR cleanup + replenish on completed Task).
   if (snap.state === "CLOSED") {
@@ -894,7 +902,14 @@ export const reconcileIssue = (
         timeline.changesRequestedShas.length >= FSM_THRESHOLDS.maxChangesRequestedShas
       ) {
         if (!timeline.slowUsed) {
-          return launchOrReady(snap, timeline, "slow", "review-sendback-slow", false, nowMs);
+          return launchOrReady(
+            snap,
+            timeline,
+            "slow",
+            `review-sendback-slow:${pr.headSha.toLowerCase()}`,
+            false,
+            nowMs,
+          );
         }
         return makeHaltResult(
           snap,
@@ -937,7 +952,7 @@ export const reconcileIssue = (
       const fixReason = isOperatorSendback
         ? "operator-sendback"
         : isChangesRequested
-          ? "review-sendback"
+          ? `review-sendback:${pr.headSha.toLowerCase()}`
           : isConflicting || isDequeuedNeedsFix
             ? "merge-conflict"
             : codeqlBlocked
@@ -956,21 +971,23 @@ export const reconcileIssue = (
           reason: isManualDequeue ? "manual-dequeue" : "ready-for-merge-kill-switch",
         };
       }
+      // Clean MQ dequeue re-check is capped strictly at maxMqRecheckPerSha=1 per SHA and must NOT
+      // be swallowed by an earlier review.approved auto-merge cooldown.
+      if (eligibleCleanDequeueRecheck) {
+        effects.push({
+          kind: "dispatch-review",
+          prNumber: pr.prNumber,
+          headSha: pr.headSha,
+          mode: "auto-merge",
+          reason: "dequeued-recheck",
+          idempotencyKey: `review:recheck:deq:${pr.prNumber}:${pr.headSha}:${prTimeline.dequeuedRecheckCount + 1}`,
+        });
+        return { desiredStatus: "In review", effects, reason: "dispatch-auto-merge-dequeued" };
+      }
       const inCooldown =
         prTimeline.lastAutoMergeAt !== null &&
         nowMs - prTimeline.lastAutoMergeAt < FSM_THRESHOLDS.autoMergeRecheckCooldownMs;
       if (!inCooldown) {
-        if (eligibleCleanDequeueRecheck) {
-          effects.push({
-            kind: "dispatch-review",
-            prNumber: pr.prNumber,
-            headSha: pr.headSha,
-            mode: "auto-merge",
-            reason: "dequeued-recheck",
-            idempotencyKey: `review:recheck:deq:${pr.prNumber}:${pr.headSha}:${prTimeline.dequeuedRecheckCount + 1}`,
-          });
-          return { desiredStatus: "In review", effects, reason: "dispatch-auto-merge-dequeued" };
-        }
         if (prTimeline.autoMergeDispatches.length === 0) {
           effects.push({
             kind: "dispatch-review",
@@ -1094,6 +1111,16 @@ export const reconcileIssue = (
       desiredStatus: "In progress",
       effects: statusFxIfNeeded(snap, "In progress"),
       reason: "active-run-in-flight",
+    };
+  }
+
+  // Reject/no-op worker.pr_opened when no live open agent PR exists (prevents bogus transitions from
+  // Ready or double-launch when PR creation visibility lags the report comment).
+  if (trigger === "worker.pr_opened") {
+    return {
+      desiredStatus: snap.projectStatus,
+      effects: [],
+      reason: "pr-opened-without-live-pr",
     };
   }
 

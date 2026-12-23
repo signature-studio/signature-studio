@@ -378,8 +378,9 @@ export const fetchOpenBlockedBy = async (
 
 /**
  * Checks live OPEN/CLOSED state of body-only blocker issue numbers in a single GraphQL batch.
- * Tolerates per-alias NOT_FOUND errors (e.g. deleted/transferred issues or non-issue PR numbers)
- * while still throwing on non-NOT_FOUND GraphQL failures.
+ * Tolerates ONLY per-alias NOT_FOUND errors whose path is strictly ["repository", "i<idx>"]
+ * (deleted/transferred issues or non-issue PR numbers); throws fail-closed on missing repository
+ * or any other GraphQL error.
  */
 const fetchOpenIssueNumbersBatch = async (
   token: string,
@@ -390,8 +391,10 @@ const fetchOpenIssueNumbersBatch = async (
   if (unique.length === 0) return [];
   const fields = unique.map((n, idx) => `i${idx}: issue(number: ${n}) { number state }`).join(" ");
   const resp = await ghRest<{
-    data?: { repository?: Record<string, { number?: number; state?: string | null } | null> };
-    errors?: Array<{ type?: string; message?: string }>;
+    data?: {
+      repository?: Record<string, { number?: number; state?: string | null } | null> | null;
+    };
+    errors?: Array<{ type?: string; path?: unknown[]; message?: string }>;
   }>(
     token,
     "POST",
@@ -403,17 +406,24 @@ const fetchOpenIssueNumbersBatch = async (
     true,
     budget,
   );
-  const fatalErrors = (resp.errors ?? []).filter(
-    (e) =>
-      e.type?.toUpperCase() !== "NOT_FOUND" &&
-      !/could not resolve to an issue/i.test(e.message ?? ""),
-  );
+  const isPerAliasNotFound = (e: { type?: string; path?: unknown[] }): boolean =>
+    e.type?.toUpperCase() === "NOT_FOUND" &&
+    Array.isArray(e.path) &&
+    e.path.length === 2 &&
+    e.path[0] === "repository" &&
+    typeof e.path[1] === "string" &&
+    /^i\d+$/.test(e.path[1]);
+  const fatalErrors = (resp.errors ?? []).filter((e) => !isPerAliasNotFound(e));
   if (fatalErrors.length > 0) {
     throw new Error(`GitHub GraphQL error: ${fatalErrors.map((e) => e.message ?? "").join("; ")}`);
   }
+  const repoObj = resp.data?.repository;
+  if (!repoObj || typeof repoObj !== "object") {
+    throw new Error("GitHub GraphQL error: repository missing in body-blocker lookup");
+  }
   const open: number[] = [];
   for (let i = 0; i < unique.length; i++) {
-    const node = resp.data?.repository?.[`i${i}`];
+    const node = repoObj[`i${i}`];
     if (node && typeof node.number === "number" && node.state?.toUpperCase() !== "CLOSED") {
       open.push(node.number);
     }
@@ -790,25 +800,29 @@ const extractNeedsOwner = (node: GqlIssueNode): boolean => {
   return labels.some((l) => l?.name?.toLowerCase() === BRIDGE_CONFIG.needsOwnerLabel.toLowerCase());
 };
 
+export interface FetchLiveIssueOptions {
+  budget?: SubrequestBudget;
+  inspectRestChecks?: boolean;
+  incomingComment?: LiveComment | null;
+  incomingReview?: LiveReview | null;
+}
+
 /**
- * Fetches complete live GitHub truth for a single Issue + its open `agent/issue-N` PR.
+ * Fetches complete live GitHub truth for a single Issue + its open `agent/issue-N` PR
+ * (plus historical `oc-pm` reviews on closed same-issue agent PRs for per-issue `cr_pingpong`).
  * Used by webhooks so every decision is computed directly from GitHub with zero DO/KV state.
  */
 export const fetchLiveIssueSnapshot = async (
   token: string,
   issueNumber: number,
-  options?: {
-    budget?: SubrequestBudget;
-    inspectRestChecks?: boolean;
-    incomingComment?: LiveComment | null;
-    incomingReview?: LiveReview | null;
-  },
+  options?: FetchLiveIssueOptions,
 ): Promise<LiveIssueSnapshot | null> => {
   const budget = options?.budget;
   const data = await ghGraphql<{
     repository?: {
       issue?: GqlIssueNode | null;
       pullRequests?: { nodes?: Array<GqlPrNode | null> } | null;
+      closedPrs?: { nodes?: Array<GqlPrNode | null> } | null;
     } | null;
   }>(
     token,
@@ -882,6 +896,18 @@ export const fetchLiveIssueSnapshot = async (
                   }
                 }
               }
+            }
+          }
+        }
+        closedPrs: pullRequests(last: 10, states: [CLOSED], headRefName: $headRefName) {
+          nodes {
+            headRefName
+            baseRefName
+            isCrossRepository
+            headRepository { nameWithOwner }
+            author { __typename login }
+            reviews(last: 20) {
+              nodes { author { __typename login } state commit { oid } submittedAt }
             }
           }
         }
@@ -1015,6 +1041,20 @@ export const fetchLiveIssueSnapshot = async (
     }
   }
 
+  const historicalPrReviews: LiveReview[] = [];
+  for (const closedNode of data.repository?.closedPrs?.nodes ?? []) {
+    if (!closedNode || !isVerifiedSameRepoAgentPr(closedNode, issueNumber)) continue;
+    for (const r of closedNode.reviews?.nodes ?? []) {
+      if (!r || typeof r.state !== "string") continue;
+      historicalPrReviews.push({
+        authorLogin: normalizeGraphqlActorLogin(r.author),
+        state: r.state,
+        commitOid: r.commit?.oid?.toLowerCase() ?? null,
+        submittedAtMs: parseIsoMs(r.submittedAt),
+      });
+    }
+  }
+
   const { projectItemId, projectStatus } = extractProjectInfo(issue);
   const authorLogin = normalizeGraphqlActorLogin(issue.author);
   return {
@@ -1034,6 +1074,7 @@ export const fetchLiveIssueSnapshot = async (
       authorLogin === BOT_LOGINS.bridge &&
       typeof issue.body === "string" &&
       issue.body.includes(BRIDGE_CONFIG.clientErrorTriageMarker),
+    ...(historicalPrReviews.length > 0 ? { historicalPrReviews } : {}),
     openPr,
   };
 };
@@ -1056,6 +1097,7 @@ export interface BoardSnapshot {
   openIssues: LiveIssueSnapshot[];
   openIssuesTruncated: boolean;
   openPrsTruncated: boolean;
+  closedIssuesTruncated: boolean;
   orphanAgentPrs: Array<{ issueNumber: number; pr: LivePrSnapshot }>;
   closedNeedsDone: Array<{
     issueNumber: number;
@@ -1219,24 +1261,44 @@ export const fetchBoardSnapshot = async (
     prCursor = conn.pageInfo.endCursor;
   }
 
+  // Query Project #3 directly for ALL closed issues whose Status != Done (zero recency window!).
   const closedNeedsDone: BoardSnapshot["closedNeedsDone"] = [];
+  let closedIssuesTruncated = false;
   if (budget.used + 1 <= budget.limit) {
     const closedData = await ghGraphql<{
-      repository?: { issues?: { nodes?: Array<GqlIssueNode | null> } | null } | null;
+      node?: {
+        items?: {
+          pageInfo?: { hasNextPage?: boolean };
+          nodes?: Array<{
+            id?: string | null;
+            fieldValueByName?: { name?: string | null } | null;
+            content?: {
+              id?: string | null;
+              number?: number | null;
+              state?: string | null;
+              repository?: { nameWithOwner?: string | null } | null;
+            } | null;
+          } | null>;
+        } | null;
+      } | null;
     }>(
       token,
-      `query($owner: String!, $repo: String!) {
-        repository(owner: $owner, name: $repo) {
-          issues(states: [CLOSED], first: 30, orderBy: { field: UPDATED_AT, direction: DESC }) {
-            nodes {
-              id
-              number
-              projectItems(first: 5) {
-                nodes {
-                  id
-                  project { id }
-                  fieldValueByName(name: "Status") {
-                    ... on ProjectV2ItemFieldSingleSelectValue { name }
+      `query($projectId: ID!) {
+        node(id: $projectId) {
+          ... on ProjectV2 {
+            items(first: 30, query: "is:closed -status:Done") {
+              pageInfo { hasNextPage }
+              nodes {
+                id
+                fieldValueByName(name: "Status") {
+                  ... on ProjectV2ItemFieldSingleSelectValue { name }
+                }
+                content {
+                  ... on Issue {
+                    id
+                    number
+                    state
+                    repository { nameWithOwner }
                   }
                 }
               }
@@ -1244,16 +1306,34 @@ export const fetchBoardSnapshot = async (
           }
         }
       }`,
-      { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo },
+      { projectId: BRIDGE_CONFIG.projectId },
       budget,
     );
-    for (const n of closedData.repository?.issues?.nodes ?? []) {
-      if (!n || typeof n.number !== "number" || typeof n.id !== "string") continue;
-      const { projectItemId, projectStatus } = extractProjectInfo(n);
-      if (projectItemId && projectStatus !== "Done") {
-        closedNeedsDone.push({ issueNumber: n.number, nodeId: n.id, projectItemId });
+    const itemsConn = closedData.node?.items;
+    if (itemsConn?.pageInfo?.hasNextPage === true) {
+      closedIssuesTruncated = true;
+    }
+    for (const item of itemsConn?.nodes ?? []) {
+      const c = item?.content;
+      if (
+        !item ||
+        typeof item.id !== "string" ||
+        !c ||
+        typeof c.number !== "number" ||
+        typeof c.id !== "string"
+      ) {
+        continue;
+      }
+      if (c.state?.toUpperCase() !== "CLOSED") continue;
+      if (c.repository?.nameWithOwner && c.repository.nameWithOwner !== BRIDGE_CONFIG.repoFull) {
+        continue;
+      }
+      if (item.fieldValueByName?.name !== "Done") {
+        closedNeedsDone.push({ issueNumber: c.number, nodeId: c.id, projectItemId: item.id });
       }
     }
+  } else {
+    closedIssuesTruncated = true;
   }
 
   const openIssueNums = new Set<number>(
@@ -1372,6 +1452,7 @@ export const fetchBoardSnapshot = async (
     openIssues,
     openIssuesTruncated,
     openPrsTruncated,
+    closedIssuesTruncated,
     orphanAgentPrs,
     closedNeedsDone,
     dependabotPrs,

@@ -50,6 +50,7 @@ const MAX_NEW_PER_WINDOW = 10;
 const OPEN_STATS_SYNC_MS = 30 * 60_000;
 const MERGED_SYNC_MS = 60 * 60_000;
 const NOT_PLANNED_SUPPRESS_MS = 14 * 24 * 60 * 60_000;
+const NEW_BUILD_REFILE_HITS = 3;
 const MAX_SEEN_VERSIONS = 10;
 const MAX_RAW_BYTES = 24_576;
 const BOT_SLUG = BOT_LOGINS.bridge.replace(/\[bot\]$/, "");
@@ -361,10 +362,11 @@ export const updateClientErrorStatsBlock = (
     lastSeen: string;
     latestBuild: string | null;
     seenBuilds?: readonly string[];
+    newBuildHits?: { version: string; count: number } | null;
   },
 ): string => {
   const seen = appendSeenBuild(stats.seenBuilds ?? [], stats.latestBuild);
-  const block = [
+  const rows = [
     BRIDGE_CONFIG.clientErrorStatsStart,
     "| Field | Value |",
     "|---|---|",
@@ -374,8 +376,12 @@ export const updateClientErrorStatsBlock = (
     `| Last seen | \`${stats.lastSeen}\` |`,
     `| Latest build | \`${stats.latestBuild ?? "unknown"}\` |`,
     `| Seen builds | \`${seen.length ? seen.join(", ") : "unknown"}\` |`,
-    BRIDGE_CONFIG.clientErrorStatsEnd,
-  ].join("\n");
+  ];
+  if (stats.newBuildHits && stats.newBuildHits.version && stats.newBuildHits.count > 0) {
+    rows.push(`| New-build hits | \`${stats.newBuildHits.version}=${stats.newBuildHits.count}\` |`);
+  }
+  rows.push(BRIDGE_CONFIG.clientErrorStatsEnd);
+  const block = rows.join("\n");
   const s = body.indexOf(BRIDGE_CONFIG.clientErrorStatsStart);
   const e = body.indexOf(BRIDGE_CONFIG.clientErrorStatsEnd);
   if (s >= 0 && e > s)
@@ -405,6 +411,7 @@ export const parseStatsFromIssueBody = (
   lastSeen: string;
   lastBuildVersion: string | null;
   seenBuildVersions: string[];
+  newBuildHits: { version: string; count: number } | null;
 } => {
   const startIdx = body.indexOf(BRIDGE_CONFIG.clientErrorStatsStart);
   const endIdx = startIdx >= 0 ? body.indexOf(BRIDGE_CONFIG.clientErrorStatsEnd, startIdx) : -1;
@@ -415,6 +422,7 @@ export const parseStatsFromIssueBody = (
       lastSeen: fallbackIso,
       lastBuildVersion: null,
       seenBuildVersions: [],
+      newBuildHits: null,
     };
   }
   const region = body.slice(startIdx + BRIDGE_CONFIG.clientErrorStatsStart.length, endIdx);
@@ -423,6 +431,7 @@ export const parseStatsFromIssueBody = (
   const lastMatch = /\|\s*Last seen\s*\|\s*`([^`]+)`\s*\|/i.exec(region);
   const latestMatch = /\|\s*Latest build\s*\|\s*`([^`]+)`\s*\|/i.exec(region);
   const seenMatch = /\|\s*Seen builds\s*\|\s*`([^`]+)`\s*\|/i.exec(region);
+  const newBuildMatch = /\|\s*New-build hits\s*\|\s*`([^`=]+)=(\d+)`\s*\|/i.exec(region);
   const parsedCount = occMatch?.[1] ? Number.parseInt(occMatch[1], 10) : 1;
   const lastBuild = latestMatch?.[1] && latestMatch[1] !== "unknown" ? latestMatch[1].trim() : null;
   const seenList =
@@ -435,12 +444,18 @@ export const parseStatsFromIssueBody = (
       : lastBuild
         ? [lastBuild]
         : [];
+  const nbVersion = newBuildMatch?.[1]?.trim() || "";
+  const nbCount = newBuildMatch?.[2] ? Number.parseInt(newBuildMatch[2], 10) : 0;
   return {
     count: Number.isFinite(parsedCount) && parsedCount > 0 ? parsedCount : 1,
     firstSeen: firstMatch?.[1]?.trim() || fallbackIso,
     lastSeen: lastMatch?.[1]?.trim() || fallbackIso,
     lastBuildVersion: lastBuild,
     seenBuildVersions: seenList,
+    newBuildHits:
+      nbVersion && Number.isFinite(nbCount) && nbCount > 0
+        ? { version: nbVersion, count: nbCount }
+        : null,
   };
 };
 
@@ -935,8 +950,36 @@ export const handleClientErrorReport = async (
     if (verdict === "not_planned" || stateReason === "not_planned") {
       const closedAtMs = parseClosedAtMs(matchedClosed.closed_at, nowMs);
       const suppressionExpired = nowMs >= closedAtMs + NOT_PLANNED_SUPPRESS_MS;
-      if (isNewBuild && suppressionExpired) {
-        return await createIssue(matchedClosed.number);
+      if (isNewBuild && ver) {
+        const nextNewBuildHits =
+          stats.newBuildHits?.version === ver ? stats.newBuildHits.count + 1 : 1;
+        if (suppressionExpired || nextNewBuildHits >= NEW_BUILD_REFILE_HITS) {
+          return await createIssue(matchedClosed.number);
+        }
+        // Persist new-build hit counter & incremented count in the closed issue stats block (ZERO KV, ADR-017).
+        await ghRest(
+          token,
+          "PATCH",
+          `/repos/${BRIDGE_CONFIG.repoFull}/issues/${matchedClosed.number}`,
+          {
+            body: updateClientErrorStatsBlock(matchedClosed.body ?? "", {
+              fingerprint: fp,
+              count: nextCount,
+              firstSeen: stats.firstSeen,
+              lastSeen: nowIso,
+              latestBuild: stats.lastBuildVersion,
+              seenBuilds: stats.seenBuildVersions,
+              newBuildHits: { version: ver, count: nextNewBuildHits },
+            }),
+          },
+        );
+        return {
+          ok: true,
+          action: "suppressed-not-planned",
+          fingerprint: fp,
+          issueNumber: matchedClosed.number,
+          count: nextCount,
+        };
       }
       return {
         ok: true,

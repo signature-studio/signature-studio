@@ -371,7 +371,13 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         if (q.includes('i0: issue(number:')) {
           return Response.json({
             data: { repository: { i0: { number: 77, state: 'OPEN' }, i1: null } },
-            errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to an Issue with the number of 999999.' }],
+            errors: [
+              {
+                type: 'NOT_FOUND',
+                path: ['repository', 'i1'],
+                message: 'Could not resolve to an Issue with the number of 999999.',
+              },
+            ],
           });
         }
         return Response.json({
@@ -391,6 +397,27 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
                 comments: { totalCount: 0, nodes: [] },
               },
               pullRequests: { nodes: [] },
+              closedPrs: {
+                nodes: [
+                  {
+                    headRefName: 'agent/issue-50',
+                    baseRefName: 'main',
+                    isCrossRepository: false,
+                    headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+                    author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                    reviews: {
+                      nodes: [
+                        {
+                          author: { __typename: 'Bot', login: 'oc-pm-for-signature-studio' },
+                          state: 'CHANGES_REQUESTED',
+                          commit: { oid: SHA },
+                          submittedAt: '2026-12-20T00:00:00Z',
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
             },
           },
         });
@@ -398,7 +425,45 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
       async () => {
         const snap = await fetchLiveIssueSnapshot('tok', 50, { budget: { used: 0, limit: 20 } });
         assert.equal(snap.hasNeedsOwnerLabel, true, 'truncated labels must fail closed as hasNeedsOwnerLabel=true');
-        assert.deepEqual(snap.openBlockedBy, [77], 'NOT_FOUND body blocker must not throw; open blocker #77 kept');
+        assert.deepEqual(snap.openBlockedBy, [77], 'per-alias NOT_FOUND must not throw; open blocker #77 kept');
+        assert.equal(snap.historicalPrReviews?.length, 1);
+        assert.equal(snap.historicalPrReviews?.[0]?.commitOid, SHA);
+      },
+    );
+
+    // 1b. Repository-level NOT_FOUND (path: ["repository"], data.repository: null) MUST throw fail-closed!
+    await withMockFetch(
+      async (_url, init) => {
+        const q = JSON.parse(String(init.body)).query;
+        if (q.includes('i0: issue(number:')) {
+          return Response.json({
+            data: { repository: null },
+            errors: [{ type: 'NOT_FOUND', path: ['repository'], message: 'Could not resolve to a Repository.' }],
+          });
+        }
+        return Response.json({
+          data: {
+            repository: {
+              issue: {
+                id: 'I_51',
+                number: 51,
+                state: 'OPEN',
+                stateReason: null,
+                body: 'Blocked by #77',
+                author: { __typename: 'User', login: 'pycabbage' },
+                issueType: { name: 'Task' },
+                labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                projectItems: { nodes: [] },
+                comments: { totalCount: 0, nodes: [] },
+              },
+              pullRequests: { nodes: [] },
+            },
+          },
+        });
+      },
+      async () => {
+        await assert.rejects(() => fetchLiveIssueSnapshot('tok', 51), /GraphQL error/);
       },
     );
 
@@ -500,12 +565,37 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
             },
           });
         }
+        if (q.includes('is:closed -status:Done')) {
+          return Response.json({
+            data: {
+              node: {
+                items: {
+                  pageInfo: { hasNextPage: true },
+                  nodes: [
+                    {
+                      id: 'PVTI_77',
+                      fieldValueByName: { name: 'In review' },
+                      content: {
+                        id: 'I_77',
+                        number: 77,
+                        state: 'CLOSED',
+                        repository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          });
+        }
         return Response.json({ data: { repository: { issues: { nodes: [] } } } });
       },
       async () => {
         const snap = await fetchBoardSnapshot('tok', budget);
         assert.equal(snap.openIssuesTruncated, true);
         assert.equal(snap.openPrsTruncated, true);
+        assert.equal(snap.closedIssuesTruncated, true);
+        assert.deepEqual(snap.closedNeedsDone, [{ issueNumber: 77, nodeId: 'I_77', projectItemId: 'PVTI_77' }]);
         assert.deepEqual(snap.orphanAgentPrs, [], 'must never flag orphan PRs when openIssues is truncated');
         assert.deepEqual(snap.openIssues[0].openBlockedBy, [999], 'must keep unverified body blocker fail-closed');
         assert.equal(

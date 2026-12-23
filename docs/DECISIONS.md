@@ -181,3 +181,20 @@
      - `SS_OS_POOL_WORKERS`（`lift/runtime/ss_thread.c` 243 行）の 2 超への拡張および `ss_sys_nproc()`（`lift/runtime/ss_sys.c` 41・43〜49 行、参照元の `lift/runtime/ss_env.c` `NUMBER_OF_PROCESSORS`・`ss_sys_proc_mask()`・`lift/runtime/ss_sysinfo.c`・`lift/crates/ss-build/tests/c_runtime_fixes.rs` 5366〜5368 / 5410〜5413 行を含む）の拡張は、`#2517` 完了後の独立フォローアップ `F4b` として追跡する。`F4b` では、増設ワーカーごとの WebAssembly インスタンス増加に伴う `p1.rssMb`・`p1.engineMemoryBytes`・`p1.engineIdleMs`・P3 音切れ 0 の実測を伴う形で `osWorkerCount` 上限の見直し要否を判断し、`L-009`（作業は全て Actions で行いローカル subagent で実プロダクト作業をしない）と `HRN-01`・`TST-12` の境界を損なわない変更単位で着地させる。
      - 将来ラッチ後のゲスト側 `DwmFlush` 動的変更が必要になった場合は、`TSharedAnimTimer` が安全に再同期できる実証（`WM_DISPLAYCHANGE` 応答等）と `r24-dwm-anim-pacing.mjs` の改定を同一の承認済み変更として別途扱う。
 - **残余リスク**: `F4b` 完了までは Pro Audio プール用 OS ワーカーが 2 本（総常駐 OS ワーカー 4 本）に留まる。起動時の 900 ms 計測と初回の再計測の双方が完了する前にゲストが `DwmGetCompositionTimingInfo` を 60 Hz でラッチした稀なケースでは、描画提示は 120+ Hz で動作する一方、ゲスト内部アニメ周期は 60 Hz に留まる。
+
+## ADR-017: `L-140` 完全ステートレス `oc-bridge`（全 Durable Object・影 KV 撤去、読取専用 `KILL_SWITCH_KV` のみ）
+
+- **状態**: 採用・実装済み（`L-140` 依頼者指示に基づき ADR-001・ADR-002・ADR-006・ADR-008・ADR-011 の DO／影 KV／Outbox／`/internal/seed`／`/internal/report` 記述を置換）
+- **背景**: 依頼者指示 `L-140` により、SQLite Durable Object `BridgeStateDO` および `KILL_SWITCH_KV` 以外の全 Cloudflare バインディング（`BRIDGE_STATE_DO`・`BRIDGE_STATE_KV` 等）を全面禁止し、GitHub のライブ状態のみを唯一の真実源（Single Source of Truth）とする方針が確定した。
+- **決定（エージェント自律設計）**:
+  1. **バインディング境界と恒久ガード（`L-020`・`L-140`）**: `pm-work/project-bridge/cloudflare.config.ts` の `env` は読取専用 `KILL_SWITCH_KV` のみ（`exports` は `L-129` Service Binding RPC 用の `ClientErrorBridge` のみ、Durable Object 0 件）とし、`spec/bridge/bindings-guard.test.mjs` で機械強制する。廃止した `src/issue-do.ts`・`src/state-machine.ts`・`spec/bridge/issue-do.test.mjs` は `L-103`／`L-108` に従いシムを残さず削除し、`guard/flags.sh` に既存 `wrangler.jsonc` と同形式の正確な 3 ファイル除外を追加する（`spec/ci/guard.test.mjs` で保護維持を検証）。`/internal/seed`・`/internal/report`・`/internal/do/*` および `tools/harness/worker-handoff.mjs` の `sign-payload` HMAC 署名経路を廃止する。
+  2. **ライブ GitHub 真実源の整合化（Webhook + `*/2` Cron、最大 40 サブリクエスト）**:
+     - `fetchBoardSnapshot` はオープン Issue・オープン PR に加え、`ProjectV2.items(query: "is:closed -status:Done")` で recency window なしに未同期のクローズ済みカードを取得し、ページネーション打ち切り（`openIssuesTruncated`・`openPrsTruncated`・`closedIssuesTruncated`）を fail-closed で伝播する（`openIssuesTruncated` 時は孤立 PR 閉鎖を停止、`openPrUnknown` 時はランチ・ステータス変更を停止し `fetchLiveIssueSnapshot` で個別再確認）。
+     - クローズ済み完了 `Task` は `dispatch-pm(replenish)` を `set-project-status("Done")` より先に実行するため、replenish が一時失敗してもカードが `Done` にならず次 tick で自動再送される。
+     - `L-134` の Issue 単位 `cr_pingpong` 上限（10 異なる SHA）は、オープン PR のレビューに加えて `fetchLiveIssueSnapshot` のクローズ済み同一 Issue PR レビュー（`closedPrs`）および Issue 上の Bridge `review-sendback:<sha>` コメントを合算して PR 差し替えを跨いで維持する。
+     - `L-119` キルスイッチ ON 時の PR 自動マージ再確認保留は、DO の `defer-review-recheck` キュー＋`notBefore` を廃止し、`KILL_SWITCH_KV !== "off"` 中は一切のディスパッチ・KV 書き込みを行わず `In review` を維持し、解除後の `*/2` cron がライブ状態から直接再評価・ディスパッチする方式へ置き換える（120 秒クールダウンは PR コメントのタイムスタンプから算出）。
+  3. **`L-129` 完全ステートレス `client-error`（影 KV ゼロ）**:
+     - 重複統合は GitHub Issues 検索（`<!-- project-bridge:client-error fingerprint=... -->`）＋投稿後双方向レース調整（ADR-001）のみで行う。
+     - `not_planned` クローズ済み Issue に対する新ビルド再発は、`NEW_BUILD_REFILE_HITS = 3` を Issue 本文の stats ブロック内 `New-build hits` 行に永続化し、14 日以内でも新ビルド 3 回目で即時再起票する（14 日経過後は新ビルド 1 回目で再起票）。
+     - 30 分（オープン Issue）・60 分（統合先ターゲット）のスロットル窓内および同一ビルド抑止時は、GitHub REST API レート制限保護のため Issue 本文／コメントを PATCH しない（ゼロ KV のため `Occurrences` は stats PATCH ごとに増える下界値となる）。10 分 10 件のバースト上限は GitHub Search（結果整合性・約 30 req/min 制限下のベストエフォート）で実施し、`client-error-drain` の 60 秒クールダウン・上限 2 回も Issue コメントから直接評価する。
+- **残余リスク**: Webhook と `*/2` cron の間に DO 単位の排他ロックは存在しないため、極稀な同時発火で同一 `idempotency_key` のディスパッチコメントが重複し得る（`dispatch.yml` の `cancel-in-progress: false` 並列制御とライブ PR／コメント確認で実害を局所化）。GitHub Search API の二次レート制限（約 30 req/min）を超えるブラウザエラー突発時は `retryable: true` で一時拒否される。

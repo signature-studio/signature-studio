@@ -825,4 +825,285 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     assert.equal(prTl.dequeuedRecheckCount, 1);
     assert.equal(parseIssueTimeline([], [], T0).maxAttempt, 0);
   });
+
+  it('preserves full regression coverage: Backlog->unblocked (#1453), CR SHA dedup/stale/PR-replacement, MANUAL dequeue, pr.closed_unmerged/reopened, issue.typed guards, operator.sendback, worker.pr_opened guards, non-blocking Auto-Merge Gate, and L-119 cooldown', () => {
+    // (a) Backlog task whose last blocker closes -> In progress + dispatch-worker(reason='unblocked'),
+    // and with killSwitch=true -> Ready with 0 dispatches (Bug 1 #1453 / #2649 unblock path)
+    const unblockedRun = reconcileIssue(makeSnap({ projectStatus: 'Backlog', openBlockedBy: [] }), {
+      trigger: 'blocker.closed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(unblockedRun.desiredStatus, 'In progress');
+    assert.equal(
+      unblockedRun.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'unblocked'),
+      true,
+    );
+    const unblockedPaused = reconcileIssue(makeSnap({ projectStatus: 'Backlog', openBlockedBy: [] }), {
+      trigger: 'blocker.closed',
+      killSwitch: true,
+      nowMs: T0,
+    });
+    assert.equal(unblockedPaused.desiredStatus, 'Ready');
+    assert.deepEqual(
+      unblockedPaused.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
+      ['set-project-status:Ready'],
+    );
+
+    // (b) review.changes_requested SHA de-duplication (same SHA twice counts as 1) and stale-SHA ignore (CR on SHA1 when head is SHA2)
+    const dupCrTl = parseIssueTimeline(
+      [],
+      [
+        { authorLogin: BOT_LOGINS.review, state: 'CHANGES_REQUESTED', commitOid: SHA(1), submittedAtMs: T0 - 20_000 },
+        { authorLogin: BOT_LOGINS.review, state: 'CHANGES_REQUESTED', commitOid: SHA(1), submittedAtMs: T0 - 10_000 },
+      ],
+      T0,
+    );
+    assert.equal(dupCrTl.changesRequestedShas.length, 1);
+
+    const staleCrRes = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({
+          headSha: SHA(2),
+          checkRuns: [{ id: 1, name: BRIDGE_CONFIG.llmReviewCheckName, status: 'in_progress', conclusion: null }],
+          reviews: [
+            {
+              authorLogin: BOT_LOGINS.review,
+              state: 'CHANGES_REQUESTED',
+              commitOid: SHA(1),
+              submittedAtMs: T0 - 5_000,
+            },
+          ],
+        }),
+      }),
+      { trigger: 'review.changes_requested', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(staleCrRes.desiredStatus, 'In review');
+    assert.equal(
+      staleCrRes.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+
+    // Per-issue cr_pingpong persists across PR replacement (9 SHAs on closed PR #501 + 10th on new PR #502)
+    const closedPrReviews = Array.from({ length: 9 }, (_, idx) => ({
+      authorLogin: BOT_LOGINS.review,
+      state: 'CHANGES_REQUESTED',
+      commitOid: SHA(idx + 1),
+      submittedAtMs: T0 - (20 - idx) * 60_000,
+    }));
+    const replacedPrSlow = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        historicalPrReviews: closedPrReviews,
+        openPr: makePr({
+          prNumber: 502,
+          headSha: SHA(10),
+          reviews: [
+            {
+              authorLogin: BOT_LOGINS.review,
+              state: 'CHANGES_REQUESTED',
+              commitOid: SHA(10),
+              submittedAtMs: T0 - 5_000,
+            },
+          ],
+        }),
+      }),
+      { trigger: 'review.changes_requested', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      replacedPrSlow.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
+      true,
+    );
+    // And via Bridge review-sendback:<sha12> markers alone (cron path without closedPrs) after slowUsed -> cr_pingpong halt!
+    const markerComments = Array.from({ length: 9 }, (_, idx) => [
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: idx + 1,
+          model_tier: idx === 8 ? 'slow' : 'primary',
+          reason: `review-sendback:${SHA(idx + 1)}`,
+          idempotency_key: `worker:101:${idx + 1}`,
+        },
+        T0 - (20 - idx) * 60_000,
+      ),
+      reportComment(
+        { event: 'worker.pr_opened', issue: 101, attempt: idx + 1, pr: 501, idempotency_key: `worker:101:${idx + 1}` },
+        T0 - (20 - idx) * 60_000 + 5_000,
+      ),
+    ]).flat();
+    const replacedPrHalt = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        comments: markerComments,
+        openPr: makePr({
+          prNumber: 502,
+          headSha: SHA(10),
+          reviews: [
+            {
+              authorLogin: BOT_LOGINS.review,
+              state: 'CHANGES_REQUESTED',
+              commitOid: SHA(10),
+              submittedAtMs: T0 - 5_000,
+            },
+          ],
+        }),
+      }),
+      { trigger: 'review.changes_requested', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(replacedPrHalt.haltedReason, 'cr_pingpong');
+
+    // (c) pr.dequeued with reason MANUAL is ignored (stays In review, 0 dispatches)
+    const manualDeq = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({
+          reviews: [
+            { authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA(1), submittedAtMs: T0 - 30_000 },
+          ],
+          checkRuns: [
+            { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+          ],
+        }),
+      }),
+      { trigger: 'pr.dequeued', dequeueReason: 'MANUAL', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(manualDeq.reason, 'manual-dequeue');
+    assert.deepEqual(manualDeq.effects, []);
+
+    // (d) pr.closed_unmerged relaunch & issue.reopened relaunch
+    const closedUnmerged = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: null }), {
+      trigger: 'pr.closed_unmerged',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      closedUnmerged.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'pr-closed-unmerged'),
+      true,
+    );
+    const reopened = reconcileIssue(makeSnap({ projectStatus: 'Done', openPr: null }), {
+      trigger: 'issue.reopened',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      reopened.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'reopened'),
+      true,
+    );
+
+    // (e) issue.typed never relaunches Closed/Done or Halted (needs-owner)
+    const typedClosed = reconcileIssue(makeSnap({ state: 'CLOSED', projectStatus: 'Done' }), {
+      trigger: 'issue.typed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      typedClosed.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+    const typedHalted = reconcileIssue(makeSnap({ hasNeedsOwnerLabel: true, projectStatus: 'Backlog' }), {
+      trigger: 'issue.typed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      typedHalted.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+
+    // (f) operator.sendback eligibility: trusted sends open PR to In progress + worker; untrusted ignored
+    const sendbackOk = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: makePr() }), {
+      trigger: 'operator.sendback',
+      senderTrusted: true,
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(sendbackOk.desiredStatus, 'In progress');
+    assert.equal(
+      sendbackOk.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'operator-sendback'),
+      true,
+    );
+    const sendbackUntrusted = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({
+          checkRuns: [{ id: 1, name: BRIDGE_CONFIG.llmReviewCheckName, status: 'in_progress', conclusion: null }],
+        }),
+      }),
+      { trigger: 'operator.sendback', senderTrusted: false, killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      sendbackUntrusted.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+
+    // (g) worker.pr_opened rejected / no-op without live PR for Halted, Backlog, Ready, and Done
+    for (const snap of [
+      makeSnap({ hasNeedsOwnerLabel: true, projectStatus: 'Backlog' }),
+      makeSnap({ openBlockedBy: [99], projectStatus: 'Backlog' }),
+      makeSnap({ projectStatus: 'Ready' }),
+      makeSnap({ state: 'CLOSED', projectStatus: 'Done' }),
+    ]) {
+      const r = reconcileIssue(snap, { trigger: 'worker.pr_opened', killSwitch: false, nowMs: T0 });
+      assert.equal(
+        r.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'dispatch-review'),
+        false,
+      );
+      assert.notEqual(r.desiredStatus, 'In review');
+    }
+
+    // (h) Non-blocking 'Auto-Merge Gate (review)' failure is ignored (stays In review & still eligible for auto-merge!)
+    const autoMergeGateFail = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({
+          reviews: [
+            { authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA(1), submittedAtMs: T0 - 30_000 },
+          ],
+          checkRuns: [
+            { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+            { id: 2, name: 'Auto-Merge Gate (review)', status: 'completed', conclusion: 'failure' },
+          ],
+        }),
+      }),
+      { trigger: 'check_suite', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(autoMergeGateFail.desiredStatus, 'In review');
+    assert.equal(
+      autoMergeGateFail.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+    assert.equal(
+      autoMergeGateFail.effects.some((e) => e.kind === 'dispatch-review' && e.mode === 'auto-merge'),
+      true,
+    );
+
+    // (i) L-119 stateless deferral + 120s autoMergeRecheckCooldownMs enforcement on resumed cron ticks (ADR-017)
+    const recentlyDispatchedPr = makePr({
+      reviews: [{ authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA(1), submittedAtMs: T0 - 30_000 }],
+      checkRuns: [{ id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' }],
+      comments: [
+        dispatchComment(
+          {
+            target: 'review-recheck',
+            pr: 501,
+            head_sha: SHA(1),
+            mode: 'auto-merge',
+            idempotency_key: `review:recheck:501:${SHA(1)}`,
+          },
+          T0 - 30_000,
+        ),
+      ],
+    });
+    const inCool = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: recentlyDispatchedPr }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      inCool.effects.some((e) => e.kind === 'dispatch-review'),
+      false,
+    );
+  });
 });

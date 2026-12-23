@@ -156,6 +156,7 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
       const mkBoundaryBoard = (elapsedMs) => ({
         openIssuesTruncated: false,
         openPrsTruncated: false,
+        closedIssuesTruncated: false,
         closedNeedsDone: [],
         orphanAgentPrs: [],
         openIssues: [
