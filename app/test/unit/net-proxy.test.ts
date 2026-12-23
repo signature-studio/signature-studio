@@ -1557,3 +1557,107 @@ describe('same-origin /_wv2/ bot-detection helper paths', () => {
     }
   });
 });
+
+describe('same-origin /_wv2/ backoffice stub path', () => {
+  const stubUrl = (query: string) => `https://app.example/_wv2/sounds.cloud.image-line.com/api_proxy.php?${query}`;
+  const stubJson = '{"signedin":false}';
+
+  it('answers a fetch().json() call with the fixed JSON as application/json and never calls upstream', async () => {
+    const fetcher = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('upstream 404', { status: 404 }),
+    );
+    const res = await handleWv2Proxy(
+      new Request(stubUrl('call=check_login_web&callback=json&source=logincheckjs'), {
+        headers: { 'Sec-Fetch-Dest': 'empty' },
+      }),
+      fetcher,
+    );
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toBe('application/json; charset=utf-8');
+    expect(await res.text()).toBe(stubJson);
+    expect(res.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
+    expect(res.headers.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
+    expect(res.headers.get('Content-Security-Policy')).toContain("frame-ancestors 'self'");
+  });
+
+  it('answers a <script> JSONP load with a call to the callback as text/javascript and never calls upstream', async () => {
+    const fetcher = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('upstream 404', { status: 404 }),
+    );
+    const res = await handleWv2Proxy(
+      new Request(stubUrl('call=get_version_info&callback=jsonp_callback_1700000000000_42&source=wordpress'), {
+        headers: { 'Sec-Fetch-Dest': 'script' },
+      }),
+      fetcher,
+    );
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toBe('text/javascript; charset=utf-8');
+    const body = await res.text();
+    expect(body).toBe(`jsonp_callback_1700000000000_42(${stubJson});`);
+    expect(() => new Script(body)).not.toThrow();
+  });
+
+  it.each(['alert(1)//', '1abc', 'a-b', 'x.y', '</script><script>alert(1)', 'class', 'null', ''])(
+    'answers a <script> load whose callback %j is not a JavaScript identifier with an empty script',
+    async (callback) => {
+      const fetcher = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('ok'));
+      const res = await handleWv2Proxy(
+        new Request(stubUrl(`call=get_version_info&callback=${encodeURIComponent(callback)}`), {
+          headers: { 'Sec-Fetch-Dest': 'script' },
+        }),
+        fetcher,
+      );
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(res.status).toBe(200);
+      expect(res.headers.get('Content-Type')).toBe('text/javascript; charset=utf-8');
+      expect(await res.text()).toBe('');
+    },
+  );
+
+  it('answers a HEAD with the same status and Content-Type and no body, never calling upstream', async () => {
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('ok'));
+    const res = await handleWv2Proxy(
+      new Request(stubUrl('call=check_login_web&callback=json'), {
+        method: 'HEAD',
+        headers: { 'Sec-Fetch-Dest': 'empty' },
+      }),
+      fetcher,
+    );
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toBe('application/json; charset=utf-8');
+    expect(await res.text()).toBe('');
+  });
+
+  it('refuses a cross-site request to the stub with 403 before the 200 answer', async () => {
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('ok'));
+    const res = await handleWv2Proxy(
+      new Request(stubUrl('call=check_login_web&callback=json'), {
+        headers: { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Dest': 'empty' },
+      }),
+      fetcher,
+    );
+    expect(res.status).toBe(403);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('still passes other upstream paths that only resemble the stub to upstream', async () => {
+    for (const upstreamPath of ['/api_proxy.php.bak', '/api_proxy.phpx', '/x/api_proxy.php', '/api.php']) {
+      const fetcher = vi.fn(
+        async (_input: RequestInfo | URL, _init?: RequestInit) =>
+          new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } }),
+      );
+      const res = await handleWv2Proxy(
+        new Request(`https://app.example/_wv2/sounds.cloud.image-line.com${upstreamPath}?callback=json`),
+        fetcher,
+      );
+      expect(fetcher, upstreamPath).toHaveBeenCalledTimes(1);
+      expect(fetcher.mock.calls[0]![0], upstreamPath).toBe(
+        `https://sounds.cloud.image-line.com${upstreamPath}?callback=json`,
+      );
+      expect(res.status, upstreamPath).toBe(200);
+    }
+  });
+});

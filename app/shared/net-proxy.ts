@@ -1822,6 +1822,39 @@ async function readRewritableText(upstream: Response): Promise<string | null> {
 /** Bot-detection helper paths (upstream path) that a WebView2 page requests. The upstream answers them with 404, so they are closed with 204 and never sent upstream. */
 const WV2_CLOSED_UPSTREAM_PREFIXES: readonly string[] = ['/cdn-cgi/challenge-platform/', '/cdn-cgi/beacon/'];
 
+/** The WebView2 page's backoffice API path (upstream path, GET or HEAD). The page's login check reads it with fetch().json(), and its JSONP loader runs it as a <script>; the upstream answers 404 to both, so it is answered here and never sent upstream. */
+const WV2_BACKOFFICE_STUB_PATH = '/api_proxy.php';
+/** The fixed "not signed in" answer. The page's login check reads only `signedin` (and `owned` after a signed-in answer). */
+const WV2_BACKOFFICE_STUB_JSON = '{"signedin":false}';
+/** Names that match the identifier pattern but cannot name a function call. */
+const JS_RESERVED_WORDS: ReadonlySet<string> = new Set(
+  'await break case catch class const continue debugger default delete do else enum export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield'.split(
+    ' ',
+  ),
+);
+
+function isJsIdentifier(name: string): boolean {
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) && !JS_RESERVED_WORDS.has(name);
+}
+
+/**
+ * A <script> load (Sec-Fetch-Dest: script) gets the answer as a call to the callback named by the query, or an empty script when that name is not a JavaScript identifier.
+ * Any other request (fetch) gets the JSON, so fetch().json() reads it. The query never reaches the body except as a validated callback name.
+ */
+function wv2BackofficeStubResponse(request: Request, method: string, upstreamUrl: URL): Response {
+  const h = baseRelayHeaders();
+  const dest = (request.headers.get('Sec-Fetch-Dest') ?? '').trim().toLowerCase();
+  let body = WV2_BACKOFFICE_STUB_JSON;
+  if (dest === 'script') {
+    const callback = upstreamUrl.searchParams.get('callback') ?? '';
+    body = isJsIdentifier(callback) ? `${callback}(${WV2_BACKOFFICE_STUB_JSON});` : '';
+    h.set('Content-Type', 'text/javascript; charset=utf-8');
+  } else {
+    h.set('Content-Type', 'application/json; charset=utf-8');
+  }
+  return new Response(method === 'HEAD' ? null : body, { status: 200, headers: h });
+}
+
 /**
  * Handles same-origin WebView2 reverse proxy requests (`/_wv2/<host>/<path>?<query>`). A top-level document is refused, and so is a request from another site (WEB-09).
  * Every response carries WV2_FRAME_CSP, refusals included, because the content is read as a frame (ADR-012 Stage 1).
@@ -1852,6 +1885,9 @@ async function proxyWv2Request(request: Request, fetcher: FetchLike): Promise<Re
   if (!ALLOWED_METHODS.has(method)) return relayError(405, 'method not allowed');
   if (WV2_CLOSED_UPSTREAM_PREFIXES.some((prefix) => parsed.url.pathname.startsWith(prefix))) {
     return new Response(null, { status: 204, headers: baseRelayHeaders() });
+  }
+  if (parsed.url.pathname === WV2_BACKOFFICE_STUB_PATH && (method === 'GET' || method === 'HEAD')) {
+    return wv2BackofficeStubResponse(request, method, parsed.url);
   }
 
   // A same-origin proxy fetch reports the app's Origin, not the upstream document's. When the bridge supplies a proxied referrer, translate that source
