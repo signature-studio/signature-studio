@@ -1391,6 +1391,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         ti_landing: 0,
         ti_hook: 0,
         loop_slice: 0,
+        spin_slice: 0,
         hyb_cas: 0,
         hyb_xchg: 0,
         hyb_xadd: 0,
@@ -1873,6 +1874,22 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         module.import_func(
             "c",
             "ss_hyb_loop_slice",
+            FuncType {
+                params: vec![],
+                results: vec![],
+            },
+        )
+    } else {
+        0
+    };
+    let any_spin = closed.iter().any(|k| {
+        let c = funs[k].cfg.as_ref().unwrap();
+        (0..c.n).any(|h| c.is_header[h] && cfg::spin_loop(&funs[k].fun, c, h))
+    });
+    let spin_slice = if typed_cfg.is_some() && any_spin {
+        module.import_func(
+            "c",
+            "ss_hyb_spin_slice",
             FuncType {
                 params: vec![],
                 results: vec![],
@@ -2451,6 +2468,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         ti_landing,
         ti_hook,
         loop_slice,
+        spin_slice,
         hyb_cas,
         hyb_xchg,
         hyb_xadd,

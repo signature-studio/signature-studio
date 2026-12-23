@@ -464,6 +464,7 @@ fn run(argv: &[String]) -> Result<(), String> {
         "ss_hyb_dispatch",
         "ss_hyb_slice",
         "ss_hyb_loop_slice",
+        "ss_hyb_spin_slice",
         "ss_hyb_gs_ld8",
         "ss_hyb_mx",
         "ss_mxcsr_load",

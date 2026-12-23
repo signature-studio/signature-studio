@@ -113,6 +113,8 @@ pub struct Ctx<'a> {
     pub ti_landing: u32,
     pub ti_hook: u32,
     pub loop_slice: u32,
+    /// `c.ss_hyb_spin_slice` (#2999): the back edge of a loop whose natural loop holds a `pause` (a spin-wait) calls it instead of `loop_slice`; 0 = the module has none
+    pub spin_slice: u32,
     /// Atomic RMW C runtime wrappers (`c.ss_hyb_cas`, `c.ss_hyb_xchg`, `c.ss_hyb_xadd`, `c.ss_hyb_cmpxchg16b`); 0 when not in c_mode.
     pub hyb_cas: u32,
     pub hyb_xchg: u32,
@@ -519,7 +521,8 @@ impl<'a> L<'a> {
         }
     }
 
-    fn emit_loop_tick(&mut self) {
+    /// The back edge of a loop: the countdown of the scheduler point, and at its end the call of `slice` (`loop_slice`, or `spin_slice` for a spin-wait).
+    fn emit_loop_tick(&mut self, slice: u32) {
         if self.cx.loop_slice == 0 || self.cx.dry {
             return;
         }
@@ -534,7 +537,7 @@ impl<'a> L<'a> {
             self.c.if_();
             self.c.i32_const(4096);
             self.c.global_set(3);
-            self.c.call(self.cx.loop_slice);
+            self.c.call(slice);
             self.c.global_get(3);
             self.c.local_set(lc);
             self.c.end();
@@ -552,7 +555,7 @@ impl<'a> L<'a> {
         self.c.if_();
         self.c.i32_const(4096);
         self.c.global_set(3);
-        self.c.call(self.cx.loop_slice);
+        self.c.call(slice);
         self.c.end();
         self.release_tmps();
     }
@@ -8809,7 +8812,8 @@ impl<'a> L<'a> {
         if self.cfg.is_header[x] {
             self.c.loop_();
             self.frames.push(Frame::Loop(x));
-            self.emit_loop_tick();
+            let spin = self.cx.spin_slice != 0 && crate::cfg::spin_loop(self.f, self.cfg, x);
+            self.emit_loop_tick(if spin { self.cx.spin_slice } else { self.cx.loop_slice });
             let saved = self.fall;
             self.node_within(x, &ys)?;
             self.fall = saved;
@@ -9091,7 +9095,7 @@ fn lower_fn(
         l.stats.dispatch_functions += 1;
         l.c.loop_();
         l.frames.push(Frame::Loop(usize::MAX));
-        l.emit_loop_tick();
+        l.emit_loop_tick(cx.loop_slice);
         for k in (0..n).rev() {
             l.c.block();
             l.frames.push(Frame::Block(k));

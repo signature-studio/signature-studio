@@ -1,7 +1,7 @@
 //! Dominators, loops and the merge nodes that decide where a wasm `block` ends (the structuring of Ramsey, "Beyond Relooper", 2022).
 //! An irreducible function is reported and left to the caller (the production plan is a dispatch loop for those functions only).
 
-use crate::ir::{Block, Term};
+use crate::ir::{Block, Fun, Term};
 
 pub struct Cfg {
     pub n: usize,
@@ -33,6 +33,34 @@ impl Cfg {
             b = d;
         }
     }
+}
+
+/// Whether the natural loop of the header `h` holds a `pause` (a spin-wait, #1393 and #2999): the blocks that reach a back edge into `h` without passing `h`, and `h` itself.
+pub fn spin_loop(f: &Fun, cfg: &Cfg, h: usize) -> bool {
+    let mut in_loop = vec![false; cfg.n];
+    let mut stack = Vec::new();
+    in_loop[h] = true;
+    for &u in &cfg.preds[h] {
+        if cfg.num[u] != usize::MAX && cfg.num[u] >= cfg.num[h] && cfg.dominates(h, u) && !in_loop[u] {
+            in_loop[u] = true;
+            stack.push(u);
+        }
+    }
+    while let Some(x) = stack.pop() {
+        for &p in &cfg.preds[x] {
+            if cfg.num[p] != usize::MAX && !in_loop[p] {
+                in_loop[p] = true;
+                stack.push(p);
+            }
+        }
+    }
+    (0..cfg.n).any(|b| {
+        in_loop[b]
+            && f.blocks[b]
+                .insns
+                .iter()
+                .any(|&va| f.insn(va).mnemonic() == iced_x86::Mnemonic::Pause)
+    })
 }
 
 pub fn analyze(blocks: &[Block]) -> Result<Cfg, String> {

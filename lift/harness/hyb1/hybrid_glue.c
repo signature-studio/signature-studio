@@ -69,6 +69,8 @@ __attribute__((used, noinline)) void ss_interp_call(uint64_t va) {
  * `if (++ss_progress_count >= ss_progress_limit && ss_progress_slice) ss_progress_slice();`; the increment was done by the compiled code). */
 __attribute__((used, noinline)) void ss_hyb_slice(void) { if (ss_progress_slice) ss_progress_slice(); }
 __attribute__((used, noinline)) void ss_hyb_loop_slice(void) { if (ss_loop_slice) ss_loop_slice(); }
+/* #2999: the back edge of a loop with a pause (a spin-wait, ss_spin_tick): ss_spin_slice gives the processor inside a callback only after SS_SPIN_DEEP_BACKEDGES. */
+__attribute__((used, noinline)) void ss_hyb_spin_slice(void) { if (ss_spin_slice) ss_spin_slice(); }
 
 /* `mov r64, gs:[off]` of compiled code: the C path does not read the TEB buffer, ss_gs_ld8 answers (and fills ss_teb[0x30], ss_teb[0x58] on the way) for the running guest thread. Reading
  * ss_teb directly (as ss-wasmgen does without a C runtime) gives 0 until the first read through the C path - found by ddmin on the OTT pilot (the TLS epoch of the thread-safe statics). */

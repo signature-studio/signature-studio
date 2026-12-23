@@ -7537,6 +7537,66 @@ static void scenario_boot_floor_keeps_higher_priority(void)
     CHECK(boot_sched_lowprio_turns >= 1);
 }
 
+/* Issue #2999: the back edge of a spin-wait (ss_spin_tick) at depth 1 keeps the scheduler points of ss_loop_slice: a point that is not yet due (less than 0.8 ms after the last one) is skipped. */
+static void idle_body(uint64_t arg)
+{
+    (void)arg;
+}
+
+static void scenario_spin_keeps_the_loop_interval(void)
+{
+    ss_preempt_stats st;
+    uint64_t skips0;
+
+    (void)ss_thread_spawn(idle_body, 0);
+    g_audio_playing = 1;
+    g_wall_ms = 100.0;
+    ss_loop_count = ss_loop_limit;
+    ss_spin_tick();
+    ss_thread_preempt_stats(&st);
+    CHECK(st.spins == 1);
+    skips0 = boot_sched_mindt_skips;
+    g_wall_ms = 100.1;
+    ss_loop_count = ss_loop_limit;
+    ss_spin_tick();
+    ss_thread_preempt_stats(&st);
+    CHECK(st.spins == 1);
+    CHECK(boot_sched_mindt_skips == skips0 + 1);
+    g_wall_ms = 101.0;
+    ss_loop_count = ss_loop_limit;
+    ss_spin_tick();
+    ss_thread_preempt_stats(&st);
+    CHECK(st.spins == 2);
+}
+
+/* Issue #2999: inside a callback (depth 2) the spin gives the processor to the ready thread of the same priority only after SS_SPIN_DEEP_BACKEDGES back edges (the slices in between poll
+ * the host and the audio as ss_loop_slice does, and move no thread). */
+static int deep_other_ran;
+
+static void deep_other_body(uint64_t arg)
+{
+    (void)arg;
+    deep_other_ran = 1;
+}
+
+static void scenario_spin_deep_yields_after_the_long_spin(void)
+{
+    ss_preempt_stats st;
+    uint64_t ticks = 0;
+
+    (void)ss_thread_spawn(deep_other_body, 0);
+    ss_callback_depth_set(2u);
+    while (!deep_other_ran && ticks < 2u * SS_SPIN_DEEP_BACKEDGES) {
+        ticks++;
+        ss_spin_tick();
+    }
+    ss_callback_depth_set(1u);
+    CHECK(deep_other_ran == 1);
+    CHECK(ticks >= SS_SPIN_DEEP_BACKEDGES && ticks <= SS_SPIN_DEEP_BACKEDGES + SS_LOOP_SLICE_BACKEDGES);
+    ss_thread_preempt_stats(&st);
+    CHECK(st.spins == 1 && st.spins_deep == 1);
+}
+
 /* Issue #2515: the first thread ends the process, by ExitThread or by the end of a program thread that resolves to the first thread. Both are exit requests: they reach
  * ss_stop_process_end (never ss_stop, which a plugin call catches), so the run ends with the stop line that names the call. */
 static void scenario_first_thread_exit_ends_the_process(void)
@@ -7564,6 +7624,8 @@ int main(int argc, char **argv)
     else if (argc == 2 && strcmp(argv[1], "boot-splash-behind-spinners-no-clock") == 0) scenario_boot_splash_behind_spinners(0);
     else if (argc == 2 && strcmp(argv[1], "boot-splash-behind-spinning-first-thread") == 0) scenario_boot_splash_behind_spinning_first_thread(1);
     else if (argc == 2 && strcmp(argv[1], "boot-floor-keeps-higher-priority") == 0) scenario_boot_floor_keeps_higher_priority();
+    else if (argc == 2 && strcmp(argv[1], "spin-keeps-loop-interval") == 0) scenario_spin_keeps_the_loop_interval();
+    else if (argc == 2 && strcmp(argv[1], "spin-deep-yields-after-the-long-spin") == 0) scenario_spin_deep_yields_after_the_long_spin();
     else if (argc == 2 && strcmp(argv[1], "first-thread-exit") == 0) scenario_first_thread_exit_ends_the_process();
     else if (argc == 2 && strcmp(argv[1], "first-thread-end-running") == 0) scenario_first_thread_end_running_ends_the_process();
     else return 2;
@@ -7688,6 +7750,14 @@ fn boot_splash_is_not_starved_while_the_first_thread_waits_for_it() {
 #[test]
 fn boot_floor_keeps_a_ready_higher_priority_thread_first() {
     run_native_thread_harness("boot_floor_higher_priority", "boot-floor-keeps-higher-priority");
+}
+
+/// Issue #2999: the back edge of a spin-wait keeps the scheduler points of ss_loop_slice at depth 1, and inside a callback it gives the processor only after
+/// SS_SPIN_DEEP_BACKEDGES back edges (the wiring of the spin-wait back edge, ss_hyb_spin_slice, depends on it).
+#[test]
+fn spin_tick_keeps_the_loop_interval_and_yields_after_the_deep_spin() {
+    run_native_thread_harness("spin_interval", "spin-keeps-loop-interval");
+    run_native_thread_harness("spin_deep", "spin-deep-yields-after-the-long-spin");
 }
 
 /// Issue #2515 (PIN-04): the ExitThread of the first thread and the end of a program thread that resolves to the first thread end the process. Both reach
