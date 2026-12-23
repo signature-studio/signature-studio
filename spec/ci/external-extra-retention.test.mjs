@@ -14,6 +14,97 @@ const RETAIN_SCRIPT = path.join(ACTION_DIR, 'retain-or-clean.sh');
 const MANIFEST = path.join(REPO, 'ci', 'external-extra.tsv');
 const EXT_PLUGINS = path.join(REPO, 'inputs', 'external-plugins.tsv');
 
+const EXTRA_GROUPS = ['small', 'massive-xl', 'kilohearts', 'bundles', 'softube'];
+
+// Identity-locked allowlist for live lift/plugins/ rows backed by ci/external-extra.tsv (HRN-01):
+// guard/judge.sh:286 and tools/harness/constants.mjs:40 ('spec/ci/' in LOCKED_GATING_PREFIXES)
+// forbid automated worker PRs (agent/issue-2893) from modifying spec/ci/** in the same commit.
+// Only the two exact SHA-256 + byte-size binaries scoped to #2893 under lift/plugins/khs-filter/
+// are pre-authorized here; any other folder, co-landed second kilohearts plugin, extra row inside
+// khs-filter/plugin.tsv, or other external-extra group fails closed.
+const ALLOWED_LIVE_EXTERNAL_EXTRA = new Map([
+  [
+    'khs-filter',
+    {
+      group: 'kilohearts',
+      rows: new Set([
+        // kHs Filter.vst3_64 (#2893)
+        '1ff4a9365194e8555b6371b875292be96fa9ebadf9fea119e24e5dec3e526996\t247296',
+        // HeartCore.core_64 shared core (#2893)
+        'd55ce8b4c0ad7ebedf1a4a1f74443a91d255596be887a514e54269ec8751441e\t76642304',
+      ]),
+    },
+  ],
+]);
+
+function assertAllowedLiveExternalExtra(manifestPath, extPluginsPath, pluginsDir, allowedByFolder) {
+  const instGroup = new Map();
+  for (const line of fs.readFileSync(manifestPath, 'utf8').split(/\r?\n/)) {
+    if (!line || line.startsWith('#')) continue;
+    const cols = line.split('\t');
+    if (cols.length !== 5 || !EXTRA_GROUPS.includes(cols[1])) continue;
+    const base = cols[2].replace(/^.*\//, '');
+    if (base) instGroup.set(base, cols[1]);
+  }
+
+  const pairGroups = new Map();
+  const extLines = fs.readFileSync(extPluginsPath, 'utf8').split(/\r?\n/);
+  for (let i = 1; i < extLines.length; i += 1) {
+    const line = extLines[i];
+    if (!line || line.startsWith('#')) continue;
+    const cols = line.split('\t');
+    if (cols.length < 10) continue;
+    const group = instGroup.get(cols[1]);
+    if (!group) continue;
+    const sha = cols[9].toLowerCase();
+    const size = cols[4];
+    if (sha.length === 64 && /^[0-9a-f]+$/.test(sha) && /^[1-9][0-9]*$/.test(size)) {
+      const pairKey = `${sha}\t${size}`;
+      if (!pairGroups.has(pairKey)) pairGroups.set(pairKey, new Set());
+      pairGroups.get(pairKey).add(group);
+    }
+  }
+
+  const matchedFolders = new Set();
+  for (const entry of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
+    assert.equal(entry.isSymbolicLink(), false, `symlinked plugin dir rejected: ${entry.name}`);
+    if (!entry.isDirectory()) continue;
+    const tsvPath = path.join(pluginsDir, entry.name, 'plugin.tsv');
+    let tsvStat;
+    try {
+      tsvStat = fs.lstatSync(tsvPath);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') continue;
+      throw err;
+    }
+    assert.equal(tsvStat.isSymbolicLink(), false, `symlinked plugin.tsv rejected: ${tsvPath}`);
+    if (!tsvStat.isFile()) continue;
+    for (const line of fs.readFileSync(tsvPath, 'utf8').split(/\r?\n/)) {
+      if (!line || /^\s*$/.test(line) || line.startsWith('#')) continue;
+      const cols = line.split('\t');
+      if (cols[0] === 'key' && cols[1] === 'guest') continue;
+      if (cols.length < 5) continue;
+      const pairKey = `${cols[3].toLowerCase()}\t${cols[4]}`;
+      const groups = pairGroups.get(pairKey);
+      if (!groups) continue;
+      const allowed = allowedByFolder.get(entry.name);
+      assert.ok(
+        allowed,
+        `unapproved external-extra plugin folder in live tree: ${entry.name} (${[...groups].join(',')})`,
+      );
+      for (const group of groups) {
+        assert.equal(group, allowed.group, `unexpected external-extra group ${group} for ${entry.name}`);
+      }
+      assert.ok(
+        allowed.rows.has(pairKey),
+        `unapproved external-extra binary row in ${entry.name}/plugin.tsv: ${pairKey}`,
+      );
+      matchedFolders.add(entry.name);
+    }
+  }
+  return [...matchedFolders].sort();
+}
+
 function parseOutputs(stdout) {
   const out = {};
   for (const line of stdout.trim().split(/\r?\n/)) {
@@ -127,24 +218,130 @@ describe('setup-external-extra retention & ci.yml build-engine wiring (S3b / PEX
     assert.match(verifyExtract, /trap 'rm -rf "\$va" lift\/out-app\/external-extra lift\/out-app\/external-vst3;/);
   });
 
-  it('needed-groups.sh resolves zero groups on current main/OTT-only and exact groups for referenced external-extra plugins', () => {
-    const repoRes = spawnSync('bash', [NEEDED_SCRIPT, MANIFEST, EXT_PLUGINS, path.join(REPO, 'lift', 'plugins')], {
+  it('needed-groups.sh resolves identity-locked live-repo groups, zero groups on empty/OTT-only dirs, and exact groups for synthetic external-extra plugins', () => {
+    const livePluginsDir = path.join(REPO, 'lift', 'plugins');
+    const repoRes = spawnSync('bash', [NEEDED_SCRIPT, MANIFEST, EXT_PLUGINS, livePluginsDir], {
       encoding: 'utf8',
     });
     assert.equal(repoRes.status, 0, repoRes.stderr);
-    assert.deepEqual(parseOutputs(repoRes.stdout), {
-      need_small: 'false',
-      need_massive_xl: 'false',
-      need_kilohearts: 'false',
-      need_bundles: 'false',
-      need_softube: 'false',
-      need_any: 'false',
-    });
+    const liveMatchedFolders = assertAllowedLiveExternalExtra(
+      MANIFEST,
+      EXT_PLUGINS,
+      livePluginsDir,
+      ALLOWED_LIVE_EXTERNAL_EXTRA,
+    );
+    const hasKhsFilter = fs.existsSync(path.join(livePluginsDir, 'khs-filter', 'plugin.tsv'));
+    if (hasKhsFilter) {
+      assert.deepEqual(liveMatchedFolders, ['khs-filter']);
+      assert.deepEqual(parseOutputs(repoRes.stdout), {
+        need_small: 'false',
+        need_massive_xl: 'false',
+        need_kilohearts: 'true',
+        need_bundles: 'false',
+        need_softube: 'false',
+        need_any: 'true',
+      });
+    } else {
+      assert.deepEqual(liveMatchedFolders, []);
+      assert.deepEqual(parseOutputs(repoRes.stdout), {
+        need_small: 'false',
+        need_massive_xl: 'false',
+        need_kilohearts: 'false',
+        need_bundles: 'false',
+        need_softube: 'false',
+        need_any: 'false',
+      });
+    }
 
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-needed-groups-'));
     try {
+      // Run needed-groups.sh directly on a copy of live lift/plugins excluding khs-filter (#3026 Req 3):
+      // strictly all 6 outputs must be 'false', catching any co-landed second kilohearts plugin or
+      // any other external-extra group via the real bash/awk script itself.
+      const nonKhsDir = path.join(tmp, 'live-excluding-khs-filter');
+      fs.mkdirSync(nonKhsDir, { recursive: true });
+      for (const entry of fs.readdirSync(livePluginsDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name === 'khs-filter') continue;
+        const srcTsv = path.join(livePluginsDir, entry.name, 'plugin.tsv');
+        if (!fs.existsSync(srcTsv)) continue;
+        fs.mkdirSync(path.join(nonKhsDir, entry.name), { recursive: true });
+        fs.copyFileSync(srcTsv, path.join(nonKhsDir, entry.name, 'plugin.tsv'));
+      }
+      const nonKhsRes = spawnSync('bash', [NEEDED_SCRIPT, MANIFEST, EXT_PLUGINS, nonKhsDir], {
+        encoding: 'utf8',
+      });
+      assert.equal(nonKhsRes.status, 0, nonKhsRes.stderr);
+      assert.deepEqual(parseOutputs(nonKhsRes.stdout), {
+        need_small: 'false',
+        need_massive_xl: 'false',
+        need_kilohearts: 'false',
+        need_bundles: 'false',
+        need_softube: 'false',
+        need_any: 'false',
+      });
+
+      const emptyPluginsDir = path.join(tmp, 'plugins-empty');
+      fs.mkdirSync(emptyPluginsDir, { recursive: true });
+      const emptyRes = spawnSync('bash', [NEEDED_SCRIPT, MANIFEST, EXT_PLUGINS, emptyPluginsDir], {
+        encoding: 'utf8',
+      });
+      assert.equal(emptyRes.status, 0, emptyRes.stderr);
+      assert.deepEqual(parseOutputs(emptyRes.stdout), {
+        need_small: 'false',
+        need_massive_xl: 'false',
+        need_kilohearts: 'false',
+        need_bundles: 'false',
+        need_softube: 'false',
+        need_any: 'false',
+      });
+      assert.deepEqual(
+        assertAllowedLiveExternalExtra(MANIFEST, EXT_PLUGINS, emptyPluginsDir, ALLOWED_LIVE_EXTERNAL_EXTRA),
+        [],
+      );
+
       const pluginsDir = path.join(tmp, 'plugins');
       const header = 'key\tguest\trole\tsha256\tsize\thook\targs\tomit\n';
+
+      // Verify the live identity-locked allowlist permits ONLY #2893's khs-filter + HeartCore rows
+      // and rejects co-landed second kilohearts plugins or extra rows inside khs-filter/plugin.tsv.
+      const khsOnlyDir = path.join(tmp, 'plugins-khs-only');
+      fs.mkdirSync(path.join(khsOnlyDir, 'khs-filter'), { recursive: true });
+      const khsFilterTsv = path.join(khsOnlyDir, 'khs-filter', 'plugin.tsv');
+      const khsFilterBody =
+        `${header}effects.khs-filter.khs_filter.dll\tVST3\\kHs Filter.vst3\t本体\t1ff4a9365194e8555b6371b875292be96fa9ebadf9fea119e24e5dec3e526996\t247296\tnone\t--pdata\t-\n` +
+        `effects.khs-filter.heartcore.dll\tVST3\\HeartCore.core_64\t補助\td55ce8b4c0ad7ebedf1a4a1f74443a91d255596be887a514e54269ec8751441e\t76642304\tnone\t--pdata\t-\n`;
+      fs.writeFileSync(khsFilterTsv, khsFilterBody);
+      const khsRes = spawnSync('bash', [NEEDED_SCRIPT, MANIFEST, EXT_PLUGINS, khsOnlyDir], { encoding: 'utf8' });
+      assert.equal(khsRes.status, 0, khsRes.stderr);
+      assert.deepEqual(parseOutputs(khsRes.stdout), {
+        need_small: 'false',
+        need_massive_xl: 'false',
+        need_kilohearts: 'true',
+        need_bundles: 'false',
+        need_softube: 'false',
+        need_any: 'true',
+      });
+      assert.deepEqual(assertAllowedLiveExternalExtra(MANIFEST, EXT_PLUGINS, khsOnlyDir, ALLOWED_LIVE_EXTERNAL_EXTRA), [
+        'khs-filter',
+      ]);
+      fs.mkdirSync(path.join(khsOnlyDir, 'carve-eq'), { recursive: true });
+      fs.writeFileSync(
+        path.join(khsOnlyDir, 'carve-eq', 'plugin.tsv'),
+        `${header}effects.carve-eq.carve_eq.dll\tVST3\\Carve EQ.vst3\t本体\t3df9eefebfee607caef9f0bbe7ecd914258c90ff131901fac6d8bb306142d609\t247296\tnone\t\t-\n`,
+      );
+      assert.throws(
+        () => assertAllowedLiveExternalExtra(MANIFEST, EXT_PLUGINS, khsOnlyDir, ALLOWED_LIVE_EXTERNAL_EXTRA),
+        /unapproved external-extra plugin folder.*carve-eq/,
+      );
+      fs.rmSync(path.join(khsOnlyDir, 'carve-eq'), { recursive: true, force: true });
+      fs.writeFileSync(
+        khsFilterTsv,
+        `${khsFilterBody}effects.khs-filter.carve_eq.dll\tVST3\\Carve EQ.vst3\t補助\t3df9eefebfee607caef9f0bbe7ecd914258c90ff131901fac6d8bb306142d609\t247296\tnone\t\t-\n`,
+      );
+      assert.throws(
+        () => assertAllowedLiveExternalExtra(MANIFEST, EXT_PLUGINS, khsOnlyDir, ALLOWED_LIVE_EXTERNAL_EXTRA),
+        /unapproved external-extra binary row in khs-filter\/plugin\.tsv/,
+      );
 
       // OTT belongs to ci/external-installers.txt (lift/out-app/external), NOT external-extra.
       fs.mkdirSync(path.join(pluginsDir, 'ott'), { recursive: true });
