@@ -262,6 +262,7 @@ export const handleScheduled = async (
         budgetExhausted = true;
         break;
       }
+      console.error(`cron step 1 closedNeedsDone(#${closed.issueNumber}) failed:`, err);
     }
   }
 
@@ -285,6 +286,7 @@ export const handleScheduled = async (
           budgetExhausted = true;
           break;
         }
+        console.error(`cron step 2 orphanAgentPr(#${orphan.pr.prNumber}) failed:`, err);
       }
     }
   }
@@ -362,6 +364,7 @@ export const handleScheduled = async (
         budgetExhausted = true;
         break;
       }
+      console.error(`cron step 3 reconcile(#${item.snap.issueNumber}) failed:`, err);
     }
   }
 
@@ -429,6 +432,7 @@ export const handleScheduled = async (
         budgetExhausted = true;
         break;
       }
+      console.error(`cron step 4 dependabot(#${pr.prNumber}) failed:`, err);
     }
   }
 
@@ -454,6 +458,7 @@ export const handleScheduled = async (
         budgetExhausted = true;
         break;
       }
+      console.error(`cron step 5 clientErrorRedrive(#${snap.issueNumber}) failed:`, err);
     }
   }
 

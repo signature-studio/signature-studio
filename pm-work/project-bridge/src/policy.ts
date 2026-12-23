@@ -192,6 +192,7 @@ export interface IssueTimeline {
   codeqlBlockedSha: string | null;
   codeqlBlockedAt: number | null;
   hasReplenishDispatch: boolean;
+  hasHaltComment: boolean;
   lastResetAt: number;
   workerDispatchesByReason: Map<string, number>;
 }
@@ -222,6 +223,7 @@ export const parseIssueTimeline = (
   let codeqlBlockedSha: string | null = null;
   let codeqlBlockedAt: number | null = null;
   let hasReplenishDispatch = false;
+  let hasHaltComment = false;
   let lastResetAt = 0;
   const workerDispatchesByReason = new Map<string, number>();
 
@@ -236,6 +238,7 @@ export const parseIssueTimeline = (
     decomposeRequestCount = 0;
     lastReportWasSubstantiveFailure = false;
     decomposedSinceLastFailure = false;
+    hasHaltComment = false;
     workerDispatchesByReason.clear();
     if (!preserveSlowUsed) {
       slowUsed = false;
@@ -257,6 +260,12 @@ export const parseIssueTimeline = (
     if (login === BOT_LOGINS.bridge) {
       if (RESET_LINE_RE.test(trimmed)) {
         resetCycle(false, c.createdAtMs);
+        if (lastWorkerDispatch) lastWorkerDispatch.completed = true;
+        if (lastPmDecomposeDispatch) lastPmDecomposeDispatch.completed = true;
+        continue;
+      }
+      if (trimmed.startsWith(BRIDGE_CONFIG.haltMarkerPrefix)) {
+        hasHaltComment = true;
         if (lastWorkerDispatch) lastWorkerDispatch.completed = true;
         if (lastPmDecomposeDispatch) lastPmDecomposeDispatch.completed = true;
         continue;
@@ -441,6 +450,7 @@ export const parseIssueTimeline = (
     codeqlBlockedSha,
     codeqlBlockedAt,
     hasReplenishDispatch,
+    hasHaltComment,
     lastResetAt,
     workerDispatchesByReason,
   };
@@ -677,22 +687,23 @@ export const reconcileIssue = (
         issueNumber: snap.issueNumber,
         prNumber: pr.prNumber,
         headRef: pr.headRef,
+        ...(killSwitch ? { suppressComment: true } : {}),
       });
     }
     // Emit pm replenish BEFORE set-project-status("Done") so if replenish dispatch fails transiently,
     // Project Status remains != "Done" and the next cron tick replays both idempotently; if replenish
     // succeeds and status update fails, timeline.hasReplenishDispatch prevents duplicate dispatch.
-    const allowReplenish =
-      trigger === "issue.closed" || (trigger === "cron" && snap.projectStatus !== "Done");
-    if (
-      allowReplenish &&
+    // While killSwitch is ON, defer Done for completed trusted Tasks that still need pm replenish so
+    // ProjectV2.items(query: "is:closed -status:Done") picks them up on the first tick after resume!
+    const needsReplenish =
       snap.stateReason === "completed" &&
       snap.isTask &&
       snap.authorTrusted &&
-      !killSwitch &&
       !snap.commentsTruncated &&
-      !timeline.hasReplenishDispatch
-    ) {
+      !timeline.hasReplenishDispatch;
+    const allowReplenish =
+      trigger === "issue.closed" || (trigger === "cron" && snap.projectStatus !== "Done");
+    if (allowReplenish && needsReplenish && !killSwitch) {
       effects.push({
         kind: "dispatch-pm",
         mode: "replenish",
@@ -700,10 +711,20 @@ export const reconcileIssue = (
         idempotencyKey: `pm:replenish:${snap.issueNumber}`,
       });
     }
-    if (snap.projectItemId !== null || snap.isTask) {
+    const deferDoneForKillSwitchReplenish =
+      killSwitch && needsReplenish && snap.projectStatus !== "Done";
+    if (!deferDoneForKillSwitchReplenish && (snap.projectItemId !== null || snap.isTask)) {
       effects.push(...statusFxIfNeeded(snap, "Done"));
     }
-    return { desiredStatus: "Done", effects, reason: pr ? "closed-orphan-pr" : "closed-done" };
+    return {
+      desiredStatus: deferDoneForKillSwitchReplenish ? snap.projectStatus : "Done",
+      effects,
+      reason: pr
+        ? "closed-orphan-pr"
+        : deferDoneForKillSwitchReplenish
+          ? "closed-replenish-deferred-kill-switch"
+          : "closed-done",
+    };
   }
 
   // Non-Task or untrusted author: never touch or dispatch (L-111).
@@ -734,6 +755,14 @@ export const reconcileIssue = (
     options.senderTrusted === true;
 
   // 2. Open agent/issue-* PR exists.
+  if (pr && pr.isDraft) {
+    // Hold open draft agent PRs in place without dispatching a duplicate worker onto the same branch.
+    return {
+      desiredStatus: snap.projectStatus,
+      effects: [],
+      reason: "draft-pr-held",
+    };
+  }
   if (pr && !pr.isDraft) {
     // Never touch or dispatch worker while PR is inside GitHub Merge Queue.
     if (pr.inMergeQueue) {
@@ -1114,14 +1143,21 @@ export const reconcileIssue = (
     };
   }
 
-  // Reject/no-op worker.pr_opened when no live open agent PR exists (prevents bogus transitions from
-  // Ready or double-launch when PR creation visibility lags the report comment).
-  if (trigger === "worker.pr_opened") {
+  // Reject/no-op worker.pr_opened and operator.sendback when no live open agent PR exists
+  // (prevents bogus transitions from Ready/Backlog or double-launch when PR visibility lags report comment).
+  if (trigger === "worker.pr_opened" || trigger === "operator.sendback") {
     return {
       desiredStatus: snap.projectStatus,
       effects: [],
-      reason: "pr-opened-without-live-pr",
+      reason:
+        trigger === "operator.sendback" ? "sendback-without-open-pr" : "pr-opened-without-live-pr",
     };
+  }
+
+  // Former Halted issue whose needs-owner label was cleared and whose last blocker just closed:
+  // auto-resume directly with next attempt (preserving slowUsed in comment history).
+  if (trigger === "blocker.closed" && timeline.hasHaltComment) {
+    return launchOrReady(snap, timeline, "primary", "unblocked", killSwitch, nowMs);
   }
 
   // 7. Unblocked, no PR, no needs-owner, no active run -> enforce halt/escalation/decompose or launch!
@@ -1222,15 +1258,13 @@ export const reconcileIssue = (
             ? "unblocked"
             : trigger === "pr.closed_unmerged"
               ? "pr-closed-unmerged"
-              : trigger === "operator.sendback"
-                ? "operator-sendback"
-                : timeline.staleWorkerDispatch
-                  ? "stale-recovery"
-                  : timeline.lastInfraFailureAt !== null
-                    ? "infra-retry"
-                    : timeline.maxAttempt === 0
-                      ? "ready-launch"
-                      : "retry";
+              : timeline.staleWorkerDispatch
+                ? "stale-recovery"
+                : timeline.lastInfraFailureAt !== null
+                  ? "infra-retry"
+                  : timeline.maxAttempt === 0
+                    ? "ready-launch"
+                    : "retry";
 
   return launchOrReady(snap, timeline, "primary", launchReason, killSwitch, nowMs);
 };

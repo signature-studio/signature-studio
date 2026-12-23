@@ -47,6 +47,7 @@ export const CRON_LIMITS = {
   maxDependabotSweepPerTick: 3,
   maxOpenIssuePages: 3,
   maxOpenPrPages: 2,
+  maxClosedIssuePages: 3,
 } as const;
 
 export const DEFAULT_DISPATCH_MODE: DispatchMode = "comment-router";

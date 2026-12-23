@@ -153,7 +153,13 @@ export type BridgeEffect =
   | { kind: "add-label"; issueNumber: number; label: string }
   | { kind: "remove-label"; issueNumber: number; label: string }
   | { kind: "post-comment"; issueNumber: number; body: string; idempotencyKey: string }
-  | { kind: "close-orphan-pr"; issueNumber: number; prNumber: number; headRef: string };
+  | {
+      kind: "close-orphan-pr";
+      issueNumber: number;
+      prNumber: number;
+      headRef: string;
+      suppressComment?: boolean;
+    };
 
 export interface ReconcileResult {
   desiredStatus: ProjectStatus | null;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { describe, it } from 'node:test';
 import { BOT_LOGINS, BRIDGE_CONFIG, CRON_LIMITS, FSM_THRESHOLDS } from '../../pm-work/project-bridge/src/config.ts';
 import { clearTokenCache, ghRest, SubrequestBudgetError } from '../../pm-work/project-bridge/src/github.ts';
@@ -7,6 +7,7 @@ import { createMemoryKv, installCloudflareShim } from './_helpers.mjs';
 
 installCloudflareShim();
 const { handleScheduled, isKillSwitchEnabled } = await import('../../pm-work/project-bridge/src/cron.ts');
+const { app } = await import('../../pm-work/project-bridge/src/index.ts');
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const TEST_PEM = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
@@ -564,6 +565,156 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
       assert.deepEqual(tick2.reconciled.doneSynced, [11]);
       assert.deepEqual(tick2.reconciled.pmDispatched, [11]);
       assert.equal(statusUpdates.includes('PVTI_11'), true);
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
+  });
+
+  it('L-119 end-to-end stateless kill-switch resume: webhook parks Ready & defers closed replenish with 0 KV writes; first cron tick after kill-switch OFF launches worker + completes replenish/Done', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'on' });
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh-ks',
+      KILL_SWITCH_KV: ksKv,
+    };
+    const sign = (body) => `sha256=${createHmac('sha256', 'wh-ks').update(body).digest('hex')}`;
+    let status701 = 'Backlog';
+    let status702 = 'In review';
+    const dispatchedComments = [];
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_ks', expires_at: new Date(T0 + 3600_000).toISOString() });
+      }
+      if (u.includes('/graphql')) {
+        const q = String(body?.query ?? '');
+        if (q.includes('updateProjectV2ItemFieldValue')) {
+          const opt = body.variables.option;
+          const statusName = Object.entries(BRIDGE_CONFIG.statusOptions).find(([, v]) => v === opt)?.[0] ?? null;
+          if (body.variables.item === 'PVTI_701' && statusName) status701 = statusName;
+          if (body.variables.item === 'PVTI_702' && statusName) status702 = statusName;
+          return Response.json({
+            data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: body.variables.item } } },
+          });
+        }
+        if (q.includes('blocking(first: 50')) {
+          return Response.json({
+            data: { repository: { issue: { blocking: { pageInfo: { hasNextPage: false }, nodes: [] } } } },
+          });
+        }
+        if (q.includes('issue(number: $num)')) {
+          const num = body.variables.num;
+          const isClosed = num === 702;
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  id: `I_${num}`,
+                  number: num,
+                  state: isClosed ? 'CLOSED' : 'OPEN',
+                  stateReason: isClosed ? 'COMPLETED' : null,
+                  body: 'Task',
+                  author: { __typename: 'User', login: 'pycabbage' },
+                  issueType: { name: 'Task' },
+                  labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  projectItems: {
+                    nodes: [
+                      {
+                        id: `PVTI_${num}`,
+                        project: { id: BRIDGE_CONFIG.projectId },
+                        fieldValueByName: { name: isClosed ? status702 : status701 },
+                      },
+                    ],
+                  },
+                  comments: { totalCount: 0, nodes: [] },
+                },
+                pullRequests: { nodes: [] },
+              },
+            },
+          });
+        }
+        return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
+      }
+      if (method === 'POST' && u.includes('/comments')) {
+        dispatchedComments.push({ u, body: body.body });
+        return Response.json({ id: 1 });
+      }
+      return Response.json({});
+    };
+
+    try {
+      // 1. While kill-switch is ON: issues.opened parks #701 in Ready with 0 worker dispatches & 0 KV writes!
+      const openPayload = JSON.stringify({
+        action: 'opened',
+        repository: { full_name: BRIDGE_CONFIG.repoFull },
+        issue: { number: 701, state: 'open' },
+      });
+      const rOpen = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: { 'x-hub-signature-256': sign(openPayload), 'x-github-event': 'issues' },
+          body: openPayload,
+        }),
+        env,
+      );
+      assert.equal(rOpen.status, 200);
+      assert.equal(status701, 'Ready');
+      assert.equal(dispatchedComments.length, 0);
+
+      // Completed Task #702 closed while kill-switch is ON defers BOTH replenish AND Done!
+      const closePayload = JSON.stringify({
+        action: 'closed',
+        repository: { full_name: BRIDGE_CONFIG.repoFull },
+        issue: { number: 702, state: 'closed', state_reason: 'completed' },
+      });
+      const rClose = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: { 'x-hub-signature-256': sign(closePayload), 'x-github-event': 'issues' },
+          body: closePayload,
+        }),
+        env,
+      );
+      assert.equal(rClose.status, 200);
+      assert.equal(
+        status702,
+        'In review',
+        'Done must stay deferred while kill-switch is ON so replenish is never lost',
+      );
+      assert.equal(dispatchedComments.length, 0);
+      assert.equal(ksKv.writes.length, 0);
+
+      // 2. Flip kill-switch OFF -> very first cron tick launches #701 AND dispatches replenish + Done for #702!
+      ksKv.store.set('agent_kill_switch', 'off');
+      const resumed = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+        nowMs: T0 + 120_000,
+        fetchSnapshot: async (_t, b) => {
+          b.used += 2;
+          return {
+            openIssuesTruncated: false,
+            openPrsTruncated: false,
+            closedIssuesTruncated: false,
+            closedNeedsDone: [{ issueNumber: 702, nodeId: 'I_702', projectItemId: 'PVTI_702' }],
+            orphanAgentPrs: [],
+            openIssues: [makeIssue({ issueNumber: 701, projectItemId: 'PVTI_701', projectStatus: status701 })],
+            dependabotPrs: [],
+          };
+        },
+      });
+      assert.deepEqual(resumed.reconciled.workersDispatched, [701]);
+      assert.deepEqual(resumed.reconciled.pmDispatched, [702]);
+      assert.deepEqual(resumed.reconciled.doneSynced, [702]);
+      assert.equal(status701, 'In progress');
+      assert.equal(status702, 'Done');
+      assert.equal(ksKv.writes.length, 0);
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();

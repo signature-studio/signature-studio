@@ -423,7 +423,11 @@ const fetchOpenIssueNumbersBatch = async (
   }
   const open: number[] = [];
   for (let i = 0; i < unique.length; i++) {
-    const node = repoObj[`i${i}`];
+    const alias = `i${i}`;
+    if (!Object.prototype.hasOwnProperty.call(repoObj, alias)) {
+      throw new Error(`GitHub GraphQL error: missing alias ${alias} in body-blocker lookup`);
+    }
+    const node = repoObj[alias];
     if (node && typeof node.number === "number" && node.state?.toUpperCase() !== "CLOSED") {
       open.push(node.number);
     }
@@ -489,11 +493,11 @@ export const fetchBlockingDependentNumbers = async (
         !node ||
         typeof node.number !== "number" ||
         !Number.isInteger(node.number) ||
-        node.number <= 0 ||
-        node.number === closedIssueNumber
+        node.number <= 0
       ) {
-        continue;
+        throw new Error(`blocking contains unreadable node for issue #${closedIssueNumber}`);
       }
+      if (node.number === closedIssueNumber) continue;
       if (
         node.state?.toUpperCase() === "OPEN" &&
         node.issueType?.name === "Task" &&
@@ -1261,14 +1265,19 @@ export const fetchBoardSnapshot = async (
     prCursor = conn.pageInfo.endCursor;
   }
 
-  // Query Project #3 directly for ALL closed issues whose Status != Done (zero recency window!).
+  // Query Project #3 directly with cursor pagination for ALL closed issues whose Status != Done (zero recency window!).
   const closedNeedsDone: BoardSnapshot["closedNeedsDone"] = [];
   let closedIssuesTruncated = false;
-  if (budget.used + 1 <= budget.limit) {
-    const closedData = await ghGraphql<{
+  let closedCursor: string | null = null;
+  for (let p = 0; p < CRON_LIMITS.maxClosedIssuePages; p++) {
+    if (budget.used + 1 > budget.limit) {
+      closedIssuesTruncated = true;
+      break;
+    }
+    const closedData: {
       node?: {
         items?: {
-          pageInfo?: { hasNextPage?: boolean };
+          pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
           nodes?: Array<{
             id?: string | null;
             fieldValueByName?: { name?: string | null } | null;
@@ -1281,13 +1290,13 @@ export const fetchBoardSnapshot = async (
           } | null>;
         } | null;
       } | null;
-    }>(
+    } = await ghGraphql(
       token,
-      `query($projectId: ID!) {
+      `query($projectId: ID!, $cursor: String) {
         node(id: $projectId) {
           ... on ProjectV2 {
-            items(first: 30, query: "is:closed -status:Done") {
-              pageInfo { hasNextPage }
+            items(first: 50, after: $cursor, query: "is:closed -status:Done") {
+              pageInfo { hasNextPage endCursor }
               nodes {
                 id
                 fieldValueByName(name: "Status") {
@@ -1306,13 +1315,10 @@ export const fetchBoardSnapshot = async (
           }
         }
       }`,
-      { projectId: BRIDGE_CONFIG.projectId },
+      { projectId: BRIDGE_CONFIG.projectId, cursor: closedCursor },
       budget,
     );
     const itemsConn = closedData.node?.items;
-    if (itemsConn?.pageInfo?.hasNextPage === true) {
-      closedIssuesTruncated = true;
-    }
     for (const item of itemsConn?.nodes ?? []) {
       const c = item?.content;
       if (
@@ -1332,8 +1338,12 @@ export const fetchBoardSnapshot = async (
         closedNeedsDone.push({ issueNumber: c.number, nodeId: c.id, projectItemId: item.id });
       }
     }
-  } else {
-    closedIssuesTruncated = true;
+    if (!itemsConn?.pageInfo?.hasNextPage) break;
+    if (!itemsConn.pageInfo.endCursor || p + 1 >= CRON_LIMITS.maxClosedIssuePages) {
+      closedIssuesTruncated = true;
+      break;
+    }
+    closedCursor = itemsConn.pageInfo.endCursor;
   }
 
   const openIssueNums = new Set<number>(
@@ -1931,22 +1941,24 @@ export const executeEffects = async (
         ) {
           break;
         }
-        const marker = `${BRIDGE_CONFIG.orphanPrClosedPrefix}issue=#${effect.issueNumber} -->`;
-        const comments = await fetchAllIssueComments(token, effect.prNumber, 2, budget);
-        const alreadyPosted = comments.items.some(
-          (c) => typeof c.body === "string" && c.body.includes(marker),
-        );
-        if (!alreadyPosted) {
-          await ghRest(
-            token,
-            "POST",
-            `/repos/${BRIDGE_CONFIG.repoFull}/issues/${effect.prNumber}/comments`,
-            {
-              body: `${marker}\nClosing orphan PR #${effect.prNumber} (\`${effect.headRef}\`): linked issue #${effect.issueNumber} is already closed.`,
-            },
-            false,
-            budget,
+        if (!effect.suppressComment) {
+          const marker = `${BRIDGE_CONFIG.orphanPrClosedPrefix}issue=#${effect.issueNumber} -->`;
+          const comments = await fetchAllIssueComments(token, effect.prNumber, 2, budget);
+          const alreadyPosted = comments.items.some(
+            (c) => typeof c.body === "string" && c.body.includes(marker),
           );
+          if (!alreadyPosted) {
+            await ghRest(
+              token,
+              "POST",
+              `/repos/${BRIDGE_CONFIG.repoFull}/issues/${effect.prNumber}/comments`,
+              {
+                body: `${marker}\nClosing orphan PR #${effect.prNumber} (\`${effect.headRef}\`): linked issue #${effect.issueNumber} is already closed.`,
+              },
+              false,
+              budget,
+            );
+          }
         }
         await ghRest(
           token,

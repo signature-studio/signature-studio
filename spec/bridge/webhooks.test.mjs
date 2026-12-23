@@ -539,7 +539,49 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       'per-SHA codeql-blocked must not re-dispatch on the same SHA',
     );
 
-    // Clean MQ dequeue is NOT swallowed by an earlier review.approved auto-merge cooldown!
+    // stage=spec immediate halt (0 retries + needs-owner label)
+    const specHalt = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In progress',
+        comments: [
+          mkWorkerDisp(1, T0 - 20_000),
+          mkWorkerRep(
+            {
+              event: 'worker.failed',
+              issue: 77,
+              attempt: 1,
+              stage: 'spec',
+              signature: 'bad-accept',
+              idempotency_key: 'worker:77:1',
+            },
+            T0 - 10_000,
+          ),
+        ],
+        openPr: null,
+      },
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(specHalt.haltedReason, 'spec_invalid');
+    assert.equal(
+      specHalt.effects.some((e) => e.kind === 'add-label' && e.label === BRIDGE_CONFIG.needsOwnerLabel),
+      true,
+    );
+    assert.equal(
+      specHalt.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+
+    // Clean MQ dequeue is NOT swallowed by an earlier review.approved auto-merge cooldown;
+    // AND 2nd dequeue on the SAME SHA (maxMqRecheckPerSha=1) escalates to merge-conflict worker!
     const deqNotSwallowed = reconcileIssue(
       {
         issueNumber: 77,
@@ -581,6 +623,76 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       ),
       true,
     );
+
+    const deq2Escalated = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In review',
+        comments: [],
+        openPr: {
+          ...codeqlPr,
+          reviews: [
+            { authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA40, submittedAtMs: T0 - 300_000 },
+          ],
+          checkRuns: [
+            { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+          ],
+          comments: [
+            {
+              authorLogin: BOT_LOGINS.bridge,
+              body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'review-recheck', pr: 91, head_sha: SHA40, mode: 'auto-merge', reason: 'dequeued-recheck', idempotency_key: `review:recheck:deq:91:${SHA40}:1` })} -->`,
+              createdAtMs: T0 - 180_000,
+            },
+          ],
+        },
+      },
+      { trigger: 'pr.dequeued', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(deq2Escalated.desiredStatus, 'In progress');
+    assert.equal(
+      deq2Escalated.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'merge-conflict'),
+      true,
+    );
+
+    // Idempotent redelivery: replaying pm.done while next worker attempt is already active produces 0 effects!
+    const pmDoneReplay = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In progress',
+        comments: [
+          {
+            authorLogin: BOT_LOGINS.bridge,
+            body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'pm', issue: 77, mode: 'decompose', idempotency_key: 'pm:decompose:77:3:1' })} -->`,
+            createdAtMs: T0 - 60_000,
+          },
+          mkWorkerRep(
+            { event: 'pm.done', issue: 77, prereqs: [], idempotency_key: 'pm:decompose:77:3:1', run_id: 501 },
+            T0 - 40_000,
+          ),
+          mkWorkerDisp(4, T0 - 30_000),
+        ],
+        openPr: null,
+      },
+      { trigger: 'pm.done', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(pmDoneReplay.reason, 'active-run-in-flight');
+    assert.deepEqual(pmDoneReplay.effects, []);
 
     // CodeQL follow-up annotations after initial auto-merge dispatch re-fires review-recheck with distinct codeql key!
     const codeQlFollowup = reconcileIssue(
@@ -626,8 +738,46 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       true,
     );
 
-    // Blocker closed auto-resumes unblocked Backlog without needs-owner, while holding needs-owner Halted in Backlog
-    const unblockFree = reconcileIssue(
+    // Blocker closed auto-resumes former Halted issue WITHOUT needs-owner (next attempt, preserving slowUsed),
+    // while holding Halted issue WITH needs-owner in Backlog with 0 dispatches!
+    const formerHaltedComments = [
+      ...Array.from({ length: 10 }, (_, i) => [
+        mkWorkerDisp(i + 1, T0 - (30 - i) * 60_000),
+        mkWorkerRep(
+          {
+            event: 'worker.failed',
+            issue: 77,
+            attempt: i + 1,
+            stage: 'judge',
+            signature: `sig-${i}`,
+            idempotency_key: `worker:77:${i + 1}`,
+          },
+          T0 - (30 - i) * 60_000 + 5_000,
+        ),
+      ]).flat(),
+      {
+        authorLogin: BOT_LOGINS.bridge,
+        body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 77, attempt: 10, model_tier: 'slow', idempotency_key: 'worker:77:10' })} -->`,
+        createdAtMs: T0 - 15 * 60_000,
+      },
+      mkWorkerRep(
+        {
+          event: 'worker.failed',
+          issue: 77,
+          attempt: 10,
+          stage: 'judge',
+          signature: 'sig-slow-final',
+          idempotency_key: 'worker:77:10',
+        },
+        T0 - 11 * 60_000,
+      ),
+      {
+        authorLogin: BOT_LOGINS.bridge,
+        body: `${BRIDGE_CONFIG.haltMarkerPrefix}${JSON.stringify({ reason: 'substantive_cap', attempt: 10 })} -->\nHalted`,
+        createdAtMs: T0 - 10 * 60_000,
+      },
+    ];
+    const unblockFormerHalted = reconcileIssue(
       {
         issueNumber: 77,
         nodeId: 'I_77',
@@ -639,13 +789,16 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         openBlockedBy: [],
         projectItemId: 'PVTI_77',
         projectStatus: 'Backlog',
-        comments: [],
+        comments: formerHaltedComments,
         openPr: null,
       },
       { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 },
     );
+    assert.equal(unblockFormerHalted.desiredStatus, 'In progress');
     assert.equal(
-      unblockFree.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'unblocked'),
+      unblockFormerHalted.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.attempt === 11 && e.reason === 'unblocked',
+      ),
       true,
     );
     const unblockNeedsOwner = reconcileIssue(
@@ -660,7 +813,7 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         openBlockedBy: [],
         projectItemId: 'PVTI_77',
         projectStatus: 'Backlog',
-        comments: [],
+        comments: formerHaltedComments,
         openPr: null,
       },
       { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 },
@@ -949,6 +1102,11 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         statusUpdates.some((s) => s.item === 'PVTI_202' && s.option === BRIDGE_CONFIG.statusOptions['In progress']),
         true,
       );
+      assert.equal(
+        postedComments.some((c) => c.u.endsWith('/issues/202/comments') && c.body.includes('"target":"worker"')),
+        true,
+        'unblocked dependent #202 must relaunch worker under killSwitch=false',
+      );
       // Live MQ guard: dependent #205 had a live queued PR -> intercepted to In review with zero worker dispatch!
       assert.equal(
         statusUpdates.some((s) => s.item === 'PVTI_205' && s.option === BRIDGE_CONFIG.statusOptions['In review']),
@@ -1159,6 +1317,118 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         posted.some((p) => p.u.endsWith('/issues/700/comments') && p.body.includes('"mode":"auto-merge"')),
         true,
       );
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
+  });
+
+  it('enforces full client-error-drain redrive sequence via /webhook: :1, 60s cooldown, :2, cap exhaustion (+needs-owner & marker), idempotent re-trigger, and closed-issue ignore', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh-ce',
+      KILL_SWITCH_KV: ksKv,
+    };
+    const issue809 = {
+      number: 809,
+      state: 'open',
+      user: { login: BOT_LOGINS.bridge },
+      body: `${BRIDGE_CONFIG.clientErrorTriageMarker}\nErr`,
+      labels: [],
+    };
+    const comments809 = [];
+    const labelsAdded = [];
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_ce', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if (method === 'GET' && u.endsWith('/issues/809')) return Response.json(issue809);
+      if (method === 'GET' && u.includes('/issues/809/comments')) return Response.json(comments809);
+      if (method === 'POST' && u.endsWith('/issues/809/labels')) {
+        labelsAdded.push(...body.labels);
+        for (const l of body.labels) issue809.labels.push({ name: l });
+        return Response.json(issue809.labels);
+      }
+      if (method === 'POST' && u.endsWith('/issues/809/comments')) {
+        comments809.push({
+          id: comments809.length + 1,
+          user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+          body: body.body,
+          created_at: new Date().toISOString(),
+        });
+        return Response.json({ id: comments809.length });
+      }
+      return Response.json({});
+    };
+
+    const postDrain = async (issueState = 'open') => {
+      const payload = JSON.stringify({
+        action: 'created',
+        repository: REPO,
+        sender: { login: BOT_LOGINS.worker, type: 'Bot' },
+        issue: { number: 809, state: issueState },
+        comment: { body: '<!-- harness-v3:client-error-drain -->' },
+      });
+      const r = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: { 'x-hub-signature-256': sign('wh-ce', payload), 'x-github-event': 'issue_comment' },
+          body: payload,
+        }),
+        env,
+      );
+      return r.json();
+    };
+
+    try {
+      // 1. Redrive :1 dispatched
+      const d1 = await postDrain();
+      assert.equal(d1.action, 'dispatched');
+      assert.equal(d1.redriveAttempt, 1);
+      assert.equal(d1.idempotencyKey, 'pm:client-error:809:redrive:1');
+
+      // 2. Immediate repeat within 60s cooldown ignored
+      const cool = await postDrain();
+      assert.equal(cool.action, 'ignored');
+      assert.equal(cool.ignored, 'cooldown');
+
+      // 3. Age redrive :1 past 60s -> redrive :2 dispatched
+      comments809[0].created_at = new Date(Date.now() - 120_000).toISOString();
+      const d2 = await postDrain();
+      assert.equal(d2.action, 'dispatched');
+      assert.equal(d2.redriveAttempt, 2);
+      assert.equal(d2.idempotencyKey, 'pm:client-error:809:redrive:2');
+
+      // 4. Cap (2) reached -> escalates needs-owner label + exhausted marker comment
+      comments809[1].created_at = new Date(Date.now() - 120_000).toISOString();
+      const exh1 = await postDrain();
+      assert.equal(exh1.action, 'exhausted');
+      assert.deepEqual(labelsAdded, [BRIDGE_CONFIG.needsOwnerLabel]);
+      const exhMarkerCount1 = comments809.filter((c) =>
+        c.body.includes(BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker),
+      ).length;
+      assert.equal(exhMarkerCount1, 1);
+
+      // 5. Idempotent re-trigger after exhaustion posts 0 duplicate labels/comments
+      const exh2 = await postDrain();
+      assert.equal(exh2.action, 'exhausted');
+      assert.deepEqual(labelsAdded, [BRIDGE_CONFIG.needsOwnerLabel]);
+      assert.equal(
+        comments809.filter((c) => c.body.includes(BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker)).length,
+        1,
+      );
+
+      // 6. Closed issue drain comment ignored
+      const closedIgn = await postDrain('closed');
+      assert.equal(closedIgn.kind, 'ignore');
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();

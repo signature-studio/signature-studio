@@ -1105,5 +1105,117 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       inCool.effects.some((e) => e.kind === 'dispatch-review'),
       false,
     );
+
+    // (j) issue.opened with authorTrusted=false or isTask=false parks with 0 effects
+    for (const badOpen of [makeSnap({ authorTrusted: false }), makeSnap({ isTask: false })]) {
+      const r = reconcileIssue(badOpen, { trigger: 'issue.opened', killSwitch: false, nowMs: T0 });
+      assert.equal(r.desiredStatus, null);
+      assert.deepEqual(r.effects, []);
+    }
+
+    // (k) cron NEVER wakes a needs-owner / Halted issue; blocker.closed while needs-owner stays halted
+    const cronHalted = reconcileIssue(makeSnap({ hasNeedsOwnerLabel: true, projectStatus: 'Backlog' }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(cronHalted.desiredStatus, 'Backlog');
+    assert.deepEqual(cronHalted.effects, []);
+    const blockerStillNeedsOwner = reconcileIssue(makeSnap({ hasNeedsOwnerLabel: true, projectStatus: 'Backlog' }), {
+      trigger: 'blocker.closed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(blockerStillNeedsOwner.desiredStatus, 'Backlog');
+    assert.deepEqual(blockerStillNeedsOwner.effects, []);
+
+    // (l) operator.sendback no-ops for blocked Backlog, needs-owner Halted, Ready (no PR), and Running in-flight!
+    for (const noSendbackSnap of [
+      makeSnap({ openBlockedBy: [88], projectStatus: 'Backlog' }),
+      makeSnap({ hasNeedsOwnerLabel: true, projectStatus: 'Backlog' }),
+      makeSnap({ projectStatus: 'Ready', openPr: null }),
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: makePr(),
+        comments: [
+          dispatchComment(
+            { target: 'worker', issue: 101, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:101:1' },
+            T0 - 60_000,
+          ),
+        ],
+      }),
+    ]) {
+      const r = reconcileIssue(noSendbackSnap, {
+        trigger: 'operator.sendback',
+        senderTrusted: true,
+        killSwitch: false,
+        nowMs: T0,
+      });
+      assert.equal(
+        r.effects.some((e) => e.kind === 'dispatch-worker'),
+        false,
+      );
+    }
+
+    // (m) worker.failed(stage='open-pr') with a live queued PR (GH006) parks In review with 0 worker/decompose dispatches
+    const openPrQueued = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: makePr({ inMergeQueue: true }),
+        comments: [
+          dispatchComment(
+            { target: 'worker', issue: 101, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:101:1' },
+            T0 - 60_000,
+          ),
+          reportComment(
+            {
+              event: 'worker.failed',
+              issue: 101,
+              attempt: 1,
+              stage: 'open-pr',
+              signature: 'gh006-protected-branch',
+              idempotency_key: 'worker:101:1',
+            },
+            T0 - 5_000,
+          ),
+        ],
+      }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(openPrQueued.desiredStatus, 'In review');
+    assert.equal(openPrQueued.reason, 'pr-in-merge-queue');
+    assert.equal(
+      openPrQueued.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'dispatch-pm'),
+      false,
+    );
+
+    // (n) Draft agent PR is held in place (never falls through to launch a duplicate worker!)
+    const draftHeld = reconcileIssue(makeSnap({ projectStatus: 'In progress', openPr: makePr({ isDraft: true }) }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(draftHeld.reason, 'draft-pr-held');
+    assert.deepEqual(draftHeld.effects, []);
+
+    // (o) Closed completed Task under killSwitch=true defers BOTH pm replenish AND Done; orphan PR suppresses comment
+    const closedKs = reconcileIssue(
+      makeSnap({ state: 'CLOSED', stateReason: 'completed', projectStatus: 'In review' }),
+      { trigger: 'issue.closed', killSwitch: true, nowMs: T0 },
+    );
+    assert.equal(closedKs.reason, 'closed-replenish-deferred-kill-switch');
+    assert.deepEqual(closedKs.effects, []);
+
+    const closedKsOrphan = reconcileIssue(
+      makeSnap({ state: 'CLOSED', stateReason: 'completed', projectStatus: 'In review', openPr: makePr() }),
+      { trigger: 'issue.closed', killSwitch: true, nowMs: T0 },
+    );
+    const orphanFx = closedKsOrphan.effects.find((e) => e.kind === 'close-orphan-pr');
+    assert.ok(orphanFx);
+    assert.equal(orphanFx.suppressComment, true);
+    assert.equal(
+      closedKsOrphan.effects.some((e) => e.kind === 'set-project-status' && e.status === 'Done'),
+      false,
+    );
   });
 });

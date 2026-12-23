@@ -47,8 +47,6 @@ const CAP_KEYS = [
 
 const WINDOW_MS = 10 * 60_000;
 const MAX_NEW_PER_WINDOW = 10;
-const OPEN_STATS_SYNC_MS = 30 * 60_000;
-const MERGED_SYNC_MS = 60 * 60_000;
 const NOT_PLANNED_SUPPRESS_MS = 14 * 24 * 60 * 60_000;
 const NEW_BUILD_REFILE_HITS = 3;
 const MAX_SEEN_VERSIONS = 10;
@@ -591,10 +589,9 @@ const upsertMergedTargetOccurrenceNote = async (
   fromIssue: number,
   fingerprint: string,
   count: number,
-  nowMs: number,
   nowIso: string,
   latestBuild: string | null,
-): Promise<"updated" | "throttled"> => {
+): Promise<number> => {
   const marker = `${BRIDGE_CONFIG.clientErrorMergedPrefix}fingerprint=${fingerprint} from=#${fromIssue} -->`;
   const commentsResp = await fetchAllIssueComments(token, targetIssue);
   const existing = commentsResp.items.find(
@@ -606,13 +603,6 @@ const upsertMergedTargetOccurrenceNote = async (
       typeof c.id === "number",
   );
   if (existing && typeof existing.id === "number") {
-    const lastMatch = /lastSeen=`([^`]+)`/.exec(existing.body ?? "");
-    const lastMs = lastMatch?.[1]
-      ? Date.parse(lastMatch[1])
-      : Date.parse(existing.created_at ?? "");
-    if (!Number.isNaN(lastMs) && nowMs - lastMs < MERGED_SYNC_MS) {
-      return "throttled";
-    }
     const prevCountMatch = /count=(\d+)/.exec(existing.body ?? "");
     const nextCount = prevCountMatch?.[1] ? Math.max(Number(prevCountMatch[1]) + 1, count) : count;
     const noteBody = `${marker}\nBrowser error \`${fingerprint}\` (from #${fromIssue}) recurred: count=${nextCount}, lastSeen=\`${nowIso}\`, latestBuild=\`${latestBuild ?? "unknown"}\`.`;
@@ -622,7 +612,7 @@ const upsertMergedTargetOccurrenceNote = async (
       `/repos/${BRIDGE_CONFIG.repoFull}/issues/comments/${existing.id}`,
       { body: noteBody },
     );
-    return "updated";
+    return nextCount;
   }
   const noteBody = `${marker}\nBrowser error \`${fingerprint}\` (from #${fromIssue}) recurred: count=${count}, lastSeen=\`${nowIso}\`, latestBuild=\`${latestBuild ?? "unknown"}\`.`;
   await ghRest(
@@ -632,7 +622,7 @@ const upsertMergedTargetOccurrenceNote = async (
     { body: noteBody },
     false,
   );
-  return "updated";
+  return count;
 };
 
 /**
@@ -802,7 +792,7 @@ export const handleClientErrorReport = async (
       };
     };
 
-    // Open issue with same fingerprint exists -> ensure PM dispatched & throttle stats PATCH to 30m.
+    // Open issue with same fingerprint exists -> ensure PM dispatched & durably increment Occurrences on GitHub (ZERO KV).
     if (openHit && typeof openHit.number === "number") {
       const openComments = await fetchAllIssueComments(token, openHit.number);
       const hasPmDispatchOrVerdict =
@@ -823,19 +813,6 @@ export const handleClientErrorReport = async (
         });
       }
       const stats = parseStatsFromIssueBody(openHit.body ?? "", openHit.created_at ?? nowIso);
-      const isNewBuild = Boolean(
-        ver && stats.seenBuildVersions.length > 0 && !stats.seenBuildVersions.includes(ver),
-      );
-      const lastSyncMs = Date.parse(stats.lastSeen);
-      if (!isNewBuild && !Number.isNaN(lastSyncMs) && nowMs - lastSyncMs < OPEN_STATS_SYNC_MS) {
-        return {
-          ok: true,
-          action: "deduped-github",
-          fingerprint: fp,
-          issueNumber: openHit.number,
-          count: stats.count,
-        };
-      }
       const nextCount = stats.count + 1;
       const nextBuilds = appendSeenBuild(stats.seenBuildVersions, ver);
       const latestBuild = ver ?? stats.lastBuildVersion;
@@ -916,34 +893,49 @@ export const handleClientErrorReport = async (
         return await createIssue(matchedClosed.number, targetIssue);
       }
       if (liveTarget.state === "open" && !liveTarget.pull_request) {
-        const noteRes = await upsertMergedTargetOccurrenceNote(
+        const persistedCount = await upsertMergedTargetOccurrenceNote(
           token,
           targetIssue,
           matchedClosed.number,
           fp,
           nextCount,
-          nowMs,
           nowIso,
           ver ?? stats.lastBuildVersion,
         );
         return {
           ok: true,
-          action: noteRes === "updated" ? "merged-target-updated" : "merged-target-throttled",
+          action: "merged-target-updated",
           fingerprint: fp,
           issueNumber: matchedClosed.number,
           targetIssue,
-          count: nextCount,
+          count: persistedCount,
         };
       }
       if (isNewBuild) {
         return await createIssue(matchedClosed.number, targetIssue);
       }
+      await ghRest(
+        token,
+        "PATCH",
+        `/repos/${BRIDGE_CONFIG.repoFull}/issues/${matchedClosed.number}`,
+        {
+          body: updateClientErrorStatsBlock(matchedClosed.body ?? "", {
+            fingerprint: fp,
+            count: nextCount,
+            firstSeen: stats.firstSeen,
+            lastSeen: nowIso,
+            latestBuild: stats.lastBuildVersion,
+            seenBuilds: stats.seenBuildVersions,
+            newBuildHits: stats.newBuildHits,
+          }),
+        },
+      );
       return {
         ok: true,
         action: "suppressed-stale-build",
         fingerprint: fp,
         issueNumber: matchedClosed.number,
-        count: stats.count,
+        count: nextCount,
       };
     }
 
@@ -981,22 +973,55 @@ export const handleClientErrorReport = async (
           count: nextCount,
         };
       }
+      // Same-build suppression still durably persists Occurrences +1 in the closed issue stats block (ZERO KV).
+      await ghRest(
+        token,
+        "PATCH",
+        `/repos/${BRIDGE_CONFIG.repoFull}/issues/${matchedClosed.number}`,
+        {
+          body: updateClientErrorStatsBlock(matchedClosed.body ?? "", {
+            fingerprint: fp,
+            count: nextCount,
+            firstSeen: stats.firstSeen,
+            lastSeen: nowIso,
+            latestBuild: stats.lastBuildVersion,
+            seenBuilds: stats.seenBuildVersions,
+            newBuildHits: stats.newBuildHits,
+          }),
+        },
+      );
       return {
         ok: true,
         action: "suppressed-not-planned",
         fingerprint: fp,
         issueNumber: matchedClosed.number,
-        count: stats.count,
+        count: nextCount,
       };
     }
 
     if (isNewBuild) return await createIssue(matchedClosed.number);
+    await ghRest(
+      token,
+      "PATCH",
+      `/repos/${BRIDGE_CONFIG.repoFull}/issues/${matchedClosed.number}`,
+      {
+        body: updateClientErrorStatsBlock(matchedClosed.body ?? "", {
+          fingerprint: fp,
+          count: nextCount,
+          firstSeen: stats.firstSeen,
+          lastSeen: nowIso,
+          latestBuild: stats.lastBuildVersion,
+          seenBuilds: stats.seenBuildVersions,
+          newBuildHits: stats.newBuildHits,
+        }),
+      },
+    );
     return {
       ok: true,
       action: "suppressed-stale-build",
       fingerprint: fp,
       issueNumber: matchedClosed.number,
-      count: stats.count,
+      count: nextCount,
     };
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);

@@ -362,6 +362,22 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         await assert.rejects(() => fetchBlockingDependentNumbers('tok', 100), /blocking pagination truncated/);
       },
     );
+    // Fail-closed on null or malformed blocking dependent node (matching fetchOpenBlockedBy!)
+    for (const badNodes of [[null], [{ state: 'OPEN' }]]) {
+      await withMockFetch(
+        async () =>
+          Response.json({
+            data: {
+              repository: {
+                issue: { blocking: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: badNodes } },
+              },
+            },
+          }),
+        async () => {
+          await assert.rejects(() => fetchBlockingDependentNumbers('tok', 2400), /unreadable node/);
+        },
+      );
+    }
 
     // 1. fetchLiveIssueSnapshot fails closed on truncated labels (hasNeedsOwnerLabel=true) AND tolerates
     // NOT_FOUND body-only blocker aliases without throwing while keeping real open body blockers.
@@ -431,41 +447,48 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
       },
     );
 
-    // 1b. Repository-level NOT_FOUND (path: ["repository"], data.repository: null) MUST throw fail-closed!
-    await withMockFetch(
-      async (_url, init) => {
-        const q = JSON.parse(String(init.body)).query;
-        if (q.includes('i0: issue(number:')) {
+    // 1b. Repository-level NOT_FOUND (path: ["repository"], data.repository: null) AND omitted alias key MUST throw fail-closed!
+    for (const badBodyBlockerResp of [
+      {
+        data: { repository: null },
+        errors: [{ type: 'NOT_FOUND', path: ['repository'], message: 'Could not resolve to a Repository.' }],
+      },
+      {
+        data: { repository: {} },
+      },
+    ]) {
+      await withMockFetch(
+        async (_url, init) => {
+          const q = JSON.parse(String(init.body)).query;
+          if (q.includes('i0: issue(number:')) {
+            return Response.json(badBodyBlockerResp);
+          }
           return Response.json({
-            data: { repository: null },
-            errors: [{ type: 'NOT_FOUND', path: ['repository'], message: 'Could not resolve to a Repository.' }],
-          });
-        }
-        return Response.json({
-          data: {
-            repository: {
-              issue: {
-                id: 'I_51',
-                number: 51,
-                state: 'OPEN',
-                stateReason: null,
-                body: 'Blocked by #77',
-                author: { __typename: 'User', login: 'pycabbage' },
-                issueType: { name: 'Task' },
-                labels: { pageInfo: { hasNextPage: false }, nodes: [] },
-                blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
-                projectItems: { nodes: [] },
-                comments: { totalCount: 0, nodes: [] },
+            data: {
+              repository: {
+                issue: {
+                  id: 'I_51',
+                  number: 51,
+                  state: 'OPEN',
+                  stateReason: null,
+                  body: 'Blocked by #77',
+                  author: { __typename: 'User', login: 'pycabbage' },
+                  issueType: { name: 'Task' },
+                  labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  projectItems: { nodes: [] },
+                  comments: { totalCount: 0, nodes: [] },
+                },
+                pullRequests: { nodes: [] },
               },
-              pullRequests: { nodes: [] },
             },
-          },
-        });
-      },
-      async () => {
-        await assert.rejects(() => fetchLiveIssueSnapshot('tok', 51), /GraphQL error/);
-      },
-    );
+          });
+        },
+        async () => {
+          await assert.rejects(() => fetchLiveIssueSnapshot('tok', 51), /GraphQL error/);
+        },
+      );
+    }
 
     // 2. fetchLiveIssueSnapshot propagates SubrequestBudget into REST comment pagination:
     // GraphQL takes slot 1, REST page 1 takes slot 2, REST page 2 throws SubrequestBudgetError at limit=2.
@@ -566,18 +589,42 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
           });
         }
         if (q.includes('is:closed -status:Done')) {
+          const cursor = JSON.parse(String(init.body)).variables?.cursor ?? null;
+          if (cursor === null) {
+            return Response.json({
+              data: {
+                node: {
+                  items: {
+                    pageInfo: { hasNextPage: true, endCursor: 'closed-p2' },
+                    nodes: [
+                      {
+                        id: 'PVTI_77',
+                        fieldValueByName: { name: 'In review' },
+                        content: {
+                          id: 'I_77',
+                          number: 77,
+                          state: 'CLOSED',
+                          repository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            });
+          }
           return Response.json({
             data: {
               node: {
                 items: {
-                  pageInfo: { hasNextPage: true },
+                  pageInfo: { hasNextPage: true, endCursor: 'closed-p3' },
                   nodes: [
                     {
-                      id: 'PVTI_77',
-                      fieldValueByName: { name: 'In review' },
+                      id: 'PVTI_78',
+                      fieldValueByName: { name: 'In progress' },
                       content: {
-                        id: 'I_77',
-                        number: 77,
+                        id: 'I_78',
+                        number: 78,
                         state: 'CLOSED',
                         repository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
                       },
@@ -595,7 +642,11 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         assert.equal(snap.openIssuesTruncated, true);
         assert.equal(snap.openPrsTruncated, true);
         assert.equal(snap.closedIssuesTruncated, true);
-        assert.deepEqual(snap.closedNeedsDone, [{ issueNumber: 77, nodeId: 'I_77', projectItemId: 'PVTI_77' }]);
+        assert.equal(snap.closedNeedsDone.length >= 2, true, 'must cursor-paginate ProjectV2 closed items');
+        assert.deepEqual(snap.closedNeedsDone.slice(0, 2), [
+          { issueNumber: 77, nodeId: 'I_77', projectItemId: 'PVTI_77' },
+          { issueNumber: 78, nodeId: 'I_78', projectItemId: 'PVTI_78' },
+        ]);
         assert.deepEqual(snap.orphanAgentPrs, [], 'must never flag orphan PRs when openIssues is truncated');
         assert.deepEqual(snap.openIssues[0].openBlockedBy, [999], 'must keep unverified body blocker fail-closed');
         assert.equal(
@@ -675,9 +726,11 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
       },
     );
 
-    // close-orphan-pr verifies live linked issue state before closing: refuses to close if live issue is OPEN!
+    // close-orphan-pr verifies live linked issue state before closing: refuses to close if live issue is OPEN,
+    // and suppresses orphan comment when suppressComment=true (kill-switch ON)!
     let liveState = 'open';
     const closedOrphans = [];
+    const orphanComments = [];
     await withMockFetch(
       async (url, init) => {
         const u = String(url);
@@ -687,6 +740,10 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         }
         if (method === 'GET' && u.includes('/issues/904/comments')) {
           return Response.json([]);
+        }
+        if (method === 'POST' && u.includes('/issues/904/comments')) {
+          orphanComments.push(JSON.parse(String(init.body)).body);
+          return Response.json({ id: 1 });
         }
         if (method === 'PATCH' && u.endsWith('/pulls/904')) {
           closedOrphans.push(904);
@@ -702,9 +759,21 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
 
         liveState = 'closed';
         await executeEffects('tok', {}, [
-          { kind: 'close-orphan-pr', issueNumber: 204, prNumber: 904, headRef: 'agent/issue-204' },
+          {
+            kind: 'close-orphan-pr',
+            issueNumber: 204,
+            prNumber: 904,
+            headRef: 'agent/issue-204',
+            suppressComment: true,
+          },
         ]);
         assert.deepEqual(closedOrphans, [904], 'closes orphan PR once live linked issue is confirmed closed');
+        assert.equal(orphanComments.length, 0, 'suppressComment=true (killSwitch ON) skips orphan comment POST');
+
+        await executeEffects('tok', {}, [
+          { kind: 'close-orphan-pr', issueNumber: 204, prNumber: 904, headRef: 'agent/issue-204' },
+        ]);
+        assert.equal(orphanComments.length, 1);
       },
     );
   });

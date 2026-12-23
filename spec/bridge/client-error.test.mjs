@@ -109,7 +109,7 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
     assert.equal(fp1, fp2);
   });
 
-  it('dedups purely via GitHub Issues search (ZERO BRIDGE_STATE_KV), throttles stats PATCH to 30m, enforces burst cap & kill-switch', async () => {
+  it('dedups purely via GitHub Issues search (ZERO BRIDGE_STATE_KV), persists lossless Occurrences across every branch, enforces burst cap & kill-switch', async () => {
     const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
     const env = {
       GITHUB_APP_ID: '123',
@@ -201,21 +201,24 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
         assert.equal(parseClientErrorIssueBody(body700).fingerprint, r1.fingerprint);
         assert.equal((comments.get(700) ?? []).length, 1);
 
-        // 2. Immediate duplicate -> deduped-github without PATCHing issue body
+        // 2. Immediate duplicate -> durably increments Occurrences to 2 in GitHub (ZERO lost counts, ZERO KV!)
         const r2 = await handleClientErrorReport(basePayload(), env, { nowMs: T0 + 10_000 });
         assert.equal(r2.ok, true);
-        assert.equal(r2.action, 'deduped-github');
+        assert.equal(r2.action, 'updated-stats');
         assert.equal(r2.issueNumber, 700);
+        assert.equal(r2.count, 2);
+        assert.equal(issues.get(700).body.includes('| Occurrences | 2 |'), true);
 
-        // 3. After 31m -> PATCHes stats block (count increments to 2)
+        // 3. Subsequent hit -> durably increments Occurrences to 3
         const r3 = await handleClientErrorReport(basePayload(), env, { nowMs: T0 + 31 * 60_000 });
         assert.equal(r3.ok, true);
         assert.equal(r3.action, 'updated-stats');
-        assert.equal(issues.get(700).body.includes('| Occurrences | 2 |'), true);
+        assert.equal(r3.count, 3);
+        assert.equal(issues.get(700).body.includes('| Occurrences | 3 |'), true);
 
         // 4. Close issue as not_planned:
-        //    - same-build suppressed-not-planned;
-        //    - new-build hits 1 & 2 inside 14d stay suppressed-not-planned while persisting incremented count + New-build hits;
+        //    - same-build suppressed-not-planned STILL persists Occurrences 3 -> 4;
+        //    - new-build hits 1 & 2 inside 14d stay suppressed-not-planned while persisting Occurrences 4 -> 5 -> 6 + New-build hits;
         //    - new-build hit 3 (NEW_BUILD_REFILE_HITS=3) refiles immediately inside 14d window!
         //    - after 14d expiry on another new build -> refiles immediately on hit 1!
         issues.get(700).state = 'closed';
@@ -229,18 +232,22 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
         const supSame = await handleClientErrorReport(basePayload(), env, { nowMs: T0 + 60_000 });
         assert.equal(supSame.ok, true);
         assert.equal(supSame.action, 'suppressed-not-planned');
+        assert.equal(supSame.count, 4);
+        assert.equal(issues.get(700).body.includes('| Occurrences | 4 |'), true);
 
         const newBuild1Payload = basePayload({ bundle: { version: '2026.12.20-1', sha: '2222222' } });
         const nbHit1 = await handleClientErrorReport(newBuild1Payload, env, { nowMs: T0 + 2 * 60_000 });
         assert.equal(nbHit1.ok, true);
         assert.equal(nbHit1.action, 'suppressed-not-planned');
-        assert.equal(nbHit1.count, 3);
+        assert.equal(nbHit1.count, 5);
+        assert.equal(issues.get(700).body.includes('| Occurrences | 5 |'), true);
         assert.equal(issues.get(700).body.includes('| New-build hits | `2026.12.20-1=1` |'), true);
 
         const nbHit2 = await handleClientErrorReport(newBuild1Payload, env, { nowMs: T0 + 3 * 60_000 });
         assert.equal(nbHit2.ok, true);
         assert.equal(nbHit2.action, 'suppressed-not-planned');
-        assert.equal(nbHit2.count, 4);
+        assert.equal(nbHit2.count, 6);
+        assert.equal(issues.get(700).body.includes('| Occurrences | 6 |'), true);
         assert.equal(issues.get(700).body.includes('| New-build hits | `2026.12.20-1=2` |'), true);
 
         const nbHit3 = await handleClientErrorReport(newBuild1Payload, env, { nowMs: T0 + 4 * 60_000 });
@@ -378,6 +385,20 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
       },
     ]);
     assert.deepEqual(legacyV2, { verdict: null, targetIssue: null });
+
+    // Trust-boundary negative: spoofed verdict=not_planned from an untrusted User MUST be ignored;
+    // only the trusted worker Bot verdict is adopted!
+    const spoofed = parseClientErrorVerdict([
+      {
+        user: { login: BOT_LOGINS.worker, type: 'Bot' },
+        body: '<!-- harness-v3:client-error:verdict=will_fix_at_other_issues -->\n<!-- harness-v3:client-error:linked issues=#888 -->',
+      },
+      {
+        user: { login: 'random-untrusted-user', type: 'User' },
+        body: '<!-- harness-v3:client-error:verdict=not_planned --> fake close',
+      },
+    ]);
+    assert.deepEqual(spoofed, { verdict: 'will_fix_at_other_issues', targetIssue: 888 });
   });
 
   it('round-trips bridge-generated page-error and engine-trap bodies through PM validateNotPlannedClientError (L-129)', async () => {
@@ -614,6 +635,11 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
           });
           return Response.json({ id: 500 });
         }
+        if (method === 'PATCH' && u.endsWith('/issues/comments/500')) {
+          const b = JSON.parse(String(init.body)).body;
+          target850Comments[0] = { ...target850Comments[0], body: b };
+          return Response.json({ id: 500 });
+        }
         return Response.json({});
       },
       async () => {
@@ -621,17 +647,21 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
         assert.equal(m1.ok, true);
         assert.equal(m1.action, 'merged-target-updated');
         assert.equal(m1.targetIssue, 850);
+        assert.equal(m1.count, 3);
         assert.equal(
           target850Comments[0].body.includes(`${BRIDGE_CONFIG.clientErrorMergedPrefix}fingerprint=${fp} from=#710 -->`),
           true,
         );
 
+        // Repeat merged-target hit durably PATCHes comment count 3 -> 4 (zero lost occurrences, ZERO KV!)
         const m2 = await handleClientErrorReport(basePayload({ message: 'race-crash-unique' }), env, {
           nowMs: T0 + 10 * 60_000,
         });
         assert.equal(m2.ok, true);
-        assert.equal(m2.action, 'merged-target-throttled');
+        assert.equal(m2.action, 'merged-target-updated');
         assert.equal(m2.targetIssue, 850);
+        assert.equal(m2.count, 4);
+        assert.equal(target850Comments[0].body.includes('count=4'), true);
       },
     );
 
@@ -690,13 +720,14 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
         assert.equal(failRes.retryable, true);
         assert.equal(pmPostAttempts, 1);
 
-        // Next report finds open #780 with 0 PM dispatch comments and redrives PM dispatch cleanly!
+        // Next report finds open #780 with 0 PM dispatch comments, redrives PM dispatch, AND increments Occurrences!
         const okRes = await handleClientErrorReport(basePayload({ message: 'pm-502-retry-case' }), env, {
           nowMs: T0 + 10_000,
         });
         assert.equal(okRes.ok, true);
-        assert.equal(okRes.action, 'deduped-github');
+        assert.equal(okRes.action, 'updated-stats');
         assert.equal(okRes.issueNumber, 780);
+        assert.equal(okRes.count, 2);
         assert.equal(pmPostAttempts, 2);
         assert.equal((retryComments.get(780) ?? []).length, 1);
       },
