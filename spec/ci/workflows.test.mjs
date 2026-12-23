@@ -351,7 +351,7 @@ describe('Harness V3 GitHub Actions topology & supply-chain invariants (parsed Y
     assert.deepEqual(Object.keys(dispatchDoc.permissions ?? {}), [], 'dispatch.yml top-level permissions must be {}');
   });
 
-  it('ci.yml emits exact ruleset #28476868 required check names and hardened deploy-prod', () => {
+  it('ci.yml emits exact ruleset #28476868 required check names and hardened deploy-prod', async () => {
     const ci = parseYaml(fs.readFileSync(path.join(WF_DIR, 'ci.yml'), 'utf8'));
     const jobNames = Object.values(ci.jobs).map((j) => j.name);
     assert.ok(jobNames.includes('Merge Gate (app-ci)'), 'ci.yml must emit exact job name "Merge Gate (app-ci)"');
@@ -360,6 +360,62 @@ describe('Harness V3 GitHub Actions topology & supply-chain invariants (parsed Y
       'ci.yml must emit exact job name "Merge Gate (engine-build)"',
     );
     assert.deepEqual(ci.jobs['deploy-prod'].permissions, { contents: 'read', actions: 'read' });
+    const deployIf = String(ci.jobs['deploy-prod'].if ?? '');
+    assert.match(deployIf, /needs\.tier0\.result == 'success'/);
+    assert.match(deployIf, /needs\.plan\.outputs\.skip_tier1 == 'true'/);
+    assert.match(deployIf, /needs\.e2e\.result == 'success' && needs\.perf-gate\.result == 'success'/);
+    const { TIER1_E2E_CHECKS } = await import('../../tools/harness/auto-merge-gate.mjs');
+    const e2eShards = ci.jobs.e2e?.strategy?.matrix?.include ?? [];
+    assert.equal(e2eShards.length, 10, 'ci.yml e2e matrix must run 10 balanced parallel shards');
+    assert.deepEqual(
+      e2eShards.map((s) => `Tier-1 E2E (${s.name})`),
+      [...TIER1_E2E_CHECKS],
+      'ci.yml e2e matrix shard names must match TIER1_E2E_CHECKS verbatim',
+    );
+    const shardGroups = new Map();
+    for (const s of e2eShards) {
+      const m = /^--scenarios (\S+) --displays (\S+) --shard ([1-9])\/([2-9])$/.exec(String(s.args ?? ''));
+      assert.ok(m, `e2e shard ${s.name} must pass exact --scenarios/--displays/--shard i/n args`);
+      const [, set, display, idxStr, totalStr] = m;
+      const key = `${set}:${display}`;
+      const list = shardGroups.get(key) ?? [];
+      list.push({ name: s.name, i: Number(idxStr), n: Number(totalStr) });
+      shardGroups.set(key, list);
+    }
+    for (const [key, shards] of shardGroups) {
+      const n = shards[0].n;
+      assert.equal(shards.length, n, `${key} shard count must equal divisor ${n}`);
+      assert.deepEqual(
+        shards.map((s) => `${s.i}/${s.n}`),
+        Array.from({ length: n }, (_, k) => `${k + 1}/${n}`),
+        `${key} must partition 1/${n}..${n}/${n} without gaps or duplicates`,
+      );
+    }
+    // OPFS .crswap co-sharding invariant: delivery/lazy-all-in-engine must share a smoke-dpr1 shard with
+    // delivery/stored-copy-current so background startLazy() completes before stored-copy-current scans OPFS.
+    const { loadLegacySet } = await import('../../tools/e2e/run.mjs');
+    const { parseShard, planScenarios, rowsFor } = await import('../../tools/e2e/lib/plan.mjs');
+    const smokeAll = await loadLegacySet('smoke');
+    const dpr1Shards = shardGroups.get('smoke:4k-dpr1') ?? [];
+    const shardOfScenario = new Map();
+    for (const s of dpr1Shards) {
+      const picked = planScenarios(smokeAll, { shard: parseShard(`${s.i}/${s.n}`) });
+      const ids = rowsFor('4k-dpr1', picked).flatMap((r) => r.items.map((it) => it.sc.id));
+      for (const id of ids) shardOfScenario.set(id, s.name);
+    }
+    assert.ok(
+      shardOfScenario.has('delivery/lazy-all-in-engine'),
+      'smoke:4k-dpr1 must include delivery/lazy-all-in-engine',
+    );
+    assert.ok(
+      shardOfScenario.has('delivery/stored-copy-current'),
+      'smoke:4k-dpr1 must include delivery/stored-copy-current',
+    );
+    assert.equal(
+      shardOfScenario.get('delivery/lazy-all-in-engine'),
+      shardOfScenario.get('delivery/stored-copy-current'),
+      'delivery/lazy-all-in-engine and delivery/stored-copy-current must land in the same smoke-dpr1 shard',
+    );
     const deployRuns = (ci.jobs['deploy-prod'].steps ?? []).map((s) => s.run ?? '');
     assert.ok(
       deployRuns.some((r) => r.includes('tools/harness/post-deploy-check.sh')),
@@ -738,7 +794,7 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
     );
   });
 
-  it('merge-gate.sh and ci-plan.sh enforce exact gate & Tier-1 mode transitions', () => {
+  it('merge-gate.sh and ci-plan.sh enforce exact gate & Tier-1 mode transitions', async () => {
     const mg = path.join(REPO, 'tools', 'harness', 'merge-gate.sh');
     assert.equal(spawnSync('bash', [mg, 'app-ci', 'true', 'success', 'success', 'success']).status, 0);
     assert.equal(spawnSync('bash', [mg, 'app-ci', 'true', 'success', 'skipped', 'success']).status, 1);
@@ -764,6 +820,120 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
     assert.equal(appMode.status, 0, appMode.stderr);
     assert.match(appMode.stdout, /^mode=app$/m);
     assert.match(appMode.stdout, new RegExp(`^app_dist=app-dist-${sha}$`, 'm'));
+    assert.match(appMode.stdout, /^skip_tier1=false$/m);
+
+    // push: main fast-path skips redundant Tier-1 E2E/Perf ONLY when PUSH_MG_VERIFIED=true, Tier-0 passed,
+    // and (app mode OR engine bundle cache hit); unverified/direct pushes or cache misses MUST run full Tier-1.
+    const pushApp = spawnSync('bash', [plan], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        EVENT: 'push',
+        PUSH_MG_VERIFIED: 'true',
+        T0_RESULT: 'success',
+        T0_ENGINE: 'false',
+        T0_APP: 'true',
+        T0_SHA: sha,
+        GITHUB_SHA: sha,
+        GITHUB_RUN_ID: '123',
+      },
+    });
+    assert.equal(pushApp.status, 0, pushApp.stderr);
+    assert.match(pushApp.stdout, /^mode=app$/m);
+    assert.match(pushApp.stdout, /^skip_tier1=true$/m);
+
+    const pushAppUnverified = spawnSync('bash', [plan], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        EVENT: 'push',
+        PUSH_MG_VERIFIED: 'false',
+        T0_RESULT: 'success',
+        T0_ENGINE: 'false',
+        T0_APP: 'true',
+        T0_SHA: sha,
+        GITHUB_SHA: sha,
+        GITHUB_RUN_ID: '123',
+      },
+    });
+    assert.equal(pushAppUnverified.status, 0, pushAppUnverified.stderr);
+    assert.match(pushAppUnverified.stdout, /^mode=app$/m);
+    assert.match(pushAppUnverified.stdout, /^skip_tier1=false$/m);
+
+    const pushEngineHit = spawnSync('bash', [plan], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        EVENT: 'push',
+        PUSH_MG_VERIFIED: 'true',
+        T0_RESULT: 'success',
+        BUILD_RESULT: 'success',
+        BUILD_BUNDLE_HIT: 'true',
+        ENGINE_KEY: `engine-bundle-${sha}`,
+        GITHUB_SHA: sha,
+        GITHUB_RUN_ID: '123',
+      },
+    });
+    assert.equal(pushEngineHit.status, 0, pushEngineHit.stderr);
+    assert.match(pushEngineHit.stdout, /^mode=engine$/m);
+    assert.match(pushEngineHit.stdout, /^skip_tier1=true$/m);
+
+    // Unverified push (e.g. direct push reusing a rejected merge_group's cached bundle) MUST run full Tier-1
+    const pushEngineUnverified = spawnSync('bash', [plan], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        EVENT: 'push',
+        PUSH_MG_VERIFIED: 'false',
+        T0_RESULT: 'success',
+        BUILD_RESULT: 'success',
+        BUILD_BUNDLE_HIT: 'true',
+        ENGINE_KEY: `engine-bundle-${sha}`,
+        GITHUB_SHA: sha,
+        GITHUB_RUN_ID: '123',
+      },
+    });
+    assert.equal(pushEngineUnverified.status, 0, pushEngineUnverified.stderr);
+    assert.match(pushEngineUnverified.stdout, /^mode=engine$/m);
+    assert.match(pushEngineUnverified.stdout, /^skip_tier1=false$/m);
+
+    // Fallback: push: main engine cache MISS (or failed Tier-0) MUST run full Tier-1 E2E/Perf (skip_tier1=false)
+    const pushEngineMiss = spawnSync('bash', [plan], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        EVENT: 'push',
+        PUSH_MG_VERIFIED: 'true',
+        T0_RESULT: 'success',
+        BUILD_RESULT: 'success',
+        BUILD_BUNDLE_HIT: 'false',
+        ENGINE_KEY: `engine-bundle-${sha}`,
+        GITHUB_SHA: sha,
+        GITHUB_RUN_ID: '123',
+      },
+    });
+    assert.equal(pushEngineMiss.status, 0, pushEngineMiss.stderr);
+    assert.match(pushEngineMiss.stdout, /^mode=engine$/m);
+    assert.match(pushEngineMiss.stdout, /^skip_tier1=false$/m);
+
+    // merge_group NEVER sets skip_tier1=true even on exact bundle hit
+    const mgEngineHit = spawnSync('bash', [plan], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        EVENT: 'merge_group',
+        PUSH_MG_VERIFIED: 'true',
+        T0_RESULT: 'success',
+        BUILD_RESULT: 'success',
+        BUILD_BUNDLE_HIT: 'true',
+        ENGINE_KEY: `engine-bundle-${sha}`,
+        GITHUB_SHA: sha,
+        GITHUB_RUN_ID: '123',
+      },
+    });
+    assert.equal(mgEngineHit.status, 0, mgEngineHit.stderr);
+    assert.match(mgEngineHit.stdout, /^mode=engine$/m);
+    assert.match(mgEngineHit.stdout, /^skip_tier1=false$/m);
 
     const depPr = spawnSync('bash', [plan], {
       encoding: 'utf8',
@@ -781,6 +951,172 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
     });
     assert.equal(depPr.status, 0);
     assert.match(depPr.stdout, /^mode=none$/m);
+    assert.match(depPr.stdout, /^skip_tier1=false$/m);
+
+    // verify-engine-bundle.sh rejects unknown CLI flags fail-closed (exit 2), and run-engine-gates.sh passes
+    // --static-only ONLY on push + BUNDLE_HIT=true + PUSH_MG_VERIFIED=true
+    const badFlag = spawnSync('bash', [path.join(REPO, 'tools', 'harness', 'verify-engine-bundle.sh'), '--bogus'], {
+      encoding: 'utf8',
+    });
+    assert.equal(badFlag.status, 2);
+    const gatesSrc = fs.readFileSync(path.join(REPO, 'tools', 'harness', 'run-engine-gates.sh'), 'utf8');
+    assert.match(
+      gatesSrc,
+      /if \[ "\$\{BUNDLE_HIT:-\}" = "true" \] && \[ "\$\{GITHUB_EVENT_NAME:-\}" = "push" \] && \[ "\$\{PUSH_MG_VERIFIED:-\}" = "true" \]; then\n  bash "\$script_dir\/verify-engine-bundle\.sh" --static-only\nelse\n  bash "\$script_dir\/verify-engine-bundle\.sh"\nfi/,
+    );
+
+    // verify-push-merge-group.sh behavioral tests: verified merge_group passes; direct push, failed E2E, missing engine build, truncated jobs, and API error fail closed to verified=false
+    const vpmg = path.join(REPO, 'tools', 'harness', 'verify-push-merge-group.sh');
+    const tmpMg = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-vpmg-'));
+    try {
+      const binDir = path.join(tmpMg, 'bin');
+      fs.mkdirSync(binDir, { recursive: true });
+      const respFile = path.join(tmpMg, 'resp.json');
+      fs.writeFileSync(
+        path.join(binDir, 'gh'),
+        `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const map = JSON.parse(fs.readFileSync(${JSON.stringify(respFile)}, 'utf8'));
+const ep = args.find((a, i) => i > 0 && !a.startsWith('-')) || '';
+const hit = map[ep];
+if (!hit || hit.err) { process.exit(1); }
+process.stdout.write(JSON.stringify(hit.body) + '\\n');
+`,
+        { mode: 0o755 },
+      );
+      const runVpmg = (responses, eng = 'true') => {
+        fs.writeFileSync(respFile, JSON.stringify(responses));
+        const ghOut = path.join(tmpMg, 'gh-out');
+        fs.writeFileSync(ghOut, '');
+        const res = spawnSync('bash', [vpmg], {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            PATH: `${binDir}:${process.env.PATH}`,
+            GH_REPO: 'org/repo',
+            GITHUB_SHA: sha,
+            GITHUB_REF: 'refs/heads/main',
+            ENGINE_CHANGED: eng,
+            GITHUB_OUTPUT: ghOut,
+            VERIFY_PUSH_MG_RETRY_DELAYS: '0 0 0',
+          },
+        });
+        assert.equal(res.status, 0, res.stderr);
+        return fs.readFileSync(ghOut, 'utf8').trim();
+      };
+      const { TIER1_E2E_CHECKS } = await import('../../tools/harness/auto-merge-gate.mjs');
+      const baseJobs = [
+        {
+          name: 'Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)',
+          status: 'completed',
+          conclusion: 'success',
+        },
+        { name: 'Build Engine & Bundle (Zero-emsdk Cached)', status: 'completed', conclusion: 'success' },
+        ...TIER1_E2E_CHECKS.map((name) => ({ name, status: 'completed', conclusion: 'success' })),
+        { name: 'Tier-1 Perf Gate (L-105)', status: 'completed', conclusion: 'success' },
+        { name: 'Merge Gate (app-ci)', status: 'completed', conclusion: 'success' },
+        { name: 'Merge Gate (engine-build)', status: 'completed', conclusion: 'success' },
+      ];
+      const runsEp = `repos/org/repo/actions/workflows/ci.yml/runs?event=merge_group&head_sha=${sha}&per_page=20`;
+      const jobsEp = 'repos/org/repo/actions/runs/9001/jobs?per_page=100';
+
+      assert.equal(
+        runVpmg({
+          [runsEp]: {
+            body: {
+              workflow_runs: [
+                { id: 9001, event: 'merge_group', head_sha: sha, status: 'completed', conclusion: 'success' },
+              ],
+            },
+          },
+          [jobsEp]: { body: { total_count: baseJobs.length, jobs: baseJobs } },
+        }),
+        'verified=true',
+      );
+      // Missing any 1 of the 10 required Tier-1 E2E shards -> verified=false (fail-closed)
+      const missingOneShardJobs = baseJobs.filter((j) => j.name !== TIER1_E2E_CHECKS.at(-1));
+      assert.equal(
+        runVpmg({
+          [runsEp]: {
+            body: {
+              workflow_runs: [
+                { id: 9001, event: 'merge_group', head_sha: sha, status: 'completed', conclusion: 'success' },
+              ],
+            },
+          },
+          [jobsEp]: { body: { total_count: missingOneShardJobs.length, jobs: missingOneShardJobs } },
+        }),
+        'verified=false',
+      );
+      // Direct push (no merge_group run for SHA) -> verified=false
+      assert.equal(runVpmg({ [runsEp]: { body: { workflow_runs: [] } } }), 'verified=false');
+      // Rejected merge_group run -> verified=false
+      assert.equal(
+        runVpmg({
+          [runsEp]: {
+            body: {
+              workflow_runs: [
+                { id: 9001, event: 'merge_group', head_sha: sha, status: 'completed', conclusion: 'failure' },
+              ],
+            },
+          },
+        }),
+        'verified=false',
+      );
+      // Missing Build Engine when ENGINE_CHANGED=true -> verified=false (passes when ENGINE_CHANGED=false)
+      const noEngJobs = baseJobs.filter((j) => j.name !== 'Build Engine & Bundle (Zero-emsdk Cached)');
+      assert.equal(
+        runVpmg(
+          {
+            [runsEp]: {
+              body: {
+                workflow_runs: [
+                  { id: 9001, event: 'merge_group', head_sha: sha, status: 'completed', conclusion: 'success' },
+                ],
+              },
+            },
+            [jobsEp]: { body: { total_count: noEngJobs.length, jobs: noEngJobs } },
+          },
+          'true',
+        ),
+        'verified=false',
+      );
+      assert.equal(
+        runVpmg(
+          {
+            [runsEp]: {
+              body: {
+                workflow_runs: [
+                  { id: 9001, event: 'merge_group', head_sha: sha, status: 'completed', conclusion: 'success' },
+                ],
+              },
+            },
+            [jobsEp]: { body: { total_count: noEngJobs.length, jobs: noEngJobs } },
+          },
+          'false',
+        ),
+        'verified=true',
+      );
+      // Truncated jobs page -> verified=false
+      assert.equal(
+        runVpmg({
+          [runsEp]: {
+            body: {
+              workflow_runs: [
+                { id: 9001, event: 'merge_group', head_sha: sha, status: 'completed', conclusion: 'success' },
+              ],
+            },
+          },
+          [jobsEp]: { body: { total_count: 150, jobs: baseJobs } },
+        }),
+        'verified=false',
+      );
+      // API failure -> verified=false
+      assert.equal(runVpmg({ [runsEp]: { err: true } }), 'verified=false');
+    } finally {
+      fs.rmSync(tmpMg, { recursive: true, force: true });
+    }
   });
 
   it('quarantine-matrix.mjs shards heavy areas and validates display axes (E2E-03/11)', async () => {

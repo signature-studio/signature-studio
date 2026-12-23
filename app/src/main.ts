@@ -271,6 +271,8 @@ interface AppApi {
   interpStats(): Promise<{ calls: number; insns: number; top: { va: string; calls: number; insns: number }[] } | null>;
   /** UTF-16 caption read from the guest's View FPS control, or null when it is not showing FPS. */
   guestFrameRate: string | null;
+  /** the top bar's CPU Load caption ("N%", the gauge's ValueText from the CPU Load History's newest sample), or null when the field shows none */
+  guestCpuLoad: string | null;
   /** #1358 (a test aid, the measurement only calls it): the text the engine's memory holds for the markers, read without writing it (ASCII and UTF-16LE); radius > 0 also lists the printable runs near each place (of at least minRun characters, 2 by default) */
   guestText(
     markers: string[],
@@ -432,6 +434,7 @@ const app: AppApi = {
     return { width: d.width, height: d.height, sha256: await sha256Hex(new Uint8Array(d.data)) };
   },
   guestFrameRate: null,
+  guestCpuLoad: null,
   guestText: (markers, radius = 0, minRun) => client.guestText(markers, radius, minRun),
   deskDumpBase64: async (peek = false) => {
     const d = await client.deskDump(peek);
@@ -1345,6 +1348,9 @@ const client = new EngineClient({
     viewFps = enabled;
     resetFrameRate();
   },
+  cpuLoadLabel(caption) {
+    app.guestCpuLoad = caption;
+  },
   dwmLatched(hz) {
     addLog(
       'info',
@@ -1499,6 +1505,7 @@ const client = new EngineClient({
   exit(info) {
     viewFps = false;
     app.guestFrameRate = null;
+    app.guestCpuLoad = null;
     resetFrameRate();
     detachedDesktop.close();
     if (info.restart && cancelPendingReload === null) {

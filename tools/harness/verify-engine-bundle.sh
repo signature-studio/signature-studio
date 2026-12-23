@@ -1,8 +1,23 @@
 #!/usr/bin/env bash
-# tools/harness/verify-engine-bundle.sh
+# tools/harness/verify-engine-bundle.sh [--static-only]
 # Verifies internal bundle consistency: manifest, brotli asset SHA-256 + SHA256SUMS integrity,
-# recursive raw/br tree walk, boot telemetry + <=15s boot gate, and welcome-flow (startStalls == 0).
+# recursive raw/br tree walk, and (unless --static-only on push:main exact bundle-hit fast-path)
+# boot telemetry + <=15s boot gate and welcome-flow (startStalls == 0).
 set -euo pipefail
+
+static_only=false
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --static-only)
+      static_only=true
+      shift
+      ;;
+    *)
+      echo "usage: verify-engine-bundle.sh [--static-only]" >&2
+      exit 2
+      ;;
+  esac
+done
 
 jq -e --arg o resources/System/Internet/error-offline.html \
   '(.lazy | any(.path == $o)) and (.lazy | any(.path == "seed/resources/System/Languages/de.moe")) and (.lazy | any(.path == "seed/resources/System/Languages/de.svg")) and (.lazy | any(.path | test("^ilsvg_x64\\.[0-9a-f]+\\.wasm$")))' \
@@ -126,6 +141,11 @@ walkBundleTree("raw");
 walkBundleTree("br");
 console.log(`verify-engine-bundle: verified ${brHashes.size} brotli assets and ${sumEntries.size} SHA256SUMS entries (${walkedFiles} files)`);
 '
+
+if [ "$static_only" = "true" ]; then
+  echo "verify-engine-bundle: --static-only complete (skipping redundant runtime boot/welcome-flow on push:main bundle hit)"
+  exit 0
+fi
 
 boot_rc=0
 node tools/boot-check/boot-bundle.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" > "${RUNNER_TEMP:?RUNNER_TEMP required}/boot.json" || boot_rc=$?

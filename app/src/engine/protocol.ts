@@ -214,6 +214,7 @@ export type FromWorker =
   | { t: 'desk-dump-error'; message: string }
   | { t: 'guest-text'; memBytes: number; best: GuestTextBest | null; near: GuestTextNear[] }
   | { t: 'frame-rate-label'; enabled: boolean; caption: string | null }
+  | { t: 'cpu-load-label'; caption: string | null }
   /** decision 0223: what the operating system says that is not a picture: the cursor SetCursor chose (low 32 bits of the handle, standard cursor identifier, module cursor) and the title of the foreground (active) window; sent when it changed */
   | {
       t: 'osstate';

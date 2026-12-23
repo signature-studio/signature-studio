@@ -38,7 +38,7 @@ runs:
           lift/target/wasm32-unknown-unknown/release
           lift/crates/ss-interp/target/wasm32-unknown-unknown/release
           ~/.cargo/registry/cache
-        key: rust-ss-build-v3-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**', 'ci/external-installers.txt') }}
+        key: rust-ss-build-v3-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**', '!lift/crates/**/target/**', 'ci/external-installers.txt') }}
         restore-keys: rust-ss-build-v3-
     - uses: runs-on/cache/restore@v5.0.7
       env:

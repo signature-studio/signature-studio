@@ -44,20 +44,21 @@ export function isLlmReviewCheck(name = '', run = null) {
   );
 }
 
-export const ENGINE_E2E_CHECKS = Object.freeze([
-  'Tier-1 E2E (smoke-dpr1)',
-  'Tier-1 E2E (smoke-dpr2)',
-  'Tier-1 E2E (regression-dpr1)',
-  'Tier-1 E2E (regression-dpr2)',
-  'Tier-1 Perf Gate (L-105)',
+export const CHECK_PERF_GATE = 'Tier-1 Perf Gate (L-105)';
+export const TIER1_E2E_CHECKS = Object.freeze([
+  'Tier-1 E2E (smoke-dpr1-1of2)',
+  'Tier-1 E2E (smoke-dpr1-2of2)',
+  'Tier-1 E2E (smoke-dpr2-1of2)',
+  'Tier-1 E2E (smoke-dpr2-2of2)',
+  'Tier-1 E2E (regression-dpr1-1of3)',
+  'Tier-1 E2E (regression-dpr1-2of3)',
+  'Tier-1 E2E (regression-dpr1-3of3)',
+  'Tier-1 E2E (regression-dpr2-1of3)',
+  'Tier-1 E2E (regression-dpr2-2of3)',
+  'Tier-1 E2E (regression-dpr2-3of3)',
 ]);
-export const APP_E2E_CHECKS = Object.freeze([
-  'Tier-1 E2E (smoke-dpr1)',
-  'Tier-1 E2E (smoke-dpr2)',
-  'Tier-1 E2E (regression-dpr1)',
-  'Tier-1 E2E (regression-dpr2)',
-  'Tier-1 Perf Gate (L-105)',
-]);
+export const ENGINE_E2E_CHECKS = Object.freeze([...TIER1_E2E_CHECKS, CHECK_PERF_GATE]);
+export const APP_E2E_CHECKS = Object.freeze([...TIER1_E2E_CHECKS, CHECK_PERF_GATE]);
 
 const FAILING_CONCLUSIONS = new Set([
   'failure',
@@ -209,6 +210,23 @@ export function touchesProtectedHarness(files = []) {
   );
 }
 
+const CI_EXECUTED_HARNESS_FILES = new Set([
+  'tools/harness/setup-trusted-ref.sh',
+  'tools/harness/read-endpoint.mjs',
+  'tools/harness/verify-deploy-head.sh',
+  'tools/harness/post-deploy-check.sh',
+  'tools/harness/ci-plan.sh',
+  'tools/harness/merge-gate.sh',
+  'tools/harness/detect-engine-scope.sh',
+  'tools/harness/verify-merge-group.mjs',
+  'tools/harness/verify-push-merge-group.sh',
+  'tools/harness/external-extra-mode.mjs',
+  'tools/harness/constants.mjs',
+  'tools/harness/run-scrubbed.sh',
+  'tools/harness/run-tier0.sh',
+  'tools/harness/dependabot-pr.mjs',
+]);
+
 export function detectPrScope(files = []) {
   const names = files.flatMap(fileNames);
   const engineChanged = names.some(
@@ -229,14 +247,15 @@ export function detectPrScope(files = []) {
   const appOrHarnessChanged = names.some(
     (p) =>
       p.startsWith('app/') ||
-      p.startsWith('guard/') ||
       p.startsWith('tools/e2e/') ||
       p.startsWith('tools/ab/') ||
-      p.startsWith('tools/harness/') ||
       p.startsWith('tools/perf-gate/') ||
-      p.startsWith('spec/') ||
+      p.startsWith('tools/boot-check/') ||
+      p.startsWith('tools/smoke/') ||
       p === '.github/workflows/ci.yml' ||
-      p.startsWith('.github/actions/'),
+      p.startsWith('.github/actions/') ||
+      CI_EXECUTED_HARNESS_FILES.has(p) ||
+      /^tools\/harness\/run-dependabot-[^/]+\.sh$/.test(p),
   );
   return { engineChanged, appOrHarnessChanged };
 }

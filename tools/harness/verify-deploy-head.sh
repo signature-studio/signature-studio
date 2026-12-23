@@ -78,9 +78,10 @@ if ! jq -e '(.files | type) == "array" and (.files | length) > 0 and (.files | l
   exit 1
 fi
 
-# Production build, gate & runtime scope (GHS-06 / C-07): exact union of app_diff and eng_diff so no
-# failed/deployed gate, guard, spec, E2E, perf-gate, app, engine, or workflow commit is bypassed while
-# preserving rollback-safe non-starving deploy semantics (allowing ahead commits not yet deployed to prod).
+# Production build, gate & runtime rollback-protection scope (GHS-06 / C-07): intentionally
+# conservative superset covering app, engine, guards, specs, E2E, perf-gate, and CI workflow/action
+# paths so no deployed gate or runtime commit is rolled back while preserving non-starving deploy
+# semantics (allowing ahead commits not yet deployed to prod).
 PROD_RUNTIME_SCOPE_RE='^(app/|lift/|ci/|inputs/|guard/|spec/|tools/e2e/|tools/ab/|tools/perf-gate/|tools/(installer-.*|place-plugin-dlls)\.mjs$|tools/(external-inputs|plugin-layout)/|tools/harness/((run-tier0|detect-engine-scope|run-engine-|extract-|bundle-cache-key|verify-engine-bundle).*\.sh)$|\.github/workflows/ci\.yml$|\.github/actions/)'
 
 in_scope=$(jq -r --arg re "$PROD_RUNTIME_SCOPE_RE" '

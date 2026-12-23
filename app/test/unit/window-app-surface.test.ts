@@ -20,6 +20,7 @@ const TELEMETRY = [
   'readbackDesk',
   'guestText',
   'guestFrameRate',
+  'guestCpuLoad',
   'perf',
   'fileDlg',
   'saved',
