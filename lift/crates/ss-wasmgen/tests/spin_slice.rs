@@ -84,7 +84,7 @@ const [wasmF, spinF, plainF] = process.argv.slice(2);
 const mem=new WebAssembly.Memory({initial:128,maximum:32768,shared:true});
 const dv=new DataView(mem.buffer);
 const m=new WebAssembly.Module(fs.readFileSync(wasmF));
-const imports={c:{memory:mem,__tls_base:new WebAssembly.Global({value:'i32',mutable:true},0)}};
+const imports={c:{memory:mem,ss_ctx: new WebAssembly.Global({value:'i32'},0x2000), ss_teb: new WebAssembly.Global({value:'i32'},0x1000), ss_dispatch_hook: new WebAssembly.Global({value:'i32'},0x3318), __tls_base:new WebAssembly.Global({value:'i32',mutable:true},0)}};
 const calls={};
 for (const i of WebAssembly.Module.imports(m)) {
   if (i.kind!=='function') continue;
@@ -111,14 +111,14 @@ fn a_loop_with_a_pause_calls_the_spin_slice_and_other_loops_the_loop_slice() {
     ci.insert("dummy".into(), "ss_imp_dummy".into());
     let conf = Config {
         hybrid_r: Some(0x2000),
-        tls_ctx: Some(0x2000),
+        tls_ctx: true,
         hybrid_x: Some(0x2200),
         hybrid_mx: Some((0x3000, 0x3100)),
         c_imports: Some(ci),
         mem_import: Some(("c".into(), "memory".into())),
-        teb: Some(0x1000),
+        teb: true,
         hybrid_progress: Some(0x3200),
-        hybrid_dispatch: Some((0x3308, 0x3310, 0x3318)),
+        hybrid_dispatch: Some((0x3308, 0x3310)),
         ..Config::default()
     };
     let c = compile(&data, &[0x401000, 0x401020], &[], &conf).expect("compile");

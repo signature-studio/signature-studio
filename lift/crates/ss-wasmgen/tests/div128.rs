@@ -76,7 +76,7 @@ fn have(tool: &str) -> bool {
 fn hyb_conf() -> Config {
     Config {
         hybrid_r: Some(0x2000),
-        tls_ctx: Some(0x1000),
+        tls_ctx: true,
         hybrid_x: Some(0x2200),
         c_imports: Some(HashMap::new()),
         mem_import: Some(("c".into(), "memory".into())),
@@ -245,7 +245,7 @@ fn run_hybrid(name: &str, code: &[u8], cases: &[Case]) -> Vec<Outcome> {
              const mem=new WebAssembly.Memory({initial:16,maximum:65536,shared:true});\n\
              const tls=new WebAssembly.Global({value:'i32',mutable:true},0x1000);\n\
              const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));\n\
-             const imp={c:{memory:mem,__tls_base:tls}};\n\
+             const imp={c:{memory:mem,ss_ctx: new WebAssembly.Global({value:'i32'},0x1000), ss_teb: new WebAssembly.Global({value:'i32'},0x1000), ss_dispatch_hook: new WebAssembly.Global({value:'i32'},0x3318), __tls_base:tls}};\n\
              for(const x of WebAssembly.Module.imports(m)){if(x.kind==='function'&&!imp.c[x.name])imp.c[x.name]=()=>{throw new Error('unexp '+x.name);};}\n\
              const i=new WebAssembly.Instance(m,imp);\n\
              const dv=new DataView(mem.buffer);\n\

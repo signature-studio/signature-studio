@@ -7,8 +7,6 @@ lift/out-app/dll
 lift/harness/hyb/h.args
 --work
 lift/out-app/hyb
---link-map
-lift/out-app/web/link.map
 --c-part
 lift/out-app/web/sigengine.c.opt.wasm
 --out

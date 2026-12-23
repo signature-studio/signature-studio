@@ -70,14 +70,14 @@ fn conf(only: &[u64], dispatch: bool) -> Config {
     ci.insert("dummy".into(), "ss_imp_dummy".into());
     Config {
         hybrid_r: Some(0x2000),
-        tls_ctx: Some(0x2000),
+        tls_ctx: true,
         hybrid_x: Some(0x2200),
         hybrid_mx: Some((0x3000, 0x3100)),
         hybrid_progress: Some(0x3300),
-        hybrid_dispatch: if dispatch { Some((0x3308, 0x3310, 0x3318)) } else { None },
+        hybrid_dispatch: if dispatch { Some((0x3308, 0x3310)) } else { None },
         c_imports: Some(ci),
         mem_import: Some(("c".into(), "memory".into())),
-        teb: Some(0x1000),
+        teb: true,
         hybrid_only: Some(only.iter().copied().collect::<HashSet<u64>>()),
         ..Config::default()
     }
@@ -111,7 +111,7 @@ const dv = new DataView(mem.buffer);
 const m = new WebAssembly.Module(fs.readFileSync(wasmF));
 const R = 0x2000, FL = 0x2100, X = 0x2200, PC = 0x2348, LIM = 0x2350, LAND = 0x2358, HOOK = 0x3318;
 let dispatches = 0, slices = 0, unknown = 0, inst;
-const imports = { c: { memory: mem, __tls_base: new WebAssembly.Global({ value: 'i32', mutable: true }, 0) } };
+const imports = { c: { memory: mem, ss_ctx: new WebAssembly.Global({value:'i32'},0x2000), ss_teb: new WebAssembly.Global({value:'i32'},0x1000), ss_dispatch_hook: new WebAssembly.Global({value:'i32'},0x3318), __tls_base: new WebAssembly.Global({ value: 'i32', mutable: true }, 0) } };
 for (const i of WebAssembly.Module.imports(m)) {
   if (i.kind !== 'function') continue;
   imports[i.module] = imports[i.module] || {};
@@ -584,7 +584,7 @@ const dv = new DataView(mem.buffer);
 const m = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 const R = 0x2000, PC = 0x2348, LIM = 0x2350, LAND = 0x2358, HOOK = 0x3318;
 let dispatches = 0, slices = 0;
-const imports = {{ c: {{ memory: mem, __tls_base: new WebAssembly.Global({{ value: 'i32', mutable: true }}, 0) }} }};
+const imports = {{ c: {{ memory: mem, ss_ctx: new WebAssembly.Global({{value:'i32'}},0x2000), ss_teb: new WebAssembly.Global({{value:'i32'}},0x1000), ss_dispatch_hook: new WebAssembly.Global({{value:'i32'}},0x3318), __tls_base: new WebAssembly.Global({{ value: 'i32', mutable: true }}, 0) }} }};
 for (const i of WebAssembly.Module.imports(m)) {{
   if (i.kind !== 'function') continue;
   imports[i.module] = imports[i.module] || {{}};

@@ -10,8 +10,8 @@ fn usage() -> ExitCode {
     eprintln!(
         "       ss-wasmgen hybrid-n0 --modules TSV --lists DIR --dll-dir DIR --args FILE --work DIR --out-rsp FILE"
     );
-    eprintln!("       ss-wasmgen hybrid --modules TSV [--lists DIR] --dll-dir DIR --args FILE --work DIR --link-map FILE --c-part FILE --out FILE --wasm-opt BIN --wasm-opt-args FILE --wasm-merge BIN --features FILE [--separate NAME[,NAME..] --separate-dir DIR]");
-    eprintln!("usage: ss-wasmgen FILE OUT.wasm [--pdata] [--reloc-seeds] [--rva-tables TABLES.txt] [--seeds SEEDS.txt] [--teb ADDR] [--hybrid-r ADDR --hybrid-x ADDR --hybrid-mx MXCSR BUF --hybrid-progress ADDR [--hybrid-dispatch LIMIT LANDING HOOK] [--tls-ctx OFFSET] --hybrid-only LIST --c-imports FILE --mem-import MODULE.NAME] [--report OUT.tsv]   (test and measurement entries: --export-all | --export VA[,VA..], --roots VA,.., --select-file FILE, --rel-sites FILE, --adapt-all, --census, --mx-force-slow)");
+    eprintln!("       ss-wasmgen hybrid --modules TSV [--lists DIR] --dll-dir DIR --args FILE --work DIR --c-part FILE --out FILE --wasm-opt BIN --wasm-opt-args FILE --wasm-merge BIN --features FILE [--separate NAME[,NAME..] --separate-dir DIR]");
+    eprintln!("usage: ss-wasmgen FILE OUT.wasm [--pdata] [--reloc-seeds] [--rva-tables TABLES.txt] [--seeds SEEDS.txt] [--teb] [--hybrid-r ADDR --hybrid-x ADDR --hybrid-mx MXCSR BUF --hybrid-progress ADDR [--hybrid-dispatch LIMIT LANDING] [--tls-ctx] --hybrid-only LIST --c-imports FILE --mem-import MODULE.NAME] [--report OUT.tsv]   (test and measurement entries: --export-all | --export VA[,VA..], --roots VA,.., --select-file FILE, --rel-sites FILE, --adapt-all, --census, --mx-force-slow)");
     ExitCode::from(64)
 }
 
@@ -115,10 +115,7 @@ fn compile_cli(args: &[String]) -> ExitCode {
                 );
                 i += 1;
             }
-            "--tls-ctx" if i + 1 < args.len() => {
-                conf.tls_ctx = parse_hex(&args[i + 1]).map(|v| v as u32);
-                i += 1;
-            }
+            "--tls-ctx" => conf.tls_ctx = true,
             "--mem-import" if i + 1 < args.len() => {
                 let (m, n) = args[i + 1].split_once('.').expect("--mem-import MODULE.NAME");
                 conf.mem_import = Some((m.to_string(), n.to_string()));
@@ -135,10 +132,10 @@ fn compile_cli(args: &[String]) -> ExitCode {
                 ));
                 i += 2;
             }
-            "--hybrid-dispatch" if i + 3 < args.len() => {
-                let p = |k: usize| parse_hex(&args[i + k]).expect("--hybrid-dispatch LIMIT LANDING HOOK") as u32;
-                conf.hybrid_dispatch = Some((p(1), p(2), p(3)));
-                i += 3;
+            "--hybrid-dispatch" if i + 2 < args.len() => {
+                let p = |k: usize| parse_hex(&args[i + k]).expect("--hybrid-dispatch LIMIT LANDING") as u32;
+                conf.hybrid_dispatch = Some((p(1), p(2)));
+                i += 2;
             }
             "--hybrid-progress" if i + 1 < args.len() => {
                 conf.hybrid_progress = parse_hex(&args[i + 1]).map(|v| v as u32);
@@ -149,10 +146,7 @@ fn compile_cli(args: &[String]) -> ExitCode {
                 i += 1;
             }
             "--mx-force-slow" => ss_wasmgen::lower::MX_FORCE_SLOW.store(true, std::sync::atomic::Ordering::Relaxed),
-            "--teb" if i + 1 < args.len() => {
-                conf.teb = parse_hex(&args[i + 1]).map(|v| v as u32);
-                i += 1;
-            }
+            "--teb" => conf.teb = true,
             "--export-all" => conf.export = Some(Default::default()),
             "--export" if i + 1 < args.len() => {
                 conf.export = Some(args[i + 1].split(',').filter_map(parse_hex).collect());

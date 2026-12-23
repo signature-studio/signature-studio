@@ -89,12 +89,12 @@ fn a_demoted_resolved_jump_does_not_change_the_progress_count() {
         ci.insert("dummy".into(), "ss_imp_dummy".into());
         let conf = Config {
             hybrid_r: Some(0x2000),
-            tls_ctx: Some(0x2000),
+            tls_ctx: true,
             hybrid_x: Some(0x2200),
             hybrid_mx: Some((0x3000, 0x3100)),
             c_imports: Some(ci),
             mem_import: Some(("c".into(), "memory".into())),
-            teb: Some(0x1000),
+            teb: true,
             hybrid_progress: progress,
             ..Config::default()
         };
@@ -116,7 +116,7 @@ fn a_demoted_resolved_jump_does_not_change_the_progress_count() {
         std::fs::write(
             &js,
             "const fs=require('fs');const mem=new WebAssembly.Memory({initial:128,maximum:32768,shared:true});const dv=new DataView(mem.buffer);const m=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\
-             const imports={c:{memory:mem,__tls_base:new WebAssembly.Global({value:'i32',mutable:true},0)}};for(const i of WebAssembly.Module.imports(m)){if(i.kind!=='function')continue;imports[i.module]=imports[i.module]||{};imports[i.module][i.name]=()=>{throw new Error('unexpected '+i.name)};}\
+             const imports={c:{memory:mem,ss_ctx: new WebAssembly.Global({value:'i32'},0x2000), ss_teb: new WebAssembly.Global({value:'i32'},0x1000), ss_dispatch_hook: new WebAssembly.Global({value:'i32'},0x3318), __tls_base:new WebAssembly.Global({value:'i32',mutable:true},0)}};for(const i of WebAssembly.Module.imports(m)){if(i.kind!=='function')continue;imports[i.module]=imports[i.module]||{};imports[i.module][i.name]=()=>{throw new Error('unexpected '+i.name)};}\
              let target=0n;imports.c.ss_hyb_dispatch=(va)=>{target=va;dv.setBigUint64(0x2348,dv.getBigUint64(0x2348,true)+1n,true);};\
              const i=new WebAssembly.Instance(m,imports);dv.setBigUint64(0x2348,100n,true);dv.setBigUint64(0x402180,0x401010n,true);dv.setBigUint64(0x2000+8*4,0x80000n,true);i.exports.f_401000();\
              console.log(dv.getBigUint64(0x2348,true).toString()+' '+target.toString(16));",

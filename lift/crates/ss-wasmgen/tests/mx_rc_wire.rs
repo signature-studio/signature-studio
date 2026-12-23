@@ -651,7 +651,7 @@ const mem=new WebAssembly.Memory({initial:16,maximum:32768,shared:true});
 const u8=new Uint8Array(mem.buffer); const dv=new DataView(mem.buffer);
 const MXA=0x2340, BUF=0x2300;
 const m=new WebAssembly.Module(fs.readFileSync(wasmF));
-const imports={c:{memory:mem,__tls_base:new WebAssembly.Global({value:'i32',mutable:true},0)}};
+const imports={c:{memory:mem,ss_ctx: new WebAssembly.Global({value:'i32'},0x2000), ss_teb: new WebAssembly.Global({value:'i32'},0x1000), ss_dispatch_hook: new WebAssembly.Global({value:'i32'},0x3318), __tls_base:new WebAssembly.Global({value:'i32',mutable:true},0)}};
 for (const i of WebAssembly.Module.imports(m)) { if (i.kind!=='function') continue; imports[i.module]=imports[i.module]||{}; imports[i.module][i.name]=()=>{ throw new Error('unexpected call of '+i.module+'.'+i.name); }; }
 let slow=0;
 imports.c.ss_hyb_mx=(kind,imm)=>{ slow++; u8.copyWithin(BUF+32, BUF, BUF+16); };
@@ -707,12 +707,12 @@ fn rc_wiring_matches_the_host_cpu() {
         ci.insert("dummy".into(), "ss_imp_dummy".into());
         let conf = Config {
             hybrid_r: Some(0x2000),
-            tls_ctx: Some(0x2000),
+            tls_ctx: true,
             hybrid_x: Some(0x2200),
             hybrid_mx: Some((0x3000, 0x3100)),
             c_imports: Some(ci),
             mem_import: Some(("c".into(), "memory".into())),
-            teb: Some(0x1000),
+            teb: true,
             ..Config::default()
         };
         let comp = match compile(&pe(&code), &[], &[], &conf) {
@@ -899,12 +899,12 @@ fn packed_simd_fast_path_without_stmxcsr() {
         ci.insert("dummy".into(), "ss_imp_dummy".into());
         let conf = Config {
             hybrid_r: Some(0x2000),
-            tls_ctx: Some(0x2000),
+            tls_ctx: true,
             hybrid_x: Some(0x2200),
             hybrid_mx: Some((0x3000, 0x3100)),
             c_imports: Some(ci),
             mem_import: Some(("c".into(), "memory".into())),
-            teb: Some(0x1000),
+            teb: true,
             ..Config::default()
         };
         let comp = compile(&pe(&code), &[], &[], &conf).unwrap();

@@ -1,7 +1,7 @@
 //! The hybrid of the engine build (decision 0230): the stages hybn0 and hybrid of app/scripts/build-engine-bundle.sh, in this program.
 //! hybrid-n0: for each module of the list, ss-wasmgen with dummy addresses (the arguments of the file --args); the C functions that the
 //! direct code calls (the imports of module c) go to exports.rsp, sorted and without duplicates; a listed function that is not emitted is an error.
-//! hybrid: ss-wasmgen with the addresses of the link map of the C part; wasm-opt -Oz of each direct module; wasm-merge of the direct modules,
+//! hybrid: ss-wasmgen (the link addresses of the C part are its exports, not arguments: the modules do not depend on the link map); wasm-opt -Oz of each direct module; wasm-merge of the direct modules,
 //! then into the C part; the output has no import of module c and no import of a lifted function (f_<va>) from env.
 //! --separate NAMES (Issue #1342): the named modules are not merged; each is written to --separate-dir as <DLL stem>.wasm, a module of its own
 //! that the page instantiates, without custom sections (its table is wasm-func-names-<module>.tsv in the work directory). The engine calls its xmod_call export through env.ss_xmod_table; its imports are the C part's exports.
@@ -186,6 +186,8 @@ fn leb(b: &[u8], i: &mut usize) -> Result<u64, String> {
 enum ImportKind {
     Function,
     FuncrefTable,
+    Memory,
+    Global,
     Other,
 }
 
@@ -221,29 +223,33 @@ fn imports(b: &[u8]) -> Result<Vec<(String, String, ImportKind)>, String> {
                         leb(b, &mut i)?;
                         ImportKind::Function
                     }
-                    1 | 2 => {
-                        let ty = if kind == 1 {
-                            let ty = *b.get(i).ok_or("truncated table import")?;
-                            i += 1;
-                            Some(ty)
-                        } else {
-                            None
-                        };
+                    1 => {
+                        let ty = *b.get(i).ok_or("truncated table import")?;
+                        i += 1;
                         let flag = *b.get(i).ok_or("truncated import")?;
                         i += 1;
                         leb(b, &mut i)?;
                         if flag & 1 != 0 {
                             leb(b, &mut i)?;
                         }
-                        if ty == Some(0x70) {
+                        if ty == 0x70 {
                             ImportKind::FuncrefTable
                         } else {
                             ImportKind::Other
                         }
                     }
+                    2 => {
+                        let flag = *b.get(i).ok_or("truncated import")?;
+                        i += 1;
+                        leb(b, &mut i)?;
+                        if flag & 1 != 0 {
+                            leb(b, &mut i)?;
+                        }
+                        ImportKind::Memory
+                    }
                     3 => {
                         i += 2;
-                        ImportKind::Other
+                        ImportKind::Global
                     }
                     4 => {
                         i += 1;
@@ -416,8 +422,8 @@ fn write_shipped_module(b: &[u8], table: &Path, wasm: &Path) -> Result<usize, St
     Ok(shipped.len())
 }
 
-/// The names of the functions a wasm module exports (Issue #1342: what the C part's imports of a separate module must match).
-fn function_exports(b: &[u8]) -> Result<Vec<String>, String> {
+/// The exports of a wasm module as (name, external kind): the kind is 0 for a function, 1 a table, 2 a memory and 3 a global (the export section).
+fn export_kinds(b: &[u8]) -> Result<Vec<(String, u8)>, String> {
     let mut out = Vec::new();
     for s in sections(b)? {
         if s.id != 7 {
@@ -434,51 +440,24 @@ fn function_exports(b: &[u8]) -> Result<Vec<String>, String> {
             let kind = *body.get(i).ok_or("truncated export")?;
             i += 1;
             leb(body, &mut i)?;
-            if kind == 0 {
-                out.push(name);
-            }
+            out.push((name, kind));
         }
     }
     Ok(out)
 }
 
-/// The addresses of the C part from its link map: the first line whose fields are the given shape and whose last field is the name.
-/// The shapes are the regular expressions of build-engine-bundle.sh: "hex", "dig" (decimal digits) or a literal in the field.
-struct Addrs {
-    teb: u64,
-    dispatch_hook: u64,
-    ctx_off: u64,
+/// The names of the functions a wasm module exports (Issue #1342: what the C part's imports of a separate module must match).
+fn function_exports(b: &[u8]) -> Result<Vec<String>, String> {
+    Ok(export_kinds(b)?
+        .into_iter()
+        .filter(|(_, kind)| *kind == 0)
+        .map(|(name, _)| name)
+        .collect())
 }
 
-fn find_addr(map: &str, name: &str, shape: [&str; 3]) -> Option<u64> {
-    for line in map.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() != 4 || f[3] != name {
-            continue;
-        }
-        let ok = shape.iter().zip(&f[..3]).all(|(s, v)| match *s {
-            "hex" => !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "dig" => !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()),
-            lit => *v == lit,
-        });
-        if ok {
-            return u64::from_str_radix(f[0], 16).ok();
-        }
-    }
-    None
-}
-
-fn link_addrs(map_path: &str) -> Result<Addrs, String> {
-    let map = std::fs::read_to_string(map_path).map_err(|e| format!("{map_path}: {e}"))?;
-    let get = |name: &str, shape: [&str; 3]| {
-        find_addr(&map, name, shape).ok_or_else(|| format!("an address is missing in the link map: {name}"))
-    };
-    Ok(Addrs {
-        teb: get("ss_teb", ["hex", "hex", "hex"])?,
-        dispatch_hook: get("ss_dispatch_hook", ["hex", "hex", "dig"])?,
-        ctx_off: get("ss_ctx", ["hex", "hex", "500"])?,
-    })
-}
+/// The link addresses of the C part that the modules read: the TLS offset of ss_ctx, the address of ss_teb and of ss_dispatch_hook. The C part exports them
+/// (wasm-ld exports a TLS symbol as its offset from __tls_base and a data symbol as its address), and the modules import them as globals: the link map is no input.
+pub const LINK_ADDR_EXPORTS: [&str; 3] = ["ss_ctx", "ss_teb", "ss_dispatch_hook"];
 
 fn words(path: &str) -> Result<Vec<String>, String> {
     Ok(std::fs::read_to_string(path)
@@ -766,6 +745,7 @@ fn n0(args: &[String]) -> Result<(), String> {
     let mut used: BTreeSet<String> = imports.into_iter().flatten().collect();
     // Separate modules with --xmod-dispatch call c.ss_hyb_slice for progress counting even if a module has no typed indirect calls.
     used.insert("ss_hyb_slice".to_string());
+    used.extend(LINK_ADDR_EXPORTS.map(str::to_string));
     let rsp = req(&o, "out-rsp")?;
     // Issue #1342: a name the link wraps (--wrap, link.rsp) is defined as __wrap_<name>; the export of that wrapper lets a separate module's import reach it (xmod.ts)
     let text: String = used
@@ -787,15 +767,33 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
-/// A separate module imports the C part's functions and exports xmod_call to be registered in the engine's table.
-fn check_separate_module(name: &str, b: &[u8], c_exports: &BTreeSet<String>) -> Result<(), String> {
-    for (m, n) in function_imports(b)? {
+/// The names of the external kinds by their byte in the import and export sections (0 function, 1 table, 2 memory, 3 global), for the errors of check_separate_module.
+const EXTERNAL_KINDS: [&str; 4] = ["function", "table", "memory", "global"];
+
+/// A separate module imports the C part's functions, memory and globals (the link addresses ss_ctx, ss_teb and ss_dispatch_hook, and __tls_base) and exports xmod_call
+/// to be registered in the engine's table. Each import of module c must be an export of the C part with its name and its kind (a function may be the link wrapper
+/// __wrap_<name>): the engine supplies exactly these (app/src/engine/xmod.ts), so a missing one is an error here, not a plugin that does not load.
+fn check_separate_module(name: &str, b: &[u8], c_exports: &BTreeSet<(String, u8)>) -> Result<(), String> {
+    for (m, n, kind) in imports(b)? {
         if m != "c" {
             return Err(format!("the separate module {name} imports {m}.{n}: a separate module imports only the C part (module c), so no call reaches another separate module"));
         }
-        if !c_exports.contains(&n) && !c_exports.contains(&format!("__wrap_{n}")) {
+        let ext = match kind {
+            ImportKind::Function => 0,
+            ImportKind::FuncrefTable => 1,
+            ImportKind::Memory => 2,
+            ImportKind::Global => 3,
+            ImportKind::Other => {
+                return Err(format!(
+                    "the separate module {name} imports c.{n}, of a kind that the C part does not export"
+                ));
+            }
+        };
+        let wrapped = ext == 0 && c_exports.contains(&(format!("__wrap_{n}"), 0));
+        if !c_exports.contains(&(n.clone(), ext)) && !wrapped {
             return Err(format!(
-                "the separate module {name} imports c.{n}, which the C part does not export"
+                "the separate module {name} imports c.{n} ({}), which the C part does not export",
+                EXTERNAL_KINDS[ext as usize]
             ));
         }
     }
@@ -842,7 +840,6 @@ fn hybrid(args: &[String]) -> Result<(), String> {
     let dll_dir = PathBuf::from(req(&o, "dll-dir")?);
     let work = PathBuf::from(req(&o, "work")?);
     let fixed = words(req(&o, "args")?)?;
-    let a = link_addrs(req(&o, "link-map")?)?;
     let c_part = req(&o, "c-part")?;
     let out = PathBuf::from(req(&o, "out")?);
     let opt_bin = req(&o, "wasm-opt")?;
@@ -863,11 +860,10 @@ fn hybrid(args: &[String]) -> Result<(), String> {
             std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         }
     }
+    // the offsets in ss_ctx and the link addresses (c.ss_ctx, c.ss_teb, c.ss_dispatch_hook: the exports of the C part) keep the code of each module the same
     let mut extra: Vec<String> = vec![
         "--teb".into(),
-        format!("0x{:x}", a.teb),
         "--tls-ctx".into(),
-        format!("0x{:x}", a.ctx_off),
         "--hybrid-mx".into(),
         "0x340".into(),
         "0x300".into(),
@@ -876,7 +872,6 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         "--hybrid-dispatch".into(),
         "0x350".into(),
         "0x358".into(),
-        format!("0x{:x}", a.dispatch_hook),
     ];
     extra.extend(fixed);
     // Issue #1342: the modules of --separate are not merged. Each is written to --separate-dir as <DLL stem>.wasm, and the page
@@ -1086,9 +1081,10 @@ fn hybrid(args: &[String]) -> Result<(), String> {
     }
     let bytes = std::fs::read(&merged).map_err(|e| e.to_string())?;
     check_merged_imports(&bytes)?;
-    let c_exports: BTreeSet<String> = function_exports(&std::fs::read(c_part).map_err(|e| format!("{c_part}: {e}"))?)?
-        .into_iter()
-        .collect();
+    let c_exports: BTreeSet<(String, u8)> =
+        export_kinds(&std::fs::read(c_part).map_err(|e| format!("{c_part}: {e}"))?)?
+            .into_iter()
+            .collect();
     for dst in &separated {
         let b = std::fs::read(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
         check_separate_module(&dst.display().to_string(), &b, &c_exports)?;
@@ -1139,15 +1135,6 @@ mod tests {
         let mut i = 0;
         assert_eq!(leb(&[0xe5, 0x8e, 0x26], &mut i), Ok(624485));
         assert_eq!(i, 3);
-    }
-
-    #[test]
-    fn link_map_addresses_follow_the_shapes_of_the_shell() {
-        let map = "    1000    40    8 ss_teb\n    2200 0 40 ss_hyb_buf\n    3000 40 4 ss_mxcsr\n";
-        assert_eq!(find_addr(map, "ss_teb", ["hex", "hex", "hex"]), Some(0x1000));
-        assert_eq!(find_addr(map, "ss_hyb_buf", ["hex", "0", "40"]), Some(0x2200));
-        assert_eq!(find_addr(map, "ss_teb", ["hex", "hex", "4"]), None);
-        assert_eq!(find_addr(map, "ss_mxcsr", ["hex", "hex", "4"]), Some(0x3000));
     }
 
     #[test]
@@ -1221,9 +1208,44 @@ mod tests {
         assert!(check_merged_imports(&direct).is_err());
     }
 
+    /// A module whose imports and exports are of any external kind (0 function, 1 table, 2 memory, 3 global), each with the minimal descriptor of its kind.
+    fn module_with_kinds(imports: &[(&str, &str, u8)], exports: &[(&str, u8)]) -> Vec<u8> {
+        let mut imp = vec![imports.len() as u8];
+        for (m, n, kind) in imports {
+            let desc: &[u8] = match kind {
+                0 => &[0],
+                1 => &[0x70, 0, 1],
+                2 => &[0, 1],
+                _ => &[0x7f, 0],
+            };
+            imp.extend(
+                [
+                    &[m.len() as u8][..],
+                    m.as_bytes(),
+                    &[n.len() as u8][..],
+                    n.as_bytes(),
+                    &[*kind],
+                    desc,
+                ]
+                .concat(),
+            );
+        }
+        let mut exp = vec![exports.len() as u8];
+        for (n, kind) in exports {
+            exp.extend([&[n.len() as u8][..], n.as_bytes(), &[*kind, 0]].concat());
+        }
+        [
+            &b"\0asm\x01\0\0\0"[..],
+            &sec(1, &[1, 0x60, 0, 0]),
+            &sec(2, &imp),
+            &sec(7, &exp),
+        ]
+        .concat()
+    }
+
     #[test]
     fn a_separate_module_exports_xmod_call_and_imports_only_the_c_part() {
-        let c_exports: BTreeSet<String> = ["ss_hyb_slice".to_string()].into();
+        let c_exports: BTreeSet<(String, u8)> = [("ss_hyb_slice".to_string(), 0)].into();
         let accepted = module_with(&[("c", "ss_hyb_slice")], &["xmod_call"]);
         assert_eq!(check_separate_module("fruity.wasm", &accepted, &c_exports), Ok(()));
         let without_call = module_with(&[("c", "ss_hyb_slice")], &["f_40"]);
@@ -1235,6 +1257,52 @@ mod tests {
         assert!(check_separate_module("fruity.wasm", &other_module, &c_exports).is_err());
         let missing = module_with(&[("c", "missing")], &["xmod_call"]);
         assert!(check_separate_module("fruity.wasm", &missing, &c_exports).is_err());
+    }
+
+    #[test]
+    fn a_separate_module_imports_the_c_globals_and_memory_only_as_the_c_part_exports_them() {
+        let c_exports: BTreeSet<(String, u8)> = [
+            ("ss_hyb_slice", 0),
+            ("__tls_base", 3),
+            ("ss_ctx", 3),
+            ("ss_teb", 3),
+            ("ss_dispatch_hook", 3),
+            ("memory", 2),
+        ]
+        .map(|(n, k)| (n.to_string(), k))
+        .into();
+        let linked = module_with_kinds(
+            &[
+                ("c", "ss_hyb_slice", 0),
+                ("c", "__tls_base", 3),
+                ("c", "ss_ctx", 3),
+                ("c", "ss_teb", 3),
+                ("c", "ss_dispatch_hook", 3),
+                ("c", "memory", 2),
+            ],
+            &[("xmod_call", 0)],
+        );
+        assert_eq!(check_separate_module("fruity.wasm", &linked, &c_exports), Ok(()));
+
+        let without_ctx: BTreeSet<(String, u8)> = c_exports.iter().filter(|(n, _)| n != "ss_ctx").cloned().collect();
+        assert_eq!(
+            check_separate_module("fruity.wasm", &linked, &without_ctx),
+            Err(
+                "the separate module fruity.wasm imports c.ss_ctx (global), which the C part does not export"
+                    .to_string()
+            )
+        );
+        let ctx_as_function: BTreeSet<(String, u8)> = c_exports
+            .iter()
+            .map(|(n, k)| if n == "ss_ctx" { (n.clone(), 0) } else { (n.clone(), *k) })
+            .collect();
+        assert!(check_separate_module("fruity.wasm", &linked, &ctx_as_function).is_err());
+        let without_memory: BTreeSet<(String, u8)> = c_exports.iter().filter(|(n, _)| n != "memory").cloned().collect();
+        assert!(check_separate_module("fruity.wasm", &linked, &without_memory).is_err());
+        let from_env = module_with_kinds(&[("env", "__tls_base", 3)], &[("xmod_call", 0)]);
+        assert!(check_separate_module("fruity.wasm", &from_env, &c_exports).is_err());
+        let call_only = module_with_kinds(&[("c", "ss_hyb_slice", 0)], &[("xmod_call", 0)]);
+        assert_eq!(check_separate_module("fruity.wasm", &call_only, &c_exports), Ok(()));
     }
 
     #[test]
@@ -1454,13 +1522,6 @@ mod tests {
         )
         .unwrap();
 
-        let link_map = root.join("link.map");
-        std::fs::write(
-            &link_map,
-            "    1000    40    8 ss_teb\n    1100    4    4 ss_dispatch_hook\n    2000    500 500 ss_ctx\n",
-        )
-        .unwrap();
-
         let c_part = root.join("c_part.wasm");
         std::fs::write(&c_part, module_with(&[], &["ss_hyb_slice"])).unwrap();
 
@@ -1515,8 +1576,6 @@ mod tests {
             fixed_args.display().to_string(),
             "--work".into(),
             work.display().to_string(),
-            "--link-map".into(),
-            link_map.display().to_string(),
             "--c-part".into(),
             c_part.display().to_string(),
             "--out".into(),
@@ -1702,6 +1761,199 @@ mod tests {
             1,
             "partial build with --lists must not prune cache_dir"
         );
+    }
+
+    /// A C part that exports the link addresses (ss_ctx: its TLS offset; ss_teb and ss_dispatch_hook: their addresses) as immutable i32 globals, and no function.
+    fn c_part_with_link_addrs(addrs: [i64; 3]) -> Vec<u8> {
+        fn sleb(mut v: i64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let b = (v & 0x7f) as u8;
+                v >>= 7;
+                if (v == 0 && b & 0x40 == 0) || (v == -1 && b & 0x40 != 0) {
+                    out.push(b);
+                    return out;
+                }
+                out.push(b | 0x80);
+            }
+        }
+        let mut glob = vec![addrs.len() as u8];
+        for a in addrs {
+            glob.extend([0x7f, 0x00, 0x41]);
+            glob.extend(sleb(a));
+            glob.push(0x0b);
+        }
+        let mut exp = vec![LINK_ADDR_EXPORTS.len() as u8];
+        for (k, n) in LINK_ADDR_EXPORTS.iter().enumerate() {
+            exp.extend([&[n.len() as u8][..], n.as_bytes(), &[0x03, k as u8]].concat());
+        }
+        [
+            &b"\0asm\x01\0\0\0"[..],
+            &sec(1, &[1, 0x60, 0, 0]),
+            &sec(6, &glob),
+            &sec(7, &exp),
+        ]
+        .concat()
+    }
+
+    /// The link addresses of the C part are its exports, which the modules import: a C part whose link moved them changes nothing the modules are
+    /// built from. So the hyb/cache entries (their names and bytes) of the run with the moved addresses are those of the cold run, the run is a cache hit
+    /// (wasm-opt is not invoked again), and the .oz.wasm of the module is the same.
+    #[test]
+    fn moved_link_addresses_of_the_c_part_keep_the_cache_entries_and_the_modules() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        fn cache_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| {
+                    let p = e.unwrap().path();
+                    (
+                        p.file_name().unwrap().to_string_lossy().into_owned(),
+                        std::fs::read(&p).unwrap(),
+                    )
+                })
+                .collect()
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .join(format!(".tmp-ss-wasmgen-hyb-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _cleanup = Cleanup(root.clone());
+        let dll_dir = root.join("dll");
+        let work = root.join("work");
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&dll_dir).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // Simple x86-64 function: mov eax, 42; ret
+        std::fs::write(
+            dll_dir.join("m1.dll"),
+            synthetic_pe(&[0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3]),
+        )
+        .unwrap();
+        let modules_file = root.join("modules.tsv");
+        std::fs::write(&modules_file, "m1\tm1.dll\t--pdata\n").unwrap();
+        let c_imports = root.join("c-imports.txt");
+        std::fs::write(&c_imports, "").unwrap();
+        let fixed_args = root.join("h.args");
+        std::fs::write(
+            &fixed_args,
+            format!(
+                "--hybrid-r 0x1000 --hybrid-x 0x1200 --c-imports {} --mem-import c.memory\n",
+                c_imports.display()
+            ),
+        )
+        .unwrap();
+        let c_part = root.join("c_part.wasm");
+        std::fs::write(&c_part, c_part_with_link_addrs([0x40, 0x1000, 0x3318])).unwrap();
+
+        let sub: Vec<u8> = [&[1u8, 0, 8][..], b"f_401000"].concat();
+        let names = sec(0, &[&[4u8][..], b"name", &[1, sub.len() as u8][..], &sub].concat());
+        let merged_fixture = [
+            &b"\0asm\x01\0\0\0"[..],
+            &sec(1, &[1, 0x60, 0, 0]),
+            &sec(2, &[&b"\x01\x03env\x0dss_xmod_table\x01"[..], &[0x70, 0, 1]].concat()),
+            &sec(3, &[1, 0]),
+            &names,
+        ]
+        .concat();
+        let merged_src = root.join("merged-fixture.wasm");
+        std::fs::write(&merged_src, &merged_fixture).unwrap();
+
+        let opt_count_file = root.join("opt.count");
+        let fake_opt = bin_dir.join("wasm-opt");
+        std::fs::write(
+            &fake_opt,
+            format!(
+                "#!/bin/sh\nset -e\nout=\"\"\nin=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; else in=\"$1\"; shift; fi\ndone\ncp \"$in\" \"$out\"\necho x >> {}\n",
+                opt_count_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_opt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_merge = bin_dir.join("wasm-merge");
+        std::fs::write(
+            &fake_merge,
+            format!(
+                "#!/bin/sh\nset -e\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\ncp {} \"$out\"\n",
+                merged_src.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_merge, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let opt_args_file = root.join("wasm-opt.args");
+        std::fs::write(&opt_args_file, "-O2 -g\n").unwrap();
+        let feat_file = root.join("features.txt");
+        std::fs::write(&feat_file, "--enable-bulk-memory\n").unwrap();
+        let out_wasm = root.join("engine.wasm");
+
+        let cli_args = vec![
+            "--modules".into(),
+            modules_file.display().to_string(),
+            "--dll-dir".into(),
+            dll_dir.display().to_string(),
+            "--args".into(),
+            fixed_args.display().to_string(),
+            "--work".into(),
+            work.display().to_string(),
+            "--c-part".into(),
+            c_part.display().to_string(),
+            "--out".into(),
+            out_wasm.display().to_string(),
+            "--wasm-opt".into(),
+            fake_opt.display().to_string(),
+            "--wasm-opt-args".into(),
+            opt_args_file.display().to_string(),
+            "--wasm-merge".into(),
+            fake_merge.display().to_string(),
+            "--features".into(),
+            feat_file.display().to_string(),
+        ];
+
+        hybrid(&cli_args).expect("cold hybrid run");
+        let cold_cache = cache_files(&work.join("cache"));
+        let cold_oz = std::fs::read(work.join("dir/n-m1.oz.wasm")).unwrap();
+
+        // another link map: the C part moves ss_ctx (its TLS offset), ss_teb and ss_dispatch_hook
+        std::fs::write(&c_part, c_part_with_link_addrs([0x80, 0x5000, 0x9a10])).unwrap();
+        std::fs::remove_dir_all(work.join("dir")).unwrap();
+        hybrid(&cli_args).expect("hybrid run with the moved link addresses");
+        assert_eq!(
+            std::fs::read_to_string(&opt_count_file).unwrap().lines().count(),
+            1,
+            "moved link addresses must not invalidate the cache: wasm-opt must not run again"
+        );
+        assert_eq!(
+            cache_files(&work.join("cache")),
+            cold_cache,
+            "the cache entries (names and bytes) must not depend on the link addresses"
+        );
+        assert_eq!(std::fs::read(work.join("dir/n-m1.oz.wasm")).unwrap(), cold_oz);
+
+        // without the cache the module is lifted again under the moved link addresses: its bytes are those of the cold run
+        std::fs::remove_dir_all(work.join("cache")).unwrap();
+        std::fs::remove_dir_all(work.join("dir")).unwrap();
+        hybrid(&cli_args).expect("fresh hybrid run with the moved link addresses");
+        assert_eq!(
+            std::fs::read_to_string(&opt_count_file).unwrap().lines().count(),
+            2,
+            "without the cache the module must be lifted and optimized again"
+        );
+        assert_eq!(
+            cache_files(&work.join("cache")),
+            cold_cache,
+            "the lifted module under the moved link addresses must be byte-identical to the cold run"
+        );
+        assert_eq!(std::fs::read(work.join("dir/n-m1.oz.wasm")).unwrap(), cold_oz);
     }
 
     #[cfg(unix)]

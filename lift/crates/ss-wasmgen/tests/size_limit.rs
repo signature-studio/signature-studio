@@ -62,12 +62,12 @@ fn status(data: &[u8], bytes: u64, locals: u64, cost: u64) -> String {
     ci.insert("dummy".into(), "ss_imp_dummy".into());
     let conf = Config {
         hybrid_r: Some(0x2000),
-        tls_ctx: Some(0x2000),
+        tls_ctx: true,
         hybrid_x: Some(0x2200),
         hybrid_mx: Some((0x3000, 0x3100)),
         c_imports: Some(ci),
         mem_import: Some(("c".into(), "memory".into())),
-        teb: Some(0x1000),
+        teb: true,
         max_fn_bytes: bytes,
         max_fn_locals: locals,
         max_fn_cost: cost,

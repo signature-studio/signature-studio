@@ -724,7 +724,7 @@ const TLSBASE = 0x30000, OFF = 0x40, RB = TLSBASE + OFF, BUF = RB + 0x300;
 const mem=new WebAssembly.Memory({initial:16,maximum:32768,shared:true});
 const u8=new Uint8Array(mem.buffer), dv=new DataView(mem.buffer);
 const m=new WebAssembly.Module(fs.readFileSync(wasmF));
-const imports={c:{memory:mem, __tls_base:new WebAssembly.Global({value:'i32',mutable:true}, TLSBASE)}};
+const imports={c:{memory:mem, ss_ctx: new WebAssembly.Global({value:'i32'},0x40), ss_teb: new WebAssembly.Global({value:'i32'},0x1000), ss_dispatch_hook: new WebAssembly.Global({value:'i32'},0x3318), __tls_base:new WebAssembly.Global({value:'i32',mutable:true}, TLSBASE)}};
 for (const i of WebAssembly.Module.imports(m)) {
   if (i.kind!=='function') continue;
   imports[i.module]=imports[i.module]||{};
@@ -788,8 +788,8 @@ fs.writeFileSync(outF, out);
             hybrid_mx: Some((0x3000, 0x3100)),
             c_imports: Some(ci),
             mem_import: Some(("c".into(), "memory".into())),
-            teb: Some(0x1000),
-            tls_ctx: Some(0x40),
+            teb: true,
+            tls_ctx: true,
             hybrid_only: Some(HashSet::from([0x401000u64])),
             ..Config::default()
         };

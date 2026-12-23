@@ -34,8 +34,8 @@ pub struct Config {
     pub export: Option<HashSet<u64>>,
     /// Compile only these functions and what they call (None = all). Test entry.
     pub roots: Option<HashSet<u64>>,
-    /// Address of the thread environment block (GS-relative accesses become absolute); None = functions that use GS are not compiled.
-    pub teb: Option<u32>,
+    /// The thread environment block (GS-relative accesses read the TEB at the address of the C part's `ss_teb`, the imported global `c.ss_teb`); false = functions that use GS are not compiled.
+    pub teb: bool,
     /// Emit the `name` section (f_<va>, imp_<name>, t_<va>). Used by the tests that read the module back.
     pub names: bool,
     /// Export every compiled function as f_<va> (keeps wasm-opt from removing them). Used by the tests that call the functions.
@@ -56,9 +56,9 @@ pub struct Config {
     pub c_imports: Option<HashMap<String, String>>,
     /// The memory import (module, name); default env.memory. The C module of the pilot defines its memory: `c.memory`.
     pub mem_import: Option<(String, String)>,
-    /// decision 0234 (`--tls-ctx OFFSET`; required by `hybrid_r` and requires it: the hybrid with the C runtime has one form; the imported memory is declared shared with a maximum of 65536 pages (4 GiB, the maximum of the C part's link, #1382), as the C part's is): the C path's R[], FL and X[] are the first 0x300 bytes of the C part's thread-local block `ss_ctx`, which is
-    /// at this offset of its TLS segment (the link map): the register page is addressed as `global.get <the imported c.__tls_base>` + a memarg offset. R at `hybrid_r`, X at `hybrid_x` = `hybrid_r` + 0x200.
-    pub tls_ctx: Option<u32>,
+    /// decision 0234 (`--tls-ctx`; required by `hybrid_r` and requires it: the hybrid with the C runtime has one form; the imported memory is declared shared with a maximum of 65536 pages (4 GiB, the maximum of the C part's link, #1382), as the C part's is): the C path's R[], FL and X[] are the first 0x300 bytes of the C part's thread-local block `ss_ctx`.
+    /// The block is addressed from the base `global.get <the imported c.__tls_base>` + `global.get <the imported c.ss_ctx>` (its TLS offset); R at `hybrid_r`, X at `hybrid_x` = `hybrid_r` + 0x200.
+    pub tls_ctx: bool,
     /// Hybrid mode: address of the XMM file X[] of the C path; XMM registers cross function boundaries through it (see `xabi`).
     pub hybrid_x: Option<u32>,
     /// Hybrid mode: addresses of the C path's `ss_mxcsr` and of the scratch buffer `ss_hyb_buf` (3 x 16 bytes); the MXCSR window rule reads the C path's MXCSR and
@@ -67,10 +67,10 @@ pub struct Config {
     /// Hybrid (decision 0179): address of the C runtime's `ss_progress_count`. A resolved jmp that was demoted to the run-time lookup (the target is an opaque function that has to be reached through `ss_hyb_dispatch`) takes the
     /// count back by one before the dispatch, because the C path jumps to such a target without counting an indirect call of the guest (the count is the progress meter of the cooperative threads, 82-line identity).
     pub hybrid_progress: Option<u32>,
-    /// Decision 0285 (`--hybrid-dispatch LIMIT LANDING HOOK`; needs `hybrid_progress` and `hybrid_x`): the addresses of the C runtime's `ss_progress_limit` (u64), `ss_landing_top` (a 32-bit pointer) and `ss_dispatch_hook` (a 32-bit function pointer).
+    /// Decision 0285 (`--hybrid-dispatch LIMIT LANDING`; needs `tls_ctx`, `hybrid_progress` and `hybrid_x`): the offsets in `ss_ctx` of the C runtime's `ss_progress_limit` (u64) and `ss_landing_top` (a 32-bit pointer); the address of `ss_dispatch_hook` (a 32-bit function pointer) is the imported global `c.ss_dispatch_hook`.
     /// With them an indirect call of a direct function to a direct function that fits the uniform indirect signature (rsp, rcx, rdx, r8, r9, rax -> rax; see `indirect_fit_why`) goes through a table of adapters instead of `c.ss_hyb_dispatch`; a call that is
-    /// not in the table, or made while a landing or the census hook is set, takes the path of `ss_hyb_dispatch` as before. The addresses are the data the C path's `ss_dispatch` reads; they are baked in like `hybrid_progress`.
-    pub hybrid_dispatch: Option<(u32, u32, u32)>,
+    /// not in the table, or made while a landing or the census hook is set, takes the path of `ss_hyb_dispatch` as before. The offsets are the data the C path's `ss_dispatch` reads; they are baked in like `hybrid_progress`.
+    pub hybrid_dispatch: Option<(u32, u32)>,
     /// Decision 0185: a function whose dry-run wasm body exceeds one of these limits (bytes of code, locals, bytes x locals) stays on the C path. Parameters (numbers), not switches: the cost limit bounds the memory of ss-wasmgen on the large hybrid lists (13 GB without it).
     pub max_fn_bytes: u64,
     pub max_fn_locals: u64,
@@ -107,7 +107,7 @@ impl Default for Config {
         Config {
             export: None,
             roots: None,
-            teb: None,
+            teb: false,
             names: false,
             export_funcs: false,
             adapt_all: false,
@@ -116,7 +116,7 @@ impl Default for Config {
             hybrid_only: None,
             c_imports: None,
             mem_import: None,
-            tls_ctx: None,
+            tls_ctx: false,
             hybrid_x: None,
             hybrid_mx: None,
             hybrid_progress: None,
@@ -937,15 +937,20 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     xabi::XMEM.with(|x| x.set(conf.hybrid_x.is_some()));
     wasm::NIMPG.with(|c| c.set(0));
     wasm::TLS_LOCAL.with(|c| c.set(u32::MAX));
+    wasm::GLOB_CTX.with(|c| c.set(u32::MAX));
+    wasm::GLOB_TEB.with(|c| c.set(u32::MAX));
+    wasm::GLOB_HOOK.with(|c| c.set(u32::MAX));
+    if conf.hybrid_dispatch.is_some() && !conf.tls_ctx {
+        return Err("--hybrid-dispatch needs --tls-ctx (its offsets are in ss_ctx)".into());
+    }
     match (conf.tls_ctx, conf.hybrid_r) {
         // decision 0234 (mt3, B-prime stage 1): the register page of the C path is thread-local
-        (Some(off), Some(rb)) => {
+        (true, Some(rb)) => {
             wasm::TLS_RB.with(|c| c.set(rb));
-            wasm::TLS_OFF.with(|c| c.set(off));
             wasm::TLS_ON.with(|c| c.set(1));
         }
-        (Some(_), None) => return Err("--tls-ctx needs --hybrid-r".into()),
-        (None, Some(_)) | (None, None) => wasm::TLS_ON.with(|c| c.set(0)),
+        (true, None) => return Err("--tls-ctx needs --hybrid-r".into()),
+        (false, Some(_)) | (false, None) => wasm::TLS_ON.with(|c| c.set(0)),
     }
     rep.entries = entries.len();
     let mut fx = Fx::new();
@@ -1281,18 +1286,26 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         return Err("code above 4 GiB".into());
     }
     let mut module = Module::default();
+    // the link addresses of the C part are imported globals (the C part exports them): the code of the module does not depend on them
     if wasm::TLS_ON.with(|c| c.get()) != 0 {
-        module.import_global("c", "__tls_base");
+        module.import_global("c", "__tls_base", true);
+        wasm::GLOB_CTX.with(|c| c.set(module.import_global("c", "ss_ctx", false)));
+    }
+    if conf.teb {
+        wasm::GLOB_TEB.with(|c| c.set(module.import_global("c", "ss_teb", false)));
+    }
+    if conf.hybrid_dispatch.is_some() {
+        wasm::GLOB_HOOK.with(|c| c.set(module.import_global("c", "ss_dispatch_hook", false)));
     }
     if let Some((m, n)) = &conf.mem_import {
-        if conf.tls_ctx.is_some() {
+        if conf.tls_ctx {
             module.import_memory_shared(m, n, 1, 65536);
         } else {
             module.import_memory(m, n, 1, None);
         }
     } else {
         let name = if conf.hybrid_r.is_some() { "memory" } else { "mem" };
-        if conf.tls_ctx.is_some() {
+        if conf.tls_ctx {
             module.import_memory_shared("env", name, 1, 65536);
         } else {
             module.import_memory("env", name, 1, None);
@@ -1334,8 +1347,8 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     let empty_idx: HashMap<u64, u32> = HashMap::new();
     let no_ext: HashMap<u64, u32> = HashMap::new();
     let c_mode = conf.c_imports.is_some();
-    let single_thread_rmw = conf.hybrid_r.is_some() && conf.tls_ctx.is_none();
-    let tls_shared = conf.tls_ctx.is_some();
+    let single_thread_rmw = conf.hybrid_r.is_some() && !conf.tls_ctx;
+    let tls_shared = conf.tls_ctx;
     let mut c_imp_dry: HashMap<String, u32> = conf
         .c_imports
         .iter()
@@ -1389,7 +1402,6 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         fast_ind_leaves: &[],
         ti_limit: 0,
         ti_landing: 0,
-        ti_hook: 0,
         loop_slice: 0,
         spin_slice: 0,
         hyb_cas: 0,
@@ -1727,7 +1739,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     } else {
         HashMap::new()
     };
-    let typed_cfg: Option<(u32, u32, u32)> = conf
+    let typed_cfg: Option<(u32, u32)> = conf
         .hybrid_dispatch
         .filter(|_| c_mode && conf.hybrid_progress.is_some() && conf.hybrid_x.is_some());
     let any_loop = closed.iter().any(|k| {
@@ -2222,7 +2234,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     };
     let mut ti_k = 0u32;
     let ti_helper = if typed {
-        let (_lim, landing, hook) = typed_cfg.unwrap();
+        let (_lim, landing) = typed_cfg.unwrap();
         ti_k = (8 * fit.len() as u32)
             .max(16)
             .next_power_of_two()
@@ -2232,8 +2244,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         let mut c = Code::new();
         let l_off = c.tls_or_abs(0x358, landing);
         c.i32_load(l_off);
-        c.i32_const(0);
-        c.i32_load(hook);
+        c.hook_load();
         c.i32_or();
         c.local_get(6);
         c.i64_const(32);
@@ -2270,8 +2281,8 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     // Pure-WASM intra-module indirect dispatch fast path: avoids the C round-trip (`c.ss_hyb_dispatch` ->
     // `ss_dispatch_core` -> `ss_direct_call` -> `direct_call_<mod>`) for intra-module indirect targets that
     // miss `ti_helper`. Placeholder body is patched right after `emit_dispatch_table` creates `didx`.
-    let local_dispatch_slot: Option<(usize, u32, u32, u32)> = if hybrid && dispatch_name.is_some() {
-        typed_cfg.map(|(_lim, landing, hook)| {
+    let local_dispatch_slot: Option<(usize, u32, u32)> = if hybrid && dispatch_name.is_some() {
+        typed_cfg.map(|(_lim, landing)| {
             let slot = module.bodies.len();
             let idx = module.add_func(
                 FuncType {
@@ -2286,12 +2297,12 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
             if conf.names {
                 module.names.push((idx, "local_dispatch".into()));
             }
-            (slot, idx, landing, hook)
+            (slot, idx, landing)
         })
     } else {
         None
     };
-    let fast_dispatch = local_dispatch_slot.map_or(c_dispatch, |(_, idx, _, _)| idx);
+    let fast_dispatch = local_dispatch_slot.map_or(c_dispatch, |(_, idx, _)| idx);
     // Emit pre-body () -> () stubs for pruned entries, SEH entries, uncompiled interp fallbacks, and compiled hook/HLE entries so direct calls route through ext_idx.
     let void_ft = FuncType {
         params: vec![],
@@ -2398,7 +2409,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     for (&k, &i) in &ext_idx {
         fidx.insert(k, i);
     }
-    let (ti_limit, ti_landing, ti_hook) = if typed { typed_cfg.unwrap() } else { (0, 0, 0) };
+    let (ti_limit, ti_landing) = if typed { typed_cfg.unwrap() } else { (0, 0) };
     let mut fast_ind_leaves: Vec<(u64, i32)> = Vec::new();
     if typed {
         for &k in &fit {
@@ -2466,7 +2477,6 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         fast_ind_leaves: &fast_ind_leaves,
         ti_limit,
         ti_landing,
-        ti_hook,
         loop_slice,
         spin_slice,
         hyb_cas,
@@ -2537,7 +2547,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         .sum();
     if typed {
         // decision 0285: one adapter per fitting function (key check, progress count and slice as ss_dispatch does after a lookup that hit, then the typed body), a bucket for the functions that share a slot, `miss` for the empty slots
-        let (lim, _landing, _hook) = typed_cfg.unwrap();
+        let (lim, _landing) = typed_cfg.unwrap();
         let pa = conf.hybrid_progress.unwrap();
         let n_before = module.bodies.len();
         let miss = {
@@ -2888,7 +2898,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
                     wrappers.push((e, tgt));
                 }
             }
-            let xmod_tick = if let (Some((lim, _, _)), Some(pa)) = (typed_cfg, conf.hybrid_progress) {
+            let xmod_tick = if let (Some((lim, _)), Some(pa)) = (typed_cfg, conf.hybrid_progress) {
                 let mut c = Code::new();
                 c.local_get(0);
                 c.if_();
@@ -2921,12 +2931,11 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
                 None
             };
             let didx = emit_dispatch_table(&mut module, &wrappers, text_lo, text_hi, xmod_tick, true);
-            if let Some((slot, _idx, landing, hook)) = local_dispatch_slot {
+            if let Some((slot, _idx, landing)) = local_dispatch_slot {
                 let mut c = Code::new();
                 let l_off = c.tls_or_abs(0x358, landing);
                 c.i32_load(l_off);
-                c.i32_const(0);
-                c.i32_load(hook);
+                c.hook_load();
                 c.i32_or();
                 c.local_get(0);
                 c.i64_const(32);

@@ -115,12 +115,12 @@ fn conf() -> Config {
     ci.insert("dummy".into(), "ss_imp_dummy".into());
     Config {
         hybrid_r: Some(0x2000),
-        tls_ctx: Some(0x2000),
+        tls_ctx: true,
         hybrid_x: Some(0x2200),
         hybrid_mx: Some((0x3000, 0x3100)),
         c_imports: Some(ci),
         mem_import: Some(("c".into(), "memory".into())),
-        teb: Some(0x1000),
+        teb: true,
         ..Config::default()
     }
 }
@@ -133,7 +133,7 @@ const dv = new DataView(mem.buffer);
 const m = new WebAssembly.Module(fs.readFileSync(wasmF));
 const R = 0x2000;
 let log = [];
-const imports = { c: { memory: mem, __tls_base: new WebAssembly.Global({ value: 'i32', mutable: true }, 0) } };
+const imports = { c: { memory: mem, ss_ctx: new WebAssembly.Global({value:'i32'},0x2000), ss_teb: new WebAssembly.Global({value:'i32'},0x1000), ss_dispatch_hook: new WebAssembly.Global({value:'i32'},0x3318), __tls_base: new WebAssembly.Global({ value: 'i32', mutable: true }, 0) } };
 const names = [];
 let swReturn = 0;
 for (const i of WebAssembly.Module.imports(m)) {

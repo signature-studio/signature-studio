@@ -97,7 +97,7 @@ const [wasmF, inF, outF, tva] = process.argv.slice(2);
 const mem=new WebAssembly.Memory({initial:16,maximum:32768,shared:true});
 const u8=new Uint8Array(mem.buffer); const dv=new DataView(mem.buffer);
 const m=new WebAssembly.Module(fs.readFileSync(wasmF));
-const imports={c:{memory:mem,__tls_base:new WebAssembly.Global({value:'i32',mutable:true},0)}};
+const imports={c:{memory:mem,ss_ctx: new WebAssembly.Global({value:'i32'},0x2000), ss_teb: new WebAssembly.Global({value:'i32'},0x1000), ss_dispatch_hook: new WebAssembly.Global({value:'i32'},0x3318), __tls_base:new WebAssembly.Global({value:'i32',mutable:true},0)}};
 let called=0;
 for (const i of WebAssembly.Module.imports(m)) {
   if (i.kind!=='function') continue;
@@ -131,12 +131,12 @@ fn a_caller_of_a_function_without_a_flag_recipe_is_lowered_and_calls_it_as_a_stu
     ci.insert("dummy".into(), "ss_imp_dummy".into());
     let conf = Config {
         hybrid_r: Some(0x2000),
-        tls_ctx: Some(0x2000),
+        tls_ctx: true,
         hybrid_x: Some(0x2200),
         hybrid_mx: Some((0x3000, 0x3100)),
         c_imports: Some(ci),
         mem_import: Some(("c".into(), "memory".into())),
-        teb: Some(0x1000),
+        teb: true,
         hybrid_only: Some(HashSet::from([0x401000u64])),
         ..Config::default()
     };
