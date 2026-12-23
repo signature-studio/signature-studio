@@ -5,7 +5,7 @@
 //! (`imports_table::rows_with_extra`) the way `gen-tables` matches a name: `dll!name`, the DLL name without case.
 //! An ordinal import is `dll!#<n>`. A distinct import (the same DLL, kind and symbol, in any number of images) is listed once.
 
-use crate::imports_table::{find_row, Row};
+use crate::imports_table::{data_row, find_row, Row};
 use ss_pe::{ImportSymbol, Pe};
 use std::collections::BTreeSet;
 
@@ -113,7 +113,10 @@ pub fn audit(images: &[(&str, &[u8])], rows: &[Row]) -> Result<Report, String> {
                             format!("#{o}"),
                         ),
                     };
-                    let handler = find_row(rows, &format!("{}!{symbol}", imp.dll)).map(|r| r.handler.clone());
+                    let import = format!("{}!{symbol}", imp.dll);
+                    let handler = find_row(rows, &import)
+                        .map(|r| r.handler.clone())
+                        .or_else(|| data_row(&import).map(|object| format!("data:{object}")));
                     entries.insert(Entry {
                         dll: imp.dll.to_ascii_lowercase(),
                         kind,

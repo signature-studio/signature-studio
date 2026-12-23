@@ -34,6 +34,7 @@ export interface AudioSabState {
   inCap: number;
   inMask: number;
   inRd: number;
+  inStart: number;
 }
 
 export function makeAudioSabState(g: AudioSabInit): AudioSabState {
@@ -41,6 +42,8 @@ export function makeAudioSabState(g: AudioSabInit): AudioSabState {
   const hasIn =
     g.inSab instanceof SharedArrayBuffer && typeof g.inCap === 'number' && typeof g.inDataOffset === 'number';
   const ih = hasIn ? new Int32Array(g.inSab!, 0, IN_WORDS) : null;
+  const inStart = ih ? Atomics.load(ih, IN_W.CAPTURE_START) >>> 0 : 0;
+  const inRd = ih ? Atomics.load(ih, IN_W.RD) >>> 0 : 0;
   return {
     h,
     d: new Float32Array(g.sab, g.dataOffset, g.cap * 2),
@@ -60,7 +63,8 @@ export function makeAudioSabState(g: AudioSabInit): AudioSabState {
     inR: hasIn ? new Float32Array(g.inSab!, g.inDataOffset! + g.inCap! * 4, g.inCap!) : null,
     inCap: hasIn ? g.inCap! : 0,
     inMask: hasIn ? g.inCap! - 1 : 0,
-    inRd: ih ? Atomics.load(ih, IN_W.RD) >>> 0 : 0,
+    inRd: ((inRd - inStart) | 0) < 0 ? inStart : inRd,
+    inStart,
   };
 }
 
@@ -147,6 +151,12 @@ export function capturePlanar(
     dstL?.fill(0);
     dstR?.fill(0);
     return;
+  }
+  const start = Atomics.load(A.ih, IN_W.CAPTURE_START) >>> 0;
+  if (A.inStart !== start) {
+    A.inStart = start;
+    A.inRd = start;
+    Atomics.store(A.ih, IN_W.RD, start | 0);
   }
   const wr = Atomics.load(A.ih, IN_W.WR) >>> 0;
   let avail = (wr - A.inRd) >>> 0;

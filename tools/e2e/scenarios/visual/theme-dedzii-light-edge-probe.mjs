@@ -1,5 +1,5 @@
-// visual/theme-dedzii-light-edge-probe: a diagnosis, not a judgement (Issue #2423): ok is always true. The Settings window (F10) under the three light themes
-// (Dedzii Light, Light pear, Light tangerine) and under a control (DEDZII, the dark sibling of Dedzii Light). No theme's edge is recorded as passing in the repository
+// visual/theme-dedzii-light-edge-probe: a diagnosis, not a judgement (Issue #2423): ok is always true. The Settings window (F10) under the four light themes
+// (Dedzii Light, Light pear, Light tangerine, PPRIIME Light) and under two controls (DEDZII, the dark sibling of Dedzii Light; PPRIIME Dark, the dark sibling of PPRIIME Light). No theme's edge is recorded as passing in the repository
 // (the theme edges all carry expectFail 'new' or #2074), so the control's own sharp value in the notes shows whether it passes.
 // The 12 luminances of the top side are in the notes, from the outside (index 0) to the inside (index 11): index 4-5 are the 2 device px above the top edge,
 // index 6-9 the 4 device px below it. The frame of sideReading (index 4 to 9 that differ from both plateaus by more than 8) is written by index.
@@ -12,7 +12,7 @@ import { closeNew, picture } from '../../lib/common.mjs';
 import { sleep } from '../../lib/flow.mjs';
 import { EDGE_MIN_CONTRAST, THEMES, currentDpr, edgeReadings, ensure, openWindow, sideProfile } from '../../lib/visual.mjs';
 
-const TARGETS = [['dedzii-light', false], ['light-pear', false], ['light-tangerine', false], ['dedzii', true]];
+const TARGETS = [['dedzii-light', false], ['light-pear', false], ['light-tangerine', false], ['dedzii', true], ['ppriime-light', false], ['ppriime-dark', true]];
 const themeName = (slug) => THEMES.find(([s]) => s === slug)[1];
 const rounded = (r) => ({ x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.w), h: Math.round(r.h) });
 const roundProfile = (p) => (p ? p.map((v) => Math.round(v)) : null);

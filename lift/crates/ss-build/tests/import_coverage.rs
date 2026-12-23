@@ -235,3 +235,52 @@ fn the_table_and_the_shipping_list_are_read_in_full() {
     assert!(table.len() > 900, "the response table has {} rows", table.len());
     assert!(rows_of(&shipping_list()).len() > 100);
 }
+
+/// Issue #2928: the data import std::cout is no function row, and the DATA_ROWS of imports_table.rs name for it the object that the runtime defines
+/// (ss_msvcp140.c). gen-tables writes that object's address into the IAT slot, so the guest loads the object pointer from the slot.
+#[test]
+fn the_data_import_std_cout_holds_an_object_the_runtime_defines() {
+    let api = "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A";
+    assert!(
+        table_rows().iter().all(|r| r.api != api),
+        "std::cout is named by a function row"
+    );
+    let text =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../ss-wasmgen/src/imports_table.rs")).unwrap();
+    let data = text.split("pub const DATA_ROWS").nth(1).expect("DATA_ROWS");
+    let data = &data[..data.find("];").expect("end of DATA_ROWS")];
+    assert!(
+        quoted(data)
+            .windows(3)
+            .any(|w| w == ["msvcp140.dll", api, "ss_msvcp_cout_obj"]),
+        "DATA_ROWS has no row for std::cout"
+    );
+    let runtime = fs::read_to_string(repo_root().join("lift/runtime/ss_msvcp140.c")).unwrap();
+    assert!(
+        runtime.contains("uint8_t ss_msvcp_cout_obj["),
+        "the runtime defines no ss_msvcp_cout_obj"
+    );
+}
+
+/// Issue #2928: the _Smanip result of setw and setprecision holds the pseudo-VA of the _Pfun row of the shipping list (no PE import names it). ss_msvcp140.c
+/// finds that VA by name in ss_resp_table, so the row and its runtime definition must both exist.
+#[test]
+fn the_smanip_pfun_row_is_in_the_shipping_list_and_defined_in_the_runtime() {
+    let rows = rows_of(&shipping_list());
+    assert!(
+        rows.iter()
+            .any(|r| r[0] == "msvcp140.dll" && r[1] == "_Smanip_Pfun" && r[2] == "ss_imp_msvcp_smanip_pfun"),
+        "the shipping list has no _Smanip_Pfun row"
+    );
+    let runtime = fs::read_to_string(repo_root().join("lift/runtime/ss_msvcp140.c")).unwrap();
+    assert!(
+        runtime
+            .lines()
+            .any(|l| l.starts_with("void ss_imp_msvcp_smanip_pfun(void)")),
+        "ss_imp_msvcp_smanip_pfun is not defined"
+    );
+    assert!(
+        runtime.contains("\"_Smanip_Pfun\""),
+        "ss_msvcp140.c finds the row by its name"
+    );
+}

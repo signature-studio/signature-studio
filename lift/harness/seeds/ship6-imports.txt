@@ -673,3 +673,52 @@ ws2_32.dll #57 ss_imp_gethostname
 ws2_32.dll #115 ss_imp_WSAStartup
 ws2_32.dll #116 ss_imp_WSACleanup
 iphlpapi.dll GetAdaptersInfo ss_imp_GetAdaptersInfo
+# Issue #2928 (IMP-01, msvcp140.dll stream and locale names of the Vital plugin, and the iostream members): the answers are in runtime/ss_msvcp140.c. The API column is the MSVC x64 decorated name of the export, as the unresolved list of docs/vital-import-audit-2894.md names it.
+# Appended LAST, after every row above, so the pseudo-VAs of the earlier rows do not move. The std::cout data import is not a row here: it is DATA_ROWS of imports_table.rs (its IAT slot holds the object, not a function).
+msvcp140.dll ??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ ss_imp_msvcp_basic_ios_ctor
+msvcp140.dll ??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z ss_imp_msvcp_basic_iostream_ctor
+msvcp140.dll ??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z ss_imp_msvcp_basic_istream_ctor
+msvcp140.dll ??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z ss_imp_msvcp_basic_ostream_ctor
+msvcp140.dll ??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ ss_imp_msvcp_basic_streambuf_ctor
+msvcp140.dll ??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ ss_imp_msvcp_basic_ios_dtor
+msvcp140.dll ??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ ss_imp_msvcp_basic_iostream_dtor
+msvcp140.dll ??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ ss_imp_msvcp_basic_istream_dtor
+msvcp140.dll ??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ ss_imp_msvcp_basic_streambuf_dtor
+msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z ss_imp_msvcp_ostream_shl_int
+msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z ss_imp_msvcp_ostream_shl_double
+msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z ss_imp_msvcp_ostream_shl_manip
+msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z ss_imp_msvcp_ostream_shl_iosbase_manip
+msvcp140.dll ??_D?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ ss_imp_msvcp_ostream_vbase_dtor
+msvcp140.dll ?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z ss_imp_msvcp_istream_ipfx
+msvcp140.dll ?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ ss_imp_msvcp_streambuf_lock
+msvcp140.dll ?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ ss_imp_msvcp_ostream_osfx
+msvcp140.dll ?_Syserror_map@std@@YAPEBDH@Z ss_imp_msvcp_syserror_map
+msvcp140.dll ?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ ss_imp_msvcp_streambuf_unlock
+msvcp140.dll ?classic@locale@std@@SAAEBV12@XZ ss_imp_msvcp_locale_classic
+msvcp140.dll ?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ ss_imp_msvcp_ostream_flush
+msvcp140.dll ?good@ios_base@std@@QEBA_NXZ ss_imp_msvcp_ios_base_good
+msvcp140.dll ?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z ss_imp_msvcp_streambuf_imbue
+msvcp140.dll ?overflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z ss_imp_msvcp_streambuf_overflow
+msvcp140.dll ?pbackfail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z ss_imp_msvcp_streambuf_pbackfail
+msvcp140.dll ?put@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@D@Z ss_imp_msvcp_ostream_put
+msvcp140.dll ?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ ss_imp_msvcp_streambuf_sbumpc
+msvcp140.dll ?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z ss_imp_msvcp_streambuf_seekoff
+msvcp140.dll ?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@V32@H@Z ss_imp_msvcp_streambuf_seekpos
+msvcp140.dll ?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z ss_imp_msvcp_streambuf_setbuf
+msvcp140.dll ?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z ss_imp_msvcp_setprecision
+msvcp140.dll ?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z ss_imp_msvcp_basic_ios_setstate
+msvcp140.dll ?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z ss_imp_msvcp_setw
+msvcp140.dll ?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ ss_imp_msvcp_streambuf_sgetc
+msvcp140.dll ?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ ss_imp_msvcp_streambuf_showmanyc
+msvcp140.dll ?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ ss_imp_msvcp_streambuf_snextc
+msvcp140.dll ?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z ss_imp_msvcp_streambuf_sputc
+msvcp140.dll ?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z ss_imp_msvcp_streambuf_sputn
+msvcp140.dll ?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ ss_imp_msvcp_streambuf_sync
+msvcp140.dll ?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ ss_imp_msvcp_streambuf_uflow
+msvcp140.dll ?underflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ ss_imp_msvcp_streambuf_underflow
+msvcp140.dll ?widen@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADD@Z ss_imp_msvcp_basic_ios_widen
+msvcp140.dll ?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z ss_imp_msvcp_streambuf_xsgetn
+msvcp140.dll ?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z ss_imp_msvcp_streambuf_xsputn
+# Issue #2928: the _Pfun of the _Smanip that setw and setprecision return (runtime/ss_msvcp140.c). It is not an export of msvcp140.dll, so no PE import names it:
+# the API column names this row only, and the runtime finds its pseudo-VA in ss_resp_table (the entry a guest call reaches through ss_dispatch).
+msvcp140.dll _Smanip_Pfun ss_imp_msvcp_smanip_pfun

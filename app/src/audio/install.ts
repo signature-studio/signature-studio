@@ -53,8 +53,9 @@ export function installAudio(win: Window & typeof globalThis = window): PageAudi
     }
   }
   win.Worker = AudioWorkerCtor as unknown as typeof Worker;
-  const gesture = (): void => {
-    void audio.resume();
+  const gesture = (ev: Event): void => {
+    const activation = ev.type === 'pointerdown' || ev.type === 'pointerup' || ev.type === 'keydown';
+    void audio.resume('gesture', activation && ev.isTrusted);
   };
   for (const t of GESTURE_EVENTS) win.addEventListener(t, gesture, { capture: true, passive: true });
   return audio;

@@ -36,6 +36,17 @@ typedef struct {
 extern const ss_resp_entry ss_resp_table[];
 extern const uint64_t ss_resp_count;
 
+/* One data import (Issue #2928): the IAT slot at `va` holds the guest address of `object`, a runtime object (ss_msvcp140.c), not the slot's own VA. `object` is a pointer
+ * because a wasm32 address cannot be widened to uint64_t in a constant initializer. The generator (ss-wasmgen gen-tables) emits ss_data_slots (common.c) from DATA_ROWS
+ * of imports_table.rs; image.c reads it through ss_iat_data_value. */
+typedef struct {
+    uint64_t va;
+    const void *object;
+} ss_data_slot;
+
+extern const ss_data_slot ss_data_slots[];
+extern const uint64_t ss_data_slot_count;
+
 /* The virtual module table (read-only view, for tests and tools). Names are lower-case with the
  * extension. Index i has handle SS_MODULE_HANDLE_BASE + SS_MODULE_HANDLE_STEP * (i + 1). */
 uint64_t ss_module_count(void);

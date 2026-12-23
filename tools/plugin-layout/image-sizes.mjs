@@ -10,7 +10,7 @@
 // extracted there); the other rows are looked for in host only, so the output gains the closure's rows and no others.
 // Issue #2894: first extract the locked external installers with
 //   node tools/external-inputs/extract.mjs lift/out-app/external lift/out-app/external-vst3
-// Vital is measured from that staging tree, with the file size and SHA-256 from inputs/external-plugins.tsv.
+// Vital and OTT (Issue #2949) are measured from that staging tree, with the file size, SHA-256 and SizeOfImage from inputs/external-plugins.tsv.
 // Output (stdout): one row per matched DLL: SHA-256, file size, SizeOfImage (the PE optional header), and the installer path.
 // Nothing is written except stdout. Exit code 0 on success, 1 when a matched file is not a PE or a required DLL is not in the tree, 2 on a usage error.
 import crypto from 'node:crypto';
@@ -26,18 +26,21 @@ if (process.argv.length !== 2) {
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const host = join(root, 'lift', 'out-app', 'host');
 const hostExtra = join(root, 'lift', 'out-app', 'host-extra', 'resources');
-const vital = join(root, 'lift', 'out-app', 'external-vst3', 'vital', 'Vital.vst3');
+const externalStage = join(root, 'lift', 'out-app', 'external-vst3');
 const rows = fs.readFileSync(join(root, 'inputs', 'plugin-classes.tsv'), 'utf8').replace(/\r\n/g, '\n').split('\n').slice(1).filter((l) => l !== '').map((l) => {
   const f = l.split('\t');
   return { guest: f[0], size: Number(f[1]), sha: f[2], required: false };
 });
 rows.push(...fs.readFileSync(join(root, 'inputs', 'installer-files.tsv'), 'utf8').replace(/\r\n/g, '\n').split('\n').map((l) => l.split('\t')).filter((f) => f[0].startsWith('Shared\\ffmpeg\\x64\\') && f[0].toLowerCase().endsWith('.dll')).map((f) => ({ guest: f[0], size: Number(f[1]), sha: f[2], required: true })));
-const vitalRows = fs.readFileSync(join(root, 'inputs', 'external-plugins.tsv'), 'utf8').split(/\r?\n/)
-  .map((line) => line.split('\t'))
-  .filter(([name, installer, format, guest]) => name === 'Vital' && installer === 'VitalInstaller.exe' && format === 'VST3' && guest === 'Vital.vst3');
-if (vitalRows.length !== 1) throw new Error('image-sizes: expected one Vital.vst3 inventory row');
-const [, , , vitalGuest, vitalSize, vitalImage, , , , vitalSha] = vitalRows[0];
-const vitalRow = { guest: vitalGuest, size: Number(vitalSize), sha: vitalSha, required: true };
+// The external VST3 modules (Issue #1838, #2949): each row of inputs/external-plugins.tsv, with its staged file (external-vst3/<plugin>/<guest>).
+const externals = ['Vital', 'OTT'].map((name) => {
+  const inventory = fs.readFileSync(join(root, 'inputs', 'external-plugins.tsv'), 'utf8').split(/\r?\n/)
+    .map((line) => line.split('\t'))
+    .filter(([plugin, , format, guest]) => plugin === name && format === 'VST3' && guest.toLowerCase().endsWith('.vst3'));
+  if (inventory.length !== 1) throw new Error(`image-sizes: expected one ${name} VST3 inventory row`);
+  const [, , , guest, size, image, , , , sha] = inventory[0];
+  return { name, file: join(externalStage, name.toLowerCase(), guest), image, row: { guest, size: Number(size), sha, required: true } };
+});
 const bySize = new Map();
 for (const r of rows) {
   if (!bySize.has(r.size)) bySize.set(r.size, []);
@@ -83,17 +86,19 @@ for (const [dir, wanted] of [[host, () => true], [hostExtra, (r) => r.required]]
   }
 }
 
-if (!fs.existsSync(vital)) throw new Error(`image-sizes: missing ${vital}; extract the locked external installers first`);
-const vitalData = fs.readFileSync(vital);
-if (vitalData.length !== vitalRow.size || crypto.createHash('sha256').update(vitalData).digest('hex') !== vitalRow.sha) {
-  throw new Error('image-sizes: Vital.vst3 does not match the inventory size and SHA-256');
+for (const e of externals) {
+  if (!fs.existsSync(e.file)) throw new Error(`image-sizes: missing ${e.file}; extract the locked external installers first`);
+  const data = fs.readFileSync(e.file);
+  if (data.length !== e.row.size || crypto.createHash('sha256').update(data).digest('hex') !== e.row.sha) {
+    throw new Error(`image-sizes: ${e.row.guest} does not match the inventory size and SHA-256`);
+  }
+  const measured = sizeOfImage(data);
+  if (typeof measured !== 'number' || String(measured) !== e.image) {
+    throw new Error(`image-sizes: ${e.row.guest}: PE SizeOfImage ${measured}; inventory ${e.image}`);
+  }
+  rows.push(e.row);
+  found.set(e.row.sha, { size: e.row.size, image: measured, guest: e.row.guest });
 }
-const measuredVital = sizeOfImage(vitalData);
-if (typeof measuredVital !== 'number' || String(measuredVital) !== vitalImage) {
-  throw new Error(`image-sizes: Vital.vst3: PE SizeOfImage ${measuredVital}; inventory ${vitalImage}`);
-}
-rows.push(vitalRow);
-found.set(vitalRow.sha, { size: vitalRow.size, image: measuredVital, guest: vitalRow.guest });
 
 const missing = rows.filter((r) => !found.has(r.sha));
 const absent = missing.filter((r) => r.required);

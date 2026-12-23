@@ -3927,6 +3927,25 @@ pub fn resp_count() -> usize {
     TABLE.len() + extra().len()
 }
 
+/// Data imports (Issue #2928): an import that the guest reads as data and never calls. The IAT slot of the row holds the guest address of the runtime object
+/// `object` (runtime/ss_msvcp140.c), not the slot's own VA (image.c, ss_iat_data_value): the guest loads the object pointer from the slot and passes it as `this`.
+/// A data row is no function row, so `lookup` does not answer it; gen-tables emits it as `ss_data_slots` (common.c).
+pub const DATA_ROWS: &[(&str, &str, &str)] = &[(
+    "msvcp140.dll",
+    "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A",
+    "ss_msvcp_cout_obj",
+)];
+
+/// The runtime object that the IAT slot of the data import `import` (`dll!name`) holds, or None.
+/// The DLL name is compared without case, as Windows does.
+pub fn data_row(import: &str) -> Option<&'static str> {
+    let (dll, name) = import.rsplit_once('!')?;
+    DATA_ROWS
+        .iter()
+        .find(|(d, n, _)| d.eq_ignore_ascii_case(dll) && *n == name)
+        .map(|&(_, _, object)| object)
+}
+
 /// The runtime function and handler name for `import` (`dll!name`), or None.
 /// The DLL name is compared without case, as Windows does.
 pub fn lookup(import: &str) -> Option<(&'static str, &'static str)> {

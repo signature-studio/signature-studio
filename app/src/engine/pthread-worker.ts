@@ -4,7 +4,7 @@
 // from AudioWorklet Atomics.notify on W.ASIO_WAKE with zero UI-thread involvement.
 
 import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
-import { IN_W, W } from '../audio/ring-layout.ts';
+import { IN_W, MIC_REPLY, W } from '../audio/ring-layout.ts';
 import { OUTPUT_FAILURE } from '../audio/output-device.ts';
 import {
   capturePlanar,
@@ -435,8 +435,11 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
       Atomics.wait(aud.h, W.ASIO_WAKE, seen, timeoutMs);
     },
     ss_js_asio_input: (on: number): void => {
-      if (aud?.ih) Atomics.store(aud.ih, IN_W.REQUEST, on ? 1 : 0);
+      if (aud?.ih) Atomics.store(aud.ih, IN_W.DRIVER_RUNNING, on ? 1 : 0);
     },
+    // The guest window thread owns the recording request and MessageBoxW.
+    ss_js_record_input: (): number => MIC_REPLY.unavailable,
+    ss_js_record_input_poll: (): number => MIC_REPLY.unavailable,
     ss_js_asio_wake: (leadRaw: number): void => {
       if (!aud) return;
       Atomics.store(aud.h, W.ASIO_LEAD, (leadRaw >>> 0) | 0);

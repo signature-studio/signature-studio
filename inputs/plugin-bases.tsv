@@ -101,3 +101,4 @@ effects.control-surface.control_surface_x64.dll	0x26930000	5832704	Plugins\Fruit
 generators.flex.engine_x64.dll	0x26ec0000	26869760	Plugins\Fruity\Generators\FLEX\engine_x64.dll
 generators.flex.enginev2_x64.dll	0x28860000	8323072	Plugins\Fruity\Generators\FLEX\engineV2_x64.dll
 generators.flex.flex_x64.dll	0x29050000	5308416	Plugins\Fruity\Generators\FLEX\FLEX_x64.dll
+effects.ott.ott.dll	0x29560000	3342336	VST3\OTT.vst3

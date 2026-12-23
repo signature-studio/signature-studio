@@ -82,7 +82,15 @@ class SsOut extends AudioWorkletProcessor {
     };
   }
   process(inputs, outputs) {
-    if (this.ih !== null && inputs && inputs[0] && inputs[0].length > 0 && inputs[0][0] && inputs[0][0].length > 0) {
+    if (
+      this.ih !== null &&
+      inputs &&
+      inputs[0] &&
+      inputs[0].length > 0 &&
+      inputs[0][0] &&
+      inputs[0][0].length > 0 &&
+      Atomics.load(this.ih, 2) !== 0
+    ) {
       const srcL = inputs[0][0],
         srcR = inputs[0][1] || srcL,
         m = srcL.length;
@@ -95,8 +103,7 @@ class SsOut extends AudioWorkletProcessor {
         this.inL.set(srcL.subarray(c1, m), 0);
         this.inR.set(srcR.subarray(c1, m), 0);
       }
-      Atomics.store(this.ih, 1, (wr + m) | 0);
-      Atomics.store(this.ih, 2, 1);
+      if (Atomics.load(this.ih, 2) !== 0) Atomics.store(this.ih, 1, (wr + m) | 0);
     }
     const h = this.h,
       ti = this.ti,
