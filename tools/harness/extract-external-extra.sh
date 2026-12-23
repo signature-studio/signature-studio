@@ -1,28 +1,69 @@
 #!/usr/bin/env bash
 # tools/harness/extract-external-extra.sh GROUP [OUT_ROOT] [MANIFEST] [LOCK]
 # tools/harness/extract-external-extra.sh --keys [MANIFEST] [LOCK] [SCRIPT]
-# Fetches one group (small | massive-xl | kilohearts | bundles | softube) of additional external plugin
+# Fetches one group declared in ci/external-extra.tsv of additional external plugin
 # installers from s3://signature-studio-artifacts/ using R2_ARTIFACT credentials (engine-build / ci only;
 # NEVER worker), enforces fail-closed ci/artifacts.lock verification (size + SHA-256 + ETag) on every
 # installer (L-133c), and writes <OUT_ROOT>/<GROUP>/<slug>.meta.txt alongside each installer.
 # With --keys, emits per-group SHA-256 digests scoped strictly to each group's manifest/lock rows + script.
 set -euo pipefail
 
+list_manifest_groups() {
+  local mf=$1
+  [ -f "$mf" ] && [ ! -L "$mf" ] || {
+    echo "extract-external-extra: missing or symlinked manifest $mf" >&2
+    return 1
+  }
+  awk -F'\t' '
+    { sub(/\r$/, "") }
+    $0 == "" || /^#/ { next }
+    {
+      if (NF != 5 || $5 == "") { err = 1; exit 1 }
+      if ($1 !~ /^[a-z0-9][a-z0-9-]*$/ || ($1 in seen_slug)) { err = 1; exit 1 }
+      seen_slug[$1] = 1
+      g = $2
+      if (g !~ /^[a-z0-9][a-z0-9-]*$/ || g == "any") { err = 1; exit 1 }
+      if ($3 !~ /^installers\// || index($3, "..") > 0 || substr($3, length($3), 1) == "/") { err = 1; exit 1 }
+      base = $3
+      sub(/^.*\//, "", base)
+      if (base == "" || base == "." || base == "..") { err = 1; exit 1 }
+      if ($4 !~ /^[1-9][0-9]*$/) { err = 1; exit 1 }
+      norm = g
+      gsub(/-/, "_", norm)
+      if ((norm in norm_owner) && norm_owner[norm] != g) { err = 1; exit 1 }
+      norm_owner[norm] = g
+      if (!(g in seen_group)) {
+        seen_group[g] = 1
+        order[++count] = g
+      }
+    }
+    END {
+      if (err || count == 0) exit 1
+      for (i = 1; i <= count; i++) print order[i]
+    }
+  ' "$mf"
+}
+
 if [ "${1:-}" = "--keys" ]; then
   manifest=${2:-ci/external-extra.tsv}
   lock_file=${3:-ci/artifacts.lock}
   script_file=${4:-$0}
-  [ -s "$manifest" ] || { echo "extract-external-extra: missing or empty manifest $manifest" >&2; exit 1; }
-  [ -f "$lock_file" ] || { echo "extract-external-extra: missing lock $lock_file" >&2; exit 1; }
-  [ -f "$script_file" ] || { echo "extract-external-extra: missing script $script_file" >&2; exit 1; }
+  [ -s "$manifest" ] && [ ! -L "$manifest" ] || { echo "extract-external-extra: missing or empty manifest $manifest" >&2; exit 1; }
+  [ -f "$lock_file" ] && [ ! -L "$lock_file" ] || { echo "extract-external-extra: missing lock $lock_file" >&2; exit 1; }
+  [ -f "$script_file" ] && [ ! -L "$script_file" ] || { echo "extract-external-extra: missing script $script_file" >&2; exit 1; }
+  manifest_groups=$(list_manifest_groups "$manifest") || {
+    echo "extract-external-extra: malformed or empty manifest $manifest" >&2
+    exit 1
+  }
+  mapfile -t groups <<< "$manifest_groups"
   script_sha=$(sha256sum "$script_file" | cut -d' ' -f1)
-  for g in small massive-xl kilohearts bundles softube; do
+  for g in "${groups[@]}"; do
     rows=$(awk -F'\t' -v grp="$g" -v mf="$manifest" '
       { sub(/\r$/, "") }
       FILENAME == mf {
         if ($0 == "" || /^#/) next
         if (NF != 5 || $5 == "") { err = 1; exit 1 }
-        if ($2 !~ /^(small|massive-xl|kilohearts|bundles|softube)$/) { err = 1; exit 1 }
+        if ($2 !~ /^[a-z0-9][a-z0-9-]*$/ || $2 == "any") { err = 1; exit 1 }
         if ($1 !~ /^[a-z0-9][a-z0-9-]*$/ || ($1 in seen_slug)) { err = 1; exit 1 }
         seen_slug[$1] = 1
         if ($3 !~ /^installers\// || index($3, "..") > 0 || substr($3, length($3), 1) == "/") { err = 1; exit 1 }
@@ -62,27 +103,40 @@ if [ "${1:-}" = "--keys" ]; then
   exit 0
 fi
 
-group=${1:?group required (small | massive-xl | kilohearts | bundles | softube)}
+group=${1:?group required (declared in ci/external-extra.tsv)}
 out_root=${2:-lift/out-app/external-extra}
 manifest=${3:-ci/external-extra.tsv}
 lock_file=${4:-ci/artifacts.lock}
 bucket="signature-studio-artifacts"
 
-case "$group" in
-  small|massive-xl|kilohearts|bundles|softube) ;;
-  *)
-    echo "extract-external-extra: invalid group '$group' (expected small | massive-xl | kilohearts | bundles | softube)" >&2
-    exit 2
-    ;;
-esac
+if ! [[ "$group" =~ ^[a-z0-9][a-z0-9-]*$ ]] || [ "$group" = "any" ]; then
+  echo "extract-external-extra: invalid group '$group' (expected lowercase group identifier from $manifest)" >&2
+  exit 2
+fi
 
 if [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then
   echo "extract-external-extra: R2_ARTIFACT credentials unavailable (warm pull_request caches required on merge_group)" >&2
   exit 1
 fi
 
-[ -f "$manifest" ] || { echo "extract-external-extra: missing manifest $manifest" >&2; exit 1; }
-[ -f "$lock_file" ] || { echo "extract-external-extra: missing lock $lock_file" >&2; exit 1; }
+[ -f "$manifest" ] && [ ! -L "$manifest" ] || { echo "extract-external-extra: missing or symlinked manifest $manifest" >&2; exit 1; }
+[ -f "$lock_file" ] && [ ! -L "$lock_file" ] || { echo "extract-external-extra: missing or symlinked lock $lock_file" >&2; exit 1; }
+
+manifest_groups=$(list_manifest_groups "$manifest") || {
+  echo "extract-external-extra: malformed or empty manifest $manifest" >&2
+  exit 1
+}
+group_declared=0
+while IFS= read -r declared_g; do
+  if [ "$declared_g" = "$group" ]; then
+    group_declared=1
+    break
+  fi
+done <<< "$manifest_groups"
+if [ "$group_declared" -ne 1 ]; then
+  echo "extract-external-extra: undeclared group '$group' (not present in $manifest)" >&2
+  exit 2
+fi
 
 group_dir="$out_root/$group"
 max_object_bytes=4294967296

@@ -179,10 +179,16 @@ describe('auto-merge-gate: HRN-01 locked paths & TST-12 anti-ratchet', () => {
     assert.match(res.reason, /HRN-01/);
   });
 
-  it('holds V3 REVIEW_GATE_FILES (ci/external-extra.tsv, ci/artifacts.lock) and non-worker tools/e2e/ even with auto-merge label', () => {
+  it('holds V3 REVIEW_GATE_FILES (ci/external-extra.tsv, ci/external-installers.txt, ci/artifacts.lock, inputs/external-plugins.tsv) and non-worker tools/e2e/ even with auto-merge label', () => {
     for (const filename of [
       'ci/external-extra.tsv',
+      'ci/external-installers.txt',
       'ci/artifacts.lock',
+      'inputs/external-plugins.tsv',
+      '.github/actions/setup-external-extra/action.yml',
+      '.github/actions/setup-external-extra/manifest-groups.sh',
+      '.github/actions/restore-external-extra/action.yml',
+      '.github/actions/restore-external-extra/verify-restored.sh',
       '.github/workflows/review.yml',
       '.github/workflows/dispatch.yml',
       'tools/harness/mint-app-token.sh',

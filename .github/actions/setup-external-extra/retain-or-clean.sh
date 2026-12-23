@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # setup-external-extra: fail-closed verify every required external-extra group is present on disk
 # with verified *.meta.txt markers, and remove all unrequested group dirs to preserve runner disk budget.
-# Groups are discovered dynamically from EXTRA_GROUPS env (emitted by extra-keys.sh) or ci/external-extra.tsv.
+# Groups are discovered dynamically from EXTRA_GROUPS env (emitted by extra-keys.sh from the trusted ref)
+# or from an explicit CLI MANIFEST argument. Fails closed if neither is supplied so CI never falls back to
+# an untrusted workspace manifest.
 # usage: retain-or-clean.sh [EXTRA_ROOT] [MANIFEST]
-# env: EXTRA_GROUPS (optional comma-separated group list), NEED_<GROUP_UPPER> (true|false) per declared group
+# env: EXTRA_GROUPS (required in CI; comma-separated group list), NEED_<GROUP_UPPER> (true|false) per declared group
 set -euo pipefail
 
 action_dir=$(cd "$(dirname "$0")" && pwd)
 root=${1:-lift/out-app/external-extra}
-manifest=${2:-ci/external-extra.tsv}
+manifest=${2:-}
 [ ! -L "$root" ] || { echo "::error::setup-external-extra: symlinked $root rejected" >&2; exit 1; }
 
 groups=()
@@ -34,10 +36,13 @@ if [ -n "${EXTRA_GROUPS:-}" ]; then
     seen_norm["$norm"]=1
     groups+=("$g")
   done
-else
+elif [ -n "$manifest" ]; then
   manifest_groups=$(bash "$action_dir/manifest-groups.sh" "$manifest")
   [ -n "$manifest_groups" ] || { echo "::error::setup-external-extra: no groups declared" >&2; exit 1; }
   mapfile -t groups <<< "$manifest_groups"
+else
+  echo "::error::setup-external-extra: EXTRA_GROUPS is empty and no explicit manifest argument was provided (fail-closed)" >&2
+  exit 1
 fi
 
 [ "${#groups[@]}" -gt 0 ] || { echo "::error::setup-external-extra: no groups declared" >&2; exit 1; }

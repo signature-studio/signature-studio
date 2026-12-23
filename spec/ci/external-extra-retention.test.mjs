@@ -11,6 +11,7 @@ const REPO = path.resolve(HERE, '..', '..');
 const ACTION_DIR = path.join(REPO, '.github', 'actions', 'setup-external-extra');
 const RESTORE_ACTION_DIR = path.join(REPO, '.github', 'actions', 'restore-external-extra');
 const EXTRA_KEYS_SCRIPT = path.join(ACTION_DIR, 'extra-keys.sh');
+const EXTRACT_EXTRA_SCRIPT = path.join(REPO, 'tools', 'harness', 'extract-external-extra.sh');
 const MANIFEST_GROUPS_SCRIPT = path.join(ACTION_DIR, 'manifest-groups.sh');
 const NEEDED_SCRIPT = path.join(ACTION_DIR, 'needed-groups.sh');
 const RETAIN_SCRIPT = path.join(ACTION_DIR, 'retain-or-clean.sh');
@@ -424,9 +425,10 @@ describe('setup-external-extra retention, dynamic manifest groups & ci.yml build
       );
     }
 
-    // All shell helper scripts under setup-external-extra and restore-external-extra must have ZERO hardcoded group names.
+    // All external-extra shell helper scripts must have ZERO hardcoded group names.
     const groupRe = new RegExp(`\\b(?:${declaredGroups.join('|')})\\b`, 'i');
     for (const scriptPath of [
+      EXTRACT_EXTRA_SCRIPT,
       MANIFEST_GROUPS_SCRIPT,
       NEEDED_SCRIPT,
       path.join(ACTION_DIR, 'extra-keys.sh'),
@@ -723,6 +725,41 @@ describe('setup-external-extra retention, dynamic manifest groups & ci.yml build
         'softube',
         'synth-pack',
       ]);
+
+      // Real tools/harness/extract-external-extra.sh --keys dynamically hashes all 6 manifest groups (including synth-pack)
+      // and single-group fetch rejects undeclared groups fail-closed.
+      const realKeysRes = spawnSync(
+        'bash',
+        [EXTRACT_EXTRA_SCRIPT, '--keys', extManifest6, lockWith6, EXTRACT_EXTRA_SCRIPT],
+        { encoding: 'utf8' },
+      );
+      assert.equal(realKeysRes.status, 0, realKeysRes.stderr);
+      const realKeys = parseOutputs(realKeysRes.stdout);
+      assert.deepEqual(Object.keys(realKeys), [
+        'small',
+        'massive_xl',
+        'kilohearts',
+        'bundles',
+        'softube',
+        'synth_pack',
+      ]);
+      for (const digest of Object.values(realKeys)) {
+        assert.match(digest, SHA256_RE, `expected 64-hex cache digest, got: ${digest}`);
+      }
+      const undeclaredExtractRes = spawnSync(
+        'bash',
+        [EXTRACT_EXTRA_SCRIPT, 'undeclared-group', path.join(tmp, 'unused-out'), extManifest6, lockWith6],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, AWS_ACCESS_KEY_ID: 'dummy', AWS_SECRET_ACCESS_KEY: 'dummy' },
+        },
+      );
+      assert.equal(
+        undeclaredExtractRes.status,
+        2,
+        'extract-external-extra.sh must reject undeclared group with exit 2',
+      );
+
       const needed6Res = spawnSync('bash', [NEEDED_SCRIPT, extManifest6, extPlugins6, synthOnlyDir], {
         encoding: 'utf8',
       });
@@ -847,6 +884,17 @@ describe('setup-external-extra retention, dynamic manifest groups & ci.yml build
       });
       assert.notEqual(badGroupsEnv.status, 0, 'invalid EXTRA_GROUPS env token must fail closed');
 
+      // Fail closed when EXTRA_GROUPS is empty and no explicit CLI manifest argument is supplied (prevents untrusted workspace fallback in CI).
+      const emptyEnvNoArg = spawnSync('bash', [RETAIN_SCRIPT, root], {
+        encoding: 'utf8',
+        env: { ...process.env, EXTRA_GROUPS: '', NEED_SYNTH_PACK: 'true' },
+      });
+      assert.notEqual(
+        emptyEnvNoArg.status,
+        0,
+        'retain-or-clean.sh must fail closed when EXTRA_GROUPS is empty and no manifest arg is given',
+      );
+
       // restore-external-extra/verify-restored.sh validates dynamic manifest groups and rejects undeclared/traversal/symlinked/missing groups.
       const vrOk = spawnSync('bash', [VERIFY_RESTORED_SCRIPT, root, extManifest6], {
         encoding: 'utf8',
@@ -938,7 +986,15 @@ printf '%s\\n' "$1" >> "${extractLog}"
       assert.equal(warmRes.status, 0, warmRes.stderr);
       assert.deepEqual(fs.readFileSync(extractLog, 'utf8').trim().split('\n'), ['kilohearts', 'synth-pack']);
 
-      // extra-keys.sh dynamically emits groups= and need_<group>=false for all declared manifest groups when RETAIN_NEEDED=false.
+      // extra-keys.sh running the real extract-external-extra.sh --keys dynamically emits digests, groups=,
+      // and need_<group>=false for all 6 declared manifest groups when RETAIN_NEEDED=false.
+      const lockWith6 = path.join(tmp, 'artifacts-6-warm.lock');
+      fs.writeFileSync(
+        lockWith6,
+        `${fs.readFileSync(ARTIFACTS_LOCK, 'utf8')}installers/SynthOne.zip\t1234567\t${'d'.repeat(64)}\tdeadbeef-1\tSynthOne 1.0\n`,
+      );
+      fs.copyFileSync(EXTRACT_EXTRA_SCRIPT, path.join(fakeRepo, 'tools', 'harness', 'extract-external-extra.sh'));
+      fs.copyFileSync(lockWith6, path.join(fakeRepo, 'ci', 'artifacts.lock'));
       const ghOut = path.join(tmp, 'extra-keys.out');
       fs.writeFileSync(ghOut, '');
       const extraKeysRes = spawnSync('bash', [EXTRA_KEYS_SCRIPT], {
@@ -954,6 +1010,7 @@ printf '%s\\n' "$1" >> "${extractLog}"
       });
       assert.equal(extraKeysRes.status, 0, extraKeysRes.stderr);
       const ekOut = parseOutputs(fs.readFileSync(ghOut, 'utf8'));
+      assert.match(ekOut.synth_pack, SHA256_RE);
       assert.equal(ekOut.groups, 'small,massive-xl,kilohearts,bundles,softube,synth-pack');
       assert.equal(ekOut.need_synth_pack, 'false');
       assert.equal(ekOut.need_any, 'false');
