@@ -27,7 +27,7 @@ const CHANGED_MIN_PX = 150;
 /** the buffer area is a horizontal strip: at least 4 items wide and at most 2 items high (DPR 1 guest px) */
 const STRIP = { minW: 4 * ITEM_H, maxH: 2 * ITEM_H };
 
-const inset = (r, m) => ({ x: r.x + m, y: r.y + m, w: r.w - 2 * m, h: r.h - 2 * m });
+export const inset = (r, m) => ({ x: r.x + m, y: r.y + m, w: r.w - 2 * m, h: r.h - 2 * m });
 
 /** the picture's pixels of a rectangle, clipped: x0, y0 (inclusive) and x1, y1 (exclusive) */
 function clipOf(pic, r) {
@@ -41,7 +41,7 @@ const colorAt = (pic, x, y) => {
 const dist = (p, q) => Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]) + Math.abs(p[2] - q[2]);
 
 /** the most common colour of a rectangle (every second pixel): the panel's background */
-function backgroundOf(pic, r) {
+export function backgroundOf(pic, r) {
   const c = clipOf(pic, r);
   const count = new Map();
   for (let y = c.y0; y < c.y1; y += 2) {
@@ -78,7 +78,7 @@ function linesIn(pic, r, bg, minW) {
 }
 
 /** the operation boxes of a rectangle, the topmost first: two lines of the same extent (2 px), BOX.minH..maxH rows apart, with a side at each end */
-function framesIn(pic, r, bg, sx, sy) {
+export function framesIn(pic, r, bg, sx, sy) {
   const minW = Math.round(BOX.minW * sx);
   const hMin = Math.round(BOX.minH * sy);
   const hMax = Math.round(BOX.maxH * sy);

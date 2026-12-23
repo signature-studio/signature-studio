@@ -258,9 +258,9 @@ export default defineScenario({
 
 | 操作 | DPR 1 の位置(dx, dy, w, h) | 項目数 | DPR 2 で同じ位置が押せたか |
 |---|---|---|---|
-| Autosave(File > Backup の操作部) | 未測定 | 未測定 | 未測定 |
+| Autosave(File > Backup の操作部) | 画素から求める(フレームの中心。#2799 の 2 シナリオは実行時に求め、notes の `Autosave box` に出す) | 未測定 | 未測定 |
 | Output device(Audio > Input / output の一覧)の押す点 | 未測定(ウィンドウ内の dx・dy は notes の `Output device press at DPR 1 offset` から書く。パネル内では dx 100、dy 40) | 未測定 | 未測定 |
-| Buffer length スライダー(Browser Audio Output の項目) | 未測定 | 未測定(項目の番号) | 未測定 |
+| Buffer length スライダー(Browser Audio Output の項目) | 未測定(つまみの位置。#2799 のドラッグは Buffer length パネルの矩形の中央から右端の 4 px 手前まで、notes の `drag from` に出す)。この runner の accept 実行(2026-12-23、CI の run URL は未記録)では、パネル 608×73 の位置 1616,856、ドラッグ 1920,892.5 → 2220,892.5 で画素が変わった | 6 項目のうち項目 4(この runner の実行。1〜3 は Buffer length パネルを出さない) | 1216×146 の位置 1312,632、ドラッグ 1920,705 → 2524,705 で画素が変わり、戻せた(この runner の実行) |
 
 未測定の内容:
 
@@ -276,3 +276,8 @@ export default defineScenario({
 - Output device の行は、パネル内の dy 28〜53(DPR 1、`OUTPUT_ROW`)の帯とみなす。画素から求めていない仮定である。行の外で文字が変わると、デバイス名の変化を Buffer length スライダーと誤って判定しうる。押す点(dy 40)は帯の中にある。
 
 DPR 2 で同じ位置が押せたかは、`4k-dpr2` の run の結果(notes)を見て書く。`features/*.tsv` の行は変えていない(#2799 の担当)。
+
+#2799 の 2 つのシナリオが使う点(この節の表とは別に記録する):
+
+- `settings/value-autosave-interval`・`settings/value-backup-enabled` が押す File > Backup の Autosave の点は、Backup パネルの画素から求める。パネル内で上から最初のフレーム(上の診断の `framesIn` と同じ規則)の中心を押す。フレームが無いときは押さず、シナリオは失敗する。押して 6 項目の一覧が開かなければ、シナリオは合格しない。フレームの位置は notes の `Autosave box` に出るので、次の CI の run で表へ書き写す。
+- `settings/value-audio-buffer` は出力デバイスの番号を決めず、項目を順に選び、押した後に幅の合う `TVectorPanel` がウィンドウ一覧に現れた項目を使う。出力デバイスの押す点は、`choice-pick-audio-output` と同じ DPR 1 の offset (100, 40) である。ドラッグは Buffer length パネルの矩形の中央の行から、右端の 4 px 手前まで(12 歩)。つまみの位置は画素から求めていない仮定で、つまみが中央より左にあれば値は増える。変化の判定はパネル全体の画素で行い、起点と終点は notes の `drag from` に出る。
