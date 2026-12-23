@@ -1331,6 +1331,10 @@ const client = new EngineClient({
     addLog('info', `the engine's Copy: ${text.length} characters for the clipboard`);
     void pageClipboard.write(text);
   },
+  clipboardWritePng(png) {
+    addLog('info', `the engine's Copy: a bitmap as a PNG of ${png.byteLength} bytes for the clipboard`);
+    void pageClipboard.writePng(png);
+  },
   clipboardRead(id) {
     addLog('info', `the engine's Paste asks for the clipboard text (request ${id})`);
     pageClipboard
@@ -1341,6 +1345,19 @@ const client = new EngineClient({
   clipboardProbe(id) {
     pageClipboard
       .probe()
+      .then((has) => client.clipboardProbeAnswer(id, has))
+      .catch(() => client.clipboardProbeAnswer(id, false));
+  },
+  clipboardReadPng(id) {
+    addLog('info', `the engine's Paste asks for the clipboard image (request ${id})`);
+    pageClipboard
+      .readPng()
+      .then((png) => client.clipboardPngAnswer(id, png))
+      .catch(() => client.clipboardPngAnswer(id, null));
+  },
+  clipboardProbePng(id) {
+    pageClipboard
+      .probePng()
       .then((has) => client.clipboardProbeAnswer(id, has))
       .catch(() => client.clipboardProbeAnswer(id, false));
   },

@@ -335,8 +335,11 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     ss_js_wv2_op: (): void => {},
     ss_js_wv2_poll: (): number => -1,
     ss_clip_host_write: (): void => {},
+    ss_clip_host_write_png: (): void => {},
     ss_clip_host_read: (): number => 0,
     ss_clip_host_probe: (): number => 0,
+    ss_clip_host_read_png: (): number => 0,
+    ss_clip_host_probe_png: (): number => 0,
     // AUD-01: the ports are read from the table the engine Worker writes; a message goes to the engine Worker, which sends it to the page
     ...pthreadMidiImports(midiSab ? new MidiPortTable(midiSab) : null, (token, bytes) =>
       self.postMessage({ t: 'midi-out', token, bytes }),

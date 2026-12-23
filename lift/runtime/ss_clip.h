@@ -3,7 +3,10 @@
  * The clipboard of this environment starts EMPTY (no format) and holds what the guest puts there with SetClipboardData. The text of a CF_UNICODETEXT that the
  * guest sets goes to the page (ss_clip_host_write: the page writes it to the operating system's clipboard). The text of CF_UNICODETEXT that the guest asks
  * for is the operating system's (ss_clip_host_read: an ASYNC import, the page reads it, the engine waits for the answer): it is read once per open of the
- * clipboard, and the virtual formats answer when the page has no text. Same convention as ss_imports.h: arguments in R[1] (rcx), R[2] (rdx),
+ * clipboard, and the virtual formats answer when the page has no text. A bitmap (CF_DIB) that the guest sets goes to the page as a PNG the engine makes of it
+ * (ss_clip_host_write_png: the page writes the PNG to the operating system's clipboard as image/png). The bitmap of the operating system's clipboard (CF_DIB, a paste) is its
+ * image/png, read once per open (ss_clip_host_read_png, an ASYNC import, decoded by ss_png.c); ss_clip_host_probe_png answers the question about the format.
+ * Same convention as ss_imports.h: arguments in R[1] (rcx), R[2] (rdx),
  * R[8] (r8), R[9] (r9); the Win32 return value in R[0]; the guest return address stays on the stack for the caller's ret.
  *
  * Rules are from Microsoft Learn (OpenClipboard, CloseClipboard, EmptyClipboard, IsClipboardFormatAvailable, CountClipboardFormats, EnumClipboardFormats,

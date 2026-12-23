@@ -173,6 +173,9 @@ async function handle(m: ToWorker): Promise<void> {
     case 'clipboard-probe-answer':
       fruity?.answerClipProbe(m.id, m.has);
       break; // #1406: the engine waits for this answer (a question about the formats)
+    case 'clipboard-png-answer':
+      fruity?.answerClipReadPng(m.id, m.png);
+      break; // the engine waits for this answer (its Paste of a bitmap)
     case 'midi-ports':
       midiDevices.setPorts(m.inputs, m.outputs);
       break; // AUD-01: the guest's MIDI devices from now on (midiPortCount, midiPort, midiSend)
@@ -256,8 +259,11 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
       post({ t: 'filedlg-request', id, request: request as FileDlgRequest });
     },
     clipWrite: (text) => post({ t: 'clipboard-write', text }), // #1389: the engine's Copy goes to the page
+    clipWritePng: (png) => post({ t: 'clipboard-write-png', png }, [png.buffer]), // the engine's Copy of a bitmap (CF_DIB), as the PNG the engine made, goes to the page
     clipRead: (id) => post({ t: 'clipboard-read', id }), // #1389: the engine's Paste asks the page for the clipboard text
     clipProbe: (id) => post({ t: 'clipboard-probe', id }), // #1406: the engine's question about the formats asks the page whether there is text
+    clipReadPng: (id) => post({ t: 'clipboard-read-png', id }), // the engine's Paste of a bitmap asks the page for the operating system's image (a PNG)
+    clipProbePng: (id) => post({ t: 'clipboard-probe-png', id }), // the engine's question about the formats asks the page whether there is an image
     midiPortCount: (dir) => midiDevices.count(dir), // AUD-01: the MIDI devices of the guest
     midiPort: (dir, index) => midiDevices.port(dir, index),
     midiSend: (token, bytes) => {

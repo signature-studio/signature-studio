@@ -47,9 +47,15 @@ export interface EngineHost {
   fileDlg?(id: number, request: unknown): void;
   /** #1389: the text of the engine's Copy; the operating system's clipboard text is asked by clipRead(id) and answered with answerClipRead */
   clipWrite?(text: string): void;
+  /** the engine's Copy of a bitmap (SetClipboardData, CF_DIB), made a PNG by the engine; the page writes the PNG to the operating system's clipboard */
+  clipWritePng?(png: Uint8Array): void;
   clipRead?(id: number): void;
   /** #1406: a question about the formats (whether the clipboard holds text); answered with answerClipProbe */
   clipProbe?(id: number): void;
+  /** the engine's Paste of a bitmap (CF_DIB) asks for the operating system's image; answered with answerClipReadPng */
+  clipReadPng?(id: number): void;
+  /** the engine asks whether the operating system's clipboard holds an image; answered with answerClipProbe */
+  clipProbePng?(id: number): void;
   /** AUD-01: the number of MIDI ports the page has connected (dir 0 inputs, 1 outputs); absent = zero devices */
   midiPortCount?(dir: number): number;
   /** AUD-01: the token of the port at this index of the list of dir (0 when none); a guest handle keeps it */
@@ -161,8 +167,11 @@ export class SigEngine {
       ...(host.regPut ? { regPut: (record: Uint8Array) => host.regPut?.(record) } : {}),
       ...(host.fileDlg ? { fileDlg: (id: number, request: unknown) => host.fileDlg?.(id, request) } : {}),
       ...(host.clipWrite ? { clipWrite: (text: string) => host.clipWrite?.(text) } : {}),
+      ...(host.clipWritePng ? { clipWritePng: (png: Uint8Array) => host.clipWritePng?.(png) } : {}),
       ...(host.clipRead ? { clipRead: (id: number) => host.clipRead?.(id) } : {}),
       ...(host.clipProbe ? { clipProbe: (id: number) => host.clipProbe?.(id) } : {}),
+      ...(host.clipReadPng ? { clipReadPng: (id: number) => host.clipReadPng?.(id) } : {}),
+      ...(host.clipProbePng ? { clipProbePng: (id: number) => host.clipProbePng?.(id) } : {}),
       ...(host.midiPortCount ? { midiPortCount: (dir: number) => host.midiPortCount?.(dir) ?? 0 } : {}),
       ...(host.midiPort ? { midiPort: (dir: number, index: number) => host.midiPort?.(dir, index) ?? 0 } : {}),
       ...(host.midiSend ? { midiSend: (token: number, bytes: Uint8Array) => host.midiSend?.(token, bytes) } : {}),
@@ -370,6 +379,11 @@ export class SigEngine {
   /** #1389: hands the operating system's clipboard text (or null: none) to the suspended engine; the runtime ignores an id it does not wait for */
   answerClipRead(id: number, text: string | null): void {
     this.runtime.answerClipRead(id, text);
+  }
+
+  /** the operating system's image as a PNG (or null: none) for the engine's Paste of a bitmap, to the suspended engine */
+  answerClipReadPng(id: number, png: Uint8Array | null): void {
+    this.runtime.answerClipReadPng(id, png);
   }
 
   /** #1406: hands the answer to a question about the formats (whether the clipboard holds text) to the suspended engine */

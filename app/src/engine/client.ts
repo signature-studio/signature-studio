@@ -88,8 +88,14 @@ export interface ClientEvents {
   frameRateLabel?(enabled: boolean, caption: string | null): void;
   /** #1389: the engine's Copy: the text to write to the operating system's clipboard */
   clipboardWrite?(text: string): void;
+  /** the engine's Copy of a bitmap (CF_DIB): the PNG the engine made of it, for the operating system's clipboard */
+  clipboardWritePng?(png: Uint8Array): void;
   /** #1389: the engine's Paste asks for the operating system's clipboard text; answer with EngineClient.clipboardAnswer(id, text | null) */
   clipboardRead?(id: number): void;
+  /** the engine's Paste of a bitmap asks for the operating system's image; answer with EngineClient.clipboardPngAnswer(id, png | null) */
+  clipboardReadPng?(id: number): void;
+  /** the engine asks whether the operating system's clipboard holds an image; answer with EngineClient.clipboardProbeAnswer(id, has) */
+  clipboardProbePng?(id: number): void;
   /** #1406: a question about the formats asks whether the operating system's clipboard holds text; answer with EngineClient.clipboardProbeAnswer(id, has) */
   clipboardProbe?(id: number): void;
   /** AUD-01: the guest sent a short message to the MIDI output port with this id (the first bytes.length bytes of it are sent) */
@@ -290,6 +296,10 @@ export class EngineClient {
   /** #1389: the operating system's clipboard text the page read for the engine's Paste (null: none, or the page could not read it) */
   clipboardAnswer(id: number, text: string | null): void {
     this.worker?.postMessage({ cmd: 'clipboard-text', id, text } satisfies ToWorker);
+  }
+  /** the operating system's image as a PNG (null: none) for the engine's Paste of a bitmap */
+  clipboardPngAnswer(id: number, png: Uint8Array | null): void {
+    this.worker?.postMessage({ cmd: 'clipboard-png-answer', id, png } satisfies ToWorker);
   }
   /** #1406: the answer to a clipboardProbe request (whether the clipboard holds text; no content is read for it) */
   clipboardProbeAnswer(id: number, has: boolean): void {
@@ -568,8 +578,17 @@ export class EngineClient {
       case 'clipboard-write':
         this.events.clipboardWrite?.(m.text);
         break;
+      case 'clipboard-write-png':
+        this.events.clipboardWritePng?.(m.png);
+        break;
       case 'clipboard-read':
         this.events.clipboardRead?.(m.id);
+        break;
+      case 'clipboard-read-png':
+        this.events.clipboardReadPng?.(m.id);
+        break;
+      case 'clipboard-probe-png':
+        this.events.clipboardProbePng?.(m.id);
         break;
       case 'clipboard-probe':
         this.events.clipboardProbe?.(m.id);

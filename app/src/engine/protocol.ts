@@ -104,6 +104,8 @@ export type ToWorker =
   | { cmd: 'exit-request' }
   /** #1406: the page's answer to a clipboard-probe request (whether the clipboard holds text; no content is read for it) */
   | { cmd: 'clipboard-probe-answer'; id: number; has: boolean }
+  /** the page's answer to a clipboard-read-png request (the operating system's image as a PNG, or null when the page has none or could not read it) */
+  | { cmd: 'clipboard-png-answer'; id: number; png: Uint8Array | null }
   /** AUD-01: the MIDI ports the page has connected now, by id (a guest device is an index into the list of its direction when it is opened) */
   | { cmd: 'midi-ports'; inputs: string[]; outputs: string[] }
   /** AUD-01: a message an input port of the page received (the bytes as the browser gives them, the port's id) */
@@ -269,10 +271,16 @@ export type FromWorker =
   | { t: 'dwm-latched'; hz: number }
   /** #1389: the engine's Copy (SetClipboardData, CF_UNICODETEXT): the text the page writes to the operating system's clipboard */
   | { t: 'clipboard-write'; text: string }
+  /** the engine's Copy of a bitmap (SetClipboardData, CF_DIB): the PNG the engine made of it; the page writes the PNG to the operating system's clipboard */
+  | { t: 'clipboard-write-png'; png: Uint8Array }
   /** #1389: the engine's Paste asks for the operating system's text (GetClipboardData); the page answers with {cmd: 'clipboard-text'} (the same id) */
   | { t: 'clipboard-read'; id: number }
   /** #1406: a question about the formats (IsClipboardFormatAvailable, CountClipboardFormats, EnumClipboardFormats) asks whether the clipboard holds text; the page answers with {cmd: 'clipboard-probe-answer'} (the same id) */
   | { t: 'clipboard-probe'; id: number }
+  /** the engine's Paste of a bitmap (GetClipboardData, CF_DIB) asks for the operating system's image; the page answers with {cmd: 'clipboard-png-answer'} (the same id) */
+  | { t: 'clipboard-read-png'; id: number }
+  /** the engine asks whether the operating system's clipboard holds an image (IsClipboardFormatAvailable, CF_DIB); the page answers with {cmd: 'clipboard-probe-answer'} */
+  | { t: 'clipboard-probe-png'; id: number }
   /** AUD-01: a short message the guest sent to the MIDI output port with this id (the first n bytes of bytes are sent) */
   | { t: 'midi-out'; id: string; bytes: Uint8Array }
   /** on-demand wake for a lazy file read before bulk lazy download reached it (e.g. non-English language files during boot or immediate plugin loads) */
