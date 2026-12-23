@@ -1,0 +1,1164 @@
+import {
+  BOT_LOGINS,
+  BRIDGE_CONFIG,
+  FSM_THRESHOLDS,
+  isNonBlockingCheckName,
+  isTrustedOperator,
+} from "./config.ts";
+import { hasOcPmApproval, inspectCommitChecks } from "./github.ts";
+import type {
+  BridgeEffect,
+  HaltedReason,
+  LiveComment,
+  LiveIssueSnapshot,
+  LiveReview,
+  ProjectStatus,
+  ReconcileResult,
+  ReconcileTrigger,
+  WorkerFailureStage,
+} from "./types.ts";
+
+const DISPATCH_LINE_RE = /^<!-- harness-v3:dispatch (\{[^\r\n]+\}) -->/;
+const REPORT_LINE_RE = /^<!-- harness-v3:report (\{[^\r\n]+\}) -->/;
+const RESET_LINE_RE = /^<!-- harness-v3:reset /;
+const RESTACK_CONFLICT_RE = /^<!--\s*harness-v3:restack-conflict\s+pr=#([1-9]\d*)\s*-->/i;
+const CODEQL_BLOCKED_RE =
+  /^<!--\s*harness-v3:codeql-blocked\s+pr=#([1-9]\d*)\s+sha=([0-9a-f]{40})\s*-->/i;
+const OPERATOR_RESET_RE = /(?:^|\s)@oc-bridge\s+reset(?:\s|$)/i;
+
+const WORKER_FAILURE_STAGES = new Set<string>([
+  "infra",
+  "spec",
+  "agent",
+  "judge",
+  "diff-review",
+  "open-pr",
+]);
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+export const normalizeFailureSignature = (summary: string): string => {
+  const cleaned = summary
+    .toLowerCase()
+    .replace(/\b\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?\b/g, "<ts>")
+    .replace(/\b[0-9a-f]{7,40}\b/g, "<sha>")
+    .replace(/\b0x[0-9a-f]+\b/g, "<hex>")
+    .replace(/:\d+(?::\d+)?\b/g, ":<loc>")
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s|m|mb|kb|gib|mib)\b/g, "<num>")
+    .replace(/\b\d{4,}\b/g, "<n>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 180);
+  return cleaned || "unknown-failure";
+};
+
+const normalizeOrKeepHash = (signatureInput: string): string =>
+  /^[0-9a-f]{16}$/i.test(signatureInput)
+    ? signatureInput.toLowerCase()
+    : normalizeFailureSignature(signatureInput);
+
+export interface DispatchMarker {
+  target: "worker" | "pm" | "review-recheck" | "dependabot-ci";
+  issue?: number;
+  pr?: number;
+  attempt?: number;
+  model_tier?: "primary" | "slow";
+  mode?: string;
+  head_sha?: string;
+  reason?: string;
+  idempotency_key?: string;
+}
+
+export const parseDispatchMarker = (body: string): DispatchMarker | null => {
+  const m = DISPATCH_LINE_RE.exec(body.trimStart());
+  if (!m?.[1]) return null;
+  try {
+    const raw = JSON.parse(m[1]) as unknown;
+    if (!isRecord(raw) || typeof raw.target !== "string") return null;
+    if (
+      raw.target !== "worker" &&
+      raw.target !== "pm" &&
+      raw.target !== "review-recheck" &&
+      raw.target !== "dependabot-ci"
+    ) {
+      return null;
+    }
+    return {
+      target: raw.target,
+      ...(typeof raw.issue === "number" ? { issue: raw.issue } : {}),
+      ...(typeof raw.pr === "number" ? { pr: raw.pr } : {}),
+      ...(typeof raw.attempt === "number" ? { attempt: raw.attempt } : {}),
+      ...(raw.model_tier === "primary" || raw.model_tier === "slow"
+        ? { model_tier: raw.model_tier }
+        : {}),
+      ...(typeof raw.mode === "string" ? { mode: raw.mode } : {}),
+      ...(typeof raw.head_sha === "string" ? { head_sha: raw.head_sha.toLowerCase() } : {}),
+      ...(typeof raw.reason === "string" ? { reason: raw.reason } : {}),
+      ...(typeof raw.idempotency_key === "string" ? { idempotency_key: raw.idempotency_key } : {}),
+    };
+  } catch {
+    return null;
+  }
+};
+
+export interface ReportMarker {
+  event: "worker.pr_opened" | "worker.failed" | "pm.done" | "pm.failed";
+  issue?: number;
+  attempt?: number;
+  idempotency_key?: string;
+  pr?: number;
+  head_sha?: string;
+  stage?: WorkerFailureStage;
+  signature?: string;
+  prereqs?: number[];
+}
+
+export const parseReportMarker = (body: string): ReportMarker | null => {
+  const m = REPORT_LINE_RE.exec(body.trimStart());
+  if (!m?.[1]) return null;
+  try {
+    const raw = JSON.parse(m[1]) as unknown;
+    if (!isRecord(raw) || typeof raw.event !== "string") return null;
+    if (
+      raw.event !== "worker.pr_opened" &&
+      raw.event !== "worker.failed" &&
+      raw.event !== "pm.done" &&
+      raw.event !== "pm.failed"
+    ) {
+      return null;
+    }
+    const stage =
+      typeof raw.stage === "string" && WORKER_FAILURE_STAGES.has(raw.stage)
+        ? (raw.stage as WorkerFailureStage)
+        : undefined;
+    const prereqs = Array.isArray(raw.prereqs)
+      ? raw.prereqs.filter(
+          (n): n is number => typeof n === "number" && Number.isInteger(n) && n > 0,
+        )
+      : undefined;
+    return {
+      event: raw.event,
+      ...(typeof raw.issue === "number" ? { issue: raw.issue } : {}),
+      ...(typeof raw.attempt === "number" ? { attempt: raw.attempt } : {}),
+      ...(typeof raw.idempotency_key === "string" ? { idempotency_key: raw.idempotency_key } : {}),
+      ...(typeof raw.pr === "number" ? { pr: raw.pr } : {}),
+      ...(typeof raw.head_sha === "string" ? { head_sha: raw.head_sha.toLowerCase() } : {}),
+      ...(stage ? { stage } : {}),
+      ...(typeof raw.signature === "string" ? { signature: raw.signature } : {}),
+      ...(prereqs ? { prereqs } : {}),
+    };
+  } catch {
+    return null;
+  }
+};
+
+export interface IssueTimeline {
+  maxAttempt: number;
+  slowUsed: boolean;
+  substantiveFailures: number;
+  lastFailureSignature: string | null;
+  consecutiveIdenticalFailures: number;
+  lastInfraSignature: string | null;
+  consecutiveInfraFailures: number;
+  lastInfraFailureAt: number | null;
+  lastSpecFailure: { signature: string; at: number } | null;
+  decomposeRequestCount: number;
+  pmDecomposedCount: number;
+  lastReportWasSubstantiveFailure: boolean;
+  decomposedSinceLastFailure: boolean;
+  changesRequestedShas: string[];
+  lastWorkerDispatch: {
+    attempt: number;
+    modelTier: "primary" | "slow";
+    reason: string;
+    idempotencyKey: string;
+    createdAtMs: number;
+    completed: boolean;
+  } | null;
+  lastPmDecomposeDispatch: {
+    idempotencyKey: string;
+    createdAtMs: number;
+    completed: boolean;
+  } | null;
+  activeRun: {
+    target: "worker" | "pm";
+    idempotencyKey: string;
+    createdAtMs: number;
+  } | null;
+  staleWorkerDispatch: boolean;
+  lastConflictDispatchAt: number | null;
+  restackConflictAfterLastDispatch: boolean;
+  codeqlBlockedSha: string | null;
+  codeqlBlockedAt: number | null;
+  hasReplenishDispatch: boolean;
+  lastResetAt: number;
+  workerDispatchesByReason: Map<string, number>;
+}
+
+export const parseIssueTimeline = (
+  comments: readonly LiveComment[],
+  reviews: readonly LiveReview[],
+  nowMs: number,
+): IssueTimeline => {
+  const ordered = [...comments].sort((a, b) => a.createdAtMs - b.createdAtMs);
+  let maxAttempt = 0;
+  let slowUsed = false;
+  let substantiveFailures = 0;
+  let lastFailureSignature: string | null = null;
+  let consecutiveIdenticalFailures = 0;
+  let lastInfraSignature: string | null = null;
+  let consecutiveInfraFailures = 0;
+  let lastInfraFailureAt: number | null = null;
+  let lastSpecFailure: { signature: string; at: number } | null = null;
+  let decomposeRequestCount = 0;
+  let pmDecomposedCount = 0;
+  let lastReportWasSubstantiveFailure = false;
+  let decomposedSinceLastFailure = false;
+  let lastWorkerDispatch: IssueTimeline["lastWorkerDispatch"] = null;
+  let lastPmDecomposeDispatch: IssueTimeline["lastPmDecomposeDispatch"] = null;
+  let lastConflictDispatchAt: number | null = null;
+  let restackConflictAt: number | null = null;
+  let codeqlBlockedSha: string | null = null;
+  let codeqlBlockedAt: number | null = null;
+  let hasReplenishDispatch = false;
+  let lastResetAt = 0;
+  const workerDispatchesByReason = new Map<string, number>();
+
+  const resetCycle = (preserveSlowUsed: boolean, ts: number) => {
+    substantiveFailures = 0;
+    lastFailureSignature = null;
+    consecutiveIdenticalFailures = 0;
+    lastInfraSignature = null;
+    consecutiveInfraFailures = 0;
+    lastInfraFailureAt = null;
+    lastSpecFailure = null;
+    decomposeRequestCount = 0;
+    lastReportWasSubstantiveFailure = false;
+    decomposedSinceLastFailure = false;
+    workerDispatchesByReason.clear();
+    if (!preserveSlowUsed) {
+      slowUsed = false;
+      lastResetAt = ts;
+    }
+  };
+
+  for (const c of ordered) {
+    const login = c.authorLogin;
+    const trimmed = c.body.trimStart();
+
+    if (isTrustedOperator(login) && OPERATOR_RESET_RE.test(trimmed)) {
+      resetCycle(false, c.createdAtMs);
+      if (lastWorkerDispatch) lastWorkerDispatch.completed = true;
+      if (lastPmDecomposeDispatch) lastPmDecomposeDispatch.completed = true;
+      continue;
+    }
+
+    if (login === BOT_LOGINS.bridge) {
+      if (RESET_LINE_RE.test(trimmed)) {
+        resetCycle(false, c.createdAtMs);
+        if (lastWorkerDispatch) lastWorkerDispatch.completed = true;
+        if (lastPmDecomposeDispatch) lastPmDecomposeDispatch.completed = true;
+        continue;
+      }
+      const d = parseDispatchMarker(trimmed);
+      if (!d) continue;
+      if (d.target === "worker") {
+        const attempt = d.attempt ?? maxAttempt + 1;
+        if (attempt > maxAttempt) maxAttempt = attempt;
+        const tier = d.model_tier ?? "primary";
+        if (tier === "slow") slowUsed = true;
+        const reason = d.reason ?? "";
+        if (reason) {
+          workerDispatchesByReason.set(reason, (workerDispatchesByReason.get(reason) ?? 0) + 1);
+        }
+        if (reason.startsWith("merge-conflict")) {
+          lastConflictDispatchAt = c.createdAtMs;
+        }
+        if (lastWorkerDispatch && !lastWorkerDispatch.completed) {
+          lastWorkerDispatch.completed = true;
+        }
+        lastWorkerDispatch = {
+          attempt,
+          modelTier: tier,
+          reason,
+          idempotencyKey: d.idempotency_key ?? `worker:${d.issue ?? 0}:${attempt}`,
+          createdAtMs: c.createdAtMs,
+          completed: false,
+        };
+        lastReportWasSubstantiveFailure = false;
+        continue;
+      }
+      if (d.target === "pm") {
+        if (d.mode === "replenish") {
+          hasReplenishDispatch = true;
+        } else if (d.mode === "decompose") {
+          decomposeRequestCount++;
+          decomposedSinceLastFailure = true;
+          lastPmDecomposeDispatch = {
+            idempotencyKey: d.idempotency_key ?? `pm:decompose:${c.createdAtMs}`,
+            createdAtMs: c.createdAtMs,
+            completed: false,
+          };
+        }
+      }
+      continue;
+    }
+
+    if (login === BOT_LOGINS.worker) {
+      if (RESTACK_CONFLICT_RE.test(trimmed)) {
+        restackConflictAt = c.createdAtMs;
+        continue;
+      }
+      const cq = CODEQL_BLOCKED_RE.exec(trimmed);
+      if (cq?.[2]) {
+        codeqlBlockedSha = cq[2].toLowerCase();
+        codeqlBlockedAt = c.createdAtMs;
+        continue;
+      }
+      const r = parseReportMarker(trimmed);
+      if (!r) continue;
+      if (r.event === "worker.pr_opened" || r.event === "worker.failed") {
+        if (
+          lastWorkerDispatch &&
+          (!r.idempotency_key ||
+            r.idempotency_key === lastWorkerDispatch.idempotencyKey ||
+            c.createdAtMs >= lastWorkerDispatch.createdAtMs)
+        ) {
+          lastWorkerDispatch.completed = true;
+        }
+      }
+      if (r.event === "pm.done" || r.event === "pm.failed") {
+        if (lastPmDecomposeDispatch && c.createdAtMs >= lastPmDecomposeDispatch.createdAtMs) {
+          lastPmDecomposeDispatch.completed = true;
+        }
+      }
+      if (r.event === "worker.pr_opened") {
+        consecutiveInfraFailures = 0;
+        lastInfraSignature = null;
+        lastInfraFailureAt = null;
+        lastReportWasSubstantiveFailure = false;
+      } else if (r.event === "worker.failed") {
+        const sig = normalizeOrKeepHash(r.signature ?? "unknown-failure");
+        if (r.stage === "spec") {
+          lastSpecFailure = { signature: sig, at: c.createdAtMs };
+          lastReportWasSubstantiveFailure = false;
+        } else if (r.stage === "infra") {
+          consecutiveInfraFailures = lastInfraSignature === sig ? consecutiveInfraFailures + 1 : 1;
+          lastInfraSignature = sig;
+          lastInfraFailureAt = c.createdAtMs;
+          lastReportWasSubstantiveFailure = false;
+        } else {
+          substantiveFailures++;
+          consecutiveIdenticalFailures =
+            lastFailureSignature === sig ? consecutiveIdenticalFailures + 1 : 1;
+          lastFailureSignature = sig;
+          consecutiveInfraFailures = 0;
+          lastInfraSignature = null;
+          lastInfraFailureAt = null;
+          lastReportWasSubstantiveFailure = true;
+          decomposedSinceLastFailure = false;
+        }
+      } else if (r.event === "pm.done" && (r.prereqs?.length ?? 0) > 0) {
+        pmDecomposedCount++;
+        resetCycle(true, c.createdAtMs);
+      }
+    }
+  }
+
+  const crShaSet = new Set<string>();
+  for (const rev of reviews) {
+    if (rev.authorLogin !== BOT_LOGINS.review) continue;
+    if (rev.state.toUpperCase() !== "CHANGES_REQUESTED") continue;
+    if (lastResetAt > 0 && rev.submittedAtMs < lastResetAt) continue;
+    if (rev.commitOid) crShaSet.add(rev.commitOid.toLowerCase());
+  }
+
+  let activeRun: IssueTimeline["activeRun"] = null;
+  let staleWorkerDispatch = false;
+  if (lastPmDecomposeDispatch && !lastPmDecomposeDispatch.completed) {
+    if (nowMs - lastPmDecomposeDispatch.createdAtMs < FSM_THRESHOLDS.pmActiveWindowMs) {
+      activeRun = {
+        target: "pm",
+        idempotencyKey: lastPmDecomposeDispatch.idempotencyKey,
+        createdAtMs: lastPmDecomposeDispatch.createdAtMs,
+      };
+    }
+  }
+  if (!activeRun && lastWorkerDispatch && !lastWorkerDispatch.completed) {
+    if (nowMs - lastWorkerDispatch.createdAtMs < FSM_THRESHOLDS.staleRecoveryMs) {
+      activeRun = {
+        target: "worker",
+        idempotencyKey: lastWorkerDispatch.idempotencyKey,
+        createdAtMs: lastWorkerDispatch.createdAtMs,
+      };
+    } else {
+      staleWorkerDispatch = true;
+    }
+  }
+
+  const restackConflictAfterLastDispatch =
+    restackConflictAt !== null &&
+    (!lastWorkerDispatch || restackConflictAt > lastWorkerDispatch.createdAtMs);
+
+  return {
+    maxAttempt,
+    slowUsed,
+    substantiveFailures,
+    lastFailureSignature,
+    consecutiveIdenticalFailures,
+    lastInfraSignature,
+    consecutiveInfraFailures,
+    lastInfraFailureAt,
+    lastSpecFailure,
+    decomposeRequestCount,
+    pmDecomposedCount,
+    lastReportWasSubstantiveFailure,
+    decomposedSinceLastFailure,
+    changesRequestedShas: [...crShaSet],
+    lastWorkerDispatch,
+    lastPmDecomposeDispatch,
+    activeRun,
+    staleWorkerDispatch,
+    lastConflictDispatchAt,
+    restackConflictAfterLastDispatch,
+    codeqlBlockedSha,
+    codeqlBlockedAt,
+    hasReplenishDispatch,
+    lastResetAt,
+    workerDispatchesByReason,
+  };
+};
+
+export interface PrTimeline {
+  autoMergeDispatches: Array<{ reason: string; idempotencyKey: string; createdAtMs: number }>;
+  dequeuedRecheckCount: number;
+  hasCodeQlRecheck: boolean;
+  lastAutoMergeAt: number | null;
+  reviewEnsureCount: number;
+  lastReviewEnsureAt: number | null;
+  dependabotCiDispatches: Array<{ reason: string; createdAtMs: number }>;
+  lastRecheckAt: number | null;
+}
+
+export const parsePrTimeline = (comments: readonly LiveComment[], headSha: string): PrTimeline => {
+  const targetSha = headSha.toLowerCase();
+  const autoMergeDispatches: PrTimeline["autoMergeDispatches"] = [];
+  const dependabotCiDispatches: PrTimeline["dependabotCiDispatches"] = [];
+  let dequeuedRecheckCount = 0;
+  let hasCodeQlRecheck = false;
+  let lastAutoMergeAt: number | null = null;
+  let reviewEnsureCount = 0;
+  let lastReviewEnsureAt: number | null = null;
+  let lastRecheckAt: number | null = null;
+
+  for (const c of comments) {
+    if (c.authorLogin !== BOT_LOGINS.bridge) continue;
+    const d = parseDispatchMarker(c.body);
+    if (!d || d.head_sha?.toLowerCase() !== targetSha) continue;
+    if (d.target === "review-recheck") {
+      if (lastRecheckAt === null || c.createdAtMs > lastRecheckAt) lastRecheckAt = c.createdAtMs;
+      if (d.mode === "auto-merge") {
+        const reason = d.reason ?? "";
+        autoMergeDispatches.push({
+          reason,
+          idempotencyKey: d.idempotency_key ?? "",
+          createdAtMs: c.createdAtMs,
+        });
+        if (lastAutoMergeAt === null || c.createdAtMs > lastAutoMergeAt) {
+          lastAutoMergeAt = c.createdAtMs;
+        }
+        if (reason === "dequeued-recheck" || d.idempotency_key?.includes(":deq:")) {
+          dequeuedRecheckCount++;
+        }
+        if (reason === "codeql-annotations" || d.idempotency_key?.includes(":codeql:")) {
+          hasCodeQlRecheck = true;
+        }
+      } else if (d.mode === "review") {
+        reviewEnsureCount++;
+        if (lastReviewEnsureAt === null || c.createdAtMs > lastReviewEnsureAt) {
+          lastReviewEnsureAt = c.createdAtMs;
+        }
+      }
+    } else if (d.target === "dependabot-ci") {
+      dependabotCiDispatches.push({ reason: d.reason ?? "", createdAtMs: c.createdAtMs });
+    }
+  }
+
+  return {
+    autoMergeDispatches,
+    dequeuedRecheckCount,
+    hasCodeQlRecheck,
+    lastAutoMergeAt,
+    reviewEnsureCount,
+    lastReviewEnsureAt,
+    dependabotCiDispatches,
+    lastRecheckAt,
+  };
+};
+
+const statusFxIfNeeded = (snap: LiveIssueSnapshot, status: ProjectStatus): BridgeEffect[] =>
+  snap.projectStatus === status
+    ? []
+    : [
+        {
+          kind: "set-project-status",
+          issueNumber: snap.issueNumber,
+          status,
+          nodeId: snap.nodeId,
+          projectItemId: snap.projectItemId,
+        },
+      ];
+
+const nextAttemptInfo = (
+  issueNumber: number,
+  maxAttempt: number,
+  nowMs: number,
+): { attempt: number; idempotencyKey: string } => {
+  const nextRaw = maxAttempt + 1;
+  const attempt = Math.min(99, nextRaw);
+  const idempotencyKey =
+    nextRaw <= 99
+      ? `worker:${issueNumber}:${nextRaw}`
+      : `worker:${issueNumber}:99:${Math.floor(nowMs / 1000)}`;
+  return { attempt, idempotencyKey };
+};
+
+const makeHaltResult = (
+  snap: LiveIssueSnapshot,
+  timeline: IssueTimeline,
+  haltedReason: HaltedReason,
+  detail: string,
+): ReconcileResult => {
+  const effects: BridgeEffect[] = [];
+  if (!snap.hasNeedsOwnerLabel) {
+    effects.push({
+      kind: "add-label",
+      issueNumber: snap.issueNumber,
+      label: BRIDGE_CONFIG.needsOwnerLabel,
+    });
+  }
+  const marker = `${BRIDGE_CONFIG.haltMarkerPrefix}${JSON.stringify({ reason: haltedReason, attempt: timeline.maxAttempt })} -->`;
+  const alreadyPosted = snap.comments.some(
+    (c) => c.authorLogin === BOT_LOGINS.bridge && c.body.startsWith(marker),
+  );
+  if (!alreadyPosted) {
+    const body = [
+      marker,
+      `**Autonomous execution halted** (\`${haltedReason}\`)`,
+      `- Detail: ${detail}`,
+      `- Counters: attempts=${timeline.maxAttempt}, substantive=${timeline.substantiveFailures}, identical=${timeline.consecutiveIdenticalFailures}, infra=${timeline.consecutiveInfraFailures}, crShas=${timeline.changesRequestedShas.length}, slowUsed=${timeline.slowUsed}`,
+      `- Trusted operator recovery: move Project Status to **Ready** or comment \`@oc-bridge reset\`.`,
+    ].join("\n");
+    effects.push({
+      kind: "post-comment",
+      issueNumber: snap.issueNumber,
+      body,
+      idempotencyKey: `halt:${snap.issueNumber}:${haltedReason}:${timeline.maxAttempt}`,
+    });
+  }
+  effects.push(...statusFxIfNeeded(snap, "Backlog"));
+  return { desiredStatus: "Backlog", effects, reason: `halted:${haltedReason}`, haltedReason };
+};
+
+const launchOrReady = (
+  snap: LiveIssueSnapshot,
+  timeline: IssueTimeline,
+  modelTier: "primary" | "slow",
+  reason: string,
+  killSwitch: boolean,
+  nowMs: number,
+  prefixEffects: BridgeEffect[] = [],
+): ReconcileResult => {
+  if (killSwitch) {
+    return {
+      desiredStatus: "Ready",
+      effects: [...prefixEffects, ...statusFxIfNeeded(snap, "Ready")],
+      reason: `kill-switch-ready:${reason}`,
+    };
+  }
+  const { attempt, idempotencyKey } = nextAttemptInfo(snap.issueNumber, timeline.maxAttempt, nowMs);
+  // Dispatch BEFORE updating Project Status so a failed status update never causes a duplicate run
+  // and a failed dispatch leaves Project Status ready for the next cron tick.
+  return {
+    desiredStatus: "In progress",
+    effects: [
+      ...prefixEffects,
+      {
+        kind: "dispatch-worker",
+        issueNumber: snap.issueNumber,
+        attempt,
+        modelTier,
+        reason,
+        idempotencyKey,
+      },
+      ...statusFxIfNeeded(snap, "In progress"),
+    ],
+    reason: `dispatch-worker:${reason}`,
+  };
+};
+
+export interface ReconcileOptions {
+  trigger: ReconcileTrigger;
+  killSwitch: boolean;
+  nowMs: number;
+  senderTrusted?: boolean;
+  dequeueReason?: string | null;
+}
+
+const isLatestOcPmChangesRequested = (
+  reviews: readonly LiveReview[],
+  headSha: string,
+  truncated = false,
+): boolean => {
+  if (truncated || !headSha) return false;
+  const target = headSha.toLowerCase();
+  let latest: LiveReview | null = null;
+  for (const r of reviews) {
+    if (r.authorLogin !== BOT_LOGINS.review) continue;
+    const st = r.state.toUpperCase();
+    if (st !== "APPROVED" && st !== "CHANGES_REQUESTED") continue;
+    if (!latest || r.submittedAtMs >= latest.submittedAtMs) latest = r;
+  }
+  return (
+    latest?.state.toUpperCase() === "CHANGES_REQUESTED" &&
+    latest.commitOid?.toLowerCase() === target
+  );
+};
+
+/**
+ * Pure stateless live-GitHub truth reconciler (L-140: ZERO DO, ZERO shadow state).
+ * Enforces the owner's invariant on both webhooks and 2m cron ticks:
+ *   1. Closed -> Done (+ close orphan PR; replenish on completed trusted Task).
+ *   2. Open trusted Task + openBlockers > 0 (no open PR) -> Backlog (never Ready).
+ *   3. Open trusted Task + openBlockers == 0 + no open PR -> Ready -> fire worker -> In progress.
+ *   4. Open agent/issue-* PR -> In review (+ ensure review/auto-merge), or In progress + fix worker
+ *      on conflict / CHANGES_REQUESTED / failing required checks (never touching MQ PRs).
+ */
+export const reconcileIssue = (
+  snap: LiveIssueSnapshot,
+  options: ReconcileOptions,
+): ReconcileResult => {
+  const { trigger, killSwitch, nowMs } = options;
+  const pr = snap.openPr;
+  const timeline = parseIssueTimeline(snap.comments, pr?.reviews ?? [], nowMs);
+
+  // 1. Closed issue -> Done (+ L-126 orphan PR cleanup + replenish on completed Task).
+  if (snap.state === "CLOSED") {
+    const effects: BridgeEffect[] = [];
+    if (pr) {
+      effects.push({
+        kind: "close-orphan-pr",
+        issueNumber: snap.issueNumber,
+        prNumber: pr.prNumber,
+        headRef: pr.headRef,
+      });
+    }
+    if (snap.projectItemId !== null || snap.isTask) {
+      effects.push(...statusFxIfNeeded(snap, "Done"));
+    }
+    if (
+      trigger === "issue.closed" &&
+      snap.stateReason === "completed" &&
+      snap.isTask &&
+      snap.authorTrusted &&
+      !killSwitch &&
+      !timeline.hasReplenishDispatch
+    ) {
+      effects.push({
+        kind: "dispatch-pm",
+        mode: "replenish",
+        triggerIssue: snap.issueNumber,
+        idempotencyKey: `pm:replenish:${snap.issueNumber}`,
+      });
+    }
+    return { desiredStatus: "Done", effects, reason: pr ? "closed-orphan-pr" : "closed-done" };
+  }
+
+  // Non-Task or untrusted author: never touch or dispatch (L-111).
+  if (!snap.isTask || !snap.authorTrusted) {
+    return { desiredStatus: null, effects: [], reason: "not-trusted-task" };
+  }
+
+  // Operator reset path (@oc-bridge reset or Project moved to Ready by trusted operator).
+  const isOperatorReset =
+    (trigger === "operator.reset" || trigger === "project.moved_to_ready") &&
+    options.senderTrusted === true;
+
+  // 2. Open agent/issue-* PR exists.
+  if (pr && !pr.isDraft) {
+    // Never touch or dispatch worker while PR is inside GitHub Merge Queue.
+    if (pr.inMergeQueue) {
+      return {
+        desiredStatus: "In review",
+        effects: statusFxIfNeeded(snap, "In review"),
+        reason: "pr-in-merge-queue",
+      };
+    }
+
+    if (snap.hasNeedsOwnerLabel && !isOperatorReset) {
+      return {
+        desiredStatus: "Backlog",
+        effects: statusFxIfNeeded(snap, "Backlog"),
+        reason: "halted-needs-owner",
+      };
+    }
+
+    const prTimeline = parsePrTimeline(pr.comments, pr.headSha);
+    const reviewsForGate = pr.reviews.map((r, i) => ({
+      id: r.id ?? i + 1,
+      state: r.state,
+      commit_id: r.commitOid,
+      user: r.authorLogin ? { login: r.authorLogin, type: "Bot" } : null,
+    }));
+    const pmApproved = hasOcPmApproval(reviewsForGate, pr.headSha, pr.reviewsTruncated);
+    const isChangesRequested = isLatestOcPmChangesRequested(
+      pr.reviews,
+      pr.headSha,
+      pr.reviewsTruncated,
+    );
+    const checks = inspectCommitChecks(pr.checkRuns, {
+      truncated: pr.checkRunsTruncated,
+      pmApproved,
+    });
+    const isReviewInfraFailure =
+      !pmApproved &&
+      !isChangesRequested &&
+      checks.state === "failing" &&
+      checks.failedCheckName === BRIDGE_CONFIG.llmReviewCheckName;
+    const codeqlBlocked =
+      (trigger === "codeql.blocked" ||
+        (timeline.codeqlBlockedSha === pr.headSha.toLowerCase() &&
+          timeline.codeqlBlockedAt !== null &&
+          (!timeline.lastWorkerDispatch ||
+            timeline.codeqlBlockedAt > timeline.lastWorkerDispatch.createdAtMs))) &&
+      !isNonBlockingCheckName("CodeQL");
+    const isCiFailing = (checks.state === "failing" && !isReviewInfraFailure) || codeqlBlocked;
+    const isConflicting =
+      pr.mergeable === "CONFLICTING" ||
+      trigger === "pr.conflict" ||
+      timeline.restackConflictAfterLastDispatch;
+    const isManualDequeue =
+      trigger === "pr.dequeued" && options.dequeueReason?.toUpperCase() === "MANUAL";
+    const eligibleCleanDequeueRecheck =
+      trigger === "pr.dequeued" &&
+      !isManualDequeue &&
+      !isConflicting &&
+      pmApproved &&
+      checks.state === "ready" &&
+      prTimeline.dequeuedRecheckCount < FSM_THRESHOLDS.maxMqRecheckPerSha;
+    const isDequeuedNeedsFix =
+      trigger === "pr.dequeued" && !isManualDequeue && !eligibleCleanDequeueRecheck;
+    const isOperatorSendback = trigger === "operator.sendback" && options.senderTrusted === true;
+
+    const needsWorkerFix =
+      isConflicting ||
+      isChangesRequested ||
+      isCiFailing ||
+      isDequeuedNeedsFix ||
+      isOperatorSendback ||
+      isOperatorReset;
+
+    if (needsWorkerFix) {
+      if (timeline.activeRun && !isOperatorReset) {
+        return {
+          desiredStatus: "In progress",
+          effects: statusFxIfNeeded(snap, "In progress"),
+          reason: "pr-fix-active-run",
+        };
+      }
+      if (killSwitch && !isOperatorReset) {
+        return {
+          desiredStatus: "In review",
+          effects: statusFxIfNeeded(snap, "In review"),
+          reason: "pr-fix-kill-switch",
+        };
+      }
+      const prefixEffects: BridgeEffect[] = [];
+      if (isOperatorReset) {
+        if (snap.hasNeedsOwnerLabel) {
+          prefixEffects.push({
+            kind: "remove-label",
+            issueNumber: snap.issueNumber,
+            label: BRIDGE_CONFIG.needsOwnerLabel,
+          });
+        }
+        if (trigger === "project.moved_to_ready") {
+          prefixEffects.push({
+            kind: "post-comment",
+            issueNumber: snap.issueNumber,
+            body: `${BRIDGE_CONFIG.resetMarkerPrefix}reason="moved-to-ready" -->\nReset execution cycle on operator Project move to Ready.`,
+            idempotencyKey: `reset:${snap.issueNumber}:${nowMs}`,
+          });
+        }
+        return launchOrReady(
+          snap,
+          timeline,
+          "primary",
+          trigger === "operator.reset" ? "operator-reset" : "moved-to-ready",
+          killSwitch,
+          nowMs,
+          prefixEffects,
+        );
+      }
+
+      if (timeline.lastSpecFailure) {
+        return makeHaltResult(
+          snap,
+          timeline,
+          "spec_invalid",
+          `Invalid issue task/accept spec (\`${timeline.lastSpecFailure.signature}\`); fix before retrying`,
+        );
+      }
+      if (timeline.consecutiveInfraFailures >= FSM_THRESHOLDS.maxIdenticalInfraFailures) {
+        return makeHaltResult(
+          snap,
+          timeline,
+          "infra_loop",
+          `Repeated identical infra failure ${timeline.consecutiveInfraFailures}x (\`${timeline.lastInfraSignature ?? "infra"}\`)`,
+        );
+      }
+      if (
+        timeline.lastInfraFailureAt !== null &&
+        nowMs - timeline.lastInfraFailureAt < FSM_THRESHOLDS.infraRetryBackoffMs
+      ) {
+        return {
+          desiredStatus: "Ready",
+          effects: statusFxIfNeeded(snap, "Ready"),
+          reason: "infra-backoff",
+        };
+      }
+
+      const conflictOnly =
+        (isConflicting || isDequeuedNeedsFix) &&
+        !isChangesRequested &&
+        !isCiFailing &&
+        !isOperatorSendback;
+      if (
+        conflictOnly &&
+        timeline.lastConflictDispatchAt !== null &&
+        nowMs - timeline.lastConflictDispatchAt < FSM_THRESHOLDS.mergeConflictCooldownMs
+      ) {
+        return {
+          desiredStatus: "In review",
+          effects: statusFxIfNeeded(snap, "In review"),
+          reason: "conflict-cooldown",
+        };
+      }
+
+      if (
+        isChangesRequested &&
+        timeline.changesRequestedShas.length >= FSM_THRESHOLDS.maxChangesRequestedShas
+      ) {
+        if (!timeline.slowUsed) {
+          return launchOrReady(snap, timeline, "slow", "review-sendback-slow", false, nowMs);
+        }
+        return makeHaltResult(
+          snap,
+          timeline,
+          "cr_pingpong",
+          `PR #${pr.prNumber} received CHANGES_REQUESTED on ${timeline.changesRequestedShas.length} distinct SHAs`,
+        );
+      }
+
+      const ciReasonKey = `ci-failure:${pr.headSha.slice(0, 12)}`;
+      const ciSameShaAttempts = isCiFailing
+        ? (timeline.workerDispatchesByReason.get(ciReasonKey) ?? 0)
+        : 0;
+      const effectiveIdentical = Math.max(timeline.consecutiveIdenticalFailures, ciSameShaAttempts);
+      const effectiveSubstantive =
+        timeline.substantiveFailures + (timeline.staleWorkerDispatch ? 1 : 0);
+      if (effectiveIdentical >= FSM_THRESHOLDS.maxIdenticalFailures) {
+        if (!timeline.slowUsed) {
+          return launchOrReady(snap, timeline, "slow", "ci-failure-slow", false, nowMs);
+        }
+        return makeHaltResult(
+          snap,
+          timeline,
+          "identical_failure",
+          `Repeated identical failure ${effectiveIdentical}x (\`${timeline.lastFailureSignature ?? ciReasonKey}\`)`,
+        );
+      }
+      if (effectiveSubstantive >= FSM_THRESHOLDS.maxSubstantiveFailures) {
+        if (!timeline.slowUsed) {
+          return launchOrReady(snap, timeline, "slow", "substantive-slow", false, nowMs);
+        }
+        return makeHaltResult(
+          snap,
+          timeline,
+          "substantive_cap",
+          `Reached ${effectiveSubstantive} substantive failures (cap ${FSM_THRESHOLDS.maxSubstantiveFailures})`,
+        );
+      }
+
+      const fixReason = isOperatorSendback
+        ? "operator-sendback"
+        : isChangesRequested
+          ? "review-sendback"
+          : isConflicting || isDequeuedNeedsFix
+            ? "merge-conflict"
+            : `ci-failure:${pr.headSha.slice(0, 12)}`;
+      return launchOrReady(snap, timeline, "primary", fixReason, false, nowMs);
+    }
+
+    // PR is approved + all required checks green + auto-merge not enabled -> dispatch auto-merge recheck.
+    if (pmApproved && checks.state === "ready" && !pr.autoMergeEnabled) {
+      const effects = statusFxIfNeeded(snap, "In review");
+      if (killSwitch || isManualDequeue) {
+        return {
+          desiredStatus: "In review",
+          effects,
+          reason: isManualDequeue ? "manual-dequeue" : "ready-for-merge-kill-switch",
+        };
+      }
+      const inCooldown =
+        prTimeline.lastAutoMergeAt !== null &&
+        nowMs - prTimeline.lastAutoMergeAt < FSM_THRESHOLDS.autoMergeRecheckCooldownMs;
+      if (!inCooldown) {
+        if (eligibleCleanDequeueRecheck) {
+          effects.push({
+            kind: "dispatch-review",
+            prNumber: pr.prNumber,
+            headSha: pr.headSha,
+            mode: "auto-merge",
+            reason: "dequeued-recheck",
+            idempotencyKey: `review:recheck:deq:${pr.prNumber}:${pr.headSha}:${prTimeline.dequeuedRecheckCount + 1}`,
+          });
+          return { desiredStatus: "In review", effects, reason: "dispatch-auto-merge-dequeued" };
+        }
+        if (prTimeline.autoMergeDispatches.length === 0) {
+          effects.push({
+            kind: "dispatch-review",
+            prNumber: pr.prNumber,
+            headSha: pr.headSha,
+            mode: "auto-merge",
+            idempotencyKey: `review:recheck:${pr.prNumber}:${pr.headSha}`,
+          });
+          return { desiredStatus: "In review", effects, reason: "dispatch-auto-merge" };
+        }
+        if (pr.hasCodeQlAnnotations && !prTimeline.hasCodeQlRecheck) {
+          effects.push({
+            kind: "dispatch-review",
+            prNumber: pr.prNumber,
+            headSha: pr.headSha,
+            mode: "auto-merge",
+            reason: "codeql-annotations",
+            idempotencyKey: `review:recheck:codeql:${pr.prNumber}:${pr.headSha}`,
+          });
+          return { desiredStatus: "In review", effects, reason: "dispatch-auto-merge-codeql" };
+        }
+        if (
+          prTimeline.lastAutoMergeAt !== null &&
+          nowMs - prTimeline.lastAutoMergeAt >= FSM_THRESHOLDS.autoMergeRetryAfterMs &&
+          prTimeline.autoMergeDispatches.length < FSM_THRESHOLDS.maxAutoMergeRechecksPerSha
+        ) {
+          effects.push({
+            kind: "dispatch-review",
+            prNumber: pr.prNumber,
+            headSha: pr.headSha,
+            mode: "auto-merge",
+            reason: "auto-merge-retry",
+            idempotencyKey: `review:recheck:retry:${pr.prNumber}:${pr.headSha}:${prTimeline.autoMergeDispatches.length + 1}`,
+          });
+          return { desiredStatus: "In review", effects, reason: "dispatch-auto-merge-retry" };
+        }
+      }
+      return { desiredStatus: "In review", effects, reason: "in-review-auto-merge-pending" };
+    }
+
+    // Open PR waiting on CI / review / auto-merge -> In review (+ ensure review.yml runs if missing/crashed).
+    const effects = statusFxIfNeeded(snap, "In review");
+    if (!killSwitch && !pmApproved && !isChangesRequested && !pr.autoMergeEnabled) {
+      const hasReviewCheck = pr.checkRuns.some((r) => r.name === BRIDGE_CONFIG.llmReviewCheckName);
+      const missingReviewAfterGrace =
+        !hasReviewCheck &&
+        !pr.checkRunsTruncated &&
+        pr.updatedAtMs !== null &&
+        nowMs - pr.updatedAtMs >= FSM_THRESHOLDS.reviewEnsureGraceMs;
+      const canEnsure =
+        (isReviewInfraFailure || missingReviewAfterGrace) &&
+        prTimeline.reviewEnsureCount < FSM_THRESHOLDS.maxReviewEnsurePerSha &&
+        (prTimeline.lastReviewEnsureAt === null ||
+          nowMs - prTimeline.lastReviewEnsureAt >= FSM_THRESHOLDS.autoMergeRecheckCooldownMs);
+      if (canEnsure) {
+        const ensureReason = isReviewInfraFailure ? "review-infra-retry" : "ensure-review";
+        effects.push({
+          kind: "dispatch-review",
+          prNumber: pr.prNumber,
+          headSha: pr.headSha,
+          mode: "review",
+          reason: ensureReason,
+          idempotencyKey: `review:ensure:${pr.prNumber}:${pr.headSha}:${prTimeline.reviewEnsureCount + 1}`,
+        });
+        return { desiredStatus: "In review", effects, reason: `dispatch-${ensureReason}` };
+      }
+    }
+    return { desiredStatus: "In review", effects, reason: "in-review" };
+  }
+
+  // 3. Open trusted Task with NO open PR: open blockers -> ALWAYS Backlog (never fake Ready!).
+  if (snap.openBlockedBy.length > 0) {
+    return {
+      desiredStatus: "Backlog",
+      effects: statusFxIfNeeded(snap, "Backlog"),
+      reason: "blocked",
+    };
+  }
+
+  // 4. Operator reset (@oc-bridge reset or Project moved to Ready by trusted operator).
+  if (isOperatorReset) {
+    const prefixEffects: BridgeEffect[] = [];
+    if (snap.hasNeedsOwnerLabel) {
+      prefixEffects.push({
+        kind: "remove-label",
+        issueNumber: snap.issueNumber,
+        label: BRIDGE_CONFIG.needsOwnerLabel,
+      });
+    }
+    if (trigger === "project.moved_to_ready") {
+      prefixEffects.push({
+        kind: "post-comment",
+        issueNumber: snap.issueNumber,
+        body: `${BRIDGE_CONFIG.resetMarkerPrefix}reason="moved-to-ready" -->\nReset execution cycle on operator Project move to Ready.`,
+        idempotencyKey: `reset:${snap.issueNumber}:${nowMs}`,
+      });
+    }
+    return launchOrReady(
+      snap,
+      timeline,
+      "primary",
+      trigger === "operator.reset" ? "operator-reset" : "moved-to-ready",
+      killSwitch,
+      nowMs,
+      prefixEffects,
+    );
+  }
+
+  // 5. needs-owner label holds the issue in Backlog (cron never restarts Halted tasks).
+  if (snap.hasNeedsOwnerLabel) {
+    return {
+      desiredStatus: "Backlog",
+      effects: statusFxIfNeeded(snap, "Backlog"),
+      reason: "halted-needs-owner",
+    };
+  }
+
+  // 6. Active run in flight -> keep In progress, zero duplicate launches.
+  if (timeline.activeRun) {
+    return {
+      desiredStatus: "In progress",
+      effects: statusFxIfNeeded(snap, "In progress"),
+      reason: "active-run-in-flight",
+    };
+  }
+
+  // 7. Unblocked, no PR, no needs-owner, no active run -> enforce halt/escalation/decompose or launch!
+  if (timeline.lastSpecFailure) {
+    return makeHaltResult(
+      snap,
+      timeline,
+      "spec_invalid",
+      `Invalid issue task/accept spec (\`${timeline.lastSpecFailure.signature}\`); fix the issue body/accept command before retrying`,
+    );
+  }
+  if (timeline.consecutiveInfraFailures >= FSM_THRESHOLDS.maxIdenticalInfraFailures) {
+    return makeHaltResult(
+      snap,
+      timeline,
+      "infra_loop",
+      `Repeated identical infra failure ${timeline.consecutiveInfraFailures}x (\`${timeline.lastInfraSignature ?? "infra"}\`) without progress (cap ${FSM_THRESHOLDS.maxIdenticalInfraFailures})`,
+    );
+  }
+  if (
+    timeline.lastInfraFailureAt !== null &&
+    nowMs - timeline.lastInfraFailureAt < FSM_THRESHOLDS.infraRetryBackoffMs
+  ) {
+    return {
+      desiredStatus: "Ready",
+      effects: statusFxIfNeeded(snap, "Ready"),
+      reason: "infra-backoff",
+    };
+  }
+
+  const effectiveSubstantive =
+    timeline.substantiveFailures + (timeline.staleWorkerDispatch ? 1 : 0);
+
+  if (timeline.consecutiveIdenticalFailures >= FSM_THRESHOLDS.maxIdenticalFailures) {
+    if (!timeline.slowUsed) {
+      return launchOrReady(snap, timeline, "slow", "worker-slow", killSwitch, nowMs);
+    }
+    return makeHaltResult(
+      snap,
+      timeline,
+      "identical_failure",
+      `Repeated identical failure ${timeline.consecutiveIdenticalFailures}x (\`${timeline.lastFailureSignature ?? "unknown"}\`)`,
+    );
+  }
+
+  if (effectiveSubstantive >= FSM_THRESHOLDS.maxSubstantiveFailures) {
+    if (!timeline.slowUsed) {
+      return launchOrReady(
+        snap,
+        timeline,
+        "slow",
+        timeline.staleWorkerDispatch ? "stale-lease-slow" : "worker-slow",
+        killSwitch,
+        nowMs,
+      );
+    }
+    return makeHaltResult(
+      snap,
+      timeline,
+      "substantive_cap",
+      `Reached ${effectiveSubstantive} substantive failures (cap ${FSM_THRESHOLDS.maxSubstantiveFailures})`,
+    );
+  }
+
+  if (
+    !killSwitch &&
+    effectiveSubstantive > 0 &&
+    effectiveSubstantive % FSM_THRESHOLDS.decomposeCadence === 0 &&
+    timeline.lastReportWasSubstantiveFailure &&
+    timeline.decomposeRequestCount < FSM_THRESHOLDS.maxDecomposeRequests &&
+    timeline.pmDecomposedCount < FSM_THRESHOLDS.maxPmDecomposed &&
+    !timeline.decomposedSinceLastFailure
+  ) {
+    const nextDecompose = timeline.decomposeRequestCount + 1;
+    return {
+      desiredStatus: "In progress",
+      effects: [
+        {
+          kind: "dispatch-pm",
+          mode: "decompose",
+          triggerIssue: snap.issueNumber,
+          idempotencyKey: `pm:decompose:${snap.issueNumber}:${timeline.maxAttempt}:${nextDecompose}`,
+        },
+        ...statusFxIfNeeded(snap, "In progress"),
+      ],
+      reason: "dispatch-pm-decompose",
+    };
+  }
+
+  const launchReason =
+    trigger === "issue.opened"
+      ? "opened"
+      : trigger === "issue.typed"
+        ? "typed"
+        : trigger === "issue.reopened"
+          ? "reopened"
+          : trigger === "blocker.closed"
+            ? "unblocked"
+            : trigger === "pr.closed_unmerged"
+              ? "pr-closed-unmerged"
+              : trigger === "operator.sendback"
+                ? "operator-sendback"
+                : timeline.staleWorkerDispatch
+                  ? "stale-recovery"
+                  : timeline.lastInfraFailureAt !== null
+                    ? "infra-retry"
+                    : timeline.maxAttempt === 0
+                      ? "ready-launch"
+                      : "retry";
+
+  return launchOrReady(snap, timeline, "primary", launchReason, killSwitch, nowMs);
+};

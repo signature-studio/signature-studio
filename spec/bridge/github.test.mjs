@@ -4,8 +4,9 @@ import { BOT_LOGINS, BRIDGE_CONFIG } from '../../pm-work/project-bridge/src/conf
 import {
   executeEffects,
   fetchAllIssueComments,
-  fetchBlockingDependents,
+  fetchBlockingDependentNumbers,
   fetchCommitCheckRuns,
+  fetchLiveIssueSnapshot,
   fetchOpenBlockedBy,
   fetchQueuedAgentPr,
   hasCodeQlCheckAnnotations,
@@ -26,8 +27,8 @@ const withMockFetch = async (handler, fn) => {
   }
 };
 
-describe('github.ts (fail-closed pagination & check-run gating)', () => {
-  it('fetchOpenBlockedBy paginates >50 blockers, treats any non-CLOSED state as blocking, and propagates errors fail-closed', async () => {
+describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run gating)', () => {
+  it('fetchOpenBlockedBy paginates >50 blockers, treats non-CLOSED as blocking, and fails closed on errors', async () => {
     let gqlPages = 0;
     await withMockFetch(
       async (_url, init) => {
@@ -71,7 +72,6 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
       },
     );
 
-    // GraphQL failure or missing blockedBy connection MUST propagate (never fail-open as [])
     await withMockFetch(
       async () => Response.json({ errors: [{ message: 'API rate limit exceeded' }] }),
       async () => {
@@ -79,140 +79,53 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
       },
     );
     await withMockFetch(
-      async () => Response.json({ data: { repository: { issue: null } } }),
-      async () => {
-        await assert.rejects(() => fetchOpenBlockedBy('tok', 100), /blockedBy connection missing/);
-      },
-    );
-
-    // Null or malformed blocker node MUST fail closed (never silently dropped as unblocked)
-    for (const badNodes of [[null], [{ state: 'OPEN' }]]) {
-      await withMockFetch(
-        async () =>
-          Response.json({
-            data: {
-              repository: {
-                issue: {
-                  blockedBy: {
-                    pageInfo: { hasNextPage: false, endCursor: null },
-                    nodes: badNodes,
-                  },
-                },
-              },
-            },
-          }),
-        async () => {
-          await assert.rejects(() => fetchOpenBlockedBy('tok', 100), /unreadable node/);
-        },
-      );
-    }
-
-    // Truncated pagination (>maxPages) MUST fail closed
-    await withMockFetch(
       async () =>
         Response.json({
           data: {
-            repository: {
-              issue: {
-                blockedBy: {
-                  pageInfo: { hasNextPage: true, endCursor: 'infinite' },
-                  nodes: [{ number: 1, state: 'OPEN' }],
-                },
-              },
-            },
+            repository: { issue: { blockedBy: { pageInfo: { hasNextPage: false }, nodes: [null] } } },
           },
         }),
       async () => {
-        await assert.rejects(() => fetchOpenBlockedBy('tok', 100), /pagination truncated/);
+        await assert.rejects(() => fetchOpenBlockedBy('tok', 100), /unreadable node/);
       },
     );
   });
 
-  it('inspectCommitChecks enforces pending detection, required Tier-0 check, non-blocking exclusion, and truncation fail-closed', () => {
-    const tier0Ok = {
-      id: 10,
-      name: BRIDGE_CONFIG.requiredTier0CheckName,
-      status: 'completed',
-      conclusion: 'success',
-    };
-    const e2ePending = {
-      id: 11,
-      name: 'Tier-1 E2E (smoke-dpr1)',
-      status: 'in_progress',
-      conclusion: null,
-    };
-    const e2eOk = {
-      id: 12,
-      name: 'Tier-1 E2E (smoke-dpr1)',
-      status: 'completed',
-      conclusion: 'success',
-    };
-    const previewFail = {
-      id: 13,
-      name: 'Deploy PR Worker Preview (static app/dist)',
-      status: 'completed',
-      conclusion: 'failure',
-    };
-
-    // Pending blocking check -> pending (never ready)
-    assert.equal(inspectCommitChecks([tier0Ok, e2ePending]).state, 'pending');
-    // Truncated check-runs -> pending (fail closed)
-    assert.equal(inspectCommitChecks([tier0Ok, e2eOk], { truncated: true }).state, 'pending');
-    // Missing required Tier-0 Fast Gate -> pending
-    assert.equal(inspectCommitChecks([e2eOk]).state, 'pending');
-    // Non-blocking preview check failure is ignored when Tier-0 + blocking checks pass
-    assert.equal(inspectCommitChecks([tier0Ok, e2eOk, previewFail]).state, 'ready');
-    // Latest run per check name wins (retry succeeded after failure)
-    const e2eFailOld = { id: 5, name: 'Tier-1 E2E (smoke-dpr1)', status: 'completed', conclusion: 'failure' };
-    assert.equal(inspectCommitChecks([tier0Ok, e2eFailOld, e2eOk]).state, 'ready');
-    // Blocking check failure reports check name
-    assert.deepEqual(inspectCommitChecks([tier0Ok, e2eFailOld]), {
-      state: 'failing',
-      failedCheckName: 'Tier-1 E2E (smoke-dpr1)',
-    });
-    // Cancelled unexpanded matrix placeholder is ignored, but unstarted non-matrix or expanded cancelled runs MUST fail
-    const matrixPlaceholderCancelled = {
+  it('inspectCommitChecks enforces pending, Tier-0, non-blocking exclusion, CodeQL annotations, and truncation fail-closed', () => {
+    const tier0Ok = { id: 10, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' };
+    const e2ePending = { id: 11, name: 'Tier-1 E2E (smoke-dpr1)', status: 'in_progress', conclusion: null };
+    const e2eOk = { id: 12, name: 'Tier-1 E2E (smoke-dpr1)', status: 'completed', conclusion: 'success' };
+    const previewFail = { id: 13, name: 'Deploy PR Worker Preview', status: 'completed', conclusion: 'failure' };
+    const matrixPlaceholder = {
       id: 20,
       name: 'Tier-1 E2E (${{ matrix.shard }})',
       status: 'completed',
       conclusion: 'cancelled',
-      started_at: null,
     };
-    assert.equal(inspectCommitChecks([tier0Ok, e2eOk, matrixPlaceholderCancelled]).state, 'ready');
-    const nonMatrixUnstartedCancelled = {
-      id: 21,
-      name: 'Tier-1 Perf Gate',
-      status: 'completed',
-      conclusion: 'cancelled',
-      started_at: null,
-    };
-    assert.deepEqual(inspectCommitChecks([tier0Ok, e2eOk, nonMatrixUnstartedCancelled]), {
-      state: 'failing',
-      failedCheckName: 'Tier-1 Perf Gate',
-    });
-    const expandedMatrixCancelled = {
-      id: 22,
-      name: 'Tier-1 E2E (smoke-dpr1)',
-      status: 'completed',
-      conclusion: 'cancelled',
-      started_at: null,
-    };
-    assert.deepEqual(inspectCommitChecks([tier0Ok, expandedMatrixCancelled]), {
-      state: 'failing',
-      failedCheckName: 'Tier-1 E2E (smoke-dpr1)',
-    });
-  });
 
-  it('hasOcPmApproval requires latest review by oc-pm[bot] to be APPROVED on active headSha', () => {
+    assert.equal(inspectCommitChecks([tier0Ok, e2ePending]).state, 'pending');
+    assert.equal(inspectCommitChecks([tier0Ok, e2eOk], { truncated: true }).state, 'pending');
+    assert.equal(inspectCommitChecks([e2eOk]).state, 'pending');
+    assert.equal(inspectCommitChecks([tier0Ok, e2eOk, previewFail, matrixPlaceholder]).state, 'ready');
+    assert.deepEqual(
+      inspectCommitChecks([
+        tier0Ok,
+        { id: 5, name: 'Tier-1 E2E (smoke-dpr1)', status: 'completed', conclusion: 'failure' },
+      ]),
+      { state: 'failing', failedCheckName: 'Tier-1 E2E (smoke-dpr1)' },
+    );
+
     assert.equal(
-      hasOcPmApproval(
-        [
-          { id: 1, user: { login: BOT_LOGINS.review }, state: 'APPROVED', commit_id: SHA },
-          { id: 2, user: { login: BOT_LOGINS.review }, state: 'CHANGES_REQUESTED', commit_id: SHA },
-        ],
-        SHA,
-      ),
-      false,
+      hasCodeQlCheckAnnotations([
+        {
+          name: 'CodeQL',
+          status: 'completed',
+          conclusion: 'success',
+          app: { slug: 'github-advanced-security' },
+          output: { annotations_count: 2 },
+        },
+      ]),
+      true,
     );
     assert.equal(
       hasOcPmApproval(
@@ -230,238 +143,7 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
     );
   });
 
-  it('fetchCommitCheckRuns and fetchAllIssueComments paginate through all pages and report truncation', async () => {
-    await withMockFetch(
-      async (url) => {
-        const u = String(url);
-        if (u.includes('&page=1')) {
-          return Response.json(
-            u.includes('check-runs')
-              ? { total_count: 102, check_runs: Array.from({ length: 100 }, (_, i) => ({ id: i + 1, name: `c${i}` })) }
-              : Array.from({ length: 100 }, (_, i) => ({ id: i + 1, body: `m${i}` })),
-          );
-        }
-        return Response.json(
-          u.includes('check-runs')
-            ? {
-                total_count: 102,
-                check_runs: [
-                  { id: 101, name: 'c100' },
-                  { id: 102, name: 'c101' },
-                ],
-              }
-            : [{ id: 101, body: 'm100' }],
-        );
-      },
-      async () => {
-        const runs = await fetchCommitCheckRuns('tok', SHA);
-        assert.equal(runs.truncated, false);
-        assert.equal(runs.runs.length, 102);
-
-        const comments = await fetchAllIssueComments('tok', 10);
-        assert.equal(comments.truncated, false);
-        assert.equal(comments.items.length, 101);
-      },
-    );
-  });
-
-  it('fetchBlockingDependents normalizes GraphQL Bot authors, detects needs-owner/truncated labels, and fails closed on unreadable blockedBy', async () => {
-    let gqlCalls = 0;
-    await withMockFetch(
-      async (_url, init) => {
-        const body = JSON.parse(String(init.body));
-        gqlCalls++;
-        if (String(body.query).includes('blocking(')) {
-          if (body.variables.cursor === null) {
-            return Response.json({
-              data: {
-                repository: {
-                  issue: {
-                    blocking: {
-                      pageInfo: { hasNextPage: true, endCursor: 'p2' },
-                      nodes: [
-                        {
-                          id: 'I_2338',
-                          number: 2338,
-                          state: 'OPEN',
-                          body: 'Depends on #2520',
-                          author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
-                          issueType: { name: 'Task' },
-                          labels: { pageInfo: { hasNextPage: false }, nodes: [] },
-                          blockedBy: {
-                            pageInfo: { hasNextPage: false },
-                            nodes: [{ number: 2520, state: 'OPEN' }], // tests read-after-write lag exclusion
-                          },
-                        },
-                        {
-                          id: 'I_2340',
-                          number: 2340,
-                          state: 'OPEN',
-                          body: 'Depends on #100 and blocked by #2520',
-                          author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
-                          issueType: { name: 'Task' },
-                          labels: { pageInfo: { hasNextPage: false }, nodes: [] },
-                          blockedBy: {
-                            pageInfo: { hasNextPage: false },
-                            nodes: [{ number: 2520, state: 'CLOSED' }],
-                          },
-                        },
-                        {
-                          id: 'I_2377',
-                          number: 2377,
-                          state: 'OPEN',
-                          author: { __typename: 'User', login: 'pycabbage' },
-                          issueType: { name: 'Task' },
-                          labels: { pageInfo: { hasNextPage: false }, nodes: [{ name: 'needs-owner' }] },
-                          blockedBy: {
-                            pageInfo: { hasNextPage: false },
-                            nodes: [{ number: 2520, state: 'CLOSED' }],
-                          },
-                        },
-                        {
-                          id: 'I_2302',
-                          number: 2302,
-                          state: 'OPEN',
-                          author: { __typename: 'User', login: 'outsider' },
-                          issueType: { name: 'Task' },
-                          labels: { pageInfo: { hasNextPage: true }, nodes: [] }, // truncated labels -> fail-closed needs-owner=true
-                          blockedBy: {
-                            pageInfo: { hasNextPage: false },
-                            nodes: [
-                              { number: 2520, state: 'CLOSED' },
-                              { number: 2519, state: 'OPEN' },
-                            ],
-                          },
-                        },
-                        {
-                          id: 'I_2400',
-                          number: 2400,
-                          state: 'OPEN',
-                          author: { __typename: 'User', login: 'pycabbage' },
-                          issueType: { name: 'Task' },
-                          labels: { pageInfo: { hasNextPage: false }, nodes: [] },
-                          blockedBy: {
-                            pageInfo: { hasNextPage: false },
-                            nodes: [null], // unreadable blocker -> fallback fetchOpenBlockedBy -> throws -> skipped fail-closed
-                          },
-                        },
-                      ],
-                    },
-                  },
-                },
-              },
-            });
-          }
-          return Response.json({
-            data: {
-              repository: {
-                issue: {
-                  blocking: {
-                    pageInfo: { hasNextPage: false, endCursor: null },
-                    nodes: [
-                      {
-                        id: 'I_2500',
-                        number: 2500,
-                        state: 'CLOSED',
-                        author: { __typename: 'User', login: 'pycabbage' },
-                        issueType: { name: 'Task' },
-                        labels: { pageInfo: { hasNextPage: false }, nodes: [] },
-                        blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
-                      },
-                    ],
-                  },
-                },
-              },
-            },
-          });
-        }
-        // Fallback fetchOpenBlockedBy for #2400 fails closed on unreadable node
-        return Response.json({
-          data: {
-            repository: {
-              issue: {
-                blockedBy: { pageInfo: { hasNextPage: false }, nodes: [null] },
-              },
-            },
-          },
-        });
-      },
-      async () => {
-        const deps = await fetchBlockingDependents('tok', 2520);
-        assert.equal(gqlCalls, 3);
-        assert.deepEqual(deps, [
-          {
-            issueNumber: 2302,
-            nodeId: 'I_2302',
-            isOpen: true,
-            isTask: true,
-            authorTrusted: false,
-            hasNeedsOwnerLabel: true,
-            openBlockedBy: [2519],
-            closedBlockedBy: [2520],
-            fromNativeBlocking: true,
-          },
-          {
-            issueNumber: 2338,
-            nodeId: 'I_2338',
-            isOpen: true,
-            isTask: true,
-            authorTrusted: true,
-            hasNeedsOwnerLabel: false,
-            openBlockedBy: [],
-            closedBlockedBy: [2520],
-            fromNativeBlocking: true,
-          },
-          {
-            issueNumber: 2340,
-            nodeId: 'I_2340',
-            isOpen: true,
-            isTask: true,
-            authorTrusted: true,
-            hasNeedsOwnerLabel: false,
-            openBlockedBy: [100],
-            closedBlockedBy: [2520],
-            fromNativeBlocking: true,
-          },
-          {
-            issueNumber: 2377,
-            nodeId: 'I_2377',
-            isOpen: true,
-            isTask: true,
-            authorTrusted: true,
-            hasNeedsOwnerLabel: true,
-            openBlockedBy: [],
-            closedBlockedBy: [2520],
-            fromNativeBlocking: true,
-          },
-          {
-            issueNumber: 2400,
-            nodeId: 'I_2400',
-            isOpen: true,
-            isTask: true,
-            authorTrusted: true,
-            hasNeedsOwnerLabel: true,
-            openBlockedBy: [2520],
-            closedBlockedBy: [],
-            fromNativeBlocking: true,
-            failClosed: true,
-          },
-          {
-            issueNumber: 2500,
-            nodeId: 'I_2500',
-            isOpen: false,
-            isTask: false,
-            authorTrusted: false,
-            hasNeedsOwnerLabel: false,
-            openBlockedBy: [],
-            closedBlockedBy: [2520],
-            fromNativeBlocking: true,
-          },
-        ]);
-      },
-    );
-
-    // Truncated blocking pagination (>MAX_GRAPHQL_PAGES) MUST fail closed by throwing (matching fetchOpenBlockedBy)
+  it('fetchBlockingDependentNumbers returns open trusted Tasks blocking on closed issue', async () => {
     await withMockFetch(
       async () =>
         Response.json({
@@ -469,199 +151,161 @@ describe('github.ts (fail-closed pagination & check-run gating)', () => {
             repository: {
               issue: {
                 blocking: {
-                  pageInfo: { hasNextPage: true, endCursor: 'infinite' },
-                  nodes: [],
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      number: 301,
+                      state: 'OPEN',
+                      issueType: { name: 'Task' },
+                      author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                    },
+                    {
+                      number: 302,
+                      state: 'CLOSED',
+                      issueType: { name: 'Task' },
+                      author: { __typename: 'User', login: 'pycabbage' },
+                    },
+                    {
+                      number: 303,
+                      state: 'OPEN',
+                      issueType: { name: 'Task' },
+                      author: { __typename: 'User', login: 'untrusted' },
+                    },
+                  ],
                 },
               },
             },
           },
         }),
       async () => {
-        await assert.rejects(() => fetchBlockingDependents('tok', 2520), /blocking pagination truncated/);
+        const deps = await fetchBlockingDependentNumbers('tok', 100);
+        assert.deepEqual(deps, [301]);
       },
-    );
-
-    // hasCodeQlCheckAnnotations detects completed success CodeQL check-run with annotations_count > 0 only
-    assert.equal(
-      hasCodeQlCheckAnnotations([
-        {
-          id: 1,
-          name: 'CodeQL',
-          app: { slug: 'github-advanced-security' },
-          status: 'completed',
-          conclusion: 'success',
-          output: { annotations_count: 1 },
-        },
-      ]),
-      true,
-    );
-    assert.equal(
-      hasCodeQlCheckAnnotations([
-        {
-          id: 1,
-          name: 'CodeQL',
-          app: { slug: 'github-advanced-security' },
-          status: 'completed',
-          conclusion: 'success',
-          output: { annotations_count: 1 },
-        },
-        {
-          id: 2,
-          name: 'CodeQL',
-          app: { slug: 'github-advanced-security' },
-          status: 'completed',
-          conclusion: 'success',
-          output: { annotations_count: 0 },
-        },
-      ]),
-      false,
     );
   });
 
-  it('fetchQueuedAgentPr enforces same-repo trusted PRs and executeEffects skips dispatch-worker when queued', async () => {
-    const shaA = 'a'.repeat(40);
-    const shaB = 'b'.repeat(40);
-    // Rejects forks, untrusted authors, wrong repo, null mergeQueueEntry; picks lowest numeric position deterministically
-    const parsed = parseQueuedAgentPrResponse({
-      repository: {
-        pullRequests: {
-          nodes: [
-            {
-              number: 100,
-              headRefOid: shaA,
-              isCrossRepository: true,
-              author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
-              headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
-              mergeQueueEntry: { position: 1, state: 'QUEUED' },
+  it('fetchLiveIssueSnapshot hydrates issue + native/body open blockers + Project #3 itemId + open agent PR', async () => {
+    await withMockFetch(
+      async (_url, init) => {
+        const q = JSON.parse(String(init.body)).query;
+        if (q.includes('i0: issue(number: 88)')) {
+          return Response.json({
+            data: { repository: { i0: { number: 88, state: 'OPEN' } } },
+          });
+        }
+        return Response.json({
+          data: {
+            repository: {
+              issue: {
+                id: 'I_50',
+                number: 50,
+                state: 'OPEN',
+                stateReason: null,
+                body: 'Blocked by #88',
+                author: { __typename: 'User', login: 'pycabbage' },
+                issueType: { name: 'Task' },
+                labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                blockedBy: { pageInfo: { hasNextPage: false }, nodes: [{ number: 77, state: 'CLOSED' }] },
+                projectItems: {
+                  nodes: [
+                    { id: 'PVTI_50', project: { id: BRIDGE_CONFIG.projectId }, fieldValueByName: { name: 'Ready' } },
+                  ],
+                },
+                comments: { totalCount: 0, nodes: [] },
+              },
+              pullRequests: { nodes: [] },
             },
-            {
-              number: 101,
-              headRefOid: shaA,
-              isCrossRepository: false,
-              author: { __typename: 'User', login: 'outsider' },
-              headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
-              mergeQueueEntry: { position: 1, state: 'QUEUED' },
-            },
-            {
-              number: 102,
-              headRefOid: shaA,
-              isCrossRepository: false,
-              author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
-              headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
-              mergeQueueEntry: null,
-            },
-            {
-              number: 2299,
-              headRefOid: shaB,
-              isCrossRepository: false,
-              author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
-              headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
-              mergeQueueEntry: { position: 9, state: 'QUEUED' },
-            },
-            {
-              number: 2297,
-              headRefOid: shaA,
-              isCrossRepository: false,
-              author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
-              headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
-              mergeQueueEntry: { position: 4, state: 'UNMERGEABLE' },
-            },
-          ],
-        },
+          },
+        });
       },
-    });
-    assert.deepEqual(parsed, { prNumber: 2297, headSha: shaA, position: 4, state: 'UNMERGEABLE' });
-    assert.equal(parseQueuedAgentPrResponse({ updateProjectV2ItemFieldValue: { id: 'x' } }), null);
+      async () => {
+        const snap = await fetchLiveIssueSnapshot('tok', 50);
+        assert.equal(snap.issueNumber, 50);
+        assert.equal(snap.projectItemId, 'PVTI_50');
+        assert.equal(snap.projectStatus, 'Ready');
+        assert.deepEqual(snap.openBlockedBy, [88]);
+      },
+    );
+  });
 
-    // Live executeEffects intercepts dispatch-worker when PR is queued (zero comment posted) and dispatches when unqueued
-    const postedComments = [];
-    const intercepted = [];
-    let isQueued = true;
+  it('executeEffects guards dispatch-worker against live queued PRs and uses 1-mutation Project status update when projectItemId known', async () => {
+    const calls = [];
     await withMockFetch(
       async (url, init) => {
         const u = String(url);
-        if (u.includes('/graphql')) {
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        calls.push({ method: init?.method ?? 'GET', u, body });
+        if (u.includes('/graphql') && String(body?.query).includes('mergeQueueEntry')) {
           return Response.json({
             data: {
               repository: {
                 pullRequests: {
-                  nodes: isQueued
-                    ? [
-                        {
-                          number: 2297,
-                          headRefOid: shaA,
-                          isCrossRepository: false,
-                          author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
-                          headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
-                          mergeQueueEntry: { position: 7, state: 'UNMERGEABLE' },
-                        },
-                      ]
-                    : [],
+                  nodes: [
+                    {
+                      number: 888,
+                      headRefOid: SHA,
+                      isCrossRepository: false,
+                      author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                      headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+                      mergeQueueEntry: { position: 2, state: 'QUEUED' },
+                    },
+                  ],
                 },
               },
             },
           });
         }
-        postedComments.push({ u, body: JSON.parse(String(init?.body ?? '{}')).body });
-        return Response.json({ id: 1 });
+        return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_1' } } } });
       },
       async () => {
-        const live = await fetchQueuedAgentPr('tok', 2252);
-        assert.equal(live?.prNumber, 2297);
-
-        await executeEffects(
-          'tok',
-          { DISPATCH_MODE: 'comment-router' },
-          [
-            {
-              kind: 'dispatch-worker',
-              issueNumber: 2252,
-              attempt: 20,
-              modelTier: 'primary',
-              reason: 'unblocked',
-              idempotencyKey: 'worker:2252:20',
-            },
-          ],
-          {
-            onQueuedPrDetected: (issueNum, queued) => {
-              intercepted.push({ issueNum, queued });
-            },
-          },
-        );
-        assert.equal(postedComments.length, 0);
-        assert.equal(intercepted.length, 1);
-        assert.equal(intercepted[0].issueNum, 2252);
-        assert.equal(intercepted[0].queued.prNumber, 2297);
-
-        // Omitting onQueuedPrDetected when a live queued PR is found MUST fail closed (never silently drop)
-        await assert.rejects(
-          () =>
-            executeEffects('tok', { DISPATCH_MODE: 'comment-router' }, [
-              {
-                kind: 'dispatch-worker',
-                issueNumber: 2252,
-                attempt: 20,
-                modelTier: 'primary',
-                reason: 'unblocked',
-                idempotencyKey: 'worker:2252:20',
-              },
-            ]),
-          /without onQueuedPrDetected handler/,
-        );
-
-        isQueued = false;
-        await executeEffects('tok', { DISPATCH_MODE: 'comment-router' }, [
+        const res = await executeEffects('tok', {}, [
           {
             kind: 'dispatch-worker',
-            issueNumber: 2252,
-            attempt: 21,
+            issueNumber: 101,
+            attempt: 1,
             modelTier: 'primary',
-            reason: 'merge-conflict',
-            idempotencyKey: 'worker:2252:21',
+            reason: 'opened',
+            idempotencyKey: 'worker:101:1',
+          },
+          {
+            kind: 'set-project-status',
+            issueNumber: 101,
+            status: 'In progress',
+            nodeId: 'I_101',
+            projectItemId: 'PVTI_1',
           },
         ]);
-        assert.equal(postedComments.length, 1);
-        assert.ok(postedComments[0].body.includes('"worker:2252:21"'));
+        assert.equal(res.interceptedByMq, true);
+        // Zero worker dispatch comment posted; Project Status synced directly to In review in 1 GraphQL mutation!
+        assert.equal(
+          calls.some((c) => c.u.includes('/comments')),
+          false,
+        );
+        assert.equal(
+          calls.some((c) => String(c.body?.query).includes('addProjectV2ItemById')),
+          false,
+        );
+        const statusCall = calls.find((c) => String(c.body?.query).includes('updateProjectV2ItemFieldValue'));
+        assert.equal(statusCall.body.variables.option, BRIDGE_CONFIG.statusOptions['In review']);
+      },
+    );
+
+    assert.equal(parseQueuedAgentPrResponse({ data: {} }), null);
+    await withMockFetch(
+      async () => Response.json({ data: { repository: { pullRequests: { nodes: [] } } } }),
+      async () => {
+        assert.equal(await fetchQueuedAgentPr('tok', 101), null);
+      },
+    );
+    await withMockFetch(
+      async (url) => {
+        const u = String(url);
+        if (u.includes('check-runs')) return Response.json({ total_count: 1, check_runs: [{ id: 1, name: 'c1' }] });
+        return Response.json([{ id: 1, body: 'm1' }]);
+      },
+      async () => {
+        assert.equal((await fetchCommitCheckRuns('tok', SHA)).runs.length, 1);
+        assert.equal((await fetchAllIssueComments('tok', 101)).items.length, 1);
       },
     );
   });

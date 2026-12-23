@@ -1,18 +1,24 @@
 import {
   BOT_LOGINS,
   BRIDGE_CONFIG,
-  FSM_THRESHOLDS,
+  CRON_LIMITS,
   isNonBlockingCheckName,
   isTrustedTaskAuthor,
+  parseAgentIssueNumber,
   parseBlockedByFromBody,
+  parseProjectStatusName,
   resolveDispatchMode,
 } from "./config.ts";
 import type {
+  BridgeEffect,
+  CheckRunSummary,
   DispatchMode,
   Env,
-  LiveBlockedDependent,
+  LiveComment,
+  LiveIssueSnapshot,
+  LivePrSnapshot,
+  LiveReview,
   ProjectStatus,
-  TransitionEffect,
 } from "./types.ts";
 
 const PKCS8_RSA_PREFIX = new Uint8Array([
@@ -111,6 +117,17 @@ const ghHeaders = (token: string): Record<string, string> => ({
 });
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+export interface SubrequestBudget {
+  used: number;
+  limit: number;
+}
+
+export class SubrequestBudgetError extends Error {
+  constructor(used: number, limit: number) {
+    super(`Scheduled subrequest budget exhausted (${used}/${limit})`);
+  }
+}
 
 export const ghRest = async <T>(
   token: string,
@@ -232,14 +249,18 @@ export const setProjectStatus = async (
   contentNodeId: string,
   status: ProjectStatus,
   budget?: SubrequestBudget,
+  existingItemId?: string | null,
 ): Promise<string> => {
-  const added = await ghGraphql<{ addProjectV2ItemById: { item: { id: string } } }>(
-    token,
-    "mutation($project: ID!, $content: ID!) { addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } } }",
-    { project: BRIDGE_CONFIG.projectId, content: contentNodeId },
-    budget,
-  );
-  const itemId = added.addProjectV2ItemById.item.id;
+  let itemId = existingItemId ?? null;
+  if (!itemId) {
+    const added = await ghGraphql<{ addProjectV2ItemById: { item: { id: string } } }>(
+      token,
+      "mutation($project: ID!, $content: ID!) { addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } } }",
+      { project: BRIDGE_CONFIG.projectId, content: contentNodeId },
+      budget,
+    );
+    itemId = added.addProjectV2ItemById.item.id;
+  }
   await ghGraphql<unknown>(
     token,
     "mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) { updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $field, value: { singleSelectOptionId: $option } }) { projectV2Item { id } } }",
@@ -265,40 +286,35 @@ export interface RestIssueComment {
   user?: { login?: string; type?: string } | null;
 }
 
-export interface SubrequestBudget {
-  used: number;
-  limit: number;
-}
-
-export class SubrequestBudgetError extends Error {
-  constructor(used: number, limit: number) {
-    super(`Scheduled subrequest budget exhausted (${used}/${limit})`);
-  }
-}
-
-export interface CheckRunSummary {
-  id?: number;
-  name?: string;
-  status?: string | null;
-  conclusion?: string | null;
-  completed_at?: string | null;
-  started_at?: string | null;
-  app?: { slug?: string | null } | null;
-  output?: {
-    annotations_count?: number | null;
-    title?: string | null;
-    summary?: string | null;
-  } | null;
-}
-
 export interface PullReviewSummary {
   id?: number;
   state?: string | null;
   commit_id?: string | null;
+  submitted_at?: string | null;
   user?: { login?: string; type?: string } | null;
 }
 
-export const fetchOpenBlockedBy = async (token: string, issueNumber: number): Promise<number[]> => {
+export const normalizeGraphqlActorLogin = (
+  author?: { __typename?: string | null; login?: string | null } | null,
+): string | null => {
+  if (!author?.login) return null;
+  if (author.__typename === "Bot" && !author.login.endsWith("[bot]")) {
+    return `${author.login}[bot]`;
+  }
+  return author.login;
+};
+
+const parseIsoMs = (raw?: string | null): number => {
+  if (!raw) return 0;
+  const ms = Date.parse(raw);
+  return Number.isNaN(ms) ? 0 : ms;
+};
+
+export const fetchOpenBlockedBy = async (
+  token: string,
+  issueNumber: number,
+  budget?: SubrequestBudget,
+): Promise<number[]> => {
   const blockers = new Set<number>();
   let cursor: string | null = null;
   let truncated = false;
@@ -325,6 +341,7 @@ export const fetchOpenBlockedBy = async (token: string, issueNumber: number): Pr
         }
       }`,
       { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, num: issueNumber, cursor },
+      budget,
     );
     const conn = data.repository?.issue?.blockedBy;
     if (!conn || !Array.isArray(conn.nodes) || typeof conn.pageInfo?.hasNextPage !== "boolean") {
@@ -359,38 +376,46 @@ export const fetchOpenBlockedBy = async (token: string, issueNumber: number): Pr
   return [...blockers].sort((a, b) => a - b);
 };
 
-const normalizeGraphqlActorLogin = (
-  author?: { __typename?: string | null; login?: string | null } | null,
-): string | null => {
-  if (!author?.login) return null;
-  if (author.__typename === "Bot" && !author.login.endsWith("[bot]")) {
-    return `${author.login}[bot]`;
+/** Checks live OPEN/CLOSED state of body-only blocker issue numbers in a single GraphQL batch. */
+const fetchOpenIssueNumbersBatch = async (
+  token: string,
+  issueNumbers: readonly number[],
+  budget?: SubrequestBudget,
+): Promise<number[]> => {
+  const unique = [...new Set(issueNumbers.filter((n) => Number.isInteger(n) && n > 0))];
+  if (unique.length === 0) return [];
+  const fields = unique.map((n, idx) => `i${idx}: issue(number: ${n}) { number state }`).join(" ");
+  const data = await ghGraphql<{
+    repository?: Record<string, { number?: number; state?: string | null } | null>;
+  }>(
+    token,
+    `query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { ${fields} } }`,
+    { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo },
+    budget,
+  );
+  const open: number[] = [];
+  for (let i = 0; i < unique.length; i++) {
+    const node = data.repository?.[`i${i}`];
+    if (node && typeof node.number === "number" && node.state?.toUpperCase() !== "CLOSED") {
+      open.push(node.number);
+    }
   }
-  return author.login;
+  return open.sort((a, b) => a - b);
 };
 
-interface BlockingNode {
-  id?: string | null;
-  number?: number;
-  state?: string | null;
-  body?: string | null;
-  author?: { __typename?: string | null; login?: string | null } | null;
-  issueType?: { name?: string | null } | null;
-  labels?: {
-    pageInfo?: { hasNextPage?: boolean };
-    nodes?: Array<{ name?: string | null } | null>;
-  } | null;
-  blockedBy?: {
-    pageInfo?: { hasNextPage?: boolean };
-    nodes?: Array<{ number?: number; state?: string | null } | null>;
-  } | null;
+export interface LiveBlockingDependentRef {
+  issueNumber: number;
+  isOpen: boolean;
+  isTask: boolean;
+  authorTrusted: boolean;
 }
 
-export const fetchBlockingDependents = async (
+export const fetchBlockingDependentNumbers = async (
   token: string,
   closedIssueNumber: number,
-): Promise<LiveBlockedDependent[]> => {
-  const byNumber = new Map<number, LiveBlockedDependent>();
+  budget?: SubrequestBudget,
+): Promise<number[]> => {
+  const numbers = new Set<number>();
   let cursor: string | null = null;
   for (let page = 0; page < MAX_GRAPHQL_PAGES; page++) {
     const data: {
@@ -398,7 +423,12 @@ export const fetchBlockingDependents = async (
         issue?: {
           blocking?: {
             pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
-            nodes?: Array<BlockingNode | null>;
+            nodes?: Array<{
+              number?: number;
+              state?: string | null;
+              issueType?: { name?: string | null } | null;
+              author?: { __typename?: string | null; login?: string | null } | null;
+            } | null>;
           };
         };
       };
@@ -410,26 +440,17 @@ export const fetchBlockingDependents = async (
             blocking(first: 50, after: $cursor) {
               pageInfo { hasNextPage endCursor }
               nodes {
-                id
                 number
                 state
-                body
-                author { __typename login }
                 issueType { name }
-                labels(first: 100) {
-                  pageInfo { hasNextPage }
-                  nodes { name }
-                }
-                blockedBy(first: 50) {
-                  pageInfo { hasNextPage }
-                  nodes { number state }
-                }
+                author { __typename login }
               }
             }
           }
         }
       }`,
       { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, num: closedIssueNumber, cursor },
+      budget,
     );
     const conn = data.repository?.issue?.blocking;
     if (!conn || !Array.isArray(conn.nodes) || typeof conn.pageInfo?.hasNextPage !== "boolean") {
@@ -445,96 +466,13 @@ export const fetchBlockingDependents = async (
       ) {
         continue;
       }
-      const isOpen = node.state?.toUpperCase() === "OPEN";
-      if (!isOpen) {
-        byNumber.set(node.number, {
-          issueNumber: node.number,
-          nodeId: typeof node.id === "string" ? node.id : null,
-          isOpen: false,
-          isTask: false,
-          authorTrusted: false,
-          hasNeedsOwnerLabel: false,
-          openBlockedBy: [],
-          closedBlockedBy: [closedIssueNumber],
-          fromNativeBlocking: true,
-        });
-        continue;
+      if (
+        node.state?.toUpperCase() === "OPEN" &&
+        node.issueType?.name === "Task" &&
+        isTrustedTaskAuthor(normalizeGraphqlActorLogin(node.author))
+      ) {
+        numbers.add(node.number);
       }
-      const labelNodes = node.labels?.nodes;
-      const labelsTruncated =
-        !Array.isArray(labelNodes) ||
-        node.labels?.pageInfo?.hasNextPage !== false ||
-        labelNodes.some((l) => !l || typeof l.name !== "string");
-      const hasNeedsOwnerLabel =
-        labelsTruncated ||
-        labelNodes.some(
-          (l) => l?.name?.toLowerCase() === BRIDGE_CONFIG.needsOwnerLabel.toLowerCase(),
-        );
-
-      let openNativeBlockedBy: number[] | null = null;
-      const closedBlockedSet = new Set<number>([closedIssueNumber]);
-      const bbConn = node.blockedBy;
-      const bbReadable =
-        bbConn &&
-        Array.isArray(bbConn.nodes) &&
-        bbConn.pageInfo?.hasNextPage === false &&
-        bbConn.nodes.every(
-          (b) => b && typeof b.number === "number" && Number.isInteger(b.number) && b.number > 0,
-        );
-      if (bbReadable) {
-        for (const b of bbConn.nodes!) {
-          if (b!.state?.toUpperCase() === "CLOSED") {
-            closedBlockedSet.add(b!.number!);
-          }
-        }
-        openNativeBlockedBy = bbConn
-          .nodes!.filter(
-            (b) => !closedBlockedSet.has(b!.number!) && b!.state?.toUpperCase() !== "CLOSED",
-          )
-          .map((b) => b!.number!);
-      } else {
-        try {
-          openNativeBlockedBy = (await fetchOpenBlockedBy(token, node.number)).filter(
-            (n) => !closedBlockedSet.has(n),
-          );
-        } catch {
-          // Fail closed: record sentinel so even SQL-tracked dependents are never unblocked/launched
-          // when their live native blocker list could not be fully verified.
-          byNumber.set(node.number, {
-            issueNumber: node.number,
-            nodeId: typeof node.id === "string" ? node.id : null,
-            isOpen: true,
-            isTask: node.issueType?.name === "Task",
-            authorTrusted: isTrustedTaskAuthor(normalizeGraphqlActorLogin(node.author)),
-            hasNeedsOwnerLabel: true,
-            openBlockedBy: [closedIssueNumber],
-            closedBlockedBy: [],
-            fromNativeBlocking: true,
-            failClosed: true,
-          });
-          continue;
-        }
-      }
-
-      const bodyBlockers = parseBlockedByFromBody(node.body).filter(
-        (n) => n !== node.number && !closedBlockedSet.has(n),
-      );
-      const openBlockedBy = [...new Set([...openNativeBlockedBy, ...bodyBlockers])].sort(
-        (a, b) => a - b,
-      );
-      const closedBlockedBy = [...closedBlockedSet].sort((a, b) => a - b);
-
-      byNumber.set(node.number, {
-        issueNumber: node.number,
-        nodeId: typeof node.id === "string" ? node.id : null,
-        isOpen: true,
-        isTask: node.issueType?.name === "Task",
-        authorTrusted: isTrustedTaskAuthor(normalizeGraphqlActorLogin(node.author)),
-        hasNeedsOwnerLabel,
-        openBlockedBy,
-        closedBlockedBy,
-        fromNativeBlocking: true,
-      });
     }
     if (!conn.pageInfo.hasNextPage) break;
     if (!conn.pageInfo.endCursor || page + 1 >= MAX_GRAPHQL_PAGES) {
@@ -542,7 +480,7 @@ export const fetchBlockingDependents = async (
     }
     cursor = conn.pageInfo.endCursor;
   }
-  return [...byNumber.values()].sort((a, b) => a.issueNumber - b.issueNumber);
+  return [...numbers].sort((a, b) => a - b);
 };
 
 export interface QueuedAgentPr {
@@ -637,148 +575,718 @@ export const fetchQueuedAgentPr = async (
   return parseQueuedAgentPrResponse(data);
 };
 
-export const resolveLiveDependentsForClosedIssue = async (
-  token: string,
-  closedIssueNumber: number,
-  sqlDependentNumbers: readonly number[],
-): Promise<{ dependents: LiveBlockedDependent[]; incomplete: boolean }> => {
-  const dependents = await fetchBlockingDependents(token, closedIssueNumber);
-  let incomplete = dependents.some((d) => d.failClosed === true);
-  const seen = new Set(dependents.map((d) => d.issueNumber));
-  for (const depNum of sqlDependentNumbers) {
-    if (seen.has(depNum) || depNum === closedIssueNumber) continue;
-    seen.add(depNum);
-    try {
-      const [liveIssue, nativeOpen] = await Promise.all([
-        ghRest<{
-          node_id?: string | null;
-          state?: string;
-          pull_request?: unknown;
-          type?: { name?: string | null } | null;
-          user?: { login?: string | null } | null;
-          labels?: Array<{ name?: string | null } | string | null>;
-        }>(token, "GET", `/repos/${BRIDGE_CONFIG.repoFull}/issues/${depNum}`),
-        fetchOpenBlockedBy(token, depNum),
-      ]);
-      const isOpen = !liveIssue.pull_request && liveIssue.state?.toLowerCase() === "open";
-      const labels = Array.isArray(liveIssue.labels) ? liveIssue.labels : null;
-      const hasNeedsOwnerLabel =
-        !labels ||
-        labels.some((l) => {
-          const name = typeof l === "string" ? l : l?.name;
-          return (
-            typeof name !== "string" ||
-            name.toLowerCase() === BRIDGE_CONFIG.needsOwnerLabel.toLowerCase()
-          );
-        });
-      dependents.push({
-        issueNumber: depNum,
-        nodeId: typeof liveIssue.node_id === "string" ? liveIssue.node_id : null,
-        isOpen,
-        isTask: liveIssue.type?.name === "Task",
-        authorTrusted: isTrustedTaskAuthor(liveIssue.user?.login ?? null),
-        hasNeedsOwnerLabel,
-        openBlockedBy: nativeOpen.filter((n) => n !== closedIssueNumber),
-        closedBlockedBy: [closedIssueNumber],
-        fromNativeBlocking: false,
-      });
-    } catch (err) {
-      if (isMissingIssueError(err)) {
-        dependents.push({
-          issueNumber: depNum,
-          nodeId: null,
-          isOpen: false,
-          isTask: false,
-          authorTrusted: false,
-          hasNeedsOwnerLabel: false,
-          openBlockedBy: [],
-          closedBlockedBy: [closedIssueNumber],
-          fromNativeBlocking: false,
-        });
-        continue;
-      }
-      console.error(`verify SQL-only dependent #${depNum} failed; failing closed:`, err);
-      incomplete = true;
-      dependents.push({
-        issueNumber: depNum,
-        nodeId: null,
-        isOpen: true,
-        isTask: false,
-        authorTrusted: false,
-        hasNeedsOwnerLabel: true,
-        openBlockedBy: [closedIssueNumber],
-        closedBlockedBy: [],
-        fromNativeBlocking: false,
-        failClosed: true,
-      });
-    }
+interface GqlCheckRunNode {
+  databaseId?: number | null;
+  name?: string | null;
+  status?: string | null;
+  conclusion?: string | null;
+  completedAt?: string | null;
+  startedAt?: string | null;
+  checkSuite?: { app?: { slug?: string | null } | null } | null;
+}
+
+interface GqlPrNode {
+  number?: number;
+  isDraft?: boolean | null;
+  headRefName?: string | null;
+  headRefOid?: string | null;
+  baseRefName?: string | null;
+  mergeable?: string | null;
+  updatedAt?: string | null;
+  changedFiles?: number | null;
+  isCrossRepository?: boolean | null;
+  headRepository?: { nameWithOwner?: string | null } | null;
+  author?: { __typename?: string | null; login?: string | null } | null;
+  autoMergeRequest?: { enabledAt?: string | null } | null;
+  mergeQueueEntry?: { position?: number | null; state?: string | null } | null;
+  reviews?: {
+    pageInfo?: { hasPreviousPage?: boolean };
+    nodes?: Array<{
+      author?: { __typename?: string | null; login?: string | null } | null;
+      state?: string | null;
+      commit?: { oid?: string | null } | null;
+      submittedAt?: string | null;
+    } | null>;
+  } | null;
+  comments?: {
+    nodes?: Array<{
+      author?: { __typename?: string | null; login?: string | null } | null;
+      body?: string | null;
+      createdAt?: string | null;
+    } | null>;
+  } | null;
+  commits?: {
+    nodes?: Array<{
+      commit?: {
+        statusCheckRollup?: {
+          contexts?: {
+            pageInfo?: { hasNextPage?: boolean };
+            nodes?: Array<GqlCheckRunNode | null>;
+          } | null;
+        } | null;
+      } | null;
+    } | null>;
+  } | null;
+}
+
+interface GqlIssueNode {
+  id?: string | null;
+  number?: number;
+  state?: string | null;
+  stateReason?: string | null;
+  body?: string | null;
+  author?: { __typename?: string | null; login?: string | null } | null;
+  issueType?: { name?: string | null } | null;
+  labels?: {
+    pageInfo?: { hasNextPage?: boolean };
+    nodes?: Array<{ name?: string | null } | null>;
+  } | null;
+  blockedBy?: {
+    pageInfo?: { hasNextPage?: boolean };
+    nodes?: Array<{ number?: number; state?: string | null } | null>;
+  } | null;
+  projectItems?: {
+    nodes?: Array<{
+      id?: string | null;
+      project?: { id?: string | null } | null;
+      fieldValueByName?: { name?: string | null; optionId?: string | null } | null;
+    } | null>;
+  } | null;
+  comments?: {
+    totalCount?: number;
+    nodes?: Array<{
+      author?: { __typename?: string | null; login?: string | null } | null;
+      body?: string | null;
+      createdAt?: string | null;
+    } | null>;
+  } | null;
+}
+
+const mapGqlComments = (
+  nodes?: Array<{
+    author?: { __typename?: string | null; login?: string | null } | null;
+    body?: string | null;
+    createdAt?: string | null;
+  } | null>,
+): LiveComment[] => {
+  const out: LiveComment[] = [];
+  for (const n of nodes ?? []) {
+    if (!n || typeof n.body !== "string") continue;
+    out.push({
+      authorLogin: normalizeGraphqlActorLogin(n.author),
+      authorType: n.author?.__typename ?? null,
+      body: n.body,
+      createdAtMs: parseIsoMs(n.createdAt),
+    });
   }
-  for (const dep of dependents) {
-    if (
-      !dep.isOpen ||
-      dep.failClosed ||
-      !dep.isTask ||
-      !dep.authorTrusted ||
-      dep.hasNeedsOwnerLabel ||
-      dep.openBlockedBy.length > 0
-    ) {
-      continue;
-    }
-    try {
-      const queued = await fetchQueuedAgentPr(token, dep.issueNumber);
-      if (queued) {
-        dep.queuedPr = { prNumber: queued.prNumber, headSha: queued.headSha };
-      }
-    } catch (err) {
-      console.error(
-        `fetchQueuedAgentPr(#${dep.issueNumber}) failed during unblock; skipping:`,
-        err,
-      );
-    }
-  }
-  return { dependents, incomplete };
+  return out;
 };
 
-export const notifyUnblockRetryDelayed = async (
+const mapGqlPrNode = (node: GqlPrNode): LivePrSnapshot | null => {
+  if (
+    typeof node.number !== "number" ||
+    !node.headRefName ||
+    !node.headRefOid ||
+    !node.baseRefName
+  ) {
+    return null;
+  }
+  const mergeable: LivePrSnapshot["mergeable"] =
+    node.mergeable === "MERGEABLE" || node.mergeable === "CONFLICTING" ? node.mergeable : "UNKNOWN";
+  const reviews: LiveReview[] = [];
+  for (const r of node.reviews?.nodes ?? []) {
+    if (!r || !r.state) continue;
+    reviews.push({
+      authorLogin: normalizeGraphqlActorLogin(r.author),
+      state: r.state,
+      commitOid: r.commit?.oid?.toLowerCase() ?? null,
+      submittedAtMs: parseIsoMs(r.submittedAt),
+    });
+  }
+  const rollup = node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts;
+  const checkRuns: CheckRunSummary[] = [];
+  for (const cr of rollup?.nodes ?? []) {
+    if (!cr || typeof cr.name !== "string") continue;
+    checkRuns.push({
+      id: typeof cr.databaseId === "number" ? cr.databaseId : undefined,
+      name: cr.name,
+      status: cr.status?.toLowerCase() ?? null,
+      conclusion: cr.conclusion?.toLowerCase() ?? null,
+      completed_at: cr.completedAt ?? null,
+      started_at: cr.startedAt ?? null,
+      app: cr.checkSuite?.app?.slug ? { slug: cr.checkSuite.app.slug } : null,
+    });
+  }
+  return {
+    prNumber: node.number,
+    headRef: node.headRefName,
+    headSha: node.headRefOid.toLowerCase(),
+    baseRef: node.baseRefName,
+    isDraft: node.isDraft === true,
+    mergeable,
+    autoMergeEnabled: Boolean(node.autoMergeRequest),
+    inMergeQueue: Boolean(node.mergeQueueEntry),
+    updatedAtMs: node.updatedAt ? parseIsoMs(node.updatedAt) : null,
+    reviews,
+    reviewsTruncated: node.reviews?.pageInfo?.hasPreviousPage === true,
+    checkRuns,
+    checkRunsTruncated: rollup?.pageInfo?.hasNextPage === true,
+    comments: mapGqlComments(node.comments?.nodes),
+  };
+};
+
+const isVerifiedSameRepoAgentPr = (node: GqlPrNode, expectedIssueNumber: number): boolean => {
+  if (node.isCrossRepository !== false) return false;
+  if (node.headRepository?.nameWithOwner !== BRIDGE_CONFIG.repoFull) return false;
+  if (normalizeGraphqlActorLogin(node.author) !== BOT_LOGINS.worker) return false;
+  if (parseAgentIssueNumber(node.headRefName) !== expectedIssueNumber) return false;
+  const baseRef = node.baseRefName ?? "";
+  return baseRef === "main" || parseAgentIssueNumber(baseRef) !== null;
+};
+
+const extractProjectInfo = (
+  node: GqlIssueNode,
+): { projectItemId: string | null; projectStatus: ProjectStatus | null } => {
+  for (const item of node.projectItems?.nodes ?? []) {
+    if (item?.project?.id === BRIDGE_CONFIG.projectId && typeof item.id === "string") {
+      return {
+        projectItemId: item.id,
+        projectStatus: parseProjectStatusName(item.fieldValueByName?.name),
+      };
+    }
+  }
+  return { projectItemId: null, projectStatus: null };
+};
+
+const extractNeedsOwner = (node: GqlIssueNode): boolean => {
+  const labels = node.labels?.nodes;
+  if (!Array.isArray(labels) || node.labels?.pageInfo?.hasNextPage === true) {
+    return true;
+  }
+  return labels.some((l) => l?.name?.toLowerCase() === BRIDGE_CONFIG.needsOwnerLabel.toLowerCase());
+};
+
+/**
+ * Fetches complete live GitHub truth for a single Issue + its open `agent/issue-N` PR.
+ * Used by webhooks so every decision is computed directly from GitHub with zero DO/KV state.
+ */
+export const fetchLiveIssueSnapshot = async (
   token: string,
-  closedIssueNumber: number,
-  pendingDependents: readonly number[],
-): Promise<void> => {
-  const marker = `<!-- harness-v3:unblock-retry-delayed blocker=#${closedIssueNumber} -->`;
-  let comments: { items: RestIssueComment[]; truncated: boolean };
-  try {
-    comments = await fetchAllIssueComments(token, closedIssueNumber);
-  } catch (err) {
-    if (isMissingIssueError(err)) return;
-    throw err;
-  }
-  const alreadyPosted = comments.items.some(
-    (c) => typeof c.body === "string" && c.body.includes(marker),
+  issueNumber: number,
+  options?: {
+    budget?: SubrequestBudget;
+    inspectRestChecks?: boolean;
+    incomingComment?: LiveComment | null;
+    incomingReview?: LiveReview | null;
+  },
+): Promise<LiveIssueSnapshot | null> => {
+  const budget = options?.budget;
+  const data = await ghGraphql<{
+    repository?: {
+      issue?: GqlIssueNode | null;
+      pullRequests?: { nodes?: Array<GqlPrNode | null> } | null;
+    } | null;
+  }>(
+    token,
+    `query($owner: String!, $repo: String!, $num: Int!, $headRefName: String!) {
+      repository(owner: $owner, name: $repo) {
+        issue(number: $num) {
+          id
+          number
+          state
+          stateReason
+          body
+          author { __typename login }
+          issueType { name }
+          labels(first: 20) { pageInfo { hasNextPage } nodes { name } }
+          blockedBy(first: 50) { pageInfo { hasNextPage } nodes { number state } }
+          projectItems(first: 5) {
+            nodes {
+              id
+              project { id }
+              fieldValueByName(name: "Status") {
+                ... on ProjectV2ItemFieldSingleSelectValue { name optionId }
+              }
+            }
+          }
+          comments(last: 50) {
+            totalCount
+            nodes { author { __typename login } body createdAt }
+          }
+        }
+        pullRequests(first: 5, states: [OPEN], headRefName: $headRefName) {
+          nodes {
+            number
+            isDraft
+            headRefName
+            headRefOid
+            baseRefName
+            mergeable
+            updatedAt
+            changedFiles
+            isCrossRepository
+            headRepository { nameWithOwner }
+            author { __typename login }
+            autoMergeRequest { enabledAt }
+            mergeQueueEntry { position state }
+            reviews(last: 30) {
+              pageInfo { hasPreviousPage }
+              nodes { author { __typename login } state commit { oid } submittedAt }
+            }
+            comments(last: 20) {
+              nodes { author { __typename login } body createdAt }
+            }
+            commits(last: 1) {
+              nodes {
+                commit {
+                  statusCheckRollup {
+                    contexts(first: 50) {
+                      pageInfo { hasNextPage }
+                      nodes {
+                        ... on CheckRun {
+                          databaseId
+                          name
+                          status
+                          conclusion
+                          completedAt
+                          startedAt
+                          checkSuite { app { slug } }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }`,
+    {
+      owner: BRIDGE_CONFIG.owner,
+      repo: BRIDGE_CONFIG.repo,
+      num: issueNumber,
+      headRefName: `${BRIDGE_CONFIG.agentBranchPrefix}${issueNumber}`,
+    },
+    budget,
   );
-  if (alreadyPosted) return;
-  const depList =
-    pendingDependents.length > 0
-      ? ` (SQL-tracked: ${pendingDependents.map((n) => `#${n}`).join(", ")})`
-      : "";
-  try {
-    await ghRest(
-      token,
-      "POST",
-      `/repos/${BRIDGE_CONFIG.repoFull}/issues/${closedIssueNumber}/comments`,
-      {
-        body: `${marker}\nLive dependent verification for closed blocker #${closedIssueNumber} is still failing after ${FSM_THRESHOLDS.outboxMaxAttempts} attempts${depList}; dependents remain held fail-closed and DO alarm will keep retrying with capped 15m backoff until GitHub recovers.`,
-      },
-      false,
-    );
-  } catch (err) {
-    if (!isMissingIssueError(err)) throw err;
+
+  const issue = data.repository?.issue;
+  if (!issue || typeof issue.number !== "number") return null;
+
+  const bbConn = issue.blockedBy;
+  let openNative: number[];
+  const knownClosed = new Set<number>();
+  const bbReadable =
+    bbConn &&
+    Array.isArray(bbConn.nodes) &&
+    bbConn.pageInfo?.hasNextPage === false &&
+    bbConn.nodes.every((b) => b && typeof b.number === "number" && b.number > 0);
+  if (bbReadable) {
+    openNative = [];
+    for (const b of bbConn.nodes!) {
+      if (b!.state?.toUpperCase() === "CLOSED") knownClosed.add(b!.number!);
+      else openNative.push(b!.number!);
+    }
+  } else {
+    openNative = await fetchOpenBlockedBy(token, issueNumber, budget);
   }
+  const openSet = new Set<number>(openNative);
+  const bodyOnly = parseBlockedByFromBody(issue.body).filter(
+    (n) => n !== issueNumber && !openSet.has(n) && !knownClosed.has(n),
+  );
+  if (bodyOnly.length > 0 && issue.state?.toUpperCase() === "OPEN") {
+    const liveBodyOpen = await fetchOpenIssueNumbersBatch(token, bodyOnly, budget);
+    for (const n of liveBodyOpen) openSet.add(n);
+  }
+
+  let comments = mapGqlComments(issue.comments?.nodes);
+  if (
+    typeof issue.comments?.totalCount === "number" &&
+    issue.comments.totalCount > comments.length &&
+    issue.state?.toUpperCase() === "OPEN"
+  ) {
+    const allRest = await fetchAllIssueComments(token, issueNumber);
+    comments = allRest.items
+      .filter((c) => typeof c.body === "string")
+      .map((c) => ({
+        authorLogin: c.user?.login ?? null,
+        authorType: c.user?.type ?? null,
+        body: c.body!,
+        createdAtMs: parseIsoMs(c.created_at),
+      }));
+  }
+  if (
+    options?.incomingComment &&
+    !comments.some(
+      (c) =>
+        c.authorLogin === options.incomingComment!.authorLogin &&
+        c.body === options.incomingComment!.body,
+    )
+  ) {
+    comments.push(options.incomingComment);
+  }
+
+  const prNode = (data.repository?.pullRequests?.nodes ?? []).find(
+    (n): n is GqlPrNode => Boolean(n) && isVerifiedSameRepoAgentPr(n!, issueNumber),
+  );
+  let openPr = prNode ? mapGqlPrNode(prNode) : null;
+  if (openPr) {
+    if (options?.inspectRestChecks || openPr.checkRunsTruncated) {
+      const restRuns = await fetchCommitCheckRuns(token, openPr.headSha);
+      openPr = {
+        ...openPr,
+        checkRuns: restRuns.runs,
+        checkRunsTruncated: restRuns.truncated,
+        hasCodeQlAnnotations: hasCodeQlCheckAnnotations(restRuns.runs),
+      };
+    }
+    if (openPr.reviewsTruncated) {
+      const restRevs = await fetchPullReviews(token, openPr.prNumber);
+      openPr = {
+        ...openPr,
+        reviews: restRevs.reviews
+          .filter((r) => typeof r.state === "string")
+          .map((r) => ({
+            id: r.id,
+            authorLogin: r.user?.login ?? null,
+            state: r.state!,
+            commitOid: r.commit_id?.toLowerCase() ?? null,
+            submittedAtMs: parseIsoMs(r.submitted_at),
+          })),
+        reviewsTruncated: restRevs.truncated,
+      };
+    }
+    if (
+      options?.incomingReview &&
+      !openPr.reviews.some(
+        (r) =>
+          r.authorLogin === options.incomingReview!.authorLogin &&
+          r.state.toUpperCase() === options.incomingReview!.state.toUpperCase() &&
+          r.commitOid === options.incomingReview!.commitOid &&
+          Math.abs(r.submittedAtMs - options.incomingReview!.submittedAtMs) < 5_000,
+      )
+    ) {
+      openPr = { ...openPr, reviews: [...openPr.reviews, options.incomingReview] };
+    }
+  }
+
+  const { projectItemId, projectStatus } = extractProjectInfo(issue);
+  return {
+    issueNumber: issue.number,
+    nodeId: typeof issue.id === "string" ? issue.id : null,
+    state: issue.state?.toUpperCase() === "CLOSED" ? "CLOSED" : "OPEN",
+    stateReason: issue.stateReason ? issue.stateReason.toLowerCase() : null,
+    isTask: issue.issueType?.name === "Task",
+    authorTrusted: isTrustedTaskAuthor(normalizeGraphqlActorLogin(issue.author)),
+    hasNeedsOwnerLabel: extractNeedsOwner(issue),
+    openBlockedBy: [...openSet].sort((a, b) => a - b),
+    projectItemId,
+    projectStatus,
+    comments,
+    openPr,
+  };
+};
+
+export interface BoardDependabotPr {
+  prNumber: number;
+  headRef: string;
+  headSha: string;
+  baseRef: string;
+  isDraft: boolean;
+  changedFiles: number | undefined;
+  autoMergeEnabled: boolean;
+  comments: LiveComment[];
+  checkRuns: CheckRunSummary[];
+  checkRunsTruncated: boolean;
+}
+
+export interface BoardSnapshot {
+  openIssues: LiveIssueSnapshot[];
+  orphanAgentPrs: Array<{ issueNumber: number; pr: LivePrSnapshot }>;
+  closedNeedsDone: Array<{
+    issueNumber: number;
+    nodeId: string;
+    projectItemId: string;
+  }>;
+  dependabotPrs: BoardDependabotPr[];
+}
+
+/**
+ * Fetches live repository state for cron reconciliation in ~5 GraphQL subrequests total.
+ * Strictly respects `SubrequestBudget` so cron stays under Cloudflare's 40-subrequest budget.
+ */
+export const fetchBoardSnapshot = async (
+  token: string,
+  budget: SubrequestBudget,
+): Promise<BoardSnapshot> => {
+  const rawIssues: GqlIssueNode[] = [];
+  let issueCursor: string | null = null;
+  for (let p = 0; p < CRON_LIMITS.maxOpenIssuePages; p++) {
+    if (budget.used + 1 > budget.limit) break;
+    const data: {
+      repository?: {
+        issues?: {
+          pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+          nodes?: Array<GqlIssueNode | null>;
+        } | null;
+      } | null;
+    } = await ghGraphql(
+      token,
+      `query($owner: String!, $repo: String!, $cursor: String) {
+        repository(owner: $owner, name: $repo) {
+          issues(states: [OPEN], first: 100, after: $cursor, orderBy: { field: UPDATED_AT, direction: DESC }) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              id
+              number
+              state
+              body
+              author { __typename login }
+              issueType { name }
+              labels(first: 20) { pageInfo { hasNextPage } nodes { name } }
+              blockedBy(first: 30) { pageInfo { hasNextPage } nodes { number state } }
+              projectItems(first: 5) {
+                nodes {
+                  id
+                  project { id }
+                  fieldValueByName(name: "Status") {
+                    ... on ProjectV2ItemFieldSingleSelectValue { name optionId }
+                  }
+                }
+              }
+              comments(last: 15) {
+                totalCount
+                nodes { author { __typename login } body createdAt }
+              }
+            }
+          }
+        }
+      }`,
+      { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, cursor: issueCursor },
+      budget,
+    );
+    const conn = data.repository?.issues;
+    for (const n of conn?.nodes ?? []) {
+      if (n && typeof n.number === "number") rawIssues.push(n);
+    }
+    if (!conn?.pageInfo?.hasNextPage || !conn.pageInfo.endCursor) break;
+    issueCursor = conn.pageInfo.endCursor;
+  }
+
+  const rawPrs: GqlPrNode[] = [];
+  let prCursor: string | null = null;
+  for (let p = 0; p < CRON_LIMITS.maxOpenPrPages; p++) {
+    if (budget.used + 1 > budget.limit) break;
+    const data: {
+      repository?: {
+        pullRequests?: {
+          pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+          nodes?: Array<GqlPrNode | null>;
+        } | null;
+      } | null;
+    } = await ghGraphql(
+      token,
+      `query($owner: String!, $repo: String!, $cursor: String) {
+        repository(owner: $owner, name: $repo) {
+          pullRequests(states: [OPEN], first: 50, after: $cursor, orderBy: { field: UPDATED_AT, direction: DESC }) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              number
+              isDraft
+              headRefName
+              headRefOid
+              baseRefName
+              mergeable
+              updatedAt
+              changedFiles
+              isCrossRepository
+              headRepository { nameWithOwner }
+              author { __typename login }
+              autoMergeRequest { enabledAt }
+              mergeQueueEntry { position state }
+              reviews(last: 20) {
+                pageInfo { hasPreviousPage }
+                nodes { author { __typename login } state commit { oid } submittedAt }
+              }
+              comments(last: 10) {
+                nodes { author { __typename login } body createdAt }
+              }
+              commits(last: 1) {
+                nodes {
+                  commit {
+                    statusCheckRollup {
+                      contexts(first: 35) {
+                        pageInfo { hasNextPage }
+                        nodes {
+                          ... on CheckRun {
+                            databaseId
+                            name
+                            status
+                            conclusion
+                            completedAt
+                            startedAt
+                            checkSuite { app { slug } }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }`,
+      { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, cursor: prCursor },
+      budget,
+    );
+    const conn = data.repository?.pullRequests;
+    for (const n of conn?.nodes ?? []) {
+      if (n && typeof n.number === "number") rawPrs.push(n);
+    }
+    if (!conn?.pageInfo?.hasNextPage || !conn.pageInfo.endCursor) break;
+    prCursor = conn.pageInfo.endCursor;
+  }
+
+  const closedNeedsDone: BoardSnapshot["closedNeedsDone"] = [];
+  if (budget.used + 1 <= budget.limit) {
+    const closedData = await ghGraphql<{
+      repository?: { issues?: { nodes?: Array<GqlIssueNode | null> } | null } | null;
+    }>(
+      token,
+      `query($owner: String!, $repo: String!) {
+        repository(owner: $owner, name: $repo) {
+          issues(states: [CLOSED], first: 30, orderBy: { field: UPDATED_AT, direction: DESC }) {
+            nodes {
+              id
+              number
+              projectItems(first: 5) {
+                nodes {
+                  id
+                  project { id }
+                  fieldValueByName(name: "Status") {
+                    ... on ProjectV2ItemFieldSingleSelectValue { name }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }`,
+      { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo },
+      budget,
+    );
+    for (const n of closedData.repository?.issues?.nodes ?? []) {
+      if (!n || typeof n.number !== "number" || typeof n.id !== "string") continue;
+      const { projectItemId, projectStatus } = extractProjectInfo(n);
+      if (projectItemId && projectStatus !== "Done") {
+        closedNeedsDone.push({ issueNumber: n.number, nodeId: n.id, projectItemId });
+      }
+    }
+  }
+
+  const openIssueNums = new Set<number>(
+    rawIssues.map((i) => i.number).filter((n): n is number => typeof n === "number"),
+  );
+  const agentPrByIssue = new Map<number, LivePrSnapshot>();
+  const dependabotPrs: BoardDependabotPr[] = [];
+  for (const prNode of rawPrs) {
+    const login = normalizeGraphqlActorLogin(prNode.author);
+    if (
+      prNode.isCrossRepository === false &&
+      prNode.headRepository?.nameWithOwner === BRIDGE_CONFIG.repoFull &&
+      login === BOT_LOGINS.dependabot &&
+      prNode.headRefName?.startsWith(BRIDGE_CONFIG.dependabotBranchPrefix) &&
+      prNode.baseRefName === "main" &&
+      prNode.isDraft === false &&
+      typeof prNode.number === "number" &&
+      typeof prNode.headRefOid === "string"
+    ) {
+      const mapped = mapGqlPrNode(prNode);
+      if (mapped) {
+        dependabotPrs.push({
+          prNumber: mapped.prNumber,
+          headRef: mapped.headRef,
+          headSha: mapped.headSha,
+          baseRef: mapped.baseRef,
+          isDraft: mapped.isDraft,
+          changedFiles: typeof prNode.changedFiles === "number" ? prNode.changedFiles : undefined,
+          autoMergeEnabled: mapped.autoMergeEnabled,
+          comments: [...mapped.comments],
+          checkRuns: [...mapped.checkRuns],
+          checkRunsTruncated: mapped.checkRunsTruncated === true,
+        });
+      }
+      continue;
+    }
+    const issueNum = parseAgentIssueNumber(prNode.headRefName);
+    if (issueNum && isVerifiedSameRepoAgentPr(prNode, issueNum)) {
+      const mapped = mapGqlPrNode(prNode);
+      if (mapped && !agentPrByIssue.has(issueNum)) {
+        agentPrByIssue.set(issueNum, mapped);
+      }
+    }
+  }
+
+  const openIssues: LiveIssueSnapshot[] = [];
+  for (const node of rawIssues) {
+    if (typeof node.number !== "number") continue;
+    const bbNodes = node.blockedBy?.nodes;
+    const bbTruncated = !Array.isArray(bbNodes) || node.blockedBy?.pageInfo?.hasNextPage === true;
+    const openBlockers = new Set<number>();
+    if (bbTruncated) {
+      // Fail closed in cron batch if blockedBy > 30: keep sentinel so it's never wrongly launched.
+      openBlockers.add(node.number);
+    } else {
+      for (const b of bbNodes) {
+        if (b && typeof b.number === "number" && b.state?.toUpperCase() !== "CLOSED") {
+          openBlockers.add(b.number);
+        }
+      }
+    }
+    for (const bodyRef of parseBlockedByFromBody(node.body)) {
+      if (bodyRef !== node.number && openIssueNums.has(bodyRef)) {
+        openBlockers.add(bodyRef);
+      }
+    }
+    const { projectItemId, projectStatus } = extractProjectInfo(node);
+    const mappedComments = mapGqlComments(node.comments?.nodes);
+    const commentsTruncated =
+      typeof node.comments?.totalCount === "number" &&
+      node.comments.totalCount > mappedComments.length;
+    openIssues.push({
+      issueNumber: node.number,
+      nodeId: typeof node.id === "string" ? node.id : null,
+      state: "OPEN",
+      stateReason: null,
+      isTask: node.issueType?.name === "Task",
+      authorTrusted: isTrustedTaskAuthor(normalizeGraphqlActorLogin(node.author)),
+      hasNeedsOwnerLabel: extractNeedsOwner(node),
+      openBlockedBy: [...openBlockers].sort((a, b) => a - b),
+      projectItemId,
+      projectStatus,
+      comments: mappedComments,
+      commentsTruncated,
+      openPr: agentPrByIssue.get(node.number) ?? null,
+    });
+  }
+
+  const orphanAgentPrs: BoardSnapshot["orphanAgentPrs"] = [];
+  for (const [issueNum, pr] of agentPrByIssue.entries()) {
+    if (!openIssueNums.has(issueNum) && !pr.isDraft) {
+      orphanAgentPrs.push({ issueNumber: issueNum, pr });
+    }
+  }
+
+  return { openIssues, orphanAgentPrs, closedNeedsDone, dependabotPrs };
 };
 
 export const fetchAllIssueComments = async (
   token: string,
   issueNumber: number,
   maxPages = MAX_REST_PAGES,
+  budget?: SubrequestBudget,
 ): Promise<{ items: RestIssueComment[]; truncated: boolean }> => {
   const items: RestIssueComment[] = [];
   for (let page = 1; page <= maxPages; page++) {
@@ -786,6 +1294,9 @@ export const fetchAllIssueComments = async (
       token,
       "GET",
       `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}/comments?per_page=100&page=${page}`,
+      undefined,
+      true,
+      budget,
     );
     if (!Array.isArray(batch) || batch.length === 0) {
       return { items, truncated: false };
@@ -802,6 +1313,7 @@ export const fetchCommitCheckRuns = async (
   token: string,
   headSha: string,
   maxPages = MAX_REST_PAGES,
+  budget?: SubrequestBudget,
 ): Promise<{ runs: CheckRunSummary[]; truncated: boolean }> => {
   const runs: CheckRunSummary[] = [];
   for (let page = 1; page <= maxPages; page++) {
@@ -809,6 +1321,9 @@ export const fetchCommitCheckRuns = async (
       token,
       "GET",
       `/repos/${BRIDGE_CONFIG.repoFull}/commits/${headSha}/check-runs?per_page=100&page=${page}`,
+      undefined,
+      true,
+      budget,
     );
     const batch = Array.isArray(resp.check_runs) ? resp.check_runs : [];
     runs.push(...batch);
@@ -824,6 +1339,7 @@ export const fetchPullReviews = async (
   token: string,
   prNumber: number,
   maxPages = MAX_REST_PAGES,
+  budget?: SubrequestBudget,
 ): Promise<{ reviews: PullReviewSummary[]; truncated: boolean }> => {
   const reviews: PullReviewSummary[] = [];
   for (let page = 1; page <= maxPages; page++) {
@@ -831,6 +1347,9 @@ export const fetchPullReviews = async (
       token,
       "GET",
       `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${prNumber}/reviews?per_page=100&page=${page}`,
+      undefined,
+      true,
+      budget,
     );
     if (!Array.isArray(batch) || batch.length === 0) {
       return { reviews, truncated: false };
@@ -1052,52 +1571,56 @@ export const dispatchWorkflow = async (
   );
 };
 
-const estimateEffectSubrequests = (effect: TransitionEffect): number => {
+const estimateEffectSubrequests = (effect: BridgeEffect): number => {
   switch (effect.kind) {
     case "set-project-status":
-      return effect.nodeId ? 2 : 3;
+      return effect.projectItemId ? 1 : effect.nodeId ? 2 : 3;
     case "dispatch-worker":
       return 2;
+    case "close-orphan-pr":
+      return 3;
     case "dispatch-pm":
     case "dispatch-review":
     case "add-label":
+    case "remove-label":
     case "post-comment":
       return 1;
-    case "schedule-retry-alarm":
-    case "unblock-dependents":
-    case "defer-review-recheck":
-      return 0;
   }
 };
 
 export interface ExecuteEffectsOptions {
-  startIndex?: number;
   budget?: SubrequestBudget;
-  onEffectDone?: (completedCount: number) => Promise<void> | void;
-  onQueuedPrDetected?: (issueNumber: number, queued: QueuedAgentPr) => Promise<void> | void;
+  skipMqCheck?: boolean;
 }
 
 export const executeEffects = async (
   token: string,
   env: Pick<Env, "DISPATCH_MODE">,
-  effects: readonly TransitionEffect[],
+  effects: readonly BridgeEffect[],
   options?: ExecuteEffectsOptions,
-): Promise<{ completedCount: number }> => {
+): Promise<{ completedCount: number; interceptedByMq: boolean }> => {
   const mode = resolveDispatchMode(env.DISPATCH_MODE);
-  const start = Math.max(0, options?.startIndex ?? 0);
-  let completed = start;
   const budget = options?.budget;
+  let completed = 0;
+  let interceptedByMq = false;
 
-  for (let i = start; i < effects.length; i++) {
-    const effect = effects[i]!;
+  for (const effect of effects) {
     const cost = estimateEffectSubrequests(effect);
     if (budget && cost > 0 && budget.used + cost > budget.limit) {
       throw new SubrequestBudgetError(budget.used + cost, budget.limit);
     }
     switch (effect.kind) {
       case "set-project-status": {
+        if (interceptedByMq && effect.status === "In progress") {
+          // A queued PR intercepted worker dispatch; sync Project Status to In review instead.
+          const nodeId = effect.nodeId ?? null;
+          if (effect.projectItemId || nodeId) {
+            await setProjectStatus(token, nodeId ?? "", "In review", budget, effect.projectItemId);
+          }
+          break;
+        }
         let nodeId = effect.nodeId ?? null;
-        if (!nodeId) {
+        if (!effect.projectItemId && !nodeId) {
           const issue = await ghRest<{ node_id?: string }>(
             token,
             "GET",
@@ -1108,29 +1631,26 @@ export const executeEffects = async (
           );
           nodeId = issue.node_id ?? null;
         }
-        if (nodeId) {
-          await setProjectStatus(token, nodeId, effect.status, budget);
+        if (effect.projectItemId || nodeId) {
+          await setProjectStatus(token, nodeId ?? "", effect.status, budget, effect.projectItemId);
         }
         break;
       }
       case "dispatch-worker": {
         let queued: QueuedAgentPr | null = null;
-        try {
-          queued = await fetchQueuedAgentPr(token, effect.issueNumber, budget);
-        } catch (err) {
-          if (err instanceof SubrequestBudgetError) throw err;
-          console.error(
-            `fetchQueuedAgentPr(#${effect.issueNumber}) failed before worker dispatch; proceeding:`,
-            err,
-          );
-        }
-        if (queued) {
-          if (!options?.onQueuedPrDetected) {
-            throw new Error(
-              `dispatch-worker for #${effect.issueNumber} intercepted by queued PR #${queued.prNumber} without onQueuedPrDetected handler`,
+        if (!options?.skipMqCheck) {
+          try {
+            queued = await fetchQueuedAgentPr(token, effect.issueNumber, budget);
+          } catch (err) {
+            if (err instanceof SubrequestBudgetError) throw err;
+            console.error(
+              `fetchQueuedAgentPr(#${effect.issueNumber}) failed before worker dispatch; proceeding:`,
+              err,
             );
           }
-          await options.onQueuedPrDetected(effect.issueNumber, queued);
+        }
+        if (queued) {
+          interceptedByMq = true;
           break;
         }
         await dispatchWorkflow(
@@ -1169,7 +1689,8 @@ export const executeEffects = async (
             target: "review-recheck",
             pr: effect.prNumber,
             head_sha: effect.headSha,
-            mode: effect.mode === "auto-merge-recheck" ? "auto-merge" : "review",
+            mode: effect.mode,
+            ...(effect.reason ? { reason: effect.reason } : {}),
             idempotency_key: effect.idempotencyKey,
           },
           budget,
@@ -1185,6 +1706,20 @@ export const executeEffects = async (
           budget,
         );
         break;
+      case "remove-label":
+        try {
+          await ghRest<unknown>(
+            token,
+            "DELETE",
+            `/repos/${BRIDGE_CONFIG.repoFull}/issues/${effect.issueNumber}/labels/${encodeURIComponent(effect.label)}`,
+            undefined,
+            true,
+            budget,
+          );
+        } catch (err) {
+          if (!isMissingIssueError(err)) throw err;
+        }
+        break;
       case "post-comment":
         await ghRest<unknown>(
           token,
@@ -1195,14 +1730,36 @@ export const executeEffects = async (
           budget,
         );
         break;
-      // DO-internal effects handled atomically inside BridgeSqlStore transactions (see issue-do.ts).
-      case "schedule-retry-alarm":
-      case "unblock-dependents":
-      case "defer-review-recheck":
+      case "close-orphan-pr": {
+        const marker = `${BRIDGE_CONFIG.orphanPrClosedPrefix}issue=#${effect.issueNumber} -->`;
+        const comments = await fetchAllIssueComments(token, effect.prNumber, 2, budget);
+        const alreadyPosted = comments.items.some(
+          (c) => typeof c.body === "string" && c.body.includes(marker),
+        );
+        if (!alreadyPosted) {
+          await ghRest(
+            token,
+            "POST",
+            `/repos/${BRIDGE_CONFIG.repoFull}/issues/${effect.prNumber}/comments`,
+            {
+              body: `${marker}\nClosing orphan PR #${effect.prNumber} (\`${effect.headRef}\`): linked issue #${effect.issueNumber} is already closed.`,
+            },
+            false,
+            budget,
+          );
+        }
+        await ghRest(
+          token,
+          "PATCH",
+          `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${effect.prNumber}`,
+          { state: "closed" },
+          true,
+          budget,
+        );
         break;
+      }
     }
-    completed = i + 1;
-    await options?.onEffectDone?.(completed);
+    completed++;
   }
-  return { completedCount: completed };
+  return { completedCount: completed, interceptedByMq };
 };

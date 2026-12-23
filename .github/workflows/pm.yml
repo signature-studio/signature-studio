@@ -132,7 +132,7 @@ jobs:
           retention-days: 1
           if-no-files-found: ignore
   pm-report:
-    name: Report PM Outcome to BridgeStateDO
+    name: Report PM Outcome to Bridge
     needs:
       - pm-plan
       - pm-apply

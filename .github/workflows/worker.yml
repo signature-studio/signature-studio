@@ -1,5 +1,5 @@
 # Harness V3 Autonomous Worker Workflow (docs/HARNESS_V3.md, ADR-008)
-# Reusable workflow_call-only worker invoked by dispatch.yml (single issue, BridgeStateDO owns selection/routing/attempt counting).
+# Reusable workflow_call-only worker invoked by dispatch.yml (single issue, stateless oc-bridge owns routing/attempt counting from live GitHub truth).
 # Security: isolated worker VM has zero GH_APP_* / R2_ARTIFACT_* credentials, scrubs OIDC/runtime env,
 # hardens .git, and executes AGENTS.md / write-config / run-worker / judge / export / redact strictly from immutable $MAIN_SHA.
 name: worker

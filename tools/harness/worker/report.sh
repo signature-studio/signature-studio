@@ -50,7 +50,7 @@ fi
 # Trusted live Merge Queue check (never inferred from worker-writable meta.json):
 # when open-pr did not push a fresh commit and the same-repo PR on agent/issue-<N> is
 # currently enrolled in GitHub Merge Queue, pass verified live metadata so
-# report-worker-attempt.sh returns BridgeStateDO cleanly to InReview instead of spinning.
+# report-worker-attempt.sh returns oc-bridge cleanly to In review instead of spinning.
 pr_pushed_ok="false"
 if [ -f "$dl_dir/pr/open-pr.json" ] && [ ! -L "$dl_dir/pr/open-pr.json" ]; then
   if jq -e --argjson n "$ISSUE" '.issue == $n and .ok == true' "$dl_dir/pr/open-pr.json" >/dev/null 2>&1; then

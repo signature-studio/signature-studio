@@ -62,7 +62,7 @@ for attempt in 1 2 3 4 5; do
 done
 
 # Mirror non-APPROVE verdict onto the linked Issue (read from review-in/linked.txt) with idempotent ?since= dedupe
-# so BridgeStateDO / PM workflows receive the changes-requested signal without relying on workflow failure (GHS-15).
+# so oc-bridge / PM workflows receive the changes-requested signal without relying on workflow failure (GHS-15).
 if [ "$verdict" != "APPROVE" ] && [ -f "$review_in/linked.txt" ]; then
   linked=$(tr -d '[:space:]' < "$review_in/linked.txt" || true)
   if [[ "$linked" =~ ^[1-9][0-9]*$ ]]; then
@@ -101,5 +101,5 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
 fi
 
 echo "submit-review: submitted native PR review ($event) on PR #$PR_NUMBER (${HEAD_SHA:0:12})"
-# GHS-15: exit 0 on BOTH APPROVE and REQUEST_CHANGES; native PR review event drives BridgeStateDO & auto-merge.
+# GHS-15: exit 0 on BOTH APPROVE and REQUEST_CHANGES; native PR review event drives oc-bridge & auto-merge.
 exit 0

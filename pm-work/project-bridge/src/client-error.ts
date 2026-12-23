@@ -24,7 +24,6 @@ import {
   type ClientErrorCapabilities,
   type ClientErrorEngineStop,
   type ClientErrorKind,
-  type ClientErrorKvState,
   type ClientErrorPayload,
   type ClientErrorVerdictKind,
   type Env,
@@ -45,14 +44,11 @@ const CAP_KEYS = [
   "offscreenCanvas",
 ] as const;
 
-const KV_TTL_SEC = 2_592_000;
 const WINDOW_MS = 10 * 60_000;
-const WINDOW_TTL_SEC = 900;
 const MAX_NEW_PER_WINDOW = 10;
 const OPEN_STATS_SYNC_MS = 30 * 60_000;
 const MERGED_SYNC_MS = 60 * 60_000;
 const NOT_PLANNED_SUPPRESS_MS = 14 * 24 * 60 * 60_000;
-const NEW_BUILD_REFILE_HITS = 3;
 const MAX_SEEN_VERSIONS = 10;
 const MAX_RAW_BYTES = 24_576;
 const BOT_SLUG = BOT_LOGINS.bridge.replace(/\[bot\]$/, "");
@@ -409,7 +405,6 @@ export const parseStatsFromIssueBody = (
   lastBuildVersion: string | null;
   seenBuildVersions: string[];
 } => {
-  // Scope regex matching strictly to the stats markers so untrusted message/stack text cannot spoof stats.
   const startIdx = body.indexOf(BRIDGE_CONFIG.clientErrorStatsStart);
   const endIdx = startIdx >= 0 ? body.indexOf(BRIDGE_CONFIG.clientErrorStatsEnd, startIdx) : -1;
   if (startIdx < 0 || endIdx <= startIdx) {
@@ -504,103 +499,6 @@ export const parseClientErrorVerdict = (
   return { verdict: null, targetIssue: null };
 };
 
-const kvKey = (fp: string): string => `${BRIDGE_CONFIG.clientErrorKvPrefix}${fp}`;
-
-type ClientErrorKvReadResult =
-  | { ok: true; state: ClientErrorKvState | null }
-  | { ok: false; error: string };
-
-const readKv = async (
-  env: Pick<Env, "BRIDGE_STATE_KV">,
-  fp: string,
-): Promise<ClientErrorKvReadResult> => {
-  if (!env.BRIDGE_STATE_KV) return { ok: false, error: "kv-binding-missing" };
-  let raw: string | null;
-  try {
-    raw = await env.BRIDGE_STATE_KV.get(kvKey(fp));
-  } catch (err) {
-    const error = err instanceof Error ? err.message : String(err);
-    console.warn(JSON.stringify({ kind: "client-error-kv-read-failed", fingerprint: fp, error }));
-    return { ok: false, error };
-  }
-  if (!raw) return { ok: true, state: null };
-  try {
-    const p = JSON.parse(raw) as Partial<ClientErrorKvState>;
-    if (
-      p.fingerprint !== fp ||
-      typeof p.issueNumber !== "number" ||
-      p.issueNumber <= 0 ||
-      (p.issueState !== "open" && p.issueState !== "closed")
-    ) {
-      return { ok: true, state: null };
-    }
-    return {
-      ok: true,
-      state: {
-        fingerprint: fp,
-        issueNumber: p.issueNumber,
-        issueState: p.issueState,
-        stateReason:
-          p.stateReason === "completed" || p.stateReason === "not_planned" ? p.stateReason : null,
-        count: typeof p.count === "number" && p.count > 0 ? p.count : 1,
-        firstSeen: typeof p.firstSeen === "string" ? p.firstSeen : new Date().toISOString(),
-        lastSeen: typeof p.lastSeen === "string" ? p.lastSeen : new Date().toISOString(),
-        lastGitHubSyncAt: typeof p.lastGitHubSyncAt === "string" ? p.lastGitHubSyncAt : null,
-        lastBuildVersion: typeof p.lastBuildVersion === "string" ? p.lastBuildVersion : null,
-        seenBuildVersions: Array.isArray(p.seenBuildVersions)
-          ? p.seenBuildVersions.filter((x): x is string => typeof x === "string")
-          : [],
-        verdict:
-          p.verdict === "not_planned" ||
-          p.verdict === "will_fix_at_other_issues" ||
-          p.verdict === "ready_for_fix"
-            ? p.verdict
-            : null,
-        targetIssue: typeof p.targetIssue === "number" && p.targetIssue > 0 ? p.targetIssue : null,
-        suppressedUntil: typeof p.suppressedUntil === "string" ? p.suppressedUntil : null,
-        newBuildVersion: typeof p.newBuildVersion === "string" ? p.newBuildVersion : null,
-        newBuildHits:
-          typeof p.newBuildHits === "number" && p.newBuildHits >= 0 ? p.newBuildHits : 0,
-        pmDispatched: typeof p.pmDispatched === "boolean" ? p.pmDispatched : true,
-      },
-    };
-  } catch {
-    return { ok: true, state: null };
-  }
-};
-
-const writeKv = async (
-  env: Pick<Env, "BRIDGE_STATE_KV">,
-  state: ClientErrorKvState,
-): Promise<boolean> => {
-  if (!env.BRIDGE_STATE_KV) return false;
-  try {
-    await env.BRIDGE_STATE_KV.put(kvKey(state.fingerprint), JSON.stringify(state), {
-      expirationTtl: KV_TTL_SEC,
-    });
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-const checkBurstCap = async (
-  env: Pick<Env, "BRIDGE_STATE_KV">,
-  nowMs: number,
-): Promise<"ok" | "burst-cap" | "kv-unavailable"> => {
-  if (!env.BRIDGE_STATE_KV) return "kv-unavailable";
-  const key = `${BRIDGE_CONFIG.clientErrorWindowPrefix}${Math.floor(nowMs / WINDOW_MS)}`;
-  try {
-    const cur = Number.parseInt((await env.BRIDGE_STATE_KV.get(key)) ?? "0", 10);
-    const safe = Number.isFinite(cur) && cur >= 0 ? cur : 0;
-    if (safe >= MAX_NEW_PER_WINDOW) return "burst-cap";
-    await env.BRIDGE_STATE_KV.put(key, String(safe + 1), { expirationTtl: WINDOW_TTL_SEC });
-    return "ok";
-  } catch {
-    return "kv-unavailable";
-  }
-};
-
 const buildIssueBody = (
   payload: ClientErrorPayload,
   fp: string,
@@ -659,17 +557,29 @@ const searchBridgeClientErrorIssues = async (token: string, fp: string): Promise
   );
 };
 
+/** Stateless 10-minute burst cap using GitHub Issues search (ZERO KV). */
+const checkStatelessBurstCap = async (token: string, nowMs: number): Promise<boolean> => {
+  const sinceIso = new Date(nowMs - WINDOW_MS).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const q = `repo:${BRIDGE_CONFIG.repoFull} is:issue author:app/${BOT_SLUG} created:>=${sinceIso}`;
+  const resp = await ghRest<{ total_count?: number }>(
+    token,
+    "GET",
+    `/search/issues?q=${encodeURIComponent(q)}&per_page=1`,
+  );
+  return (resp.total_count ?? 0) < MAX_NEW_PER_WINDOW;
+};
+
 const upsertMergedTargetOccurrenceNote = async (
   token: string,
   targetIssue: number,
   fromIssue: number,
   fingerprint: string,
   count: number,
+  nowMs: number,
   nowIso: string,
   latestBuild: string | null,
-): Promise<void> => {
+): Promise<"updated" | "throttled"> => {
   const marker = `${BRIDGE_CONFIG.clientErrorMergedPrefix}fingerprint=${fingerprint} from=#${fromIssue} -->`;
-  const noteBody = `${marker}\nBrowser error \`${fingerprint}\` (from #${fromIssue}) recurred: count=${count}, lastSeen=\`${nowIso}\`, latestBuild=\`${latestBuild ?? "unknown"}\`.`;
   const commentsResp = await fetchAllIssueComments(token, targetIssue);
   const existing = commentsResp.items.find(
     (c) =>
@@ -680,14 +590,25 @@ const upsertMergedTargetOccurrenceNote = async (
       typeof c.id === "number",
   );
   if (existing && typeof existing.id === "number") {
+    const lastMatch = /lastSeen=`([^`]+)`/.exec(existing.body ?? "");
+    const lastMs = lastMatch?.[1]
+      ? Date.parse(lastMatch[1])
+      : Date.parse(existing.created_at ?? "");
+    if (!Number.isNaN(lastMs) && nowMs - lastMs < MERGED_SYNC_MS) {
+      return "throttled";
+    }
+    const prevCountMatch = /count=(\d+)/.exec(existing.body ?? "");
+    const nextCount = prevCountMatch?.[1] ? Math.max(Number(prevCountMatch[1]) + 1, count) : count;
+    const noteBody = `${marker}\nBrowser error \`${fingerprint}\` (from #${fromIssue}) recurred: count=${nextCount}, lastSeen=\`${nowIso}\`, latestBuild=\`${latestBuild ?? "unknown"}\`.`;
     await ghRest(
       token,
       "PATCH",
       `/repos/${BRIDGE_CONFIG.repoFull}/issues/comments/${existing.id}`,
       { body: noteBody },
     );
-    return;
+    return "updated";
   }
+  const noteBody = `${marker}\nBrowser error \`${fingerprint}\` (from #${fromIssue}) recurred: count=${count}, lastSeen=\`${nowIso}\`, latestBuild=\`${latestBuild ?? "unknown"}\`.`;
   await ghRest(
     token,
     "POST",
@@ -695,136 +616,13 @@ const upsertMergedTargetOccurrenceNote = async (
     { body: noteBody },
     false,
   );
+  return "updated";
 };
 
-export type SyncClosedClientErrorResult =
-  | { ok: true; synced: boolean; skipped?: string }
-  | { ok: false; retryable: true; reason: string };
-
-export const syncClosedClientErrorToKv = async (
-  token: string,
-  env: Pick<Env, "BRIDGE_STATE_KV">,
-  fp: string,
-  issueNumber: number,
-  stateReasonRaw: string | null,
-  nowMs = Date.now(),
-  closedAtRaw?: string | null,
-): Promise<SyncClosedClientErrorResult> => {
-  const existingRes = await readKv(env, fp);
-  if (!existingRes.ok) {
-    return { ok: false, retryable: true, reason: `kv-read-failed:${existingRes.error}` };
-  }
-  const existing = existingRes.state;
-  if (existing && existing.issueNumber !== issueNumber) {
-    return { ok: true, synced: false, skipped: "issue-mismatch" };
-  }
-  let liveIssue: RestIssue | null = null;
-  try {
-    liveIssue = await ghRest<RestIssue>(
-      token,
-      "GET",
-      `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}`,
-    );
-  } catch (err) {
-    if (isMissingIssueError(err)) {
-      return { ok: true, synced: false, skipped: "issue-missing" };
-    }
-    if (isTransientGitHubError(err)) {
-      return {
-        ok: false,
-        retryable: true,
-        reason: err instanceof Error ? err.message : String(err),
-      };
-    }
-    throw err;
-  }
-  if (!liveIssue || liveIssue.pull_request || liveIssue.state?.toLowerCase() !== "closed") {
-    return { ok: true, synced: false, skipped: "issue-reopened" };
-  }
-  let commentsResp: { items: RestIssueComment[]; truncated: boolean };
-  try {
-    commentsResp = await fetchAllIssueComments(token, issueNumber);
-  } catch (err) {
-    if (isTransientGitHubError(err)) {
-      return {
-        ok: false,
-        retryable: true,
-        reason: err instanceof Error ? err.message : String(err),
-      };
-    }
-    throw err;
-  }
-  if (findBridgeDuplicateTarget(commentsResp.items) !== null) {
-    return { ok: true, synced: false, skipped: "duplicate-issue" };
-  }
-  const nowIso = new Date(nowMs).toISOString();
-  const parsed = parseClientErrorVerdict(commentsResp.items);
-  const stateReason = parseStateReason(liveIssue.state_reason ?? stateReasonRaw);
-  const verdict: ClientErrorVerdictKind =
-    parsed.verdict ??
-    (commentsResp.truncated
-      ? (existing?.verdict ?? null)
-      : stateReason === "completed"
-        ? "ready_for_fix"
-        : stateReason === "not_planned"
-          ? "not_planned"
-          : null);
-  const bodyStats = parseStatsFromIssueBody(liveIssue.body ?? "", liveIssue.created_at ?? nowIso);
-  const closedAtMs = parseClosedAtMs(liveIssue.closed_at ?? closedAtRaw, nowMs);
-  const wrote = await writeKv(env, {
-    fingerprint: fp,
-    issueNumber,
-    issueState: "closed",
-    stateReason,
-    count: existing ? Math.max(existing.count, bodyStats.count) : bodyStats.count,
-    firstSeen: existing?.firstSeen ?? bodyStats.firstSeen,
-    lastSeen: existing?.lastSeen ?? bodyStats.lastSeen,
-    lastGitHubSyncAt: nowIso,
-    lastBuildVersion: existing?.lastBuildVersion ?? bodyStats.lastBuildVersion,
-    seenBuildVersions:
-      existing && existing.seenBuildVersions.length > 0
-        ? existing.seenBuildVersions
-        : bodyStats.seenBuildVersions,
-    verdict,
-    targetIssue: parsed.targetIssue ?? existing?.targetIssue ?? null,
-    suppressedUntil:
-      verdict === "not_planned"
-        ? new Date(closedAtMs + NOT_PLANNED_SUPPRESS_MS).toISOString()
-        : null,
-    newBuildVersion: null,
-    newBuildHits: 0,
-  });
-  if (!wrote) {
-    return { ok: false, retryable: true, reason: "kv-write-failed" };
-  }
-  return { ok: true, synced: true };
-};
-
-const kvRes = async (
-  env: Pick<Env, "BRIDGE_STATE_KV">,
-  state: ClientErrorKvState,
-  action: ClientErrorBridgeResult["action"],
-  extra: Partial<ClientErrorBridgeResult> = {},
-): Promise<ClientErrorBridgeResult> => {
-  if (!(await writeKv(env, state))) {
-    return {
-      ok: false,
-      action: "kv-sync-failed",
-      retryable: true,
-      fingerprint: state.fingerprint,
-      issueNumber: state.issueNumber,
-    };
-  }
-  return {
-    ok: true,
-    action,
-    fingerprint: state.fingerprint,
-    issueNumber: state.issueNumber,
-    count: state.count,
-    ...extra,
-  };
-};
-
+/**
+ * Pure stateless L-129 client-error ingestion (ZERO KV, ZERO DO).
+ * Deduplicates directly against live GitHub Issues via `<!-- project-bridge:client-error fingerprint=... -->`.
+ */
 export const handleClientErrorReport = async (
   rawPayload: unknown,
   env: Env,
@@ -847,120 +645,28 @@ export const handleClientErrorReport = async (
         reason: "kill-switch-enabled",
       };
     }
+
     const ver = payload.bundle?.version ?? null;
-    const getToken = async (): Promise<string> => mintInstallationToken(env, nowMs);
+    const token = await mintInstallationToken(env, nowMs);
+    const found = await searchBridgeClientErrorIssues(token, fp);
 
-    const kvRead = await readKv(env, fp);
-    if (!kvRead.ok) {
-      return {
-        ok: false,
-        action: "kv-unavailable",
-        retryable: true,
-        fingerprint: fp,
-        reason: kvRead.error,
-      };
-    }
-    let state = kvRead.state;
-    if (!state) {
-      const token = await getToken();
-      const found = await searchBridgeClientErrorIssues(token, fp);
-      const openHit = found
-        .filter((i) => i.state === "open")
-        .sort((a, b) => (a.number ?? 0) - (b.number ?? 0))[0];
-      let matched: RestIssue | undefined = openHit;
-      let verdict: ClientErrorVerdictKind = null;
-      let targetIssue: number | null = null;
-      let stateReason: "completed" | "not_planned" | null = null;
-
-      if (!matched) {
-        const closedCandidates = found
-          .filter((i) => i.state !== "open")
-          .sort((a, b) => (b.number ?? 0) - (a.number ?? 0));
-        for (const candidate of closedCandidates) {
-          if (typeof candidate.number !== "number") continue;
-          const commentsResp = await fetchAllIssueComments(token, candidate.number);
-          const parsed = parseClientErrorVerdict(commentsResp.items);
-          if (parsed.verdict === null && findBridgeDuplicateTarget(commentsResp.items) !== null) {
-            continue;
-          }
-          matched = candidate;
-          stateReason = parseStateReason(candidate.state_reason);
-          verdict =
-            parsed.verdict ??
-            (commentsResp.truncated
-              ? null
-              : stateReason === "completed"
-                ? "ready_for_fix"
-                : stateReason === "not_planned"
-                  ? "not_planned"
-                  : null);
-          targetIssue = parsed.targetIssue;
-          break;
-        }
-      }
-
-      if (matched && typeof matched.number === "number") {
-        const isOpen = matched.state === "open";
-        let pmDispatched = true;
-        if (isOpen) {
-          const openComments = await fetchAllIssueComments(token, matched.number);
-          const hasPmDispatchOrVerdict =
-            parseClientErrorVerdict(openComments.items).verdict !== null ||
-            openComments.items.some(
-              (c) =>
-                c.user?.login === BOT_LOGINS.bridge &&
-                typeof c.body === "string" &&
-                c.body.startsWith(BRIDGE_CONFIG.dispatchMarkerPrefix) &&
-                c.body.includes('"mode":"client-error"'),
-            );
-          pmDispatched = openComments.truncated || hasPmDispatchOrVerdict;
-        }
-        const stats = parseStatsFromIssueBody(matched.body ?? "", matched.created_at ?? nowIso);
-        const closedAtMs = parseClosedAtMs(matched.closed_at, nowMs);
-        const tracksLinkedTarget =
-          !isOpen &&
-          (verdict === "will_fix_at_other_issues" || verdict === "ready_for_fix") &&
-          targetIssue !== null;
-        state = {
-          fingerprint: fp,
-          issueNumber: matched.number,
-          issueState: isOpen ? "open" : "closed",
-          stateReason,
-          count: stats.count,
-          firstSeen: stats.firstSeen,
-          lastSeen: stats.lastSeen,
-          lastGitHubSyncAt: tracksLinkedTarget ? null : (matched.updated_at ?? nowIso),
-          lastBuildVersion: stats.lastBuildVersion ?? ver,
-          seenBuildVersions:
-            stats.seenBuildVersions.length > 0 ? stats.seenBuildVersions : ver ? [ver] : [],
-          verdict,
-          targetIssue,
-          suppressedUntil:
-            !isOpen && (verdict === "not_planned" || stateReason === "not_planned")
-              ? new Date(closedAtMs + NOT_PLANNED_SUPPRESS_MS).toISOString()
-              : null,
-          newBuildVersion: null,
-          newBuildHits: 0,
-          pmDispatched,
-        };
-      }
-    }
+    const openHit = found
+      .filter((i) => i.state === "open")
+      .sort((a, b) => (a.number ?? 0) - (b.number ?? 0))[0];
 
     const createIssue = async (
       priorIssue?: number,
       priorTargetIssue?: number | null,
     ): Promise<ClientErrorBridgeResult> => {
-      const cap = await checkBurstCap(env, nowMs);
-      if (cap !== "ok") {
+      if (!(await checkStatelessBurstCap(token, nowMs))) {
         return {
           ok: false,
-          action: cap === "kv-unavailable" ? "kv-unavailable" : "rate-limited",
+          action: "rate-limited",
           retryable: true,
           fingerprint: fp,
-          reason: cap,
+          reason: "burst-cap",
         };
       }
-      const token = await getToken();
       const rawTitle = `[client-error] ${payload.kind}${payload.plugin ? ` (${payload.plugin})` : ""}: ${payload.message}`;
       const created = await ghRest<{ number: number }>(
         token,
@@ -1012,45 +718,20 @@ export const handleClientErrorReport = async (
             token,
             "PATCH",
             `/repos/${BRIDGE_CONFIG.repoFull}/issues/${created.number}`,
-            {
-              state: "closed",
-              state_reason: "not_planned",
-            },
+            { state: "closed", state_reason: "not_planned" },
           );
           const winnerStats = parseStatsFromIssueBody(
             lowerWinner.body ?? "",
             lowerWinner.created_at ?? nowIso,
           );
-          const winnerExistingKvRes = await readKv(env, fp!);
-          const winnerExistingKv = winnerExistingKvRes.ok ? winnerExistingKvRes.state : null;
-          const preservedPmDispatched =
-            winnerExistingKv?.issueNumber === lowerWinner.number
-              ? (winnerExistingKv.pmDispatched ?? false)
-              : false;
-          const nextBuilds = appendSeenBuild(winnerStats.seenBuildVersions, ver);
-          return kvRes(
-            env,
-            {
-              fingerprint: fp!,
-              issueNumber: lowerWinner.number,
-              issueState: "open",
-              stateReason: null,
-              count: Math.max(winnerStats.count, 1) + 1,
-              firstSeen: winnerStats.firstSeen,
-              lastSeen: nowIso,
-              lastGitHubSyncAt: lowerWinner.updated_at ?? nowIso,
-              lastBuildVersion: ver ?? winnerStats.lastBuildVersion,
-              seenBuildVersions: nextBuilds,
-              verdict: null,
-              targetIssue: null,
-              suppressedUntil: null,
-              newBuildVersion: null,
-              newBuildHits: 0,
-              pmDispatched: preservedPmDispatched,
-            },
-            "deduped-race",
-            { closedDuplicate: created.number },
-          );
+          return {
+            ok: true,
+            action: "deduped-race",
+            fingerprint: fp,
+            issueNumber: lowerWinner.number,
+            count: Math.max(winnerStats.count, 1) + 1,
+            closedDuplicate: created.number,
+          };
         }
 
         const higherCandidates = searchHits
@@ -1087,240 +768,192 @@ export const handleClientErrorReport = async (
         /* best-effort duplicate reconciliation per ADR-001 */
       }
 
-      // Persist KV with pmDispatched=false BEFORE dispatching PM so a transient dispatch failure
-      // leaves a durable retry marker that the open-issue path automatically redrives.
-      const baseCreatedState: ClientErrorKvState = {
-        fingerprint: fp!,
-        issueNumber: created.number,
-        issueState: "open",
-        stateReason: null,
-        count: 1 + closedHigherDuplicates.length,
-        firstSeen: nowIso,
-        lastSeen: nowIso,
-        lastGitHubSyncAt: nowIso,
-        lastBuildVersion: ver,
-        seenBuildVersions: ver ? [ver] : [],
-        verdict: null,
-        targetIssue: null,
-        suppressedUntil: null,
-        newBuildVersion: null,
-        newBuildHits: 0,
-        pmDispatched: false,
-      };
-      await writeKv(env, baseCreatedState);
-
       await dispatchWorkflow(token, resolveDispatchMode(env.DISPATCH_MODE), {
         target: "pm",
         issue: created.number,
         mode: "client-error",
         idempotency_key: `pm:client-error:${created.number}`,
       });
-      return kvRes(
-        env,
-        { ...baseCreatedState, pmDispatched: true },
-        priorIssue ? "refiled-regression" : "created",
-        {
-          ...(closedHigherDuplicates.length > 0
-            ? { closedDuplicates: closedHigherDuplicates }
-            : {}),
-          ...(priorIssue ? { priorIssue } : {}),
-          ...(priorTargetIssue ? { priorTargetIssue } : {}),
-        },
-      );
+      return {
+        ok: true,
+        action: priorIssue ? "refiled-regression" : "created",
+        fingerprint: fp,
+        issueNumber: created.number,
+        count: 1 + closedHigherDuplicates.length,
+        ...(closedHigherDuplicates.length > 0 ? { closedDuplicates: closedHigherDuplicates } : {}),
+        ...(priorIssue ? { priorIssue } : {}),
+        ...(priorTargetIssue ? { priorTargetIssue } : {}),
+      };
     };
 
-    if (!state) return await createIssue();
-
-    const nextCount = state.count + 1;
-    const isNewBuild = Boolean(
-      ver && state.seenBuildVersions.length > 0 && !state.seenBuildVersions.includes(ver),
-    );
-    const lastSyncMs = state.lastGitHubSyncAt ? Date.parse(state.lastGitHubSyncAt) : Number.NaN;
-
-    if (state.issueState === "open") {
-      if (state.pmDispatched === false) {
-        const token = await getToken();
+    // Open issue with same fingerprint exists -> ensure PM dispatched & throttle stats PATCH to 30m.
+    if (openHit && typeof openHit.number === "number") {
+      const openComments = await fetchAllIssueComments(token, openHit.number);
+      const hasPmDispatchOrVerdict =
+        parseClientErrorVerdict(openComments.items).verdict !== null ||
+        openComments.items.some(
+          (c) =>
+            c.user?.login === BOT_LOGINS.bridge &&
+            typeof c.body === "string" &&
+            c.body.startsWith(BRIDGE_CONFIG.dispatchMarkerPrefix) &&
+            c.body.includes('"mode":"client-error"'),
+        );
+      if (!openComments.truncated && !hasPmDispatchOrVerdict) {
         await dispatchWorkflow(token, resolveDispatchMode(env.DISPATCH_MODE), {
           target: "pm",
-          issue: state.issueNumber,
+          issue: openHit.number,
           mode: "client-error",
-          idempotency_key: `pm:client-error:${state.issueNumber}`,
+          idempotency_key: `pm:client-error:${openHit.number}`,
         });
-        state = { ...state, pmDispatched: true };
       }
+      const stats = parseStatsFromIssueBody(openHit.body ?? "", openHit.created_at ?? nowIso);
+      const isNewBuild = Boolean(
+        ver && stats.seenBuildVersions.length > 0 && !stats.seenBuildVersions.includes(ver),
+      );
+      const lastSyncMs = Date.parse(stats.lastSeen);
       if (!isNewBuild && !Number.isNaN(lastSyncMs) && nowMs - lastSyncMs < OPEN_STATS_SYNC_MS) {
-        return kvRes(env, { ...state, count: nextCount, lastSeen: nowIso }, "deduped-kv");
+        return {
+          ok: true,
+          action: "deduped-github",
+          fingerprint: fp,
+          issueNumber: openHit.number,
+          count: stats.count,
+        };
       }
-      const token = await getToken();
-      let live: RestIssue | null = null;
-      try {
-        live = await ghRest<RestIssue>(
-          token,
-          "GET",
-          `/repos/${BRIDGE_CONFIG.repoFull}/issues/${state.issueNumber}`,
-        );
-      } catch (err) {
-        if (!isMissingIssueError(err)) throw err;
-      }
-      if (!live) return await createIssue();
-      if (live.state === "open") {
-        const nextBuilds = appendSeenBuild(state.seenBuildVersions, ver);
-        const latestBuild = ver ?? state.lastBuildVersion;
-        await ghRest(
-          token,
-          "PATCH",
-          `/repos/${BRIDGE_CONFIG.repoFull}/issues/${state.issueNumber}`,
-          {
-            body: updateClientErrorStatsBlock(live.body ?? "", {
-              fingerprint: fp,
-              count: nextCount,
-              firstSeen: state.firstSeen,
-              lastSeen: nowIso,
-              latestBuild,
-              seenBuilds: nextBuilds,
-            }),
-          },
-        );
-        return kvRes(
-          env,
-          {
-            ...state,
-            count: nextCount,
-            lastSeen: nowIso,
-            lastGitHubSyncAt: nowIso,
-            lastBuildVersion: latestBuild,
-            seenBuildVersions: nextBuilds,
-          },
-          "updated-stats",
-        );
-      }
-      const liveReason = parseStateReason(live.state_reason);
-      const commentsResp = await fetchAllIssueComments(token, state.issueNumber);
-      const parsed = parseClientErrorVerdict(commentsResp.items);
-      const resolvedVerdict: ClientErrorVerdictKind =
-        parsed.verdict ??
-        (commentsResp.truncated
-          ? null
-          : liveReason === "completed"
-            ? "ready_for_fix"
-            : liveReason === "not_planned"
-              ? "not_planned"
-              : null);
-      const closedAtMs = parseClosedAtMs(live.closed_at, nowMs);
-      state = {
-        ...state,
-        issueState: "closed",
-        stateReason: liveReason,
-        verdict: resolvedVerdict,
-        targetIssue: parsed.targetIssue ?? state.targetIssue,
-        lastGitHubSyncAt:
-          (resolvedVerdict === "will_fix_at_other_issues" || resolvedVerdict === "ready_for_fix") &&
-          (parsed.targetIssue ?? state.targetIssue) !== null
-            ? null
-            : state.lastGitHubSyncAt,
-        suppressedUntil:
-          resolvedVerdict === "not_planned" || liveReason === "not_planned"
-            ? new Date(closedAtMs + NOT_PLANNED_SUPPRESS_MS).toISOString()
-            : null,
+      const nextCount = stats.count + 1;
+      const nextBuilds = appendSeenBuild(stats.seenBuildVersions, ver);
+      const latestBuild = ver ?? stats.lastBuildVersion;
+      await ghRest(token, "PATCH", `/repos/${BRIDGE_CONFIG.repoFull}/issues/${openHit.number}`, {
+        body: updateClientErrorStatsBlock(openHit.body ?? "", {
+          fingerprint: fp,
+          count: nextCount,
+          firstSeen: stats.firstSeen,
+          lastSeen: nowIso,
+          latestBuild,
+          seenBuilds: nextBuilds,
+        }),
+      });
+      return {
+        ok: true,
+        action: "updated-stats",
+        fingerprint: fp,
+        issueNumber: openHit.number,
+        count: nextCount,
       };
     }
 
-    if (
-      (state.verdict === "will_fix_at_other_issues" || state.verdict === "ready_for_fix") &&
-      state.targetIssue
-    ) {
-      const targetNum = state.targetIssue;
-      const closedLastSyncMs = state.lastGitHubSyncAt
-        ? Date.parse(state.lastGitHubSyncAt)
-        : Number.NaN;
-      if (
-        !isNewBuild &&
-        !Number.isNaN(closedLastSyncMs) &&
-        nowMs - closedLastSyncMs < MERGED_SYNC_MS
-      ) {
-        return kvRes(
-          env,
-          { ...state, count: nextCount, lastSeen: nowIso },
-          "merged-target-throttled",
-          { targetIssue: targetNum },
-        );
+    // Check latest closed non-duplicate issue for this fingerprint.
+    const closedCandidates = found
+      .filter((i) => i.state !== "open")
+      .sort((a, b) => (b.number ?? 0) - (a.number ?? 0));
+    let matchedClosed: RestIssue | undefined;
+    let verdict: ClientErrorVerdictKind = null;
+    let targetIssue: number | null = null;
+    let stateReason: "completed" | "not_planned" | null = null;
+    for (const candidate of closedCandidates) {
+      if (typeof candidate.number !== "number") continue;
+      const commentsResp = await fetchAllIssueComments(token, candidate.number);
+      const parsed = parseClientErrorVerdict(commentsResp.items);
+      if (parsed.verdict === null && findBridgeDuplicateTarget(commentsResp.items) !== null) {
+        continue;
       }
-      const token = await getToken();
-      let targetIssue: RestIssue | null = null;
+      matchedClosed = candidate;
+      stateReason = parseStateReason(candidate.state_reason);
+      verdict =
+        parsed.verdict ??
+        (commentsResp.truncated
+          ? null
+          : stateReason === "completed"
+            ? "ready_for_fix"
+            : stateReason === "not_planned"
+              ? "not_planned"
+              : null);
+      targetIssue = parsed.targetIssue;
+      break;
+    }
+
+    if (!matchedClosed || typeof matchedClosed.number !== "number") {
+      return await createIssue();
+    }
+
+    const stats = parseStatsFromIssueBody(
+      matchedClosed.body ?? "",
+      matchedClosed.created_at ?? nowIso,
+    );
+    const nextCount = stats.count + 1;
+    const isNewBuild = Boolean(
+      ver && stats.seenBuildVersions.length > 0 && !stats.seenBuildVersions.includes(ver),
+    );
+
+    if ((verdict === "will_fix_at_other_issues" || verdict === "ready_for_fix") && targetIssue) {
+      let liveTarget: RestIssue | null = null;
       try {
-        targetIssue = await ghRest<RestIssue>(
+        liveTarget = await ghRest<RestIssue>(
           token,
           "GET",
-          `/repos/${BRIDGE_CONFIG.repoFull}/issues/${targetNum}`,
+          `/repos/${BRIDGE_CONFIG.repoFull}/issues/${targetIssue}`,
         );
       } catch (err) {
         if (!isMissingIssueError(err)) throw err;
       }
-      if (!targetIssue) {
-        return await createIssue(state.issueNumber, targetNum);
+      if (!liveTarget) {
+        return await createIssue(matchedClosed.number, targetIssue);
       }
-      if (targetIssue.state === "open" && !targetIssue.pull_request) {
-        const shouldSyncNote =
-          Number.isNaN(closedLastSyncMs) || nowMs - closedLastSyncMs >= MERGED_SYNC_MS;
-        const nextLatestBuild = ver ?? state.lastBuildVersion;
-        const nextSeenVersions = appendSeenBuild(state.seenBuildVersions, ver);
-        if (shouldSyncNote) {
-          await upsertMergedTargetOccurrenceNote(
-            token,
-            targetNum,
-            state.issueNumber,
-            fp,
-            nextCount,
-            nowIso,
-            nextLatestBuild,
-          );
-        }
-        return kvRes(
-          env,
-          {
-            ...state,
-            count: nextCount,
-            lastSeen: nowIso,
-            lastGitHubSyncAt: shouldSyncNote ? nowIso : state.lastGitHubSyncAt,
-            lastBuildVersion: nextLatestBuild,
-            seenBuildVersions: nextSeenVersions,
-          },
-          shouldSyncNote ? "merged-target-updated" : "merged-target-throttled",
-          { targetIssue: targetNum },
+      if (liveTarget.state === "open" && !liveTarget.pull_request) {
+        const noteRes = await upsertMergedTargetOccurrenceNote(
+          token,
+          targetIssue,
+          matchedClosed.number,
+          fp,
+          nextCount,
+          nowMs,
+          nowIso,
+          ver ?? stats.lastBuildVersion,
         );
+        return {
+          ok: true,
+          action: noteRes === "updated" ? "merged-target-updated" : "merged-target-throttled",
+          fingerprint: fp,
+          issueNumber: matchedClosed.number,
+          targetIssue,
+          count: nextCount,
+        };
       }
       if (isNewBuild) {
-        return await createIssue(state.issueNumber, targetNum);
+        return await createIssue(matchedClosed.number, targetIssue);
       }
-      return kvRes(env, { ...state, count: nextCount, lastSeen: nowIso }, "suppressed-stale-build");
+      return {
+        ok: true,
+        action: "suppressed-stale-build",
+        fingerprint: fp,
+        issueNumber: matchedClosed.number,
+        count: stats.count,
+      };
     }
 
-    if (state.verdict === "not_planned" || state.stateReason === "not_planned") {
-      const untilMs = state.suppressedUntil ? Date.parse(state.suppressedUntil) : Number.NaN;
-      const suppressionExpired = !Number.isNaN(untilMs) && nowMs >= untilMs;
-      const hits = isNewBuild
-        ? state.newBuildVersion === ver
-          ? state.newBuildHits + 1
-          : 1
-        : state.newBuildHits;
-      if (isNewBuild && (suppressionExpired || hits >= NEW_BUILD_REFILE_HITS)) {
-        return await createIssue(state.issueNumber);
+    if (verdict === "not_planned" || stateReason === "not_planned") {
+      const closedAtMs = parseClosedAtMs(matchedClosed.closed_at, nowMs);
+      const suppressionExpired = nowMs >= closedAtMs + NOT_PLANNED_SUPPRESS_MS;
+      if (isNewBuild && suppressionExpired) {
+        return await createIssue(matchedClosed.number);
       }
-      return kvRes(
-        env,
-        {
-          ...state,
-          count: nextCount,
-          lastSeen: nowIso,
-          newBuildVersion: isNewBuild ? ver : state.newBuildVersion,
-          newBuildHits: hits,
-        },
-        "suppressed-not-planned",
-      );
+      return {
+        ok: true,
+        action: "suppressed-not-planned",
+        fingerprint: fp,
+        issueNumber: matchedClosed.number,
+        count: stats.count,
+      };
     }
 
-    if (isNewBuild) return await createIssue(state.issueNumber);
-    return kvRes(env, { ...state, count: nextCount, lastSeen: nowIso }, "suppressed-stale-build");
+    if (isNewBuild) return await createIssue(matchedClosed.number);
+    return {
+      ok: true,
+      action: "suppressed-stale-build",
+      fingerprint: fp,
+      issueNumber: matchedClosed.number,
+      count: stats.count,
+    };
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     return {
@@ -1340,8 +973,6 @@ export type ClientErrorRedriveOutcome =
 
 /**
  * Escalate an open oc-bridge client-error issue to `needs-owner` + exhausted marker comment.
- * Always applies the `needs-owner` label BEFORE posting the comment, gating each step
- * independently so partial failures never strand an issue unlabeled or double-comment.
  */
 export const escalateClientErrorNeedsOwner = async (
   token: string,
@@ -1382,7 +1013,6 @@ export const escalateClientErrorNeedsOwner = async (
       Array.isArray(liveIssue.labels) &&
       liveIssue.labels.some((l) => l?.name === BRIDGE_CONFIG.needsOwnerLabel);
   }
-  // Apply needs-owner label first before fetching comments or posting, so comment-read failures never prevent labeling.
   if (!hasNeedsOwnerLabel) {
     await ghRest(
       token,
@@ -1406,9 +1036,7 @@ export const escalateClientErrorNeedsOwner = async (
       token,
       "POST",
       `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}/comments`,
-      {
-        body: `${BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker}\n${reason}`,
-      },
+      { body: `${BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker}\n${reason}` },
       false,
     );
   }
@@ -1416,15 +1044,15 @@ export const escalateClientErrorNeedsOwner = async (
 };
 
 /**
- * Bounded, idempotent V3 redrive handler for oc-worker[bot] `client-error-drain` comments.
- * Used both inline from router.ts and durably from BridgeStateDO.alarm() on transient retry / kill-switch resume.
+ * Pure stateless bounded redrive handler for oc-worker[bot] `client-error-drain` comments (ZERO DO).
+ * Enforces cap and 60s cooldown directly from GitHub issue comments.
  */
 export const executeClientErrorRedrive = async (
   token: string,
   env: Pick<Env, "DISPATCH_MODE">,
   issueNumber: number,
   rearm: boolean,
-  acquireCooldown?: () => Promise<boolean>,
+  nowMs = Date.now(),
 ): Promise<ClientErrorRedriveOutcome> => {
   let liveIssue: {
     state?: string;
@@ -1471,29 +1099,33 @@ export const executeClientErrorRedrive = async (
     return { action: "exhausted", redriveCount: FSM_THRESHOLDS.maxClientErrorRedrives };
   }
   const redriveKeyPrefix = `"idempotency_key":"pm:client-error:${issueNumber}:redrive:`;
-  const redriveCount = comments.items.filter(
+  const priorRedrives = comments.items.filter(
     (item) =>
       item.user?.login === BOT_LOGINS.bridge &&
       typeof item.body === "string" &&
       item.body.startsWith(BRIDGE_CONFIG.dispatchMarkerPrefix) &&
       item.body.includes(redriveKeyPrefix),
-  ).length;
-  if (redriveCount >= FSM_THRESHOLDS.maxClientErrorRedrives) {
+  );
+  if (priorRedrives.length >= FSM_THRESHOLDS.maxClientErrorRedrives) {
     await escalateClientErrorNeedsOwner(
       token,
       issueNumber,
-      `Client-error triage redrive cap reached (${redriveCount}/${FSM_THRESHOLDS.maxClientErrorRedrives}) for #${issueNumber}; manual operator review required.`,
+      `Client-error triage redrive cap reached (${priorRedrives.length}/${FSM_THRESHOLDS.maxClientErrorRedrives}) for #${issueNumber}; manual operator review required.`,
       { hasNeedsOwnerLabel, alreadyNoted },
     );
-    return { action: "exhausted", redriveCount };
+    return { action: "exhausted", redriveCount: priorRedrives.length };
   }
-  if (acquireCooldown) {
-    const allowed = await acquireCooldown();
-    if (!allowed) {
-      return { action: "ignored", ignored: "cooldown" };
-    }
+  const latestRedriveMs = priorRedrives.reduce((max, c) => {
+    const ms = c.created_at ? Date.parse(c.created_at) : 0;
+    return Number.isNaN(ms) ? max : Math.max(max, ms);
+  }, 0);
+  if (
+    latestRedriveMs > 0 &&
+    nowMs - latestRedriveMs < FSM_THRESHOLDS.clientErrorRedriveCooldownMs
+  ) {
+    return { action: "ignored", ignored: "cooldown" };
   }
-  const nextAttempt = redriveCount + 1;
+  const nextAttempt = priorRedrives.length + 1;
   const idempotencyKey = `pm:client-error:${issueNumber}:redrive:${nextAttempt}`;
   await dispatchWorkflow(token, resolveDispatchMode(env.DISPATCH_MODE), {
     target: "pm",

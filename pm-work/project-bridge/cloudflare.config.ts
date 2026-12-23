@@ -7,16 +7,10 @@ export default defineConfig({
     entrypoint: "./src/index.ts",
     workersDev: true,
     exports: {
-      BridgeStateDO: exports.durableObject({ storage: "sqlite" }),
       ClientErrorBridge: exports.worker(),
     },
     env: {
-      BRIDGE_STATE_DO: bindings.durableObject({
-        worker: "signature-studio-project-bridge",
-        exportName: "BridgeStateDO",
-      }),
       KILL_SWITCH_KV: bindings.kv(),
-      BRIDGE_STATE_KV: bindings.kv(),
     },
     triggers: [triggers.scheduled({ schedule: "*/2 * * * *" })],
     observability: {

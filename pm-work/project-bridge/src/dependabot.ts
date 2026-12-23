@@ -4,21 +4,22 @@ import {
   DEPENDABOT_ALLOWED_FILE_RE,
   FSM_THRESHOLDS,
   isNonBlockingCheckName,
+  parseAgentIssueNumber,
   resolveDispatchMode,
 } from "./config.ts";
 import {
   dispatchWorkflow,
+  fetchAllIssueComments,
   fetchCommitCheckRuns,
   fetchPullReviews,
   ghRest,
   hasOcPmApproval,
   inspectCommitChecks,
   isCancelledMatrixPlaceholder,
-  SubrequestBudgetError,
-  type CheckRunSummary,
   type SubrequestBudget,
 } from "./github.ts";
-import type { Env, IssueRecord, PrRecord } from "./types.ts";
+import { parsePrTimeline } from "./policy.ts";
+import type { CheckRunSummary, Env, LiveComment } from "./types.ts";
 
 const MAX_PULL_FILE_PAGES = 30;
 const MAX_PULL_FILES = 3000;
@@ -66,10 +67,8 @@ const latestRunsForVerify = (runs: readonly CheckRunSummary[]): CheckRunSummary[
 };
 
 export interface DependabotDecision {
-  next: PrRecord;
   dispatch: "ci" | "recheck" | null;
   reason: string;
-  skipPersist?: boolean;
 }
 
 export const isSameRepoDependabotPr = (
@@ -148,107 +147,93 @@ export const fetchAllPullFiles = async (
   return { files, truncated: true };
 };
 
+export const hasFatalCheckRunOnSha = (
+  runs: readonly CheckRunSummary[],
+  truncated = false,
+): { fatal: boolean; pending: boolean } => {
+  if (truncated) return { fatal: false, pending: true };
+  const blocking = latestRunsForVerify(runs).filter(
+    (r) => !isNonBlockingCheckName(r.name) && !isCancelledMatrixPlaceholder(r),
+  );
+  const pending = blocking.some(
+    (r) => r.status?.toLowerCase() !== "completed" || typeof r.conclusion !== "string",
+  );
+  const fatal = blocking.some((r) =>
+    FATAL_DEPENDABOT_CONCLUSIONS.has((r.conclusion ?? "").toLowerCase()),
+  );
+  return { fatal, pending };
+};
+
 export const decideDependabotAction = (
   mode: DependabotMode,
   pr: DependabotPullSummary,
   files: readonly PullFileEntry[],
-  existing: PrRecord | null,
+  prComments: readonly LiveComment[],
+  checkRuns: readonly CheckRunSummary[],
   now: number,
-  expectedSha?: string,
-  filesTruncated = false,
+  options?: {
+    expectedSha?: string;
+    filesTruncated?: boolean;
+    checksTruncated?: boolean;
+  },
 ): DependabotDecision => {
-  const prNumber = pr.number ?? existing?.prNumber ?? 0;
-  const headSha = pr.head?.sha ?? expectedSha ?? existing?.headSha ?? "";
-  const base: PrRecord = existing ?? {
-    prNumber,
-    headSha,
-    state: "Pending",
-    dispatchedSha: null,
-    lastRecheckAt: null,
-    updatedAt: now,
-  };
-
   if (mode === "disarm") {
-    return {
-      next: { ...base, headSha, state: "Disarmed", updatedAt: now },
-      dispatch: null,
-      reason: "disarmed",
-    };
+    return { dispatch: null, reason: "disarmed" };
   }
-
-  // Separate structural PR validation from stale-SHA race detection so a force-push / stale webhook
-  // is a benign no-op instead of permanently disarming the Dependabot PR.
   if (!isSameRepoDependabotPr(pr)) {
-    return {
-      next: { ...base, headSha, state: "Disarmed", updatedAt: now },
-      dispatch: null,
-      reason: "invalid-dependabot-pr",
-    };
+    return { dispatch: null, reason: "invalid-dependabot-pr" };
   }
-
-  if (expectedSha && pr.head.sha !== expectedSha) {
-    return {
-      next: base,
-      dispatch: null,
-      reason: "stale-sha",
-      skipPersist: true,
-    };
+  const headSha = pr.head.sha.toLowerCase();
+  if (options?.expectedSha && headSha !== options.expectedSha.toLowerCase()) {
+    return { dispatch: null, reason: "stale-sha" };
   }
-
   if (
     !isDependabotAllowedFiles(files, {
-      truncated: filesTruncated,
+      truncated: options?.filesTruncated,
       expectedCount: pr.changed_files,
     })
   ) {
-    return {
-      next: { ...base, headSha, state: "Disarmed", updatedAt: now },
-      dispatch: null,
-      reason: "disallowed-files",
-    };
+    return { dispatch: null, reason: "disallowed-files" };
   }
 
-  // A previously Disarmed PR stays disarmed for the same SHA, but a new commit (new headSha)
-  // that now passes structural + file-allowlist checks is re-evaluated cleanly instead of stranded.
-  if (existing?.state === "Disarmed" && existing.headSha === headSha) {
-    return { next: { ...base, updatedAt: now }, dispatch: null, reason: "already-disarmed" };
+  const checkStatus = hasFatalCheckRunOnSha(checkRuns, options?.checksTruncated);
+  if (checkStatus.fatal) {
+    return { dispatch: null, reason: "fatal-check-disarmed" };
   }
+
+  const timeline = parsePrTimeline(prComments, headSha);
+  const latestCiAt =
+    timeline.dependabotCiDispatches.length > 0
+      ? Math.max(...timeline.dependabotCiDispatches.map((d) => d.createdAtMs))
+      : null;
 
   if (mode === "run") {
-    if (base.dispatchedSha === headSha && existing?.state !== "Disarmed") {
-      return { next: base, dispatch: null, reason: "already-dispatched" };
+    if (latestCiAt !== null) {
+      return { dispatch: null, reason: "already-dispatched" };
     }
-    return {
-      next: { ...base, headSha, state: "Running", dispatchedSha: headSha, updatedAt: now },
-      dispatch: "ci",
-      reason: "dispatch-ci",
-    };
+    return { dispatch: "ci", reason: "dispatch-ci" };
   }
 
   // mode === "recheck" | "dequeued"
   if (
-    base.lastRecheckAt !== null &&
-    now - base.lastRecheckAt < FSM_THRESHOLDS.autoMergeRecheckCooldownMs
+    timeline.lastRecheckAt !== null &&
+    now - timeline.lastRecheckAt < FSM_THRESHOLDS.autoMergeRecheckCooldownMs
   ) {
-    return { next: base, dispatch: null, reason: "recheck-cooldown" };
+    return { dispatch: null, reason: "recheck-cooldown" };
   }
-  // dependabot-ci never ran for this SHA -> run it once; otherwise only re-run the cheap auto-merge gate.
-  if (base.dispatchedSha !== headSha) {
+  if (latestCiAt === null) {
     return {
-      next: {
-        ...base,
-        headSha,
-        state: "Running",
-        dispatchedSha: headSha,
-        lastRecheckAt: now,
-        updatedAt: now,
-      },
       dispatch: "ci",
       reason: mode === "dequeued" ? "dequeued-dispatch-ci" : "recheck-dispatch-ci",
     };
   }
+  if (now - latestCiAt >= FSM_THRESHOLDS.dependabotCiRetryCooldownMs) {
+    return {
+      dispatch: "ci",
+      reason: mode === "dequeued" ? "dequeued-ci-retry" : "recheck-ci-retry",
+    };
+  }
   return {
-    next: { ...base, headSha, state: "Running", lastRecheckAt: now, updatedAt: now },
     dispatch: "recheck",
     reason: mode === "dequeued" ? "dequeued-recheck" : "recheck",
   };
@@ -270,255 +255,188 @@ export const dependabotGateRecheckPayload = (
     idempotency_key: `dependabot:recheck:${prNumber}:${headSha}:${now}`,
   }) as const;
 
-/**
- * #1378: dependabot-ci (Tier-0 + 4x E2E + Perf) runs once per new SHA. A same-SHA release/recheck only
- * re-runs the cheap auto-merge gate (review.yml mode=auto-merge), except for a bounded retry of at most
- * one dependabot-ci per SHA per `dependabotCiRetryCooldownMs` (recovers cancelled/flaky runs).
- */
-const dispatchDependabotStep = async (
-  token: string,
-  dispatchMode: ReturnType<typeof resolveDispatchMode>,
-  doStub: DurableObjectStub,
-  prNumber: number,
-  headSha: string,
-  newSha: boolean,
-  reason: string,
-  now: number,
-  budget?: SubrequestBudget,
-): Promise<"ci" | "recheck"> => {
-  const key = `dependabot:ci:${prNumber}:${headSha}`;
-  if (budget) budget.used++;
-  const runCi =
-    newSha ||
-    (await doCooldown(doStub, key, FSM_THRESHOLDS.dependabotCiRetryCooldownMs, now, "check"));
-  if (!runCi) {
-    await dispatchWorkflow(
-      token,
-      dispatchMode,
-      dependabotGateRecheckPayload(prNumber, headSha, reason, now),
-      budget,
-    );
-    return "recheck";
-  }
-  await dispatchWorkflow(
-    token,
-    dispatchMode,
-    {
-      target: "dependabot-ci",
-      pr: prNumber,
-      head_sha: headSha,
-      reason: newSha ? "dependabot-run" : `${reason}-ci-retry`,
-      idempotency_key: newSha ? key : `${key}:${now}`,
-    },
-    budget,
-  );
-  if (budget) budget.used++;
-  await doCooldown(doStub, key, 0, now, "set");
-  return "ci";
-};
+const mapRestComments = (
+  items: ReadonlyArray<{
+    user?: { login?: string; type?: string } | null;
+    body?: string | null;
+    created_at?: string;
+  }>,
+): LiveComment[] =>
+  items
+    .filter((c) => typeof c.body === "string")
+    .map((c) => ({
+      authorLogin: c.user?.login ?? null,
+      authorType: c.user?.type ?? null,
+      body: c.body!,
+      createdAtMs: c.created_at ? Date.parse(c.created_at) || 0 : 0,
+    }));
 
+/**
+ * Pure stateless Dependabot PR handler (L-110/L-120/L-128/L-140: ZERO DO, ZERO KV).
+ * All state (allowed files, check-runs on live headSha, prior dispatches/cooldowns) comes live from GitHub.
+ */
 export const processDependabotWebhook = async (
   token: string,
   env: Pick<Env, "DISPATCH_MODE">,
   mode: DependabotMode,
   prNumber: number,
   headSha: string,
-  doStub: DurableObjectStub,
   now = Date.now(),
-  options?: { fromCheckSuite?: boolean; budget?: SubrequestBudget },
+  options?: {
+    fromCheckSuite?: boolean;
+    budget?: SubrequestBudget;
+    prefetchedPull?: DependabotPullSummary;
+    prefetchedComments?: readonly LiveComment[];
+    prefetchedChecks?: { runs: readonly CheckRunSummary[]; truncated: boolean };
+  },
 ): Promise<DependabotDecision> => {
   const budget = options?.budget;
-  if (budget) {
-    if (budget.used + 1 > budget.limit) {
-      throw new SubrequestBudgetError(budget.used + 1, budget.limit);
-    }
-    budget.used++;
-  }
-  const existingRes = await doStub.fetch(`https://do/dependabot/${prNumber}`);
-  const { pr: existing } = (await existingRes.json()) as { pr: PrRecord | null };
-
-  const fallbackRec: PrRecord = existing ?? {
-    prNumber,
-    headSha,
-    state: "Pending",
-    dispatchedSha: null,
-    lastRecheckAt: null,
-    updatedAt: now,
-  };
-
-  let pull: DependabotPullSummary = { number: prNumber, head: { sha: headSha } };
-  let effectiveMode: Exclude<DependabotMode, "verify-failure"> =
-    mode === "verify-failure" ? "disarm" : mode;
-  if (mode === "verify-failure" || (mode === "disarm" && options?.fromCheckSuite)) {
-    pull = await ghRest<DependabotPullSummary>(
-      token,
-      "GET",
-      `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${prNumber}`,
-    );
-    if (pull.state === "open" && pull.head?.sha && pull.head.sha !== headSha) {
-      return {
-        next: fallbackRec,
-        dispatch: null,
-        reason: "superseded-head-sha",
-        skipPersist: true,
-      };
-    }
-  }
-  if (mode === "verify-failure") {
-    const commitRuns = await fetchCommitCheckRuns(token, headSha);
-    if (commitRuns.truncated) {
-      return {
-        next: fallbackRec,
-        dispatch: null,
-        reason: "unverified-check-runs",
-        skipPersist: true,
-      };
-    }
-    const blocking = latestRunsForVerify(commitRuns.runs).filter(
-      (r) => !isNonBlockingCheckName(r.name) && !isCancelledMatrixPlaceholder(r),
-    );
-    if (
-      blocking.some(
-        (r) => r.status?.toLowerCase() !== "completed" || typeof r.conclusion !== "string",
-      )
-    ) {
-      return {
-        next: fallbackRec,
-        dispatch: null,
-        reason: "checks-pending",
-        skipPersist: true,
-      };
-    }
-    const hasVerifiedFatal = blocking.some((r) =>
-      FATAL_DEPENDABOT_CONCLUSIONS.has((r.conclusion ?? "").toLowerCase()),
-    );
-    if (!hasVerifiedFatal) {
-      return {
-        next: fallbackRec,
-        dispatch: null,
-        reason: "superseded-by-newer-run",
-        skipPersist: true,
-      };
-    }
-    effectiveMode = "disarm";
+  if (mode === "disarm" && !options?.fromCheckSuite) {
+    return { dispatch: null, reason: "disarmed" };
   }
 
-  // Fast-path idempotent skip for already-dispatched or already-disarmed same-SHA PRs on "run"
-  // so cron sweeps and duplicate webhooks avoid redundant GitHub PR/files lookups.
-  if (effectiveMode === "run" && existing) {
-    if (existing.state === "Disarmed" && existing.headSha === headSha) {
-      return { next: existing, dispatch: null, reason: "already-disarmed", skipPersist: true };
-    }
-    if (existing.dispatchedSha === headSha && existing.state !== "Disarmed") {
-      return { next: existing, dispatch: null, reason: "already-dispatched", skipPersist: true };
-    }
-  }
-
-  let files: PullFileEntry[] = [];
-  let filesTruncated = false;
-  if (effectiveMode !== "disarm") {
-    pull = await ghRest<DependabotPullSummary>(
+  const pull =
+    options?.prefetchedPull ??
+    (await ghRest<DependabotPullSummary>(
       token,
       "GET",
       `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${prNumber}`,
       undefined,
       true,
       budget,
-    );
-    const paged = await fetchAllPullFiles(token, prNumber, MAX_PULL_FILE_PAGES, budget);
-    files = paged.files;
-    filesTruncated = paged.truncated;
+    ));
+
+  if (mode === "disarm" || mode === "verify-failure") {
+    if (pull.state === "open" && pull.head?.sha && pull.head.sha !== headSha) {
+      return { dispatch: null, reason: "superseded-head-sha" };
+    }
+    if (mode === "verify-failure") {
+      const runsResp =
+        options?.prefetchedChecks ?? (await fetchCommitCheckRuns(token, headSha, 5, budget));
+      const verified = hasFatalCheckRunOnSha(runsResp.runs, runsResp.truncated);
+      if (runsResp.truncated) return { dispatch: null, reason: "unverified-check-runs" };
+      if (verified.pending) return { dispatch: null, reason: "checks-pending" };
+      if (!verified.fatal) return { dispatch: null, reason: "superseded-by-newer-run" };
+    }
+    return { dispatch: null, reason: "disarmed" };
   }
 
-  const decision = decideDependabotAction(
-    effectiveMode,
-    pull,
-    files,
-    existing,
-    now,
-    headSha,
-    filesTruncated,
-  );
-  if (decision.skipPersist) {
-    return decision;
+  if (!isSameRepoDependabotPr(pull)) {
+    return { dispatch: null, reason: "invalid-dependabot-pr" };
+  }
+  if (pull.head.sha.toLowerCase() !== headSha.toLowerCase()) {
+    return { dispatch: null, reason: "stale-sha" };
   }
 
-  // Dispatch BEFORE persisting dispatchedSha / lastRecheckAt so a transient GitHub failure
-  // never marks the SHA as already-dispatched and drops the CI run on redelivery.
-  const dispatchMode = resolveDispatchMode(env.DISPATCH_MODE);
-  let result = decision;
-  if (decision.dispatch) {
-    const step = await dispatchDependabotStep(
-      token,
-      dispatchMode,
-      doStub,
-      prNumber,
-      headSha,
-      decision.dispatch === "ci",
-      mode === "dequeued" ? "dequeued-recheck" : "recheck",
-      now,
-      budget,
-    );
-    if (step !== decision.dispatch) {
-      result = { ...decision, dispatch: step, reason: `${decision.reason}-ci-retry` };
+  const comments =
+    options?.prefetchedComments ??
+    mapRestComments((await fetchAllIssueComments(token, prNumber, 3, budget)).items);
+
+  // Fast-path skip on "run" when dependabot-ci was already dispatched for this exact SHA.
+  if (mode === "run") {
+    const preTimeline = parsePrTimeline(comments, headSha);
+    if (preTimeline.dependabotCiDispatches.length > 0) {
+      return { dispatch: null, reason: "already-dispatched" };
     }
   }
 
-  if (budget) budget.used++;
-  await doStub.fetch("https://do/dependabot", {
-    method: "POST",
-    body: JSON.stringify(result.next),
-  });
+  const [pagedFiles, checksResp] = await Promise.all([
+    fetchAllPullFiles(token, prNumber, MAX_PULL_FILE_PAGES, budget),
+    options?.prefetchedChecks
+      ? Promise.resolve(options.prefetchedChecks)
+      : fetchCommitCheckRuns(token, headSha, 5, budget),
+  ]);
 
-  return result;
-};
+  const decision = decideDependabotAction(
+    mode,
+    pull,
+    pagedFiles.files,
+    comments,
+    checksResp.runs,
+    now,
+    {
+      expectedSha: headSha,
+      filesTruncated: pagedFiles.truncated,
+      checksTruncated: checksResp.truncated,
+    },
+  );
 
-const doCooldown = async (
-  doStub: DurableObjectStub,
-  key: string,
-  cooldownMs: number,
-  now: number,
-  mode?: "check" | "set",
-): Promise<boolean> => {
-  const res = await doStub.fetch("https://do/cooldown", {
-    method: "POST",
-    body: JSON.stringify({ key, cooldownMs, now, ...(mode ? { mode } : {}) }),
-  });
-  const data = (await res.json()) as { allowed?: boolean };
-  return data.allowed === true;
+  if (!decision.dispatch) return decision;
+
+  const dispatchMode = resolveDispatchMode(env.DISPATCH_MODE);
+  if (decision.dispatch === "ci") {
+    const isFirst = decision.reason === "dispatch-ci" || decision.reason.endsWith("-dispatch-ci");
+    const key = `dependabot:ci:${prNumber}:${headSha.toLowerCase()}`;
+    await dispatchWorkflow(
+      token,
+      dispatchMode,
+      {
+        target: "dependabot-ci",
+        pr: prNumber,
+        head_sha: headSha.toLowerCase(),
+        reason: isFirst ? "dependabot-run" : decision.reason,
+        idempotency_key: isFirst ? key : `${key}:${now}`,
+      },
+      budget,
+    );
+  } else {
+    await dispatchWorkflow(
+      token,
+      dispatchMode,
+      dependabotGateRecheckPayload(prNumber, headSha.toLowerCase(), decision.reason, now),
+      budget,
+    );
+  }
+  return decision;
 };
 
 /**
- * Releases InReview agent PRs that waited on mq-busy while a Dependabot PR occupied the Merge Queue.
+ * Statelessly releases waiting open agent PRs (approved + green + auto_merge == null) after
+ * a Dependabot PR leaves the Merge Queue.
  */
 export const releaseDeferredAgentPrsAfterDependabot = async (
   token: string,
   env: Pick<Env, "DISPATCH_MODE">,
-  doStub: DurableObjectStub,
   now = Date.now(),
+  maxRelease = 5,
 ): Promise<number[]> => {
-  const res = await doStub.fetch("https://do/issues/in-review");
-  if (!res.ok) return [];
-  const { issues } = (await res.json()) as { issues?: IssueRecord[] };
+  const openPrs = await ghRest<DependabotPullSummary[]>(
+    token,
+    "GET",
+    `/repos/${BRIDGE_CONFIG.repoFull}/pulls?state=open&base=main&sort=updated&direction=desc&per_page=30`,
+  );
   const released: number[] = [];
   const dispatchMode = resolveDispatchMode(env.DISPATCH_MODE);
 
-  for (const issue of issues ?? []) {
-    if (!issue.activePrNumber || !issue.activePrSha) continue;
-    const prNum = issue.activePrNumber;
-    const sha = issue.activePrSha;
-    const allowed = await doCooldown(
-      doStub,
-      `mq-release:agent:${prNum}:${sha}`,
-      FSM_THRESHOLDS.autoMergeRecheckCooldownMs,
-      now,
-    );
-    if (!allowed) continue;
+  for (const pr of Array.isArray(openPrs) ? openPrs : []) {
+    if (released.length >= maxRelease) break;
+    if (
+      typeof pr.number !== "number" ||
+      pr.draft === true ||
+      pr.auto_merge ||
+      pr.user?.login !== BOT_LOGINS.worker ||
+      pr.head?.repo?.full_name !== BRIDGE_CONFIG.repoFull ||
+      pr.base?.repo?.full_name !== BRIDGE_CONFIG.repoFull ||
+      !parseAgentIssueNumber(pr.head?.ref) ||
+      !pr.head?.sha
+    ) {
+      continue;
+    }
+    const prNum = pr.number;
+    const sha = pr.head.sha.toLowerCase();
     try {
-      const [runsResp, reviewsResp] = await Promise.all([
+      const [runsResp, reviewsResp, commentsResp] = await Promise.all([
         fetchCommitCheckRuns(token, sha),
         fetchPullReviews(token, prNum),
+        fetchAllIssueComments(token, prNum, 2),
       ]);
+      const timeline = parsePrTimeline(mapRestComments(commentsResp.items), sha);
+      if (
+        timeline.lastAutoMergeAt !== null &&
+        now - timeline.lastAutoMergeAt < FSM_THRESHOLDS.autoMergeRecheckCooldownMs
+      ) {
+        continue;
+      }
       const pmApproved = hasOcPmApproval(reviewsResp.reviews, sha, reviewsResp.truncated);
       const checkStatus = inspectCommitChecks(runsResp.runs, {
         truncated: runsResp.truncated,
@@ -542,68 +460,34 @@ export const releaseDeferredAgentPrsAfterDependabot = async (
 };
 
 /**
- * Releases active Dependabot PRs that waited on mq-busy while a worker PR occupied the Merge Queue.
+ * Statelessly releases waiting open Dependabot PRs after an agent PR leaves/merges in the Merge Queue.
  */
 export const releaseDeferredDependabotAfterAgent = async (
   token: string,
   env: Pick<Env, "DISPATCH_MODE">,
-  doStub: DurableObjectStub,
   now = Date.now(),
+  maxRelease = 3,
 ): Promise<number[]> => {
-  const res = await doStub.fetch("https://do/dependabot/active");
-  if (!res.ok) return [];
-  const { prs } = (await res.json()) as { prs?: PrRecord[] };
+  const openPrs = await ghRest<DependabotPullSummary[]>(
+    token,
+    "GET",
+    `/repos/${BRIDGE_CONFIG.repoFull}/pulls?state=open&base=main&sort=updated&direction=desc&per_page=30`,
+  );
   const released: number[] = [];
-  const dispatchMode = resolveDispatchMode(env.DISPATCH_MODE);
-
-  for (const pr of prs ?? []) {
-    if (!pr.headSha) continue;
-    const allowed = await doCooldown(
-      doStub,
-      `mq-release:dependabot:${pr.prNumber}:${pr.headSha}`,
-      FSM_THRESHOLDS.autoMergeRecheckCooldownMs,
-      now,
-    );
-    if (!allowed) continue;
+  for (const pr of Array.isArray(openPrs) ? openPrs : []) {
+    if (released.length >= maxRelease) break;
+    if (!isSameRepoDependabotPr(pr) || pr.auto_merge) continue;
     try {
-      const pull = await ghRest<DependabotPullSummary>(
+      const decision = await processDependabotWebhook(
         token,
-        "GET",
-        `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${pr.prNumber}`,
-      );
-      const paged = await fetchAllPullFiles(token, pr.prNumber);
-      if (
-        !isSameRepoDependabotPr(pull, pr.headSha) ||
-        !isDependabotAllowedFiles(paged.files, {
-          truncated: paged.truncated,
-          expectedCount: pull.changed_files,
-        })
-      ) {
-        continue;
-      }
-      const newSha = pr.dispatchedSha !== pr.headSha;
-      await dispatchDependabotStep(
-        token,
-        dispatchMode,
-        doStub,
-        pr.prNumber,
-        pr.headSha,
-        newSha,
-        "dequeued-release",
+        env,
+        "dequeued",
+        pr.number,
+        pr.head.sha,
         now,
+        { prefetchedPull: pr },
       );
-      if (newSha) {
-        await doStub.fetch("https://do/dependabot", {
-          method: "POST",
-          body: JSON.stringify({
-            ...pr,
-            state: "Running",
-            dispatchedSha: pr.headSha,
-            updatedAt: now,
-          } satisfies PrRecord),
-        });
-      }
-      released.push(pr.prNumber);
+      if (decision.dispatch) released.push(pr.number);
     } catch {
       /* continue releasing other waiting Dependabot PRs */
     }

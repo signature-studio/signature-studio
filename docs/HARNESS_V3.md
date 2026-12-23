@@ -1,52 +1,37 @@
 # docs/HARNESS_V3.md — Harness V3 Architecture
 
-Maintainer reference for Harness V3 (ADR-008–ADR-011). Worker rules live in `AGENTS.md`, owner directives in `pm-work/ledger/instructions.tsv` (`L-*`), designs in `docs/DECISIONS.md` (`ADR-*`).
+Maintainer reference for Harness V3 (ADR-008–ADR-011, L-140). Worker rules live in `AGENTS.md`, owner directives in `pm-work/ledger/instructions.tsv` (`L-*`), designs in `docs/DECISIONS.md` (`ADR-*`).
 
 ## 1. Components
 
 | Component | Path | Role |
 |---|---|---|
-| `oc-bridge` Worker | `pm-work/project-bridge/` (`cloudflare.config.ts`, `src/`) | Single source of orchestration state: SQLite Durable Object `BridgeStateDO` (singleton) with tables `issues`, `idempotency_keys`, `dependabot_prs`, `kv_meta`. Pure `state-machine.ts` (no I/O). Also exports the `ClientErrorBridge` RPC used by the `signature-studio` Worker through Service Binding `PROJECT_BRIDGE` (`L-129`). |
+| `oc-bridge` Worker | `pm-work/project-bridge/` (`cloudflare.config.ts`, `src/`) | Pure stateless GitHub-truth reconciler (`L-140`): **ZERO Durable Objects**, **ONLY `KILL_SWITCH_KV`** in `env` (strictly read-only). Pure `policy.ts` (no I/O) derives actions directly from live GitHub Issues, `blockedBy`, PRs, checks, reviews, Merge Queue, Project #3 Status, and structured §5 comment markers. Also exports the `ClientErrorBridge` RPC used by the `signature-studio` Worker through Service Binding `PROJECT_BRIDGE` (`L-129`, stateless GitHub Search dedup). |
 | Workflows | `.github/workflows/{ci,worker,review,pm,quarantine,dispatch}.yml` | §4. |
 | Harness scripts | `tools/harness/` | All logic that workflows run. Locked paths are defined in `tools/harness/constants.mjs` only. |
 | Guards | `guard/{scan,flags,judge,deploy-lint}.sh` | Policy scanners and the worker judge. |
-| Specs | `spec/ci/`, `spec/harness/`, `spec/bridge/` | Behavioral tests. No source-string or line-count locks. |
+| Specs | `spec/ci/`, `spec/harness/`, `spec/bridge/` | Behavioral tests (incl. `spec/bridge/bindings-guard.test.mjs` enforcing `L-140`). No source-string or line-count locks. |
 
-GitHub comments are logs only. The bridge never scans comment history to rebuild state; it reads only §5 line-1 markers from each trusted author.
+## 2. Live-GitHub Truth Policy (`policy.ts`, `L-140`)
 
-## 2. Issue state machine (`BridgeStateDO`)
+GitHub ITSELF is the sole source of truth. Both webhooks and the `*/2` cron reconciler enforce the exact 4-rule invariant:
 
-States: `Backlog`, `Ready`, `Running`, `InReview`, `Done`, `Halted` (Project #3 `Status` mirrors state; `Halted` shows `Backlog` + `needs-owner`).
+| Live GitHub State | Project #3 Status | Bridge Action (`agent_kill_switch == "off"`) |
+|---|---|---|
+| Issue `CLOSED` | `Done` | Close any orphan `agent/issue-N` PR (`L-126`); evaluate live `blocking` dependents (`blocker.closed`); on `completed` trusted `Task`, dispatch `pm` (`replenish`). |
+| Open trusted `Task` + `openBlockers > 0` (no open PR) | `Backlog` | Never `Ready`, never launch (automatically snaps fake `Ready` cards back to `Backlog`). |
+| Open trusted `Task` + `openBlockers == 0` + no open PR + no `needs-owner` | `Ready` → `In progress` | When `killSwitch == true`: park in `Ready`. When `killSwitch == false` and no active run (`< 180m` unmatched dispatch): enforce §3 caps/escalation/decompose from comments, then dispatch `worker` and move to `In progress`. |
+| Open `agent/issue-N` PR exists | `In review` / `In progress` | In Merge Queue → `In review` (never dispatch worker). `CONFLICTING` / `CHANGES_REQUESTED` on live `headSha` / failing required check (or `codeql-blocked`) → move `In progress` and dispatch fix/rebase `worker` (respecting §3 caps & 5m conflict cooldown). `oc-pm APPROVED` + checks green + `auto_merge == null` → dispatch `review-recheck` (`auto-merge`). Otherwise `In review` (+ ensure `review.yml` via `review-recheck` `mode=review` if missing/crashed). |
 
-| From | Event | Guard | To | Effects |
-|---|---|---|---|---|
-| (new) | `issue.opened`/typed | Task, trusted author, no blockers | `Ready`→`Running` | dispatch `worker` (`attempt=1`, `primary`) |
-| (new) | `issue.opened`/typed | Task, trusted author, blockers | `Backlog` | — |
-| `Backlog` | `blocker.closed` | unblocked, no live `needs-owner`, not halted | `Ready`→`Running` (`InReview` if MQ PR) | launch `worker` (or park `InReview` on live MQ PR) |
-| `Backlog`/`Halted` | `operator.reset` (Project→`Ready`) | trusted op, Task, trusted author, unblocked, no PR | `Ready`→`Running` | reset cycle counters & `halted_reason` |
-| `Halted` | `blocker.closed` | unblocked, no live `needs-owner` | `Ready`→`Running` (`InReview` if MQ PR) | reset counters (keep `attemptCount`, `slow_used`) |
-| `Ready` | `dispatch.launch` | kill switch off | `Running` | `attempt_count++`, 130m lease; MQ guard→`pr.enqueued` |
-| `Running` | `worker.pr_opened` / `pr.enqueued` | current attempt/fresh SHA (`pr.enqueued`: trusted Task, non-`Done`/`Halted`) | `InReview` | record PR/SHA, clear lease & infra streak |
-| `Running`/`InReview` | `worker.failed` `stage=infra` | current attempt | `Ready`→`Running` / `Halted` | non-substantive; 60s backoff; 8x same→`infra_loop` |
-| `Running`/`InReview` | `worker.failed` `stage=spec` | current attempt (pre-agent reject) | `Halted` | immediate `spec_invalid` (`needs-owner`, 0 retries) |
-| `Running`/`InReview` | `worker.failed` `agent\|judge\|diff-review\|open-pr` | current attempt (MQ `open-pr`→`InReview`) | `Running`/slow/`Halted` | §3 |
-| `Running` | `cron.lease_expired` | > 180m since launch, kill switch off | `Ready`→`Running` | `substantive_failures++` |
-| `InReview` | `review.changes_requested` | matches active PR SHA, not yet recorded | `Running` or `Halted` | append SHA; halt at 10 distinct SHAs |
-| `InReview` | `ci.failed` on active SHA | non-gate check failed | `Running` or `Halted` | dedup `ci-fail:<sha>`, `substantive_failures++` |
-| `InReview` | `pr.dequeued`/conflict | reason ≠ manual | `Running` | 5m cooldown, `reason=merge-conflict` |
-| `InReview` | checks green + `oc-pm` approved | 1x/SHA (+1x CodeQL annotations) | `InReview` | dispatch `review-recheck` (`auto-merge`) |
-| `InReview` | `pr.closed_unmerged` | — | `Ready`→`Running` | clear PR |
-| `InReview`/`Running` | `operator.sendback` | trusted operator (`Running`: only after lease expires) | `Running` | `reason=operator-sendback` |
-| any | `issue.closed` | — | `Done` | unblock SQL+live `blocking` dependents in one tx (fail-closed on `needs-owner`, hydrates unseeded Tasks, DO backoff retry on API fail); `completed` Task → `pm` (`replenish`) |
-| `Done` (closed issue) | `pull_request` `opened`/`reopened` (`agent/issue-N`) | verified `oc-worker[bot]` same-repo PR (`L-126`) | `Done` | close orphan PR with idempotent `<!-- harness-v3:orphan-pr-closed issue=#N -->` comment; keep Project `Done` |
+Untrusted authors, non-`Task` issues, and `needs-owner` issues are never auto-launched. Trusted operator (`pycabbage`) `@oc-bridge reset` or Project move to `Ready` clears `needs-owner` and starts a fresh cycle.
 
 ## 3. Halts and escalation
 
 - Halt thresholds (`L-134`): `consecutive_identical_failures >= 4`, `substantive_failures >= 12`, `changes_requested_shas >= 10` distinct SHAs; `ADR-006`/`ADR-011`: `consecutive_infra_failures >= 8` (same signature), `stage=spec` (immediate, 0 retries).
-- `L-113` single slow escalation: first substantive/CR threshold on `primary` runs 1 attempt with `OPENCODE_MODEL_SLOW` (`model_tier: slow_used`); next hit halts (`Halted`, `halted_reason` ∈ `identical_failure|substantive_cap|cr_pingpong|needs_owner|spec_invalid|infra_loop`, Project → `Backlog`, `needs-owner`, one summary comment).
-- Decompose: at `substantive_failures % 3 == 0` (`decompose_request_count < 3`, `pm_decomposed_count < 3`), dispatch `pm` (`mode=decompose`); filing prereqs clears active PR and parks `Backlog`.
-- Infra failures (`stage=infra`: runner loss, network, quota, checkout) never count as substantive; only 8 consecutive identical infra failures halt (`infra_loop`).
-- Only trusted-operator reset or blocker close with live `needs-owner` absent restarts `Halted`; cron never does.
+- `L-113` single slow escalation: first substantive/CR threshold hit on `primary` runs 1 attempt with `OPENCODE_MODEL_SLOW` (`model_tier: slow`); next hit halts (`needs-owner` label, `<!-- harness-v3:halt ... -->` summary comment, Project → `Backlog`).
+- Decompose (`L-126`): at `substantive_failures % 3 == 0` (`decompose_request_count < 3`, `pm_decomposed_count < 3`), dispatch `pm` (`mode=decompose`).
+- Infra failures (`stage=infra`) never count as substantive; 60s backoff parks in `Ready` until the next cron tick; 8 consecutive identical infra failures halt (`infra_loop`).
+- Stale unmatched worker dispatches (`>= 180m`, `L-130`) recover automatically via `policy.ts` + cron.
 
 ## 4. Workflow topology (Path B, ADR-008/ADR-011)
 
@@ -74,59 +59,48 @@ Guard invariants (`guard/deploy-lint.sh` + `spec/ci/workflows.test.mjs`): extern
 
 Validation (any violation → reject, no dispatch):
 - Leave out keys that don't apply. Unknown keys are rejected. `issue` (worker/pm) or `pr` (dependabot-ci/review-recheck) must equal the number of the Issue/PR the comment is posted on.
-- `issue`/`pr`: int ≥ 1. `attempt`: int 1..99. `model_tier` ∈ `primary|slow`. `head_sha`: `^[0-9a-f]{40}$`. `reason`: `^[A-Za-z0-9 _.:/#-]{0,200}$`. `idempotency_key`: `^[A-Za-z0-9._:-]{1,128}$`, unique per launch (e.g. `worker:123:3`) because it is also the concurrency group.
+- `issue`/`pr`: int ≥ 1. `attempt`: int 1..99. `model_tier` ∈ `primary|slow`. `head_sha`: `^[0-9a-f]{40}$`. `reason`: `^[A-Za-z0-9 _.:/#-]{0,200}$`. `idempotency_key`: `^[A-Za-z0-9._:-]{1,128}$`, unique per launch (e.g. `worker:123:3`).
 - review-recheck `mode` ∈ `review|auto-merge`. pm `mode` ∈ `replenish|decompose|client-error`.
 
-**Report** (Actions → bridge). Actions never calls `POST /internal/report` (outside Path B). Channel: Issue comment by `oc-worker-for-signature-studio[bot]` with line 1 `<!-- harness-v3:report {json} -->`:
+**Report** (Actions → bridge). Channel: Issue comment by `oc-worker-for-signature-studio[bot]` with line 1 `<!-- harness-v3:report {json} -->`:
 
 `{"event":"worker.pr_opened"|"worker.failed"|"pm.done"|"pm.failed","issue":N,"attempt":A,"idempotency_key":"<echo of dispatch key>","run_id":<int>,"pr":M (pr_opened only),"stage":"infra|spec|agent|judge|diff-review|open-pr" (failed only),"signature":"<16-hex sha256 prefix of normalized failure>" (failed only)}`
 
-`stage=infra` is non-substantive (8x identical → `infra_loop`); `stage=spec` (`task-accept.mjs` reject) halts immediately (`spec_invalid`). `auto-merge-gate.mjs` posts `<!-- harness-v3:codeql-blocked pr=#M sha=<40-hex> -->` (`oc-worker[bot]`, 1x/PR+SHA) → `ci.failed` (`CodeQL`).
+`stage=infra` is non-substantive (8x identical → `infra_loop`); `stage=spec` (`task-accept.mjs` reject) halts immediately (`spec_invalid`). `auto-merge-gate.mjs` posts `<!-- harness-v3:codeql-blocked pr=#M sha=<40-hex> -->` (`oc-worker[bot]`, 1x/PR+SHA) → `codeql.blocked`.
 
-## 6. Cron allowlist (`HRN-19`, `L-115`)
+## 6. Stateless Cron Reconciler (`HRN-19`, `L-115`, `L-140`)
 
-`scheduled()` (`*/2 * * * *`) enforces `MAX_SCHEDULED_SUBREQUESTS = 40` (counting `ghRest` retries + DO/KV calls, 10-subrequest reserve) and runs only 4 bounded tasks while `agent_kill_switch == "off"`:
-1. Drain kill-switch resume (`v3:kill_switch_resume`, ≤ 10 ticks, `L-119`: unblocked trusted `Ready` + deferred `InReview` rechecks), or steady-state sweep of `Ready` issues aged > 5m (`L-119`/`L-130`).
-2. Recover `Running` leases expired > 50m (> 180m total, `L-130`, max 8/tick) via `cron.lease_expired` (`ADR-002`/`ADR-008`).
-3. Flush due outbox entries (max 8/tick, atomic 60s lease).
-4. Sweep open same-repo `dependabot/*` → `main` non-draft PRs with `auto_merge == null` (max 3/tick) via `dependabot.ts`.
-
-Cron never restarts `Halted`, `Backlog`, or non-deferred `InReview` issues. Adding a task requires amending this list and `spec/bridge/cron.test.mjs`.
+`scheduled()` (`*/2 * * * *`) enforces `MAX_SCHEDULED_SUBREQUESTS = 40` (counting all GraphQL/REST calls and retries, with reserve) and runs strictly while `agent_kill_switch == "off"`:
+1. Fetches live board snapshot (open issues + open PRs + recently closed issues) in ~5 GraphQL subrequests.
+2. Syncs closed issues to `Done` and closes orphan `agent/issue-*` PRs (`L-126`).
+3. Reconciles open trusted `Task` issues & open agent PRs via pure `policy.ts` (prioritizing auto-merge/review dispatches, unblocked launches, PR fixes, stale `>= 180m` recoveries, and Project #3 status drift fixes such as fake `Ready` blocked cards → `Backlog`). Never restarts `needs-owner` tasks.
+4. Sweeps open same-repo `dependabot/*` → `main` non-draft PRs with `auto_merge == null` (max 3/tick) via stateless `dependabot.ts`.
 
 ## 7. Bridge deploy and rollback (`cf` CLI only)
 
-Never run `wrangler` or `bws` locally (`L-032`, `L-132`). The kill-switch window is ≤ 15 min (`L-122`, `L-134`). `KILL_SWITCH_KV_ID` and `BRIDGE_BASE_URL` come from the operator environment and are never committed.
+Never run `wrangler` or `bws` locally (`L-032`, `L-132`). `BRIDGE_BASE_URL` comes from the operator environment and is never committed.
 
 ```bash
 # 0. Record the live version for rollback
 cf workers deployments list --worker signature-studio-project-bridge
 cf workers versions list --worker signature-studio-project-bridge --per-page 5
-# 1. Pause launches (webhooks still recorded; ClientErrorBridge unaffected)
-cf kv keys put agent_kill_switch --namespace-id "$KILL_SWITCH_KV_ID" --body "on"
-curl -fsS "$BRIDGE_BASE_URL/kill-switch"          # {"enabled":true}
-# 2. Validate locally, no upload
+# 1. Validate locally, no upload
 cd pm-work/project-bridge && cf deploy --dry-run
-# 3. Upload an immutable version
-cf workers versions create --worker signature-studio-project-bridge --message "<change>"
-# 4. Atomic 100% cutover
-cf workers deployments create --worker signature-studio-project-bridge --version <NEW_VERSION_ID>
-# 5. Smoke
-curl -fsS "$BRIDGE_BASE_URL/health"               # {"ok":true,...}
-curl -fsS "$BRIDGE_BASE_URL/kill-switch"          # {"enabled":true}
-# 6. Hydrate empty DO if needed via HMAC-signed POST /internal/seed (insert-only); purge legacy V2 keys from BRIDGE_STATE_KV (L-103)
-# 7. Resume
-cf kv keys put agent_kill_switch --namespace-id "$KILL_SWITCH_KV_ID" --body "off"
+# 2. Deploy stateless Worker
+cf deploy --message "<change>"
+# 3. Smoke
+curl -fsS "$BRIDGE_BASE_URL/health"               # {"ok":true,"version":"v3-stateless","stateless":true,...}
 curl -fsS "$BRIDGE_BASE_URL/kill-switch"          # {"enabled":false}
 ```
 
-Rollback on any anomaly: set the kill switch to `on`, then run `cf workers deployments create --worker signature-studio-project-bridge --version <PREV_VERSION_ID>`, smoke-check, and set it back to `off`.
+Rollback on any anomaly: run `cf workers deployments create --worker signature-studio-project-bridge --version <PREV_VERSION_ID>` and smoke-check.
 
-Public routes: `GET /health`, `GET /kill-switch`, `POST /webhook` (HMAC-SHA256); all else 404. HMAC-authenticated (`BRIDGE_INTERNAL_SECRET`) operator routes: `POST /internal/report` (server-side, unused by Actions) and `POST /internal/seed` (insert-only GitHub→DO reconciliation; schema-validated, `authorTrusted` defaults `false`, `InReview` requires `activePrNumber`/`activePrSha`, `Running` initializes `leaseExpiresAt`).
+Public routes only: `GET /health`, `GET /kill-switch`, `POST /webhook` (HMAC-SHA256); all else 404.
 
 ## 8. Operator discipline
 
 - The kill switch is an emergency brake only (`L-122`): runaway loops, mass corruption or quota burn, or an unavoidable short production cutover. Never flip it for routine harness development, CI waits or debugging.
-- Harness maintainers do not intervene in product Issues, Project #3 fields or `agent/issue-*` PRs (`L-116`). Event-chain transitions must never leave silent dead-ends, and maintainers alternate between live monitoring and tested harness PRs (`L-116`). Protected paths need a human merge.
+- Harness maintainers do not intervene in product Issues, Project #3 fields or `agent/issue-*` PRs (`L-116`). Protected paths need a human merge.
 - Owner directives go in the ledger only. Agent designs go in `docs/DECISIONS.md` only (`HRN-12`).
 
 ## 9. Secrets and variables (names only)
@@ -135,8 +109,8 @@ Public routes: `GET /health`, `GET /kill-switch`, `POST /webhook` (HMAC-SHA256);
 |---|---|
 | Repo secrets | `R2_CACHE_ASSETS_ACCESS_KEY_ID`, `R2_CACHE_ASSETS_SECRET_ACCESS_KEY`, `R2_ARTIFACT_ACCESS_KEY_ID`, `R2_ARTIFACT_SECRET_ACCESS_KEY`, `CLOUDFLARE_API_TOKEN`, `GH_APP_CLIENT_ID`, `GH_APP_PEM`, `GH_REVIEW_APP_CLIENT_ID`, `GH_REVIEW_APP_PEM`, `BWS_ACCESS_TOKEN`; optional `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` (post-deploy check warns and skips when absent) |
 | Repo variables | `OPENCODE_MODEL`, `OPENCODE_MODEL_SLOW`, `OPENCODE_OIDC_CLIENT_ID`, `CLOUDFLARE_ACCOUNT_ID`, `GH_APP_INSTALLATION_ID`, `GH_REVIEW_APP_INSTALLATION_ID` |
-| Bridge Worker secrets | `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET`, optional `BRIDGE_INTERNAL_SECRET` |
-| Bridge Worker vars/bindings | `DISPATCH_MODE` (`comment-router` only; Path A requires adding `workflow_dispatch` triggers + `actions: write` per ADR-008), `BRIDGE_STATE_DO`, `KILL_SWITCH_KV` (read-only in code), `BRIDGE_STATE_KV` |
+| Bridge Worker secrets | `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET` |
+| Bridge Worker vars/bindings | `DISPATCH_MODE` (`comment-router` only), **`KILL_SWITCH_KV` ONLY** (read-only in code; **zero DO, zero other bindings per `L-140`**) |
 
 Bitwarden secret identifiers live only in `.github/actions/setup-opencode/action.yml` (`L-132`).
 

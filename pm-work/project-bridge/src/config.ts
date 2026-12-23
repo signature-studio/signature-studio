@@ -1,6 +1,6 @@
 import type { DispatchMode, ProjectStatus } from "./types.ts";
 
-export const BRIDGE_VERSION = "v3" as const;
+export const BRIDGE_VERSION = "v3-stateless" as const;
 
 export const TRUSTED_OPERATOR_LOGINS = ["pycabbage"] as const;
 
@@ -25,27 +25,28 @@ export const FSM_THRESHOLDS = {
   maxDecomposeRequests: 3,
   maxPmDecomposed: 3,
   decomposeCadence: 3,
-  leaseMs: 130 * 60_000,
   staleRecoveryMs: 180 * 60_000,
+  pmActiveWindowMs: 45 * 60_000,
   infraRetryBackoffMs: 60_000,
   mergeConflictCooldownMs: 5 * 60_000,
   autoMergeRecheckCooldownMs: 120_000,
+  autoMergeRetryAfterMs: 5 * 60_000,
+  maxAutoMergeRechecksPerSha: 4,
+  reviewEnsureGraceMs: 3 * 60_000,
+  maxReviewEnsurePerSha: 2,
   /** #1378: at most one same-SHA dependabot-ci (4x E2E) re-run per window; otherwise gate-only re-check. */
   dependabotCiRetryCooldownMs: 6 * 60 * 60_000,
   maxClientErrorRedrives: 2,
   clientErrorRedriveCooldownMs: 60_000,
   maxMqRecheckPerSha: 1,
-  idempotencyRetentionMs: 7 * 24 * 60 * 60_000,
-  outboxMaxAttempts: 5,
-  outboxBaseRetryMs: 15_000,
 } as const;
 
 export const CRON_LIMITS = {
-  maxResumeTicks: 10,
-  maxLaunchesPerSweep: 20,
-  maxDeadRecoveriesPerTick: 8,
-  maxDependabotSweepPerTick: 3,
   maxScheduledSubrequests: 40,
+  maxActionsPerTick: 12,
+  maxDependabotSweepPerTick: 3,
+  maxOpenIssuePages: 3,
+  maxOpenPrPages: 2,
 } as const;
 
 export const DEFAULT_DISPATCH_MODE: DispatchMode = "comment-router";
@@ -55,7 +56,6 @@ export const BRIDGE_CONFIG = {
   repo: "signature-studio",
   repoFull: "signature-studio/signature-studio",
   apiBase: "https://api.github.com",
-  doSingletonName: "signature-studio/signature-studio",
   projectId: "PVT_kwDOFElKxM4Bsk_I",
   statusFieldId: "PVTSSF_lADOFElKxM4Bsk_Izhqygbw",
   statusOptions: {
@@ -66,9 +66,6 @@ export const BRIDGE_CONFIG = {
     Done: "98236657",
   } satisfies Record<ProjectStatus, string>,
   killSwitchKey: "agent_kill_switch",
-  killSwitchResumeStateKey: "v3:kill_switch_resume",
-  clientErrorKvPrefix: "v3:client_error_fp:",
-  clientErrorWindowPrefix: "v3:client_error_window:",
   clientErrorMarkerPrefix: "<!-- project-bridge:client-error ",
   clientErrorTriageMarker: "<!-- harness-v3:client-error-triage -->",
   clientErrorStatsStart: "<!-- project-bridge:client-error-stats:start -->",
@@ -78,6 +75,8 @@ export const BRIDGE_CONFIG = {
   clientErrorRedriveExhaustedMarker: "<!-- harness-v3:client-error:redrive-exhausted -->",
   dispatchMarkerPrefix: "<!-- harness-v3:dispatch ",
   reportMarkerPrefix: "<!-- harness-v3:report ",
+  haltMarkerPrefix: "<!-- harness-v3:halt ",
+  resetMarkerPrefix: "<!-- harness-v3:reset ",
   orphanPrClosedPrefix: "<!-- harness-v3:orphan-pr-closed ",
   agentBranchPrefix: "agent/issue-",
   dependabotBranchPrefix: "dependabot/",
@@ -120,6 +119,19 @@ export const parseBlockedByFromBody = (body: unknown): number[] => {
     }
   }
   return [...found].sort((a, b) => a - b);
+};
+
+export const parseProjectStatusName = (raw: unknown): ProjectStatus | null => {
+  switch (raw) {
+    case "Backlog":
+    case "Ready":
+    case "In progress":
+    case "In review":
+    case "Done":
+      return raw;
+    default:
+      return null;
+  }
 };
 
 export const resolveDispatchMode = (raw: unknown): DispatchMode => {

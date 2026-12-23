@@ -170,7 +170,7 @@ export function buildWorkerOpenCodeConfig(tier, models = {}) {
   };
 }
 
-/** Deterministic normalized failure signature hash for BridgeStateDO consecutive-identical-failure halting. */
+/** Deterministic normalized failure signature hash for oc-bridge consecutive-identical-failure halting. */
 export function normalizeFailureSignature(stage = 'agent', detail = '') {
   const normalized = String(detail ?? '')
     .toLowerCase()

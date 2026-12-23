@@ -1,5 +1,5 @@
 // spec/harness/worker-spec-halt.test.mjs
-// End-to-end producer -> redact -> report -> BridgeStateDO verification for pre-agent stage=spec
+// End-to-end producer -> redact -> report -> stateless oc-bridge verification for pre-agent stage=spec
 // immediate halt (spec_invalid) and anti-forgery enforcement when agent ran.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -9,7 +9,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { BOT_LOGINS } from '../../pm-work/project-bridge/src/config.ts';
-import { createInitialIssueRecord, transition } from '../../pm-work/project-bridge/src/state-machine.ts';
+import { reconcileIssue } from '../../pm-work/project-bridge/src/policy.ts';
 import { installCloudflareShim } from '../bridge/_helpers.mjs';
 
 installCloudflareShim();
@@ -43,7 +43,7 @@ function initGitRepo(repoDir) {
   return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
 }
 
-describe('worker stage=spec producer -> redact -> report -> BridgeStateDO fast-halt', () => {
+describe('worker stage=spec producer -> redact -> report -> stateless oc-bridge fast-halt', () => {
   it('prep.sh emits stage=spec + spec-error.txt on rejected accept, redact preserves pre-agent spec, and Bridge halts immediately', () => {
     withTempDir((dir) => {
       const repoDir = path.join(dir, 'repo');
@@ -176,7 +176,8 @@ exit 0
       const commentBody = fs.readFileSync(postedBodyFile, 'utf8');
       assert.match(commentBody, /topbar\/hint\/tooltip/);
 
-      // 4. BridgeStateDO webhook normalization + FSM halts immediately with spec_invalid and zero retries
+      // 4. Stateless oc-bridge webhook normalization + live policy halts immediately with spec_invalid and zero retries
+      const now = 1_700_000_000_000;
       const normalized = normalizeWebhook(
         'issue_comment',
         {
@@ -184,30 +185,43 @@ exit 0
           repository: { full_name: REPO_FULL },
           sender: { login: BOT_LOGINS.worker, type: 'Bot' },
           issue: { number: 2662, state: 'open' },
-          comment: { body: commentBody },
+          comment: { body: commentBody, created_at: new Date(now).toISOString() },
         },
-        false,
-        'del-spec-e2e',
+        now,
       );
-      assert.equal(normalized.kind, 'issue-event');
-      assert.equal(normalized.event.type, 'worker.failed');
-      assert.equal(normalized.event.stage, 'spec');
+      assert.equal(normalized.kind, 'reconcile-issue');
+      assert.equal(normalized.trigger, 'worker.failed');
 
-      const now = 1_700_000_000_000;
-      const running = {
-        ...createInitialIssueRecord(2662, { isTask: true, authorTrusted: true }, now - 10_000),
-        state: 'Running',
-        attemptCount: 1,
+      const snap = {
+        issueNumber: 2662,
+        nodeId: 'I_2662',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_2662',
+        projectStatus: 'In progress',
+        comments: [
+          {
+            authorLogin: BOT_LOGINS.bridge,
+            body: '<!-- harness-v3:dispatch {"target":"worker","issue":2662,"attempt":1,"model_tier":"primary","idempotency_key":"worker:2662:1"} -->',
+            createdAtMs: now - 10_000,
+          },
+          normalized.incomingComment,
+        ],
+        openPr: null,
       };
-      const next = transition(running, 2662, normalized.event, now);
-      assert.equal(next.next.state, 'Halted');
-      assert.equal(next.next.haltedReason, 'spec_invalid');
+      const plan = reconcileIssue(snap, { trigger: 'worker.failed', killSwitch: false, nowMs: now });
+      assert.equal(plan.desiredStatus, 'Backlog');
+      assert.equal(plan.haltedReason, 'spec_invalid');
       assert.equal(
-        next.effects.some((e) => e.kind === 'add-label' && e.label === 'needs-owner'),
+        plan.effects.some((e) => e.kind === 'add-label' && e.label === 'needs-owner'),
         true,
       );
       assert.equal(
-        next.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'schedule-retry-alarm'),
+        plan.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'dispatch-pm'),
         false,
       );
     });
