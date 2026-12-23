@@ -1,0 +1,3 @@
+# OTT (Effects, Xfer Records; an external VST3 module of the OTT installer, Issue #1838, Issue #2949). hook: none (a VST3 module has no Delphi hook points). omit: - (none). args: --pdata.
+key	guest	role	sha256	size	hook	args	omit
+effects.ott.ott.dll	VST3\OTT.vst3	本体	8965c7114506d7a74361233c418b0988ebbd0f7a59d602b9a469c83e31f6fd5a	3244032	none	--pdata	-

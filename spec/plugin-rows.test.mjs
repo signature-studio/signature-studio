@@ -336,6 +336,11 @@ try {
   const vitalPe = pe(FFMPEG.length);
   const vitalSizeOfImage = 0x10000 * (FFMPEG.length + 1);
   const vitalSha = createHash('sha256').update(vitalPe).digest('hex');
+  // OTT.vst3(Issue #2949): image-sizes.mjs は Vital と同じく、外部の表の行と木の実物で計測する
+  const ottGuest = 'OTT.vst3';
+  const ottPe = pe(FFMPEG.length + 1);
+  const ottSizeOfImage = 0x10000 * (FFMPEG.length + 2);
+  const ottSha = createHash('sha256').update(ottPe).digest('hex');
   // 一時の木で script を走らせる。omit の DLL は木に置かない
   const sizeRun = (omit, { wrongHash = false, image = vitalSizeOfImage } = {}) => {
     const dir = fs.mkdtempSync(path.join(tmp, 'sz-'));
@@ -346,11 +351,12 @@ try {
     const installer = FFMPEG.map((g, i) => `${g}\t${0x200 + i}\t${createHash('sha256').update(pe(i)).digest('hex')}\tdll\t\n`);
     fs.writeFileSync(path.join(dir, 'inputs/installer-files.tsv'), `# 注釈\nguest\tbytes\tsha256\tkind\timports\n${installer.join('')}Shared\\ffmpeg\\readme.txt\t\t\tother\t\n`);
     const inventory = readRepo('inputs/external-plugins.tsv').split('\n')[0];
-    fs.writeFileSync(path.join(dir, 'inputs/external-plugins.tsv'), `${inventory}\nVital\tVitalInstaller.exe\tVST3\t${vitalGuest}\t${vitalPe.length}\t${image}\t\t-\t-\t${wrongHash ? '0'.repeat(64) : vitalSha}\n`);
-    if (omit !== vitalGuest) {
-      const f = path.join(dir, 'lift/out-app/external-vst3/vital', vitalGuest);
+    fs.writeFileSync(path.join(dir, 'inputs/external-plugins.tsv'), `${inventory}\nVital\tVitalInstaller.exe\tVST3\t${vitalGuest}\t${vitalPe.length}\t${image}\t\t-\t-\t${wrongHash ? '0'.repeat(64) : vitalSha}\nOTT\tInstall_Xfer_OTT_137.exe\tVST3\t${ottGuest}\t${ottPe.length}\t${ottSizeOfImage}\t\t-\t-\t${ottSha}\n`);
+    for (const [folder, guest, pe] of [['vital', vitalGuest, vitalPe], ['ott', ottGuest, ottPe]]) {
+      if (omit === guest) continue;
+      const f = path.join(dir, 'lift/out-app/external-vst3', folder, guest);
       fs.mkdirSync(path.dirname(f), { recursive: true });
-      fs.writeFileSync(f, vitalPe);
+      fs.writeFileSync(f, pe);
     }
     FFMPEG.forEach((g, i) => {
       if (g === omit) return;
@@ -366,9 +372,9 @@ try {
     return [c[3], Number(c[2])];
   });
   const full = sizeRun(null);
-  ok('image-sizes: FFmpeg 8 行は installer の順で、その後に Vital の実測行が出る。木に無い plugin-classes の行は left out のまま',
+  ok('image-sizes: FFmpeg 8 行は installer の順で、その後に Vital・OTT の実測行が出る。木に無い plugin-classes の行は left out のまま',
     [full.status, outRows(full.out), full.err.includes(`left out (no DLL of the tree): ${ABSENT}`)],
-    [0, [...FFMPEG.map((g, i) => [g, 0x10000 * (i + 1)]), [vitalGuest, vitalSizeOfImage]], true]);
+    [0, [...FFMPEG.map((g, i) => [g, 0x10000 * (i + 1)]), [vitalGuest, vitalSizeOfImage], [ottGuest, ottSizeOfImage]], true]);
   const miss = sizeRun(ILVIDEO);
   ok('image-sizes: 8 本のうち ILVideo_x64.dll が木に無ければ、終了コード 1 で、標準出力は空。名前は標準エラーに出る',
     [miss.status, miss.out, miss.err.includes(`required DLL is not in the tree: ${ILVIDEO}`)], [1, '', true]);
@@ -389,6 +395,10 @@ const vitalInventory = fs.readFileSync(path.join(ROOT, 'inputs/external-plugins.
 const vitalImageRows = fs.readFileSync(path.join(ROOT, 'inputs/plugin-image-sizes.tsv'), 'utf8').split(/\r?\n/).map((l) => l.split('\t')).filter((c) => c[3] === 'Vital.vst3');
 ok('Vital: inputs/external-plugins.tsv の SizeOfImage は実測の 18329600', vitalInventory[5], '18329600');
 ok('Vital: inputs/plugin-image-sizes.tsv は 1 行で、SHA-256・大きさ・SizeOfImage が外部の表と一致', vitalImageRows.map((c) => [c[0], c[1], c[2]]), [[vitalInventory[9], vitalInventory[4], vitalInventory[5]]]);
+// Issue #2949 (OTT.vst3): the SizeOfImage 3284992 measured from the extracted PE, the same in both inventory tables.
+const ottInventory = fs.readFileSync(path.join(ROOT, 'inputs/external-plugins.tsv'), 'utf8').split(/\r?\n/).map((l) => l.split('\t')).find((c) => c[0] === 'OTT');
+const ottImageRows = fs.readFileSync(path.join(ROOT, 'inputs/plugin-image-sizes.tsv'), 'utf8').split(/\r?\n/).map((l) => l.split('\t')).filter((c) => c[3] === 'OTT.vst3');
+ok('OTT: inputs/external-plugins.tsv の SizeOfImage は実測の 3284992、plugin-image-sizes.tsv は 1 行で一致', [ottInventory[5], ottImageRows.map((c) => [c[0], c[1], c[2]])], ['3284992', [[ottInventory[9], ottInventory[4], ottInventory[5]]]]);
 
 // Issue #2244 (PIN-03): inputs/plugin-bases.tsv is the append-only base table of the plugin images. Its rows are in base order, 64 KiB aligned, not
 // overlapping, below GLOBAL_BASE (0x48000000), and each size is the SizeOfImage of its DLL (inputs/plugin-image-sizes.tsv, by SHA-256) aligned up.
