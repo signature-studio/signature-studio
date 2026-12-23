@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 const mainSrc = readFileSync(new URL('../../src/main.ts', import.meta.url), 'utf8');
+const automatedSrc = readFileSync(new URL('../../src/perf/automated-browser.ts', import.meta.url), 'utf8');
 const workerSrc = readFileSync(new URL('../../src/engine/worker.ts', import.meta.url), 'utf8');
 const hookSrc = readFileSync(new URL('../../src/audio/worker-hook.ts', import.meta.url), 'utf8');
 const appStart = mainSrc.indexOf('const app: AppApi = {');
@@ -47,13 +48,28 @@ const TELEMETRY = [
   'statusText',
 ];
 
-describe('window.__app (WEB-18): the telemetry stays, the input and read-back calls are gone', () => {
-  it('GUARD: window.__app is published once with a fixed descriptor and is never assigned again', () => {
+describe('window.__app (WEB-18, Issue #3074): the telemetry stays, the input and read-back calls are gone, and only an automated browser gets it', () => {
+  it('GUARD: window.__app is published once, only when isAutomatedBrowser(navigator), with a fixed descriptor, and is never assigned again', () => {
     expect(mainSrc.match(/Object\.defineProperty\(window, '__app'/g)).toHaveLength(1);
+    expect(mainSrc).toMatch(/^import \{ isAutomatedBrowser \} from '\.\/perf\/automated-browser\.ts';$/m);
     expect(mainSrc).toMatch(
-      /Object\.defineProperty\(window, '__app', \{ value: app, writable: false, configurable: false, enumerable: false \}\);/,
+      /^if \(isAutomatedBrowser\(navigator\)\)\n {2}Object\.defineProperty\(window, '__app', \{ value: app, writable: false, configurable: false, enumerable: false \}\);/m,
     );
     expect(mainSrc).not.toMatch(/window\.__app\s*=[^=]/);
+  });
+
+  it('GUARD: no environment variable, URL parameter or build variable decides the publishing (L-002)', () => {
+    const gate = mainSrc.slice(
+      mainSrc.indexOf('// Issue #3074'),
+      mainSrc.indexOf("Object.defineProperty(window, '__app'"),
+    );
+    expect(gate).toContain('if (isAutomatedBrowser(navigator))');
+    expect(gate).not.toMatch(/import\.meta\.env|process\.env|location\.search|URLSearchParams/);
+  });
+
+  it('GUARD: the automated-browser gate reads navigator.webdriver only, never the user agent (Issue #3074: a person can set the user agent)', () => {
+    expect(automatedSrc).toMatch(/nav\.webdriver === true/);
+    expect(automatedSrc).not.toMatch(/userAgent|HeadlessChrome/);
   });
 
   it('GUARD: no input injection, redraw or GL read-back is exposed on window.__app', () => {

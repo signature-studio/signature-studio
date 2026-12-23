@@ -97,6 +97,7 @@ import { FPS_SAMPLE_MS, sampledFrameRate } from './engine/raf-frame-rate.ts';
 import { browserDisplayHost } from './perf/display-host.ts';
 import { engineExitMessage, engineStopFacts, type EngineStop } from './perf/exit-message.ts';
 import { warnsOf } from './perf/warns.ts';
+import { isAutomatedBrowser } from './perf/automated-browser.ts';
 import { inputLatencyStats, PerfRecorder } from './perf/stats.ts';
 import { installAudio } from './audio/install.ts';
 import { FileDialogView, SavedFilesView } from './ui/filedlg.ts';
@@ -460,8 +461,10 @@ const app: AppApi = {
     client.exitRequest();
   },
 };
-// WEB-18: the descriptor is fixed, so no script on the page can replace or redefine the telemetry object
-Object.defineProperty(window, '__app', { value: app, writable: false, configurable: false, enumerable: false });
+// Issue #3074: window.__app is the automated tests' observation surface (the telemetry, the window table, the pictures' read-back), so only an automated browser gets it
+// (perf/automated-browser.ts). WEB-18: the descriptor is fixed, so no script on the page can replace or redefine it.
+if (isAutomatedBrowser(navigator))
+  Object.defineProperty(window, '__app', { value: app, writable: false, configurable: false, enumerable: false });
 // Issue #1385: a page that is left (a reload, a close) asks FL to close, so that the files FL keeps open (a saved project) are closed and kept. pagehide only: visibilitychange also fires when the
 // person switches to another tab, and FL must not close then.
 window.addEventListener('pagehide', () => {
