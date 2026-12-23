@@ -94,6 +94,25 @@ describe('headless pre-boot persistent storage check (L-106 zero custom UI)', ()
     expect(persist).not.toHaveBeenCalled();
   });
 
+  it('a probe the check could not remove is reported on the result, and the start goes on (WEB-07)', async () => {
+    const dir = fakeWorkingDir();
+    vi.spyOn(dir, 'removeEntry').mockRejectedValue(
+      Object.assign(new Error('locked'), { name: 'NoModificationAllowedError' }),
+    );
+    const env: StorageGateEnv = {
+      navigator: {
+        storage: {
+          getDirectory: async () => dir,
+          persisted: async () => true,
+          persist: async () => true,
+        },
+      },
+    };
+    const r = await checkPersistentStorage({ env });
+    expect(r).toMatchObject({ ok: true, status: 'granted', persisted: true });
+    expect(r.leftover).toContain('.ss-probe-');
+  });
+
   it('calls persist() when not yet persisted and succeeds when granted', async () => {
     const persist = vi.fn(async () => true);
     const env: StorageGateEnv = {

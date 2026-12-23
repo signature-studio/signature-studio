@@ -14,6 +14,7 @@ import { IdleTrace } from './idle-trace.ts';
 import { ReportThrottle } from './report-throttle.ts';
 import { TaskbarReport } from './taskbar-report.ts';
 import { DetachedReport } from './detached-report.ts';
+import { StorageNotice } from './storage-notice.ts';
 import type {
   EngineToRender,
   FromWorker,
@@ -60,8 +61,9 @@ const post = (m: FromWorker, transfer: Transferable[] = []): void => self.postMe
 const log = (level: 'info' | 'warn' | 'error', text: string): void => post({ t: 'log', level, text });
 const mark = (name: string, detail?: Record<string, unknown>): void =>
   post({ t: 'mark', name, abs: nowAbs(), ...(detail ? { detail } : {}) });
-/** WEB-07: a registry write the store could not make is told to the page; not fatal (the engine goes on, and the change is not kept) */
-const storageFault = (message: string): void => post({ t: 'error', phase: 'registry', message, fatal: false });
+/** WEB-07: a registry or host-file write the engine could not keep is told to the page; not fatal (the engine goes on, and the change is not kept). It is queued for the engine's MessageBoxW notice (storage-notice.ts) */
+const storageNotice = new StorageNotice((message) => post({ t: 'error', phase: 'storage', message, fatal: false }));
+const storageFault = (message: string): void => storageNotice.fault(message);
 
 /** Issue #1314: how long a read of a lazy file waits for its bytes before it fails (lazy-file.ts) */
 const LAZY_TIMEOUT_MS = 120000;
@@ -800,6 +802,7 @@ function onEngineIdle(n: number, nowTicks: number, nextTicks: number): void {
   pollSavedFiles();
   pollFrameRateLabel();
   pollCpuLoadLabel();
+  storageNotice.deliver(() => fruity?.storageNotice() ?? false);
   ensureDriver();
   drainRing(); // the page's input waits in the ring: it is queued now, in order, and given to the engine by onIdle below
   if (driver) driver.onIdle(n, nowTicks, nextTicks);

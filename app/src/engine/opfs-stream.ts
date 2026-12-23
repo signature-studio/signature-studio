@@ -52,6 +52,14 @@ export class OpfsDroppedOpenError extends OpfsStreamError {
   }
 }
 
+/** a create or a move refused because the name is taken (in OPFS, or by a mounted file): the browser's storage worked, so this is not a storage failure */
+export class OpfsNameConflictError extends OpfsStreamError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OpfsNameConflictError';
+  }
+}
+
 /** the most handles the pool keeps open for files nobody pins; a pinned file does not count against the cap (it is never closed by it) */
 export const MAX_OPEN_HANDLES = 64;
 
@@ -285,6 +293,7 @@ const stageLockName = (stage: string): string => `ss-user-save:${stage}`;
 /** the store of the user's files under an OPFS directory: `path` is the slash-separated path below `root` (e.g. "Users/user/Documents/a.flp") */
 export function opfsStreamStore(
   root: () => Promise<OpfsDirLike>,
+  onCleanupFault?: (message: string) => void,
 ): OpfsUserFileStore & { sweepStages(): Promise<void> } {
   const dirOf = async (parts: readonly string[], create: boolean): Promise<OpfsDirLike> => {
     let d = await root();
@@ -336,7 +345,10 @@ export function opfsStreamStore(
         await fs.write('/' + stage, source);
         return stage;
       } catch (e) {
-        await removePath(stage).catch(() => {});
+        // the write's error is the one thrown: a stage that stays behind is swept by the next session
+        await removePath(stage).catch((r: unknown) =>
+          onCleanupFault?.(`OPFS cleanup failed for ${stage}: ${String(r)}`),
+        );
         throw e;
       }
     },
@@ -419,17 +431,23 @@ export class OpfsUserFiles {
   private readonly fileMutations = new Map<string, Promise<unknown>>();
   private readonly store: OpfsUserFileStore;
   private readonly fs: Pick<OpfsFs, 'exists' | 'move'>;
-  private readonly onFault: ((message: string) => void) | undefined;
+  /** a cleanup that failed after the change it cleans up was kept (or after the primary error was thrown): the page's log only, never a storage notice */
+  private readonly onCleanupFault: ((message: string) => void) | undefined;
   private mutations: Promise<void> = Promise.resolve();
 
-  constructor(store: OpfsUserFileStore, fs: Pick<OpfsFs, 'exists' | 'move'>, onFault?: (message: string) => void) {
+  constructor(
+    store: OpfsUserFileStore,
+    fs: Pick<OpfsFs, 'exists' | 'move'>,
+    onFault?: (message: string) => void,
+    onCleanupFault?: (message: string) => void,
+  ) {
     this.pool = new OpfsStreamPool(store, MAX_OPEN_HANDLES, (message, handle) => {
       this.evictionFailed(handle);
       onFault?.(message);
     });
     this.store = store;
     this.fs = fs;
-    this.onFault = onFault;
+    this.onCleanupFault = onCleanupFault;
   }
 
   /** a handle that the cap closed, and whose commit failed: when it is a save's stage, the bytes may not be on disk, so the save is refused as a failed write is */
@@ -511,7 +529,7 @@ export class OpfsUserFiles {
   async create(entry: OpfsEntry): Promise<number> {
     const previous = this.byGuestPath(entry.guestPath);
     if (await this.fs.exists('/' + entry.path))
-      throw new OpfsStreamError(`OPFS destination already exists: ${entry.path}`);
+      throw new OpfsNameConflictError(`OPFS destination already exists: ${entry.path}`);
     const id = this.register(entry);
     let opened = false;
     try {
@@ -519,7 +537,8 @@ export class OpfsUserFiles {
       opened = true;
       // The file may have appeared between the lookup and opening the handle.
       // Explicit replacement uses a mounted VFS node instead of this create path.
-      if (this.pool.size(entry.path) !== 0) throw new OpfsStreamError(`OPFS destination already exists: ${entry.path}`);
+      if (this.pool.size(entry.path) !== 0)
+        throw new OpfsNameConflictError(`OPFS destination already exists: ${entry.path}`);
       return id;
     } catch (e) {
       // a file that was already mounted keeps its previous entry (size and time): its file is still in OPFS with its old bytes
@@ -527,7 +546,7 @@ export class OpfsUserFiles {
       else this.forget(id, entry);
       if (opened) this.pool.close(entry.path);
       // an open that failed may have created the file (the lookup above found none): it is removed, so that the name is free again and no empty file is mounted after a reload
-      else if (!previous) await this.pool.remove(entry.path).catch(() => {});
+      else if (!previous) await this.pool.remove(entry.path).catch((r: unknown) => this.cleanupFailed(entry.path, r));
       throw e;
     }
   }
@@ -563,14 +582,14 @@ export class OpfsUserFiles {
     const newKey = guestPath.toLowerCase();
     // the fallback of a move is a copy, which overwrites: a file that is in OPFS but not mounted is refused here, before any handle is closed
     if (path !== old.path && (await this.fs.exists('/' + path)))
-      throw new OpfsStreamError(`OPFS destination already exists: ${path}`);
+      throw new OpfsNameConflictError(`OPFS destination already exists: ${path}`);
     const updates: [number, OpfsEntry][] = [];
     for (const [key, id] of this.ids) {
       if (key !== oldKey && !key.startsWith(oldKey + '\\')) continue;
       const entry = this.entries[id]!;
       const other = this.ids.get(newKey + key.slice(oldKey.length));
       if (other !== undefined && other !== id)
-        throw new OpfsStreamError(`OPFS destination already mounted: ${guestPath}`);
+        throw new OpfsNameConflictError(`OPFS destination already mounted: ${guestPath}`);
       this.pool.close(entry.path);
       updates.push([id, entry]);
     }
@@ -698,7 +717,12 @@ export class OpfsUserFiles {
     this.failed.delete(path);
     this.unpublishable.delete(path);
     // Cleanup cannot turn a successfully published save into a failed one.
-    await this.pool.remove(stage).catch((e: unknown) => this.onFault?.(`OPFS save cleanup failed: ${String(e)}`));
+    await this.pool.remove(stage).catch((e: unknown) => this.cleanupFailed(stage, e));
+  }
+
+  /** a stage (or a file a failed create left) that could not be removed: the change it belonged to is decided, so it is only logged */
+  private cleanupFailed(path: string, e: unknown): void {
+    this.onCleanupFault?.(`OPFS cleanup failed for ${path}: ${String(e)}`);
   }
 
   async shutdown(): Promise<void> {

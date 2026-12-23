@@ -228,6 +228,187 @@ it.skipIf(!hasJspi())(
 );
 
 it.skipIf(!hasJspi())(
+  'a malformed file dialog answer is refused and only logged: it is not a storage write, so no storage notice is queued and no entry is registered (WEB-07)',
+  async () => {
+    const storageFault = vi.fn();
+    const log = vi.fn();
+    const files = new OpfsUserFiles(
+      opfsStreamStore(async () => ({}) as OpfsDirLike),
+      {
+        exists: async () => false,
+        move: async () => '',
+      },
+    );
+    const rt = new WasmRuntime({
+      args: [],
+      env: {},
+      hostFiles: new HostFiles(() => null),
+      xmod: new XmodLoader(
+        '/',
+        [],
+        () => null,
+        () => null,
+      ),
+      stdout() {},
+      stderr() {},
+      log,
+      onExit() {},
+      onRuntimeInitialized() {},
+      onIdle() {},
+      onThreadFailed() {},
+      memoryOptions: { initial: 2, maximum: 4, shared: true },
+      userFiles: files,
+      storageFault,
+      fileDlg() {},
+    });
+    const { memory, instance } = await rt.instantiate(opfsModule());
+    const ex = instance.exports as Record<string, (...args: never[]) => number>;
+    const pick = ex.ss_filedlg_host_pick as (p: number) => number;
+    const poll = wrapPromising(ex.ss_filedlg_host_poll as () => number);
+    const heap = new Uint8Array(memory.buffer);
+    heap.set(new TextEncoder().encode('{}\0'), 64);
+    const answers = [
+      {
+        ok: true,
+        items: [
+          {
+            role: 'R',
+            path: 'C:\\Users\\user\\bad:name.wav',
+            opfs: { path: '/Users/user/bad.wav', size: 1, modified: 1 },
+          },
+        ],
+      },
+      { ok: true, items: [{ role: 'E', path: 'C:\\Users\\user\\Documents\\nometa.flp' }] },
+    ];
+    for (const [i, answer] of answers.entries()) {
+      expect(pick(64)).toBe(0);
+      expect(rt.answerFileDlg(i + 1, answer)).toBe(true);
+      const result = await poll();
+      expect(new TextDecoder().decode(heap.slice(result, heap.indexOf(0, result)))).toBe('CANCEL');
+    }
+    expect(log).toHaveBeenCalledWith('warn', expect.stringContaining('file dialog answer refused'));
+    expect(storageFault).not.toHaveBeenCalled();
+    expect(files.byGuestPath('C:\\Users\\user\\bad:name.wav')).toBeUndefined();
+  },
+);
+
+/** the guest's create and move of user files on a WasmRuntime over `files`: the names are written as UTF-16 by `put` (the guest's strings) */
+async function opfsNameCalls(
+  files: OpfsUserFiles,
+  log: (level: 'info' | 'warn' | 'error', text: string) => void,
+  storageFault: (message: string) => void,
+) {
+  const rt = new WasmRuntime({
+    args: [],
+    env: {},
+    hostFiles: new HostFiles(() => null),
+    xmod: new XmodLoader(
+      '/',
+      [],
+      () => null,
+      () => null,
+    ),
+    stdout() {},
+    stderr() {},
+    log,
+    onExit() {},
+    onRuntimeInitialized() {},
+    onIdle() {},
+    onThreadFailed() {},
+    memoryOptions: { initial: 2, maximum: 4, shared: true },
+    userFiles: files,
+    storageFault,
+    fileDlg() {},
+  });
+  const { memory, instance } = await rt.instantiate(opfsModule());
+  const heap = new Uint8Array(memory.buffer);
+  const put = (at: number, text: string): void => {
+    for (let i = 0; i < text.length; i++) {
+      heap[at + 2 * i] = text.charCodeAt(i) & 0xff;
+      heap[at + 2 * i + 1] = text.charCodeAt(i) >> 8;
+    }
+  };
+  const ex = instance.exports as Record<string, (...args: never[]) => number>;
+  return {
+    put,
+    create: wrapPromising(ex.ss_js_opfs_create as (ptr: number, len: number) => number),
+    move: wrapPromising(ex.ss_js_opfs_move as (src: number, srcLen: number, ptr: number, len: number) => number),
+  };
+}
+
+it.skipIf(!hasJspi())(
+  'a create of a name that is taken is refused (-1) and only logged: the browser storage worked, so it is not a storage write (WEB-07)',
+  async () => {
+    const files = new OpfsUserFiles(
+      opfsStreamStore(async () => ({}) as OpfsDirLike),
+      {
+        exists: async () => true,
+        move: async () => '',
+      },
+    );
+    const log = vi.fn();
+    const storageFault = vi.fn();
+    const { put, create } = await opfsNameCalls(files, log, storageFault);
+    const path = 'C:\\Users\\user\\Documents\\taken.flp';
+    put(1024, path);
+    expect(await create(1024, path.length)).toBe(-1);
+    expect(log).toHaveBeenCalledWith('warn', expect.stringContaining('already exists'));
+    expect(storageFault).not.toHaveBeenCalled();
+    expect(files.byGuestPath(path)).toBeUndefined();
+  },
+);
+
+it.skipIf(!hasJspi())(
+  'a move onto a name that is taken is refused (0) and only logged, and the source stays where it was (WEB-07)',
+  async () => {
+    const src = 'C:\\Users\\user\\Documents\\a.flp';
+    const dst = 'C:\\Users\\user\\Documents\\b.flp';
+    const files = new OpfsUserFiles(
+      opfsStreamStore(async () => ({}) as OpfsDirLike),
+      {
+        exists: async (path) => path === '/Users/user/Documents/b.flp',
+        move: async () => '',
+      },
+    );
+    files.register({ guestPath: src, path: 'Users/user/Documents/a.flp', size: 3, modified: 0 });
+    const log = vi.fn();
+    const storageFault = vi.fn();
+    const { put, move } = await opfsNameCalls(files, log, storageFault);
+    put(1024, src);
+    put(1152, dst);
+    expect(await move(1024, src.length, 1152, dst.length)).toBe(0);
+    expect(log).toHaveBeenCalledWith('warn', expect.stringContaining('already exists'));
+    expect(storageFault).not.toHaveBeenCalled();
+    expect(files.byGuestPath(src)?.path).toBe('Users/user/Documents/a.flp');
+  },
+);
+
+it.skipIf(!hasJspi())(
+  'a create the browser cannot open is a storage write: the page is told through the storage fault path (WEB-07)',
+  async () => {
+    const store = opfsStreamStore(async () => ({}) as OpfsDirLike);
+    const files = new OpfsUserFiles(
+      {
+        ...store,
+        open: async () => {
+          throw new DOMException('disk full', 'QuotaExceededError');
+        },
+        remove: async () => {},
+      },
+      { exists: async () => false, move: async () => '' },
+    );
+    const log = vi.fn();
+    const storageFault = vi.fn();
+    const { put, create } = await opfsNameCalls(files, log, storageFault);
+    const path = 'C:\\Users\\user\\Documents\\full.flp';
+    put(1024, path);
+    expect(await create(1024, path.length)).toBe(-1);
+    expect(storageFault).toHaveBeenCalledWith(expect.stringContaining('disk full'));
+    expect(files.byGuestPath(path)).toBeUndefined();
+  },
+);
+
+it.skipIf(!hasJspi())(
   'a read that opens a file and evicts another whose commit fails gets its bytes; the failed commit is reported to the person once',
   async () => {
     const root: OpfsDirLike = {
@@ -302,7 +483,7 @@ it.skipIf(!hasJspi())(
 );
 
 it.skipIf(!hasJspi())(
-  'a read that fails is refused to the guest (0) and reported through the storage fault path (WEB-07), and the other files still read',
+  'a read that fails is refused to the guest (0) and only logged, not a storage write (WEB-07), and the other files still read',
   async () => {
     const root: OpfsDirLike = {
       getDirectoryHandle: async () => root,
@@ -323,6 +504,7 @@ it.skipIf(!hasJspi())(
       removeEntry: async () => {},
     };
     const storageFault = vi.fn();
+    const log = vi.fn();
     const files = new OpfsUserFiles(
       opfsStreamStore(async () => root),
       { exists: async () => false, move: async () => '' },
@@ -340,7 +522,7 @@ it.skipIf(!hasJspi())(
       ),
       stdout() {},
       stderr() {},
-      log() {},
+      log,
       onExit() {},
       onRuntimeInitialized() {},
       onIdle() {},
@@ -369,23 +551,91 @@ it.skipIf(!hasJspi())(
     });
     const heap = new Uint8Array(memory.buffer);
     expect(await io(0, bad, 0n, 4096, 1)).toBe(0);
-    expect(storageFault).toHaveBeenCalledOnce();
-    expect(storageFault).toHaveBeenCalledWith(expect.stringContaining('OPFS file I/O failed'));
+    expect(log).toHaveBeenCalledWith('warn', expect.stringContaining('OPFS file I/O failed'));
+    expect(storageFault).not.toHaveBeenCalled();
     heap[4096] = 0;
     expect(await io(0, good, 0n, 4096, 1)).toBe(1);
     expect(heap[4096]).toBe(7);
-    expect(storageFault).toHaveBeenCalledOnce();
+    expect(storageFault).not.toHaveBeenCalled();
   },
 );
 
 it.skipIf(!hasJspi())(
-  'a read whose file is still not open after three opens is refused (0) and reported through the storage fault path (WEB-07)',
+  'a read whose file is still not open after three opens is refused (0) and only logged, not a storage write (WEB-07)',
   async () => {
     const root: OpfsDirLike = {
       getDirectoryHandle: async () => root,
       getFileHandle: async () => {
         throw new DOMException('the file is gone', 'NotFoundError');
       },
+      removeEntry: async () => {},
+    };
+    const storageFault = vi.fn();
+    const log = vi.fn();
+    const files = new OpfsUserFiles(
+      opfsStreamStore(async () => root),
+      { exists: async () => false, move: async () => '' },
+      storageFault,
+    );
+    const rt = new WasmRuntime({
+      args: [],
+      env: {},
+      hostFiles: new HostFiles(() => null),
+      xmod: new XmodLoader(
+        '/',
+        [],
+        () => null,
+        () => null,
+      ),
+      stdout() {},
+      stderr() {},
+      log,
+      onExit() {},
+      onRuntimeInitialized() {},
+      onIdle() {},
+      onThreadFailed() {},
+      memoryOptions: { initial: 2, maximum: 4, shared: true },
+      userFiles: files,
+      storageFault,
+      fileDlg() {},
+    });
+    const { instance } = await rt.instantiate(opfsModule());
+    const ex = instance.exports as Record<string, (...args: never[]) => number>;
+    const io = wrapPromising(
+      ex.ss_js_opfs_io as (op: number, id: number, at: bigint, ptr: number, n: number) => number,
+    );
+    const id = files.register({
+      guestPath: 'C:\\Users\\user\\gone.wav',
+      path: 'Users/user/gone.wav',
+      size: 1,
+      modified: 1,
+    });
+    // each open reports success but leaves no handle open, so the read tries the open three times and then refuses
+    const open = vi.spyOn(files.pool, 'open').mockResolvedValue(undefined);
+    expect(await io(0, id, 0n, 4096, 1)).toBe(0);
+    expect(open).toHaveBeenCalledTimes(3);
+    expect(log).toHaveBeenCalledWith('warn', expect.stringContaining('is not open'));
+    expect(storageFault).not.toHaveBeenCalled();
+  },
+);
+
+it.skipIf(!hasJspi())(
+  'a flush the browser refuses is a storage write: the page is told through the storage fault path (WEB-07)',
+  async () => {
+    const root: OpfsDirLike = {
+      getDirectoryHandle: async () => root,
+      getFileHandle: async () => ({
+        createSyncAccessHandle: async (): Promise<OpfsSyncHandle> => ({
+          getSize: () => 1,
+          read: () => 1,
+          write: () => 1,
+          truncate() {},
+          flush() {
+            throw new DOMException('disk full', 'QuotaExceededError');
+          },
+          close() {},
+        }),
+      }),
       removeEntry: async () => {},
     };
     const storageFault = vi.fn();
@@ -422,17 +672,14 @@ it.skipIf(!hasJspi())(
       ex.ss_js_opfs_io as (op: number, id: number, at: bigint, ptr: number, n: number) => number,
     );
     const id = files.register({
-      guestPath: 'C:\\Users\\user\\gone.wav',
-      path: 'Users/user/gone.wav',
+      guestPath: 'C:\\Users\\user\\flushed.wav',
+      path: 'Users/user/flushed.wav',
       size: 1,
       modified: 1,
     });
-    // each open reports success but leaves no handle open, so the read tries the open three times and then refuses
-    const open = vi.spyOn(files.pool, 'open').mockResolvedValue(undefined);
-    expect(await io(0, id, 0n, 4096, 1)).toBe(0);
-    expect(open).toHaveBeenCalledTimes(3);
+    expect(await io(3, id, 0n, 0, 0)).toBe(0);
     expect(storageFault).toHaveBeenCalledOnce();
-    expect(storageFault).toHaveBeenCalledWith(expect.stringContaining('is not open'));
+    expect(storageFault).toHaveBeenCalledWith(expect.stringContaining('disk full'));
   },
 );
 

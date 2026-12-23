@@ -25,11 +25,11 @@ import { resizeHeap, WASM_PAGE_BYTES } from './heap-grow.ts';
 import { installHostFiles, type HostFiles } from './hostfiles.ts';
 import { hasJspi, wrapPromising, wrapSuspending } from './jspi.ts';
 import type { SavedRecords } from './regstore.ts';
-import { isValidGuestPath, type FileDlgAnswer } from './filedlg.ts';
+import { isValidGuestPath, type FileDlgAnswer, type FileDlgItem } from './filedlg.ts';
 import { LongMidiMessage, shortMidiBytes } from './midi-ports.ts';
 import { guestPathToOpfsParts } from './reg-journal.ts';
 import { userFileFailure, type UserFileImports, type UserFileRequest } from './guest-user-files.ts';
-import { OpfsDroppedOpenError, type OpfsUserFiles } from './opfs-stream.ts';
+import { OpfsDroppedOpenError, OpfsNameConflictError, type OpfsUserFiles } from './opfs-stream.ts';
 import type { PthreadAudioSab, PthreadWorkerInit } from './pthread-worker.ts';
 import { releaseThreadJoin } from './thread-done.ts';
 import { installXmod, type XmodLoader, type XmodModuleMessage, type XmodReleasedMessage } from './xmod.ts';
@@ -123,6 +123,14 @@ const TIOCGWINSZ = 0x5413;
 const CLIP_TIMEOUT_MS = 3000;
 const CLIP_MAX_UNITS = 65536;
 const fileTime = (ms: number): bigint => (BigInt(Math.trunc(ms)) + 11644473600000n) * 10000n;
+/** WEB-07: whether a failed ss_js_opfs_io op is a storage write the person is told of (storage-notice.ts). Only the read (0) and the size query (7) leave the files as they are */
+const opfsIoWrites = (op: number): boolean => op !== 0 && op !== 7;
+/** WEB-07: whether a failed user-file request is a storage write (the listing, ss_js_opfs_entry, only reads) */
+function userFileWrites(request: UserFileRequest): boolean {
+  if (request.name === 'ss_js_opfs_entry') return false;
+  if (request.name === 'ss_js_opfs_io') return opfsIoWrites(request.args[0]);
+  return true;
+}
 const THREAD_YIELD_MS = 4;
 
 /** Thrown by proc_exit / exit to unwind the active JSPI stack cleanly without triggering a trap. */
@@ -381,10 +389,11 @@ export class WasmRuntime {
     return path;
   }
 
+  /** WEB-07: a failed file call is logged; a failed write is also told to the page, except a refused name (the browser's storage worked) */
   private opfsFailure(e: unknown, write: boolean): 0 {
     const message = `OPFS file I/O failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`;
     this.opts.log('warn', message);
-    if (write) this.opts.storageFault?.(message);
+    if (write && !(e instanceof OpfsNameConflictError)) this.opts.storageFault?.(message);
     return 0;
   }
 
@@ -416,7 +425,7 @@ export class WasmRuntime {
           break;
       }
     } catch (e) {
-      this.opfsFailure(e, request.name === 'profile-record' || request.name === 'ss_js_opfs_create');
+      this.opfsFailure(e, userFileWrites(request));
     } finally {
       Atomics.store(request.reply, 1, result);
       Atomics.store(request.reply, 0, 1);
@@ -1202,8 +1211,8 @@ export class WasmRuntime {
       ss_js_opfs_io: (op: number, id: number, offset: bigint, ptr: number, len: number): number | Promise<number> => {
         const files = this.opts.userFiles;
         if (!files) return 0;
-        // every failure is reported to the page through the storage fault path (WEB-07), whatever call caused it: a read that fails is refused to the guest, and a read that opens a file may close another one (the pool's cap) and lose its bytes
-        const failed = (e: unknown): 0 => this.opfsFailure(e, true);
+        // WEB-07: a failed change to a file (write, truncate, flush, commit, remove, move) is a storage write: the page is told and the person is notified. A failed read or size query is refused to the guest and only logged. A read that opens a file may close another one (the pool's cap): that file's failed commit is reported by the pool (onFault), not here
+        const failed = (e: unknown): 0 => this.opfsFailure(e, opfsIoWrites(op));
         try {
           if (op === 5)
             return files
@@ -1553,9 +1562,10 @@ export class WasmRuntime {
               done('CANCEL');
               return;
             }
+            let checked: { it: FileDlgItem; parts: string[] }[];
             try {
               // every item is checked before the first one is registered or reserved: a refused answer leaves no entry and no Save path behind
-              const checked = answer.items.map((it) => {
+              checked = answer.items.map((it) => {
                 if (
                   !it ||
                   !['R', 'E', 'S', 'D'].includes(it.role) ||
@@ -1572,6 +1582,13 @@ export class WasmRuntime {
                 if (it.role !== 'S' && !it.opfs) throw new Error('missing file metadata');
                 return { it, parts };
               });
+            } catch (e) {
+              // the page's answer is malformed, not the storage: logged only, no storage notice (WEB-07)
+              this.opts.log('warn', `file dialog answer refused: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+              done('CANCEL');
+              return;
+            }
+            try {
               await files.mutate(async () => {
                 let opened: string | undefined;
                 for (const { it, parts } of checked) {

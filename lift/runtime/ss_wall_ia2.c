@@ -515,6 +515,23 @@ void ss_msgbox_notice(const char *text)
     (void)message_box("MessageBoxW", 0, 0, u, cap);
 }
 
+/* WEB-07: a storage write of the page that was not kept. The page only asks (ss_msgbox_storage_notice_request: a flag, sigengine_idle.c ss_g3_storage_notice, called from JS while the engine is suspended, so no box is made there);
+ * the guest takes the request at its next message retrieval (ss_imp_GetMessageW / ss_imp_PeekMessageW in ss_win.c) and shows the notice there, on its own stack, as a guest's MessageBox would. */
+static volatile int storage_notice_due;
+
+void ss_msgbox_storage_notice_request(void)
+{
+    storage_notice_due = 1;
+}
+
+int ss_msgbox_storage_notice_take(void)
+{
+    if (!storage_notice_due) return 0;
+    storage_notice_due = 0;
+    ss_msgbox_notice("A change was not kept: the browser's storage (OPFS) failed.");
+    return 1;
+}
+
 /* user32!MessageBoxA (wall ia2-W28's ANSI form, Issue #1512: LAMEenc_x64.dll's beWriteInfoTag calls it): the same box as MessageBoxW, with the text and the caption read as ANSI bytes. */
 void ss_imp_MessageBoxA(void)
 {

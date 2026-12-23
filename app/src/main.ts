@@ -1879,6 +1879,8 @@ async function boot(): Promise<void> {
     }
     // WEB-03: OPFS works and only the persistence was refused: the engine starts, and the page's log says that its files are not persisted
     if (gateResult.status === 'best-effort') addLog('warn', gateResult.detail ?? 'persistent storage was not granted');
+    // WEB-07: a probe file the check could not remove stays in the OPFS root; the storage works, so the start goes on and the page's log names the file
+    if (gateResult.leftover !== undefined) addLog('warn', `storage check: ${gateResult.leftover}`);
     stamp('storage_ready');
 
     setState('loading', 'loading manifest');

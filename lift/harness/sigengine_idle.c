@@ -26,6 +26,7 @@
 #include "ss_vfs.h"
 #include "ss_win.h"
 #include "ss_webview2.h"
+#include "ss_wall_ia2.h"
 
 void fruity_surface_idle_event(unsigned idle_no);
 void fruity_surface_idle_sync(void);   /* decision 0145: the layered-window words of the surface table, before the page looks */
@@ -154,6 +155,8 @@ int ss_thread_idle_hook(uint64_t now, uint64_t next, uint64_t *advance_to) {
 
 /* Issue #1362 / Multi-WebView2 isolation: the page has loaded the document of the WebView2 navigation (called while the engine waits; the events are fired at its next idle) */
 EMSCRIPTEN_KEEPALIVE void ss_g3_wv2_loaded_id(unsigned id) { ss_wv2_page_loaded_id((uint32_t)id); }
+/* WEB-07: a storage write of the page that was not kept (app/src/engine/storage-notice.ts) asks for the engine's notice (ss_msgbox_notice, ADR-010). Only the request is made here: the guest shows the box at its next message retrieval (ss_msgbox_storage_notice_take, ss_wall_ia2.c) */
+EMSCRIPTEN_KEEPALIVE void ss_g3_storage_notice(void) { ss_msgbox_storage_notice_request(); }
 EMSCRIPTEN_KEEPALIVE int ss_g3_mouse(int kind, int x, int y, int data) { return ss_input_host_mouse(kind, x, y, data); }
 EMSCRIPTEN_KEEPALIVE int ss_g3_key(int kind, unsigned vk, unsigned scan, int ext) { return ss_input_host_key(kind, vk, scan, ext); }
 /* decision 0212: the display changed to w x h (lift/runtime/ss_input.h ss_input_host_display); 1 = queued */

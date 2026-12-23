@@ -997,4 +997,40 @@ describe('OpfsUserFiles: staged saves', () => {
     expect(bytes).toEqual(old);
     expect(files.byGuestPath('C:\\Users\\user\\Song.flp')).toMatchObject({ size: old.length, modified: 10 });
   });
+
+  it('a stage that cannot be removed after its save was published keeps the save: no storage notice, only the page log names the stage', async () => {
+    const mem = memoryStore();
+    const store: OpfsUserFileStore = {
+      ...mem.store,
+      remove: async (path) => {
+        if (path.startsWith('stage/')) throw new DOMException('locked', 'NoModificationAllowedError');
+        return mem.store.remove(path);
+      },
+    };
+    const faults: string[] = [];
+    const logs: string[] = [];
+    const files = new OpfsUserFiles(
+      store,
+      { exists: async () => false, move: async () => '' },
+      (m) => faults.push(m),
+      (m) => logs.push(m),
+    );
+    const path = 'Users/user/Song.flp';
+    const original = await mem.store.open(path, true);
+    original.write(Uint8Array.of(1, 2, 3, 4, 5), { at: 0 });
+    original.close();
+    const id = files.register({ guestPath: 'C:\\Users\\user\\Song.flp', path, size: 5, modified: 10 });
+    const stage = await files.mutate(() => files.stage(path, false));
+    await files.pool.open(stage);
+    files.transfer(stage, 0, Uint8Array.of(9, 9, 9, 9, 9), true);
+
+    await files.close(path, true);
+
+    expect(faults).toEqual([]);
+    expect(logs).toEqual([expect.stringContaining(`OPFS cleanup failed for ${stage}`)]);
+    expect(files.entry(id)).toMatchObject({ size: 5 });
+    const bytes = new Uint8Array(5);
+    expect(mem.files.get(path)!.get(0, bytes)).toBe(5);
+    expect(bytes).toEqual(Uint8Array.of(9, 9, 9, 9, 9));
+  });
 });

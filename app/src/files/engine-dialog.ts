@@ -159,7 +159,12 @@ export class EngineFiles {
           return null;
         }
         const pending = this.pendingSaves.get(guest.toLowerCase());
-        const clash = (await fs.list(parentOf(target), false).catch(() => [])).find(
+        // a folder that is gone has no names; any other failure of the listing is the answer's failure (a clash could not be ruled out)
+        const listed = await fs.list(parentOf(target), false).catch((e: unknown) => {
+          if ((e as { name?: string })?.name === 'NotFoundError') return [];
+          throw e;
+        });
+        const clash = listed.find(
           (e) => e.path !== target && guestPathOfOpfs(e.path)?.toLowerCase() === guest.toLowerCase(),
         );
         if ((pending !== undefined && pending !== target) || clash) {

@@ -12,6 +12,8 @@ export interface StorageGateResult {
   opfs: boolean;
   persisted: boolean;
   detail: string | null;
+  /** the storage check's probe file that could not be removed (the storage works: the start goes on, and the page's log says which file stays) */
+  leftover?: string;
 }
 
 export interface StorageGateNavigator extends OpfsNavigator {
@@ -66,8 +68,10 @@ export async function checkPersistentStorage(opts: { env?: StorageGateEnv } = {}
       detail: 'This browser does not support OPFS and Persistent Storage (navigator.storage.persist).',
     };
   }
+  let leftover: { leftover?: string };
   try {
-    await detectRoot(nav);
+    const root = await detectRoot(nav);
+    leftover = root.leftover === undefined ? {} : { leftover: root.leftover };
   } catch (e) {
     if (e instanceof FsError && (e.code === 'unsupported' || e.code === 'blocked' || e.code === 'failed')) {
       return {
@@ -111,6 +115,7 @@ export async function checkPersistentStorage(opts: { env?: StorageGateEnv } = {}
         status: 'best-effort',
         opfs: true,
         persisted: false,
+        ...leftover,
         detail: `The browser has not answered the request for persistent storage within ${PERSIST_ANSWER_MS / 1000} s (it asks the person): Signature Studio starts without it, and the browser may clear its OPFS files under storage pressure.`,
       };
     persisted = answer;
@@ -121,9 +126,10 @@ export async function checkPersistentStorage(opts: { env?: StorageGateEnv } = {}
       status: 'best-effort',
       opfs: true,
       persisted: false,
+      ...leftover,
       detail:
         'Persistent storage permission was not granted by the browser: Signature Studio starts without it, and the browser may clear its OPFS files under storage pressure.',
     };
   }
-  return { ok: true, status: 'granted', opfs: true, persisted: true, detail: null };
+  return { ok: true, status: 'granted', opfs: true, persisted: true, detail: null, ...leftover };
 }
