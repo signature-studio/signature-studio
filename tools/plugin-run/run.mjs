@@ -10,7 +10,7 @@
 //      scene (d): a project made from a template (Data/Templates under the roots, plus Data/Demo projects fallback for channel rack generators):
 //      for effects.* the first template with 1 native mixer insert plug-in (else the first match in path order) has its first mixer insert plug-in renamed (keeping EV_NEW_PLUGIN 212 intact and stripping foreign EV_PLUGIN_PARAMS 213);
 //      for generators.* templates (then Data/Demo projects fallback) are sorted by fewest native channel rack generator plug-ins then smallest size, and the first generator plug-in is renamed the same way (tools/plugin-run/flp.mjs);
-//      for external VST3 plug-ins (`VST3\<Name>.vst3`), the corresponding Fruity Wrapper preset (`Installed/{Effects,Generators}/VST3/<Name>.fst` from the bundle's `seedPack`, fail-closed if missing) replaces that slot/channel with EV_PLUGIN_NAME = "Fruity Wrapper", merged EV_NEW_PLUGIN (212), and EV_PLUGIN_PARAMS (213).
+//      for external VST3 plug-ins (`VST3\<Name>.vst3` or bundle `VST3\<Name>.vst3\Contents\x86_64-win\<File>.vst3`), the corresponding Fruity Wrapper preset (`Installed/{Effects,Generators}/VST3/<Name>.fst` from the bundle's `seedPack`, fail-closed if missing) replaces that slot/channel with EV_PLUGIN_NAME = "Fruity Wrapper", merged EV_NEW_PLUGIN (212), and EV_PLUGIN_PARAMS (213).
 //      The project is written under the run's temporary directory and opened as scene (c) opens one.
 //      --scene c: scene (c) only; --scene d: scene (d) only; --scene auto (the default): scene (c) over the candidates, then scene (d) when no candidate asks for the plug-in (or there is none).
 //   3. instantiated: the page read the plug-in's separate wasm module with requested=1 (the line image-read: <stem>.c<base>.wasm requested=1 of the engine's stderr, xmod.ts);
@@ -121,17 +121,47 @@ const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** the name as the lookup compares it: case, spaces and hyphens do not count */
 export const keyOf = (s) => String(s).toLowerCase().replace(/[\s-]+/g, '');
 
-/** whether a plugin.tsv guest path names an external VST3 module (`VST3\<Name>.vst3` under Common Files\VST3, Issue #1838) with a safe single-segment filename stem */
-export function isExternalVst3Guest(guest) {
+const isSafeVst3Stem = (stem) =>
+  stem.length > 0 &&
+  stem !== '.' &&
+  stem !== '..' &&
+  !stem.includes('..') &&
+  !/[<>:"|?*]/.test(stem) &&
+  [...stem].every((c) => c.charCodeAt(0) >= 0x20);
+
+/** extracts the safe display stem `<Name>` from an external VST3 guest path: flat `VST3\<Name>.vst3` or standard Steinberg bundle `VST3\<Name>.vst3\Contents\x86_64-win\<File>.vst3` (Issue #1838, OP-B4); returns null otherwise */
+export function externalVst3Stem(guest) {
   const raw = String(guest ?? '');
-  if (raw.includes('/')) return false;
+  if (raw.includes('/')) return null;
   const dirs = raw.split('\\');
-  if (dirs.length !== 2 || !/^VST3$/i.test(dirs[0]) || !/\.vst3$/i.test(dirs[1])) return false;
-  const stem = dirs[1].slice(0, -5);
-  return stem.length > 0 && stem !== '.' && stem !== '..' && !stem.includes('..') && !/[<>:"|?*]/.test(stem) && [...stem].every((c) => c.charCodeAt(0) >= 0x20);
+  if (!/^VST3$/i.test(dirs[0] ?? '')) return null;
+  if (dirs.length === 2) {
+    if (!/\.vst3$/i.test(dirs[1])) return null;
+    const stem = dirs[1].slice(0, -5);
+    return isSafeVst3Stem(stem) ? stem : null;
+  }
+  if (dirs.length === 5) {
+    if (
+      !/\.vst3$/i.test(dirs[1]) ||
+      !/^Contents$/i.test(dirs[2]) ||
+      !/^x86_64-win$/i.test(dirs[3]) ||
+      !/\.vst3$/i.test(dirs[4])
+    ) {
+      return null;
+    }
+    const bundleStem = dirs[1].slice(0, -5);
+    const binaryStem = dirs[4].slice(0, -5);
+    return isSafeVst3Stem(bundleStem) && isSafeVst3Stem(binaryStem) ? bundleStem : null;
+  }
+  return null;
 }
 
-/** the effect and instrument rows of lift/plugins: one per main DLL (role 本体) whose key starts with effects. or generators.; `name` is the plug-in's folder in the guest ("Fruity Balance", "Sytrus") or the .vst3 stem for external VST3 rows ("OTT", "Vital", "kHs Filter"), `stem` the DLL's key without .dll, `isExternal` true for external VST3 rows */
+/** whether a plugin.tsv guest path names an external VST3 module (flat `VST3\<Name>.vst3` or bundle `VST3\<Name>.vst3\Contents\x86_64-win\<File>.vst3` under Common Files\VST3, Issue #1838, OP-B4) with safe filename stem(s) */
+export function isExternalVst3Guest(guest) {
+  return externalVst3Stem(guest) !== null;
+}
+
+/** the effect and instrument rows of lift/plugins: one per main DLL (role 本体) whose key starts with effects. or generators.; `name` is the plug-in's folder in the guest ("Fruity Balance", "Sytrus") or the .vst3 stem for external VST3 rows ("OTT", "Vital", "kHs Filter", "Serum2"), `stem` the DLL's key without .dll, `isExternal` true for external VST3 rows */
 export function effectRows(pluginsDir = PLUGINS_DIR) {
   const rows = [];
   for (const folder of fs.readdirSync(pluginsDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort()) {
@@ -144,8 +174,9 @@ export function effectRows(pluginsDir = PLUGINS_DIR) {
       if (r.role !== '本体' || !/^(effects|generators)\./.test(r.key ?? '')) continue;
       const guest = String(r.guest ?? '');
       const dirs = guest.split('\\');
-      const isExternal = isExternalVst3Guest(guest);
-      const name = isExternal ? dirs[1].replace(/\.vst3$/i, '') : (dirs.length >= 2 ? dirs[dirs.length - 2] : folder);
+      const vst3Stem = externalVst3Stem(guest);
+      const isExternal = vst3Stem !== null;
+      const name = isExternal ? vst3Stem : (dirs.length >= 2 ? dirs[dirs.length - 2] : folder);
       rows.push({ folder, name, key: r.key, stem: r.key.replace(/\.dll$/i, ''), isExternal });
     }
   }

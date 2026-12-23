@@ -8,7 +8,7 @@ inputs:
     description: R2 cache secret access key
     required: true
   groups:
-    description: Comma-separated external-extra cache groups (small,massive-xl,kilohearts,bundles,softube)
+    description: Comma-separated external-extra cache groups declared in ci/external-extra.tsv
     required: true
 runs:
   using: composite
@@ -60,15 +60,4 @@ runs:
       shell: bash
       env:
         REQ_GROUPS: ${{ inputs.groups }}
-      run: |
-        [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] \
-          || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"
-        IFS=',' read -r -a req_groups <<< "$REQ_GROUPS"
-        for g in "${req_groups[@]}"; do
-          [ -n "$g" ] || continue
-          d="lift/out-app/external-extra/$g"
-          if [ ! -d "$d" ] || ! compgen -G "$d/*.meta.txt" >/dev/null; then
-            echo "::error::restore-external-extra: exact-key cache miss for $d (read-only worker cannot fetch R2_ARTIFACT)" >&2
-            exit 1
-          fi
-        done
+      run: exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash "$GITHUB_ACTION_PATH/verify-restored.sh"

@@ -89,6 +89,7 @@ describe('worker host-v2 cache parity, R2_ARTIFACT isolation & non-engine freshn
       '.github/actions/restore-engine-worker/action.yml',
       '.github/actions/restore-engine-worker/verify-toolchain.sh',
       '.github/actions/restore-external-extra/action.yml',
+      '.github/actions/restore-external-extra/verify-restored.sh',
     ]) {
       const nonComments = fs
         .readFileSync(path.join(REPO, rel), 'utf8')

@@ -1,22 +1,52 @@
 #!/usr/bin/env bash
 # setup-external-extra: fail-closed verify every required external-extra group is present on disk
 # with verified *.meta.txt markers, and remove all unrequested group dirs to preserve runner disk budget.
-# usage: retain-or-clean.sh [EXTRA_ROOT]
-# env: NEED_SMALL, NEED_MASSIVE_XL, NEED_KILOHEARTS, NEED_BUNDLES, NEED_SOFTUBE (true|false)
+# Groups are discovered dynamically from EXTRA_GROUPS env (emitted by extra-keys.sh) or ci/external-extra.tsv.
+# usage: retain-or-clean.sh [EXTRA_ROOT] [MANIFEST]
+# env: EXTRA_GROUPS (optional comma-separated group list), NEED_<GROUP_UPPER> (true|false) per declared group
 set -euo pipefail
 
+action_dir=$(cd "$(dirname "$0")" && pwd)
 root=${1:-lift/out-app/external-extra}
+manifest=${2:-ci/external-extra.tsv}
 [ ! -L "$root" ] || { echo "::error::setup-external-extra: symlinked $root rejected" >&2; exit 1; }
 
+groups=()
+if [ -n "${EXTRA_GROUPS:-}" ]; then
+  if [[ "$EXTRA_GROUPS" == ,* ]] || [[ "$EXTRA_GROUPS" == *, ]] || [[ "$EXTRA_GROUPS" == *,,* ]]; then
+    echo "::error::setup-external-extra: malformed empty entry in EXTRA_GROUPS" >&2
+    exit 1
+  fi
+  declare -A seen_group=()
+  declare -A seen_norm=()
+  IFS=',' read -r -a raw_groups <<< "$EXTRA_GROUPS"
+  for g in "${raw_groups[@]}"; do
+    [[ "$g" =~ ^[a-z0-9][a-z0-9-]*$ ]] && [ "$g" != "any" ] || {
+      echo "::error::setup-external-extra: invalid group '$g' in EXTRA_GROUPS" >&2
+      exit 1
+    }
+    norm=${g//-/_}
+    if [ -n "${seen_group[$g]:-}" ] || [ -n "${seen_norm[$norm]:-}" ]; then
+      echo "::error::setup-external-extra: duplicate or colliding group '$g' in EXTRA_GROUPS" >&2
+      exit 1
+    fi
+    seen_group["$g"]=1
+    seen_norm["$norm"]=1
+    groups+=("$g")
+  done
+else
+  manifest_groups=$(bash "$action_dir/manifest-groups.sh" "$manifest")
+  [ -n "$manifest_groups" ] || { echo "::error::setup-external-extra: no groups declared" >&2; exit 1; }
+  mapfile -t groups <<< "$manifest_groups"
+fi
+
+[ "${#groups[@]}" -gt 0 ] || { echo "::error::setup-external-extra: no groups declared" >&2; exit 1; }
+
+declare -A kept_groups=()
 kept=0
-for p in \
-  "small:${NEED_SMALL:-false}" \
-  "massive-xl:${NEED_MASSIVE_XL:-false}" \
-  "kilohearts:${NEED_KILOHEARTS:-false}" \
-  "bundles:${NEED_BUNDLES:-false}" \
-  "softube:${NEED_SOFTUBE:-false}"; do
-  g="${p%%:*}"
-  need="${p#*:}"
+for g in "${groups[@]}"; do
+  need_var="NEED_$(printf '%s' "$g" | LC_ALL=C tr 'a-z-' 'A-Z_')"
+  need="${!need_var:-false}"
   d="$root/$g"
   [ ! -L "$d" ] || { echo "::error::setup-external-extra: symlinked $d rejected" >&2; exit 1; }
   if [ "$need" = "true" ]; then
@@ -36,6 +66,7 @@ for p in \
       exit 1
     fi
     echo "setup-external-extra: retaining required group $d for ss-build extract"
+    kept_groups["$g"]=1
     kept=$((kept + 1))
   else
     rm -rf "$d"
@@ -44,4 +75,10 @@ done
 
 if [ "$kept" -eq 0 ]; then
   rm -rf "$root"
+elif [ -d "$root" ]; then
+  for entry in "$root"/* "$root"/.[!.]* "$root"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    base=$(basename "$entry")
+    [ -n "${kept_groups[$base]:-}" ] || rm -rf "$entry"
+  done
 fi
