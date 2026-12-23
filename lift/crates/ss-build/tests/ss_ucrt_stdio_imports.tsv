@@ -6,6 +6,25 @@
 #   grep -P '^api-ms-win-crt-(stdio|filesystem)-l1-1-0\.dll\t' OUT
 # Columns: dll, symbol, kind, resolved (yes when the wiring table answers it), handler. One block per image.
 # ss-pe/tests/python_crt_imports.rs checks the DLL, symbol and kind against both real PE images in the real-DLL CI gate.
+# Vital.vst3 (Issue #2915): the stdio-l1 and filesystem-l1 rows of the audit of its extracted image (lift/out-app/external-vst3/vital/Vital.vst3), verbatim
+# (ss-wasmgen audit-imports --extra-imports lift/harness/seeds/ship6-imports.txt). This block is above the python312.dll block: ss-pe reads the two Python blocks only.
+# Vital.vst3
+api-ms-win-crt-stdio-l1-1-0.dll	__acrt_iob_func	static-name	yes	jmp_imp:__acrt_iob_func
+api-ms-win-crt-stdio-l1-1-0.dll	__stdio_common_vfprintf	static-name	yes	jmp_imp:__stdio_common_vfprintf
+api-ms-win-crt-stdio-l1-1-0.dll	__stdio_common_vsprintf	static-name	yes	jmp_imp:__stdio_common_vsprintf
+api-ms-win-crt-stdio-l1-1-0.dll	__stdio_common_vsprintf_s	static-name	yes	jmp_imp:__stdio_common_vsprintf_s
+api-ms-win-crt-stdio-l1-1-0.dll	__stdio_common_vsscanf	static-name	yes	jmp_imp:__stdio_common_vsscanf
+api-ms-win-crt-stdio-l1-1-0.dll	__stdio_common_vswprintf	static-name	yes	jmp_imp:__stdio_common_vswprintf
+api-ms-win-crt-stdio-l1-1-0.dll	__stdio_common_vswscanf	static-name	yes	jmp_imp:__stdio_common_vswscanf
+api-ms-win-crt-stdio-l1-1-0.dll	_fseeki64	static-name	yes	jmp_imp:_fseeki64
+api-ms-win-crt-stdio-l1-1-0.dll	_ftelli64	static-name	yes	jmp_imp:_ftelli64
+api-ms-win-crt-stdio-l1-1-0.dll	fclose	static-name	yes	jmp_imp:fclose
+api-ms-win-crt-stdio-l1-1-0.dll	fflush	static-name	yes	jmp_imp:fflush
+api-ms-win-crt-stdio-l1-1-0.dll	fopen	static-name	yes	jmp_imp:fopen
+api-ms-win-crt-stdio-l1-1-0.dll	fread	static-name	yes	jmp_imp:fread
+api-ms-win-crt-stdio-l1-1-0.dll	fseek	static-name	yes	jmp_imp:fseek
+api-ms-win-crt-stdio-l1-1-0.dll	ftell	static-name	yes	jmp_imp:ftell
+api-ms-win-crt-stdio-l1-1-0.dll	fwrite	static-name	yes	jmp_imp:fwrite
 # python312.dll
 api-ms-win-crt-filesystem-l1-1-0.dll	_umask	static-name	yes	jmp_imp:_umask
 api-ms-win-crt-filesystem-l1-1-0.dll	_wstat64i32	static-name	yes	jmp_imp:_wstat64i32

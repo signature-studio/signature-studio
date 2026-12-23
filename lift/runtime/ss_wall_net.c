@@ -10,6 +10,7 @@
 
 #include "ss_runtime.h"
 #include "ss_imports.h"
+#include "ss_env.h"
 #include "ss_wall_net.h"
 
 #define SS_WSA_NOTINITIALISED      10093u
@@ -44,6 +45,34 @@ void ss_imp_gethostname(void) { not_started(SS_SOCKET_ERROR); }
 void ss_imp_WSACleanup(void) { not_started(SS_SOCKET_ERROR); }
 
 void ss_imp_WSAStartup(void) { R[0] = SS_WSA_SYSNOTREADY; }
+
+/* Issue #2915 (Vital.vst3): the ws2_32 imports of the Vital body that no earlier row answered. Ordinals 7, 10 and 12 are getsockopt, ioctlsocket and inet_ntoa
+ * (Wine's ws2_32.spec, the native ordinals); they need a started Winsock, so they answer as the calls above do. getaddrinfo fails the same way. freeaddrinfo
+ * frees a list that only getaddrinfo returns, and getaddrinfo never returns one here: a non-NULL pointer stops the run. __WSAFDIsSet (ordinal 151, the
+ * FD_ISSET macro's function) needs no state: an fd_set is a u_int count and the SOCKET array from offset 8 (x64). */
+void ss_imp_getsockopt(void) { not_started(SS_SOCKET_ERROR); }
+void ss_imp_ioctlsocket(void) { not_started(SS_SOCKET_ERROR); }
+void ss_imp_inet_ntoa(void) { not_started(0); }
+void ss_imp_getaddrinfo(void) { not_started(SS_WSA_NOTINITIALISED); }
+
+void ss_imp_freeaddrinfo(void)
+{
+    if (R[1] != 0) ss_stop("freeaddrinfo", "a list that getaddrinfo did not return (getaddrinfo fails here, so none exists)");
+}
+
+void ss_imp___WSAFDIsSet(void)
+{
+    uint64_t fd = R[1], set = R[2];
+    uint32_t n = (uint32_t)ss_ld(set, 4), i;
+
+    for (i = 0; i < n; i++) {
+        if (ss_ld(set + 8u + 8u * i, 8) == fd) {
+            R[0] = 1;
+            return;
+        }
+    }
+    R[0] = 0;
+}
 
 void ss_imp_htonl(void)
 {

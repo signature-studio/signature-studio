@@ -17,6 +17,8 @@
 
 /* The errno of the last failure of this layer (the CRT's _errno is not in this layer; a test reads it here). */
 int ss_ucrt_errno(void);
+/* Sets the errno of this layer (the other api-ms-win-crt answers of ss_crt_vital.c report their failures through it). */
+void ss_ucrt_set_errno(int e);
 
 /* api-ms-win-crt-stdio-l1-1-0.dll handlers. */
 void ss_imp___acrt_iob_func(void);
@@ -59,6 +61,13 @@ void ss_imp___stdio_common_vfprintf(void);
 void ss_imp___stdio_common_vsprintf(void);
 void ss_imp___stdio_common_vsprintf_s(void);
 void ss_imp___stdio_common_vswprintf(void);
+void ss_imp___stdio_common_vsscanf(void);
+void ss_imp___stdio_common_vswscanf(void);
+void ss_imp__errno(void);
+void ss_imp_fopen(void);
+void ss_imp_fseek(void);
+void ss_imp__fseeki64(void);
+void ss_imp__ftelli64(void);
 
 /* api-ms-win-crt-filesystem-l1-1-0.dll: the two functions that python312.dll imports from it, _umask and _wstat64i32. The io.h functions (_open, _read, ...) are imports from api-ms-win-crt-stdio-l1-1-0.dll, so they are in the stdio-l1 list above. */
 void ss_imp__umask(void);

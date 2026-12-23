@@ -17410,3 +17410,777 @@ fn a_loaded_image_writes_the_std_cout_object_into_its_data_import_slot() {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+/// Issue #2915: the api-ms-win-crt answers of Vital.vst3 that runtime/ss_env.c gives (the wide character classes and case mapping, rand, and the string-to-number
+/// conversions). A character is in rcx and the answer in rax; a conversion's end pointer is written to the guest slot in rdx, and strtod's result is in xmm0.
+/// rand is the Microsoft sequence from the seed 1 (41, 18467, 6334, ...).
+const C_CRT_STRING_CONVERT_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_imports.h"
+#include "ss_env.h"
+#include "ss_xmm.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+ss_xmm X[16];
+
+void ss_set_last_error(uint32_t code) { (void)code; }
+
+int main(void)
+{
+    R[1] = L'a'; ss_imp_iswalpha(); CHECK(R[0] != 0);
+    R[1] = L'_'; ss_imp_iswalpha(); CHECK(R[0] == 0);
+    R[1] = L'9'; ss_imp_iswdigit(); CHECK(R[0] != 0);
+    R[1] = L' '; ss_imp_iswspace(); CHECK(R[0] != 0);
+    R[1] = L'q'; ss_imp_iswlower(); CHECK(R[0] != 0);
+    R[1] = L'Q'; ss_imp_iswupper(); CHECK(R[0] != 0);
+    R[1] = L'_'; ss_imp_iswalnum(); CHECK(R[0] == 0);
+    R[1] = L'b'; ss_imp_towupper(); CHECK(R[0] == L'B');
+    R[1] = L'Y'; ss_imp_towlower(); CHECK(R[0] == L'y');
+
+    R[1] = 0; ss_imp_rand(); CHECK(R[0] == 41);
+    ss_imp_rand(); CHECK(R[0] == 18467);
+    ss_imp_rand(); CHECK(R[0] == 6334);
+
+    {
+        const char *num = "  -123abc";
+        uint64_t end = 0;
+        R[1] = (uint64_t)(uintptr_t)num; R[2] = (uint64_t)(uintptr_t)&end; R[8] = 10;
+        ss_imp_strtoll();
+        CHECK((int64_t)R[0] == -123);
+        CHECK(end == (uint64_t)(uintptr_t)(num + 6));
+    }
+    {
+        const char *num = "ff!";
+        uint64_t end = 0;
+        R[1] = (uint64_t)(uintptr_t)num; R[2] = (uint64_t)(uintptr_t)&end; R[8] = 16;
+        ss_imp_strtoull();
+        CHECK(R[0] == 255u);
+        CHECK(end == (uint64_t)(uintptr_t)(num + 2));
+    }
+    {
+        const char *num = "  42x";
+        R[1] = (uint64_t)(uintptr_t)num; R[2] = 0;
+        ss_imp_atoi();
+        CHECK((int32_t)R[0] == 42);
+    }
+    {
+        const char *num = "-9000000000";
+        R[1] = (uint64_t)(uintptr_t)num;
+        ss_imp__atoi64();
+        CHECK((int64_t)R[0] == -9000000000LL);
+    }
+    {
+        const char *num = "2.5e1 rest";
+        uint64_t end = 0;
+        R[1] = (uint64_t)(uintptr_t)num; R[2] = (uint64_t)(uintptr_t)&end; R[8] = 0;
+        ss_imp_strtod();
+        CHECK(X[0].f64[0] == 25.0);
+        CHECK(end == (uint64_t)(uintptr_t)(num + 5));
+        R[1] = (uint64_t)(uintptr_t)"0.5"; R[2] = 0; R[8] = 0;
+        ss_imp__strtod_l();
+        CHECK(X[0].f64[0] == 0.5);
+    }
+    return 0;
+}
+"#;
+
+#[test]
+fn crt_string_convert_and_rand_answer_like_the_c_library() {
+    run_linked_c_harness_ld(
+        "crt_string_convert",
+        C_CRT_STRING_CONVERT_HARNESS,
+        &["ss_env.c"],
+        "-O0",
+        &["-lm", "-Wl,--unresolved-symbols=ignore-all"],
+    );
+}
+
+/// Issue #2915: the UCRT answers that runtime/ss_crt_vital.c and runtime/ss_env.c give for Vital.vst3 (heap, aligned heap, multibyte conversions, getenv,
+/// the C locale, the onexit and init tables, qsort, the struct tm times and wcsftime). A guest function is a host function here: the ss_call_guest stub
+/// calls it with four arguments, which is what the runtime passes. The expected values are the C library's for the same inputs; the times are 1970-01-01
+/// and 1700000000 (2023-11-14 22:13:20 UTC, a Tuesday, the 318th day of the year).
+const C_CRT_VITAL_UCRT_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+#include "ss_runtime.h"
+#include "ss_imports.h"
+#include "ss_env.h"
+#include "ss_crt_vital.h"
+#include "ss_xmm.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+ss_xmm X[16];
+
+static int errno_seen;
+static int order[8];
+static int order_n;
+static int init_count;
+
+void ss_set_last_error(uint32_t code) { (void)code; }
+void ss_ucrt_set_errno(int e) { errno_seen = e; }
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    typedef uint64_t (*fn4)(uint64_t, uint64_t, uint64_t, uint64_t);
+    return ((fn4)(uintptr_t)va)(rcx, rdx, r8, r9);
+}
+
+static uint64_t mark1(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { (void)a; (void)b; (void)c; (void)d; order[order_n++] = 1; return 0; }
+static uint64_t mark2(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { (void)a; (void)b; (void)c; (void)d; order[order_n++] = 2; return 0; }
+static uint64_t mark3(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { (void)a; (void)b; (void)c; (void)d; order[order_n++] = 3; return 0; }
+static void init_a(void) { init_count += 1; }
+static void init_b(void) { init_count += 10; }
+
+static uint64_t cmp_u32(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    uint32_t x = *(uint32_t *)(uintptr_t)a, y = *(uint32_t *)(uintptr_t)b;
+    (void)c; (void)d;
+    return x < y ? (uint64_t)-1 : (x > y ? 1 : 0);
+}
+
+int main(void)
+{
+    uint8_t *p, *p2, *a, *b;
+    uint16_t dst[8] = { 0 };
+    uint16_t wsrc[] = { 'x', 'y', 0 };
+    char cdst[8] = { 0 };
+    const char *src = "AB7";
+    const char *hi = "\xe9";
+    uint64_t table[3];
+    uint64_t onexit[3] = { 0, 0, 0 };
+    uint32_t arr[5] = { 5, 1, 4, 2, 3 };
+    uint8_t tm[36];
+    uint8_t tm2[36];
+    int32_t *f, *f2;
+    int64_t t;
+    uint16_t out[32];
+    static const uint16_t fmt[] = { '%', 'Y', '-', '%', 'm', '-', '%', 'd', ' ', '%', 'H', ':', '%', 'M', ':', '%', 'S', 0 };
+    static const char want[] = "2023-11-14 22:13:20";
+    size_t i;
+    uint8_t *lc;
+    uint64_t dp, wdp;
+
+    R[1] = 16; ss_imp_malloc(); p = (uint8_t *)(uintptr_t)R[0]; CHECK(p != NULL);
+    memset(p, 7, 16);
+    R[1] = 4; R[2] = 8; ss_imp_calloc(); p2 = (uint8_t *)(uintptr_t)R[0]; CHECK(p2 != NULL);
+    for (i = 0; i < 32; i++) CHECK(p2[i] == 0);
+    R[1] = (uint64_t)(uintptr_t)p; R[2] = 64; ss_imp_realloc(); p2 = (uint8_t *)(uintptr_t)R[0]; CHECK(p2 != NULL);
+    CHECK(p2[0] == 7 && p2[15] == 7);
+    R[1] = (uint64_t)(uintptr_t)p2; ss_imp_free();
+
+    R[1] = 100; R[2] = 64; ss_imp__aligned_malloc(); a = (uint8_t *)(uintptr_t)R[0];
+    CHECK(a != NULL && ((uintptr_t)a % 64) == 0);
+    memset(a, 3, 100);
+    R[1] = (uint64_t)(uintptr_t)a; R[2] = 300; R[8] = 128; ss_imp__aligned_realloc(); b = (uint8_t *)(uintptr_t)R[0];
+    CHECK(b != NULL && ((uintptr_t)b % 128) == 0 && b[0] == 3 && b[99] == 3);
+    R[1] = (uint64_t)(uintptr_t)b; ss_imp__aligned_free();
+    R[1] = 8; R[2] = 3; errno_seen = 0; ss_imp__aligned_malloc(); CHECK(R[0] == 0 && errno_seen == 22);
+
+    R[1] = (uint64_t)(uintptr_t)dst; R[2] = (uint64_t)(uintptr_t)src; R[8] = 8; ss_imp_mbstowcs();
+    CHECK(R[0] == 3 && dst[0] == 'A' && dst[1] == 'B' && dst[2] == '7' && dst[3] == 0);
+    R[1] = 0; R[2] = (uint64_t)(uintptr_t)hi; R[8] = 0; errno_seen = 0; ss_imp_mbstowcs();
+    CHECK((int64_t)R[0] == -1 && errno_seen == 42);
+    R[1] = (uint64_t)(uintptr_t)cdst; R[2] = (uint64_t)(uintptr_t)wsrc; R[8] = 2; ss_imp_wcstombs();
+    CHECK(R[0] == 2 && memcmp(cdst, "xy", 2) == 0 && cdst[2] == 0);
+    {
+        /* A count that size_t cannot hold is no limit (Issue #2915 review): on a 32-bit size_t, 2^32 + 4 would cut the 20-unit string at 4. */
+        uint16_t wide_big[24];
+        char narrow_big[24];
+
+        R[1] = (uint64_t)(uintptr_t)wide_big; R[2] = (uint64_t)(uintptr_t)"abcdefghijklmnopqrst"; R[8] = (UINT64_C(1) << 32) + 4; ss_imp_mbstowcs();
+        CHECK(R[0] == 20 && wide_big[0] == 'a' && wide_big[19] == 't' && wide_big[20] == 0);
+        R[1] = (uint64_t)(uintptr_t)narrow_big; R[2] = (uint64_t)(uintptr_t)wide_big; R[8] = (UINT64_C(1) << 32) + 4; ss_imp_wcstombs();
+        CHECK(R[0] == 20 && narrow_big[0] == 'a' && narrow_big[19] == 't' && narrow_big[20] == 0);
+    }
+
+    R[1] = (uint64_t)(uintptr_t)"SystemRoot"; ss_imp_getenv();
+    CHECK(R[0] != 0 && strcmp((const char *)(uintptr_t)R[0], SS_VIRTUAL_WINDOWS_DIR) == 0);
+    R[1] = (uint64_t)(uintptr_t)"NO_SUCH_VARIABLE_2915"; ss_imp_getenv(); CHECK(R[0] == 0);
+
+    R[1] = 0; R[2] = (uint64_t)(uintptr_t)"C"; ss_imp__create_locale(); CHECK(R[0] != 0);
+    R[2] = (uint64_t)(uintptr_t)"de-DE"; ss_imp__create_locale(); CHECK(R[0] == 0);
+    ss_imp_localeconv();
+    lc = (uint8_t *)(uintptr_t)R[0];
+    memcpy(&dp, lc, 8);
+    memcpy(&wdp, lc + 88, 8);
+    CHECK(strcmp((const char *)(uintptr_t)dp, ".") == 0);
+    CHECK(((const uint16_t *)(uintptr_t)wdp)[0] == '.' && ((const uint16_t *)(uintptr_t)wdp)[1] == 0);
+    CHECK(lc[80] == 127 && lc[87] == 127);
+
+    R[1] = (uint64_t)(uintptr_t)arr; R[2] = 5; R[8] = 4; R[9] = (uint64_t)(uintptr_t)cmp_u32; ss_imp_qsort();
+    CHECK(arr[0] == 1 && arr[1] == 2 && arr[2] == 3 && arr[3] == 4 && arr[4] == 5);
+
+    table[0] = (uint64_t)(uintptr_t)init_a; table[1] = 0; table[2] = (uint64_t)(uintptr_t)init_b;
+    R[1] = (uint64_t)(uintptr_t)table; R[2] = (uint64_t)(uintptr_t)(table + 3); ss_imp__initterm();
+    CHECK(init_count == 11);
+
+    R[1] = (uint64_t)(uintptr_t)onexit; ss_imp__initialize_onexit_table(); CHECK(R[0] == 0);
+    R[1] = (uint64_t)(uintptr_t)onexit; R[2] = (uint64_t)(uintptr_t)mark1; ss_imp__register_onexit_function(); CHECK(R[0] == 0);
+    R[1] = (uint64_t)(uintptr_t)onexit; R[2] = (uint64_t)(uintptr_t)mark2; ss_imp__register_onexit_function(); CHECK(R[0] == 0);
+    R[1] = (uint64_t)(uintptr_t)onexit; R[2] = (uint64_t)(uintptr_t)mark3; ss_imp__register_onexit_function(); CHECK(R[0] == 0);
+    R[1] = (uint64_t)(uintptr_t)onexit; ss_imp__execute_onexit_table(); CHECK(R[0] == 0);
+    CHECK(order_n == 3 && order[0] == 3 && order[1] == 2 && order[2] == 1);
+
+    t = 0;
+    R[1] = (uint64_t)(uintptr_t)tm; R[2] = (uint64_t)(uintptr_t)&t; ss_imp__gmtime64_s(); CHECK(R[0] == 0);
+    f = (int32_t *)tm;
+    CHECK(f[0] == 0 && f[3] == 1 && f[4] == 0 && f[5] == 70 && f[6] == 4 && f[7] == 0);
+    t = 1700000000;
+    R[1] = (uint64_t)(uintptr_t)tm; R[2] = (uint64_t)(uintptr_t)&t; ss_imp__localtime64_s(); CHECK(R[0] == 0);
+    CHECK(f[0] == 20 && f[1] == 13 && f[2] == 22 && f[3] == 14 && f[4] == 10 && f[5] == 123 && f[6] == 2 && f[7] == 317);
+    t = -1;
+    R[1] = (uint64_t)(uintptr_t)tm; R[2] = (uint64_t)(uintptr_t)&t; ss_imp__gmtime64_s(); CHECK(R[0] == 22);
+
+    f2 = (int32_t *)tm2;
+    f2[0] = 0; f2[1] = 0; f2[2] = 0; f2[3] = 1; f2[4] = 12; f2[5] = 70; f2[6] = 0; f2[7] = 0; f2[8] = 0;
+    R[1] = (uint64_t)(uintptr_t)tm2; ss_imp__mktime64();
+    CHECK((int64_t)R[0] == 31536000 && f2[4] == 0 && f2[5] == 71);
+
+    R[1] = (uint64_t)(uintptr_t)tm; R[2] = (uint64_t)(uintptr_t)&t; t = 1700000000; ss_imp__gmtime64_s();
+    R[1] = (uint64_t)(uintptr_t)out; R[2] = 32; R[8] = (uint64_t)(uintptr_t)fmt; R[9] = (uint64_t)(uintptr_t)tm; ss_imp_wcsftime();
+    CHECK(R[0] == strlen(want));
+    for (i = 0; i < strlen(want); i++) CHECK(out[i] == (uint16_t)want[i]);
+    CHECK(out[strlen(want)] == 0);
+
+    /* max is a 64-bit count (Issue #2915 review): a size_t of 32 bits must not cut 2^32 + 4 to 4 and report the text (20 units with its NUL) as too long. The
+     * limit itself is checked on the small counts: 20 units fit, 19 do not. */
+    R[1] = (uint64_t)(uintptr_t)out; R[2] = (UINT64_C(1) << 32) + 4; R[8] = (uint64_t)(uintptr_t)fmt; R[9] = (uint64_t)(uintptr_t)tm; ss_imp_wcsftime();
+    CHECK(R[0] == strlen(want));
+    for (i = 0; i < strlen(want); i++) CHECK(out[i] == (uint16_t)want[i]);
+    R[1] = (uint64_t)(uintptr_t)out; R[2] = 20; R[8] = (uint64_t)(uintptr_t)fmt; R[9] = (uint64_t)(uintptr_t)tm; ss_imp_wcsftime();
+    CHECK(R[0] == strlen(want));
+    R[1] = (uint64_t)(uintptr_t)out; R[2] = 19; R[8] = (uint64_t)(uintptr_t)fmt; R[9] = (uint64_t)(uintptr_t)tm; ss_imp_wcsftime();
+    CHECK(R[0] == 0);
+
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn crt_heap_convert_locale_time_and_utility_answer_like_the_c_library() {
+    run_linked_c_harness_ld(
+        "crt_vital_ucrt",
+        C_CRT_VITAL_UCRT_HARNESS,
+        &["ss_env.c", "ss_crt_vital.c"],
+        "-O0",
+        &["-lm", "-Wl,--unresolved-symbols=ignore-all"],
+    );
+}
+
+/// Issue #2915: the vcruntime140 entries that stop by name (the C++ exception objects, RTTI, setjmp and longjmp are not modelled). The run ends with the
+/// name of the entry in the message, so a guest that reaches one of them is named in the log and nothing goes on past it.
+const C_VCRUNTIME_STOP_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "ss_runtime.h"
+#include "ss_imports.h"
+#include "ss_crt_vital.h"
+#include "ss_xmm.h"
+
+uint64_t R[16];
+ss_xmm X[16];
+
+void ss_set_last_error(uint32_t code) { (void)code; }
+void ss_ucrt_set_errno(int e) { (void)e; }
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va; (void)rcx; (void)rdx; (void)r8; (void)r9;
+    return 0;
+}
+
+int main(void)
+{
+    ss_imp_longjmp();
+    return 0;
+}
+"#;
+
+#[test]
+fn vcruntime_entries_that_are_not_modelled_stop_by_name() {
+    let run = run_linked_c_harness_output(
+        "crt_vital_vcruntime_stop",
+        C_VCRUNTIME_STOP_HARNESS,
+        &["ss_env.c", "ss_crt_vital.c"],
+        "-O0",
+        &[],
+        &["-lm", "-Wl,--unresolved-symbols=ignore-all"],
+        &[],
+    );
+
+    assert!(!run.status.success(), "longjmp must stop the run");
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        err.contains("fle: longjmp: longjmp is not modelled"),
+        "the stop names the entry: {err}"
+    );
+}
+
+/// Issue #2915: the ws2_32 answers that runtime/ss_wall_net.c gives for the Vital body (getaddrinfo, freeaddrinfo, ordinals 7, 10, 12 and 151). A started
+/// Winsock is never there, so the calls that need one answer WSANOTINITIALISED (10093) or SOCKET_ERROR; __WSAFDIsSet reads the fd_set (count, then SOCKET
+/// entries from offset 8).
+const C_WS2_32_VITAL_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "ss_runtime.h"
+#include "ss_imports.h"
+#include "ss_wall_net.h"
+#include "ss_xmm.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+ss_xmm X[16];
+
+static int last_error;
+void ss_set_last_error(uint32_t code) { last_error = (int)code; }
+void ss_ucrt_set_errno(int e) { (void)e; }
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va; (void)rcx; (void)rdx; (void)r8; (void)r9;
+    return 0;
+}
+
+int main(void)
+{
+    uint64_t set[3] = { 2, 7, 9 };
+
+    R[1] = 0; R[2] = 0; R[8] = 0; R[9] = 0; ss_imp_getaddrinfo();
+    CHECK(R[0] == 10093 && last_error == 10093);
+    R[1] = 0; ss_imp_freeaddrinfo();
+    R[1] = 0; ss_imp_getsockopt(); CHECK((int32_t)R[0] == -1);
+    R[1] = 0; ss_imp_ioctlsocket(); CHECK((int32_t)R[0] == -1);
+    R[1] = 0; ss_imp_inet_ntoa(); CHECK(R[0] == 0);
+
+    R[1] = 9; R[2] = (uint64_t)(uintptr_t)set; ss_imp___WSAFDIsSet(); CHECK(R[0] == 1);
+    R[1] = 8; R[2] = (uint64_t)(uintptr_t)set; ss_imp___WSAFDIsSet(); CHECK(R[0] == 0);
+    R[1] = 7; R[2] = (uint64_t)(uintptr_t)set; ss_imp___WSAFDIsSet(); CHECK(R[0] == 1);
+
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn ws2_32_answers_for_vital_are_no_network_answers() {
+    run_linked_c_harness_ld(
+        "ws2_32_vital",
+        C_WS2_32_VITAL_HARNESS,
+        &["ss_env.c", "ss_wall_net.c"],
+        "-O0",
+        &["-lm", "-Wl,--unresolved-symbols=ignore-all"],
+    );
+}
+
+/// Issue #2915 (review of PR #3005): the runtime answers that the first harness does not reach. The aligned heap refuses a size whose sum with the alignment and
+/// the header wraps (ENOMEM, no block, and _aligned_realloc keeps the old block); _fpreset resets the x87 control, status and tag words; _callnewh answers
+/// "do not retry"; _initterm_e stops at the first nonzero answer; _crt_atexit and _cexit run the process table last in first out; _beginthreadex and
+/// _endthreadex forward to CreateThread and ExitThread (stubbed here: the thread runtime is not linked); _ftime64_s gives the time of the FILETIME stub.
+const C_CRT_VITAL_RUNTIME_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_imports.h"
+#include "ss_env.h"
+#include "ss_crt_vital.h"
+#include "ss_time.h"
+#include "ss_x87ctl.h"
+#include "ss_xmm.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+ss_xmm X[16];
+
+static int errno_seen;
+static int order[8];
+static int order_n;
+static int init_calls;
+static uint64_t thread_args[4];
+static int thread_calls;
+static int exit_thread_calls;
+
+void ss_set_last_error(uint32_t code) { (void)code; }
+void ss_ucrt_set_errno(int e) { errno_seen = e; }
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    typedef uint64_t (*fn4)(uint64_t, uint64_t, uint64_t, uint64_t);
+    uint64_t r = ((fn4)(uintptr_t)va)(rcx, rdx, r8, r9);
+
+    /* ss_call_guest_args restores only the callee-saved registers: the volatile ones keep what the guest function left in them (Issue #2915 review). */
+    R[1] = 0; R[2] = 0; R[8] = 0; R[9] = 0;
+    return r;
+}
+
+void ss_imp_CreateThread(void)
+{
+    thread_calls++;
+    thread_args[0] = R[1];
+    thread_args[1] = R[2];
+    thread_args[2] = R[8];
+    thread_args[3] = R[9];
+    R[0] = 0x4C0u;
+}
+
+static jmp_buf exit_jmp;
+
+void ss_imp_ExitThread(void) __attribute__((noreturn));
+void ss_imp_ExitThread(void)
+{
+    exit_thread_calls++;
+    longjmp(exit_jmp, 1);
+}
+
+/* The system time 2023-11-14 22:13:20.234 UTC as a FILETIME (100 ns units from 1601-01-01). */
+void ss_imp_GetSystemTimeAsFileTime(void)
+{
+    uint64_t ft = (UINT64_C(11644473600) + 1700000000u) * 10000000u + 234u * 10000u;
+    memcpy((void *)(uintptr_t)R[1], &ft, 8);
+}
+
+static uint64_t mark1(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { (void)a; (void)b; (void)c; (void)d; order[order_n++] = 1; return 0; }
+static uint64_t mark2(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { (void)a; (void)b; (void)c; (void)d; order[order_n++] = 2; return 0; }
+static uint64_t init_ok(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { (void)a; (void)b; (void)c; (void)d; init_calls++; return 0; }
+static uint64_t init_fail(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { (void)a; (void)b; (void)c; (void)d; init_calls++; return 7; }
+static uint64_t init_never(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { (void)a; (void)b; (void)c; (void)d; init_calls++; return 0; }
+
+int main(void)
+{
+    uint8_t *a;
+    uint64_t table[3];
+    uint8_t tb[24];
+    int64_t secs = 0;
+    uint16_t millis = 0, zone = 0, dst = 0;
+
+    R[1] = UINT64_MAX - 15; R[2] = 8; errno_seen = 0; ss_imp__aligned_malloc();
+    CHECK(R[0] == 0 && errno_seen == 12);
+    R[1] = UINT64_C(1) << 63; R[2] = UINT64_C(1) << 63; errno_seen = 0; ss_imp__aligned_malloc();
+    CHECK(R[0] == 0 && errno_seen == 12);
+
+    R[1] = 100; R[2] = 64; ss_imp__aligned_malloc(); a = (uint8_t *)(uintptr_t)R[0];
+    CHECK(a != NULL);
+    memset(a, 3, 100);
+    R[1] = (uint64_t)(uintptr_t)a; R[2] = UINT64_MAX - 15; R[8] = 64; errno_seen = 0; ss_imp__aligned_realloc();
+    CHECK(R[0] == 0 && errno_seen == 12 && a[0] == 3 && a[99] == 3);
+    R[1] = (uint64_t)(uintptr_t)a; ss_imp__aligned_free();
+
+    /* A size that size_t cannot hold fails (Issue #2915 review): on a 32-bit size_t, 2^32 + 16 would be a 16-byte block that the guest writes past. On a 64-bit
+     * host the request reaches the host allocator, so only the block (or the NULL) it returns is freed here. */
+    {
+        const uint64_t big = (UINT64_C(1) << 32) + 16;
+        uint8_t *q;
+
+        R[1] = big; errno_seen = 0; ss_imp_malloc(); q = (uint8_t *)(uintptr_t)R[0];
+        if (sizeof(size_t) == 4) CHECK(q == NULL && errno_seen == 12);
+        free(q);
+        R[1] = big; R[2] = 1; errno_seen = 0; ss_imp_calloc(); q = (uint8_t *)(uintptr_t)R[0];
+        if (sizeof(size_t) == 4) CHECK(q == NULL && errno_seen == 12);
+        free(q);
+        R[1] = big; R[2] = 64; errno_seen = 0; ss_imp__aligned_malloc(); q = (uint8_t *)(uintptr_t)R[0];
+        if (sizeof(size_t) == 4) CHECK(q == NULL && errno_seen == 12);
+        if (q) { R[1] = (uint64_t)(uintptr_t)q; ss_imp__aligned_free(); }
+
+        R[1] = 100; ss_imp_malloc(); a = (uint8_t *)(uintptr_t)R[0]; CHECK(a != NULL);
+        memset(a, 5, 100);
+        R[1] = (uint64_t)(uintptr_t)a; R[2] = big; errno_seen = 0; ss_imp_realloc(); q = (uint8_t *)(uintptr_t)R[0];
+        if (sizeof(size_t) == 4) CHECK(q == NULL && errno_seen == 12 && a[0] == 5 && a[99] == 5);
+        free(q ? q : a);
+    }
+
+    ss_x87.cw = 0x0F7Fu; ss_x87.sw = 0x0041u; ss_x87.tw = 0x0000u;
+    ss_imp__fpreset();
+    CHECK(ss_x87.cw == 0x037Fu && ss_x87.sw == 0u && ss_x87.tw == 0xFFFFu);
+
+    R[0] = 99; ss_imp__callnewh();
+    CHECK(R[0] == 0);
+
+    table[0] = (uint64_t)(uintptr_t)init_ok;
+    table[1] = (uint64_t)(uintptr_t)init_fail;
+    table[2] = (uint64_t)(uintptr_t)init_never;
+    R[1] = (uint64_t)(uintptr_t)table; R[2] = (uint64_t)(uintptr_t)(table + 3); ss_imp__initterm_e();
+    CHECK(R[0] == 7 && init_calls == 2);
+
+    /* The guest function leaves R[2] at 0 after each call: the table is still walked to its end (the end is read before the first call). */
+    init_calls = 0;
+    table[0] = (uint64_t)(uintptr_t)init_ok; table[1] = (uint64_t)(uintptr_t)init_ok; table[2] = (uint64_t)(uintptr_t)init_ok;
+    R[1] = (uint64_t)(uintptr_t)table; R[2] = (uint64_t)(uintptr_t)(table + 3); ss_imp__initterm_e();
+    CHECK(R[0] == 0 && init_calls == 3);
+    init_calls = 0;
+    table[1] = 0;
+    R[1] = (uint64_t)(uintptr_t)table; R[2] = (uint64_t)(uintptr_t)(table + 3); ss_imp__initterm();
+    CHECK(init_calls == 2);
+
+    R[1] = (uint64_t)(uintptr_t)mark1; ss_imp__crt_atexit(); CHECK(R[0] == 0);
+    R[1] = (uint64_t)(uintptr_t)mark2; ss_imp__crt_atexit(); CHECK(R[0] == 0);
+    R[1] = 0; ss_imp__crt_atexit(); CHECK((int32_t)R[0] == -1);
+    ss_imp__cexit();
+    CHECK(order_n == 2 && order[0] == 2 && order[1] == 1);
+    ss_imp__cexit();
+    CHECK(order_n == 2);
+
+    R[1] = 0; R[2] = 0x1000; R[8] = 0x2000; R[9] = 0x3000; ss_imp__beginthreadex();
+    CHECK(R[0] == 0x4C0u && thread_calls == 1);
+    CHECK(thread_args[1] == 0x1000u && thread_args[2] == 0x2000u && thread_args[3] == 0x3000u);
+    if (setjmp(exit_jmp) == 0) ss_imp__endthreadex();
+    CHECK(exit_thread_calls == 1);
+
+    R[1] = (uint64_t)(uintptr_t)tb; ss_imp__ftime64_s();
+    memcpy(&secs, tb, 8);
+    memcpy(&millis, tb + 8, 2);
+    memcpy(&zone, tb + 10, 2);
+    memcpy(&dst, tb + 12, 2);
+    CHECK(R[0] == 0 && secs == 1700000000 && millis == 234);
+    CHECK((int16_t)zone == SS_TZ_BIAS_MINUTES && dst == 0);
+
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn crt_vital_aligned_heap_fpreset_atexit_and_thread_entries_answer_like_the_c_library() {
+    run_linked_c_harness_ld(
+        "crt_vital_runtime",
+        C_CRT_VITAL_RUNTIME_HARNESS,
+        &["ss_env.c", "ss_crt_vital.c", "ss_x87ctl.c"],
+        "-O0",
+        &["-lm", "-Wl,--unresolved-symbols=ignore-all"],
+    );
+}
+
+/// Issue #2915 (review of PR #3005): a guest pointer above 4 GiB stops the run in the wasm build (ss_addr_opt, ss_runtime.h), where it was truncated before, and a
+/// NULL passes through. The harness sets SS_CHECK_HI32 (the wasm build's check) and records the stop by longjmp; it never passes a heap block to the checked
+/// functions, because a native heap block can lie above 4 GiB.
+const C_CRT_VITAL_POINTER_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_imports.h"
+#include "ss_env.h"
+#include "ss_crt_vital.h"
+#include "ss_xmm.h"
+
+#define BAD_ADDR (((uint64_t)1 << 32) + 0x1000)
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+ss_xmm X[16];
+
+static jmp_buf stop_jmp;
+static int stops;
+static uint64_t stop_addr;
+
+void ss_set_last_error(uint32_t code) { (void)code; }
+void ss_ucrt_set_errno(int e) { (void)e; }
+
+void ss_addr_fault(uint64_t a, unsigned n, int store)
+{
+    (void)n;
+    (void)store;
+    stops++;
+    stop_addr = a;
+    longjmp(stop_jmp, 1);
+}
+
+int main(void)
+{
+    if (setjmp(stop_jmp) == 0) { R[1] = BAD_ADDR; ss_imp_free(); CHECK(0); }
+    CHECK(stops == 1 && stop_addr == BAD_ADDR);
+    if (setjmp(stop_jmp) == 0) { R[1] = BAD_ADDR; R[2] = 16; ss_imp_realloc(); CHECK(0); }
+    CHECK(stops == 2 && stop_addr == BAD_ADDR);
+    if (setjmp(stop_jmp) == 0) { R[1] = BAD_ADDR; ss_imp__aligned_free(); CHECK(0); }
+    CHECK(stops == 3 && stop_addr == BAD_ADDR);
+    if (setjmp(stop_jmp) == 0) { R[1] = BAD_ADDR; R[2] = 16; R[8] = 16; ss_imp__aligned_realloc(); CHECK(0); }
+    CHECK(stops == 4 && stop_addr == BAD_ADDR);
+
+    R[1] = 0; ss_imp_free();
+    R[1] = 0; ss_imp__aligned_free();
+    R[1] = 0; R[2] = 16; ss_imp_realloc();
+    CHECK(stops == 4 && R[0] != 0);
+    free((void *)(uintptr_t)R[0]);
+
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn crt_vital_heap_pointers_above_4_gib_stop_and_null_passes_through() {
+    run_linked_c_harness_full(
+        "crt_vital_heap_pointers",
+        C_CRT_VITAL_POINTER_HARNESS,
+        &["ss_env.c", "ss_crt_vital.c"],
+        "-O0",
+        &["-DSS_CHECK_HI32"],
+        &["-lm", "-Wl,--unresolved-symbols=ignore-all"],
+        &[],
+    );
+}
+
+/// Issue #2915 (review of PR #3005): the entries that end the run by name. Each one is called in turn with the stop functions of this harness, which record the
+/// name and return by longjmp: exit, abort, terminate and _invoke_watson end the process (ss_stop_process_end); the rest stop the run (ss_stop). A non-NULL
+/// freeaddrinfo list stops, and the __C_specific_handler family, the C++ exception entries, _setjmp and the scanf engine are not modelled.
+const C_CRT_VITAL_STOP_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_imports.h"
+#include "ss_env.h"
+#include "ss_crt_vital.h"
+#include "ss_ucrt_stdio.h"
+#include "ss_wall_net.h"
+#include "ss_xmm.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+ss_xmm X[16];
+
+static jmp_buf stop_jmp;
+static char stop_api[64];
+
+void ss_set_last_error(uint32_t code) { (void)code; }
+
+void ss_stop(const char *api, const char *why)
+{
+    (void)why;
+    snprintf(stop_api, sizeof stop_api, "%s", api ? api : "");
+    longjmp(stop_jmp, 1);
+}
+
+void ss_stop_process_end(const char *api, const char *why)
+{
+    ss_stop(api, why);
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va; (void)rcx; (void)rdx; (void)r8; (void)r9;
+    return 0;
+}
+
+static void expect_stop(const char *name, void (*fn)(void), uint64_t arg1)
+{
+    R[1] = arg1;
+    stop_api[0] = 0;
+    if (setjmp(stop_jmp) == 0) {
+        fn();
+        fprintf(stderr, "FAIL %s returned\n", name);
+        exit(1);
+    }
+    CHECK(strcmp(stop_api, name) == 0);
+}
+
+int main(void)
+{
+    expect_stop("exit", ss_imp_exit, 0);
+    expect_stop("abort", ss_imp_abort, 0);
+    expect_stop("terminate", ss_imp_terminate, 0);
+    expect_stop("_invoke_watson", ss_imp__invoke_watson, 0);
+    expect_stop("_seh_filter_dll", ss_imp__seh_filter_dll, 0);
+    expect_stop("__C_specific_handler", ss_imp___C_specific_handler, 0);
+    expect_stop("__RTDynamicCast", ss_imp___RTDynamicCast, 0);
+    expect_stop("__current_exception", ss_imp___current_exception, 0);
+    expect_stop("__current_exception_context", ss_imp___current_exception_context, 0);
+    expect_stop("_setjmp", ss_imp___intrinsic_setjmp, 0);
+    expect_stop("__std_exception_copy", ss_imp___std_exception_copy, 0);
+    expect_stop("__std_exception_destroy", ss_imp___std_exception_destroy, 0);
+    expect_stop("__stdio_common_vsscanf", ss_imp___stdio_common_vsscanf, 0);
+    expect_stop("freeaddrinfo", ss_imp_freeaddrinfo, 1);
+
+    /* qsort: a count that size_t cannot hold stops by name (Issue #2915 review); on a 32-bit size_t it was cut to 2 and sorted silently. */
+    R[1] = 0; R[2] = (UINT64_C(1) << 32) + 2; R[8] = 4; R[9] = 1;
+    stop_api[0] = 0;
+    if (setjmp(stop_jmp) == 0) {
+        ss_imp_qsort();
+        fprintf(stderr, "FAIL qsort returned\n");
+        exit(1);
+    }
+    CHECK(strcmp(stop_api, "qsort") == 0);
+
+    R[1] = 0;
+    ss_imp_freeaddrinfo();
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn crt_vital_entries_that_end_the_run_or_are_not_modelled_stop_by_name() {
+    run_linked_c_harness_full(
+        "crt_vital_stop_entries",
+        C_CRT_VITAL_STOP_HARNESS,
+        &["ss_crt_vital.c", "ss_wall_net.c", "ss_ucrt_stdio.c"],
+        "-O0",
+        &[
+            "-Wno-unused-parameter",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+        ],
+        &["-lm", "-Wl,--unresolved-symbols=ignore-all"],
+        &[],
+    );
+}

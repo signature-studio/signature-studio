@@ -22,6 +22,13 @@ static uint32_t last_error;
 
 void ss_set_last_error(uint32_t code) { last_error = code; }
 
+/* ss_wall_net.c stops by name (ss_stop, ss_env.c) when freeaddrinfo gets a list that getaddrinfo never returned. This harness does not link ss_env.c, so the stop is a plain abort. */
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "fle: %s: %s\n", api, why);
+    abort();
+}
+
 static uint64_t call(void (*f)(void), uint64_t a1, uint64_t a2)
 {
     R[1] = a1;
