@@ -17204,14 +17204,19 @@ const C_TRAP_STOP_HARNESS: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ss_modules.h"
 
 uint64_t R[16];
 
-void ss_trap_stop(uint64_t va, uint32_t kind);
+const ss_resp_entry ss_resp_table[] = { { "kernel32.dll", "GetLastError", UINT64_C(0x7ff900000000), 0 } };
+const uint64_t ss_resp_count = 1;
+
+void ss_trap_stop(uint64_t va, uint32_t kind, uint32_t row);
 
 static jmp_buf plugin_call;
 static int plugin_call_active;
 static uint32_t trap_kind;
+static uint32_t trap_row;
 
 void ss_plugin_guard_fault(const char *api)
 {
@@ -17235,8 +17240,9 @@ void ss_stop_process_end(const char *api, const char *why)
 
 int main(int argc, char **argv)
 {
-    if (argc != 3) return 2;
+    if (argc != 4) return 2;
     trap_kind = (uint32_t)atoi(argv[1]);
+    trap_row = strcmp(argv[3], "none") == 0 ? UINT32_MAX : (uint32_t)atoi(argv[3]);
     if (strcmp(argv[2], "plugin") == 0) {
         plugin_call_active = 1;
         if (setjmp(plugin_call) != 0) {
@@ -17244,13 +17250,14 @@ int main(int argc, char **argv)
             return 0;
         }
     }
-    ss_trap_stop(UINT64_C(0x401234), trap_kind);
+    ss_trap_stop(UINT64_C(0x401234), trap_kind, trap_row);
     return 0;
 }
 "#;
 
 /// Issue #2842: the stop of a guest trap names the VA and the class of the trap on stderr, then stops the run (an abort), for each class the lowering passes.
 /// A trap inside a plugin call stops the run too: the guard of the call (ss_plugin_guard_fault) is not run, so the call does not return 0.
+/// Issue #3029: a trap right after an import call also names that import (its row of ss_resp_table); without such a call the line names no import.
 #[test]
 fn guest_trap_stop_names_the_va_and_class_then_aborts() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
@@ -17281,26 +17288,32 @@ fn guest_trap_stop_names_the_va_and_class_then_aborts() {
     assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
     for mode in ["direct", "plugin"] {
         for (kind, class) in [(0, "interrupt"), (1, "exception"), (2, "vex")] {
-            let run = Command::new(&bin)
-                .arg(kind.to_string())
-                .arg(mode)
-                .output()
-                .expect("run the guest trap harness");
-            let stderr = String::from_utf8_lossy(&run.stderr);
-            let stdout = String::from_utf8_lossy(&run.stdout);
-            assert!(!run.status.success(), "{mode} {class}: the run did not stop: {stderr}");
-            assert!(
-                !stderr.contains("plugin fault isolated") && !stdout.contains("the plugin call returned"),
-                "{mode} {class}: a plugin call isolated the trap: {stderr}"
-            );
-            assert!(
-                stderr.contains(&format!("fle: guest trap at 0x401234 ({class})\n")),
-                "{mode} {class}: {stderr}"
-            );
-            assert!(
-                stderr.contains("fle: guest trap: the run stops at the trapping instruction named above\n"),
-                "{mode} {class}: {stderr}"
-            );
+            for (row, after) in [("none", ""), ("0", " after call kernel32.dll!GetLastError")] {
+                let run = Command::new(&bin)
+                    .arg(kind.to_string())
+                    .arg(mode)
+                    .arg(row)
+                    .output()
+                    .expect("run the guest trap harness");
+                let stderr = String::from_utf8_lossy(&run.stderr);
+                let stdout = String::from_utf8_lossy(&run.stdout);
+                assert!(
+                    !run.status.success(),
+                    "{mode} {class} {row}: the run did not stop: {stderr}"
+                );
+                assert!(
+                    !stderr.contains("plugin fault isolated") && !stdout.contains("the plugin call returned"),
+                    "{mode} {class} {row}: a plugin call isolated the trap: {stderr}"
+                );
+                assert!(
+                    stderr.contains(&format!("fle: guest trap at 0x401234 ({class}){after}\n")),
+                    "{mode} {class} {row}: {stderr}"
+                );
+                assert!(
+                    stderr.contains("fle: guest trap: the run stops at the trapping instruction named above\n"),
+                    "{mode} {class} {row}: {stderr}"
+                );
+            }
         }
     }
 }

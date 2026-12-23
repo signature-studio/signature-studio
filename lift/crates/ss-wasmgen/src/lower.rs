@@ -103,7 +103,7 @@ pub struct Ctx<'a> {
     pub progress_addr: u32,
     /// Hybrid: function index of `c.ss_hyb_gs_ld8(off) -> i64` (the C path's answer for `mov r64, gs:[off]`; 0 = the TEB is read as memory at `c.ss_teb`)
     pub gs_ld: u32,
-    /// Hybrid: function index of `c.ss_trap_stop(va, kind)` (the stop line of a guest trap); 0 = the module imports none and a trap is a bare `unreachable`
+    /// Hybrid: function index of `c.ss_trap_stop(va, kind, row)` (the stop line of a guest trap); 0 = the module imports none and a trap is a bare `unreachable`
     pub trap_stop: u32,
     /// Decision 0285: function index of the shared helper of the typed indirect call (rsp, rcx, rdx, r8, r9, rax, target) -> (done, rax); 0 = the module has none (the dispatch of the C path is the only way)
     pub ti_helper: u32,
@@ -179,6 +179,8 @@ struct L<'a> {
     mat_loc: [u32; 6],
     pending_rsp: i64,
     cur_va: u64,
+    /// the instruction right before `cur_va` in its block (None for the first one of the block)
+    prev_va: Option<u64>,
     xp: Option<&'a crate::xabi::XPlan>,
     xsite: Option<(u16, u16)>,
     mx_guard: u32,
@@ -2271,7 +2273,8 @@ impl<'a> L<'a> {
             }
             // the machine runs the SSE2 path: this path is never entered; if it is, the run stops here
             self.stats.trapped_vex.insert(va, trapped_vex_form(&i));
-            self.trap_stop(va, TrapKind::Vex);
+            let row = self.import_row(self.prev_va);
+            self.trap_stop(va, TrapKind::Vex, row);
             return Ok(());
         }
         if self.cx.gs_ld != 0 && i.memory_segment() == Register::GS {
@@ -8398,6 +8401,7 @@ impl<'a> L<'a> {
                 break;
             }
             self.cur_va = va;
+            self.prev_va = k.checked_sub(1).map(|p| insns[p]);
             let r = self.lower_insn(va, k + 1 == n);
             if let Err(e) = r {
                 if self.cx.census {
@@ -8443,11 +8447,25 @@ impl<'a> L<'a> {
         }
     }
 
-    /// A guest trap at `va`: `c.ss_trap_stop(va, kind)` names the instruction and stops the run before the `unreachable` of the trap (without the C path it is the trap alone).
-    fn trap_stop(&mut self, va: u64, kind: TrapKind) {
+    /// The row in `ss_resp_table` of the import call `prev` (the instruction right before a trap in its block), or -1: the stop names no import then.
+    /// Only a call that falls straight into the trap is named; the names are static (ss_trap.c), so a normal import call pays nothing for them.
+    fn import_row(&self, prev: Option<u64>) -> i32 {
+        let Some(p) = prev.filter(|&p| self.f.insn(p).mnemonic() == Mnemonic::Call) else {
+            return -1;
+        };
+        self.cx
+            .import_sites
+            .get(&p)
+            .and_then(|name| crate::imports_table::row_index(name))
+            .map_or(-1, |k| k as i32)
+    }
+
+    /// A guest trap at `va`: `c.ss_trap_stop(va, kind, row)` names the instruction and the import call before it (`row`, see `import_row`) and stops the run before the `unreachable` of the trap (without the C path it is the trap alone).
+    fn trap_stop(&mut self, va: u64, kind: TrapKind, row: i32) {
         if self.cx.trap_stop != 0 {
             self.c.i64_const(va as i64);
             self.c.i32_const(kind as i32);
+            self.c.i32_const(row);
             self.c.call(self.cx.trap_stop);
         }
         self.c.unreachable();
@@ -8467,7 +8485,13 @@ impl<'a> L<'a> {
             }
             Term::Trap(kind) => {
                 let va = *self.f.blocks[b].insns.last().unwrap();
-                self.trap_stop(va, kind);
+                let prev = self.f.blocks[b]
+                    .insns
+                    .len()
+                    .checked_sub(2)
+                    .map(|k| self.f.blocks[b].insns[k]);
+                let row = self.import_row(prev);
+                self.trap_stop(va, kind, row);
                 Ok(())
             }
             Term::Unsup(e) => {
@@ -9019,6 +9043,7 @@ fn lower_fn(
         mat_loc: [NONE; 6],
         pending_rsp: 0,
         cur_va: 0,
+        prev_va: None,
         xp: if cx.hybrid_x != 0 {
             cx.xplans.get(&f.entry)
         } else {
