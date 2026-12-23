@@ -18458,3 +18458,798 @@ fn crt_vital_entries_that_end_the_run_or_are_not_modelled_stop_by_name() {
         &[],
     );
 }
+
+/// Issue #2892 (HeartCore): the answers of the ws2_32, user32 and kernel32 walls that HeartCore.core_64 imports and that no row answered before,
+/// run natively (ss_wall_net.c, ss_wall_heartcore.c). The values are the ones the pages give: ntohl and ntohs reverse the bytes, inet_pton and
+/// inet_ntop convert the a.b.c.d form (a short buffer gives WSAENOBUFS, a choice of the runtime), the Winsock calls answer WSANOTINITIALISED or
+/// SOCKET_ERROR, and the runtime has no named pipe (ERROR_FILE_NOT_FOUND).
+const C_HEARTCORE_WALLS_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_imports.h"
+#include "ss_wall_net.h"
+#include "ss_wall_heartcore.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        return 1; \
+    } \
+} while (0)
+
+uint64_t R[16];
+static uint32_t last_error;
+
+void ss_set_last_error(uint32_t code) { last_error = code; }
+void ss_imp_GetLastError(void) { R[0] = last_error; }
+void ss_stop(const char *api, const char *why) { fprintf(stderr, "fle: %s: %s\n", api, why); abort(); }
+
+/* a1..a4 are rcx, rdx, r8 and r9 (R[1], R[2], R[8], R[9]); R[3] (rbx) is not an argument register of these functions. */
+static uint64_t call(void (*f)(void), uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
+{
+    R[1] = a1;
+    R[2] = a2;
+    R[8] = a3;
+    R[9] = a4;
+    f();
+    return R[0];
+}
+
+static uint64_t addr_of(const void *p)
+{
+    return (uint64_t)(uintptr_t)p;
+}
+
+/* The wide forms that the A and flag-free forms of ss_wall_heartcore.c delegate to. The harness links no ss_event.c, ss_vfs.c, ss_vmap.c or ss_crypt.c, so they
+ * record the call: crypt_calls counts the ANSI provider form that CryptAcquireContextW delegates to. */
+static int w_calls;
+static int crypt_calls;
+static uint64_t copy_fail_if;
+static uint16_t event_name[16];
+static uint16_t open_name[16];
+static void copy_name(uint16_t *dst, uint64_t p)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)p;
+    unsigned k = 0;
+
+    memset(dst, 0, 16 * sizeof dst[0]);
+    while (s && k < 15 && s[k]) {
+        dst[k] = s[k];
+        k++;
+    }
+}
+void ss_imp_CreateEventW(void) { w_calls++; copy_name(event_name, R[9]); R[0] = 0x1000; }
+void ss_imp_OpenEventW(void) { copy_name(open_name, R[8]); R[0] = 0x6000; }
+void ss_imp_CreateSemaphoreW(void) { w_calls++; R[0] = 0x2000; }
+void ss_imp_CreateFileMappingW(void) { w_calls++; R[0] = 0x3000; }
+void ss_imp_CopyFileW(void) { w_calls++; copy_fail_if = R[8]; R[0] = 1; }
+void ss_imp_MoveFileW(void) { w_calls++; R[0] = 1; }
+void ss_imp_CryptAcquireContextA(void) { crypt_calls++; R[0] = 1; }
+
+/* The wide and ANSI forms that the delegations of ss_wall_heartcore.c reach. GetEnvironmentVariableW gives "xyz" for VAR (the W form's rules: the NUL is
+ * written when the buffer has room, the required size otherwise), an empty value for EMPTY, and ERROR_ENVVAR_NOT_FOUND (203) for any other name. */
+static int gst_calls;
+static int env_w_calls;
+static uint64_t dir_arg1, dir_arg2;
+static int api2_calls;
+static void (*api2_f)(void);
+static void (*api2_seq[4])(void);
+static int api2_seq_n;
+static uint64_t query_key;
+static uint64_t api2_a[6];
+static int guest_calls;
+static char guest_text[16];
+
+static int wide_is(const uint16_t *w, const char *s)
+{
+    while (*s) {
+        if (*w != (uint8_t)*s) return 0;
+        w++;
+        s++;
+    }
+    return *w == 0;
+}
+
+void ss_imp_GetStringTypeA(void) { gst_calls++; R[0] = 1; }
+void ss_imp_GetEnvironmentVariableW(void)
+{
+    const uint16_t *name = (const uint16_t *)(uintptr_t)R[1];
+    uint16_t *buf = (uint16_t *)(uintptr_t)R[2];
+    uint32_t nsize = (uint32_t)R[8];
+
+    env_w_calls++;
+    if (wide_is(name, "VAR")) {
+        if (nsize > 3) {
+            buf[0] = 'x';
+            buf[1] = 'y';
+            buf[2] = 'z';
+            buf[3] = 0;
+            R[0] = 3;
+        } else {
+            R[0] = 4;
+        }
+    } else if (wide_is(name, "EMPTY")) {
+        if (nsize > 0) buf[0] = 0;
+        R[0] = 0;
+    } else {
+        last_error = 203;
+        R[0] = 0;
+    }
+}
+void ss_imp_CreateDirectoryW(void) { w_calls++; dir_arg1 = R[1]; dir_arg2 = R[2]; R[0] = 1; }
+void ss_imp_LCMapStringW(void) { }
+void ss_imp_RegOpenKeyExW(void) { }
+void ss_imp_RegQueryValueExW(void) { }
+void ss_imp_RegCloseKey(void) { }
+uint64_t ss_api2_call(void (*f)(void), uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8)
+{
+    (void)a7;
+    (void)a8;
+    api2_calls++;
+    if (api2_seq_n < 4) api2_seq[api2_seq_n++] = f;
+    api2_f = f;
+    api2_a[0] = a1;
+    api2_a[1] = a2;
+    api2_a[2] = a3;
+    api2_a[3] = a4;
+    api2_a[4] = a5;
+    api2_a[5] = a6;
+    if (f == ss_imp_RegOpenKeyExW) {
+        if (wide_is((const uint16_t *)(uintptr_t)a2, "BAD")) return 2;
+        *(uint64_t *)(uintptr_t)a5 = 0x5000;
+        return 0;
+    }
+    if (f == ss_imp_RegQueryValueExW) {
+        query_key = a1;
+        return wide_is((const uint16_t *)(uintptr_t)a2, "VAL") ? 0 : 2;
+    }
+    if (f == ss_imp_RegCloseKey) return 0;
+    return 5;
+}
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va;
+    (void)rdx;
+    (void)r8;
+    (void)r9;
+    guest_calls++;
+    strncpy(guest_text, (const char *)(uintptr_t)rcx, sizeof guest_text - 1);
+    return 0;
+}
+uint64_t ss_time_now_filetime(void) { return UINT64_C(0x0123456789ABCDEF); }
+
+/* One argument that the runtime does not model, each run in its own process: the run must stop by name (abort after the fle: line). */
+static int stop_case(const char *mode)
+{
+    uint64_t frame[8] = { 0 };
+    uint64_t set[3] = { 0 };
+    uint64_t prov = 0;
+
+    if (strcmp(mode, "fdset") == 0) {
+        uint32_t count = 65;
+        memcpy(set, &count, sizeof count);
+        call(ss_imp___WSAFDIsSet, 7, addr_of(set), 0, 0);
+    } else if (strcmp(mode, "fdsetnull") == 0) {
+        call(ss_imp___WSAFDIsSet, 7, 0, 0, 0);
+    } else if (strcmp(mode, "createeventa") == 0) {
+        char name[2] = { (char)0x80, 0 };
+        call(ss_imp_CreateEventA, 0, 1, 1, addr_of(name));
+    } else if (strcmp(mode, "openeventa") == 0) {
+        char name[2] = { (char)0x80, 0 };
+        call(ss_imp_OpenEventA, 0, 0, addr_of(name), 0);
+    } else if (strcmp(mode, "reggetvaluew") == 0) {
+        call(ss_imp_RegGetValueW, 0x80000001u, 0, addr_of("v"), 2);
+    } else if (strcmp(mode, "getcurrencyformatw") == 0) {
+        call(ss_imp_GetCurrencyFormatW, 0x409, 1, addr_of("1"), 0);
+    } else if (strcmp(mode, "createsemaphorea") == 0) {
+        call(ss_imp_CreateSemaphoreA, 0, 1, 2, addr_of("sem"));
+    } else if (strcmp(mode, "createfilemappinga") == 0) {
+        R[4] = addr_of(frame);
+        frame[6] = addr_of("map");
+        call(ss_imp_CreateFileMappingA, UINT64_MAX, 0, 4, 0);
+    } else if (strcmp(mode, "cryptacquirecontainer") == 0) {
+        call(ss_imp_CryptAcquireContextW, addr_of(&prov), addr_of("c"), 0, 1);
+    } else if (strcmp(mode, "cryptgenrandom") == 0) {
+        call(ss_imp_CryptGenRandom, 1, 16, 0, 0);
+    } else if (strcmp(mode, "bcryptgenrandom") == 0) {
+        call(ss_imp_BCryptGenRandom, 1, 0, 0, 2);
+    } else if (strcmp(mode, "bcryptflags") == 0) {
+        call(ss_imp_BCryptGenRandom, 0, 0, 0, 1);
+    } else if (strcmp(mode, "cryptentropy") == 0) {
+        uint8_t out[16] = { 0 };
+        call(ss_imp_CryptGenRandom, 1, 16, addr_of(out), 0);
+    } else if (strcmp(mode, "bcryptentropy") == 0) {
+        uint8_t out[16] = { 0 };
+        call(ss_imp_BCryptGenRandom, 0, addr_of(out), 16, 2);
+    } else if (strcmp(mode, "createdirectoryexw") == 0) {
+        call(ss_imp_CreateDirectoryExW, addr_of("tpl"), addr_of("dir"), 0, 0);
+    } else if (strcmp(mode, "foldstringw") == 0) {
+        call(ss_imp_FoldStringW, 1, 0, 0, 0);
+    } else if (strcmp(mode, "getenvironmentvariablea") == 0) {
+        char name[2] = { (char)0x80, 0 };
+        char buf[8] = { 0 };
+        call(ss_imp_GetEnvironmentVariableA, addr_of(name), addr_of(buf), 8, 0);
+    } else if (strcmp(mode, "enumsystemlocalesa") == 0) {
+        call(ss_imp_EnumSystemLocalesA, 1, 0, 0, 0);
+    } else if (strcmp(mode, "copyfileexw") == 0) {
+        R[4] = addr_of(frame);
+        frame[5] = 1;
+        call(ss_imp_CopyFileExW, addr_of("a"), addr_of("b"), 0, 0);
+    } else if (strcmp(mode, "copyflags") == 0) {
+        R[4] = addr_of(frame);
+        frame[6] = 2;
+        call(ss_imp_CopyFileExW, addr_of("a"), addr_of("b"), 0, 0);
+    } else if (strcmp(mode, "movefileexw") == 0) {
+        call(ss_imp_MoveFileExW, addr_of("a"), addr_of("b"), 1, 0);
+    } else if (strcmp(mode, "sleepcs_infinite") == 0) {
+        uint64_t cv = 0, cs = 0;
+        call(ss_imp_SleepConditionVariableCS, addr_of(&cv), addr_of(&cs), 0xFFFFFFFFu, 0);
+    } else if (strcmp(mode, "sleepcs_finite") == 0) {
+        uint64_t cv = 0, cs = 0;
+        call(ss_imp_SleepConditionVariableCS, addr_of(&cv), addr_of(&cs), 5, 0);
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1) return stop_case(argv[1]);
+    static const char text_in[] = "192.168.0.1";
+    static const uint8_t octets[4] = { 192, 168, 0, 1 };
+    static const uint8_t decoy_bytes[4] = { 0xEE, 0xEE, 0xEE, 0xEE };
+    uint8_t out[4] = { 0 };
+    uint8_t decoy[4] = { 0xEE, 0xEE, 0xEE, 0xEE };
+    char text[16] = { 0 };
+    char exact[12] = { 0 };
+    char small[11] = { 0 };
+
+    CHECK(call(ss_imp_ntohl, 0x01020304u, 0, 0, 0) == 0x04030201u);
+    CHECK(call(ss_imp_ntohs, 0x1234u, 0, 0, 0) == 0x3412u);
+    R[3] = addr_of(decoy);
+    CHECK(call(ss_imp_inet_pton, 2, addr_of(text_in), addr_of(out), 0) == 1);
+    CHECK(memcmp(out, octets, 4) == 0);
+    CHECK(memcmp(decoy, decoy_bytes, 4) == 0);
+    CHECK(call(ss_imp_inet_pton, 2, addr_of("256.1.1.1"), addr_of(out), 0) == 0);
+    CHECK(call(ss_imp_inet_pton, 2, addr_of("1.2.3"), addr_of(out), 0) == 0);
+    CHECK(call(ss_imp_inet_pton, 2, addr_of("1.2.3.4.5"), addr_of(out), 0) == 0);
+    CHECK(call(ss_imp_inet_pton, 2, addr_of("1..2.3"), addr_of(out), 0) == 0);
+    last_error = 0;
+    CHECK(call(ss_imp_inet_pton, 99, addr_of(text_in), addr_of(out), 0) == UINT64_MAX);
+    CHECK(last_error == 10047u);
+    CHECK(call(ss_imp_inet_ntop, 2, addr_of(octets), addr_of(text), 16) == addr_of(text));
+    CHECK(strcmp(text, text_in) == 0);
+    CHECK(call(ss_imp_inet_ntop, 2, addr_of(octets), addr_of(exact), 12) == addr_of(exact));
+    CHECK(strcmp(exact, text_in) == 0);
+    last_error = 0;
+    CHECK(call(ss_imp_inet_ntop, 2, addr_of(octets), addr_of(small), 11) == 0);
+    CHECK(last_error == 10055u);
+    CHECK(call(ss_imp_inet_ntop, 99, addr_of(octets), addr_of(text), 16) == 0);
+    CHECK(last_error == 10047u);
+    last_error = 0;
+    CHECK(call(ss_imp_EnumProcessModules, 0, 0, 0, 0) == 0);
+    CHECK(last_error == 50u);
+    last_error = 0;
+    CHECK(call(ss_imp_GetModuleInformation, 0, 0, 0, 0) == 0);
+    CHECK(last_error == 50u);
+    last_error = 0;
+    CHECK(call(ss_imp_CertEnumCertificatesInStore, 0, 0, 0, 0) == 0);
+    CHECK(last_error == 50u);
+    last_error = 0;
+    CHECK(call(ss_imp_CertAddCertificateContextToStore, 0, 0, 0, 0) == 0);
+    CHECK(last_error == 50u);
+    last_error = 0;
+    CHECK(call(ss_imp_CertGetCertificateChain, 0, 0, 0, 0) == 0);
+    CHECK(last_error == 50u);
+    last_error = 0;
+    CHECK(call(ss_imp_CryptStringToBinaryW, 0, 0, 0, 0) == 0);
+    CHECK(last_error == 50u);
+    last_error = 0;
+    CHECK(call(ss_imp_CryptDecodeObjectEx, 0, 0, 0, 0) == 0);
+    CHECK(last_error == 50u);
+    last_error = 0;
+    CHECK(call(ss_imp_PFXImportCertStore, 0, 0, 0, 0) == 0);
+    CHECK(last_error == 50u);
+    (void)call(ss_imp_CertFreeCertificateChain, 0, 0, 0, 0);
+    (void)call(ss_imp_CertFreeCertificateChainEngine, 0, 0, 0, 0);
+    last_error = 1234;
+    CHECK(call(ss_imp_WSAGetLastError, 0, 0, 0, 0) == 1234u);
+    CHECK(call(ss_imp_getaddrinfo, 0, 0, 0, 0) == 10093u);
+    CHECK(call(ss_imp_ioctlsocket, 1, 0, 0, 0) == UINT64_MAX);
+    CHECK(call(ss_imp_getpeername, 1, 0, 0, 0) == UINT64_MAX);
+    CHECK(call(ss_imp_WSACloseEvent, 0, 0, 0, 0) == 0);
+    (void)call(ss_imp_freeaddrinfo, 0, 0, 0, 0);
+    call(ss_imp_WSASetLastError, 1234, 0, 0, 0);
+    CHECK(last_error == 1234u);
+    {
+        uint64_t set[3] = { 0 };
+        uint32_t *count = (uint32_t *)set;
+        uint64_t *fds = set + 1;
+        *count = 2;
+        fds[0] = 5;
+        fds[1] = 7;
+        CHECK(call(ss_imp___WSAFDIsSet, 7, addr_of(set), 0, 0) == 1);
+        CHECK(call(ss_imp___WSAFDIsSet, 6, addr_of(set), 0, 0) == 0);
+    }
+    {
+        uint64_t cv = 7;
+        call(ss_imp_InitializeConditionVariable, addr_of(&cv), 0, 0, 0);
+        CHECK(cv == 0);
+    }
+    CHECK(call(ss_imp_CreateActCtxW, 0, 0, 0, 0) == UINT64_MAX);
+    CHECK(call(ss_imp_ActivateActCtx, 0, 0, 0, 0) == 0);
+    CHECK(call(ss_imp_CertOpenStore, 0, 0, 0, 0) == 0);
+    CHECK(call(ss_imp_CertFindExtension, 0, 0, 0, 0) == 0);
+    CHECK(call(ss_imp_SetupDiGetClassDevsW, 0, 0, 0, 0) == UINT64_C(0x7FFAE0000001));
+    CHECK(call(ss_imp_SetupDiDestroyDeviceInfoList, UINT64_C(0x7FFAE0000001), 0, 0, 0) == 1);
+    last_error = 0;
+    CHECK(call(ss_imp_SetupDiEnumDeviceInfo, UINT64_C(0x7FFAE0000001), 0, 0, 0) == 0);
+    CHECK(last_error == 259u);
+    last_error = 0;
+    CHECK(call(ss_imp_WaitNamedPipeA, addr_of("\\\\.\\pipe\\none"), 0, 0, 0) == 0);
+    CHECK(last_error == 2u);
+    last_error = 0;
+    w_calls = 0;
+    CHECK(call(ss_imp_CreateEventA, 0, 1, 1, 0) == 0x1000);
+    CHECK(call(ss_imp_CreateSemaphoreA, 0, 1, 2, 0) == 0x2000);
+    CHECK(w_calls == 2);
+    {
+        static const char open_ascii[] = "evt";
+        CHECK(call(ss_imp_OpenEventA, 0x1F0003, 0, addr_of(open_ascii), 0) == 0x6000);
+        CHECK(wide_is(open_name, "evt"));
+    }
+    last_error = 0;
+    CHECK(call(ss_imp_CreateWaitableTimerA, 0, 0, addr_of("timer"), 0) == 0);
+    CHECK(last_error == 50u);
+    last_error = 0;
+    CHECK(call(ss_imp_SetWaitableTimer, 0, 0, 0, 0) == 0);
+    CHECK(last_error == 6u);
+    CHECK(call(ss_imp_GetDialogBaseUnits, 0, 0, 0, 0) == 0x00100008u);
+    {
+        int32_t rc[4] = { 10, 20, 30, 40 };
+        CHECK(call(ss_imp_MapDialogRect, 0, addr_of(rc), 0, 0) == 1);
+        CHECK(rc[0] == 20 && rc[1] == 40 && rc[2] == 60 && rc[3] == 80);
+    }
+    {
+        static const uint16_t val_w[4] = { 'V', 'A', 'L', 0 };
+        static const uint16_t none_w[5] = { 'N', 'O', 'N', 'E', 0 };
+        static const uint16_t sub_w[4] = { 'S', 'U', 'B', 0 };
+        static const uint16_t bad_w[4] = { 'B', 'A', 'D', 0 };
+        uint64_t frame[8] = { 0 };
+        uint8_t data[16] = { 0 };
+        uint32_t cb = 16;
+
+        R[4] = addr_of(frame);
+        frame[5] = 0;
+        frame[6] = addr_of(data);
+        frame[7] = addr_of(&cb);
+        api2_seq_n = 0;
+        CHECK(call(ss_imp_RegGetValueW, 0x80000001u, 0, addr_of(val_w), 0xFFFFu) == 0);
+        CHECK(api2_seq_n == 1 && api2_seq[0] == ss_imp_RegQueryValueExW);
+        api2_seq_n = 0;
+        CHECK(call(ss_imp_RegGetValueW, 0x80000001u, addr_of(sub_w), addr_of(val_w), 0) == 0);
+        CHECK(api2_seq_n == 3 && api2_seq[0] == ss_imp_RegOpenKeyExW);
+        CHECK(api2_seq[1] == ss_imp_RegQueryValueExW && api2_seq[2] == ss_imp_RegCloseKey);
+        CHECK(query_key == 0x5000);
+        api2_seq_n = 0;
+        CHECK(call(ss_imp_RegGetValueW, 0x80000001u, addr_of(bad_w), addr_of(val_w), 0) == 2);
+        CHECK(api2_seq_n == 1 && api2_seq[0] == ss_imp_RegOpenKeyExW);
+        api2_seq_n = 0;
+        CHECK(call(ss_imp_RegGetValueW, 0x80000001u, 0, addr_of(none_w), 0) == 2);
+        CHECK(api2_seq_n == 1 && api2_seq[0] == ss_imp_RegQueryValueExW);
+        frame[7] = 0;
+        CHECK(call(ss_imp_RegGetValueW, 0x80000001u, 0, addr_of(val_w), 0) == 87);
+        frame[7] = addr_of(&cb);
+    }
+    {
+        static const uint16_t amount_w[] = { '1', '2', '3', '4', '.', '5', 0 };
+        static const uint16_t small_w[] = { '0', '.', '5', 0 };
+        uint64_t frame[8] = { 0 };
+        uint16_t out[16] = { 0 };
+
+        R[4] = addr_of(frame);
+        frame[5] = addr_of(out);
+        frame[6] = 16;
+        CHECK(call(ss_imp_GetCurrencyFormatW, 0x409, 0, addr_of(amount_w), 0) == 10);
+        CHECK(wide_is(out, "$1,234.50"));
+        memset(out, 0, sizeof out);
+        frame[6] = 0;
+        CHECK(call(ss_imp_GetCurrencyFormatW, 0x409, 0, addr_of(amount_w), 0) == 10);
+        CHECK(out[0] == 0);
+        frame[6] = 5;
+        last_error = 0;
+        CHECK(call(ss_imp_GetCurrencyFormatW, 0x409, 0, addr_of(amount_w), 0) == 0);
+        CHECK(last_error == 122u);
+        frame[6] = 16;
+        CHECK(call(ss_imp_GetCurrencyFormatW, 0x409, 0, addr_of(small_w), 0) == 6);
+        CHECK(wide_is(out, "$0.50"));
+        {
+            static const uint16_t padded_w[] = { '0', '0', '0', '0', '5', 0 };
+            static const uint16_t cents_w[] = { '0', '0', '.', '5', '0', 0 };
+            static const uint16_t zero_w[] = { '0', 0 };
+            CHECK(call(ss_imp_GetCurrencyFormatW, 0x409, 0, addr_of(padded_w), 0) == 6);
+            CHECK(wide_is(out, "$5.00"));
+            CHECK(call(ss_imp_GetCurrencyFormatW, 0x409, 0, addr_of(cents_w), 0) == 6);
+            CHECK(wide_is(out, "$0.50"));
+            CHECK(call(ss_imp_GetCurrencyFormatW, 0x409, 0, addr_of(zero_w), 0) == 6);
+            CHECK(wide_is(out, "$0.00"));
+        }
+    }
+    {
+        uint64_t frame[8] = { 0 };
+        R[4] = addr_of(frame);
+        CHECK(call(ss_imp_CopyFileExW, addr_of("a"), addr_of("b"), 0, 0) == 1);
+        CHECK(copy_fail_if == 0);
+        frame[6] = 0x1009;
+        CHECK(call(ss_imp_CopyFileExW, addr_of("a"), addr_of("b"), 0, 0) == 1);
+        CHECK(copy_fail_if == 1);
+        frame[6] = 0;
+        CHECK(call(ss_imp_MoveFileExW, addr_of("a"), addr_of("b"), 0, 0) == 1);
+        CHECK(w_calls == 5);
+        CHECK(call(ss_imp_MoveFileExW, addr_of("a"), addr_of("b"), 0x8, 0) == 1);
+        CHECK(w_calls == 6);
+    }
+    {
+        uint64_t frame[8] = { 0 };
+        R[4] = addr_of(frame);
+        frame[5] = 0x1000;
+        w_calls = 0;
+        CHECK(call(ss_imp_CreateFileMappingA, UINT64_MAX, 0, 4, 0) == 0x3000);
+        CHECK(w_calls == 1);
+    }
+    {
+        uint64_t frame[8] = { 0 };
+        uint64_t prov = 0;
+        R[4] = addr_of(frame);
+        frame[5] = 0xF0000000u;
+        crypt_calls = 0;
+        CHECK(call(ss_imp_CryptAcquireContextW, addr_of(&prov), 0, 0, 1) == 1);
+        CHECK(crypt_calls == 1);
+    }
+    {
+        static const char dir_path[] = "dir";
+        w_calls = 0;
+        CHECK(call(ss_imp_CreateDirectoryExW, 0, addr_of(dir_path), 0x1234, 0) == 1);
+        CHECK(w_calls == 1);
+        CHECK(dir_arg1 == addr_of(dir_path));
+        CHECK(dir_arg2 == 0x1234);
+    }
+    {
+        static const char ev_name[] = "ev";
+        w_calls = 0;
+        CHECK(call(ss_imp_CreateEventA, 0, 1, 1, addr_of(ev_name)) == 0x1000);
+        CHECK(w_calls == 1 && wide_is(event_name, "ev"));
+    }
+    gst_calls = 0;
+    CHECK(call(ss_imp_GetStringTypeExA, 0x409, 1, 0x1000, 2) == 1);
+    CHECK(gst_calls == 1);
+    {
+        static const char var_name[] = "VAR";
+        static const char empty_name[] = "EMPTY";
+        static const char none_name[] = "NONE";
+        char buf[16];
+        char short_buf[3] = { 0x55, 0x55, 0x55 };
+        memset(buf, 0x55, sizeof buf);
+        env_w_calls = 0;
+        last_error = 0;
+        CHECK(call(ss_imp_GetEnvironmentVariableA, addr_of(var_name), addr_of(buf), 16, 0) == 3);
+        CHECK(strcmp(buf, "xyz") == 0);
+        CHECK(call(ss_imp_GetEnvironmentVariableA, addr_of(var_name), addr_of(short_buf), 3, 0) == 4);
+        CHECK(short_buf[0] == 0x55 && short_buf[2] == 0x55);
+        CHECK(call(ss_imp_GetEnvironmentVariableA, addr_of(var_name), 0, 0, 0) == 4);
+        memset(buf, 0x55, sizeof buf);
+        CHECK(call(ss_imp_GetEnvironmentVariableA, addr_of(empty_name), addr_of(buf), 16, 0) == 0);
+        CHECK(buf[0] == 0 && last_error == 0);
+        memset(buf, 0x55, sizeof buf);
+        last_error = 0;
+        CHECK(call(ss_imp_GetEnvironmentVariableA, addr_of(none_name), addr_of(buf), 16, 0) == 0);
+        CHECK(last_error == 203u);
+        CHECK(buf[0] == 0x55);
+        CHECK(env_w_calls == 5);
+    }
+    {
+        uint64_t frame[8] = { 0 };
+        uint16_t src[2] = { 'a', 'b' };
+        uint16_t dst[8] = { 0 };
+        R[4] = addr_of(frame);
+        frame[5] = 7;
+        api2_calls = 0;
+        CHECK(call(ss_imp_FoldStringW, 0x400, addr_of(src), (uint64_t)(uint32_t)-1, addr_of(dst)) == 5);
+        CHECK(api2_calls == 1);
+        CHECK(api2_f == ss_imp_LCMapStringW);
+        CHECK(api2_a[0] == 0 && api2_a[1] == 0x200);
+        CHECK(api2_a[2] == addr_of(src) && api2_a[3] == (uint64_t)(int64_t)-1);
+        CHECK(api2_a[4] == addr_of(dst) && api2_a[5] == 7);
+        CHECK(call(ss_imp_FoldStringW, 0x100, addr_of(src), 2, addr_of(dst)) == 5);
+        CHECK(api2_a[1] == 0x100);
+    }
+    guest_calls = 0;
+    CHECK(call(ss_imp_EnumSystemLocalesA, 0x1234, 1, 0, 0) == 1);
+    CHECK(guest_calls == 1);
+    CHECK(strcmp(guest_text, "00000409") == 0);
+    last_error = 0;
+    CHECK(call(ss_imp_GetFinalPathNameByHandleW, 1, 0, 0, 0) == 0);
+    CHECK(last_error == 1u);
+    CHECK(call(ss_imp_CryptGenRandom, 1, 0, 0, 0) == 1);
+    CHECK(call(ss_imp_BCryptGenRandom, 0, 0, 0, 2) == 0);
+    puts("heartcore walls ok");
+    return 0;
+}
+"#;
+
+#[test]
+fn heartcore_walls_answer_as_their_pages_say() {
+    run_linked_c_harness(
+        "heartcore_walls",
+        C_HEARTCORE_WALLS_HARNESS,
+        &["ss_wall_net.c", "ss_wall_heartcore.c"],
+        "-O2",
+    );
+}
+
+/// Issue #2892: an argument that the walls do not model stops the run by name (decision 0078), and the stop is the run's exit status, not a
+/// silent answer. Each mode is one call in its own process; the stderr line names the function.
+#[test]
+fn heartcore_walls_stop_by_name_for_the_arguments_they_do_not_model() {
+    let cases = [
+        ("fdset", "__WSAFDIsSet"),
+        ("fdsetnull", "__WSAFDIsSet"),
+        ("createeventa", "CreateEventA"),
+        ("createsemaphorea", "CreateSemaphoreA"),
+        ("createfilemappinga", "CreateFileMappingA"),
+        ("openeventa", "OpenEventA"),
+        ("reggetvaluew", "RegGetValueW"),
+        ("getcurrencyformatw", "GetCurrencyFormatW"),
+        ("copyfileexw", "CopyFileExW"),
+        ("copyflags", "CopyFileExW"),
+        ("movefileexw", "MoveFileExW"),
+        ("cryptacquirecontainer", "CryptAcquireContextW"),
+        ("cryptgenrandom", "CryptGenRandom"),
+        ("cryptentropy", "CryptGenRandom"),
+        ("bcryptgenrandom", "BCryptGenRandom"),
+        ("bcryptentropy", "BCryptGenRandom"),
+        ("bcryptflags", "BCryptGenRandom"),
+        ("createdirectoryexw", "CreateDirectoryExW"),
+        ("foldstringw", "FoldStringW"),
+        ("getenvironmentvariablea", "GetEnvironmentVariableA"),
+        ("enumsystemlocalesa", "EnumSystemLocalesA"),
+        ("sleepcs_infinite", "SleepConditionVariableCS"),
+        ("sleepcs_finite", "SleepConditionVariableCS"),
+    ];
+    for (mode, api) in cases {
+        let tag = format!("heartcore_stop_{mode}");
+        let run = run_linked_c_harness_output(
+            &tag,
+            C_HEARTCORE_WALLS_HARNESS,
+            &["ss_wall_net.c", "ss_wall_heartcore.c"],
+            "-O2",
+            &[],
+            &[],
+            &[mode],
+        );
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success(), "{mode}: the run must stop, stderr:\n{stderr}");
+        assert!(
+            stderr.contains(&format!("fle: {api}")),
+            "{mode}: stderr names {api}:\n{stderr}"
+        );
+    }
+}
+
+/// Issue #2892: the kernel32 and user32 answers of HeartCore.core_64 that live in ss_sys.c and ss_user_nowin.c (SleepEx, TryAcquireSRWLockExclusive,
+/// SetRectEmpty), run natively. The units reach the runtime only through their own functions; the harness reaches nothing else.
+const C_HEARTCORE_SYS_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_sys.h"
+#include "ss_user_nowin.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        return 1; \
+    } \
+} while (0)
+
+uint64_t R[16];
+
+void ss_set_last_error(uint32_t code) { (void)code; }
+
+static uint64_t call1(void (*f)(void), uint64_t a1)
+{
+    R[1] = a1;
+    f();
+    return R[0];
+}
+
+typedef struct { int32_t left, top, right, bottom; } rect_t;
+
+int main(void)
+{
+    uint64_t lock = 0, shared_lock = 0;
+    rect_t rc = { 1, 2, 3, 4 };
+
+    CHECK(call1(ss_imp_SleepEx, 0) == 0);
+    CHECK(call1(ss_imp_TryAcquireSRWLockExclusive, (uint64_t)(uintptr_t)&lock) == 1);
+    CHECK(call1(ss_imp_TryAcquireSRWLockExclusive, (uint64_t)(uintptr_t)&lock) == 0);
+    call1(ss_imp_ReleaseSRWLockExclusive, (uint64_t)(uintptr_t)&lock);
+    CHECK(call1(ss_imp_TryAcquireSRWLockExclusive, (uint64_t)(uintptr_t)&lock) == 1);
+    call1(ss_imp_ReleaseSRWLockExclusive, (uint64_t)(uintptr_t)&lock);
+    call1(ss_imp_AcquireSRWLockShared, (uint64_t)(uintptr_t)&shared_lock);
+    CHECK(call1(ss_imp_TryAcquireSRWLockExclusive, (uint64_t)(uintptr_t)&shared_lock) == 0);
+    call1(ss_imp_ReleaseSRWLockShared, (uint64_t)(uintptr_t)&shared_lock);
+    CHECK(call1(ss_imp_SetRectEmpty, (uint64_t)(uintptr_t)&rc) == 1);
+    CHECK(rc.left == 0 && rc.top == 0 && rc.right == 0 && rc.bottom == 0);
+    puts("heartcore sys and user answers ok");
+    return 0;
+}
+"#;
+
+#[test]
+fn heartcore_sys_and_user_answers_match_their_pages() {
+    run_linked_c_harness_ld(
+        "heartcore_sys",
+        C_HEARTCORE_SYS_HARNESS,
+        &["ss_sys.c", "ss_user_nowin.c"],
+        "-O1",
+        &["-Wl,--unresolved-symbols=ignore-all"],
+    );
+}
+
+/// Issue #2892: each row of the HeartCore section of ship6-imports.txt names a function that is defined in one of the files below, and each
+/// ordinal row names the Wine export of its number (the fixture of its DLL: ws2_32, oleaut32 or shell32, tests/fixtures/wine-*-ordinals.txt).
+#[test]
+fn heartcore_rows_name_defined_walls_and_wine_ordinals() {
+    let seed = include_str!("../../../harness/seeds/ship6-imports.txt");
+    let start = seed
+        .find("# Issue #2892")
+        .expect("ship6-imports.txt: the Issue #2892 rows");
+    let rows: Vec<Vec<&str>> = seed[start..]
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert!(!rows.is_empty(), "the Issue #2892 rows");
+
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let harness_two = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harness/two");
+    let defined: String = [
+        runtime.join("ss_wall_net.c"),
+        runtime.join("ss_wall_heartcore.c"),
+        runtime.join("ss_sys.c"),
+        runtime.join("ss_user_nowin.c"),
+        runtime.join("ss_crypt.c"),
+        runtime.join("ss_oleaut.c"),
+        harness_two.join("wrp1_vst3_imp.c"),
+    ]
+    .iter()
+    .map(|f| fs::read_to_string(f).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let fixtures = [
+        ("ws2_32.dll", include_str!("fixtures/wine-ws2_32-ordinals.txt")),
+        ("oleaut32.dll", include_str!("fixtures/wine-oleaut32-ordinals.txt")),
+        ("shell32.dll", include_str!("fixtures/wine-shell32-ordinals.txt")),
+    ];
+    for row in &rows {
+        let (dll, api, func) = match row.as_slice() {
+            [dll, api, func] => (*dll, *api, *func),
+            _ => panic!("a row of Issue #2892 is not `<dll> <API> <function>`: {row:?}"),
+        };
+        assert!(func.starts_with("ss_imp_"), "{dll}!{api}: {func}");
+        let signature = format!("void {func}(void)");
+        assert!(defined.contains(&signature), "{dll}!{api}: {signature} is not defined");
+        if let Some(number) = api.strip_prefix('#') {
+            let fixture = fixtures
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(dll))
+                .map(|(_, text)| *text)
+                .unwrap_or_else(|| panic!("{dll}!{api}: no Wine fixture for this DLL"));
+            let wine = fixture
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .find_map(|line| {
+                    let mut f = line.split_whitespace();
+                    if f.next()? != number {
+                        return None;
+                    }
+                    let _convention = f.next()?;
+                    // shell32's spec marks an ordinal-only export with `-ordinal` before the name (`74 stdcall -ordinal Name(...)`).
+                    f.find(|token| !token.starts_with('-'))?.split('(').next()
+                })
+                .unwrap_or_else(|| panic!("{dll}!{api}: not in the Wine fixture"));
+            assert_eq!(func, format!("ss_imp_{wine}"), "{dll}!{api} names the Wine export");
+        }
+    }
+}
+
+/// Issue #2892: `audit-imports` counts a row with a handler as resolved, and a named stop is a handler. So the named stops of the HeartCore walls are
+/// pinned here: a stop added or removed changes this list and docs/kilohearts-import-audit-2892.md together. The walls are ss_wall_heartcore.c (the
+/// name of each named_stop and ansi_to_wide), ss_wall_net.c (the handler of each ss_fatal_stop(__func__), and the name of each ss_stop) and
+/// ss_user_nowin.c (SetRectEmpty).
+#[test]
+fn heartcore_named_stops_are_the_documented_set() {
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let heartcore = fs::read_to_string(runtime.join("ss_wall_heartcore.c")).unwrap();
+    let mut names: Vec<String> = Vec::new();
+    for marker in ["named_stop(\"", "ansi_to_wide(\""] {
+        for (i, _) in heartcore.match_indices(marker) {
+            let rest = &heartcore[i + marker.len()..];
+            names.push(rest[..rest.find('"').unwrap()].to_string());
+        }
+    }
+
+    let net = fs::read_to_string(runtime.join("ss_wall_net.c")).unwrap();
+    let mut handler = "";
+    for line in net.lines() {
+        if let Some(rest) = line.strip_prefix("void ss_imp_") {
+            handler = rest.split('(').next().unwrap();
+        }
+        if line.contains("ss_fatal_stop(__func__)") {
+            names.push(handler.to_string());
+        }
+        if let Some(i) = line.find("ss_stop(\"") {
+            let rest = &line[i + "ss_stop(\"".len()..];
+            names.push(rest[..rest.find('"').unwrap()].to_string());
+        }
+    }
+    assert_eq!(
+        net.matches("ss_fatal_stop(__func__)").count(),
+        6,
+        "ss_wall_net.c stops: inet_pton (AF_INET6 and NULL), inet_ntop (AF_INET6 and NULL), __WSAFDIsSet (NULL set and fd_count above FD_SETSIZE)"
+    );
+
+    let user = fs::read_to_string(runtime.join("ss_user_nowin.c")).unwrap();
+    assert!(
+        user.contains("ss_unw_need(\"SetRectEmpty\""),
+        "ss_user_nowin.c: SetRectEmpty stops for a NULL lprc"
+    );
+    names.push("SetRectEmpty".to_string());
+
+    names.sort();
+    names.dedup();
+    let mut expected = vec![
+        "CertFindExtension",
+        "CertFreeCertificateChain",
+        "CertFreeCertificateChainEngine",
+        "CopyFileExW",
+        "CreateDirectoryExW",
+        "CreateEventA",
+        "CreateFileMappingA",
+        "CreateSemaphoreA",
+        "CryptAcquireContextW",
+        "BCryptGenRandom",
+        "CryptGenRandom",
+        "DialogBoxIndirectParamW",
+        "EnumSystemLocalesA",
+        "FoldStringW",
+        "GetCurrencyFormatW",
+        "GetEnvironmentVariableA",
+        "InitializeConditionVariable",
+        "LoadStringA",
+        "MapDialogRect",
+        "MoveFileExW",
+        "OpenEventA",
+        "RegGetValueW",
+        "SHCreateStdEnumFmtEtc",
+        "SleepConditionVariableCS",
+        "WaitNamedPipeA",
+        "SetRectEmpty",
+        "__WSAFDIsSet",
+        "freeaddrinfo",
+        "inet_ntop",
+        "inet_pton",
+    ];
+    expected.sort();
+    assert_eq!(
+        names, expected,
+        "named stops of the HeartCore walls (ss_wall_heartcore.c, ss_wall_net.c, ss_user_nowin.c)"
+    );
+}

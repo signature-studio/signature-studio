@@ -39,6 +39,8 @@ void ss_imp_CharNextW(void);
  * IntersectRect, UnionRect: BOOL f(LPRECT dst, const RECT *a, const RECT *b). rcx, rdx, r8.
  * OffsetRect: BOOL f(LPRECT, int dx, int dy). rcx, edx, r8d. RECT is four 32-bit LONGs: left, top, right, bottom. */
 void ss_imp_SetRect(void);
+/* user32!SetRectEmpty: BOOL f(LPRECT rcx). Sets the four members to zero. */
+void ss_imp_SetRectEmpty(void);
 void ss_imp_IntersectRect(void);
 void ss_imp_OffsetRect(void);
 void ss_imp_UnionRect(void);

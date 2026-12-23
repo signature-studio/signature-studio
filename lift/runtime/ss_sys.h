@@ -73,6 +73,8 @@ void ss_sys_host_release(uint64_t base);
 
 /* kernel32!Sleep: VOID Sleep(DWORD dwMilliseconds). rcx = ms. INFINITE stops the run. */
 void ss_imp_Sleep(void);
+/* kernel32!SleepEx: DWORD f(DWORD ecx = dwMilliseconds, BOOL edx = bAlertable). Returns 0: no APC is queued (see ss_sys.c). */
+void ss_imp_SleepEx(void);
 
 /* kernel32 critical sections: VOID f(LPCRITICAL_SECTION). rcx = the object. */
 void ss_imp_InitializeCriticalSection(void);
@@ -99,6 +101,8 @@ void ss_imp_InterlockedPopEntrySList(void);
  * kernel32!SleepConditionVariableSRW: BOOL f(PCONDITION_VARIABLE rcx, PSRWLOCK rdx, DWORD dwMilliseconds r8d, ULONG Flags r9d).
  * It stops the run for every input (INFINITE, finite, 0, and a lock that is not held); the message holds the two values. */
 void ss_imp_AcquireSRWLockExclusive(void);
+/* kernel32!TryAcquireSRWLockExclusive: BOOLEAN f(PSRWLOCK rcx): 1 when the lock is taken, 0 when it is already held (no wait). */
+void ss_imp_TryAcquireSRWLockExclusive(void);
 void ss_imp_AcquireSRWLockShared(void);
 void ss_imp_ReleaseSRWLockExclusive(void);
 void ss_imp_ReleaseSRWLockShared(void);

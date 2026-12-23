@@ -147,6 +147,15 @@ void ss_imp_Sleep(void)
     __atomic_fetch_add(&ss_clock_elapsed, (uint64_t)ms * SS_TICKS_PER_MS, __ATOMIC_ACQ_REL);
 }
 
+/* kernel32!SleepEx: DWORD SleepEx(DWORD dwMilliseconds, BOOL bAlertable). rcx = ms; rdx (bAlertable) is not read. MSDN: the result is 0 when the
+ * interval elapses, and WAIT_IO_COMPLETION (0xC0) when an APC ends an alertable wait. This runtime queues no APC (QueueUserAPC has no row), so the
+ * wait is the one of Sleep and the result is 0. */
+void ss_imp_SleepEx(void)
+{
+    ss_imp_Sleep();
+    R[0] = 0;
+}
+
 /* kernel32!GetTickCount: DWORD, ms since the (fictitious) system start, wraps at 2^32 (MSDN:
  * GetTickCount). winmm!timeGetTime: the same (MSDN: timeGetTime says "time elapsed since Windows was
  * started" and wraps every 2^32 ms; that both APIs read one clock is an assumption). */
@@ -727,6 +736,24 @@ void ss_imp_AcquireSRWLockExclusive(void)
         else if (ss_thread_sleep) ss_thread_sleep("AcquireSRWLockExclusive", 1u);
         __atomic_fetch_sub(&ss_srw_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
     }
+}
+
+/* kernel32!TryAcquireSRWLockExclusive: BOOLEAN f(PSRWLOCK rcx). MSDN: nonzero when the lock is acquired in exclusive mode, zero when it is
+ * already held (in either mode, by this thread or another). It never waits and never stops the run for a lock that is held. */
+void ss_imp_TryAcquireSRWLockExclusive(void)
+{
+    uint64_t a = ss_srw_arg("TryAcquireSRWLockExclusive");
+    uint32_t me = ss_thread_current ? ss_thread_current() : 0u;
+
+    ss_spin_lock(&ss_srw_lock);
+    if (ss_srw_find(a)) {
+        ss_spin_unlock(&ss_srw_lock);
+        R[0] = 0;
+        return;
+    }
+    ss_srw_take(a, 0, me);
+    ss_spin_unlock(&ss_srw_lock);
+    R[0] = 1;
 }
 
 /* kernel32!AcquireSRWLockShared: VOID f(PSRWLOCK rcx). */

@@ -1,0 +1,3 @@
+# Wine's dlls/oleaut32/oleaut32.spec (https://raw.githubusercontent.com/wine-mirror/wine/master/dlls/oleaut32/oleaut32.spec, fetched on 2026-12-23 and compared line by line by hand; no test reads the upstream file): the line of the ordinal 9, copied verbatim.
+# The native oleaut32.dll exports it by ordinal, and the row of harness/seeds/ship6-imports.txt names it (tests/c_runtime_fixes.rs reads this file).
+9 stdcall VariantClear(ptr)

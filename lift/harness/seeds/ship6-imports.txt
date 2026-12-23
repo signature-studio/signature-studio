@@ -799,3 +799,86 @@ ws2_32.dll #7 ss_imp_getsockopt
 ws2_32.dll #10 ss_imp_ioctlsocket
 ws2_32.dll #12 ss_imp_inet_ntoa
 ws2_32.dll #151 ss_imp___WSAFDIsSet
+# Issue #2892 (HeartCore, PROVISIONAL): the imports of HeartCore.core_64 (76,642,304 B) and kHs Filter.vst3_64 that no row answered before. The audit (ss-wasmgen audit-imports,
+# one run per PE image) counts 404 distinct imports for HeartCore.core_64 and 103 for kHs Filter.vst3_64, all with a row (0 unresolved). A row can be a named stop: the stops are listed in
+# docs/kilohearts-import-audit-2892.md and pinned by lift/crates/ss-build/tests/c_runtime_fixes.rs (heartcore_named_stops_are_the_documented_set). Appended LAST, so the pseudo-VAs of the rows above do not move. The functions are in runtime/ss_wall_heartcore.c (offline and deterministic
+# answers, or a named stop for what is not modelled), runtime/ss_wall_net.c (ws2_32 by ordinal and name), and the existing definitions of runtime/ss_crypt.c (the five CryptoAPI
+# hash rows) and harness/two/wrp1_vst3_imp.c (AreFileApisANSI: TRUE, the ANSI default; FreeLibraryAndExitThread). The last three rows (after the setupapi rows) are
+# ws2_32!#111 WSAGetLastError (runtime/ss_wall_net.c, a wrapper of kernel32!GetLastError), oleaut32!#9 VariantClear (runtime/ss_oleaut.c) and shell32!#74 SHCreateStdEnumFmtEtc
+# (runtime/ss_wall_heartcore.c: a named stop, the IEnumFORMATETC object is not modelled).
+# ws2_32 ordinals 5, 14, 15, 111, 112 are the names of Wine's ws2_32.spec (tests/fixtures/wine-ws2_32-ordinals.txt); oleaut32 #9 and shell32 #74 are in their own fixtures. Ordinals 7, 10 and 151 have their rows in the Issue #2915 block above.
+ws2_32.dll #5 ss_imp_getpeername
+ws2_32.dll #14 ss_imp_ntohl
+ws2_32.dll #15 ss_imp_ntohs
+ws2_32.dll #112 ss_imp_WSASetLastError
+ws2_32.dll WSACloseEvent ss_imp_WSACloseEvent
+ws2_32.dll WSAIoctl ss_imp_WSAIoctl
+ws2_32.dll inet_pton ss_imp_inet_pton
+ws2_32.dll inet_ntop ss_imp_inet_ntop
+user32.dll SetRectEmpty ss_imp_SetRectEmpty
+user32.dll DialogBoxIndirectParamW ss_imp_DialogBoxIndirectParamW
+user32.dll GetDialogBaseUnits ss_imp_GetDialogBaseUnits
+user32.dll LoadStringA ss_imp_LoadStringA
+user32.dll MapDialogRect ss_imp_MapDialogRect
+kernel32.dll AreFileApisANSI ss_imp_AreFileApisANSI
+kernel32.dll FreeLibraryAndExitThread ss_imp_FreeLibraryAndExitThread
+kernel32.dll WaitNamedPipeA ss_imp_WaitNamedPipeA
+kernel32.dll SleepEx ss_imp_SleepEx
+kernel32.dll TryAcquireSRWLockExclusive ss_imp_TryAcquireSRWLockExclusive
+kernel32.dll InitializeConditionVariable ss_imp_InitializeConditionVariable
+kernel32.dll SleepConditionVariableCS ss_imp_SleepConditionVariableCS
+kernel32.dll CreateActCtxW ss_imp_CreateActCtxW
+kernel32.dll ActivateActCtx ss_imp_ActivateActCtx
+kernel32.dll DeactivateActCtx ss_imp_DeactivateActCtx
+kernel32.dll ReleaseActCtx ss_imp_ReleaseActCtx
+kernel32.dll CreateEventA ss_imp_CreateEventA
+kernel32.dll OpenEventA ss_imp_OpenEventA
+kernel32.dll CreateSemaphoreA ss_imp_CreateSemaphoreA
+kernel32.dll CreateWaitableTimerA ss_imp_CreateWaitableTimerA
+kernel32.dll SetWaitableTimer ss_imp_SetWaitableTimer
+kernel32.dll CreateFileMappingA ss_imp_CreateFileMappingA
+kernel32.dll GetEnvironmentVariableA ss_imp_GetEnvironmentVariableA
+kernel32.dll EnumSystemLocalesA ss_imp_EnumSystemLocalesA
+kernel32.dll GetStringTypeExA ss_imp_GetStringTypeExA
+kernel32.dll FoldStringW ss_imp_FoldStringW
+kernel32.dll GetCurrencyFormatW ss_imp_GetCurrencyFormatW
+kernel32.dll GetFinalPathNameByHandleW ss_imp_GetFinalPathNameByHandleW
+kernel32.dll CopyFileExW ss_imp_CopyFileExW
+kernel32.dll MoveFileExW ss_imp_MoveFileExW
+kernel32.dll CreateDirectoryExW ss_imp_CreateDirectoryExW
+advapi32.dll AllocateAndInitializeSid ss_imp_AllocateAndInitializeSid
+advapi32.dll CryptAcquireContextW ss_imp_CryptAcquireContextW
+advapi32.dll CryptCreateHash ss_imp_CryptCreateHash
+advapi32.dll CryptDestroyHash ss_imp_CryptDestroyHash
+advapi32.dll CryptGenRandom ss_imp_CryptGenRandom
+advapi32.dll CryptGetHashParam ss_imp_CryptGetHashParam
+advapi32.dll CryptHashData ss_imp_CryptHashData
+advapi32.dll CryptReleaseContext ss_imp_CryptReleaseContext
+advapi32.dll GetNamedSecurityInfoW ss_imp_GetNamedSecurityInfoW
+advapi32.dll RegGetValueW ss_imp_RegGetValueW
+advapi32.dll SetEntriesInAclW ss_imp_SetEntriesInAclW
+advapi32.dll SetNamedSecurityInfoW ss_imp_SetNamedSecurityInfoW
+bcrypt.dll BCryptGenRandom ss_imp_BCryptGenRandom
+crypt32.dll CertAddCertificateContextToStore ss_imp_CertAddCertificateContextToStore
+crypt32.dll CertCreateCertificateChainEngine ss_imp_CertCreateCertificateChainEngine
+crypt32.dll CertEnumCertificatesInStore ss_imp_CertEnumCertificatesInStore
+crypt32.dll CertFindExtension ss_imp_CertFindExtension
+crypt32.dll CertFreeCertificateChain ss_imp_CertFreeCertificateChain
+crypt32.dll CertFreeCertificateChainEngine ss_imp_CertFreeCertificateChainEngine
+crypt32.dll CertGetCertificateChain ss_imp_CertGetCertificateChain
+crypt32.dll CertOpenStore ss_imp_CertOpenStore
+crypt32.dll CryptDecodeObjectEx ss_imp_CryptDecodeObjectEx
+crypt32.dll CryptStringToBinaryW ss_imp_CryptStringToBinaryW
+crypt32.dll PFXImportCertStore ss_imp_PFXImportCertStore
+psapi.dll EnumProcessModules ss_imp_EnumProcessModules
+psapi.dll GetModuleInformation ss_imp_GetModuleInformation
+setupapi.dll SetupDiDestroyDeviceInfoList ss_imp_SetupDiDestroyDeviceInfoList
+setupapi.dll SetupDiEnumDeviceInfo ss_imp_SetupDiEnumDeviceInfo
+setupapi.dll SetupDiEnumDeviceInterfaces ss_imp_SetupDiEnumDeviceInterfaces
+setupapi.dll SetupDiGetClassDevsW ss_imp_SetupDiGetClassDevsW
+setupapi.dll SetupDiGetDeviceInstanceIdA ss_imp_SetupDiGetDeviceInstanceIdA
+setupapi.dll SetupDiGetDeviceInterfaceDetailA ss_imp_SetupDiGetDeviceInterfaceDetailA
+setupapi.dll SetupDiGetDeviceRegistryPropertyW ss_imp_SetupDiGetDeviceRegistryPropertyW
+ws2_32.dll #111 ss_imp_WSAGetLastError
+oleaut32.dll #9 ss_imp_VariantClear
+shell32.dll #74 ss_imp_SHCreateStdEnumFmtEtc

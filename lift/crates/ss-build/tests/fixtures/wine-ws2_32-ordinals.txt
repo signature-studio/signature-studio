@@ -1,4 +1,4 @@
-# Wine's dlls/ws2_32/ws2_32.spec (https://raw.githubusercontent.com/wine-mirror/wine/master/dlls/ws2_32/ws2_32.spec, fetched 2026-12-22): the lines of the ordinals 1-23, 57, 115 and 116, verbatim.
+# Wine's dlls/ws2_32/ws2_32.spec (https://raw.githubusercontent.com/wine-mirror/wine/master/dlls/ws2_32/ws2_32.spec, fetched on 2026-12-23 and compared line by line by hand; no test reads the upstream file): the lines of the ordinals 1-23, 57, 111, 112, 115, 116 and 151, copied verbatim.
 # The native ws2_32.dll exports these by ordinal, and the rows of harness/seeds/ship6-imports.txt name them (tests/net_walls_imports.rs reads this file). The other lines of the spec are not copied.
 1   stdcall  accept(long ptr ptr)
 2   stdcall  bind(long ptr long)
@@ -26,3 +26,6 @@
 57  stdcall  gethostname(ptr long)
 115 stdcall WSAStartup(long ptr)
 116 stdcall WSACleanup()
+111 stdcall WSAGetLastError()
+112 stdcall WSASetLastError(long)
+151 stdcall  __WSAFDIsSet(long ptr)
