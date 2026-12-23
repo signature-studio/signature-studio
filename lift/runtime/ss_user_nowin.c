@@ -151,6 +151,16 @@ void ss_imp_SetRect(void)
     R[0] = 1;
 }
 
+/* MSDN SetRectEmpty: all four members are set to zero; nonzero on success. A NULL pointer is not described: stop. */
+void ss_imp_SetRectEmpty(void)
+{
+    uint64_t p = ss_unw_need("SetRectEmpty", R[1], "lprc is NULL (not described by the page)");
+    ss_unw_rect q = { 0, 0, 0, 0 };
+
+    ss_unw_put(p, q);
+    R[0] = 1;
+}
+
 /* MSDN IntersectRect: lprcDst "cannot be NULL"; the intersection goes to lprcDst; when the rectangles do not
  * intersect "an empty rectangle (all coordinates set to zero)" is stored and the result is zero; else nonzero.
  * The intersection is max of the lefts and tops, min of the rights and bottoms; it has an area only when both

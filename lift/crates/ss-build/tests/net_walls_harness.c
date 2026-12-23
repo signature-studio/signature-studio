@@ -21,6 +21,7 @@ uint64_t R[16];
 static uint32_t last_error;
 
 void ss_set_last_error(uint32_t code) { last_error = code; }
+void ss_imp_GetLastError(void) { R[0] = last_error; }
 
 /* ss_wall_net.c stops by name (ss_stop, ss_env.c) when freeaddrinfo gets a list that getaddrinfo never returned. This harness does not link ss_env.c, so the stop is a plain abort. */
 void ss_stop(const char *api, const char *why)
@@ -110,6 +111,13 @@ static void check_get_adapters_info(void)
     CHECK((uint32_t)call(ss_imp_GetAdaptersInfo, (uint64_t)(uintptr_t)buf, 0) == 87u);
 }
 
+/* ws2_32!WSAGetLastError (Issue #2892): the code WSASetLastError or a failed call left in the thread, the value GetLastError gives. */
+static void check_wsa_get_last_error(void)
+{
+    last_error = WSANOTINITIALISED;
+    CHECK(call(ss_imp_WSAGetLastError, 0, 0) == WSANOTINITIALISED);
+}
+
 int main(void)
 {
     check_not_started();
@@ -117,5 +125,6 @@ int main(void)
     check_htons_htonl();
     check_inet_addr();
     check_get_adapters_info();
+    check_wsa_get_last_error();
     return 0;
 }

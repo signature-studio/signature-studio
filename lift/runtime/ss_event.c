@@ -428,6 +428,44 @@ void ss_imp_ReleaseMutex(void)
     R[0] = 1;
 }
 
+/* kernel32!OpenEventW: HANDLE f(DWORD dwDesiredAccess ecx, BOOL bInheritHandle edx, LPCWSTR lpName r8). Learn: the handle of an existing named event, with
+ * one more open of it. A name that no object has gives NULL with ERROR_FILE_NOT_FOUND; a name of a mutex is not an event and gives NULL with
+ * ERROR_INVALID_HANDLE (the name table of CreateEventW decides both; the name is searched in mutex_names directly, since ev_make_named would make one).
+ * The access mask and the inheritance flag are not checked. */
+void ss_imp_OpenEventW(void)
+{
+    static const char api[] = "OpenEventW";
+    uint16_t *nm;
+    size_t nl = 0;
+    unsigned i;
+    int32_t slot = -1;
+    int64_t obj;
+    uint64_t h;
+
+    ss_event_check_thread(api);
+    nm = ev_name_read(api, R[8], &nl);
+    ss_spin_lock(&ss_ev_lock);
+    for (i = 0; i < MUTEX_NAMES_MAX; i++) {
+        if (mutex_names[i].name != NULL && mutex_names[i].len == nl && memcmp(mutex_names[i].name, nm, nl * sizeof *nm) == 0) {
+            slot = (int32_t)i;
+            break;
+        }
+    }
+    if (slot < 0 || !mutex_names[slot].is_event) {
+        int bad_kind = slot >= 0;
+        ss_spin_unlock(&ss_ev_lock);
+        free(nm);
+        fail(bad_kind ? SS_W32_ERR_INVALID_HANDLE : SS_W32_ERR_FILE_NOT_FOUND, 0);
+        return;
+    }
+    obj = mutex_names[slot].obj;
+    evs[obj].opens++;
+    h = ev_handle(obj);
+    ss_spin_unlock(&ss_ev_lock);
+    free(nm);
+    R[0] = h;
+}
+
 /* kernel32!CreateSemaphoreW: HANDLE f(lpSemaphoreAttributes rcx, LONG lInitialCount edx, LONG lMaximumCount r8d, LPCWSTR lpName r9). */
 void ss_imp_CreateSemaphoreW(void)
 {

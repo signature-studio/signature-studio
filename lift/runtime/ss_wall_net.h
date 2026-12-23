@@ -23,12 +23,23 @@ void ss_imp_socket(void);          /* ws2_32!#23 */
 void ss_imp_gethostname(void);     /* ws2_32!#57 */
 void ss_imp_WSAStartup(void);      /* ws2_32!#115 */
 void ss_imp_WSACleanup(void);      /* ws2_32!#116 */
+void ss_imp_getpeername(void);     /* ws2_32!#5 */
 void ss_imp_getsockopt(void);      /* ws2_32!#7 */
 void ss_imp_ioctlsocket(void);     /* ws2_32!#10 */
 void ss_imp_inet_ntoa(void);       /* ws2_32!#12 */
+void ss_imp_ntohl(void);           /* ws2_32!#14 */
+void ss_imp_ntohs(void);           /* ws2_32!#15 */
+void ss_imp_WSAGetLastError(void); /* ws2_32!#111 */
+void ss_imp_WSASetLastError(void); /* ws2_32!#112 */
 void ss_imp___WSAFDIsSet(void);    /* ws2_32!#151 */
-void ss_imp_getaddrinfo(void);     /* ws2_32!getaddrinfo */
-void ss_imp_freeaddrinfo(void);    /* ws2_32!freeaddrinfo */
+
+/* ws2_32 by name (Issue #2915: getaddrinfo, freeaddrinfo; Issue #2892: the rest). */
+void ss_imp_WSACloseEvent(void);
+void ss_imp_WSAIoctl(void);
+void ss_imp_getaddrinfo(void);
+void ss_imp_freeaddrinfo(void);
+void ss_imp_inet_pton(void);
+void ss_imp_inet_ntop(void);
 
 /* iphlpapi by name. */
 void ss_imp_GetAdaptersInfo(void);

@@ -27,6 +27,7 @@
 /* kernel32!CreateEventW: HANDLE f(LPSECURITY_ATTRIBUTES, BOOL bManualReset, BOOL bInitialState, LPCWSTR lpName).
  * kernel32!SetEvent, ResetEvent: BOOL f(HANDLE). kernel32!WaitForSingleObject: DWORD f(HANDLE, DWORD dwMilliseconds). */
 void ss_imp_CreateEventW(void);
+void ss_imp_OpenEventW(void);
 void ss_imp_CreateMutexW(void);
 void ss_imp_ReleaseMutex(void);
 void ss_imp_CreateSemaphoreW(void);

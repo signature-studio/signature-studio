@@ -1,0 +1,3 @@
+# Wine's dlls/shell32/shell32.spec (https://raw.githubusercontent.com/wine-mirror/wine/master/dlls/shell32/shell32.spec, fetched on 2026-12-23 and compared line by line by hand; no test reads the upstream file): the line of the ordinal 74, copied verbatim.
+# The native shell32.dll exports it by ordinal, and the row of harness/seeds/ship6-imports.txt names it (tests/c_runtime_fixes.rs reads this file).
+  74 stdcall -ordinal SHCreateStdEnumFmtEtc(long ptr ptr)
