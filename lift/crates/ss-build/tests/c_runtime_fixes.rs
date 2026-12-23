@@ -10180,8 +10180,8 @@ static void suite_glue(void)
     CHECK(rd(OTHER_BASE + 0x1148) == UINT64_C(0x8000000000000007));
     CHECK(rd(OTHER_BASE + 0x1160) == 0x6203);
 
-    CHECK(ss_realmod_load("LoadLibraryW", 0) == SERUM_BASE);
-    CHECK(ss_realmod_load("LoadLibraryW", 1) == OTHER_BASE);
+    CHECK(ss_realmod_load("LoadLibraryW", 0, NULL, 0) == SERUM_BASE);
+    CHECK(ss_realmod_load("LoadLibraryW", 1, NULL, 0) == OTHER_BASE);
 
     idx1 = rd32(SERUM_BASE + 0x1240);
     idx2 = rd32(OTHER_BASE + 0x1240);
@@ -10268,7 +10268,7 @@ static void suite_many(void)
     }
     CHECK(wrp1_vst3_range(base[N - 1] + IMAGE_SIZE, &b, &s) == 0);
 
-    for (unsigned k = 0; k <= N; k++) CHECK(ss_realmod_load("LoadLibraryW", (int)k) == rows[k]);
+    for (unsigned k = 0; k <= N; k++) CHECK(ss_realmod_load("LoadLibraryW", (int)k, NULL, 0) == rows[k]);
     for (uint64_t k = 0; k < N; k++) {
         idx[k] = rd32(base[k] + 0x1240);
         CHECK(ss_tls_values[idx[k]] != 0);
@@ -10790,14 +10790,14 @@ int main(void)
     CHECK(ss_realmod_loaded(0) == 0);
 
     g_last_err = 0u;
-    CHECK(ss_realmod_load("LoadLibraryW", 0) == 0);
+    CHECK(ss_realmod_load("LoadLibraryW", 0, NULL, 0) == 0);
     CHECK(g_map_calls == 1);
     CHECK(g_last_err == 126u);
     CHECK(ss_realmod_loaded(0) == 0);
     CHECK(ss_realmod_image_mapped(0) == 0);
 
     g_last_err = 0u;
-    CHECK(ss_realmod_load("LoadLibraryExW", 0) == 0);
+    CHECK(ss_realmod_load("LoadLibraryExW", 0, NULL, 0) == 0);
     CHECK(g_map_calls == 2);
     CHECK(g_last_err == 126u);
     CHECK(ss_realmod_loaded(0) == 0);
@@ -10898,6 +10898,155 @@ fn unlifted_module_on_the_volume_answers_not_found_and_the_run_goes_on() {
 #[test]
 fn real_module_whose_image_does_not_map_answers_not_found_without_stopping() {
     run_linked_c_harness("realmod_map_fail", C_REALMOD_MAP_FAIL_HARNESS, &["ss_realmod.c"], "-O0");
+}
+
+/// Issue #3008: a real module that LoadLibrary names by a path records that path (ss_realmod_load_path, '/' written as '\') before its DllMain runs.
+/// A bare-name load records nothing, and a module whose DllMain fails is unloaded with its record dropped. The DllMain stub reads the record of
+/// its module at DLL_PROCESS_ATTACH. The images are built in host memory (a PE32+ DLL header each, no sections and no data directories).
+const C_REALMOD_LOAD_PATH_HARNESS: &str = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include "ss_realmod.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_dispatch.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define PATH_BASE UINT64_C(0x8000000)
+#define BARE_BASE UINT64_C(0x9000000)
+#define FAIL_BASE UINT64_C(0xa000000)
+#define IMAGE_SIZE 0x1000u
+#define ENTRY_RVA 0x100u
+
+uint64_t R[16];
+ss_eflags FL;
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+void ss_set_last_error(uint32_t code) { (void)code; }
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
+int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    exit(1);
+}
+
+const ss_realmod_entry ss_realmod_table[] = {
+    { "path_dll.dll", PATH_BASE },
+    { "bare_dll.dll", BARE_BASE },
+    { "fail_dll.dll", FAIL_BASE },
+};
+const uint64_t ss_realmod_count = 3;
+
+/* the record of each module as its DllMain(DLL_PROCESS_ATTACH) sees it: the length (-1 when none) and the text */
+static int attach_len[3] = { -2, -2, -2 };
+static char attach_text[3][256];
+
+/* the DllMain of fail_dll.dll returns FALSE at attach, so the module is unloaded again (and its detach call returns) */
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    int idx;
+
+    (void)r8; (void)r9;
+    idx = ss_realmod_find_handle(rcx);
+    CHECK(idx >= 0 && va == ss_realmod_base(idx) + ENTRY_RVA);
+    if (rdx == 1) attach_len[idx] = ss_realmod_load_path(idx, attach_text[idx], sizeof attach_text[idx]);
+    return rdx == 1 && idx == 2 ? 0 : 1;
+}
+
+static void put(uint8_t *b, size_t at, unsigned n, uint64_t v)
+{
+    memcpy(b + at, &v, n);
+}
+
+static void build_image(uint64_t base)
+{
+    uint8_t *m = mmap((void *)(uintptr_t)base, IMAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    uint32_t lfa = 0x80;
+
+    CHECK(m == (void *)(uintptr_t)base);
+    put(m, 0, 2, 0x5a4d);
+    put(m, 0x3c, 4, lfa);
+    memcpy(m + lfa, "PE\0\0", 4);
+    put(m, lfa + 20, 2, 0xf0);
+    put(m, lfa + 22, 2, 0x2000);
+    put(m, lfa + 24, 2, 0x20b);
+    put(m, lfa + 24 + 16, 4, ENTRY_RVA);
+    put(m, lfa + 24 + 56, 4, IMAGE_SIZE);
+}
+
+static size_t wide(const char *s, uint16_t *w)
+{
+    size_t i;
+
+    for (i = 0; s[i]; i++) w[i] = (uint16_t)(unsigned char)s[i];
+    return i;
+}
+
+int main(void)
+{
+    static const char path_in[] = "C:/Program Files/Image-Line/FL Studio 21/Plugins/path_dll.dll";
+    static const char path_out[] = "C:\\Program Files\\Image-Line\\FL Studio 21\\Plugins\\path_dll.dll";
+    static const char fail_in[] = "C:\\Plugins\\fail_dll.dll";
+    uint16_t w[256];
+    char buf[256];
+    size_t n;
+
+    build_image(PATH_BASE);
+    build_image(BARE_BASE);
+    build_image(FAIL_BASE);
+    CHECK(ss_realmod_load_path(0, buf, sizeof buf) == -1);
+
+    n = wide(path_in, w);
+    CHECK(ss_realmod_load("LoadLibraryW", 0, w, n) == PATH_BASE);
+    CHECK(attach_len[0] == (int)strlen(path_out) && strcmp(attach_text[0], path_out) == 0);
+    CHECK(ss_realmod_load_path(0, buf, sizeof buf) == (int)strlen(path_out));
+    CHECK(strcmp(buf, path_out) == 0);
+    CHECK(ss_realmod_load_path(0, buf, (unsigned)strlen(path_out)) == -1);
+
+    CHECK(ss_realmod_load("LoadLibraryW", 1, NULL, 0) == BARE_BASE);
+    CHECK(attach_len[1] == -1);
+    CHECK(ss_realmod_load_path(1, buf, sizeof buf) == -1);
+
+    CHECK(ss_realmod_load("LoadLibraryW", 0, w, n) == PATH_BASE);
+    CHECK(ss_realmod_load_path(0, buf, sizeof buf) == (int)strlen(path_out) && strcmp(buf, path_out) == 0);
+
+    n = wide(fail_in, w);
+    CHECK(ss_realmod_load("LoadLibraryW", 2, w, n) == 0);
+    CHECK(attach_len[2] == (int)strlen(fail_in) && strcmp(attach_text[2], fail_in) == 0);
+    CHECK(ss_realmod_loaded(2) == 0);
+    CHECK(ss_realmod_load_path(2, buf, sizeof buf) == -1);
+    return 0;
+}
+"#;
+
+#[test]
+fn real_module_loaded_by_a_path_records_that_path_before_dllmain_and_a_failed_load_drops_it() {
+    run_linked_c_harness(
+        "realmod_load_path",
+        C_REALMOD_LOAD_PATH_HARNESS,
+        &["ss_realmod.c"],
+        "-O0",
+    );
 }
 
 /// PIN-04: the unwinder's image table (ss_seh.c) holds every mapped image: 1100 PE images (the exe and the 512 real modules, and the plugin images after them,
@@ -11250,7 +11399,7 @@ int main(void)
     put(img, 0x80 + 24 + 240 + 8, 4, 0x1000);
     put(img, 0x80 + 24 + 240 + 36, 4, 0x60000020);
 
-    CHECK(ss_realmod_load("LoadLibraryW", 0) == PLUGIN_BASE);
+    CHECK(ss_realmod_load("LoadLibraryW", 0, NULL, 0) == PLUGIN_BASE);
     CHECK(ss_realmod_loaded(0) == 1);
     CHECK(ss_realmod_span_lo == PLUGIN_BASE && ss_realmod_span_hi == PLUGIN_BASE + 0x1000);
 
@@ -11411,7 +11560,7 @@ int main(void)
     put(img, 0x402, 4, 0xfa);
     put(img, 0x500, 8, UINT64_C(0x00007ff612345678));
 
-    CHECK(ss_realmod_load("LoadLibraryW", 0) == PLUGIN_BASE);
+    CHECK(ss_realmod_load("LoadLibraryW", 0, NULL, 0) == PLUGIN_BASE);
     ret_slot = CALLER_VA;
     R[4] = (uint64_t)(uintptr_t)&ret_slot;
     ss_dispatch(0);
@@ -11643,7 +11792,7 @@ uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uin
 {
     (void)rcx; (void)rdx; (void)r8; (void)r9;
     if (va == OUTER_DLLMAIN_VA) {
-        nested_result = ss_realmod_load("LoadLibraryW", 1);
+        nested_result = ss_realmod_load("LoadLibraryW", 1, NULL, 0);
         outer_guard_seen = ss_plugin_top != NULL;
         return 1;
     }
@@ -11698,7 +11847,7 @@ int main(void)
     map_dll(OUTER_BASE, 0x100);
     map_dll(INNER_BASE, 0x100);
 
-    CHECK(ss_realmod_load("LoadLibraryW", 0) == OUTER_BASE);
+    CHECK(ss_realmod_load("LoadLibraryW", 0, NULL, 0) == OUTER_BASE);
     CHECK(outer_guard_seen == 1);
     CHECK(nested_result == 0);
     CHECK(last_error == 1114);
@@ -11708,7 +11857,7 @@ int main(void)
     CHECK(ss_plugin_top == NULL);
 
     inner_tls_faults = 0;
-    CHECK(ss_realmod_load("LoadLibraryW", 1) == INNER_BASE);
+    CHECK(ss_realmod_load("LoadLibraryW", 1, NULL, 0) == INNER_BASE);
     CHECK(ss_realmod_loaded(1) == 1);
     CHECK(inner_tls_calls == 2 && inner_dllmain_calls == 1);
     CHECK(ss_plugin_top == NULL);
@@ -11887,9 +12036,9 @@ static void expect(int i, uint64_t va, uint64_t reason)
 
 static void load_all(void)
 {
-    CHECK(ss_realmod_load("LoadLibraryW", 0) == A_BASE);
-    CHECK(ss_realmod_load("LoadLibraryW", 1) == B_BASE);
-    CHECK(ss_realmod_load("LoadLibraryW", 2) == P_BASE);
+    CHECK(ss_realmod_load("LoadLibraryW", 0, NULL, 0) == A_BASE);
+    CHECK(ss_realmod_load("LoadLibraryW", 1, NULL, 0) == B_BASE);
+    CHECK(ss_realmod_load("LoadLibraryW", 2, NULL, 0) == P_BASE);
     CHECK(ss_realmod_loaded(0) == 1 && ss_realmod_loaded(1) == 1 && ss_realmod_loaded(2) == 1);
 }
 
@@ -12154,9 +12303,9 @@ static void suite_index(void)
 
     ss_imp_TlsAlloc();
     CHECK(R[0] == 1);
-    CHECK(ss_realmod_load("LoadLibraryW", 0) == A_BASE);
-    CHECK(ss_realmod_load("LoadLibraryW", 1) == B_BASE);
-    CHECK(ss_realmod_load("LoadLibraryW", 2) == C_BASE);
+    CHECK(ss_realmod_load("LoadLibraryW", 0, NULL, 0) == A_BASE);
+    CHECK(ss_realmod_load("LoadLibraryW", 1, NULL, 0) == B_BASE);
+    CHECK(ss_realmod_load("LoadLibraryW", 2, NULL, 0) == C_BASE);
     CHECK(nev == 6);
 
     ia = rd32(A_BASE + IDX_OFF);

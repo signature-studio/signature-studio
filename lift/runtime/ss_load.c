@@ -367,7 +367,7 @@ static void load_with_path(const char *api, const uint16_t *u, size_t n)
                 not_found(api, u, n);
                 return;
             }
-            R[0] = ss_realmod_load(api, rm);
+            R[0] = ss_realmod_load(api, rm, u, n);
             return;
         }
     }
@@ -493,7 +493,7 @@ static void load_by_name(const char *api, const uint16_t *u, size_t n)
     if (SS_REALMOD_PRESENT()) {   /* a real module (ss_realmod.h, decision 0082): DllMain runs before this returns */
         int rm = ss_realmod_find(name);
         if (rm >= 0) {
-            R[0] = ss_realmod_load(api, rm);
+            R[0] = ss_realmod_load(api, rm, NULL, 0);
             return;
         }
     }
