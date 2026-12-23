@@ -227,7 +227,10 @@ export const decideDependabotAction = (
       reason: mode === "dequeued" ? "dequeued-dispatch-ci" : "recheck-dispatch-ci",
     };
   }
-  if (now - latestCiAt >= FSM_THRESHOLDS.dependabotCiRetryCooldownMs) {
+  if (
+    timeline.dependabotCiDispatches.length < FSM_THRESHOLDS.maxDependabotCiDispatchesPerSha &&
+    now - latestCiAt >= FSM_THRESHOLDS.dependabotCiRetryCooldownMs
+  ) {
     return {
       dispatch: "ci",
       reason: mode === "dequeued" ? "dequeued-ci-retry" : "recheck-ci-retry",

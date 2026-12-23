@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import {
   BOT_LOGINS,
   BRIDGE_CONFIG,
+  CRON_LIMITS,
   isTrustedTaskAuthor,
   parseBlockedByFromBody,
   resolveDispatchMode,
@@ -19,6 +20,7 @@ const TEST_PEM = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
 installCloudflareShim();
 const { normalizeWebhook, parseStructuredReport, verifyHmacSha256 } =
   await import('../../pm-work/project-bridge/src/webhooks.ts');
+const { handleScheduled } = await import('../../pm-work/project-bridge/src/cron.ts');
 const { app } = await import('../../pm-work/project-bridge/src/index.ts');
 
 const sign = (secret, body) => `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
@@ -314,20 +316,26 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       }).trigger,
       'pr.enqueued',
     );
-    const prDeq = normalizeWebhook('pull_request', {
-      action: 'dequeued',
-      reason: 'MERGE_CONFLICT',
-      repository: REPO,
-      pull_request: {
-        number: 91,
-        draft: false,
-        user: { login: BOT_LOGINS.worker },
-        head: { ref: 'agent/issue-77', sha: SHA40, repo: REPO },
-        base: { ref: 'main', repo: REPO },
+    const prDeq = normalizeWebhook(
+      'pull_request',
+      {
+        action: 'dequeued',
+        reason: 'MERGE_CONFLICT',
+        repository: REPO,
+        pull_request: {
+          number: 91,
+          draft: false,
+          user: { login: BOT_LOGINS.worker },
+          head: { ref: 'agent/issue-77', sha: SHA40, repo: REPO },
+          base: { ref: 'main', repo: REPO },
+        },
       },
-    });
+      undefined,
+      'deliv-uuid-001',
+    );
     assert.equal(prDeq.trigger, 'pr.dequeued');
     assert.equal(prDeq.dequeueReason, 'MERGE_CONFLICT');
+    assert.equal(prDeq.deliveryId, 'deliv-uuid-001');
     assert.equal(prDeq.releaseDependabot, true);
 
     // run_id-scoped pm.done dedup key exact format (strict check)
@@ -624,7 +632,11 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       true,
     );
 
-    const deq2Escalated = reconcileIssue(
+    // Stateless X-GitHub-Delivery redelivery idempotency on pull_request dequeued:
+    // Delivery 1 embeds :d-<deliveryId> in idempotencyKey (parseable by dispatch.mjs!),
+    // exact redelivery of Delivery 1 returns duplicate-delivery (effects: [], NEVER escalates to merge-conflict!),
+    // and a DISTINCT Delivery 2 escalates to merge-conflict!
+    const deqDelivery1 = reconcileIssue(
       {
         issueNumber: 77,
         nodeId: 'I_77',
@@ -640,26 +652,231 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         openPr: {
           ...codeqlPr,
           reviews: [
-            { authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA40, submittedAtMs: T0 - 300_000 },
+            { authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA40, submittedAtMs: T0 - 30_000 },
           ],
           checkRuns: [
             { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
           ],
-          comments: [
-            {
-              authorLogin: BOT_LOGINS.bridge,
-              body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'review-recheck', pr: 91, head_sha: SHA40, mode: 'auto-merge', reason: 'dequeued-recheck', idempotency_key: `review:recheck:deq:91:${SHA40}:1` })} -->`,
-              createdAtMs: T0 - 180_000,
-            },
-          ],
+          comments: [],
         },
       },
-      { trigger: 'pr.dequeued', killSwitch: false, nowMs: T0 },
+      { trigger: 'pr.dequeued', deliveryId: 'deliv-deq-1', killSwitch: false, nowMs: T0 },
+    );
+    const deq1Fx = deqDelivery1.effects.find((e) => e.kind === 'dispatch-review');
+    assert.ok(deq1Fx);
+    assert.equal(deq1Fx.idempotencyKey, `review:recheck:deq:91:${SHA40}:1:d-deliv-deq-1`);
+    const deq1Comment = formatDispatchComment({
+      target: 'review-recheck',
+      pr: 91,
+      head_sha: SHA40,
+      mode: 'auto-merge',
+      reason: 'dequeued-recheck',
+      idempotency_key: deq1Fx.idempotencyKey,
+    });
+    const parsedDeq1 = parseDispatch({
+      action: 'created',
+      issue: { number: 91, pull_request: {} },
+      comment: { user: { login: BOT_LOGINS.bridge, type: 'Bot' }, body: deq1Comment },
+    });
+    assert.equal(parsedDeq1.ok, true, 'deliveryId-suffixed idempotency_key must pass dispatch.mjs validation');
+    assert.equal(parsedDeq1.outputs.idempotency_key, deq1Fx.idempotencyKey);
+
+    const prAfterDeq1 = {
+      ...codeqlPr,
+      reviews: [{ authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA40, submittedAtMs: T0 - 300_000 }],
+      checkRuns: [{ id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' }],
+      comments: [{ authorLogin: BOT_LOGINS.bridge, body: deq1Comment, createdAtMs: T0 - 180_000 }],
+    };
+    const deqRedelivery = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In review',
+        comments: [],
+        openPr: prAfterDeq1,
+      },
+      { trigger: 'pr.dequeued', deliveryId: 'deliv-deq-1', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(deqRedelivery.reason, 'duplicate-delivery');
+    assert.deepEqual(
+      deqRedelivery.effects,
+      [],
+      'same X-GitHub-Delivery redelivery must NEVER escalate to merge-conflict',
+    );
+
+    const deq2Escalated = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In review',
+        comments: [],
+        openPr: prAfterDeq1,
+      },
+      { trigger: 'pr.dequeued', deliveryId: 'deliv-deq-2', killSwitch: false, nowMs: T0 },
     );
     assert.equal(deq2Escalated.desiredStatus, 'In progress');
     assert.equal(
       deq2Escalated.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'merge-conflict'),
       true,
+    );
+
+    // Restored base regressions (a)-(e):
+    // (a) pr.closed_unmerged: closed issue MUST NOT relaunch (stays Done), open issue relaunches worker!
+    const closedIssuePrClosed = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'CLOSED',
+        stateReason: 'not_planned',
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In review',
+        comments: [],
+        openPr: null,
+      },
+      { trigger: 'pr.closed_unmerged', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(closedIssuePrClosed.desiredStatus, 'Done');
+    assert.equal(
+      closedIssuePrClosed.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+    const openIssuePrClosed = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In review',
+        comments: [],
+        openPr: null,
+      },
+      { trigger: 'pr.closed_unmerged', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(openIssuePrClosed.desiredStatus, 'In progress');
+    assert.equal(
+      openIssuePrClosed.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'pr-closed-unmerged'),
+      true,
+    );
+
+    // (b) pm.done with prereqs (live openBlockedBy: [500]) transitions to Backlog with 0 worker dispatches!
+    const pmDoneWithPrereqs = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [500],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In progress',
+        comments: [
+          {
+            authorLogin: BOT_LOGINS.bridge,
+            body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'pm', issue: 77, mode: 'decompose', idempotency_key: 'pm:decompose:77:3:1' })} -->`,
+            createdAtMs: T0 - 60_000,
+          },
+          mkWorkerRep(
+            { event: 'pm.done', issue: 77, prereqs: [500], idempotency_key: 'pm:decompose:77:3:1', run_id: 503 },
+            T0 - 10_000,
+          ),
+        ],
+        openPr: null,
+      },
+      { trigger: 'pm.done', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(pmDoneWithPrereqs.desiredStatus, 'Backlog');
+    assert.deepEqual(
+      pmDoneWithPrereqs.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
+      ['set-project-status:Backlog'],
+    );
+
+    // (c) review.approved with pending required check stays In review with 0 auto-merge dispatch (checks-pending)!
+    const approvedChecksPending = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In review',
+        comments: [],
+        openPr: {
+          ...codeqlPr,
+          reviews: [
+            { authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA40, submittedAtMs: T0 - 10_000 },
+          ],
+          checkRuns: [{ id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'in_progress', conclusion: null }],
+        },
+      },
+      { trigger: 'review.approved', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(approvedChecksPending.desiredStatus, 'In review');
+    assert.deepEqual(approvedChecksPending.effects, []);
+
+    // (d) synchronize-era worker.failed(stage='diff-review') on attempt 3 transitions & dispatches attempt 4!
+    const diffReviewFailAttempt3 = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In progress',
+        comments: [
+          mkWorkerDisp(3, T0 - 30_000),
+          mkWorkerRep(
+            {
+              event: 'worker.failed',
+              issue: 77,
+              attempt: 3,
+              stage: 'diff-review',
+              signature: 'diff-review-strict-fail',
+              idempotency_key: 'worker:77:3',
+            },
+            T0 - 10_000,
+          ),
+        ],
+        openPr: null,
+      },
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      diffReviewFailAttempt3.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 4),
+      true,
+      'worker.failed(stage=diff-review) on attempt 3 must dispatch attempt 4',
     );
 
     // Idempotent redelivery: replaying pm.done while next worker attempt is already active produces 0 effects!
@@ -1429,6 +1646,247 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       // 6. Closed issue drain comment ignored
       const closedIgn = await postDrain('closed');
       assert.equal(closedIgn.kind, 'ignore');
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
+  });
+
+  it('enforces end-to-end /webhook X-GitHub-Delivery redelivery idempotency for pull_request dequeued and bounded L-119 resume across cron ticks (ADR-017)', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh-deq',
+      KILL_SWITCH_KV: ksKv,
+    };
+    const prComments = [];
+    const issueComments = [];
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_deq', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if (u.includes('/graphql')) {
+        const q = String(body?.query ?? '');
+        if (q.includes('updateProjectV2ItemFieldValue')) {
+          return Response.json({
+            data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_310' } } },
+          });
+        }
+        if (q.includes('mergeQueueEntry') && !q.includes('issue(number:')) {
+          return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
+        }
+        return Response.json({
+          data: {
+            repository: {
+              issue: {
+                id: 'I_310',
+                number: 310,
+                state: 'OPEN',
+                stateReason: null,
+                body: 'Task',
+                author: { __typename: 'User', login: 'pycabbage' },
+                issueType: { name: 'Task' },
+                labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                projectItems: {
+                  nodes: [
+                    {
+                      id: 'PVTI_310',
+                      project: { id: BRIDGE_CONFIG.projectId },
+                      fieldValueByName: { name: 'In review' },
+                    },
+                  ],
+                },
+                comments: { totalCount: issueComments.length, nodes: [] },
+              },
+              pullRequests: {
+                nodes: [
+                  {
+                    number: 710,
+                    isDraft: false,
+                    headRefName: 'agent/issue-310',
+                    headRefOid: SHA40,
+                    baseRefName: 'main',
+                    mergeable: 'MERGEABLE',
+                    updatedAt: new Date().toISOString(),
+                    changedFiles: 1,
+                    isCrossRepository: false,
+                    headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+                    author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                    autoMergeRequest: null,
+                    mergeQueueEntry: null,
+                    reviews: {
+                      pageInfo: { hasPreviousPage: false },
+                      nodes: [
+                        {
+                          author: { __typename: 'Bot', login: 'oc-pm-for-signature-studio' },
+                          state: 'APPROVED',
+                          commit: { oid: SHA40 },
+                          submittedAt: new Date(Date.now() - 300_000).toISOString(),
+                        },
+                      ],
+                    },
+                    comments: {
+                      totalCount: prComments.length,
+                      nodes: prComments.map((c) => ({
+                        author: { __typename: 'Bot', login: 'oc-bridge-for-signature-studio' },
+                        body: c.body,
+                        createdAt: c.createdAt,
+                      })),
+                    },
+                    commits: { nodes: [] },
+                  },
+                ],
+              },
+            },
+          },
+        });
+      }
+      if (method === 'GET' && u.includes(`/commits/${SHA40}/check-runs`)) {
+        return Response.json({
+          total_count: 1,
+          check_runs: [
+            { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+          ],
+        });
+      }
+      if (method === 'GET' && u.includes('/pulls?state=open&base=main')) {
+        return Response.json([]);
+      }
+      if (method === 'POST' && u.endsWith('/issues/710/comments')) {
+        prComments.push({ body: body.body, createdAt: new Date(Date.now() - 180_000).toISOString() });
+        return Response.json({ id: prComments.length });
+      }
+      if (method === 'POST' && u.endsWith('/issues/310/comments')) {
+        issueComments.push({ body: body.body });
+        return Response.json({ id: issueComments.length });
+      }
+      return Response.json({});
+    };
+
+    const sendDequeued = async (deliveryId) => {
+      const payload = JSON.stringify({
+        action: 'dequeued',
+        reason: 'CHECKS_FAILED',
+        repository: REPO,
+        pull_request: {
+          number: 710,
+          draft: false,
+          user: { login: BOT_LOGINS.worker },
+          head: { ref: 'agent/issue-310', sha: SHA40, repo: REPO },
+          base: { ref: 'main', repo: REPO },
+        },
+      });
+      const r = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-deq', payload),
+            'x-github-event': 'pull_request',
+            'x-github-delivery': deliveryId,
+          },
+          body: payload,
+        }),
+        env,
+      );
+      return r.json();
+    };
+
+    try {
+      // 1. First delivery dispatches review-recheck with :d-gh-deliv-100
+      const r1 = await sendDequeued('gh-deliv-100');
+      assert.equal(r1.reason, 'dispatch-auto-merge-dequeued');
+      assert.equal(prComments.length, 1);
+      assert.equal(issueComments.length, 0);
+
+      // 2. Redelivery of SAME X-GitHub-Delivery header is a strict no-op (effects: 0, NO merge-conflict escalation!)
+      const r1Dup = await sendDequeued('gh-deliv-100');
+      assert.equal(r1Dup.reason, 'duplicate-delivery');
+      assert.equal(r1Dup.effects, 0);
+      assert.equal(prComments.length, 1);
+      assert.equal(issueComments.length, 0);
+
+      // 3. Distinct 2nd X-GitHub-Delivery on SAME SHA escalates to merge-conflict worker!
+      const r2 = await sendDequeued('gh-deliv-200');
+      assert.equal(r2.status, 'In progress');
+      assert.equal(issueComments.length, 1);
+      assert.equal(issueComments[0].body.includes('"reason":"merge-conflict"'), true);
+
+      // 4. L-119 bounded stateless resume across multiple cron ticks (replaces DO resumePending/maxResumeTicks):
+      // 15 Ready tasks deferred during kill-switch ON -> tick 1 launches strictly <= maxActionsPerTick (12)
+      // with 0 KV writes, and tick 2 finishes the remaining tasks cleanly!
+      const dispatchedSet = new Set();
+      const pendingIssues = Array.from({ length: 15 }, (_, idx) => ({
+        issueNumber: 600 + idx,
+        nodeId: `I_${600 + idx}`,
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: `PVTI_${600 + idx}`,
+        projectStatus: 'Ready',
+        comments: [],
+        commentsTruncated: false,
+        openPr: null,
+      }));
+      const prev2 = globalThis.fetch;
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (u.includes('/access_tokens')) {
+          return Response.json({ token: 'ghs_res', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+        }
+        if (u.includes('/graphql')) {
+          if (String(body?.query ?? '').includes('updateProjectV2ItemFieldValue')) {
+            return Response.json({
+              data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: body.variables.item } } },
+            });
+          }
+          return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
+        }
+        return Response.json({ id: 1 });
+      };
+      try {
+        const mkRemainingSnapshot = async (_t, b) => {
+          b.used += 1;
+          return {
+            openIssuesTruncated: false,
+            openPrsTruncated: false,
+            closedIssuesTruncated: false,
+            closedNeedsDone: [],
+            orphanAgentPrs: [],
+            openIssues: pendingIssues.filter((i) => !dispatchedSet.has(i.issueNumber)),
+            dependabotPrs: [],
+          };
+        };
+        const tick1 = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+          nowMs: Date.now(),
+          fetchSnapshot: mkRemainingSnapshot,
+        });
+        assert.ok(tick1.reconciled.workersDispatched.length > 0);
+        assert.ok(tick1.reconciled.workersDispatched.length <= CRON_LIMITS.maxActionsPerTick);
+        assert.ok(tick1.reconciled.workersDispatched.length < 15, 'tick 1 must stay bounded below total backlog');
+        for (const n of tick1.reconciled.workersDispatched) dispatchedSet.add(n);
+
+        const tick2 = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+          nowMs: Date.now() + 120_000,
+          fetchSnapshot: mkRemainingSnapshot,
+        });
+        for (const n of tick2.reconciled.workersDispatched) dispatchedSet.add(n);
+        assert.equal(dispatchedSet.size, 15, 'bounded multi-tick stateless resume drains all deferred Ready issues');
+        assert.equal(ksKv.writes.length, 0);
+      } finally {
+        globalThis.fetch = prev2;
+      }
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();

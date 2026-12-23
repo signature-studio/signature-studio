@@ -10,6 +10,7 @@ export type NormalizedWebhook =
       trigger: ReconcileTrigger;
       senderTrusted?: boolean;
       dequeueReason?: string | null;
+      deliveryId?: string;
       prNumber?: number;
       headSha?: string;
       inspectRestChecks?: boolean;
@@ -217,6 +218,7 @@ export const normalizeWebhook = (
   eventName: string,
   payload: WebhookPayload,
   nowMs = Date.now(),
+  deliveryId?: string,
 ): NormalizedWebhook => {
   const repoFull = isRecord(payload.repository) ? asStr(payload.repository.full_name) : null;
   if (repoFull !== null && repoFull !== BRIDGE_CONFIG.repoFull) {
@@ -224,6 +226,7 @@ export const normalizeWebhook = (
   }
   const action = asStr(payload.action);
   const senderLogin = isRecord(payload.sender) ? asStr(payload.sender.login) : null;
+  const cleanDelivery = deliveryId?.trim() || undefined;
 
   switch (eventName) {
     case "issues": {
@@ -398,6 +401,7 @@ export const normalizeWebhook = (
           issueNumber,
           trigger: "pr.dequeued",
           dequeueReason: asStr(payload.reason),
+          ...(cleanDelivery ? { deliveryId: cleanDelivery } : {}),
           prNumber,
           headSha: headSha.toLowerCase(),
           inspectRestChecks: true,

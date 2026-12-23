@@ -60,6 +60,31 @@ const reportComment = (payload, createdAtMs) => ({
   createdAtMs,
 });
 
+const assertFullHaltEffects = (res, expectedReason) => {
+  assert.equal(res.haltedReason, expectedReason);
+  assert.equal(res.desiredStatus, 'Backlog');
+  assert.equal(
+    res.effects.some((e) => e.kind === 'add-label' && e.label === BRIDGE_CONFIG.needsOwnerLabel),
+    true,
+    `${expectedReason} halt must emit add-label needs-owner`,
+  );
+  assert.equal(
+    res.effects.some((e) => e.kind === 'set-project-status' && e.status === 'Backlog'),
+    true,
+    `${expectedReason} halt must emit set-project-status Backlog`,
+  );
+  assert.equal(
+    res.effects.some((e) => e.kind === 'post-comment' && e.body.includes(BRIDGE_CONFIG.haltMarkerPrefix)),
+    true,
+    `${expectedReason} halt must emit halt post-comment with haltMarkerPrefix`,
+  );
+  assert.equal(
+    res.effects.some((e) => e.kind === 'dispatch-worker'),
+    false,
+    `${expectedReason} halt must never dispatch worker`,
+  );
+};
+
 describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
   it('enforces the 4-line owner invariant: closed->Done, blocked->Backlog, unblocked->Ready/In progress+worker, open PR->In review', () => {
     const opened = reconcileIssue(makeSnap({ projectStatus: 'Ready' }), {
@@ -164,10 +189,12 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       true,
     );
 
-    // Untrusted author or non-Task never launches even with trusted operator reset
+    // Untrusted author or non-Task never launches even with trusted operator reset or project.moved_to_ready (L-111)
     for (const bad of [makeSnap({ authorTrusted: false }), makeSnap({ isTask: false })]) {
-      const r = reconcileIssue(bad, { trigger: 'operator.reset', senderTrusted: true, killSwitch: false, nowMs: T0 });
-      assert.equal(r.effects.length, 0);
+      for (const trig of ['operator.reset', 'project.moved_to_ready']) {
+        const r = reconcileIssue(bad, { trigger: trig, senderTrusted: true, killSwitch: false, nowMs: T0 });
+        assert.equal(r.effects.length, 0, `${trig} must reject non-Task / untrusted author`);
+      }
     }
 
     // Blocked task rejects project.moved_to_ready and snaps to Backlog
@@ -183,7 +210,7 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       false,
     );
 
-    // HRN-03: not_planned closed Task or untrusted closed Task MUST NOT dispatch pm replenish
+    // HRN-03: not_planned closed Task, untrusted closed Task, or non-Task closed issue MUST NOT dispatch pm replenish
     const notPlannedClose = reconcileIssue(
       makeSnap({ state: 'CLOSED', stateReason: 'not_planned', projectStatus: 'In progress' }),
       { trigger: 'issue.closed', killSwitch: false, nowMs: T0 },
@@ -199,6 +226,15 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     );
     assert.equal(
       untrustedClose.effects.some((e) => e.kind === 'dispatch-pm'),
+      false,
+    );
+
+    const nonTaskClose = reconcileIssue(
+      makeSnap({ state: 'CLOSED', stateReason: 'completed', isTask: false, projectStatus: 'In progress' }),
+      { trigger: 'issue.closed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      nonTaskClose.effects.some((e) => e.kind === 'dispatch-pm'),
       false,
     );
   });
@@ -316,11 +352,7 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       ],
     });
     const specRes = reconcileIssue(specSnap, { trigger: 'worker.failed', killSwitch: false, nowMs: T0 });
-    assert.equal(specRes.haltedReason, 'spec_invalid');
-    assert.equal(
-      specRes.effects.some((e) => e.kind === 'dispatch-worker'),
-      false,
-    );
+    assertFullHaltEffects(specRes, 'spec_invalid');
 
     // L-126 decompose fires at substantive=3 and MUST stop once maxDecomposeRequests=3 is reached
     const mkSubstantiveComments = (count, priorDecomposes = 0) => {
@@ -449,11 +481,7 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       killSwitch: false,
       nowMs: T0,
     });
-    assert.equal(subHalt.haltedReason, 'substantive_cap');
-    assert.equal(
-      subHalt.effects.some((e) => e.kind === 'add-label' && e.label === 'needs-owner'),
-      true,
-    );
+    assertFullHaltEffects(subHalt, 'substantive_cap');
 
     // 4 identical failures -> slow -> identical_failure halt
     const identicalComments = [];
@@ -508,7 +536,7 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       }),
       { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
     );
-    assert.equal(idHalt.haltedReason, 'identical_failure');
+    assertFullHaltEffects(idHalt, 'identical_failure');
 
     // Infra backoff (<60s -> Ready with 0 dispatches; >=60s -> dispatches; distinct sig resets streak; 8x identical -> infra_loop)
     const singleInfra = [
@@ -602,14 +630,12 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
         ),
       );
     }
-    assert.equal(
-      reconcileIssue(makeSnap({ comments: infraLoopComments }), {
-        trigger: 'worker.failed',
-        killSwitch: false,
-        nowMs: T0,
-      }).haltedReason,
-      'infra_loop',
-    );
+    const infraLoopHalt = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: infraLoopComments }), {
+      trigger: 'worker.failed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assertFullHaltEffects(infraLoopHalt, 'infra_loop');
   });
 
   it('enforces L-119 kill-switch PR deferral, MQ dequeue cap (maxMqRecheckPerSha=1 -> merge-conflict), MQ protection, CR pingpong (10), and review ensure', () => {
@@ -761,26 +787,24 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       }).effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
       true,
     );
-    assert.equal(
-      reconcileIssue(
-        makeSnap({
-          projectStatus: 'In review',
-          openPr: crPr,
-          comments: [
-            dispatchComment(
-              { target: 'worker', issue: 101, attempt: 1, model_tier: 'slow', idempotency_key: 'worker:101:1' },
-              T0 - 90_000,
-            ),
-            reportComment(
-              { event: 'worker.pr_opened', issue: 101, attempt: 1, pr: 501, idempotency_key: 'worker:101:1' },
-              T0 - 70_000,
-            ),
-          ],
-        }),
-        { trigger: 'review.changes_requested', killSwitch: false, nowMs: T0 },
-      ).haltedReason,
-      'cr_pingpong',
+    const crHalt = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: crPr,
+        comments: [
+          dispatchComment(
+            { target: 'worker', issue: 101, attempt: 1, model_tier: 'slow', idempotency_key: 'worker:101:1' },
+            T0 - 90_000,
+          ),
+          reportComment(
+            { event: 'worker.pr_opened', issue: 101, attempt: 1, pr: 501, idempotency_key: 'worker:101:1' },
+            T0 - 70_000,
+          ),
+        ],
+      }),
+      { trigger: 'review.changes_requested', killSwitch: false, nowMs: T0 },
     );
+    assertFullHaltEffects(crHalt, 'cr_pingpong');
 
     // Missing LLM Code Review after 3m grace -> ensure review
     const ensureRes = reconcileIssue(
@@ -952,7 +976,7 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       }),
       { trigger: 'review.changes_requested', killSwitch: false, nowMs: T0 },
     );
-    assert.equal(replacedPrHalt.haltedReason, 'cr_pingpong');
+    assertFullHaltEffects(replacedPrHalt, 'cr_pingpong');
 
     // (c) pr.dequeued with reason MANUAL is ignored (stays In review, 0 dispatches)
     const manualDeq = reconcileIssue(
@@ -1198,13 +1222,45 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     assert.equal(draftHeld.reason, 'draft-pr-held');
     assert.deepEqual(draftHeld.effects, []);
 
-    // (o) Closed completed Task under killSwitch=true defers BOTH pm replenish AND Done; orphan PR suppresses comment
-    const closedKs = reconcileIssue(
-      makeSnap({ state: 'CLOSED', stateReason: 'completed', projectStatus: 'In review' }),
-      { trigger: 'issue.closed', killSwitch: true, nowMs: T0 },
-    );
+    // (o) Closed completed Task under killSwitch=true defers BOTH pm replenish AND Done;
+    // subsequent resume (killSwitch=false) emits dispatch-pm(replenish) BEFORE Done!
+    // Non-issue.closed triggers (e.g. pr.closed_unmerged) also emit replenish before Done,
+    // and commentsTruncated fails closed without marking Done prematurely.
+    const closedSnap = makeSnap({ state: 'CLOSED', stateReason: 'completed', projectStatus: 'In review' });
+    const closedKs = reconcileIssue(closedSnap, { trigger: 'issue.closed', killSwitch: true, nowMs: T0 });
     assert.equal(closedKs.reason, 'closed-replenish-deferred-kill-switch');
     assert.deepEqual(closedKs.effects, []);
+
+    const closedResumed = reconcileIssue(closedSnap, {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0 + 120_000,
+    });
+    assert.equal(closedResumed.desiredStatus, 'Done');
+    assert.deepEqual(
+      closedResumed.effects.map((e) => e.kind),
+      ['dispatch-pm', 'set-project-status'],
+    );
+    assert.equal(closedResumed.effects[0].mode, 'replenish');
+    assert.equal(closedResumed.effects[1].status, 'Done');
+
+    const closedByOtherTrigger = reconcileIssue(closedSnap, {
+      trigger: 'pr.closed_unmerged',
+      killSwitch: false,
+      nowMs: T0 + 10_000,
+    });
+    assert.deepEqual(
+      closedByOtherTrigger.effects.map((e) => e.kind),
+      ['dispatch-pm', 'set-project-status'],
+    );
+    assert.equal(closedByOtherTrigger.effects[0].mode, 'replenish');
+
+    const closedTruncated = reconcileIssue(
+      makeSnap({ state: 'CLOSED', stateReason: 'completed', projectStatus: 'In review', commentsTruncated: true }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(closedTruncated.reason, 'closed-comments-truncated-fail-closed');
+    assert.deepEqual(closedTruncated.effects, []);
 
     const closedKsOrphan = reconcileIssue(
       makeSnap({ state: 'CLOSED', stateReason: 'completed', projectStatus: 'In review', openPr: makePr() }),

@@ -50,7 +50,8 @@ app.post("/webhook", async (c) => {
 
   const nowMs = Date.now();
   const killSwitch = await isKillSwitchEnabled(c.env);
-  const normalized = normalizeWebhook(eventName, payload, nowMs);
+  const deliveryId = c.req.header("x-github-delivery")?.trim() || undefined;
+  const normalized = normalizeWebhook(eventName, payload, nowMs, deliveryId);
   if (normalized.kind === "ignore" || normalized.kind === "push-main") {
     return c.json({ ok: true, kind: normalized.kind });
   }
@@ -168,19 +169,12 @@ app.post("/webhook", async (c) => {
 
   // normalized.kind === "reconcile-issue"
   const token = await getToken();
-  const res = await reconcileLiveIssue(token, c.env, normalized.issueNumber, {
-    trigger: normalized.trigger,
-    killSwitch,
-    nowMs,
-    senderTrusted: normalized.senderTrusted,
-    dequeueReason: normalized.dequeueReason,
-    inspectRestChecks: normalized.inspectRestChecks,
-    incomingComment: normalized.incomingComment,
-    incomingReview: normalized.incomingReview,
-  });
-
   const unblocked: number[] = [];
+  let dependentUnblockFailed = false;
   if (normalized.trigger === "issue.closed") {
+    // Reconcile dependents BEFORE marking the closed issue Done so if dependent lookup or any
+    // dependent reconcile fails transiently, the closed issue stays != Done in Project #3 and
+    // cron Step 1 (ProjectV2.items query "is:closed -status:Done") retries unblock + Done cleanly!
     try {
       const dependentNums = await fetchBlockingDependentNumbers(token, normalized.issueNumber);
       for (const depNum of dependentNums) {
@@ -197,15 +191,40 @@ app.post("/webhook", async (c) => {
             unblocked.push(depNum);
           }
         } catch (err) {
+          dependentUnblockFailed = true;
           console.error(
-            `reconcile dependent #${depNum} failed after #${normalized.issueNumber}:`,
+            `reconcile dependent #${depNum} failed after #${normalized.issueNumber}; deferring Done for cron retry:`,
             err,
           );
         }
       }
     } catch (err) {
-      console.error(`fetchBlockingDependentNumbers(#${normalized.issueNumber}) failed:`, err);
+      dependentUnblockFailed = true;
+      console.error(
+        `fetchBlockingDependentNumbers(#${normalized.issueNumber}) failed; deferring Done for cron retry:`,
+        err,
+      );
     }
+  }
+
+  let res: Awaited<ReturnType<typeof reconcileLiveIssue>> = {
+    snapshot: null,
+    plan: null,
+    completedCount: 0,
+    interceptedByMq: false,
+  };
+  if (!dependentUnblockFailed) {
+    res = await reconcileLiveIssue(token, c.env, normalized.issueNumber, {
+      trigger: normalized.trigger,
+      killSwitch,
+      nowMs,
+      senderTrusted: normalized.senderTrusted,
+      dequeueReason: normalized.dequeueReason,
+      deliveryId: normalized.deliveryId,
+      inspectRestChecks: normalized.inspectRestChecks,
+      incomingComment: normalized.incomingComment,
+      incomingReview: normalized.incomingReview,
+    });
   }
 
   let releasedDependabot: number[] = [];
@@ -217,9 +236,12 @@ app.post("/webhook", async (c) => {
     ok: true,
     issue: normalized.issueNumber,
     status: res.plan?.desiredStatus ?? null,
-    reason: res.plan?.reason ?? "not-found",
+    reason: dependentUnblockFailed
+      ? "dependent-unblock-deferred-to-cron"
+      : (res.plan?.reason ?? "not-found"),
     effects: res.completedCount,
     ...(unblocked.length > 0 ? { unblocked } : {}),
+    ...(dependentUnblockFailed ? { dependentUnblockDeferred: true } : {}),
     ...(releasedDependabot.length > 0 ? { releasedDependabot } : {}),
   });
 });

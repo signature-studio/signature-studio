@@ -34,8 +34,9 @@ export const FSM_THRESHOLDS = {
   maxAutoMergeRechecksPerSha: 4,
   reviewEnsureGraceMs: 3 * 60_000,
   maxReviewEnsurePerSha: 2,
-  /** #1378: at most one same-SHA dependabot-ci (4x E2E) re-run per window; otherwise gate-only re-check. */
+  /** #1378: at most one same-SHA dependabot-ci (4x E2E) retry (2 total dispatches max); otherwise gate-only re-check. */
   dependabotCiRetryCooldownMs: 6 * 60 * 60_000,
+  maxDependabotCiDispatchesPerSha: 2,
   maxClientErrorRedrives: 2,
   clientErrorRedriveCooldownMs: 60_000,
   maxMqRecheckPerSha: 1,
@@ -44,6 +45,7 @@ export const FSM_THRESHOLDS = {
 export const CRON_LIMITS = {
   maxScheduledSubrequests: 40,
   maxActionsPerTick: 12,
+  maxDeadRecoveriesPerTick: 8,
   maxDependabotSweepPerTick: 3,
   maxOpenIssuePages: 3,
   maxOpenPrPages: 2,

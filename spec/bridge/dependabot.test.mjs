@@ -144,17 +144,46 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
     );
     assert.equal(deqGate.dispatch, 'recheck');
 
-    // After 6h cooldown -> bounded CI retry allowed
-    const rRetry = decideDependabotAction(
+    // After 6h cooldown -> single bounded CI retry allowed; subsequent dequeue one cooldown later MUST be gate-only recheck (NO 3rd dependabot-ci!)
+    const t6h1 = T0 + FSM_THRESHOLDS.dependabotCiRetryCooldownMs + 1;
+    const rRetry = decideDependabotAction('dequeued', validPr(), allowedFiles, [ciComment, recheckComment], [], t6h1, {
+      expectedSha: SHA1,
+    });
+    assert.equal(rRetry.dispatch, 'ci');
+    const ciRetryComment = bridgeComment(
+      {
+        target: 'dependabot-ci',
+        pr: 42,
+        head_sha: SHA1,
+        reason: 'dependabot-retry',
+        idempotency_key: `dependabot:ci:42:${SHA1}:retry1`,
+      },
+      t6h1,
+    );
+    const rPostRetry = decideDependabotAction(
       'dequeued',
       validPr(),
       allowedFiles,
-      [ciComment, recheckComment],
+      [ciComment, recheckComment, ciRetryComment],
       [],
-      T0 + FSM_THRESHOLDS.dependabotCiRetryCooldownMs + 1,
+      t6h1 + FSM_THRESHOLDS.autoMergeRecheckCooldownMs + 1,
       { expectedSha: SHA1 },
     );
-    assert.equal(rRetry.dispatch, 'ci');
+    assert.equal(rPostRetry.dispatch, 'recheck', '#1378: bounded retry must never dispatch a 3rd dependabot-ci');
+    const rPostRetryEvenAfterAnother6h = decideDependabotAction(
+      'dequeued',
+      validPr(),
+      allowedFiles,
+      [ciComment, recheckComment, ciRetryComment],
+      [],
+      t6h1 + FSM_THRESHOLDS.dependabotCiRetryCooldownMs + 1,
+      { expectedSha: SHA1 },
+    );
+    assert.equal(
+      rPostRetryEvenAfterAnother6h.dispatch,
+      'recheck',
+      '#1378: once 2 dependabot-ci dispatches exist for SHA, even +6h must stay gate-only recheck',
+    );
 
     // Fatal check-run on live SHA1 -> disarmed on SHA1, fresh SHA2 evaluates cleanly
     const fatalRun = [

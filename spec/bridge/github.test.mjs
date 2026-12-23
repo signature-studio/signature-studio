@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { BOT_LOGINS, BRIDGE_CONFIG } from '../../pm-work/project-bridge/src/config.ts';
+import { parseDispatch } from '../../tools/harness/dispatch.mjs';
 import {
   executeEffects,
   fetchAllIssueComments,
@@ -723,6 +724,61 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
       async () => Response.json({ data: { repository: { pullRequests: { nodes: [] } } } }),
       async () => {
         assert.equal(await fetchQueuedAgentPr('tok', 101), null);
+      },
+    );
+
+    // Unqueued dispatch-worker (and re-dispatch after PR leaves Merge Queue) posts exactly one
+    // harness dispatch comment on /issues/<N>/comments parseable by tools/harness/dispatch.mjs!
+    const unqueuedCalls = [];
+    await withMockFetch(
+      async (url, init) => {
+        const u = String(url);
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        unqueuedCalls.push({ method: init?.method ?? 'GET', u, body });
+        if (u.includes('/graphql') && String(body?.query).includes('mergeQueueEntry')) {
+          return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
+        }
+        if (u.includes('/graphql') && String(body?.query).includes('updateProjectV2ItemFieldValue')) {
+          return Response.json({
+            data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_2252' } } },
+          });
+        }
+        return Response.json({ id: 777 });
+      },
+      async () => {
+        const res = await executeEffects('tok', {}, [
+          {
+            kind: 'dispatch-worker',
+            issueNumber: 2252,
+            attempt: 21,
+            modelTier: 'primary',
+            reason: 'merge-conflict',
+            idempotencyKey: 'worker:2252:21',
+          },
+          {
+            kind: 'set-project-status',
+            issueNumber: 2252,
+            status: 'In progress',
+            nodeId: 'I_2252',
+            projectItemId: 'PVTI_2252',
+          },
+        ]);
+        assert.equal(res.interceptedByMq, false);
+        assert.equal(res.completedCount, 2);
+        const commentPosts = unqueuedCalls.filter(
+          (c) => c.method === 'POST' && c.u.endsWith(`/repos/${BRIDGE_CONFIG.repoFull}/issues/2252/comments`),
+        );
+        assert.equal(commentPosts.length, 1);
+        const parsed = parseDispatch({
+          action: 'created',
+          issue: { number: 2252 },
+          comment: { user: { login: BOT_LOGINS.bridge, type: 'Bot' }, body: commentPosts[0].body.body },
+        });
+        assert.equal(parsed.ok, true);
+        assert.equal(parsed.outputs.target, 'worker');
+        assert.equal(parsed.outputs.idempotency_key, 'worker:2252:21');
+        const statusCall = unqueuedCalls.find((c) => String(c.body?.query).includes('updateProjectV2ItemFieldValue'));
+        assert.equal(statusCall.body.variables.option, BRIDGE_CONFIG.statusOptions['In progress']);
       },
     );
 

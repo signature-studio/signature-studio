@@ -429,7 +429,7 @@ export const parseStatsFromIssueBody = (
   const lastMatch = /\|\s*Last seen\s*\|\s*`([^`]+)`\s*\|/i.exec(region);
   const latestMatch = /\|\s*Latest build\s*\|\s*`([^`]+)`\s*\|/i.exec(region);
   const seenMatch = /\|\s*Seen builds\s*\|\s*`([^`]+)`\s*\|/i.exec(region);
-  const newBuildMatch = /\|\s*New-build hits\s*\|\s*`([^`=]+)=(\d+)`\s*\|/i.exec(region);
+  const newBuildMatch = /\|\s*New-build hits\s*\|\s*`([^`]+)=(\d+)`\s*\|/i.exec(region);
   const parsedCount = occMatch?.[1] ? Number.parseInt(occMatch[1], 10) : 1;
   const lastBuild = latestMatch?.[1] && latestMatch[1] !== "unknown" ? latestMatch[1].trim() : null;
   const seenList =
@@ -730,12 +730,29 @@ export const handleClientErrorReport = async (
             lowerWinner.body ?? "",
             lowerWinner.created_at ?? nowIso,
           );
+          const nextWinnerCount = Math.max(winnerStats.count, 1) + 1;
+          await ghRest(
+            token,
+            "PATCH",
+            `/repos/${BRIDGE_CONFIG.repoFull}/issues/${lowerWinner.number}`,
+            {
+              body: updateClientErrorStatsBlock(lowerWinner.body ?? "", {
+                fingerprint: fp!,
+                count: nextWinnerCount,
+                firstSeen: winnerStats.firstSeen,
+                lastSeen: nowIso,
+                latestBuild: ver ?? winnerStats.lastBuildVersion,
+                seenBuilds: appendSeenBuild(winnerStats.seenBuildVersions, ver),
+                newBuildHits: winnerStats.newBuildHits,
+              }),
+            },
+          );
           return {
             ok: true,
             action: "deduped-race",
             fingerprint: fp,
             issueNumber: lowerWinner.number,
-            count: Math.max(winnerStats.count, 1) + 1,
+            count: nextWinnerCount,
             closedDuplicate: created.number,
           };
         }
@@ -769,6 +786,26 @@ export const handleClientErrorReport = async (
             });
             closedHigherDuplicates.push(cand.number);
           }
+        }
+        if (closedHigherDuplicates.length > 0) {
+          await ghRest(
+            token,
+            "PATCH",
+            `/repos/${BRIDGE_CONFIG.repoFull}/issues/${created.number}`,
+            {
+              body: updateClientErrorStatsBlock(
+                buildIssueBody(payload, fp!, nowIso, priorIssue, priorTargetIssue),
+                {
+                  fingerprint: fp!,
+                  count: 1 + closedHigherDuplicates.length,
+                  firstSeen: nowIso,
+                  lastSeen: nowIso,
+                  latestBuild: ver,
+                  seenBuilds: ver ? [ver] : [],
+                },
+              ),
+            },
+          );
         }
       } catch {
         /* best-effort duplicate reconciliation per ADR-001 */

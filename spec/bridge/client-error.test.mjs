@@ -273,11 +273,12 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
         assert.equal(refiledExpired.action, 'refiled-regression');
         assert.equal(refiledExpired.priorIssue, nbHit3.issueNumber);
 
-        // 5. Stateless burst cap (>=10 recent issues in 10m window -> rate-limited)
+        // 5. Stateless burst cap (>=10 recent issues in 10m window -> rate-limited, retryable: true)
         burstTotalCount = 10;
         const capped = await handleClientErrorReport(basePayload({ message: 'brand new crash' }), env, { nowMs: T0 });
         assert.equal(capped.ok, false);
         assert.equal(capped.action, 'rate-limited');
+        assert.equal(capped.retryable, true);
 
         // 6. Kill-switch fail-closed, zero writes to KILL_SWITCH_KV
         ksKv.store.set('agent_kill_switch', 'on');
@@ -364,10 +365,25 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
       lastSeen: '2026-12-17T01:00:00Z',
       latestBuild: 'v2',
       seenBuilds: ['v1'],
+      newBuildHits: { version: '2026.12.24-rc=1', count: 2 },
     });
-    const parsed = parseStatsFromIssueBody(`- Message: | Occurrences | 999 |\n${updated}`, '2026-12-17T00:00:00Z');
+    const parsed = parseStatsFromIssueBody(
+      `- Message: | Occurrences | 999 | | Latest build | \`spoof-build\` | | Seen builds | \`spoof-seen\` |\n${updated}`,
+      '2026-12-17T00:00:00Z',
+    );
     assert.equal(parsed.count, 5);
+    assert.equal(parsed.lastBuildVersion, 'v2');
     assert.deepEqual(parsed.seenBuildVersions, ['v1', 'v2']);
+    assert.deepEqual(parsed.newBuildHits, { version: '2026.12.24-rc=1', count: 2 });
+
+    // Spoofed table rows outside stats markers MUST NOT set count, lastBuildVersion, or seenBuildVersions
+    const spoofedOnly = parseStatsFromIssueBody(
+      '- Message: | Occurrences | 999 | | Latest build | `spoof-build` | | Seen builds | `spoof-seen` |',
+      '2026-12-17T00:00:00Z',
+    );
+    assert.equal(spoofedOnly.count, 1);
+    assert.equal(spoofedOnly.lastBuildVersion, null);
+    assert.deepEqual(spoofedOnly.seenBuildVersions, []);
 
     const verdict = parseClientErrorVerdict([
       {
@@ -532,14 +548,21 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
           return Response.json({
             number: 701,
             state: 'open',
-            body: `${marker}\nolder`,
+            body: `${marker}\n${updateClientErrorStatsBlock('older', {
+              fingerprint: fp,
+              count: 2,
+              firstSeen: new Date(T0 - 5000).toISOString(),
+              lastSeen: new Date(T0 - 5000).toISOString(),
+              latestBuild: '2026.12.16-1',
+              seenBuilds: ['2026.12.16-1'],
+            })}`,
             created_at: new Date(T0 - 5000).toISOString(),
             user: { login: BOT_LOGINS.bridge, type: 'Bot' },
           });
         }
-        if (method === 'PATCH' && u.endsWith('/issues/705')) {
+        if (method === 'PATCH' && (u.endsWith('/issues/705') || u.endsWith('/issues/701'))) {
           patchedIssues.push({ u, body: JSON.parse(String(init.body)) });
-          return Response.json({ number: 705, state: 'closed' });
+          return Response.json({ number: u.endsWith('/issues/705') ? 705 : 701 });
         }
         if (method === 'POST' && u.includes('/comments')) {
           postedComments.push({ u, body: JSON.parse(String(init.body)).body });
@@ -552,6 +575,7 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
         assert.equal(res.ok, true);
         assert.equal(res.action, 'deduped-race');
         assert.equal(res.issueNumber, 701);
+        assert.equal(res.count, 3);
         assert.equal(res.closedDuplicate, 705);
         assert.equal(
           postedComments.some(
@@ -562,9 +586,16 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
           true,
         );
         assert.equal(
-          patchedIssues.some((x) => x.body.state === 'closed' && x.body.state_reason === 'not_planned'),
+          patchedIssues.some(
+            (x) => x.u.endsWith('/issues/705') && x.body.state === 'closed' && x.body.state_reason === 'not_planned',
+          ),
           true,
         );
+        const winnerPatch = patchedIssues.find((x) => x.u.endsWith('/issues/701'));
+        assert.ok(winnerPatch, 'deduped-race MUST PATCH winner #701 stats block with incremented Occurrences');
+        assert.equal(winnerPatch.body.body.includes('| Occurrences | 3 |'), true);
+        assert.equal(winnerPatch.body.body.includes('2026.12.16-1'), true);
+        assert.equal(winnerPatch.body.body.includes('2026.12.17-1'), true);
       },
     );
 

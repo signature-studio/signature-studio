@@ -93,6 +93,13 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
             data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: body.variables.item } } },
           });
         }
+        if (q.includes('blocking(first: 50')) {
+          return Response.json({
+            data: {
+              repository: { issue: { blocking: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+            },
+          });
+        }
         if (q.includes('issue(number: $num)') && body.variables.num === 10) {
           return Response.json({
             data: {
@@ -376,6 +383,13 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
           statusUpdates.push(body.variables.item);
           return Response.json({
             data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: body.variables.item } } },
+          });
+        }
+        if (q.includes('blocking(first: 50')) {
+          return Response.json({
+            data: {
+              repository: { issue: { blocking: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+            },
           });
         }
         if (q.includes('issue(number: $num)') && body.variables.num === 11) {
@@ -715,6 +729,292 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
       assert.equal(status701, 'In progress');
       assert.equal(status702, 'Done');
       assert.equal(ksKv.writes.length, 0);
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
+  });
+
+  it('L-119 InReview approved PR resume, InReview/Halted no-wake invariant, ADR-002 maxDeadRecoveriesPerTick = 8 cap, and dependent-unblock failure -> cron Step 1 retry', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'on' });
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh-r6',
+      KILL_SWITCH_KV: ksKv,
+    };
+    const sign = (body) => `sha256=${createHmac('sha256', 'wh-r6').update(body).digest('hex')}`;
+    const postedComments = [];
+    const statusUpdates = [];
+    let failBlockingLookup = true;
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_r6', expires_at: new Date(T0 + 3600_000).toISOString() });
+      }
+      if (u.includes('/graphql')) {
+        const q = String(body?.query ?? '');
+        if (q.includes('updateProjectV2ItemFieldValue')) {
+          statusUpdates.push({ item: body.variables.item, option: body.variables.option });
+          return Response.json({
+            data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: body.variables.item } } },
+          });
+        }
+        if (q.includes('blocking(first: 50')) {
+          if (failBlockingLookup) {
+            return Response.json({ errors: [{ message: 'transient graphql timeout' }] });
+          }
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  blocking: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        number: 820,
+                        state: 'OPEN',
+                        issueType: { name: 'Task' },
+                        author: { __typename: 'User', login: 'pycabbage' },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
+        if (q.includes('issue(number: $num)')) {
+          const num = body.variables.num;
+          const isClosed = num === 810;
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  id: `I_${num}`,
+                  number: num,
+                  state: isClosed ? 'CLOSED' : 'OPEN',
+                  stateReason: isClosed ? 'COMPLETED' : null,
+                  body: 'Task',
+                  author: { __typename: 'User', login: 'pycabbage' },
+                  issueType: { name: 'Task' },
+                  labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  projectItems: {
+                    nodes: [
+                      {
+                        id: `PVTI_${num}`,
+                        project: { id: BRIDGE_CONFIG.projectId },
+                        fieldValueByName: { name: isClosed ? 'In review' : 'Backlog' },
+                      },
+                    ],
+                  },
+                  comments: { totalCount: 0, nodes: [] },
+                },
+                pullRequests: { nodes: [] },
+              },
+            },
+          });
+        }
+        return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
+      }
+      if (method === 'POST' && u.includes('/comments')) {
+        postedComments.push({ u, body: body.body });
+        return Response.json({ id: postedComments.length });
+      }
+      return Response.json({});
+    };
+
+    try {
+      // 1. L-119 InReview approved PR deferred while kill-switch ON -> first cron tick after OFF
+      // dispatches review-recheck (auto-merge) for the exact PR #950 & head SHA with ZERO worker relaunch;
+      // non-ready InReview (#951) and Halted needs-owner (#952) are NEVER woken!
+      ksKv.store.set('agent_kill_switch', 'off');
+      const approvedPr = {
+        prNumber: 950,
+        headRef: 'agent/issue-950',
+        headSha: SHA,
+        baseRef: 'main',
+        isDraft: false,
+        mergeable: 'MERGEABLE',
+        autoMergeEnabled: false,
+        inMergeQueue: false,
+        updatedAtMs: T0 - 60_000,
+        reviews: [{ authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA, submittedAtMs: T0 - 30_000 }],
+        reviewsTruncated: false,
+        checkRuns: [{ id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' }],
+        checkRunsTruncated: false,
+        comments: [],
+        commentsTruncated: false,
+        hasCodeQlAnnotations: false,
+      };
+      const pendingInReviewPr = {
+        prNumber: 951,
+        headRef: 'agent/issue-951',
+        headSha: SHA,
+        baseRef: 'main',
+        isDraft: false,
+        mergeable: 'MERGEABLE',
+        autoMergeEnabled: false,
+        inMergeQueue: false,
+        updatedAtMs: T0 - 60_000,
+        reviews: [],
+        reviewsTruncated: false,
+        checkRuns: [{ id: 2, name: BRIDGE_CONFIG.llmReviewCheckName, status: 'in_progress', conclusion: null }],
+        checkRunsTruncated: false,
+        comments: [],
+        commentsTruncated: false,
+        hasCodeQlAnnotations: false,
+      };
+      const rResume = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+        nowMs: T0,
+        fetchSnapshot: async (_t, b) => {
+          b.used += 2;
+          return {
+            openIssuesTruncated: false,
+            openPrsTruncated: false,
+            closedIssuesTruncated: false,
+            closedNeedsDone: [],
+            orphanAgentPrs: [],
+            openIssues: [
+              makeIssue({
+                issueNumber: 950,
+                projectItemId: 'PVTI_950',
+                projectStatus: 'In review',
+                openPr: approvedPr,
+              }),
+              makeIssue({
+                issueNumber: 951,
+                projectItemId: 'PVTI_951',
+                projectStatus: 'In review',
+                openPr: pendingInReviewPr,
+              }),
+              makeIssue({
+                issueNumber: 952,
+                projectItemId: 'PVTI_952',
+                projectStatus: 'Backlog',
+                hasNeedsOwnerLabel: true,
+              }),
+            ],
+            dependabotPrs: [],
+          };
+        },
+      });
+      assert.deepEqual(rResume.reconciled.reviewsDispatched, [950]);
+      assert.deepEqual(rResume.reconciled.workersDispatched, []);
+      assert.equal(
+        postedComments.some(
+          (c) =>
+            c.u.endsWith('/issues/950/comments') &&
+            c.body.includes('"target":"review-recheck"') &&
+            c.body.includes('"mode":"auto-merge"') &&
+            c.body.includes(`"head_sha":"${SHA}"`),
+        ),
+        true,
+        'approved InReview PR must dispatch auto-merge recheck for exact PR and head SHA on resume',
+      );
+      assert.equal(
+        postedComments.some((c) => c.u.includes('/951/') || c.u.includes('/952/')),
+        false,
+        'non-ready InReview (#951) and Halted (#952) must never be woken by cron',
+      );
+
+      // 2. ADR-002 maxDeadRecoveriesPerTick = 8 cap: 10 stale >180m issues -> strictly 8 recovered per tick!
+      const stale10 = Array.from({ length: 10 }, (_, idx) =>
+        makeIssue({
+          issueNumber: 400 + idx,
+          projectItemId: `PVTI_${400 + idx}`,
+          projectStatus: 'In progress',
+          comments: [
+            {
+              authorLogin: BOT_LOGINS.bridge,
+              body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 400 + idx, attempt: 1, model_tier: 'primary', idempotency_key: `worker:${400 + idx}:1` })} -->`,
+              createdAtMs: T0 - FSM_THRESHOLDS.staleRecoveryMs - 60_000,
+            },
+          ],
+        }),
+      );
+      const rCap = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+        nowMs: T0,
+        fetchSnapshot: async (_t, b) => {
+          b.used += 1;
+          return {
+            openIssuesTruncated: false,
+            openPrsTruncated: false,
+            closedIssuesTruncated: false,
+            closedNeedsDone: [],
+            orphanAgentPrs: [],
+            openIssues: stale10,
+            dependabotPrs: [],
+          };
+        },
+      });
+      assert.equal(
+        rCap.reconciled.workersDispatched.length,
+        CRON_LIMITS.maxDeadRecoveriesPerTick,
+        'ADR-002: stale dead-worker recovery MUST cap at maxDeadRecoveriesPerTick = 8 per tick',
+      );
+      assert.equal(CRON_LIMITS.maxDeadRecoveriesPerTick, 8);
+
+      // 3. Dependent unblock failure on issue.closed webhook defers Done so cron Step 1 retries BOTH
+      // dependent unblock (#820) AND closed #810 replenish + Done cleanly on the next tick!
+      postedComments.length = 0;
+      statusUpdates.length = 0;
+      const closedPayload = JSON.stringify({
+        action: 'closed',
+        repository: { full_name: BRIDGE_CONFIG.repoFull },
+        issue: { number: 810, state: 'closed', state_reason: 'completed' },
+      });
+      const whRes = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: { 'x-hub-signature-256': sign(closedPayload), 'x-github-event': 'issues' },
+          body: closedPayload,
+        }),
+        env,
+      );
+      assert.equal(whRes.status, 200);
+      const whJson = await whRes.json();
+      assert.equal(whJson.dependentUnblockDeferred, true);
+      assert.equal(
+        statusUpdates.some((s) => s.item === 'PVTI_810' && s.option === BRIDGE_CONFIG.statusOptions.Done),
+        false,
+        'Done must remain deferred when fetchBlockingDependentNumbers fails',
+      );
+
+      // Next cron tick succeeds on blocking lookup -> unblocks #820 AND marks #810 Done + pm replenish!
+      failBlockingLookup = false;
+      const retryTick = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+        nowMs: T0 + 120_000,
+        fetchSnapshot: async (_t, b) => {
+          b.used += 2;
+          return {
+            openIssuesTruncated: false,
+            openPrsTruncated: false,
+            closedIssuesTruncated: false,
+            closedNeedsDone: [{ issueNumber: 810, nodeId: 'I_810', projectItemId: 'PVTI_810' }],
+            orphanAgentPrs: [],
+            openIssues: [],
+            dependabotPrs: [],
+          };
+        },
+      });
+      assert.deepEqual(retryTick.reconciled.workersDispatched, [820]);
+      assert.deepEqual(retryTick.reconciled.pmDispatched, [810]);
+      assert.deepEqual(retryTick.reconciled.doneSynced, [810]);
+      assert.equal(
+        postedComments.some((c) => c.u.endsWith('/issues/820/comments') && c.body.includes('"target":"worker"')),
+        true,
+      );
+      assert.equal(
+        statusUpdates.some((s) => s.item === 'PVTI_810' && s.option === BRIDGE_CONFIG.statusOptions.Done),
+        true,
+      );
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();

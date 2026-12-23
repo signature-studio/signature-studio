@@ -3,6 +3,7 @@ import { executeClientErrorRedrive } from "./client-error.ts";
 import { processDependabotWebhook, type DependabotPullSummary } from "./dependabot.ts";
 import {
   executeEffects,
+  fetchBlockingDependentNumbers,
   fetchBoardSnapshot,
   fetchLiveIssueSnapshot,
   mintInstallationToken,
@@ -22,6 +23,8 @@ import type {
 
 const CLIENT_ERROR_DRAIN_RE = /^<!--\s*harness-v3:client-error-drain(?:\s+(rearm))?\s*-->/i;
 const MAX_DEPENDABOT_INSPECT_PER_TICK = 10;
+const MAX_CLOSED_INSPECT_PER_TICK = 4;
+const MAX_ORPHAN_INSPECT_PER_TICK = 4;
 
 /** Strictly read-only check of KILL_SWITCH_KV (zero writes allowed). Fail-closed unless explicitly "off". */
 export const isKillSwitchEnabled = async (env: Pick<Env, "KILL_SWITCH_KV">): Promise<boolean> => {
@@ -78,6 +81,7 @@ export const reconcileLiveIssue = async (
     nowMs?: number;
     senderTrusted?: boolean;
     dequeueReason?: string | null;
+    deliveryId?: string | null;
   },
 ): Promise<{
   snapshot: LiveIssueSnapshot | null;
@@ -101,6 +105,7 @@ export const reconcileLiveIssue = async (
     nowMs,
     senderTrusted: options.senderTrusted,
     dequeueReason: options.dequeueReason,
+    deliveryId: options.deliveryId,
   });
   if (plan.effects.length === 0) {
     return { snapshot, plan, completedCount: 0, interceptedByMq: false };
@@ -238,12 +243,60 @@ export const handleScheduled = async (
 
   let actionsTaken = 0;
 
-  // 1. Recently closed issues whose Project #3 Status != Done -> reconcile full live state.
-  // policy.ts emits dispatch-pm(replenish) BEFORE set-project-status("Done"), so if replenish
-  // fails transiently the card stays != Done and is retried cleanly on the next tick.
+  // 1. Closed issues whose Project #3 Status != Done -> unblock dependents first, then reconcile
+  // full live state (dispatch-pm replenish BEFORE set-project-status("Done") so transient errors
+  // in either unblock or replenish leave Status != Done for next-tick retry; hasReplenishDispatch
+  // prevents duplicate replenish if only the Done status write fails).
+  let closedInspected = 0;
   for (const closed of board.closedNeedsDone) {
-    if (actionsTaken >= CRON_LIMITS.maxActionsPerTick || !hasBudget(3)) break;
+    if (
+      actionsTaken >= CRON_LIMITS.maxActionsPerTick ||
+      closedInspected >= MAX_CLOSED_INSPECT_PER_TICK ||
+      !hasBudget(4)
+    ) {
+      break;
+    }
+    closedInspected++;
     try {
+      let depFailed = false;
+      try {
+        const depNums = await fetchBlockingDependentNumbers(token, closed.issueNumber, budget);
+        for (const depNum of depNums) {
+          if (!hasBudget(3)) {
+            depFailed = true;
+            break;
+          }
+          try {
+            const depRes = await reconcileLiveIssue(token, env, depNum, {
+              trigger: "blocker.closed",
+              killSwitch: false,
+              nowMs,
+              budget,
+            });
+            if (
+              depRes.completedCount > 0 &&
+              !depRes.interceptedByMq &&
+              depRes.plan?.effects.some((e) => e.kind === "dispatch-worker")
+            ) {
+              workersDispatched.push(depNum);
+              actionsTaken++;
+            }
+          } catch (err) {
+            if (err instanceof SubrequestBudgetError) throw err;
+            depFailed = true;
+            console.error(`cron step 1 unblock dependent #${depNum} failed:`, err);
+          }
+        }
+      } catch (err) {
+        if (err instanceof SubrequestBudgetError) throw err;
+        depFailed = true;
+        console.error(
+          `cron step 1 fetchBlockingDependentNumbers(#${closed.issueNumber}) failed:`,
+          err,
+        );
+      }
+      if (depFailed) continue;
+
       const res = await reconcileLiveIssue(token, env, closed.issueNumber, {
         trigger: "cron",
         killSwitch: false,
@@ -251,7 +304,9 @@ export const handleScheduled = async (
         budget,
       });
       if (res.completedCount > 0) {
-        doneSynced.push(closed.issueNumber);
+        if (res.plan?.effects.some((e) => e.kind === "set-project-status" && e.status === "Done")) {
+          doneSynced.push(closed.issueNumber);
+        }
         if (res.plan?.effects.some((e) => e.kind === "dispatch-pm")) {
           pmDispatched.push(closed.issueNumber);
         }
@@ -268,8 +323,16 @@ export const handleScheduled = async (
 
   // 2. Orphan open agent/issue-* PRs (strictly skipped when openIssuesTruncated=true to fail closed).
   if (!board.openIssuesTruncated) {
+    let orphanInspected = 0;
     for (const orphan of board.orphanAgentPrs) {
-      if (actionsTaken >= CRON_LIMITS.maxActionsPerTick || !hasBudget(4)) break;
+      if (
+        actionsTaken >= CRON_LIMITS.maxActionsPerTick ||
+        orphanInspected >= MAX_ORPHAN_INSPECT_PER_TICK ||
+        !hasBudget(4)
+      ) {
+        break;
+      }
+      orphanInspected++;
       try {
         const res = await reconcileLiveIssue(token, env, orphan.issueNumber, {
           trigger: "cron",
@@ -277,7 +340,7 @@ export const handleScheduled = async (
           nowMs,
           budget,
         });
-        if (res.plan?.effects.some((e) => e.kind === "close-orphan-pr")) {
+        if (res.completedCount > 0 && res.plan?.effects.some((e) => e.kind === "close-orphan-pr")) {
           orphanPrsClosed.push(orphan.pr.prNumber);
           actionsTaken++;
         }
@@ -310,9 +373,18 @@ export const handleScheduled = async (
   }
   candidates.sort((a, b) => a.priority - b.priority || a.snap.issueNumber - b.snap.issueNumber);
 
+  let deadRecoveries = 0;
   for (const item of candidates) {
     if (actionsTaken >= CRON_LIMITS.maxActionsPerTick || !hasBudget(2)) break;
     let plan = item.plan;
+    const isStaleRecovery = plan.effects.some(
+      (e) =>
+        e.kind === "dispatch-worker" &&
+        (e.reason === "stale-recovery" || e.reason === "stale-lease-slow"),
+    );
+    if (isStaleRecovery && deadRecoveries >= CRON_LIMITS.maxDeadRecoveriesPerTick) {
+      continue;
+    }
     const isMutating = plan.effects.some(
       (e) =>
         e.kind === "dispatch-worker" ||
@@ -349,6 +421,15 @@ export const handleScheduled = async (
       actionsTaken++;
       if (!exec.interceptedByMq && plan.effects.some((e) => e.kind === "dispatch-worker")) {
         workersDispatched.push(item.snap.issueNumber);
+        if (
+          plan.effects.some(
+            (e) =>
+              e.kind === "dispatch-worker" &&
+              (e.reason === "stale-recovery" || e.reason === "stale-lease-slow"),
+          )
+        ) {
+          deadRecoveries++;
+        }
       } else if (plan.effects.some((e) => e.kind === "dispatch-review")) {
         const prNum = plan.effects.find((e) => e.kind === "dispatch-review")?.prNumber;
         if (prNum) reviewsDispatched.push(prNum);

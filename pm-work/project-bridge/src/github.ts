@@ -840,7 +840,7 @@ export const fetchLiveIssueSnapshot = async (
           body
           author { __typename login }
           issueType { name }
-          labels(first: 20) { pageInfo { hasNextPage } nodes { name } }
+          labels(first: 100) { pageInfo { hasNextPage } nodes { name } }
           blockedBy(first: 50) { pageInfo { hasNextPage } nodes { number state } }
           projectItems(first: 5) {
             nodes {
@@ -1147,7 +1147,7 @@ export const fetchBoardSnapshot = async (
               body
               author { __typename login }
               issueType { name }
-              labels(first: 20) { pageInfo { hasNextPage } nodes { name } }
+              labels(first: 100) { pageInfo { hasNextPage } nodes { name } }
               blockedBy(first: 30) { pageInfo { hasNextPage } nodes { number state } }
               projectItems(first: 5) {
                 nodes {
@@ -1931,7 +1931,7 @@ export const executeEffects = async (
             budget,
           );
         } catch (err) {
-          if (isMissingIssueError(err)) break;
+          if (isMissingIssueError(err)) continue;
           throw err;
         }
         if (
@@ -1939,7 +1939,7 @@ export const executeEffects = async (
           liveLinked.pull_request ||
           liveLinked.state?.toLowerCase() !== "closed"
         ) {
-          break;
+          continue;
         }
         if (!effect.suppressComment) {
           const marker = `${BRIDGE_CONFIG.orphanPrClosedPrefix}issue=#${effect.issueNumber} -->`;

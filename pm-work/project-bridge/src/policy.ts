@@ -465,12 +465,22 @@ export interface PrTimeline {
   lastReviewEnsureAt: number | null;
   dependabotCiDispatches: Array<{ reason: string; createdAtMs: number }>;
   lastRecheckAt: number | null;
+  seenDeliveryIds: Set<string>;
 }
+
+const DELIVERY_SUFFIX_RE = /:d-([A-Za-z0-9._-]{1,40})$/;
+
+const sanitizeDeliveryId = (raw?: string | null): string | null => {
+  if (!raw) return null;
+  const clean = raw.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 40);
+  return clean.length > 0 ? clean : null;
+};
 
 export const parsePrTimeline = (comments: readonly LiveComment[], headSha: string): PrTimeline => {
   const targetSha = headSha.toLowerCase();
   const autoMergeDispatches: PrTimeline["autoMergeDispatches"] = [];
   const dependabotCiDispatches: PrTimeline["dependabotCiDispatches"] = [];
+  const seenDeliveryIds = new Set<string>();
   let dequeuedRecheckCount = 0;
   let hasCodeQlRecheck = false;
   let lastAutoMergeAt: number | null = null;
@@ -481,7 +491,10 @@ export const parsePrTimeline = (comments: readonly LiveComment[], headSha: strin
   for (const c of comments) {
     if (c.authorLogin !== BOT_LOGINS.bridge) continue;
     const d = parseDispatchMarker(c.body);
-    if (!d || d.head_sha?.toLowerCase() !== targetSha) continue;
+    if (!d) continue;
+    const delMatch = d.idempotency_key ? DELIVERY_SUFFIX_RE.exec(d.idempotency_key) : null;
+    if (delMatch?.[1]) seenDeliveryIds.add(delMatch[1]);
+    if (d.head_sha?.toLowerCase() !== targetSha) continue;
     if (d.target === "review-recheck") {
       if (lastRecheckAt === null || c.createdAtMs > lastRecheckAt) lastRecheckAt = c.createdAtMs;
       if (d.mode === "auto-merge") {
@@ -520,6 +533,7 @@ export const parsePrTimeline = (comments: readonly LiveComment[], headSha: strin
     lastReviewEnsureAt,
     dependabotCiDispatches,
     lastRecheckAt,
+    seenDeliveryIds,
   };
 };
 
@@ -630,6 +644,8 @@ export interface ReconcileOptions {
   nowMs: number;
   senderTrusted?: boolean;
   dequeueReason?: string | null;
+  /** Optional GitHub X-GitHub-Delivery ID for stateless webhook redelivery dedup (ZERO DO). */
+  deliveryId?: string | null;
   /**
    * Internal cron pre-scan flag: allow evaluating a truncated batch snapshot purely to decide
    * whether to fetch the full comment ledger via fetchLiveIssueSnapshot before acting.
@@ -690,20 +706,25 @@ export const reconcileIssue = (
         ...(killSwitch ? { suppressComment: true } : {}),
       });
     }
-    // Emit pm replenish BEFORE set-project-status("Done") so if replenish dispatch fails transiently,
-    // Project Status remains != "Done" and the next cron tick replays both idempotently; if replenish
-    // succeeds and status update fails, timeline.hasReplenishDispatch prevents duplicate dispatch.
-    // While killSwitch is ON, defer Done for completed trusted Tasks that still need pm replenish so
-    // ProjectV2.items(query: "is:closed -status:Done") picks them up on the first tick after resume!
+    const isReplenishableTask =
+      snap.stateReason === "completed" && snap.isTask && snap.authorTrusted;
+    // Fail closed if comments are truncated on a non-Done completed trusted Task: we cannot prove
+    // whether pm replenish was already dispatched, so never mark Done prematurely.
+    if (isReplenishableTask && snap.commentsTruncated && snap.projectStatus !== "Done") {
+      return {
+        desiredStatus: snap.projectStatus,
+        effects,
+        reason: "closed-comments-truncated-fail-closed",
+      };
+    }
+    // Emit pm replenish BEFORE set-project-status("Done") regardless of trigger whenever a completed
+    // trusted Task has not yet been replenished (and is not yet Done, or on issue.closed). While
+    // killSwitch is ON, defer BOTH replenish and Done so ProjectV2.items picks it up on resume!
     const needsReplenish =
-      snap.stateReason === "completed" &&
-      snap.isTask &&
-      snap.authorTrusted &&
-      !snap.commentsTruncated &&
-      !timeline.hasReplenishDispatch;
-    const allowReplenish =
-      trigger === "issue.closed" || (trigger === "cron" && snap.projectStatus !== "Done");
-    if (allowReplenish && needsReplenish && !killSwitch) {
+      isReplenishableTask && !snap.commentsTruncated && !timeline.hasReplenishDispatch;
+    const shouldReplenishNow =
+      needsReplenish && (trigger === "issue.closed" || snap.projectStatus !== "Done");
+    if (shouldReplenishNow && !killSwitch) {
       effects.push({
         kind: "dispatch-pm",
         mode: "replenish",
@@ -782,6 +803,14 @@ export const reconcileIssue = (
     }
 
     const prTimeline = parsePrTimeline(pr.comments, pr.headSha);
+    const cleanDeliveryId = sanitizeDeliveryId(options.deliveryId);
+    if (cleanDeliveryId && prTimeline.seenDeliveryIds.has(cleanDeliveryId)) {
+      return {
+        desiredStatus: snap.projectStatus,
+        effects: [],
+        reason: "duplicate-delivery",
+      };
+    }
     const reviewsForGate = pr.reviews.map((r, i) => ({
       id: r.id ?? i + 1,
       state: r.state,
@@ -1001,15 +1030,17 @@ export const reconcileIssue = (
         };
       }
       // Clean MQ dequeue re-check is capped strictly at maxMqRecheckPerSha=1 per SHA and must NOT
-      // be swallowed by an earlier review.approved auto-merge cooldown.
+      // be swallowed by an earlier review.approved auto-merge cooldown. Embed deliveryId (if present)
+      // in idempotencyKey so exact webhook redelivery returns duplicate-delivery (0 effects).
       if (eligibleCleanDequeueRecheck) {
+        const deliverySuffix = cleanDeliveryId ? `:d-${cleanDeliveryId}` : "";
         effects.push({
           kind: "dispatch-review",
           prNumber: pr.prNumber,
           headSha: pr.headSha,
           mode: "auto-merge",
           reason: "dequeued-recheck",
-          idempotencyKey: `review:recheck:deq:${pr.prNumber}:${pr.headSha}:${prTimeline.dequeuedRecheckCount + 1}`,
+          idempotencyKey: `review:recheck:deq:${pr.prNumber}:${pr.headSha}:${prTimeline.dequeuedRecheckCount + 1}${deliverySuffix}`,
         });
         return { desiredStatus: "In review", effects, reason: "dispatch-auto-merge-dequeued" };
       }
