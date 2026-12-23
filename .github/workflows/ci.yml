@@ -440,12 +440,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: smoke-dpr1-1of3
-            args: "--scenarios smoke --displays 4k-dpr1 --shard 1/3"
-          - name: smoke-dpr1-2of3
-            args: "--scenarios smoke --displays 4k-dpr1 --shard 2/3"
-          - name: smoke-dpr1-3of3
-            args: "--scenarios smoke --displays 4k-dpr1 --shard 3/3"
+          - name: smoke-dpr1-1of2
+            args: "--scenarios smoke --displays 4k-dpr1 --shard 1/2"
+          - name: smoke-dpr1-2of2
+            args: "--scenarios smoke --displays 4k-dpr1 --shard 2/2"
           - name: smoke-dpr2-1of2
             args: "--scenarios smoke --displays 4k-dpr2 --shard 1/2"
           - name: smoke-dpr2-2of2

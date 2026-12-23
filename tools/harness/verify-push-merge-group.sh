@@ -73,17 +73,29 @@ for run_id in "${candidate_ids[@]}"; do
     'type == "object" and (.jobs | type) == "array" and ((.total_count == null) or ((.total_count | type) == "number" and .total_count <= (.jobs | length)))') || continue
 
   if jq -e --arg eng "$eng" '
-    def passed($n): any(.jobs[]; .name == $n and .status == "completed" and .conclusion == "success");
-    passed("Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)")
-    and passed("Merge Gate (app-ci)")
-    and passed("Merge Gate (engine-build)")
-    and passed("Tier-1 Perf Gate (L-105)")
-    and ([.jobs[] | select(.name | startswith("Tier-1 E2E ("))] as $e2e
-         | ($e2e | length) >= 1
-         and all($e2e[]; .status == "completed" and .conclusion == "success"))
+    def passed($jobs; $n): any($jobs[]; .name == $n and .status == "completed" and .conclusion == "success");
+    .jobs as $jobs
+    | [
+      "Tier-1 E2E (smoke-dpr1-1of2)",
+      "Tier-1 E2E (smoke-dpr1-2of2)",
+      "Tier-1 E2E (smoke-dpr2-1of2)",
+      "Tier-1 E2E (smoke-dpr2-2of2)",
+      "Tier-1 E2E (regression-dpr1-1of3)",
+      "Tier-1 E2E (regression-dpr1-2of3)",
+      "Tier-1 E2E (regression-dpr1-3of3)",
+      "Tier-1 E2E (regression-dpr2-1of3)",
+      "Tier-1 E2E (regression-dpr2-2of3)",
+      "Tier-1 E2E (regression-dpr2-3of3)"
+    ] as $req_e2e
+    | passed($jobs; "Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)")
+    and passed($jobs; "Merge Gate (app-ci)")
+    and passed($jobs; "Merge Gate (engine-build)")
+    and passed($jobs; "Tier-1 Perf Gate (L-105)")
+    and all($req_e2e[]; passed($jobs; .))
+    and all($jobs[] | select(.name | startswith("Tier-1 E2E (")); .status == "completed" and .conclusion == "success")
     and ($eng != "true"
-         or passed("Build Engine & Bundle (Zero-emsdk Cached)")
-         or passed("Verify Dependabot Engine Bundle (Trusted Main)"))
+         or passed($jobs; "Build Engine & Bundle (Zero-emsdk Cached)")
+         or passed($jobs; "Verify Dependabot Engine Bundle (Trusted Main)"))
   ' >/dev/null <<<"$jobs_json"; then
     echo "verify-push-merge-group: verified passed merge_group run $run_id for $sha (engine_changed=$eng)" >&2
     emit true

@@ -351,7 +351,7 @@ describe('Harness V3 GitHub Actions topology & supply-chain invariants (parsed Y
     assert.deepEqual(Object.keys(dispatchDoc.permissions ?? {}), [], 'dispatch.yml top-level permissions must be {}');
   });
 
-  it('ci.yml emits exact ruleset #28476868 required check names and hardened deploy-prod', () => {
+  it('ci.yml emits exact ruleset #28476868 required check names and hardened deploy-prod', async () => {
     const ci = parseYaml(fs.readFileSync(path.join(WF_DIR, 'ci.yml'), 'utf8'));
     const jobNames = Object.values(ci.jobs).map((j) => j.name);
     assert.ok(jobNames.includes('Merge Gate (app-ci)'), 'ci.yml must emit exact job name "Merge Gate (app-ci)"');
@@ -364,12 +364,58 @@ describe('Harness V3 GitHub Actions topology & supply-chain invariants (parsed Y
     assert.match(deployIf, /needs\.tier0\.result == 'success'/);
     assert.match(deployIf, /needs\.plan\.outputs\.skip_tier1 == 'true'/);
     assert.match(deployIf, /needs\.e2e\.result == 'success' && needs\.perf-gate\.result == 'success'/);
+    const { TIER1_E2E_CHECKS } = await import('../../tools/harness/auto-merge-gate.mjs');
     const e2eShards = ci.jobs.e2e?.strategy?.matrix?.include ?? [];
-    assert.equal(e2eShards.length, 11, 'ci.yml e2e matrix must run 11 balanced parallel shards');
-    assert.equal(new Set(e2eShards.map((s) => s.name)).size, 11, 'ci.yml e2e matrix shard names must be unique');
+    assert.equal(e2eShards.length, 10, 'ci.yml e2e matrix must run 10 balanced parallel shards');
+    assert.deepEqual(
+      e2eShards.map((s) => `Tier-1 E2E (${s.name})`),
+      [...TIER1_E2E_CHECKS],
+      'ci.yml e2e matrix shard names must match TIER1_E2E_CHECKS verbatim',
+    );
+    const shardGroups = new Map();
     for (const s of e2eShards) {
-      assert.match(String(s.args ?? ''), /--shard [1-9]\/[2-9]/, `e2e shard ${s.name} must pass --shard i/n`);
+      const m = /^--scenarios (\S+) --displays (\S+) --shard ([1-9])\/([2-9])$/.exec(String(s.args ?? ''));
+      assert.ok(m, `e2e shard ${s.name} must pass exact --scenarios/--displays/--shard i/n args`);
+      const [, set, display, idxStr, totalStr] = m;
+      const key = `${set}:${display}`;
+      const list = shardGroups.get(key) ?? [];
+      list.push({ name: s.name, i: Number(idxStr), n: Number(totalStr) });
+      shardGroups.set(key, list);
     }
+    for (const [key, shards] of shardGroups) {
+      const n = shards[0].n;
+      assert.equal(shards.length, n, `${key} shard count must equal divisor ${n}`);
+      assert.deepEqual(
+        shards.map((s) => `${s.i}/${s.n}`),
+        Array.from({ length: n }, (_, k) => `${k + 1}/${n}`),
+        `${key} must partition 1/${n}..${n}/${n} without gaps or duplicates`,
+      );
+    }
+    // OPFS .crswap co-sharding invariant: delivery/lazy-all-in-engine must share a smoke-dpr1 shard with
+    // delivery/stored-copy-current so background startLazy() completes before stored-copy-current scans OPFS.
+    const { loadLegacySet } = await import('../../tools/e2e/run.mjs');
+    const { parseShard, planScenarios, rowsFor } = await import('../../tools/e2e/lib/plan.mjs');
+    const smokeAll = await loadLegacySet('smoke');
+    const dpr1Shards = shardGroups.get('smoke:4k-dpr1') ?? [];
+    const shardOfScenario = new Map();
+    for (const s of dpr1Shards) {
+      const picked = planScenarios(smokeAll, { shard: parseShard(`${s.i}/${s.n}`) });
+      const ids = rowsFor('4k-dpr1', picked).flatMap((r) => r.items.map((it) => it.sc.id));
+      for (const id of ids) shardOfScenario.set(id, s.name);
+    }
+    assert.ok(
+      shardOfScenario.has('delivery/lazy-all-in-engine'),
+      'smoke:4k-dpr1 must include delivery/lazy-all-in-engine',
+    );
+    assert.ok(
+      shardOfScenario.has('delivery/stored-copy-current'),
+      'smoke:4k-dpr1 must include delivery/stored-copy-current',
+    );
+    assert.equal(
+      shardOfScenario.get('delivery/lazy-all-in-engine'),
+      shardOfScenario.get('delivery/stored-copy-current'),
+      'delivery/lazy-all-in-engine and delivery/stored-copy-current must land in the same smoke-dpr1 shard',
+    );
     const deployRuns = (ci.jobs['deploy-prod'].steps ?? []).map((s) => s.run ?? '');
     assert.ok(
       deployRuns.some((r) => r.includes('tools/harness/post-deploy-check.sh')),
@@ -748,7 +794,7 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
     );
   });
 
-  it('merge-gate.sh and ci-plan.sh enforce exact gate & Tier-1 mode transitions', () => {
+  it('merge-gate.sh and ci-plan.sh enforce exact gate & Tier-1 mode transitions', async () => {
     const mg = path.join(REPO, 'tools', 'harness', 'merge-gate.sh');
     assert.equal(spawnSync('bash', [mg, 'app-ci', 'true', 'success', 'success', 'success']).status, 0);
     assert.equal(spawnSync('bash', [mg, 'app-ci', 'true', 'success', 'skipped', 'success']).status, 1);
@@ -959,6 +1005,7 @@ process.stdout.write(JSON.stringify(hit.body) + '\\n');
         assert.equal(res.status, 0, res.stderr);
         return fs.readFileSync(ghOut, 'utf8').trim();
       };
+      const { TIER1_E2E_CHECKS } = await import('../../tools/harness/auto-merge-gate.mjs');
       const baseJobs = [
         {
           name: 'Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)',
@@ -966,7 +1013,7 @@ process.stdout.write(JSON.stringify(hit.body) + '\\n');
           conclusion: 'success',
         },
         { name: 'Build Engine & Bundle (Zero-emsdk Cached)', status: 'completed', conclusion: 'success' },
-        { name: 'Tier-1 E2E (smoke-dpr1-1of3)', status: 'completed', conclusion: 'success' },
+        ...TIER1_E2E_CHECKS.map((name) => ({ name, status: 'completed', conclusion: 'success' })),
         { name: 'Tier-1 Perf Gate (L-105)', status: 'completed', conclusion: 'success' },
         { name: 'Merge Gate (app-ci)', status: 'completed', conclusion: 'success' },
         { name: 'Merge Gate (engine-build)', status: 'completed', conclusion: 'success' },
@@ -986,6 +1033,21 @@ process.stdout.write(JSON.stringify(hit.body) + '\\n');
           [jobsEp]: { body: { total_count: baseJobs.length, jobs: baseJobs } },
         }),
         'verified=true',
+      );
+      // Missing any 1 of the 10 required Tier-1 E2E shards -> verified=false (fail-closed)
+      const missingOneShardJobs = baseJobs.filter((j) => j.name !== TIER1_E2E_CHECKS.at(-1));
+      assert.equal(
+        runVpmg({
+          [runsEp]: {
+            body: {
+              workflow_runs: [
+                { id: 9001, event: 'merge_group', head_sha: sha, status: 'completed', conclusion: 'success' },
+              ],
+            },
+          },
+          [jobsEp]: { body: { total_count: missingOneShardJobs.length, jobs: missingOneShardJobs } },
+        }),
+        'verified=false',
       );
       // Direct push (no merge_group run for SHA) -> verified=false
       assert.equal(runVpmg({ [runsEp]: { body: { workflow_runs: [] } } }), 'verified=false');

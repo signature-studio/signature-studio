@@ -46,9 +46,8 @@ export function isLlmReviewCheck(name = '', run = null) {
 
 export const CHECK_PERF_GATE = 'Tier-1 Perf Gate (L-105)';
 export const TIER1_E2E_CHECKS = Object.freeze([
-  'Tier-1 E2E (smoke-dpr1-1of3)',
-  'Tier-1 E2E (smoke-dpr1-2of3)',
-  'Tier-1 E2E (smoke-dpr1-3of3)',
+  'Tier-1 E2E (smoke-dpr1-1of2)',
+  'Tier-1 E2E (smoke-dpr1-2of2)',
   'Tier-1 E2E (smoke-dpr2-1of2)',
   'Tier-1 E2E (smoke-dpr2-2of2)',
   'Tier-1 E2E (regression-dpr1-1of3)',
