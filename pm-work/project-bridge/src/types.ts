@@ -70,6 +70,7 @@ export interface LivePrSnapshot {
   checkRuns: readonly CheckRunSummary[];
   checkRunsTruncated?: boolean;
   comments: readonly LiveComment[];
+  commentsTruncated?: boolean;
   hasCodeQlAnnotations?: boolean;
 }
 
@@ -87,6 +88,7 @@ export interface LiveIssueSnapshot {
   projectStatus: ProjectStatus | null;
   comments: readonly LiveComment[];
   commentsTruncated?: boolean;
+  isClientErrorTriage?: boolean;
   openPr: LivePrSnapshot | null;
 }
 

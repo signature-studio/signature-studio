@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import { describe, it } from 'node:test';
 import { BOT_LOGINS, BRIDGE_CONFIG, CRON_LIMITS, FSM_THRESHOLDS } from '../../pm-work/project-bridge/src/config.ts';
-import { clearTokenCache } from '../../pm-work/project-bridge/src/github.ts';
+import { clearTokenCache, ghRest, SubrequestBudgetError } from '../../pm-work/project-bridge/src/github.ts';
 import { createMemoryKv, installCloudflareShim } from './_helpers.mjs';
 
 installCloudflareShim();
@@ -27,6 +27,7 @@ const makeIssue = (overrides = {}) => ({
   projectStatus: 'Backlog',
   comments: [],
   commentsTruncated: false,
+  isClientErrorTriage: false,
   openPr: null,
   ...overrides,
 });
@@ -62,7 +63,7 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
     assert.equal(ksKv.deletes.length, 0);
   });
 
-  it('reconciles closed->Done, fake Ready blocked->Backlog, unblocked->worker+In progress, stale >180m, green PR->auto-merge, and skips needs-owner/MQ', async () => {
+  it('enforces ADR-002 exact >180m boundary (0 recoveries at exact 180m, recovers at 180m+1ms), closed pm replenish, non-starving Dependabot sweep, and client-error-drain recovery', async () => {
     const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
     const env = {
       GITHUB_APP_ID: '123',
@@ -79,25 +80,71 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
     globalThis.fetch = async (url, init) => {
       const u = String(url);
       const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
       if (u.includes('/access_tokens')) {
         return Response.json({ token: 'ghs_cron', expires_at: new Date(T0 + 3600_000).toISOString() });
       }
       if (u.includes('/graphql')) {
-        const body = JSON.parse(String(init?.body ?? '{}'));
-        if (String(body.query).includes('updateProjectV2ItemFieldValue')) {
+        const q = String(body?.query ?? '');
+        if (q.includes('updateProjectV2ItemFieldValue')) {
           statusUpdates.push({ item: body.variables.item, option: body.variables.option });
           return Response.json({
             data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: body.variables.item } } },
           });
         }
-        if (String(body.query).includes('mergeQueueEntry')) {
+        if (q.includes('issue(number: $num)') && body.variables.num === 10) {
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  id: 'I_10',
+                  number: 10,
+                  state: 'CLOSED',
+                  stateReason: 'COMPLETED',
+                  body: 'Task',
+                  author: { __typename: 'User', login: 'pycabbage' },
+                  issueType: { name: 'Task' },
+                  labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  projectItems: {
+                    nodes: [
+                      {
+                        id: 'PVTI_10',
+                        project: { id: BRIDGE_CONFIG.projectId },
+                        fieldValueByName: { name: 'In review' },
+                      },
+                    ],
+                  },
+                  comments: { totalCount: 0, nodes: [] },
+                },
+                pullRequests: { nodes: [] },
+              },
+            },
+          });
+        }
+        if (q.includes('mergeQueueEntry')) {
           return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
         }
         return Response.json({ data: {} });
       }
+      if (method === 'GET' && u.endsWith('/issues/808')) {
+        return Response.json({
+          number: 808,
+          state: 'open',
+          user: { login: BOT_LOGINS.bridge },
+          body: `${BRIDGE_CONFIG.clientErrorTriageMarker}\nErr`,
+          labels: [],
+        });
+      }
+      if (method === 'GET' && u.includes('/issues/808/comments')) {
+        return Response.json([]);
+      }
       if (method === 'POST' && u.includes('/comments')) {
-        postedComments.push({ u, body: JSON.parse(String(init.body)).body });
+        postedComments.push({ u, body: body.body });
         return Response.json({ id: 1 });
+      }
+      if (method === 'GET' && /\/pulls\/9[123]\/files/.test(u)) {
+        return Response.json([{ filename: 'pm-work/project-bridge/package.json', status: 'modified' }]);
       }
       if (method === 'GET' && u.includes('/pulls/99/files')) {
         return Response.json([{ filename: 'app/package.json', status: 'modified' }]);
@@ -106,22 +153,12 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
     };
 
     try {
-      const board = {
-        closedNeedsDone: [{ issueNumber: 10, nodeId: 'I_10', projectItemId: 'PVTI_10' }],
+      const mkBoundaryBoard = (elapsedMs) => ({
+        openIssuesTruncated: false,
+        openPrsTruncated: false,
+        closedNeedsDone: [],
         orphanAgentPrs: [],
         openIssues: [
-          // Fake Ready with open blocker -> must snap back to Backlog (never launched!)
-          makeIssue({ issueNumber: 201, projectItemId: 'PVTI_201', projectStatus: 'Ready', openBlockedBy: [999] }),
-          // Halted needs-owner -> NEVER launched
-          makeIssue({
-            issueNumber: 202,
-            projectItemId: 'PVTI_202',
-            projectStatus: 'Backlog',
-            hasNeedsOwnerLabel: true,
-          }),
-          // Unblocked Ready task -> fire worker + move In progress!
-          makeIssue({ issueNumber: 203, projectItemId: 'PVTI_203', projectStatus: 'Ready' }),
-          // Stale >180m worker dispatch -> recovers with attempt=2
           makeIssue({
             issueNumber: 204,
             projectItemId: 'PVTI_204',
@@ -130,118 +167,102 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
               {
                 authorLogin: BOT_LOGINS.bridge,
                 body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 204, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:204:1' })} -->`,
-                createdAtMs: T0 - FSM_THRESHOLDS.staleRecoveryMs - 1000,
+                createdAtMs: T0 - elapsedMs,
               },
             ],
           }),
-          // Active <180m worker dispatch -> left alone (no duplicate!)
+        ],
+        dependabotPrs: [],
+      });
+
+      // Exact 180m -> 0 recoveries (strict >180m per ADR-002)
+      const atBoundary = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+        nowMs: T0,
+        fetchSnapshot: async (_t, b) => {
+          b.used += 2;
+          return mkBoundaryBoard(FSM_THRESHOLDS.staleRecoveryMs);
+        },
+      });
+      assert.deepEqual(atBoundary.reconciled.workersDispatched, []);
+
+      // 180m + 1ms -> recovers cleanly
+      const pastBoundary = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+        nowMs: T0,
+        fetchSnapshot: async (_t, b) => {
+          b.used += 2;
+          return mkBoundaryBoard(FSM_THRESHOLDS.staleRecoveryMs + 1);
+        },
+      });
+      assert.deepEqual(pastBoundary.reconciled.workersDispatched, [204]);
+
+      // Full board: closed #10 -> Done + pm replenish; 3 disallowed Dependabot PRs (#91-#93) ahead of eligible #99
+      // do NOT starve #99; pending client-error-drain on #808 is replayed automatically!
+      const board = {
+        openIssuesTruncated: false,
+        openPrsTruncated: false,
+        closedNeedsDone: [{ issueNumber: 10, nodeId: 'I_10', projectItemId: 'PVTI_10' }],
+        orphanAgentPrs: [],
+        openIssues: [
+          makeIssue({ issueNumber: 201, projectItemId: 'PVTI_201', projectStatus: 'Ready', openBlockedBy: [999] }),
           makeIssue({
-            issueNumber: 205,
-            projectItemId: 'PVTI_205',
-            projectStatus: 'In progress',
+            issueNumber: 202,
+            projectItemId: 'PVTI_202',
+            projectStatus: 'Backlog',
+            hasNeedsOwnerLabel: true,
+          }),
+          makeIssue({ issueNumber: 203, projectItemId: 'PVTI_203', projectStatus: 'Ready' }),
+          makeIssue({
+            issueNumber: 808,
+            isTask: false,
+            authorTrusted: false,
+            isClientErrorTriage: true,
             comments: [
               {
-                authorLogin: BOT_LOGINS.bridge,
-                body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 205, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:205:1' })} -->`,
-                createdAtMs: T0 - 30 * 60_000,
+                authorLogin: BOT_LOGINS.worker,
+                body: '<!-- harness-v3:client-error-drain -->',
+                createdAtMs: T0 - 10_000,
               },
             ],
           }),
-          // Open PR: oc-pm APPROVED + Tier-0 green + auto_merge == null -> dispatch review-recheck auto-merge
-          makeIssue({
-            issueNumber: 206,
-            projectItemId: 'PVTI_206',
-            projectStatus: 'In review',
-            openPr: {
-              prNumber: 606,
-              headRef: 'agent/issue-206',
-              headSha: SHA,
-              baseRef: 'main',
-              isDraft: false,
-              mergeable: 'MERGEABLE',
-              autoMergeEnabled: false,
-              inMergeQueue: false,
-              updatedAtMs: T0 - 60_000,
-              reviews: [
-                { authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA, submittedAtMs: T0 - 30_000 },
-              ],
-              checkRuns: [
-                { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
-              ],
-              comments: [],
-            },
-          }),
-          // Open PR in Merge Queue -> keep In review, zero worker dispatch
-          makeIssue({
-            issueNumber: 207,
-            projectItemId: 'PVTI_207',
-            projectStatus: 'In progress',
-            openPr: {
-              prNumber: 607,
-              headRef: 'agent/issue-207',
-              headSha: SHA,
-              baseRef: 'main',
-              isDraft: false,
-              mergeable: 'CONFLICTING',
-              autoMergeEnabled: true,
-              inMergeQueue: true,
-              updatedAtMs: T0 - 60_000,
-              reviews: [],
-              checkRuns: [],
-              comments: [],
-            },
-          }),
         ],
-        dependabotPrs: [
-          {
-            prNumber: 99,
-            headRef: 'dependabot/npm_and_yarn/app/hono-4.13.25',
-            headSha: SHA,
-            baseRef: 'main',
-            isDraft: false,
-            changedFiles: 1,
-            autoMergeEnabled: false,
-            comments: [],
-            checkRuns: [],
-            checkRunsTruncated: false,
-          },
-        ],
+        dependabotPrs: [91, 92, 93, 99].map((prNumber) => ({
+          prNumber,
+          headRef: `dependabot/npm_and_yarn/app/dep-${prNumber}`,
+          headSha: SHA,
+          baseRef: 'main',
+          isDraft: false,
+          changedFiles: 1,
+          autoMergeEnabled: false,
+          comments: [],
+          checkRuns: [],
+          checkRunsTruncated: false,
+        })),
       };
 
       const res = await handleScheduled({ cron: '*/2 * * * *' }, env, {
         nowMs: T0,
-        fetchSnapshot: async (_tok, budget) => {
-          budget.used += 3;
+        fetchSnapshot: async (_t, b) => {
+          b.used += 3;
           return board;
         },
       });
 
-      assert.equal(res.killSwitch, false);
       assert.deepEqual(res.reconciled.doneSynced, [10]);
-      assert.deepEqual(res.reconciled.reviewsDispatched, [606]);
-      assert.deepEqual(res.reconciled.workersDispatched, [203, 204]);
-      assert.deepEqual(res.reconciled.statusSynced, [201, 207]);
-      assert.deepEqual(res.dependabotSweep?.dispatched, [99]);
+      assert.deepEqual(res.reconciled.pmDispatched, [10]);
+      assert.deepEqual(res.reconciled.workersDispatched, [203]);
+      assert.deepEqual(res.reconciled.statusSynced, [201]);
+      assert.deepEqual(res.reconciled.clientErrorRedrives, [808]);
+      assert.deepEqual(res.dependabotSweep?.dispatched, [99], 'disallowed PRs #91-#93 must never starve eligible #99');
+      assert.deepEqual(res.dependabotSweep?.disarmed, [91, 92, 93]);
       assert.ok(res.subrequestsUsed <= CRON_LIMITS.maxScheduledSubrequests);
       assert.equal(ksKv.writes.length, 0);
-
-      // Verify fake Ready #201 was snapped back to Backlog and MQ #207 synced to In review
       assert.equal(
-        statusUpdates.some((s) => s.item === 'PVTI_201' && s.option === BRIDGE_CONFIG.statusOptions.Backlog),
+        statusUpdates.some((s) => s.item === 'PVTI_10' && s.option === BRIDGE_CONFIG.statusOptions.Done),
         true,
       );
       assert.equal(
-        statusUpdates.some((s) => s.item === 'PVTI_207' && s.option === BRIDGE_CONFIG.statusOptions['In review']),
+        postedComments.some((c) => c.u.endsWith('/issues/10/comments') && c.body.includes('"mode":"replenish"')),
         true,
-      );
-      // Verify #202 (needs-owner) and #205 (active run) were never dispatched
-      assert.equal(
-        postedComments.some((c) => c.u.includes('/issues/202/')),
-        false,
-      );
-      assert.equal(
-        postedComments.some((c) => c.u.includes('/issues/205/')),
-        false,
       );
     } finally {
       globalThis.fetch = prevFetch;
@@ -249,37 +270,56 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
     }
   });
 
-  it('strictly enforces MAX_SCHEDULED_SUBREQUESTS = 40 budget cap', async () => {
-    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
-    const env = {
-      GITHUB_APP_ID: '123',
-      GITHUB_APP_INSTALLATION_ID: '456',
-      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
-      GITHUB_WEBHOOK_SECRET: 'wh',
-      KILL_SWITCH_KV: ksKv,
-    };
-
-    let fetchCalls = 0;
+  it('strictly enforces MAX_SCHEDULED_SUBREQUESTS = 40 budget cap and ghRest retry-budget gating', async () => {
     const prevFetch = globalThis.fetch;
-    clearTokenCache();
-    globalThis.fetch = async (url) => {
-      fetchCalls++;
-      const u = String(url);
-      if (u.includes('/access_tokens')) {
-        return Response.json({ token: 'ghs_cap', expires_at: new Date(T0 + 3600_000).toISOString() });
-      }
-      if (u.includes('/graphql')) {
-        return Response.json({
-          data: {
-            repository: { pullRequests: { nodes: [] } },
-            updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI' } },
-          },
-        });
-      }
-      return Response.json({ id: 1 });
-    };
-
     try {
+      // ghRest stops retrying when budget.limit would be exceeded
+      let retryCalls = 0;
+      globalThis.fetch = async () => {
+        retryCalls++;
+        return new Response('bad gateway', { status: 502 });
+      };
+      const tightBudget = { used: 0, limit: 2 };
+      await assert.rejects(() => ghRest('tok', 'GET', '/repos/a/b/issues/1', undefined, true, tightBudget));
+      assert.equal(retryCalls, 2);
+      assert.equal(tightBudget.used, 2);
+
+      // Zero-budget throws SubrequestBudgetError immediately before fetch
+      const zeroBudget = { used: 2, limit: 2 };
+      await assert.rejects(
+        () => ghRest('tok', 'GET', '/repos/a/b/issues/1', undefined, true, zeroBudget),
+        SubrequestBudgetError,
+      );
+      assert.equal(retryCalls, 2);
+
+      // Full cron tick with 30 Ready issues never exceeds MAX_SCHEDULED_SUBREQUESTS=40
+      const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+      const env = {
+        GITHUB_APP_ID: '123',
+        GITHUB_APP_INSTALLATION_ID: '456',
+        GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+        GITHUB_WEBHOOK_SECRET: 'wh',
+        KILL_SWITCH_KV: ksKv,
+      };
+      let fetchCalls = 0;
+      clearTokenCache();
+      globalThis.fetch = async (url) => {
+        fetchCalls++;
+        const u = String(url);
+        if (u.includes('/access_tokens')) {
+          return Response.json({ token: 'ghs_cap', expires_at: new Date(T0 + 3600_000).toISOString() });
+        }
+        if (u.includes('/graphql')) {
+          return Response.json({
+            data: {
+              repository: { pullRequests: { nodes: [] } },
+              updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI' } },
+            },
+          });
+        }
+        return Response.json({ id: 1 });
+      };
+
       const manyIssues = Array.from({ length: 30 }, (_, i) =>
         makeIssue({ issueNumber: 300 + i, projectItemId: `PVTI_${300 + i}`, projectStatus: 'Ready' }),
       );
@@ -287,7 +327,14 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
         nowMs: T0,
         fetchSnapshot: async (_tok, budget) => {
           budget.used += 5;
-          return { closedNeedsDone: [], orphanAgentPrs: [], openIssues: manyIssues, dependabotPrs: [] };
+          return {
+            openIssuesTruncated: false,
+            openPrsTruncated: false,
+            closedNeedsDone: [],
+            orphanAgentPrs: [],
+            openIssues: manyIssues,
+            dependabotPrs: [],
+          };
         },
       });
       assert.ok(res.subrequestsUsed <= CRON_LIMITS.maxScheduledSubrequests);

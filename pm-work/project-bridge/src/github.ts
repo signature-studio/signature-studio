@@ -609,6 +609,7 @@ interface GqlPrNode {
     } | null>;
   } | null;
   comments?: {
+    totalCount?: number;
     nodes?: Array<{
       author?: { __typename?: string | null; login?: string | null } | null;
       body?: string | null;
@@ -717,6 +718,10 @@ const mapGqlPrNode = (node: GqlPrNode): LivePrSnapshot | null => {
       app: cr.checkSuite?.app?.slug ? { slug: cr.checkSuite.app.slug } : null,
     });
   }
+  const mappedComments = mapGqlComments(node.comments?.nodes);
+  const commentsTruncated =
+    typeof node.comments?.totalCount === "number" &&
+    node.comments.totalCount > mappedComments.length;
   return {
     prNumber: node.number,
     headRef: node.headRefName,
@@ -731,7 +736,8 @@ const mapGqlPrNode = (node: GqlPrNode): LivePrSnapshot | null => {
     reviewsTruncated: node.reviews?.pageInfo?.hasPreviousPage === true,
     checkRuns,
     checkRunsTruncated: rollup?.pageInfo?.hasNextPage === true,
-    comments: mapGqlComments(node.comments?.nodes),
+    comments: mappedComments,
+    commentsTruncated,
   };
 };
 
@@ -833,7 +839,8 @@ export const fetchLiveIssueSnapshot = async (
               pageInfo { hasPreviousPage }
               nodes { author { __typename login } state commit { oid } submittedAt }
             }
-            comments(last: 20) {
+            comments(last: 30) {
+              totalCount
               nodes { author { __typename login } body createdAt }
             }
             commits(last: 1) {
@@ -901,12 +908,10 @@ export const fetchLiveIssueSnapshot = async (
   }
 
   let comments = mapGqlComments(issue.comments?.nodes);
-  if (
-    typeof issue.comments?.totalCount === "number" &&
-    issue.comments.totalCount > comments.length &&
-    issue.state?.toUpperCase() === "OPEN"
-  ) {
-    const allRest = await fetchAllIssueComments(token, issueNumber);
+  let commentsTruncated =
+    typeof issue.comments?.totalCount === "number" && issue.comments.totalCount > comments.length;
+  if (commentsTruncated) {
+    const allRest = await fetchAllIssueComments(token, issueNumber, MAX_REST_PAGES, budget);
     comments = allRest.items
       .filter((c) => typeof c.body === "string")
       .map((c) => ({
@@ -915,6 +920,7 @@ export const fetchLiveIssueSnapshot = async (
         body: c.body!,
         createdAtMs: parseIsoMs(c.created_at),
       }));
+    commentsTruncated = allRest.truncated;
   }
   if (
     options?.incomingComment &&
@@ -933,7 +939,7 @@ export const fetchLiveIssueSnapshot = async (
   let openPr = prNode ? mapGqlPrNode(prNode) : null;
   if (openPr) {
     if (options?.inspectRestChecks || openPr.checkRunsTruncated) {
-      const restRuns = await fetchCommitCheckRuns(token, openPr.headSha);
+      const restRuns = await fetchCommitCheckRuns(token, openPr.headSha, MAX_REST_PAGES, budget);
       openPr = {
         ...openPr,
         checkRuns: restRuns.runs,
@@ -942,7 +948,7 @@ export const fetchLiveIssueSnapshot = async (
       };
     }
     if (openPr.reviewsTruncated) {
-      const restRevs = await fetchPullReviews(token, openPr.prNumber);
+      const restRevs = await fetchPullReviews(token, openPr.prNumber, MAX_REST_PAGES, budget);
       openPr = {
         ...openPr,
         reviews: restRevs.reviews
@@ -955,6 +961,26 @@ export const fetchLiveIssueSnapshot = async (
             submittedAtMs: parseIsoMs(r.submitted_at),
           })),
         reviewsTruncated: restRevs.truncated,
+      };
+    }
+    if (openPr.commentsTruncated) {
+      const restPrComments = await fetchAllIssueComments(
+        token,
+        openPr.prNumber,
+        MAX_REST_PAGES,
+        budget,
+      );
+      openPr = {
+        ...openPr,
+        comments: restPrComments.items
+          .filter((c) => typeof c.body === "string")
+          .map((c) => ({
+            authorLogin: c.user?.login ?? null,
+            authorType: c.user?.type ?? null,
+            body: c.body!,
+            createdAtMs: parseIsoMs(c.created_at),
+          })),
+        commentsTruncated: restPrComments.truncated,
       };
     }
     if (
@@ -972,18 +998,24 @@ export const fetchLiveIssueSnapshot = async (
   }
 
   const { projectItemId, projectStatus } = extractProjectInfo(issue);
+  const authorLogin = normalizeGraphqlActorLogin(issue.author);
   return {
     issueNumber: issue.number,
     nodeId: typeof issue.id === "string" ? issue.id : null,
     state: issue.state?.toUpperCase() === "CLOSED" ? "CLOSED" : "OPEN",
     stateReason: issue.stateReason ? issue.stateReason.toLowerCase() : null,
     isTask: issue.issueType?.name === "Task",
-    authorTrusted: isTrustedTaskAuthor(normalizeGraphqlActorLogin(issue.author)),
+    authorTrusted: isTrustedTaskAuthor(authorLogin),
     hasNeedsOwnerLabel: extractNeedsOwner(issue),
     openBlockedBy: [...openSet].sort((a, b) => a - b),
     projectItemId,
     projectStatus,
     comments,
+    commentsTruncated,
+    isClientErrorTriage:
+      authorLogin === BOT_LOGINS.bridge &&
+      typeof issue.body === "string" &&
+      issue.body.includes(BRIDGE_CONFIG.clientErrorTriageMarker),
     openPr,
   };
 };
@@ -1003,6 +1035,8 @@ export interface BoardDependabotPr {
 
 export interface BoardSnapshot {
   openIssues: LiveIssueSnapshot[];
+  openIssuesTruncated: boolean;
+  openPrsTruncated: boolean;
   orphanAgentPrs: Array<{ issueNumber: number; pr: LivePrSnapshot }>;
   closedNeedsDone: Array<{
     issueNumber: number;
@@ -1014,7 +1048,7 @@ export interface BoardSnapshot {
 
 /**
  * Fetches live repository state for cron reconciliation in ~5 GraphQL subrequests total.
- * Strictly respects `SubrequestBudget` so cron stays under Cloudflare's 40-subrequest budget.
+ * Strictly respects `SubrequestBudget` and reports pagination truncation fail-closed.
  */
 export const fetchBoardSnapshot = async (
   token: string,
@@ -1022,8 +1056,12 @@ export const fetchBoardSnapshot = async (
 ): Promise<BoardSnapshot> => {
   const rawIssues: GqlIssueNode[] = [];
   let issueCursor: string | null = null;
+  let openIssuesTruncated = false;
   for (let p = 0; p < CRON_LIMITS.maxOpenIssuePages; p++) {
-    if (budget.used + 1 > budget.limit) break;
+    if (budget.used + 1 > budget.limit) {
+      openIssuesTruncated = true;
+      break;
+    }
     const data: {
       repository?: {
         issues?: {
@@ -1070,14 +1108,22 @@ export const fetchBoardSnapshot = async (
     for (const n of conn?.nodes ?? []) {
       if (n && typeof n.number === "number") rawIssues.push(n);
     }
-    if (!conn?.pageInfo?.hasNextPage || !conn.pageInfo.endCursor) break;
+    if (!conn?.pageInfo?.hasNextPage) break;
+    if (!conn.pageInfo.endCursor || p + 1 >= CRON_LIMITS.maxOpenIssuePages) {
+      openIssuesTruncated = true;
+      break;
+    }
     issueCursor = conn.pageInfo.endCursor;
   }
 
   const rawPrs: GqlPrNode[] = [];
   let prCursor: string | null = null;
+  let openPrsTruncated = false;
   for (let p = 0; p < CRON_LIMITS.maxOpenPrPages; p++) {
-    if (budget.used + 1 > budget.limit) break;
+    if (budget.used + 1 > budget.limit) {
+      openPrsTruncated = true;
+      break;
+    }
     const data: {
       repository?: {
         pullRequests?: {
@@ -1110,6 +1156,7 @@ export const fetchBoardSnapshot = async (
                 nodes { author { __typename login } state commit { oid } submittedAt }
               }
               comments(last: 10) {
+                totalCount
                 nodes { author { __typename login } body createdAt }
               }
               commits(last: 1) {
@@ -1145,7 +1192,11 @@ export const fetchBoardSnapshot = async (
     for (const n of conn?.nodes ?? []) {
       if (n && typeof n.number === "number") rawPrs.push(n);
     }
-    if (!conn?.pageInfo?.hasNextPage || !conn.pageInfo.endCursor) break;
+    if (!conn?.pageInfo?.hasNextPage) break;
+    if (!conn.pageInfo.endCursor || p + 1 >= CRON_LIMITS.maxOpenPrPages) {
+      openPrsTruncated = true;
+      break;
+    }
     prCursor = conn.pageInfo.endCursor;
   }
 
@@ -1245,8 +1296,18 @@ export const fetchBoardSnapshot = async (
         }
       }
     }
+    const knownClosedBlockers = new Set<number>();
+    if (!bbTruncated) {
+      for (const b of bbNodes) {
+        if (b && typeof b.number === "number" && b.state?.toUpperCase() === "CLOSED") {
+          knownClosedBlockers.add(b.number);
+        }
+      }
+    }
     for (const bodyRef of parseBlockedByFromBody(node.body)) {
-      if (bodyRef !== node.number && openIssueNums.has(bodyRef)) {
+      if (bodyRef === node.number || knownClosedBlockers.has(bodyRef)) continue;
+      // Fail closed if openIssues was truncated: treat unverified body blockers as potentially open.
+      if (openIssueNums.has(bodyRef) || openIssuesTruncated) {
         openBlockers.add(bodyRef);
       }
     }
@@ -1255,31 +1316,45 @@ export const fetchBoardSnapshot = async (
     const commentsTruncated =
       typeof node.comments?.totalCount === "number" &&
       node.comments.totalCount > mappedComments.length;
+    const authorLogin = normalizeGraphqlActorLogin(node.author);
     openIssues.push({
       issueNumber: node.number,
       nodeId: typeof node.id === "string" ? node.id : null,
       state: "OPEN",
       stateReason: null,
       isTask: node.issueType?.name === "Task",
-      authorTrusted: isTrustedTaskAuthor(normalizeGraphqlActorLogin(node.author)),
+      authorTrusted: isTrustedTaskAuthor(authorLogin),
       hasNeedsOwnerLabel: extractNeedsOwner(node),
       openBlockedBy: [...openBlockers].sort((a, b) => a - b),
       projectItemId,
       projectStatus,
       comments: mappedComments,
       commentsTruncated,
+      isClientErrorTriage:
+        authorLogin === BOT_LOGINS.bridge &&
+        typeof node.body === "string" &&
+        node.body.includes(BRIDGE_CONFIG.clientErrorTriageMarker),
       openPr: agentPrByIssue.get(node.number) ?? null,
     });
   }
 
   const orphanAgentPrs: BoardSnapshot["orphanAgentPrs"] = [];
-  for (const [issueNum, pr] of agentPrByIssue.entries()) {
-    if (!openIssueNums.has(issueNum) && !pr.isDraft) {
-      orphanAgentPrs.push({ issueNumber: issueNum, pr });
+  if (!openIssuesTruncated) {
+    for (const [issueNum, pr] of agentPrByIssue.entries()) {
+      if (!openIssueNums.has(issueNum) && !pr.isDraft) {
+        orphanAgentPrs.push({ issueNumber: issueNum, pr });
+      }
     }
   }
 
-  return { openIssues, orphanAgentPrs, closedNeedsDone, dependabotPrs };
+  return {
+    openIssues,
+    openIssuesTruncated,
+    openPrsTruncated,
+    orphanAgentPrs,
+    closedNeedsDone,
+    dependabotPrs,
+  };
 };
 
 export const fetchAllIssueComments = async (

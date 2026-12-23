@@ -94,28 +94,45 @@ app.post("/webhook", async (c) => {
 
   if (normalized.kind === "client-error-redrive") {
     if (killSwitch) {
+      // Deferred naturally: the next */2 cron tick replays pending client-error-drain comments once kill switch is off.
       return c.json({
         ok: true,
         kind: "client-error-redrive",
         issue: normalized.issueNumber,
         killSwitch: true,
-        skipped: "kill-switch",
+        deferred: "cron-on-resume",
       });
     }
-    const token = await getToken();
-    const outcome = await executeClientErrorRedrive(
-      token,
-      c.env,
-      normalized.issueNumber,
-      normalized.rearm,
-      nowMs,
-    );
-    return c.json({
-      ok: true,
-      kind: "client-error-redrive",
-      issue: normalized.issueNumber,
-      ...outcome,
-    });
+    try {
+      const token = await getToken();
+      const outcome = await executeClientErrorRedrive(
+        token,
+        c.env,
+        normalized.issueNumber,
+        normalized.rearm,
+        nowMs,
+      );
+      return c.json({
+        ok: true,
+        kind: "client-error-redrive",
+        issue: normalized.issueNumber,
+        ...outcome,
+      });
+    } catch (err) {
+      console.error(
+        `client-error-redrive #${normalized.issueNumber} failed; cron will retry:`,
+        err,
+      );
+      return c.json(
+        {
+          ok: false,
+          error: "client-error-redrive-failed",
+          retryable: true,
+          issue: normalized.issueNumber,
+        },
+        503,
+      );
+    }
   }
 
   if (normalized.kind === "project-event") {

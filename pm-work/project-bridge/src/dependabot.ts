@@ -332,11 +332,18 @@ export const processDependabotWebhook = async (
     options?.prefetchedComments ??
     mapRestComments((await fetchAllIssueComments(token, prNumber, 3, budget)).items);
 
-  // Fast-path skip on "run" when dependabot-ci was already dispatched for this exact SHA.
+  // Fast-path skip on "run" when dependabot-ci was already dispatched or live checks already failed fatally.
   if (mode === "run") {
     const preTimeline = parsePrTimeline(comments, headSha);
     if (preTimeline.dependabotCiDispatches.length > 0) {
       return { dispatch: null, reason: "already-dispatched" };
+    }
+    if (
+      options?.prefetchedChecks &&
+      !options.prefetchedChecks.truncated &&
+      hasFatalCheckRunOnSha(options.prefetchedChecks.runs, false).fatal
+    ) {
+      return { dispatch: null, reason: "fatal-check-disarmed" };
     }
   }
 
@@ -399,17 +406,22 @@ export const releaseDeferredAgentPrsAfterDependabot = async (
   env: Pick<Env, "DISPATCH_MODE">,
   now = Date.now(),
   maxRelease = 5,
+  budget: SubrequestBudget = { used: 0, limit: 20 },
 ): Promise<number[]> => {
+  if (budget.used + 1 > budget.limit) return [];
   const openPrs = await ghRest<DependabotPullSummary[]>(
     token,
     "GET",
     `/repos/${BRIDGE_CONFIG.repoFull}/pulls?state=open&base=main&sort=updated&direction=desc&per_page=30`,
+    undefined,
+    true,
+    budget,
   );
   const released: number[] = [];
   const dispatchMode = resolveDispatchMode(env.DISPATCH_MODE);
 
   for (const pr of Array.isArray(openPrs) ? openPrs : []) {
-    if (released.length >= maxRelease) break;
+    if (released.length >= maxRelease || budget.used + 4 > budget.limit) break;
     if (
       typeof pr.number !== "number" ||
       pr.draft === true ||
@@ -426,9 +438,9 @@ export const releaseDeferredAgentPrsAfterDependabot = async (
     const sha = pr.head.sha.toLowerCase();
     try {
       const [runsResp, reviewsResp, commentsResp] = await Promise.all([
-        fetchCommitCheckRuns(token, sha),
-        fetchPullReviews(token, prNum),
-        fetchAllIssueComments(token, prNum, 2),
+        fetchCommitCheckRuns(token, sha, 3, budget),
+        fetchPullReviews(token, prNum, 3, budget),
+        fetchAllIssueComments(token, prNum, 2, budget),
       ]);
       const timeline = parsePrTimeline(mapRestComments(commentsResp.items), sha);
       if (
@@ -443,17 +455,23 @@ export const releaseDeferredAgentPrsAfterDependabot = async (
         pmApproved,
       });
       if (!pmApproved || checkStatus.state !== "ready") continue;
-      await dispatchWorkflow(token, dispatchMode, {
-        target: "review-recheck",
-        pr: prNum,
-        head_sha: sha,
-        mode: "auto-merge",
-        reason: "dequeued-release",
-        idempotency_key: `review:recheck:rel:${prNum}:${sha}:${now}`,
-      });
+      if (budget.used + 1 > budget.limit) break;
+      await dispatchWorkflow(
+        token,
+        dispatchMode,
+        {
+          target: "review-recheck",
+          pr: prNum,
+          head_sha: sha,
+          mode: "auto-merge",
+          reason: "dequeued-release",
+          idempotency_key: `review:recheck:rel:${prNum}:${sha}:${now}`,
+        },
+        budget,
+      );
       released.push(prNum);
-    } catch {
-      /* continue releasing other waiting agent PRs */
+    } catch (err) {
+      console.error(`releaseDeferredAgentPrsAfterDependabot(#${prNum}) failed:`, err);
     }
   }
   return released;
@@ -461,21 +479,27 @@ export const releaseDeferredAgentPrsAfterDependabot = async (
 
 /**
  * Statelessly releases waiting open Dependabot PRs after an agent PR leaves/merges in the Merge Queue.
+ * Fetches each single PR (not the list item) so changed_files integrity is strictly preserved.
  */
 export const releaseDeferredDependabotAfterAgent = async (
   token: string,
   env: Pick<Env, "DISPATCH_MODE">,
   now = Date.now(),
   maxRelease = 3,
+  budget: SubrequestBudget = { used: 0, limit: 20 },
 ): Promise<number[]> => {
+  if (budget.used + 1 > budget.limit) return [];
   const openPrs = await ghRest<DependabotPullSummary[]>(
     token,
     "GET",
     `/repos/${BRIDGE_CONFIG.repoFull}/pulls?state=open&base=main&sort=updated&direction=desc&per_page=30`,
+    undefined,
+    true,
+    budget,
   );
   const released: number[] = [];
   for (const pr of Array.isArray(openPrs) ? openPrs : []) {
-    if (released.length >= maxRelease) break;
+    if (released.length >= maxRelease || budget.used + 5 > budget.limit) break;
     if (!isSameRepoDependabotPr(pr) || pr.auto_merge) continue;
     try {
       const decision = await processDependabotWebhook(
@@ -485,11 +509,11 @@ export const releaseDeferredDependabotAfterAgent = async (
         pr.number,
         pr.head.sha,
         now,
-        { prefetchedPull: pr },
+        { budget },
       );
       if (decision.dispatch) released.push(pr.number);
-    } catch {
-      /* continue releasing other waiting Dependabot PRs */
+    } catch (err) {
+      console.error(`releaseDeferredDependabotAfterAgent(#${pr.number}) failed:`, err);
     }
   }
   return released;

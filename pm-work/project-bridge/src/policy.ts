@@ -319,6 +319,16 @@ export const parseIssueTimeline = (
       const r = parseReportMarker(trimmed);
       if (!r) continue;
       if (r.event === "worker.pr_opened" || r.event === "worker.failed") {
+        // Bug B (#2381/#2387): ignore stale reports from an older worker attempt so they never
+        // complete/rewind a newer active attempt or pollute current failure counters.
+        if (
+          lastWorkerDispatch &&
+          typeof r.attempt === "number" &&
+          r.attempt > 0 &&
+          r.attempt < lastWorkerDispatch.attempt
+        ) {
+          continue;
+        }
         if (
           lastWorkerDispatch &&
           (!r.idempotency_key ||
@@ -386,7 +396,8 @@ export const parseIssueTimeline = (
     }
   }
   if (!activeRun && lastWorkerDispatch && !lastWorkerDispatch.completed) {
-    if (nowMs - lastWorkerDispatch.createdAtMs < FSM_THRESHOLDS.staleRecoveryMs) {
+    // ADR-002 / L-130 strict >180m boundary: at exactly staleRecoveryMs the run is still active.
+    if (nowMs - lastWorkerDispatch.createdAtMs <= FSM_THRESHOLDS.staleRecoveryMs) {
       activeRun = {
         target: "worker",
         idempotencyKey: lastWorkerDispatch.idempotencyKey,
@@ -604,6 +615,12 @@ export interface ReconcileOptions {
   nowMs: number;
   senderTrusted?: boolean;
   dequeueReason?: string | null;
+  /**
+   * Internal cron pre-scan flag: allow evaluating a truncated batch snapshot purely to decide
+   * whether to fetch the full comment ledger via fetchLiveIssueSnapshot before acting.
+   * All mutating/final decisions MUST run with probeTruncated=false (default, fail-closed).
+   */
+  probeTruncated?: boolean;
 }
 
 const isLatestOcPmChangesRequested = (
@@ -654,15 +671,18 @@ export const reconcileIssue = (
         headRef: pr.headRef,
       });
     }
-    if (snap.projectItemId !== null || snap.isTask) {
-      effects.push(...statusFxIfNeeded(snap, "Done"));
-    }
+    // Emit pm replenish BEFORE set-project-status("Done") so if replenish dispatch fails transiently,
+    // Project Status remains != "Done" and the next cron tick replays both idempotently; if replenish
+    // succeeds and status update fails, timeline.hasReplenishDispatch prevents duplicate dispatch.
+    const allowReplenish =
+      trigger === "issue.closed" || (trigger === "cron" && snap.projectStatus !== "Done");
     if (
-      trigger === "issue.closed" &&
+      allowReplenish &&
       snap.stateReason === "completed" &&
       snap.isTask &&
       snap.authorTrusted &&
       !killSwitch &&
+      !snap.commentsTruncated &&
       !timeline.hasReplenishDispatch
     ) {
       effects.push({
@@ -672,12 +692,24 @@ export const reconcileIssue = (
         idempotencyKey: `pm:replenish:${snap.issueNumber}`,
       });
     }
+    if (snap.projectItemId !== null || snap.isTask) {
+      effects.push(...statusFxIfNeeded(snap, "Done"));
+    }
     return { desiredStatus: "Done", effects, reason: pr ? "closed-orphan-pr" : "closed-done" };
   }
 
   // Non-Task or untrusted author: never touch or dispatch (L-111).
   if (!snap.isTask || !snap.authorTrusted) {
     return { desiredStatus: null, effects: [], reason: "not-trusted-task" };
+  }
+
+  // Fail closed whenever the issue or PR comment ledger is truncated (unless cron is probing for refresh).
+  if ((snap.commentsTruncated || pr?.commentsTruncated) && !options.probeTruncated) {
+    return {
+      desiredStatus: snap.projectStatus,
+      effects: [],
+      reason: "comments-truncated-fail-closed",
+    };
   }
 
   // Operator reset path (@oc-bridge reset or Project moved to Ready by trusted operator).

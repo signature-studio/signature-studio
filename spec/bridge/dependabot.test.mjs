@@ -36,13 +36,20 @@ const bridgeComment = (payload, createdAtMs) => ({
 });
 
 describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)', () => {
-  it('accepts strictly same-repo open non-draft dependabot/* -> main PRs and allowed files', () => {
+  it('accepts strictly same-repo open non-draft dependabot/* -> main PRs and rejects non-dependabot, traversal, and disallowed renames', () => {
     assert.equal(isSameRepoDependabotPr(validPr(), SHA1), true);
     assert.equal(isSameRepoDependabotPr(validPr({ draft: true }), SHA1), false);
     assert.equal(isSameRepoDependabotPr(validPr({ user: { login: 'evil[bot]' } }), SHA1), false);
     assert.equal(
       isSameRepoDependabotPr(
         validPr({ head: { ref: 'dependabot/x', sha: SHA1, repo: { full_name: 'attacker/fork' } } }),
+        SHA1,
+      ),
+      false,
+    );
+    assert.equal(
+      isSameRepoDependabotPr(
+        validPr({ head: { ref: 'feature/not-dep', sha: SHA1, repo: { full_name: BRIDGE_CONFIG.repoFull } } }),
         SHA1,
       ),
       false,
@@ -65,6 +72,13 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
       isDependabotAllowedFiles([{ filename: 'pm-work/project-bridge/package.json', status: 'modified' }]),
       false,
     );
+    assert.equal(isDependabotAllowedFiles([{ filename: 'lift/../app/package.json', status: 'modified' }]), false);
+    assert.equal(
+      isDependabotAllowedFiles([
+        { filename: 'app/package.json', previous_filename: '.github/evil.yml', status: 'renamed' },
+      ]),
+      false,
+    );
     assert.equal(
       isDependabotAllowedFiles([{ filename: 'app/package.json', status: 'modified' }], { truncated: true }),
       false,
@@ -75,15 +89,13 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
     );
   });
 
-  it('decides CI once per SHA via PR comments, enforces 120s recheck + 6h CI retry cooldowns, and disarms on fatal live check', () => {
+  it('decides CI once per SHA (#1378 gate-only recheck within 6h), enforces 120s recheck cooldown, and disarms on fatal live check', () => {
     const allowedFiles = [{ filename: 'app/package.json', status: 'modified' }];
 
-    // First run -> dispatch CI
     const d1 = decideDependabotAction('run', validPr(), allowedFiles, [], [], T0, { expectedSha: SHA1 });
     assert.equal(d1.dispatch, 'ci');
     assert.equal(d1.reason, 'dispatch-ci');
 
-    // Already dispatched comment for SHA1 -> no-op
     const ciComment = bridgeComment(
       { target: 'dependabot-ci', pr: 42, head_sha: SHA1, idempotency_key: `dependabot:ci:42:${SHA1}` },
       T0,
@@ -94,7 +106,7 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
     assert.equal(dDup.dispatch, null);
     assert.equal(dDup.reason, 'already-dispatched');
 
-    // Recheck within 6h -> cheap gate-only recheck; within 120s -> cooldown; after 6h -> CI retry
+    // #1378 regression: same-SHA recheck & dequeue within 6h dispatch cheap gate-only recheck (never heavy dependabot-ci)
     const r1 = decideDependabotAction('recheck', validPr(), allowedFiles, [ciComment], [], T0 + 10_000, {
       expectedSha: SHA1,
     });
@@ -116,13 +128,23 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
       [ciComment, recheckComment],
       [],
       T0 + 20_000,
-      {
-        expectedSha: SHA1,
-      },
+      { expectedSha: SHA1 },
     );
     assert.equal(rCool.dispatch, null);
     assert.equal(rCool.reason, 'recheck-cooldown');
 
+    const deqGate = decideDependabotAction(
+      'dequeued',
+      validPr(),
+      allowedFiles,
+      [ciComment, recheckComment],
+      [],
+      T0 + 10_000 + FSM_THRESHOLDS.autoMergeRecheckCooldownMs + 1,
+      { expectedSha: SHA1 },
+    );
+    assert.equal(deqGate.dispatch, 'recheck');
+
+    // After 6h cooldown -> bounded CI retry allowed
     const rRetry = decideDependabotAction(
       'dequeued',
       validPr(),
@@ -155,7 +177,6 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
     );
     assert.equal(freshSha.dispatch, 'ci');
 
-    // Stale SHA -> benign no-op
     const stale = decideDependabotAction(
       'run',
       validPr({ head: { ref: 'dependabot/x', sha: SHA2, repo: { full_name: BRIDGE_CONFIG.repoFull } } }),
@@ -169,13 +190,76 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
     assert.equal(stale.reason, 'stale-sha');
   });
 
-  it('paginates >100 PR files fail-closed, dispatches valid markers, and statelessly releases deferred MQ peers', async () => {
+  it('verify-failure fail-safes: never disarms on superseded head SHA, superseded newer green run, pending checks, or truncated check-runs', async () => {
+    const prevFetch = globalThis.fetch;
+    try {
+      // 1. Late fatal check_suite on SHA1 while PR moved to SHA2 -> superseded-head-sha
+      globalThis.fetch = async () =>
+        Response.json(
+          validPr({ head: { ref: 'dependabot/x', sha: SHA2, repo: { full_name: BRIDGE_CONFIG.repoFull } } }),
+        );
+      const supHead = await processDependabotWebhook('tok', {}, 'disarm', 42, SHA1, T0, { fromCheckSuite: true });
+      assert.equal(supHead.reason, 'superseded-head-sha');
+
+      // 2. Cancelled check superseded by newer green run of same check name -> superseded-by-newer-run
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.endsWith('/pulls/42')) return Response.json(validPr());
+        return Response.json({
+          total_count: 2,
+          check_runs: [
+            { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'cancelled' },
+            { id: 2, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+          ],
+        });
+      };
+      const supRun = await processDependabotWebhook('tok', {}, 'verify-failure', 42, SHA1, T0, {
+        fromCheckSuite: true,
+      });
+      assert.equal(supRun.reason, 'superseded-by-newer-run');
+
+      // 3. Checks still in_progress -> checks-pending
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.endsWith('/pulls/42')) return Response.json(validPr());
+        return Response.json({
+          total_count: 1,
+          check_runs: [{ id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'in_progress', conclusion: null }],
+        });
+      };
+      const pending = await processDependabotWebhook('tok', {}, 'verify-failure', 42, SHA1, T0, {
+        fromCheckSuite: true,
+      });
+      assert.equal(pending.reason, 'checks-pending');
+
+      // 4. Truncated check-runs -> unverified-check-runs (fail-safe)
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.endsWith('/pulls/42')) return Response.json(validPr());
+        return Response.json({
+          total_count: 500,
+          check_runs: [
+            { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'cancelled' },
+          ],
+        });
+      };
+      const trunc = await processDependabotWebhook('tok', {}, 'verify-failure', 42, SHA1, T0, { fromCheckSuite: true });
+      assert.equal(trunc.reason, 'unverified-check-runs');
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  it('paginates >100 PR files fail-closed, verifies single-PR fetch on MQ release, and respects #1378 same-SHA gate-only recheck', async () => {
     const postedComments = [];
+    const singlePrGets = [];
+    let commentsFor43 = [];
     const prevFetch = globalThis.fetch;
     globalThis.fetch = async (url, init) => {
       const u = String(url);
       const method = init?.method ?? 'GET';
       if (method === 'GET' && u.includes('/pulls?state=open&base=main')) {
+        // List endpoint intentionally omits changed_files (matching GitHub REST API behavior)
         return Response.json([
           {
             number: 500,
@@ -186,7 +270,7 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
             head: { ref: 'agent/issue-101', sha: SHA1, repo: { full_name: BRIDGE_CONFIG.repoFull } },
             base: { ref: 'main', repo: { full_name: BRIDGE_CONFIG.repoFull } },
           },
-          validPr({ number: 43, changed_files: 1, auto_merge: null }),
+          validPr({ number: 43, auto_merge: null }),
         ]);
       }
       if (method === 'GET' && u.endsWith('/pulls/42')) {
@@ -204,10 +288,14 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
         return Response.json([{ filename: '.github/workflows/ci.yml', status: 'modified' }]);
       }
       if (method === 'GET' && u.endsWith('/pulls/43')) {
+        singlePrGets.push(43);
         return Response.json(validPr({ number: 43, changed_files: 1 }));
       }
       if (method === 'GET' && u.includes('/pulls/43/files?per_page=100&page=1')) {
         return Response.json([{ filename: 'app/package-lock.json', status: 'modified' }]);
+      }
+      if (method === 'GET' && u.includes('/issues/43/comments')) {
+        return Response.json(commentsFor43);
       }
       if (method === 'GET' && u.includes('/comments?per_page=100')) {
         return Response.json([]);
@@ -226,19 +314,19 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
         ]);
       }
       if (method === 'POST' && u.includes('/comments')) {
-        postedComments.push({ u, body: JSON.parse(String(init.body)).body });
+        const body = JSON.parse(String(init.body)).body;
+        postedComments.push({ u, body });
         return Response.json({ id: 1 });
       }
       return Response.json({});
     };
 
     try {
-      // Disallowed file on page 2 -> blocked with zero comments
       const d42 = await processDependabotWebhook('tok', {}, 'run', 42, SHA1, T0);
       assert.equal(d42.reason, 'disallowed-files');
       assert.equal(postedComments.length, 0);
 
-      // Valid PR #43 -> dispatches dependabot-ci accepted by dispatch.mjs
+      // Valid PR #43 first run -> dependabot-ci
       const d43 = await processDependabotWebhook('tok', {}, 'run', 43, SHA1, T0);
       assert.equal(d43.dispatch, 'ci');
       const parsed = parseDispatch({
@@ -249,11 +337,23 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
       assert.equal(parsed.ok, true);
       assert.equal(parsed.outputs.target, 'dependabot-ci');
 
-      // Stateless MQ peer releases (both directions)
-      const relAgents = await releaseDeferredAgentPrsAfterDependabot('tok', {}, T0);
-      assert.deepEqual(relAgents, [500]);
-      const relDep = await releaseDeferredDependabotAfterAgent('tok', {}, T0);
+      // #1378: Subsequent MQ release on SAME SHA1 dispatches cheap review-recheck (auto-merge), NOT dependabot-ci,
+      // and fetches single PR #43 for changed_files integrity!
+      commentsFor43 = [
+        {
+          user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+          body: postedComments[0].body,
+          created_at: new Date(T0).toISOString(),
+        },
+      ];
+      singlePrGets.length = 0;
+      const relDep = await releaseDeferredDependabotAfterAgent('tok', {}, T0 + 180_000);
       assert.deepEqual(relDep, [43]);
+      assert.deepEqual(singlePrGets, [43]);
+      assert.equal(postedComments.at(-1).body.includes('"target":"review-recheck"'), true);
+
+      const relAgents = await releaseDeferredAgentPrsAfterDependabot('tok', {}, T0 + 180_000);
+      assert.deepEqual(relAgents, [500]);
     } finally {
       globalThis.fetch = prevFetch;
     }

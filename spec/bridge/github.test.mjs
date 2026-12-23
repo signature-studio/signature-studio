@@ -5,6 +5,7 @@ import {
   executeEffects,
   fetchAllIssueComments,
   fetchBlockingDependentNumbers,
+  fetchBoardSnapshot,
   fetchCommitCheckRuns,
   fetchLiveIssueSnapshot,
   fetchOpenBlockedBy,
@@ -13,6 +14,7 @@ import {
   hasOcPmApproval,
   inspectCommitChecks,
   parseQueuedAgentPrResponse,
+  SubrequestBudgetError,
 } from '../../pm-work/project-bridge/src/github.ts';
 
 const SHA = 'a'.repeat(40);
@@ -28,7 +30,7 @@ const withMockFetch = async (handler, fn) => {
 };
 
 describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run gating)', () => {
-  it('fetchOpenBlockedBy paginates >50 blockers, treats non-CLOSED as blocking, and fails closed on errors', async () => {
+  it('fetchOpenBlockedBy paginates >50 blockers, treats non-CLOSED as blocking, and fails closed on missing/malformed/truncated', async () => {
     let gqlPages = 0;
     await withMockFetch(
       async (_url, init) => {
@@ -79,21 +81,48 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
       },
     );
     await withMockFetch(
+      async () => Response.json({ data: { repository: { issue: null } } }),
+      async () => {
+        await assert.rejects(() => fetchOpenBlockedBy('tok', 100), /blockedBy connection missing/);
+      },
+    );
+    for (const badNodes of [[null], [{ state: 'OPEN' }]]) {
+      await withMockFetch(
+        async () =>
+          Response.json({
+            data: {
+              repository: { issue: { blockedBy: { pageInfo: { hasNextPage: false }, nodes: badNodes } } },
+            },
+          }),
+        async () => {
+          await assert.rejects(() => fetchOpenBlockedBy('tok', 100), /unreadable node/);
+        },
+      );
+    }
+    await withMockFetch(
       async () =>
         Response.json({
           data: {
-            repository: { issue: { blockedBy: { pageInfo: { hasNextPage: false }, nodes: [null] } } },
+            repository: {
+              issue: {
+                blockedBy: {
+                  pageInfo: { hasNextPage: true, endCursor: 'infinite' },
+                  nodes: [{ number: 1, state: 'OPEN' }],
+                },
+              },
+            },
           },
         }),
       async () => {
-        await assert.rejects(() => fetchOpenBlockedBy('tok', 100), /unreadable node/);
+        await assert.rejects(() => fetchOpenBlockedBy('tok', 100), /pagination truncated/);
       },
     );
   });
 
-  it('inspectCommitChecks enforces pending, Tier-0, non-blocking exclusion, CodeQL annotations, and truncation fail-closed', () => {
+  it('inspectCommitChecks, hasOcPmApproval, and hasCodeQlCheckAnnotations enforce strict gate semantics', () => {
     const tier0Ok = { id: 10, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' };
     const e2ePending = { id: 11, name: 'Tier-1 E2E (smoke-dpr1)', status: 'in_progress', conclusion: null };
+    const e2eFailOld = { id: 5, name: 'Tier-1 E2E (smoke-dpr1)', status: 'completed', conclusion: 'failure' };
     const e2eOk = { id: 12, name: 'Tier-1 E2E (smoke-dpr1)', status: 'completed', conclusion: 'success' };
     const previewFail = { id: 13, name: 'Deploy PR Worker Preview', status: 'completed', conclusion: 'failure' };
     const matrixPlaceholder = {
@@ -107,10 +136,25 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
     assert.equal(inspectCommitChecks([tier0Ok, e2eOk], { truncated: true }).state, 'pending');
     assert.equal(inspectCommitChecks([e2eOk]).state, 'pending');
     assert.equal(inspectCommitChecks([tier0Ok, e2eOk, previewFail, matrixPlaceholder]).state, 'ready');
+    // Latest run per check name wins (retry succeeded after failure)
+    assert.equal(inspectCommitChecks([tier0Ok, e2eFailOld, e2eOk]).state, 'ready');
+    assert.deepEqual(inspectCommitChecks([tier0Ok, e2eFailOld]), {
+      state: 'failing',
+      failedCheckName: 'Tier-1 E2E (smoke-dpr1)',
+    });
+    // Unstarted non-matrix cancelled & expanded matrix cancelled MUST fail
     assert.deepEqual(
       inspectCommitChecks([
         tier0Ok,
-        { id: 5, name: 'Tier-1 E2E (smoke-dpr1)', status: 'completed', conclusion: 'failure' },
+        e2eOk,
+        { id: 21, name: 'Tier-1 Perf Gate', status: 'completed', conclusion: 'cancelled', started_at: null },
+      ]),
+      { state: 'failing', failedCheckName: 'Tier-1 Perf Gate' },
+    );
+    assert.deepEqual(
+      inspectCommitChecks([
+        tier0Ok,
+        { id: 22, name: 'Tier-1 E2E (smoke-dpr1)', status: 'completed', conclusion: 'cancelled', started_at: null },
       ]),
       { state: 'failing', failedCheckName: 'Tier-1 E2E (smoke-dpr1)' },
     );
@@ -128,6 +172,30 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
       true,
     );
     assert.equal(
+      hasCodeQlCheckAnnotations([
+        {
+          name: 'CodeQL',
+          status: 'completed',
+          conclusion: 'success',
+          app: { slug: 'github-advanced-security' },
+          output: { annotations_count: 0 },
+        },
+      ]),
+      false,
+    );
+
+    // Latest review by oc-pm wins: CHANGES_REQUESTED overriding APPROVED returns false
+    assert.equal(
+      hasOcPmApproval(
+        [
+          { id: 1, user: { login: BOT_LOGINS.review }, state: 'APPROVED', commit_id: SHA },
+          { id: 2, user: { login: BOT_LOGINS.review }, state: 'CHANGES_REQUESTED', commit_id: SHA },
+        ],
+        SHA,
+      ),
+      false,
+    );
+    assert.equal(
       hasOcPmApproval(
         [
           { id: 1, user: { login: BOT_LOGINS.review }, state: 'CHANGES_REQUESTED', commit_id: SHA },
@@ -143,7 +211,84 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
     );
   });
 
-  it('fetchBlockingDependentNumbers returns open trusted Tasks blocking on closed issue', async () => {
+  it('fetchCommitCheckRuns and fetchAllIssueComments paginate >100 items and report truncation fail-closed', async () => {
+    await withMockFetch(
+      async (url) => {
+        const u = String(url);
+        if (u.includes('&page=1')) {
+          return Response.json(
+            u.includes('check-runs')
+              ? { total_count: 102, check_runs: Array.from({ length: 100 }, (_, i) => ({ id: i + 1, name: `c${i}` })) }
+              : Array.from({ length: 100 }, (_, i) => ({ id: i + 1, body: `m${i}` })),
+          );
+        }
+        return Response.json(
+          u.includes('check-runs')
+            ? {
+                total_count: 102,
+                check_runs: [
+                  { id: 101, name: 'c100' },
+                  { id: 102, name: 'c101' },
+                ],
+              }
+            : [{ id: 101, body: 'm100' }],
+        );
+      },
+      async () => {
+        const cr = await fetchCommitCheckRuns('tok', SHA);
+        assert.equal(cr.runs.length, 102);
+        assert.equal(cr.truncated, false);
+        const cm = await fetchAllIssueComments('tok', 101);
+        assert.equal(cm.items.length, 101);
+        assert.equal(cm.truncated, false);
+      },
+    );
+
+    await withMockFetch(
+      async (url) => {
+        const u = String(url);
+        return Response.json(
+          u.includes('check-runs')
+            ? { total_count: 250, check_runs: Array.from({ length: 100 }, (_, i) => ({ id: i + 1, name: `c${i}` })) }
+            : Array.from({ length: 100 }, (_, i) => ({ id: i + 1, body: `m${i}` })),
+        );
+      },
+      async () => {
+        assert.equal((await fetchCommitCheckRuns('tok', SHA, 1)).truncated, true);
+        assert.equal((await fetchAllIssueComments('tok', 101, 1)).truncated, true);
+      },
+    );
+  });
+
+  it('parseQueuedAgentPrResponse filters forks, untrusted authors, other repos, null MQ entries, and picks lowest MQ position', () => {
+    const mk = (overrides = {}) => ({
+      number: 500,
+      headRefOid: SHA,
+      isCrossRepository: false,
+      author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+      headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+      mergeQueueEntry: { position: 3, state: 'QUEUED' },
+      ...overrides,
+    });
+    const wrap = (nodes) => ({ repository: { pullRequests: { nodes } } });
+
+    assert.equal(parseQueuedAgentPrResponse(wrap([mk({ isCrossRepository: true })])), null);
+    assert.equal(parseQueuedAgentPrResponse(wrap([mk({ author: { __typename: 'User', login: 'evil' } })])), null);
+    assert.equal(parseQueuedAgentPrResponse(wrap([mk({ headRepository: { nameWithOwner: 'other/repo' } })])), null);
+    assert.equal(parseQueuedAgentPrResponse(wrap([mk({ mergeQueueEntry: null })])), null);
+    assert.equal(parseQueuedAgentPrResponse(wrap([mk({ headRefOid: 'not-a-sha' })])), null);
+
+    const best = parseQueuedAgentPrResponse(
+      wrap([
+        mk({ number: 502, mergeQueueEntry: { position: 5, state: 'QUEUED' } }),
+        mk({ number: 501, mergeQueueEntry: { position: 2, state: 'AWAITING_CHECKS' } }),
+      ]),
+    );
+    assert.equal(best.prNumber, 501);
+    assert.equal(best.position, 2);
+  });
+
+  it('fetchBlockingDependentNumbers fails closed on missing/truncated connection and fetchLiveIssueSnapshot propagates SubrequestBudget', async () => {
     await withMockFetch(
       async () =>
         Response.json({
@@ -178,52 +323,129 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
           },
         }),
       async () => {
-        const deps = await fetchBlockingDependentNumbers('tok', 100);
-        assert.deepEqual(deps, [301]);
+        assert.deepEqual(await fetchBlockingDependentNumbers('tok', 100), [301]);
+      },
+    );
+    await withMockFetch(
+      async () =>
+        Response.json({
+          data: {
+            repository: {
+              issue: { blocking: { pageInfo: { hasNextPage: true, endCursor: 'c' }, nodes: [] } },
+            },
+          },
+        }),
+      async () => {
+        await assert.rejects(() => fetchBlockingDependentNumbers('tok', 100), /blocking pagination truncated/);
+      },
+    );
+
+    // fetchLiveIssueSnapshot fails closed on truncated labels (hasNeedsOwnerLabel=true) AND enforces budget on REST fallbacks
+    const budget = { used: 0, limit: 2 };
+    await withMockFetch(
+      async (url) => {
+        const u = String(url);
+        if (u.includes('/graphql')) {
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  id: 'I_50',
+                  number: 50,
+                  state: 'OPEN',
+                  stateReason: null,
+                  body: 'Task',
+                  author: { __typename: 'User', login: 'pycabbage' },
+                  issueType: { name: 'Task' },
+                  labels: { pageInfo: { hasNextPage: true }, nodes: [] },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  projectItems: { nodes: [] },
+                  comments: { totalCount: 80, nodes: [] },
+                },
+                pullRequests: { nodes: [] },
+              },
+            },
+          });
+        }
+        return Response.json(Array.from({ length: 100 }, (_, i) => ({ id: i + 1, body: `m${i}` })));
+      },
+      async () => {
+        // Page 1 of comments uses budget slot 2; page 2 hits budget limit (2/2) -> SubrequestBudgetError!
+        await assert.rejects(() => fetchLiveIssueSnapshot('tok', 50, { budget }), SubrequestBudgetError);
+        assert.equal(budget.used, 2);
       },
     );
   });
 
-  it('fetchLiveIssueSnapshot hydrates issue + native/body open blockers + Project #3 itemId + open agent PR', async () => {
+  it('fetchBoardSnapshot reports truncation fail-closed (suppresses orphanAgentPrs & preserves unverified body blockers)', async () => {
+    const budget = { used: 0, limit: 20 };
     await withMockFetch(
       async (_url, init) => {
         const q = JSON.parse(String(init.body)).query;
-        if (q.includes('i0: issue(number: 88)')) {
+        if (q.includes('issues(states: [OPEN]')) {
           return Response.json({
-            data: { repository: { i0: { number: 88, state: 'OPEN' } } },
-          });
-        }
-        return Response.json({
-          data: {
-            repository: {
-              issue: {
-                id: 'I_50',
-                number: 50,
-                state: 'OPEN',
-                stateReason: null,
-                body: 'Blocked by #88',
-                author: { __typename: 'User', login: 'pycabbage' },
-                issueType: { name: 'Task' },
-                labels: { pageInfo: { hasNextPage: false }, nodes: [] },
-                blockedBy: { pageInfo: { hasNextPage: false }, nodes: [{ number: 77, state: 'CLOSED' }] },
-                projectItems: {
+            data: {
+              repository: {
+                issues: {
+                  pageInfo: { hasNextPage: true, endCursor: 'next-page' },
                   nodes: [
-                    { id: 'PVTI_50', project: { id: BRIDGE_CONFIG.projectId }, fieldValueByName: { name: 'Ready' } },
+                    {
+                      id: 'I_10',
+                      number: 10,
+                      state: 'OPEN',
+                      body: 'Blocked by #999',
+                      author: { __typename: 'User', login: 'pycabbage' },
+                      issueType: { name: 'Task' },
+                      labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      projectItems: { nodes: [] },
+                      comments: { totalCount: 0, nodes: [] },
+                    },
                   ],
                 },
-                comments: { totalCount: 0, nodes: [] },
               },
-              pullRequests: { nodes: [] },
             },
-          },
-        });
+          });
+        }
+        if (q.includes('pullRequests(states: [OPEN]')) {
+          return Response.json({
+            data: {
+              repository: {
+                pullRequests: {
+                  pageInfo: { hasNextPage: true, endCursor: 'next-pr' },
+                  nodes: [
+                    {
+                      number: 800,
+                      isDraft: false,
+                      headRefName: 'agent/issue-999',
+                      headRefOid: SHA,
+                      baseRefName: 'main',
+                      mergeable: 'MERGEABLE',
+                      updatedAt: new Date().toISOString(),
+                      changedFiles: 1,
+                      isCrossRepository: false,
+                      headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+                      author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                      autoMergeRequest: null,
+                      mergeQueueEntry: null,
+                      reviews: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+                      comments: { totalCount: 0, nodes: [] },
+                      commits: { nodes: [] },
+                    },
+                  ],
+                },
+              },
+            },
+          });
+        }
+        return Response.json({ data: { repository: { issues: { nodes: [] } } } });
       },
       async () => {
-        const snap = await fetchLiveIssueSnapshot('tok', 50);
-        assert.equal(snap.issueNumber, 50);
-        assert.equal(snap.projectItemId, 'PVTI_50');
-        assert.equal(snap.projectStatus, 'Ready');
-        assert.deepEqual(snap.openBlockedBy, [88]);
+        const snap = await fetchBoardSnapshot('tok', budget);
+        assert.equal(snap.openIssuesTruncated, true);
+        assert.equal(snap.openPrsTruncated, true);
+        assert.deepEqual(snap.orphanAgentPrs, [], 'must never flag orphan PRs when openIssues is truncated');
+        assert.deepEqual(snap.openIssues[0].openBlockedBy, [999], 'must keep unverified body blocker fail-closed');
       },
     );
   });
@@ -276,7 +498,6 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
           },
         ]);
         assert.equal(res.interceptedByMq, true);
-        // Zero worker dispatch comment posted; Project Status synced directly to In review in 1 GraphQL mutation!
         assert.equal(
           calls.some((c) => c.u.includes('/comments')),
           false,
@@ -290,22 +511,10 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
       },
     );
 
-    assert.equal(parseQueuedAgentPrResponse({ data: {} }), null);
     await withMockFetch(
       async () => Response.json({ data: { repository: { pullRequests: { nodes: [] } } } }),
       async () => {
         assert.equal(await fetchQueuedAgentPr('tok', 101), null);
-      },
-    );
-    await withMockFetch(
-      async (url) => {
-        const u = String(url);
-        if (u.includes('check-runs')) return Response.json({ total_count: 1, check_runs: [{ id: 1, name: 'c1' }] });
-        return Response.json([{ id: 1, body: 'm1' }]);
-      },
-      async () => {
-        assert.equal((await fetchCommitCheckRuns('tok', SHA)).runs.length, 1);
-        assert.equal((await fetchAllIssueComments('tok', 101)).items.length, 1);
       },
     );
   });

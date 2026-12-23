@@ -15,6 +15,7 @@ import {
   isTransientGitHubError,
   mintInstallationToken,
   type RestIssueComment,
+  type SubrequestBudget,
 } from "./github.ts";
 import {
   CLIENT_ERROR_KINDS,
@@ -979,6 +980,7 @@ export const escalateClientErrorNeedsOwner = async (
   issueNumber: number,
   reason: string,
   existing?: { hasNeedsOwnerLabel?: boolean; alreadyNoted?: boolean },
+  budget?: SubrequestBudget,
 ): Promise<boolean> => {
   let hasNeedsOwnerLabel = existing?.hasNeedsOwnerLabel;
   let alreadyNoted = existing?.alreadyNoted;
@@ -995,6 +997,9 @@ export const escalateClientErrorNeedsOwner = async (
         token,
         "GET",
         `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}`,
+        undefined,
+        true,
+        budget,
       );
     } catch (err) {
       if (isMissingIssueError(err)) return false;
@@ -1020,10 +1025,11 @@ export const escalateClientErrorNeedsOwner = async (
       `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}/labels`,
       { labels: [BRIDGE_CONFIG.needsOwnerLabel] },
       false,
+      budget,
     );
   }
   if (alreadyNoted === undefined) {
-    const comments = await fetchAllIssueComments(token, issueNumber);
+    const comments = await fetchAllIssueComments(token, issueNumber, 10, budget);
     alreadyNoted = comments.items.some(
       (item) =>
         item.user?.login === BOT_LOGINS.bridge &&
@@ -1038,6 +1044,7 @@ export const escalateClientErrorNeedsOwner = async (
       `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}/comments`,
       { body: `${BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker}\n${reason}` },
       false,
+      budget,
     );
   }
   return true;
@@ -1053,6 +1060,7 @@ export const executeClientErrorRedrive = async (
   issueNumber: number,
   rearm: boolean,
   nowMs = Date.now(),
+  budget?: SubrequestBudget,
 ): Promise<ClientErrorRedriveOutcome> => {
   let liveIssue: {
     state?: string;
@@ -1066,6 +1074,9 @@ export const executeClientErrorRedrive = async (
       token,
       "GET",
       `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNumber}`,
+      undefined,
+      true,
+      budget,
     );
   } catch (err) {
     if (!isMissingIssueError(err)) throw err;
@@ -1082,7 +1093,7 @@ export const executeClientErrorRedrive = async (
   const hasNeedsOwnerLabel =
     Array.isArray(liveIssue.labels) &&
     liveIssue.labels.some((l) => l?.name === BRIDGE_CONFIG.needsOwnerLabel);
-  const comments = await fetchAllIssueComments(token, issueNumber);
+  const comments = await fetchAllIssueComments(token, issueNumber, 10, budget);
   const alreadyNoted = comments.items.some(
     (item) =>
       item.user?.login === BOT_LOGINS.bridge &&
@@ -1095,6 +1106,7 @@ export const executeClientErrorRedrive = async (
       issueNumber,
       `Client-error triage comments exceeded pagination cap for #${issueNumber}; manual operator review required.`,
       { hasNeedsOwnerLabel, alreadyNoted },
+      budget,
     );
     return { action: "exhausted", redriveCount: FSM_THRESHOLDS.maxClientErrorRedrives };
   }
@@ -1112,6 +1124,7 @@ export const executeClientErrorRedrive = async (
       issueNumber,
       `Client-error triage redrive cap reached (${priorRedrives.length}/${FSM_THRESHOLDS.maxClientErrorRedrives}) for #${issueNumber}; manual operator review required.`,
       { hasNeedsOwnerLabel, alreadyNoted },
+      budget,
     );
     return { action: "exhausted", redriveCount: priorRedrives.length };
   }
@@ -1127,13 +1140,18 @@ export const executeClientErrorRedrive = async (
   }
   const nextAttempt = priorRedrives.length + 1;
   const idempotencyKey = `pm:client-error:${issueNumber}:redrive:${nextAttempt}`;
-  await dispatchWorkflow(token, resolveDispatchMode(env.DISPATCH_MODE), {
-    target: "pm",
-    issue: issueNumber,
-    mode: "client-error",
-    reason: rearm ? "client-error-rearm" : "client-error-redrive",
-    idempotency_key: idempotencyKey,
-  });
+  await dispatchWorkflow(
+    token,
+    resolveDispatchMode(env.DISPATCH_MODE),
+    {
+      target: "pm",
+      issue: issueNumber,
+      mode: "client-error",
+      reason: rearm ? "client-error-rearm" : "client-error-redrive",
+      idempotency_key: idempotencyKey,
+    },
+    budget,
+  );
   return { action: "dispatched", redriveAttempt: nextAttempt, idempotencyKey };
 };
 

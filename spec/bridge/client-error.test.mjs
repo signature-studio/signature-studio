@@ -3,7 +3,11 @@ import { generateKeyPairSync } from 'node:crypto';
 import { describe, it } from 'node:test';
 import { BOT_LOGINS, BRIDGE_CONFIG, FSM_THRESHOLDS } from '../../pm-work/project-bridge/src/config.ts';
 import { clearTokenCache } from '../../pm-work/project-bridge/src/github.ts';
-import { hasClientErrorTriageMarker, parseClientErrorIssueBody } from '../../tools/harness/pm/client-error.mjs';
+import {
+  hasClientErrorTriageMarker,
+  parseClientErrorIssueBody,
+  validateNotPlannedClientError,
+} from '../../tools/harness/pm/client-error.mjs';
 import { createMemoryKv, installCloudflareShim } from './_helpers.mjs';
 
 installCloudflareShim();
@@ -323,5 +327,89 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
       },
     ]);
     assert.deepEqual(verdict, { verdict: 'ready_for_fix', targetIssue: 912 });
+
+    // L-103: Legacy v2 verdict markers MUST be ignored cleanly (zero legacy fallback).
+    const legacyV2 = parseClientErrorVerdict([
+      {
+        user: { login: BOT_LOGINS.worker, type: 'Bot' },
+        body: '<!-- harness-v2:client-error:verdict=not_planned -->',
+      },
+    ]);
+    assert.deepEqual(legacyV2, { verdict: null, targetIssue: null });
+  });
+
+  it('round-trips bridge-generated page-error and engine-trap bodies through PM validateNotPlannedClientError (L-129)', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh',
+      KILL_SWITCH_KV: ksKv,
+    };
+    const createdBodies = new Map();
+    let nextIssue = 900;
+
+    await withMockFetch(
+      async (url, init) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (u.includes('/access_tokens')) {
+          return Response.json({ token: 'ghs_test', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+        }
+        if (u.includes('/search/issues')) {
+          return Response.json({ total_count: 0, items: [] });
+        }
+        if (method === 'POST' && u.endsWith('/issues')) {
+          const parsed = JSON.parse(String(init.body));
+          const num = nextIssue++;
+          createdBodies.set(num, parsed);
+          return Response.json({ number: num });
+        }
+        if (method === 'POST' && /\/issues\/\d+\/comments$/.test(u)) {
+          return Response.json({ id: 1 });
+        }
+        return Response.json({});
+      },
+      async () => {
+        // 1. Opaque cross-origin "Script error." page-error passes PM invalid_probe validation.
+        const pageRes = await handleClientErrorReport(
+          {
+            v: 1,
+            kind: 'page-error',
+            message: 'Script error.',
+            stack: [],
+            bundle: { version: '2026.12.23-1', sha: 'abcdef1' },
+          },
+          env,
+        );
+        assert.equal(pageRes.ok, true);
+        const pageCreated = createdBodies.get(pageRes.issueNumber);
+        const parsedPage = parseClientErrorIssueBody(pageCreated.body);
+        assert.equal(parsedPage.kind, 'page-error');
+        assert.equal(parsedPage.message, 'Script error.');
+        const probeValid = validateNotPlannedClientError({
+          verdictObj: {
+            category: 'invalid_probe',
+            rationale: 'Opaque cross-origin Script error with zero stack frames and no engine diagnostics.',
+          },
+          target: { title: pageCreated.title, body: pageCreated.body },
+        });
+        assert.equal(probeValid.ok, true);
+
+        // 2. Engine trap body MUST fail closed against not_planned even with invalid_probe category.
+        const trapRes = await handleClientErrorReport(basePayload(), env);
+        assert.equal(trapRes.ok, true);
+        const trapCreated = createdBodies.get(trapRes.issueNumber);
+        const trapRejected = validateNotPlannedClientError({
+          verdictObj: {
+            category: 'invalid_probe',
+            rationale: 'Attempted dismissal of engine trap report with concrete engine diagnostics.',
+          },
+          target: { title: trapCreated.title, body: trapCreated.body },
+        });
+        assert.equal(trapRejected.ok, false);
+      },
+    );
   });
 });

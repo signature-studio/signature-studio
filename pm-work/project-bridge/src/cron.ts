@@ -1,11 +1,11 @@
 import { BOT_LOGINS, BRIDGE_CONFIG, CRON_LIMITS } from "./config.ts";
+import { executeClientErrorRedrive } from "./client-error.ts";
 import { processDependabotWebhook, type DependabotPullSummary } from "./dependabot.ts";
 import {
   executeEffects,
   fetchBoardSnapshot,
   fetchLiveIssueSnapshot,
   mintInstallationToken,
-  setProjectStatus,
   SubrequestBudgetError,
   type BoardSnapshot,
   type SubrequestBudget,
@@ -18,6 +18,9 @@ import type {
   ReconcileResult,
   ReconcileTrigger,
 } from "./types.ts";
+
+const CLIENT_ERROR_DRAIN_RE = /^<!--\s*harness-v3:client-error-drain(?:\s+(rearm))?\s*-->/i;
+const MAX_DEPENDABOT_INSPECT_PER_TICK = 10;
 
 /** Strictly read-only check of KILL_SWITCH_KV (zero writes allowed). Fail-closed unless explicitly "off". */
 export const isKillSwitchEnabled = async (env: Pick<Env, "KILL_SWITCH_KV">): Promise<boolean> => {
@@ -44,6 +47,7 @@ export interface CronResult {
     pmDispatched: number[];
     halted: number[];
     statusSynced: number[];
+    clientErrorRedrives?: number[];
   };
   dependabotSweep?: { dispatched: number[]; disarmed: number[] };
   subrequestsUsed: number;
@@ -120,13 +124,44 @@ export const reconcileLiveIssue = async (
   };
 };
 
+const findPendingClientErrorDrain = (
+  snap: LiveIssueSnapshot,
+): { pending: boolean; rearm: boolean } => {
+  if (!snap.isClientErrorTriage || snap.hasNeedsOwnerLabel) {
+    return { pending: false, rearm: false };
+  }
+  let latestDrainAt = 0;
+  let latestDrainRearm = false;
+  let latestPmDispatchAt = 0;
+  for (const c of snap.comments) {
+    if (c.authorLogin === BOT_LOGINS.worker) {
+      const m = CLIENT_ERROR_DRAIN_RE.exec(c.body.trimStart());
+      if (m && c.createdAtMs >= latestDrainAt) {
+        latestDrainAt = c.createdAtMs;
+        latestDrainRearm = Boolean(m[1]);
+      }
+    } else if (
+      c.authorLogin === BOT_LOGINS.bridge &&
+      c.body.startsWith(BRIDGE_CONFIG.dispatchMarkerPrefix) &&
+      c.body.includes('"mode":"client-error"') &&
+      c.createdAtMs >= latestPmDispatchAt
+    ) {
+      latestPmDispatchAt = c.createdAtMs;
+    }
+  }
+  return latestDrainAt > latestPmDispatchAt
+    ? { pending: true, rearm: latestDrainRearm }
+    : { pending: false, rearm: false };
+};
+
 /**
  * Pure stateless scheduled() reconciler (L-140: KILL_SWITCH_KV only, zero shadow storage).
  * Strictly obeys MAX_SCHEDULED_SUBREQUESTS = 40 per 2-minute tick:
  *   1. Reads KILL_SWITCH_KV strictly read-only (skips if enabled).
  *   2. Fetches live repository truth (open issues + open PRs + recently closed issues) in ~5 GraphQL calls.
- *   3. Enforces the owner's 4 invariants across every open trusted Task, open agent PR, closed card,
- *      orphan PR, and eligible Dependabot PR directly from live GitHub state.
+ *   3. Enforces the owner's 4 invariants across closed cards (Done + pm replenish), orphan PRs (fail-closed
+ *      when open issues truncated), open trusted Tasks & agent PRs (refetching full ledger on truncation),
+ *      eligible Dependabot PRs (counting only real dispatches toward cap), and pending client-error drains.
  */
 export const handleScheduled = async (
   controller: { cron?: string; scheduledTime?: number },
@@ -189,6 +224,7 @@ export const handleScheduled = async (
   const pmDispatched: number[] = [];
   const halted: number[] = [];
   const statusSynced: number[] = [];
+  const clientErrorRedrives: number[] = [];
   const dependabotDispatched: number[] = [];
   const dependabotDisarmed: number[] = [];
 
@@ -212,13 +248,23 @@ export const handleScheduled = async (
 
   let actionsTaken = 0;
 
-  // 1. Recently closed issues whose Project #3 Status is not yet Done.
+  // 1. Recently closed issues whose Project #3 Status != Done -> reconcile full live state (Done + pm replenish).
   for (const closed of board.closedNeedsDone) {
-    if (actionsTaken >= CRON_LIMITS.maxActionsPerTick || !hasBudget(1)) break;
+    if (actionsTaken >= CRON_LIMITS.maxActionsPerTick || !hasBudget(3)) break;
     try {
-      await setProjectStatus(token, closed.nodeId, "Done", budget, closed.projectItemId);
-      doneSynced.push(closed.issueNumber);
-      actionsTaken++;
+      const res = await reconcileLiveIssue(token, env, closed.issueNumber, {
+        trigger: "cron",
+        killSwitch: false,
+        nowMs,
+        budget,
+      });
+      if (res.completedCount > 0) {
+        doneSynced.push(closed.issueNumber);
+        if (res.plan?.effects.some((e) => e.kind === "dispatch-pm")) {
+          pmDispatched.push(closed.issueNumber);
+        }
+        actionsTaken++;
+      }
     } catch (err) {
       if (err instanceof SubrequestBudgetError) {
         budgetExhausted = true;
@@ -227,24 +273,26 @@ export const handleScheduled = async (
     }
   }
 
-  // 2. Orphan open agent/issue-* PRs whose linked issue was not in openIssues (verify live state).
-  for (const orphan of board.orphanAgentPrs) {
-    if (actionsTaken >= CRON_LIMITS.maxActionsPerTick || !hasBudget(4)) break;
-    try {
-      const res = await reconcileLiveIssue(token, env, orphan.issueNumber, {
-        trigger: "cron",
-        killSwitch: false,
-        nowMs,
-        budget,
-      });
-      if (res.plan?.effects.some((e) => e.kind === "close-orphan-pr")) {
-        orphanPrsClosed.push(orphan.pr.prNumber);
-        actionsTaken++;
-      }
-    } catch (err) {
-      if (err instanceof SubrequestBudgetError) {
-        budgetExhausted = true;
-        break;
+  // 2. Orphan open agent/issue-* PRs (strictly skipped when openIssuesTruncated=true to fail closed).
+  if (!board.openIssuesTruncated) {
+    for (const orphan of board.orphanAgentPrs) {
+      if (actionsTaken >= CRON_LIMITS.maxActionsPerTick || !hasBudget(4)) break;
+      try {
+        const res = await reconcileLiveIssue(token, env, orphan.issueNumber, {
+          trigger: "cron",
+          killSwitch: false,
+          nowMs,
+          budget,
+        });
+        if (res.plan?.effects.some((e) => e.kind === "close-orphan-pr")) {
+          orphanPrsClosed.push(orphan.pr.prNumber);
+          actionsTaken++;
+        }
+      } catch (err) {
+        if (err instanceof SubrequestBudgetError) {
+          budgetExhausted = true;
+          break;
+        }
       }
     }
   }
@@ -256,7 +304,12 @@ export const handleScheduled = async (
     priority: number;
   }> = [];
   for (const snap of board.openIssues) {
-    const plan = reconcileIssue(snap, { trigger: "cron", killSwitch: false, nowMs });
+    const plan = reconcileIssue(snap, {
+      trigger: "cron",
+      killSwitch: false,
+      nowMs,
+      probeTruncated: true,
+    });
     if (plan.effects.length > 0) {
       candidates.push({ snap, plan, priority: actionPriority(plan.effects) });
     }
@@ -266,12 +319,22 @@ export const handleScheduled = async (
   for (const item of candidates) {
     if (actionsTaken >= CRON_LIMITS.maxActionsPerTick || !hasBudget(2)) break;
     let plan = item.plan;
-    const isMutatingDispatch = plan.effects.some(
-      (e) => e.kind === "dispatch-worker" || e.kind === "dispatch-pm" || e.kind === "add-label",
+    const isMutating = plan.effects.some(
+      (e) =>
+        e.kind === "dispatch-worker" ||
+        e.kind === "dispatch-pm" ||
+        e.kind === "dispatch-review" ||
+        e.kind === "add-label" ||
+        e.kind === "post-comment",
     );
+    // Fail-closed refresh whenever comment history was truncated (on any mutating plan) OR
+    // openPrsTruncated left openPr null (prevents flipping status or launching when an open PR exists).
+    const needsFullRefresh =
+      (isMutating &&
+        (Boolean(item.snap.commentsTruncated) || Boolean(item.snap.openPr?.commentsTruncated))) ||
+      (board.openPrsTruncated && item.snap.openPr === null);
     try {
-      // Refresh full comment history before mutating dispatch/halt when batch snapshot was truncated.
-      if (isMutatingDispatch && item.snap.commentsTruncated) {
+      if (needsFullRefresh) {
         if (!hasBudget(4)) break;
         const fresh = await fetchLiveIssueSnapshot(token, item.snap.issueNumber, { budget });
         if (!fresh) continue;
@@ -303,10 +366,19 @@ export const handleScheduled = async (
   }
 
   // 4. Bounded rescue sweep for open same-repo dependabot/* -> main PRs with auto_merge == null.
-  let depHandled = 0;
+  // Count ONLY real dispatches toward maxDependabotSweepPerTick so terminal/disarmed PRs never starve eligible ones.
+  let depDispatchedCount = 0;
+  let depInspectedCount = 0;
   for (const pr of board.dependabotPrs) {
     if (pr.autoMergeEnabled) continue;
-    if (depHandled >= CRON_LIMITS.maxDependabotSweepPerTick || !hasBudget(3)) break;
+    if (
+      depDispatchedCount >= CRON_LIMITS.maxDependabotSweepPerTick ||
+      depInspectedCount >= MAX_DEPENDABOT_INSPECT_PER_TICK ||
+      !hasBudget(3)
+    ) {
+      break;
+    }
+    depInspectedCount++;
     const pullSummary: DependabotPullSummary = {
       number: pr.prNumber,
       state: "open",
@@ -334,14 +406,38 @@ export const handleScheduled = async (
       );
       if (decision.dispatch === "ci") {
         dependabotDispatched.push(pr.prNumber);
-        depHandled++;
+        depDispatchedCount++;
       } else if (
         decision.reason === "disallowed-files" ||
         decision.reason === "invalid-dependabot-pr" ||
         decision.reason === "fatal-check-disarmed"
       ) {
         dependabotDisarmed.push(pr.prNumber);
-        depHandled++;
+      }
+    } catch (err) {
+      if (err instanceof SubrequestBudgetError) {
+        budgetExhausted = true;
+        break;
+      }
+    }
+  }
+
+  // 5. Stateless recovery of pending client-error-drain requests missed during kill-switch ON or transient webhook errors.
+  for (const snap of board.openIssues) {
+    if (clientErrorRedrives.length >= 2 || !hasBudget(4)) break;
+    const drain = findPendingClientErrorDrain(snap);
+    if (!drain.pending) continue;
+    try {
+      const outcome = await executeClientErrorRedrive(
+        token,
+        env,
+        snap.issueNumber,
+        drain.rearm,
+        nowMs,
+        budget,
+      );
+      if (outcome.action === "dispatched" || outcome.action === "exhausted") {
+        clientErrorRedrives.push(snap.issueNumber);
       }
     } catch (err) {
       if (err instanceof SubrequestBudgetError) {
@@ -363,6 +459,7 @@ export const handleScheduled = async (
       pmDispatched,
       halted,
       statusSynced,
+      ...(clientErrorRedrives.length > 0 ? { clientErrorRedrives } : {}),
     },
     ...(dependabotDispatched.length > 0 || dependabotDisarmed.length > 0
       ? { dependabotSweep: { dispatched: dependabotDispatched, disarmed: dependabotDisarmed } }
