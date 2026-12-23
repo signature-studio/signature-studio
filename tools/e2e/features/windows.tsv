@@ -50,7 +50,7 @@ windows/browser/tab-5	browser	Browser tab 5	the tab strip's picture changes when
 windows/browser/tab-6	browser	Browser tab 6	the tab strip's picture changes when pressed	press slot 1, then slot 6 (cloud); compare strip hashes with the pointer off the tabs; the run fails on any console error (the cloud page's CSP errors are removed by withoutCspBlocked, #1419)
 windows/browser/tab-7	browser	Browser tab 7	the tab strip's picture changes when pressed	press slot 1, then slot 7 (the right side of the cloud tab in the default layout); compare strip hashes with the pointer off the tabs
 windows/browser/tab-8	browser	Browser tab 8	the tab strip's picture changes when pressed	press the tab (the hash of the strip)
-windows/browser/search	browser	Browser: search (type a text)	the list is narrowed	not covered: the Browser's list is not drawn (the web view is not in the runtime)
+windows/browser/search	browser	Browser: search (type a text)	the list is narrowed	type a text that no row has into the Browser's search field: the row count drops below the count before the typing; clear the field: the count is back to the count before
 windows/browser/preview	browser	Browser: preview (a sound)	the preview starts and stops	click Play and Stop on the same Browser row; verify audible output and return to silence
 windows/event/open	event	Event editor: open	the Event editor (TEventEditForm) is in the table	F7 (the piano roll is the event editor's window)
 windows/event/value	event	Event editor: change a value	the value changes	the wheel over the Piano roll (the Event editor's window): 15 notches to one end, then 3 back; the Piano roll's picture changes (its view moves); the picture is still before the wheel
