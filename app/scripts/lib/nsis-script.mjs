@@ -285,13 +285,19 @@ function setOutPathOf(script, n, floor) {
 }
 
 // The $OUTDIR in effect at entry n of the code outside every section: { dir, stop }. dir is the path of its SetOutPath with $INSTDIR expanded.
-// dir is null, with stop (setOutPathOf's stop, or 'outdir-token' when that path refers to $OUTDIR or $_OUTDIR: their values are not tracked here),
-// when it is not derived.
+// When that path refers to $OUTDIR, the $OUTDIR in effect at that SetOutPath is derived the same way and put in its place, so a chain of
+// SetOutPath is followed. dir is null, with stop (setOutPathOf's stop, or 'outdir-token' when that path refers to $_OUTDIR: its value is not
+// tracked here), when it is not derived.
 function outdirAt(script, n, instdir) {
   const k = setOutPathOf(script, n, 0);
   if (k.entry === null) return { dir: null, stop: k.stop };
-  const dir = script.string(script.words[k.entry][1]);
-  if (/\$_?OUTDIR/i.test(dir)) return { dir: null, stop: 'outdir-token' };
+  let dir = script.string(script.words[k.entry][1]);
+  if (/\$_OUTDIR/i.test(dir)) return { dir: null, stop: 'outdir-token' };
+  if (/\$OUTDIR/i.test(dir)) {
+    const outer = outdirAt(script, k.entry, instdir);
+    if (outer.dir === null) return outer;
+    dir = dir.split('$OUTDIR').join(outer.dir);
+  }
   return { dir: dir.split('$INSTDIR').join(instdir), stop: null };
 }
 
