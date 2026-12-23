@@ -643,8 +643,8 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     }
     assert.ok(revYml.includes(`name: ${CHECK_LLM_REVIEW}`), `missing ${CHECK_LLM_REVIEW} in review.yml`);
 
-    // Narrowed E2E scope: pure spec/bridge/docs/guard/non-engine harness diffs require Tier-0 + LLM Review only (zero browser E2E);
-    // runtime/app/e2e/perf-gate/boot-check/smoke diffs still require all 11 sharded Tier-1 E2E checks + Perf Gate.
+    // Narrowed E2E scope: pure spec/bridge/docs/guard/non-CI harness diffs require Tier-0 + LLM Review only (zero browser E2E);
+    // runtime/app/e2e/perf-gate/boot-check/smoke AND all CI-executed Tier-1/deploy harness scripts still require all 11 sharded Tier-1 E2E checks + Perf Gate.
     for (const fastPath of [
       'docs/HARNESS_V3.md',
       'pm-work/project-bridge/src/index.ts',
@@ -652,7 +652,10 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       'spec/ci/workflows.test.mjs',
       'spec/harness/auto-merge.test.mjs',
       'guard/scan.sh',
-      'tools/harness/ci-plan.sh',
+      'tools/harness/diff-review.mjs',
+      'tools/harness/llm-review.mjs',
+      'tools/harness/worker/route.mjs',
+      'tools/harness/pm/index.mjs',
     ]) {
       const s = detectPrScope([{ filename: fastPath }]);
       assert.deepEqual(s, { engineChanged: false, appOrHarnessChanged: false }, `${fastPath} must stay Tier-0 only`);
@@ -664,6 +667,14 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       'tools/perf-gate/run.mjs',
       'tools/boot-check/boot-bundle.mjs',
       'tools/smoke/welcome-flow.mjs',
+      'tools/harness/setup-trusted-ref.sh',
+      'tools/harness/read-endpoint.mjs',
+      'tools/harness/verify-deploy-head.sh',
+      'tools/harness/post-deploy-check.sh',
+      'tools/harness/ci-plan.sh',
+      'tools/harness/merge-gate.sh',
+      'tools/harness/verify-push-merge-group.sh',
+      'tools/harness/run-dependabot-tier0.sh',
     ]) {
       const s = detectPrScope([{ filename: runtimePath }]);
       assert.equal(s.appOrHarnessChanged, true, `${runtimePath} must require Tier-1 E2E + Perf Gate`);

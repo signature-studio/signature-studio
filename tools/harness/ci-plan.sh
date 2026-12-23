@@ -7,6 +7,7 @@
 #   DEPENDABOT_PR    `true` when a pull_request was opened by / actor is dependabot[bot]
 #   T0_RESULT T0_OK T0_ENGINE T0_APP T0_SHA   Tier-0 job result + outputs
 #   BUILD_RESULT BUILD_BUNDLE_HIT ENGINE_KEY  Build Engine & Bundle result + cache hit + bundle cache key
+#   PUSH_MG_VERIFIED                          `true` only when verify-push-merge-group.sh confirmed a passed merge_group run for GITHUB_SHA
 #   VERIFY_DEP_RESULT DEP_HEAD_SHA            Dependabot engine verification result + resolved head
 #   GITHUB_SHA GITHUB_RUN_ID
 # Outputs (stdout + $GITHUB_OUTPUT): mode=engine|app|none, ref, bundle_key, app_dist, sha, skip_tier1=true|false
@@ -17,9 +18,9 @@ mode=none ref="" bundle_key="" app_dist="" sha="" skip_tier1=false
 if [ "${BUILD_RESULT:-}" = "success" ]; then
   mode=engine bundle_key=${ENGINE_KEY:?ENGINE_KEY required when Build Engine succeeded}
   sha=$GITHUB_SHA app_dist="app-dist-engine-$GITHUB_SHA"
-  # push: main only receives commits that just passed merge_group (Ruleset #28476868); when the exact
-  # merge_group engine bundle hit cache and Tier-0 succeeded, deploy directly instead of re-running E2E/Perf.
-  if [ "$EVENT" = "push" ] && [ "${BUILD_BUNDLE_HIT:-}" = "true" ] && [ "${T0_RESULT:-}" = "success" ]; then
+  # Fast-path push: main ONLY when verify-push-merge-group.sh confirmed a passed merge_group ci.yml run
+  # for this exact GITHUB_SHA, Tier-0 passed, AND the exact engine bundle hit cache; otherwise run full Tier-1.
+  if [ "$EVENT" = "push" ] && [ "${PUSH_MG_VERIFIED:-}" = "true" ] && [ "${BUILD_BUNDLE_HIT:-}" = "true" ] && [ "${T0_RESULT:-}" = "success" ]; then
     skip_tier1=true
   fi
 elif [ "${VERIFY_DEP_RESULT:-}" = "success" ] && { [ "$EVENT" = "issue_comment" ] || [ "$EVENT" = "merge_group" ]; }; then
@@ -31,7 +32,7 @@ elif [ "${T0_RESULT:-}" = "success" ] && [ "${T0_ENGINE:-}" != "true" ] && [ "${
   sha=${T0_SHA:?T0_SHA required in app mode}
   mode=app app_dist="app-dist-$sha"
   if [ "$EVENT" = "issue_comment" ] || [ "${T0_OK:-}" = "dependabot" ]; then ref=main; fi
-  if [ "$EVENT" = "push" ]; then
+  if [ "$EVENT" = "push" ] && [ "${PUSH_MG_VERIFIED:-}" = "true" ]; then
     skip_tier1=true
   fi
 fi

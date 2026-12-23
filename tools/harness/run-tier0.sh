@@ -127,7 +127,14 @@ eng_diff=$(git diff --name-only "$ENG_BASE"...HEAD -- \
   'tools/harness/run-engine-*.sh' 'tools/harness/extract-*.sh' tools/harness/bundle-cache-key.sh tools/harness/verify-engine-bundle.sh)
 app_diff=$(git diff --name-only "$BASE"...HEAD -- \
   app/ tools/e2e/ tools/ab/ tools/perf-gate/ tools/boot-check/ tools/smoke/ \
-  .github/workflows/ci.yml .github/actions/)
+  .github/workflows/ci.yml .github/actions/ \
+  tools/harness/setup-trusted-ref.sh tools/harness/read-endpoint.mjs \
+  tools/harness/verify-deploy-head.sh tools/harness/post-deploy-check.sh \
+  tools/harness/ci-plan.sh tools/harness/merge-gate.sh \
+  tools/harness/detect-engine-scope.sh tools/harness/verify-merge-group.mjs \
+  tools/harness/verify-push-merge-group.sh tools/harness/external-extra-mode.mjs \
+  tools/harness/constants.mjs tools/harness/run-scrubbed.sh tools/harness/run-tier0.sh \
+  tools/harness/dependabot-pr.mjs 'tools/harness/run-dependabot-*.sh')
 
 eng=$([ -n "$eng_diff" ] && echo true || echo false)
 app=$([ -n "$app_diff" ] && echo true || echo false)
