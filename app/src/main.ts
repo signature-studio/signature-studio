@@ -20,7 +20,14 @@ import { hashLazyStoredCopy } from './bundle/lazy-cache-hash.ts';
 import { sha256Hex } from './bundle/sha256.ts';
 import type { EngineOptions, Manifest } from './bundle/manifest.ts';
 import { EngineClient, engineFaultPlan, type ExitInfo } from './engine/client.ts';
-import { asksBeforeLeaving, stateAfterFirstPixel, takeSessionLock } from './engine/start-state.ts';
+import {
+  asksBeforeLeaving,
+  leaveGuard,
+  ProjectEdits,
+  projectWritten,
+  stateAfterFirstPixel,
+  takeSessionLock,
+} from './engine/start-state.ts';
 import {
   applyHz,
   HZ_DEFAULT,
@@ -453,10 +460,12 @@ const app: AppApi = {
   whenExited: () => client.whenExited(),
   stop: () => {
     endRequested = true;
+    syncLeaveGuard();
     client.stop();
   },
   exitRequest: () => {
     exitRequested = true;
+    syncLeaveGuard();
     client.exitRequest();
   },
 };
@@ -469,20 +478,24 @@ window.addEventListener('pagehide', () => {
   detachedDesktop.close();
   client.exitRequest();
 });
-// WEB-05: a person who leaves the page while the engine runs and has pressed in it is asked first (the browser's own question). The page's own stop (stop, exitRequest) lifts it, so a reload of a test or a close that the page asked for is not held back.
-window.addEventListener('beforeunload', (e) => {
+// WEB-05: a person who leaves the page with unsaved changes in the running engine is asked first (the browser's own question). The listener exists only while that holds (leaveGuard).
+// The page's own stop (stop, exitRequest) and a restart lift it, so a reload of a test or a close that the page asked for is not held back.
+const setLeaveGuard = leaveGuard(window);
+function syncLeaveGuard(): void {
   const running = clock.startedAt !== null && clock.ended === null && app.error === null;
-  if (
-    !asksBeforeLeaving({
+  setLeaveGuard(
+    asksBeforeLeaving({
       running,
-      edited: personEdited,
+      unsaved: projectEdits.unsaved,
       ending: endRequested || exitRequested || cancelPendingReload !== null,
-    })
-  )
-    return;
-  e.preventDefault();
-  e.returnValue = '';
-});
+    }),
+  );
+}
+/** WEB-05: only a save of a project file (a .flp, not a template) can clear the edits it covers */
+function projectSaved(guestPath: string, revision: number): void {
+  projectWritten(projectEdits, guestPath, revision);
+  syncLeaveGuard();
+}
 
 // decision 0223: the title of the foreground window as the Worker reported it (the page knows no window); the page's own title until there is one
 let osTitle = '';
@@ -527,6 +540,7 @@ function stamp(name: string, at = performance.now()): void {
 function showStopNote(what: string, where: string, stage: StageId | null): void {
   app.error = { what, where };
   clock.error = true;
+  syncLeaveGuard();
   failedStage = stage ?? failedStage ?? 'download';
   stamp('error');
   setState('error', 'failed');
@@ -837,8 +851,8 @@ const clock: EngineClockState = {
 };
 // whether the engine build takes input: known at its first idle (caps.input). Until then the input is sent on: the engine Worker keeps it for the engine (worker.ts EarlyInputs, idle-driver.ts)
 let engineHasInput = true;
-/** WEB-05: the person has pressed a key, a button or typed text in the engine since it started (asksBeforeLeaving) */
-let personEdited = false;
+/** WEB-05: a key, a button or typed text in the engine is treated as a possible project edit */
+const projectEdits = new ProjectEdits();
 const TIME_ORIGIN = performance.timeOrigin; // constant for the document: read once (see input/pointer.ts)
 const nowAbs = (): number => TIME_ORIGIN + performance.now();
 const inputEnabled = (): boolean =>
@@ -855,8 +869,10 @@ function sendRaw(ev: RawInput, from: string, meta?: InputMeta, user = true): voi
     return;
   } // decision 0212: a display change is not a person's input: it is not counted and its answer is not a latency sample
   app.inputEvents++;
-  if ((ev.k === 'key' && ev.kind === IN.KDOWN) || (ev.k === 'mouse' && ev.kind === IN.BDOWN) || ev.k === 'text')
-    personEdited = true;
+  if ((ev.k === 'key' && ev.kind === IN.KDOWN) || (ev.k === 'mouse' && ev.kind === IN.BDOWN) || ev.k === 'text') {
+    projectEdits.edited();
+    syncLeaveGuard();
+  }
   app.latency.sent(seq, tPage, ev, from, meta ?? null);
   lastInput = {
     desc: `${describeRaw(ev)} (${from})`,
@@ -1497,6 +1513,7 @@ const client = new EngineClient({
     fileDlgView.show(id, request);
   },
   savedFile(f) {
+    const revision = projectEdits.revision;
     // OPFS Save targets are already written in place by the engine.
     const target = engineFiles.takePendingSave(f.guestPath);
     addLog(
@@ -1506,6 +1523,7 @@ const client = new EngineClient({
         : `the engine finished writing a file it was asked to save (${f.size} bytes); it is listed under "Files the engine wrote"`,
     );
     if (target === null) {
+      projectSaved(f.guestPath, revision);
       void engineFiles.readSaved(f.opfsPath).then(
         (file) => savedView.addDownload(f, file),
         (e: unknown) => addLog('warn', `The saved file could not be downloaded: ${String(e)}`),
@@ -1513,6 +1531,7 @@ const client = new EngineClient({
       return;
     }
     engineFiles.recordSaved(f);
+    projectSaved(f.guestPath, revision);
     savedView.addPlaced(f, f.opfsPath);
   },
   inputDone: (items) => app.latency.done(items),
@@ -1527,6 +1546,7 @@ const client = new EngineClient({
     detachedDesktop.close();
     if (info.restart && cancelPendingReload === null) {
       endRequested = true; // WEB-05: the page reloads the engine itself; the person is not asked about leaving a restart
+      syncLeaveGuard();
       window.location.reload();
       return;
     }
@@ -1540,6 +1560,7 @@ const client = new EngineClient({
     exitStop = facts.stop;
     exitEvidence = facts.evidence;
     clock.ended = { reason: info.reason, code: info.code };
+    syncLeaveGuard();
     stamp('exit');
     refreshPanels();
     if (info.reason === 'trap') failedStage = 'end';
@@ -1634,10 +1655,12 @@ if (serviceWorker) {
       port.postMessage('abort-reload');
       port.close();
       cancelPendingReload = null;
+      syncLeaveGuard();
       if (app.exit && app.state === 'restarting' && app.error === null) showExitNotice(app.exit);
     };
     const timer = window.setTimeout(cancel, 10_000);
     cancelPendingReload = cancel;
+    syncLeaveGuard();
     port.onmessage = (message) => {
       if (message.data === 'abort-reload') cancel();
     };
@@ -1997,6 +2020,7 @@ async function boot(): Promise<void> {
     setState('running', 'engine starting');
     stamp('engine_start');
     clock.startedAt = nowAbs();
+    syncLeaveGuard();
     perfRecorder.start(clock.startedAt);
     if (apiTraceWanted) client.windowApiTrace(true); // #1347: on before the engine's first instruction, so the start-up's DPI answers are traced
     const startEngineWithDownloads = wireLazyDownloads(lazyRefs, lazyShared, store, recorder, keep);
