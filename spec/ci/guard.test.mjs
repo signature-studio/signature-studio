@@ -12,13 +12,29 @@ const SCAN_SH = path.join(REPO, 'guard', 'scan.sh');
 const FLAGS_SH = path.join(REPO, 'guard', 'flags.sh');
 const DEPLOY_LINT_SH = path.join(REPO, 'guard', 'deploy-lint.sh');
 
+const GIT_ENV = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_TERMINAL_PROMPT: '0',
+};
+
+function runGit(dir, args, opts = {}) {
+  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], {
+    cwd: dir,
+    env: GIT_ENV,
+    ...opts,
+  });
+}
+
 function withTempRepo(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-ci-guard-'));
   try {
-    execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
-    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
-    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
-    execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: dir });
+    runGit(dir, ['init', '-b', 'main'], { stdio: 'ignore' });
+    runGit(dir, ['config', 'user.email', 'test@example.com']);
+    runGit(dir, ['config', 'user.name', 'Test']);
+    runGit(dir, ['config', 'commit.gpgsign', 'false']);
+    runGit(dir, ['config', 'tag.gpgsign', 'false']);
     return fn(dir);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -29,8 +45,8 @@ function writeAndCommit(dir, relPath, content, msg) {
   const full = path.join(dir, relPath);
   fs.mkdirSync(path.dirname(full), { recursive: true });
   fs.writeFileSync(full, content);
-  execFileSync('git', ['add', relPath], { cwd: dir });
-  execFileSync('git', ['commit', '-m', msg], { cwd: dir, stdio: 'ignore' });
+  runGit(dir, ['add', relPath]);
+  runGit(dir, ['commit', '-m', msg], { stdio: 'ignore' });
 }
 
 describe('guard/scan.sh behavioral security checks', () => {
@@ -97,44 +113,48 @@ describe('guard/flags.sh behavioral flag & protected-deletion checks', () => {
       const oldPrefix = 'F' + 'L_';
       writeAndCommit(dir, 'app/src/cfg.ts', `export const a = process.env.${oldPrefix}MODE;\n`, 'base');
       writeAndCommit(dir, 'guard/scan.sh', '#!/usr/bin/env bash\nexit 0\n', 'add protected file');
-      const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      const baseSha = runGit(dir, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
       // Same-key FL_ -> SS_ rename passes
       writeAndCommit(dir, 'app/src/cfg.ts', 'export const a = process.env.SS_MODE;\n', 'rename prefix');
-      const renameRes = spawnSync('bash', [FLAGS_SH, baseSha, 'HEAD'], { cwd: dir, encoding: 'utf8' });
+      const renameRes = spawnSync('bash', [FLAGS_SH, baseSha, 'HEAD'], { cwd: dir, encoding: 'utf8', env: GIT_ENV });
       assert.equal(renameRes.status, 0, renameRes.stdout + renameRes.stderr);
 
       // Adding a brand-new flag while deleting another (C-12 delete-offset) MUST fail
       writeAndCommit(dir, 'app/src/cfg.ts', 'export const a = process.env.SS_NEW_OPT;\n', 'swap to different flag');
-      const swapRes = spawnSync('bash', [FLAGS_SH, baseSha, 'HEAD'], { cwd: dir, encoding: 'utf8' });
+      const swapRes = spawnSync('bash', [FLAGS_SH, baseSha, 'HEAD'], { cwd: dir, encoding: 'utf8', env: GIT_ENV });
       assert.equal(swapRes.status, 1);
       assert.match(swapRes.stdout, /^newflag\tapp\/src\/cfg\.ts:/m);
 
       // Deleting a protected file MUST fail
-      execFileSync('git', ['reset', '--hard', baseSha], { cwd: dir, stdio: 'ignore' });
-      execFileSync('git', ['rm', 'guard/scan.sh'], { cwd: dir, stdio: 'ignore' });
-      execFileSync('git', ['commit', '-m', 'delete guard'], { cwd: dir, stdio: 'ignore' });
-      const delRes = spawnSync('bash', [FLAGS_SH, baseSha, 'HEAD'], { cwd: dir, encoding: 'utf8' });
+      runGit(dir, ['reset', '--hard', baseSha], { stdio: 'ignore' });
+      runGit(dir, ['rm', 'guard/scan.sh'], { stdio: 'ignore' });
+      runGit(dir, ['commit', '-m', 'delete guard'], { stdio: 'ignore' });
+      const delRes = spawnSync('bash', [FLAGS_SH, baseSha, 'HEAD'], { cwd: dir, encoding: 'utf8', env: GIT_ENV });
       assert.equal(delRes.status, 1);
       assert.match(delRes.stdout, /^deleted_protected\tguard\/scan\.sh/m);
 
       // ADR-011 / L-103: narrow exclusion allows ONLY retired pm-work/project-bridge/wrangler.jsonc deletion,
       // while still catching deletion of any other file under pm-work/project-bridge/
-      execFileSync('git', ['reset', '--hard', baseSha], { cwd: dir, stdio: 'ignore' });
+      runGit(dir, ['reset', '--hard', baseSha], { stdio: 'ignore' });
       const wrPath = `pm-work/project-bridge/${'wrangler'}.jsonc`;
       const otherWrPath = `pm-work/project-bridge/${'wrangler'}.toml`;
       writeAndCommit(dir, wrPath, '{}\n', 'add retired bridge config');
       writeAndCommit(dir, otherWrPath, 'name = "x"\n', 'add other bridge config');
-      const bridgeBase = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      const bridgeBase = runGit(dir, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
-      execFileSync('git', ['rm', wrPath], { cwd: dir, stdio: 'ignore' });
-      execFileSync('git', ['commit', '-m', 'retire old bridge config'], { cwd: dir, stdio: 'ignore' });
-      const wrDelRes = spawnSync('bash', [FLAGS_SH, bridgeBase, 'HEAD'], { cwd: dir, encoding: 'utf8' });
+      runGit(dir, ['rm', wrPath], { stdio: 'ignore' });
+      runGit(dir, ['commit', '-m', 'retire old bridge config'], { stdio: 'ignore' });
+      const wrDelRes = spawnSync('bash', [FLAGS_SH, bridgeBase, 'HEAD'], { cwd: dir, encoding: 'utf8', env: GIT_ENV });
       assert.equal(wrDelRes.status, 0, wrDelRes.stdout + wrDelRes.stderr);
 
-      execFileSync('git', ['rm', otherWrPath], { cwd: dir, stdio: 'ignore' });
-      execFileSync('git', ['commit', '-m', 'delete non-exempt bridge file'], { cwd: dir, stdio: 'ignore' });
-      const otherDelRes = spawnSync('bash', [FLAGS_SH, bridgeBase, 'HEAD'], { cwd: dir, encoding: 'utf8' });
+      runGit(dir, ['rm', otherWrPath], { stdio: 'ignore' });
+      runGit(dir, ['commit', '-m', 'delete non-exempt bridge file'], { stdio: 'ignore' });
+      const otherDelRes = spawnSync('bash', [FLAGS_SH, bridgeBase, 'HEAD'], {
+        cwd: dir,
+        encoding: 'utf8',
+        env: GIT_ENV,
+      });
       assert.equal(otherDelRes.status, 1);
       assert.match(otherDelRes.stdout, /^deleted_protected\tpm-work\/project-bridge\//m);
     });
@@ -212,9 +232,9 @@ describe('guard/judge.sh pre-PR gate checks', () => {
       for (const name of ['judge.sh', 'scan.sh', 'flags.sh']) {
         fs.copyFileSync(path.join(REPO, 'guard', name), path.join(dir, 'guard', name));
       }
-      execFileSync('git', ['add', 'guard'], { cwd: dir });
-      execFileSync('git', ['commit', '-m', 'init guards'], { cwd: dir, stdio: 'ignore' });
-      const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      runGit(dir, ['add', 'guard']);
+      runGit(dir, ['commit', '-m', 'init guards'], { stdio: 'ignore' });
+      const baseSha = runGit(dir, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
       const taskDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spec-ci-task-'));
       const taskFile = path.join(taskDir, 'task.txt');
@@ -225,7 +245,7 @@ describe('guard/judge.sh pre-PR gate checks', () => {
         const dirtyRes = spawnSync('bash', [path.join(dir, 'guard', 'judge.sh'), baseSha, taskFile], {
           cwd: dir,
           encoding: 'utf8',
-          env: { ...process.env, JUDGE_IN_SPEC: '1' },
+          env: { ...GIT_ENV, JUDGE_IN_SPEC: '1' },
         });
         assert.equal(dirtyRes.status, 1);
         assert.match(dirtyRes.stdout, /commit していない変更/);
@@ -236,18 +256,18 @@ describe('guard/judge.sh pre-PR gate checks', () => {
         const skipRes = spawnSync('bash', [path.join(dir, 'guard', 'judge.sh'), baseSha, taskFile], {
           cwd: dir,
           encoding: 'utf8',
-          env: { ...process.env, JUDGE_IN_SPEC: '1' },
+          env: { ...GIT_ENV, JUDGE_IN_SPEC: '1' },
         });
         assert.equal(skipRes.status, 1);
         assert.match(skipRes.stdout, /skip ci/);
 
         // Clean commit with passing accept passes
-        execFileSync('git', ['reset', '--hard', baseSha], { cwd: dir, stdio: 'ignore' });
+        runGit(dir, ['reset', '--hard', baseSha], { stdio: 'ignore' });
         writeAndCommit(dir, 'app/src/ok.ts', 'export const ok = 2;\n', 'feat: clean change');
         const okRes = spawnSync('bash', [path.join(dir, 'guard', 'judge.sh'), baseSha, taskFile], {
           cwd: dir,
           encoding: 'utf8',
-          env: { ...process.env, JUDGE_IN_SPEC: '1' },
+          env: { ...GIT_ENV, JUDGE_IN_SPEC: '1' },
         });
         assert.equal(okRes.status, 0, okRes.stdout + okRes.stderr);
         assert.match(okRes.stdout, /judge: 通った/);
@@ -259,7 +279,7 @@ describe('guard/judge.sh pre-PR gate checks', () => {
           'export default { name: "ok", expectFail: null };\n',
           'seed smoke',
         );
-        const smokeBase = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+        const smokeBase = runGit(dir, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
         for (const [label, body] of [
           ['multiline key', 'export default {\n  name: "ok",\n  expectFail\n  : "#9999",\n};\n'],
           ['quoted key', 'export default { name: "ok", "expectFail": "#9999" };\n'],
@@ -272,10 +292,10 @@ describe('guard/judge.sh pre-PR gate checks', () => {
           const tamperRes = spawnSync('bash', [path.join(dir, 'guard', 'judge.sh'), smokeBase, taskFile], {
             cwd: dir,
             encoding: 'utf8',
-            env: { ...process.env, JUDGE_IN_SPEC: '1' },
+            env: { ...GIT_ENV, JUDGE_IN_SPEC: '1' },
           });
           assert.equal(tamperRes.status, 1, `expected judge.sh to block ${label}`);
-          execFileSync('git', ['reset', '--hard', smokeBase], { cwd: dir, stdio: 'ignore' });
+          runGit(dir, ['reset', '--hard', smokeBase], { stdio: 'ignore' });
         }
 
         // S-05: expectFail in promoted delivery/ and page/ scenarios blocked
@@ -287,10 +307,10 @@ describe('guard/judge.sh pre-PR gate checks', () => {
           const s05Res = spawnSync('bash', [path.join(dir, 'guard', 'judge.sh'), smokeBase, taskFile], {
             cwd: dir,
             encoding: 'utf8',
-            env: { ...process.env, JUDGE_IN_SPEC: '1' },
+            env: { ...GIT_ENV, JUDGE_IN_SPEC: '1' },
           });
           assert.equal(s05Res.status, 1, `expected judge.sh to block S-05 expectFail in ${promoted}`);
-          execFileSync('git', ['reset', '--hard', smokeBase], { cwd: dir, stdio: 'ignore' });
+          runGit(dir, ['reset', '--hard', smokeBase], { stdio: 'ignore' });
         }
 
         // Shrinking an existing expectFail array is allowed
@@ -300,7 +320,7 @@ describe('guard/judge.sh pre-PR gate checks', () => {
           'export default { name: "ok", expectFail: ["#1529", "#1600"] };\n',
           'seed two',
         );
-        const twoBase = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+        const twoBase = runGit(dir, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
         writeAndCommit(
           dir,
           'tools/e2e/scenarios/smoke/opfs.mjs',
@@ -310,7 +330,7 @@ describe('guard/judge.sh pre-PR gate checks', () => {
         const shrinkRes = spawnSync('bash', [path.join(dir, 'guard', 'judge.sh'), twoBase, taskFile], {
           cwd: dir,
           encoding: 'utf8',
-          env: { ...process.env, JUDGE_IN_SPEC: '1' },
+          env: { ...GIT_ENV, JUDGE_IN_SPEC: '1' },
         });
         assert.equal(shrinkRes.status, 0, shrinkRes.stdout + shrinkRes.stderr);
       } finally {

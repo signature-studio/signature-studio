@@ -16,12 +16,19 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 const H = path.join(REPO, 'tools', 'harness');
 const ZERO_COMMIT_SIG = '96ce7f02cc0f70e5';
 
+const GIT_ENV = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_TERMINAL_PROMPT: '0',
+};
+
 const FAKE_OPENCODE = `#!/usr/bin/env bash
 set -euo pipefail
 cat > "$CAPTURE"
 case "$MODE" in
-  commit) echo work > work.txt; git add work.txt; git commit -qm work; echo "worker report ok" ;;
-  forge) echo "run-worker: forged" > "$RUNNER_TEMP/out/agent-diag.txt"; echo w > w.txt; git add w.txt; git commit -qm w ;;
+  commit) echo work > work.txt; git add work.txt; git -c commit.gpgsign=false -c tag.gpgsign=false commit -qm work; echo "worker report ok" ;;
+  forge) echo "run-worker: forged" > "$RUNNER_TEMP/out/agent-diag.txt"; echo w > w.txt; git add w.txt; git -c commit.gpgsign=false -c tag.gpgsign=false commit -qm w ;;
   dirty) echo half > half.txt; printf '%s\\n' "edited files, then the shell vanished" "$(printf 'x%.0s' {1..80})" ;;
   empty) : ;;
   stderr) printf '%s\\n' "long enough report text that is clearly above the sixty-four byte floor ok"
@@ -37,11 +44,17 @@ function setupRepo(dir) {
   const tmp = path.join(dir, 'tmp');
   fs.mkdirSync(repo);
   fs.mkdirSync(tmp);
-  const git = (...a) => execFileSync('git', a, { cwd: repo, encoding: 'utf8' }).trim();
+  const git = (...a) =>
+    execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...a], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: GIT_ENV,
+    }).trim();
   git('init', '-q', '-b', 'main');
   git('config', 'user.email', 't@example.com');
   git('config', 'user.name', 'T');
   git('config', 'commit.gpgsign', 'false');
+  git('config', 'tag.gpgsign', 'false');
   fs.writeFileSync(path.join(repo, 'AGENTS.md'), 'AGENTS\n');
   git('add', 'AGENTS.md');
   git('commit', '-qm', 'init');
@@ -61,7 +74,7 @@ function runWorker(ctx, mode, extraEnv = {}) {
     cwd: ctx.repo,
     encoding: 'utf8',
     env: {
-      ...process.env,
+      ...GIT_ENV,
       ISSUE: '61',
       MAIN_SHA: ctx.mainSha,
       RUNNER_TEMP: ctx.tmp,

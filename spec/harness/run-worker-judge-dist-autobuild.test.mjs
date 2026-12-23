@@ -15,6 +15,13 @@ const REAL_JUDGE_SH = path.join(REPO, 'tools', 'harness', 'run-worker-judge.sh')
 const REAL_TASK_ACCEPT = path.join(REPO, 'tools', 'harness', 'task-accept.mjs');
 const REAL_BUNDLE_KEY_SH = path.join(REPO, 'tools', 'harness', 'bundle-cache-key.sh');
 
+const GIT_ENV = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_TERMINAL_PROMPT: '0',
+};
+
 function setupFixture(dir) {
   const trusted = path.join(dir, 'trusted');
   const harnessDir = path.join(trusted, 'tools', 'harness');
@@ -79,11 +86,17 @@ echo "vite build ok"
     "export default { id: 'topbar/sample' };\n",
   );
 
-  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const git = (...args) =>
+    execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: GIT_ENV,
+    }).trim();
   git('init', '-q', '-b', 'main');
   git('config', 'user.email', 'test@example.com');
   git('config', 'user.name', 'Test');
   git('config', 'commit.gpgsign', 'false');
+  git('config', 'tag.gpgsign', 'false');
   git('add', '.');
   git('commit', '-qm', 'base');
   const baseSha = git('rev-parse', 'HEAD');
@@ -120,7 +133,7 @@ function runJudge(fx, dir, { name, accept, extraEnv = {} }) {
     cwd: fx.repo,
     encoding: 'utf8',
     env: {
-      ...process.env,
+      ...GIT_ENV,
       TRUSTED_GITHUB_OUTPUT: ghOut,
       GITHUB_OUTPUT: ghOut,
       LAYER: 'app',

@@ -216,21 +216,28 @@ describe('worker host-v2 cache parity, R2_ARTIFACT isolation & non-engine freshn
         { mode: 0o755 },
       );
 
+      const gitEnv = {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_TERMINAL_PROMPT: '0',
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      };
       const git = (...args) =>
-        execFileSync('git', args, {
+        execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], {
           cwd: repoDir,
           encoding: 'utf8',
-          env: {
-            ...process.env,
-            GIT_AUTHOR_NAME: 'Test',
-            GIT_AUTHOR_EMAIL: 'test@example.com',
-            GIT_COMMITTER_NAME: 'Test',
-            GIT_COMMITTER_EMAIL: 'test@example.com',
-          },
+          env: gitEnv,
         }).trim();
 
       git('init', '-b', 'main');
+      git('config', 'user.name', 'Test');
+      git('config', 'user.email', 'test@example.com');
       git('config', 'commit.gpgsign', 'false');
+      git('config', 'tag.gpgsign', 'false');
       fs.writeFileSync(path.join(repoDir, 'lift', 'sample.c'), 'int v = 1;\n');
       fs.writeFileSync(path.join(repoDir, 'spec', 'ci', 'dummy.txt'), 'ok\n');
       git('add', '.');
@@ -275,7 +282,7 @@ describe('worker host-v2 cache parity, R2_ARTIFACT isolation & non-engine freshn
             cwd: repoDir,
             encoding: 'utf8',
             env: {
-              ...process.env,
+              ...gitEnv,
               RUNNER_TEMP: tmp,
               GITHUB_OUTPUT: ghOut,
               ...envExtra,

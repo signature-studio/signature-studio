@@ -24,6 +24,21 @@ const REPORT_SH = path.join(REPO, 'tools', 'harness', 'worker', 'report.sh');
 const SAMPLE_SHA = 'b7cd3a1e95f1f67b90736daa615e5a5f64cde566';
 const REPO_FULL = 'signature-studio/signature-studio';
 
+const GIT_ENV = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_TERMINAL_PROMPT: '0',
+};
+
+function runGit(cwd, args, opts = {}) {
+  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], {
+    ...(cwd ? { cwd } : {}),
+    env: GIT_ENV,
+    ...opts,
+  });
+}
+
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-mq-guard-'));
   try {
@@ -176,7 +191,7 @@ exit 0
         cwd: repoDir,
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...GIT_ENV,
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: REPO_FULL,
           GH_TOKEN: 'tok',
@@ -207,14 +222,15 @@ exit 0
       fs.mkdirSync(repoDir);
       fs.mkdirSync(tmpDir);
       fs.mkdirSync(binDir);
-      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
-      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
-      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
-      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: repoDir });
+      runGit(repoDir, ['init', '-b', 'main'], { stdio: 'ignore' });
+      runGit(repoDir, ['config', 'user.email', 'test@example.com']);
+      runGit(repoDir, ['config', 'user.name', 'Test']);
+      runGit(repoDir, ['config', 'commit.gpgsign', 'false']);
+      runGit(repoDir, ['config', 'tag.gpgsign', 'false']);
       fs.writeFileSync(path.join(repoDir, 'README.md'), 'init\n');
-      execFileSync('git', ['add', 'README.md'], { cwd: repoDir });
-      execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
-      execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: repoDir });
+      runGit(repoDir, ['add', 'README.md']);
+      runGit(repoDir, ['commit', '-m', 'init'], { stdio: 'ignore' });
+      runGit(repoDir, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
 
       const ghOut = path.join(tmpDir, 'out.env');
       fs.writeFileSync(ghOut, '');
@@ -239,7 +255,7 @@ exit 0
         cwd: repoDir,
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...GIT_ENV,
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: REPO_FULL,
           GH_TOKEN: 'tok',
@@ -268,17 +284,18 @@ describe('worker/open-pr.sh Merge Queue pre-push guard', () => {
       fs.mkdirSync(path.join(tmpDir, 'in'), { recursive: true });
       fs.mkdirSync(binDir, { recursive: true });
 
-      execFileSync('git', ['init', '--bare', remoteDir], { stdio: 'ignore' });
-      execFileSync('git', ['clone', remoteDir, workDir], { stdio: 'ignore' });
-      execFileSync('git', ['checkout', '-b', 'main'], { cwd: workDir, stdio: 'ignore' });
-      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workDir });
-      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workDir });
-      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: workDir });
+      runGit(null, ['init', '--bare', remoteDir], { stdio: 'ignore' });
+      runGit(null, ['clone', remoteDir, workDir], { stdio: 'ignore' });
+      runGit(workDir, ['checkout', '-b', 'main'], { stdio: 'ignore' });
+      runGit(workDir, ['config', 'user.email', 'test@example.com']);
+      runGit(workDir, ['config', 'user.name', 'Test']);
+      runGit(workDir, ['config', 'commit.gpgsign', 'false']);
+      runGit(workDir, ['config', 'tag.gpgsign', 'false']);
       fs.writeFileSync(path.join(workDir, 'README.md'), 'init\n');
-      execFileSync('git', ['add', 'README.md'], { cwd: workDir });
-      execFileSync('git', ['commit', '-m', 'init'], { cwd: workDir, stdio: 'ignore' });
-      execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: workDir, stdio: 'ignore' });
-      const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: workDir, encoding: 'utf8' }).trim();
+      runGit(workDir, ['add', 'README.md']);
+      runGit(workDir, ['commit', '-m', 'init'], { stdio: 'ignore' });
+      runGit(workDir, ['push', '-u', 'origin', 'main'], { stdio: 'ignore' });
+      const baseSha = runGit(workDir, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
       fs.writeFileSync(
         path.join(tmpDir, 'in', 'pr.patch'),
@@ -316,7 +333,7 @@ exit 0
         cwd: workDir,
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...GIT_ENV,
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: REPO_FULL,
           ISSUE: '2252',
@@ -343,7 +360,7 @@ exit 0
       });
       const ghCalls = fs.readFileSync(ghLog, 'utf8');
       assert.doesNotMatch(ghCalls, /\bpr edit\b/, 'open-pr.sh must not call gh pr edit when PR is in Merge Queue');
-      const pushedRef = execFileSync('git', ['ls-remote', '--heads', remoteDir, 'agent/issue-2252'], {
+      const pushedRef = runGit(null, ['ls-remote', '--heads', remoteDir, 'agent/issue-2252'], {
         encoding: 'utf8',
       });
       assert.equal(pushedRef.trim(), '', 'open-pr.sh must not push to an MQ-locked branch');
@@ -359,17 +376,18 @@ exit 0
       fs.mkdirSync(path.join(tmpDir, 'in'), { recursive: true });
       fs.mkdirSync(binDir, { recursive: true });
 
-      execFileSync('git', ['init', '--bare', remoteDir], { stdio: 'ignore' });
-      execFileSync('git', ['clone', remoteDir, workDir], { stdio: 'ignore' });
-      execFileSync('git', ['checkout', '-b', 'main'], { cwd: workDir, stdio: 'ignore' });
-      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workDir });
-      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workDir });
-      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: workDir });
+      runGit(null, ['init', '--bare', remoteDir], { stdio: 'ignore' });
+      runGit(null, ['clone', remoteDir, workDir], { stdio: 'ignore' });
+      runGit(workDir, ['checkout', '-b', 'main'], { stdio: 'ignore' });
+      runGit(workDir, ['config', 'user.email', 'test@example.com']);
+      runGit(workDir, ['config', 'user.name', 'Test']);
+      runGit(workDir, ['config', 'commit.gpgsign', 'false']);
+      runGit(workDir, ['config', 'tag.gpgsign', 'false']);
       fs.writeFileSync(path.join(workDir, 'README.md'), 'init\n');
-      execFileSync('git', ['add', 'README.md'], { cwd: workDir });
-      execFileSync('git', ['commit', '-m', 'init'], { cwd: workDir, stdio: 'ignore' });
-      execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: workDir, stdio: 'ignore' });
-      const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: workDir, encoding: 'utf8' }).trim();
+      runGit(workDir, ['add', 'README.md']);
+      runGit(workDir, ['commit', '-m', 'init'], { stdio: 'ignore' });
+      runGit(workDir, ['push', '-u', 'origin', 'main'], { stdio: 'ignore' });
+      const baseSha = runGit(workDir, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
       fs.writeFileSync(
         path.join(tmpDir, 'in', 'pr.patch'),
@@ -408,7 +426,7 @@ exit 0
         cwd: workDir,
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...GIT_ENV,
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: REPO_FULL,
           ISSUE: '2252',
@@ -421,7 +439,7 @@ exit 0
       assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
       const outcome = JSON.parse(fs.readFileSync(path.join(tmpDir, 'pr-out', 'open-pr.json'), 'utf8'));
       assert.deepEqual(outcome, { issue: 2252, ok: true, pr: 2297 });
-      const pushedRef = execFileSync('git', ['ls-remote', '--heads', remoteDir, 'agent/issue-2252'], {
+      const pushedRef = runGit(null, ['ls-remote', '--heads', remoteDir, 'agent/issue-2252'], {
         encoding: 'utf8',
       });
       assert.match(pushedRef, /refs\/heads\/agent\/issue-2252/);
