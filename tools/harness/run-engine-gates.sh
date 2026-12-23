@@ -81,7 +81,11 @@ else
   bash "$script_dir/run-engine-audit-imports.sh" --out lift/out-app/bundle/win32-imports-audit.tsv
 fi
 
-bash "$script_dir/verify-engine-bundle.sh"
+if [ "${BUNDLE_HIT:-}" = "true" ] && [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ "${PUSH_MG_VERIFIED:-}" = "true" ]; then
+  bash "$script_dir/verify-engine-bundle.sh" --static-only
+else
+  bash "$script_dir/verify-engine-bundle.sh"
+fi
 
 v=$(jq -er .bundle.version lift/out-app/bundle/raw/ss-Oz/manifest.json)
 if [ "${BUNDLE_HIT:-}" != "true" ]; then

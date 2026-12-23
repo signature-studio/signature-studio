@@ -45,10 +45,15 @@ jobs:
     if: github.event_name != 'issue_comment'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
     outputs:
       engine_changed: ${{ steps.detect.outputs.engine_changed }}
       has_dependabot: ${{ steps.verify-mg.outputs.has_dependabot }}
       mg_ok: ${{ steps.verify-mg.outputs.ok }}
+      push_mg_verified: ${{ steps.verify-push-mg.outputs.verified }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -66,6 +71,14 @@ jobs:
           bash tools/harness/setup-trusted-ref.sh cleanup "$RUNNER_TEMP/mg-base"; exit "$rc"
       - id: detect
         run: bash tools/harness/detect-engine-scope.sh
+      - name: Verify passed merge_group run for pushed main SHA
+        id: verify-push-mg
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ENGINE_CHANGED: ${{ steps.detect.outputs.engine_changed }}
+        run: bash tools/harness/verify-push-merge-group.sh
   audit-expect-fail-scan:
     name: Scan E2E expectFail Marks (Zero-Token)
     if: github.event_name != 'issue_comment'
@@ -308,6 +321,7 @@ jobs:
     timeout-minutes: 150
     outputs:
       engine_key: ${{ steps.keys.outputs.engine_key }}
+      bundle_hit: ${{ steps.bundle-hit.outputs.cache-hit }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -351,6 +365,7 @@ jobs:
       - id: fn
         env:
           BUNDLE_HIT: ${{ steps.bundle-hit.outputs.cache-hit }}
+          PUSH_MG_VERIFIED: ${{ needs.scope.outputs.push_mg_verified }}
         run: bash tools/harness/run-engine-gates.sh
       - uses: actions/upload-artifact@v7.0.2
         with:
@@ -378,6 +393,7 @@ jobs:
   plan:
     name: Plan Tier-1 Mode
     needs:
+      - scope
       - tier0
       - build-engine
       - resolve-dependabot
@@ -391,6 +407,7 @@ jobs:
       bundle_key: ${{ steps.plan.outputs.bundle_key }}
       app_dist: ${{ steps.plan.outputs.app_dist }}
       sha: ${{ steps.plan.outputs.sha }}
+      skip_tier1: ${{ steps.plan.outputs.skip_tier1 }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -407,24 +424,42 @@ jobs:
           T0_APP: ${{ needs.tier0.outputs.app_or_harness_changed }}
           T0_SHA: ${{ needs.tier0.outputs.sha }}
           BUILD_RESULT: ${{ needs.build-engine.result }}
+          BUILD_BUNDLE_HIT: ${{ needs.build-engine.outputs.bundle_hit }}
+          PUSH_MG_VERIFIED: ${{ needs.scope.outputs.push_mg_verified }}
           ENGINE_KEY: ${{ needs.build-engine.outputs.engine_key }}
           VERIFY_DEP_RESULT: ${{ needs.verify-dependabot-engine.result }}
           DEP_HEAD_SHA: ${{ needs.resolve-dependabot.outputs.head_sha }}
         run: bash tools/harness/ci-plan.sh
   e2e:
-    name: Tier-1 E2E (${{ contains(matrix.args, 'smoke') && 'smoke' || 'regression' }}-${{ contains(matrix.args, 'dpr1') && 'dpr1' || 'dpr2' }})
+    name: Tier-1 E2E (${{ matrix.name }})
     needs: plan
-    if: "!cancelled() && needs.plan.outputs.mode != '' && needs.plan.outputs.mode != 'none'"
+    if: "!cancelled() && needs.plan.outputs.mode != '' && needs.plan.outputs.mode != 'none' && needs.plan.outputs.skip_tier1 != 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        args:
-          - "--scenarios smoke --displays 4k-dpr1"
-          - "--scenarios smoke --displays 4k-dpr2"
-          - "--scenarios regression --displays 4k-dpr1"
-          - "--scenarios regression --displays 4k-dpr2"
+        include:
+          - name: smoke-dpr1-1of2
+            args: "--scenarios smoke --displays 4k-dpr1 --shard 1/2"
+          - name: smoke-dpr1-2of2
+            args: "--scenarios smoke --displays 4k-dpr1 --shard 2/2"
+          - name: smoke-dpr2-1of2
+            args: "--scenarios smoke --displays 4k-dpr2 --shard 1/2"
+          - name: smoke-dpr2-2of2
+            args: "--scenarios smoke --displays 4k-dpr2 --shard 2/2"
+          - name: regression-dpr1-1of3
+            args: "--scenarios regression --displays 4k-dpr1 --shard 1/3"
+          - name: regression-dpr1-2of3
+            args: "--scenarios regression --displays 4k-dpr1 --shard 2/3"
+          - name: regression-dpr1-3of3
+            args: "--scenarios regression --displays 4k-dpr1 --shard 3/3"
+          - name: regression-dpr2-1of3
+            args: "--scenarios regression --displays 4k-dpr2 --shard 1/3"
+          - name: regression-dpr2-2of3
+            args: "--scenarios regression --displays 4k-dpr2 --shard 2/3"
+          - name: regression-dpr2-3of3
+            args: "--scenarios regression --displays 4k-dpr2 --shard 3/3"
     steps:
       - if: github.event_name == 'issue_comment' || needs.plan.outputs.ref == 'main'
         uses: actions/checkout@v7.0.1
@@ -441,13 +476,13 @@ jobs:
           e2e-args: ${{ matrix.args }}
           bundle-key: ${{ needs.plan.outputs.bundle_key }}
           app-dist-artifact: ${{ needs.plan.outputs.app_dist }}
-          artifact-name: e2e-tier1-${{ contains(matrix.args, 'smoke') && 'smoke' || 'regression' }}-${{ contains(matrix.args, 'dpr1') && 'dpr1' || 'dpr2' }}-${{ needs.plan.outputs.sha }}
+          artifact-name: e2e-tier1-${{ matrix.name }}-${{ needs.plan.outputs.sha }}
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
   perf-gate:
     name: Tier-1 Perf Gate (L-105)
     needs: plan
-    if: "!cancelled() && needs.plan.outputs.mode != '' && needs.plan.outputs.mode != 'none'"
+    if: "!cancelled() && needs.plan.outputs.mode != '' && needs.plan.outputs.mode != 'none' && needs.plan.outputs.skip_tier1 != 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -533,10 +568,16 @@ jobs:
   deploy-prod:
     name: Deploy Production (Worker + engine bundle when changed)
     needs:
+      - tier0
       - plan
       - e2e
       - perf-gate
-    if: "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.e2e.result == 'success' && needs.perf-gate.result == 'success'"
+    if: >-
+      always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && needs.tier0.result == 'success' && needs.plan.result == 'success'
+      && needs.plan.outputs.mode != '' && needs.plan.outputs.mode != 'none'
+      && ((needs.plan.outputs.skip_tier1 == 'true' && needs.e2e.result == 'skipped' && needs.perf-gate.result == 'skipped')
+      || (needs.e2e.result == 'success' && needs.perf-gate.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 25
     environment: production

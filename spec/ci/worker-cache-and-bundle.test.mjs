@@ -83,6 +83,30 @@ describe('worker host-v2 cache parity, R2_ARTIFACT isolation & non-engine freshn
     assert.match(workerVerify, /\[ -s lift\/out-app\/host\/extract-manifest\.sha256 \]/);
   });
 
+  it('uses identical rust-ss-build-v3 cache key excluding lift/crates/**/target/** across all 4 actions so save never poisons restore', () => {
+    const extractRustKey = (actionRelPath) => {
+      const text = fs.readFileSync(path.join(REPO, actionRelPath), 'utf8');
+      const m = /^\s+key:\s*(rust-ss-build-v3-\S[^\n]*)$/m.exec(text);
+      assert.ok(m, `${actionRelPath}: missing rust-ss-build-v3 cache key`);
+      return m[1].trim();
+    };
+    const actions = [
+      '.github/actions/setup-engine-toolchain/action.yml',
+      '.github/actions/save-engine-caches/action.yml',
+      '.github/actions/deploy-worker/action.yml',
+      '.github/actions/restore-engine-worker/action.yml',
+    ];
+    const keys = actions.map(extractRustKey);
+    for (let i = 0; i < actions.length; i += 1) {
+      assert.match(
+        keys[i],
+        /'!lift\/crates\/\*\*\/target\/\*\*'/,
+        `${actions[i]}: rust-ss-build-v3 key must exclude lift/crates/**/target/**`,
+      );
+      assert.equal(keys[i], keys[0], `${actions[i]}: rust-ss-build-v3 key must match ${actions[0]}`);
+    }
+  });
+
   it('keeps zero R2_ARTIFACT secret references in worker.yml and read-only worker restore actions', () => {
     for (const rel of [
       '.github/workflows/worker.yml',
