@@ -27,9 +27,67 @@ export function takeSessionLock(locks: LockManager): Promise<boolean> {
 }
 
 /**
- * WEB-05: leaving the page asks the person first (the browser's own question, no page UI). It does when the engine runs, the person has pressed a key or a button in it since
- * it started (FL gives the page no unsaved-changes signal, so a press is taken as a possible change), and the page is not ending the engine itself (stop, exitRequest).
+ * WEB-05: leaving the page asks the person first (the browser's own question, no page UI). It does when the engine runs, the project has unsaved changes, and the page is not
+ * ending the engine itself (stop, exitRequest). FL gives the page no unsaved-changes signal, so a press in the engine is taken as a change, and a save of the project clears it.
  */
-export function asksBeforeLeaving(s: { running: boolean; edited: boolean; ending: boolean }): boolean {
-  return s.running && s.edited && !s.ending;
+export function asksBeforeLeaving(s: { running: boolean; unsaved: boolean; ending: boolean }): boolean {
+  return s.running && s.unsaved && !s.ending;
+}
+
+/** WEB-05: a Save dialog that names a file in the Templates folder (Data\Templates, and the folders below it) saves a template, not the project */
+function isTemplatePath(guestPath: string): boolean {
+  return /\\data\\templates\\/i.test(guestPath);
+}
+
+/** WEB-05: a file the engine has finished writing is the project's save when it is a .flp and not a template (Save as template). The engine reports every .flp it writes, including one it opened for writing without a dialog (the Recent list; ss_filedlg.h, Issue #2367), so the page keeps no project file: an export, another file or a template is no save */
+export function isProjectSave(guestPath: string): boolean {
+  return guestPath.toLowerCase().endsWith('.flp') && !isTemplatePath(guestPath);
+}
+
+/** WEB-05: a save can finish in OPFS after more input has reached the engine. It only covers the edits known when its bytes arrived. */
+export class ProjectEdits {
+  private editRevision = 0;
+  private savedRevision = 0;
+
+  get revision(): number {
+    return this.editRevision;
+  }
+
+  get unsaved(): boolean {
+    return this.editRevision !== this.savedRevision;
+  }
+
+  edited(): void {
+    this.editRevision++;
+  }
+
+  saved(revision: number): void {
+    if (revision === this.editRevision) this.savedRevision = revision;
+  }
+}
+
+/** WEB-05: a file the engine finished writing clears the edits known when its bytes arrived (revision), when it is the project's save; any other file leaves them */
+export function projectWritten(edits: ProjectEdits, guestPath: string, revision: number): void {
+  if (edits.unsaved && isProjectSave(guestPath)) edits.saved(revision);
+}
+
+/**
+ * WEB-05: the beforeunload listener is added while `asks` holds and removed when it does not, so a page without unsaved changes has no such listener at all.
+ * The returned function takes the new state and changes the listener only when the state changes.
+ */
+export function leaveGuard(target: {
+  addEventListener(type: 'beforeunload', listener: (e: BeforeUnloadEvent) => void): void;
+  removeEventListener(type: 'beforeunload', listener: (e: BeforeUnloadEvent) => void): void;
+}): (asks: boolean) => void {
+  let registered = false;
+  const ask = (e: BeforeUnloadEvent): void => {
+    e.preventDefault();
+    e.returnValue = '';
+  };
+  return (asks) => {
+    if (asks === registered) return;
+    registered = asks;
+    if (asks) target.addEventListener('beforeunload', ask);
+    else target.removeEventListener('beforeunload', ask);
+  };
 }
