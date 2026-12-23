@@ -14,6 +14,67 @@ const RETAIN_SCRIPT = path.join(ACTION_DIR, 'retain-or-clean.sh');
 const MANIFEST = path.join(REPO, 'ci', 'external-extra.tsv');
 const EXT_PLUGINS = path.join(REPO, 'inputs', 'external-plugins.tsv');
 
+const EXTRA_GROUPS = ['small', 'massive-xl', 'kilohearts', 'bundles', 'softube'];
+const GROUP_OUTPUT_KEYS = EXTRA_GROUPS.map((g) => `need_${g.replace(/-/g, '_')}`);
+const EXPECTED_OUTPUT_KEYS = [...GROUP_OUTPUT_KEYS, 'need_any'];
+
+function computeExpectedNeededGroups(manifestPath, extPluginsPath, pluginsDir) {
+  const instGroup = new Map();
+  for (const rawLine of fs.readFileSync(manifestPath, 'utf8').split(/\r?\n/)) {
+    if (!rawLine || rawLine.startsWith('#')) continue;
+    const cols = rawLine.split('\t');
+    if (cols.length !== 5 || !EXTRA_GROUPS.includes(cols[1])) continue;
+    const base = cols[2].replace(/^.*\//, '');
+    if (base) instGroup.set(base, cols[1]);
+  }
+
+  const pairGroups = new Map();
+  if (fs.existsSync(extPluginsPath)) {
+    const extLines = fs.readFileSync(extPluginsPath, 'utf8').split(/\r?\n/);
+    for (let i = 1; i < extLines.length; i += 1) {
+      const line = extLines[i];
+      if (!line || line.startsWith('#')) continue;
+      const cols = line.split('\t');
+      if (cols.length < 10) continue;
+      const group = instGroup.get(cols[1]);
+      if (!group) continue;
+      const sha = cols[9].toLowerCase();
+      const size = cols[4];
+      if (sha.length === 64 && /^[0-9a-f]+$/.test(sha) && /^[1-9][0-9]*$/.test(size)) {
+        const pairKey = `${sha}\t${size}`;
+        if (!pairGroups.has(pairKey)) pairGroups.set(pairKey, new Set());
+        pairGroups.get(pairKey).add(group);
+      }
+    }
+  }
+
+  const needed = new Set();
+  if (fs.existsSync(pluginsDir)) {
+    for (const entry of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const tsvPath = path.join(pluginsDir, entry.name, 'plugin.tsv');
+      if (!fs.existsSync(tsvPath)) continue;
+      for (const line of fs.readFileSync(tsvPath, 'utf8').split(/\r?\n/)) {
+        if (!line || /^\s*$/.test(line) || line.startsWith('#')) continue;
+        const cols = line.split('\t');
+        if (cols[0] === 'key' && cols[1] === 'guest') continue;
+        if (cols.length < 5) continue;
+        const groups = pairGroups.get(`${cols[3].toLowerCase()}\t${cols[4]}`);
+        if (groups) {
+          for (const g of groups) needed.add(g);
+        }
+      }
+    }
+  }
+
+  const expected = {};
+  for (const g of EXTRA_GROUPS) {
+    expected[`need_${g.replace(/-/g, '_')}`] = String(needed.has(g));
+  }
+  expected.need_any = String(needed.size > 0);
+  return expected;
+}
+
 function parseOutputs(stdout) {
   const out = {};
   for (const line of stdout.trim().split(/\r?\n/)) {
@@ -127,22 +188,40 @@ describe('setup-external-extra retention & ci.yml build-engine wiring (S3b / PEX
     assert.match(verifyExtract, /trap 'rm -rf "\$va" lift\/out-app\/external-extra lift\/out-app\/external-vst3;/);
   });
 
-  it('needed-groups.sh resolves zero groups on current main/OTT-only and exact groups for referenced external-extra plugins', () => {
-    const repoRes = spawnSync('bash', [NEEDED_SCRIPT, MANIFEST, EXT_PLUGINS, path.join(REPO, 'lift', 'plugins')], {
+  it('needed-groups.sh resolves zero groups on empty/OTT-only dirs and exact groups for live and synthetic external-extra plugins', () => {
+    const livePluginsDir = path.join(REPO, 'lift', 'plugins');
+    const repoRes = spawnSync('bash', [NEEDED_SCRIPT, MANIFEST, EXT_PLUGINS, livePluginsDir], {
       encoding: 'utf8',
     });
     assert.equal(repoRes.status, 0, repoRes.stderr);
-    assert.deepEqual(parseOutputs(repoRes.stdout), {
-      need_small: 'false',
-      need_massive_xl: 'false',
-      need_kilohearts: 'false',
-      need_bundles: 'false',
-      need_softube: 'false',
-      need_any: 'false',
-    });
+    const repoOut = parseOutputs(repoRes.stdout);
+    assert.deepEqual(Object.keys(repoOut), EXPECTED_OUTPUT_KEYS);
+    for (const key of EXPECTED_OUTPUT_KEYS) {
+      assert.ok(repoOut[key] === 'true' || repoOut[key] === 'false', `${key} must be 'true' or 'false'`);
+    }
+    assert.equal(
+      repoOut.need_any,
+      String(GROUP_OUTPUT_KEYS.some((key) => repoOut[key] === 'true')),
+    );
+    assert.deepEqual(repoOut, computeExpectedNeededGroups(MANIFEST, EXT_PLUGINS, livePluginsDir));
 
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-needed-groups-'));
     try {
+      const emptyPluginsDir = path.join(tmp, 'plugins-empty');
+      fs.mkdirSync(emptyPluginsDir, { recursive: true });
+      const emptyRes = spawnSync('bash', [NEEDED_SCRIPT, MANIFEST, EXT_PLUGINS, emptyPluginsDir], {
+        encoding: 'utf8',
+      });
+      assert.equal(emptyRes.status, 0, emptyRes.stderr);
+      assert.deepEqual(parseOutputs(emptyRes.stdout), {
+        need_small: 'false',
+        need_massive_xl: 'false',
+        need_kilohearts: 'false',
+        need_bundles: 'false',
+        need_softube: 'false',
+        need_any: 'false',
+      });
+
       const pluginsDir = path.join(tmp, 'plugins');
       const header = 'key\tguest\trole\tsha256\tsize\thook\targs\tomit\n';
 
