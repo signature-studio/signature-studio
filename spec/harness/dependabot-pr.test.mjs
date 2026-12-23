@@ -165,12 +165,18 @@ test('run-dependabot-engine-pre.sh unshallows shallow clone, computes true 3-way
       ...process.env,
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_TERMINAL_PROMPT: '0',
       GIT_AUTHOR_NAME: 'test',
       GIT_AUTHOR_EMAIL: 'test@example.invalid',
       GIT_COMMITTER_NAME: 'test',
       GIT_COMMITTER_EMAIL: 'test@example.invalid',
     };
-    const git = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8', env: gitEnv }).trim();
+    const git = (cwd, args) =>
+      execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], {
+        cwd,
+        encoding: 'utf8',
+        env: gitEnv,
+      }).trim();
 
     git(work, ['init', '--bare', bareRepo]);
     git(work, ['clone', bareRepo, seedRepo]);
@@ -359,13 +365,19 @@ test('run-dependabot-tier0.sh unshallows, runs guard/flags.sh against merge-base
       ...process.env,
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_TERMINAL_PROMPT: '0',
       GIT_CONFIG_PARAMETERS: "'commit.gpgsign=false' 'tag.gpgSign=false'",
       GIT_AUTHOR_NAME: 'test',
       GIT_AUTHOR_EMAIL: 'test@example.invalid',
       GIT_COMMITTER_NAME: 'test',
       GIT_COMMITTER_EMAIL: 'test@example.invalid',
     };
-    const git = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8', env: gitEnv }).trim();
+    const git = (cwd, args) =>
+      execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], {
+        cwd,
+        encoding: 'utf8',
+        env: gitEnv,
+      }).trim();
     const writeFile = (root, rel, body, mode) => {
       const full = path.join(root, rel);
       mkdirSync(path.dirname(full), { recursive: true });

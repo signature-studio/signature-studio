@@ -41,6 +41,21 @@ const CLI_PATH = path.join(REPO, 'tools', 'harness', 'worker-handoff.mjs');
 const PREPARE_BRANCH_SH = path.join(REPO, 'tools', 'harness', 'prepare-worker-branch.sh');
 const FORMAT_PR_BODY_SH = path.join(REPO, 'tools', 'harness', 'format-pr-body.sh');
 
+const GIT_ENV = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_TERMINAL_PROMPT: '0',
+};
+
+function runGit(cwd, args, opts = {}) {
+  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], {
+    ...(cwd ? { cwd } : {}),
+    env: GIT_ENV,
+    ...opts,
+  });
+}
+
 test('worker-handoff: buildWorkerOpenCodeConfig loads Tier-2 policies and fails closed on missing slow model', () => {
   // opencode-v3.jsonc must parse with strict JSON.parse after stripping // comment lines only (zero trailing commas)
   const rawJsonc = fs.readFileSync(path.join(REPO, 'tools', 'harness', 'opencode-v3.jsonc'), 'utf8');
@@ -587,12 +602,13 @@ test('worker-handoff & prepare-worker-branch.sh: fail-closed metadata gating and
     const workDir = path.join(tmp, 'work');
     const binDir = path.join(tmp, 'bin');
     fs.mkdirSync(binDir, { recursive: true });
-    execFileSync('git', ['init', '--bare', bareDir], { stdio: 'ignore' });
-    execFileSync('git', ['clone', bareDir, workDir], { stdio: 'ignore' });
-    const gitIn = (args) =>
-      execFileSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: workDir, encoding: 'utf8' }).trim();
+    runGit(null, ['init', '--bare', bareDir], { stdio: 'ignore' });
+    runGit(null, ['clone', bareDir, workDir], { stdio: 'ignore' });
+    const gitIn = (args) => runGit(workDir, args, { encoding: 'utf8' }).trim();
     gitIn(['config', 'user.name', 'Test']);
     gitIn(['config', 'user.email', 'test@example.com']);
+    gitIn(['config', 'commit.gpgsign', 'false']);
+    gitIn(['config', 'tag.gpgsign', 'false']);
     gitIn(['checkout', '-b', 'main']);
     fs.writeFileSync(path.join(workDir, 'base.txt'), 'base v1\n');
     gitIn(['add', 'base.txt']);
@@ -660,7 +676,7 @@ process.exit(0);
         cwd: workDir,
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...GIT_ENV,
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: 'signature-studio/signature-studio',
           RUNNER_TEMP: scTmp,

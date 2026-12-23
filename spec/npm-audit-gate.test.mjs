@@ -11,11 +11,16 @@ const gitEnv = {
   ...process.env,
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_TERMINAL_PROMPT: '0',
   GIT_CONFIG_PARAMETERS: "'commit.gpgsign=false' 'tag.gpgSign=false'",
 };
 
 function runGit(cwd, ...args) {
-  return execFileSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' }).trim();
+  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], {
+    cwd,
+    env: gitEnv,
+    encoding: 'utf8',
+  }).trim();
 }
 
 function writeFakeNpm(binDir, { auditCallsLog, auditEnvLog, auditScriptBody }) {

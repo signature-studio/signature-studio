@@ -11,11 +11,28 @@ import { EXTERNAL_EXTRA_DATA_FILES, evaluateExternalExtraMode } from '../../tool
 
 const REPO_NAME = 'signature-studio/signature-studio';
 
+const GIT_ENV = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_TERMINAL_PROMPT: '0',
+};
+
 function runGit(dir, args) {
   return execFileSync(
     'git',
-    ['-c', 'user.email=test@example.invalid', '-c', 'user.name=Test', '-c', 'commit.gpgsign=false', ...args],
-    { cwd: dir, encoding: 'utf8' },
+    [
+      '-c',
+      'user.email=test@example.invalid',
+      '-c',
+      'user.name=Test',
+      '-c',
+      'commit.gpgsign=false',
+      '-c',
+      'tag.gpgsign=false',
+      ...args,
+    ],
+    { cwd: dir, encoding: 'utf8', env: GIT_ENV },
   ).trim();
 }
 

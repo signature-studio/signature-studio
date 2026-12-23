@@ -18,6 +18,21 @@ const RUN_WORKER = path.join(REPO, 'tools', 'harness', 'run-worker.sh');
 const SHA_TARGET = '1'.repeat(40);
 const SHA_AHEAD = '2'.repeat(40);
 
+const GIT_ENV = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_TERMINAL_PROMPT: '0',
+};
+
+function runGit(cwd, args, opts = {}) {
+  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], {
+    ...(cwd ? { cwd } : {}),
+    env: GIT_ENV,
+    ...opts,
+  });
+}
+
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-v3-deploy-'));
   try {
@@ -700,26 +715,31 @@ describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', ()
       const wtDir = path.join(dir, 'trusted-wt');
       const ghOut = path.join(dir, 'gh.out');
       fs.mkdirSync(repoDir);
-      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
-      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
-      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
-      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: repoDir });
+      runGit(repoDir, ['init', '-b', 'main'], { stdio: 'ignore' });
+      runGit(repoDir, ['config', 'user.email', 'test@example.com']);
+      runGit(repoDir, ['config', 'user.name', 'Test']);
+      runGit(repoDir, ['config', 'commit.gpgsign', 'false']);
+      runGit(repoDir, ['config', 'tag.gpgsign', 'false']);
       fs.writeFileSync(path.join(repoDir, 'AGENTS.md'), '# trusted agents\n');
-      execFileSync('git', ['add', 'AGENTS.md'], { cwd: repoDir });
-      execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
-      const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+      runGit(repoDir, ['add', 'AGENTS.md']);
+      runGit(repoDir, ['commit', '-m', 'init'], { stdio: 'ignore' });
+      const headSha = runGit(repoDir, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
       const create = spawnSync('bash', [SETUP_TRUSTED_REF, 'create', wtDir, '--ref', 'HEAD', '--github-output'], {
         cwd: repoDir,
         encoding: 'utf8',
-        env: { ...process.env, GITHUB_OUTPUT: ghOut },
+        env: { ...GIT_ENV, GITHUB_OUTPUT: ghOut },
       });
       assert.equal(create.status, 0, create.stderr);
       assert.equal(create.stdout.trim(), headSha);
       assert.equal(fs.readFileSync(path.join(wtDir, 'AGENTS.md'), 'utf8'), '# trusted agents\n');
       assert.match(fs.readFileSync(ghOut, 'utf8'), new RegExp(`trusted_sha=${headSha}`));
 
-      const clean = spawnSync('bash', [SETUP_TRUSTED_REF, 'cleanup', wtDir], { cwd: repoDir, encoding: 'utf8' });
+      const clean = spawnSync('bash', [SETUP_TRUSTED_REF, 'cleanup', wtDir], {
+        cwd: repoDir,
+        encoding: 'utf8',
+        env: GIT_ENV,
+      });
       assert.equal(clean.status, 0, clean.stderr);
       assert.equal(fs.existsSync(wtDir), false);
     });
@@ -1198,14 +1218,15 @@ exit 0
       const tmpDir = path.join(dir, 'tmp');
       fs.mkdirSync(repoDir);
       fs.mkdirSync(tmpDir);
-      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
-      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
-      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
-      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: repoDir });
+      runGit(repoDir, ['init', '-b', 'main'], { stdio: 'ignore' });
+      runGit(repoDir, ['config', 'user.email', 'test@example.com']);
+      runGit(repoDir, ['config', 'user.name', 'Test']);
+      runGit(repoDir, ['config', 'commit.gpgsign', 'false']);
+      runGit(repoDir, ['config', 'tag.gpgsign', 'false']);
       fs.writeFileSync(path.join(repoDir, 'AGENTS.md'), 'IMMUTABLE_MAIN_AGENTS_SENTINEL\n');
-      execFileSync('git', ['add', 'AGENTS.md'], { cwd: repoDir });
-      execFileSync('git', ['commit', '-m', 'main init'], { cwd: repoDir, stdio: 'ignore' });
-      const mainSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+      runGit(repoDir, ['add', 'AGENTS.md']);
+      runGit(repoDir, ['commit', '-m', 'main init'], { stdio: 'ignore' });
+      const mainSha = runGit(repoDir, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
       // Tamper with working-tree AGENTS.md on worker branch
       fs.writeFileSync(path.join(repoDir, 'AGENTS.md'), 'TAMPERED_WORKER_AGENTS_IGNORE_RULES\n');
@@ -1223,7 +1244,7 @@ cat > ${JSON.stringify(captureFile)}
 env > ${JSON.stringify(envFile)}
 echo "work" > work.txt
 git add work.txt
-git commit -m "worker commit" >/dev/null
+git -c commit.gpgsign=false -c tag.gpgsign=false commit -m "worker commit" >/dev/null
 echo "worker report ok"
 `,
         { mode: 0o755 },
@@ -1233,7 +1254,7 @@ echo "worker report ok"
         cwd: repoDir,
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...GIT_ENV,
           ISSUE: '55',
           MAIN_SHA: mainSha,
           RUNNER_TEMP: tmpDir,
@@ -1260,14 +1281,15 @@ echo "worker report ok"
       fs.mkdirSync(repoDir);
       fs.mkdirSync(tmpDir);
       fs.mkdirSync(binDir);
-      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
-      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
-      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
-      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: repoDir });
+      runGit(repoDir, ['init', '-b', 'main'], { stdio: 'ignore' });
+      runGit(repoDir, ['config', 'user.email', 'test@example.com']);
+      runGit(repoDir, ['config', 'user.name', 'Test']);
+      runGit(repoDir, ['config', 'commit.gpgsign', 'false']);
+      runGit(repoDir, ['config', 'tag.gpgsign', 'false']);
       fs.writeFileSync(path.join(repoDir, 'AGENTS.md'), 'AGENTS\n');
-      execFileSync('git', ['add', 'AGENTS.md'], { cwd: repoDir });
-      execFileSync('git', ['commit', '-m', 'main init'], { cwd: repoDir, stdio: 'ignore' });
-      const mainSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+      runGit(repoDir, ['add', 'AGENTS.md']);
+      runGit(repoDir, ['commit', '-m', 'main init'], { stdio: 'ignore' });
+      const mainSha = runGit(repoDir, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
       fs.writeFileSync(path.join(tmpDir, 'task.md'), 'Fix bug\n');
 
       const opMarker = path.join(tmpDir, 'opencode-ran');
@@ -1281,7 +1303,7 @@ touch ${JSON.stringify(opMarker)}
 env > ${JSON.stringify(envFile)}
 echo "work" > work.txt
 git add work.txt
-git commit -m "worker commit" >/dev/null
+git -c commit.gpgsign=false -c tag.gpgsign=false commit -m "worker commit" >/dev/null
 `,
         { mode: 0o755 },
       );
@@ -1294,7 +1316,7 @@ git commit -m "worker commit" >/dev/null
         cwd: repoDir,
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...GIT_ENV,
           ISSUE: '2273',
           MAIN_SHA: mainSha,
           RUNNER_TEMP: tmpDir,
@@ -1309,7 +1331,7 @@ git commit -m "worker commit" >/dev/null
 
       // 2. Missing issue.json without GH_REPO/GH_TOKEN -> fails closed before opencode with exit 0 + ok=false
       fs.unlinkSync(path.join(tmpDir, 'issue.json'));
-      const missingEnv = { ...process.env };
+      const missingEnv = { ...GIT_ENV };
       delete missingEnv.GH_REPO;
       delete missingEnv.GH_TOKEN;
       const missingGhOut = path.join(tmpDir, 'missing-gh-out.txt');
@@ -1428,17 +1450,18 @@ echo '{"number":2273,"state":"closed","body":"aborted"}'
       const binDir = path.join(dir, 'bin');
       fs.mkdirSync(path.join(tmpDir, 'in'), { recursive: true });
       fs.mkdirSync(binDir, { recursive: true });
-      execFileSync('git', ['init', '--bare', remoteDir], { stdio: 'ignore' });
-      execFileSync('git', ['clone', remoteDir, workDir], { stdio: 'ignore' });
-      execFileSync('git', ['checkout', '-b', 'main'], { cwd: workDir, stdio: 'ignore' });
-      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workDir });
-      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workDir });
-      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: workDir });
+      runGit(null, ['init', '--bare', remoteDir], { stdio: 'ignore' });
+      runGit(null, ['clone', remoteDir, workDir], { stdio: 'ignore' });
+      runGit(workDir, ['checkout', '-b', 'main'], { stdio: 'ignore' });
+      runGit(workDir, ['config', 'user.email', 'test@example.com']);
+      runGit(workDir, ['config', 'user.name', 'Test']);
+      runGit(workDir, ['config', 'commit.gpgsign', 'false']);
+      runGit(workDir, ['config', 'tag.gpgsign', 'false']);
       fs.writeFileSync(path.join(workDir, 'README.md'), 'init\n');
-      execFileSync('git', ['add', 'README.md'], { cwd: workDir });
-      execFileSync('git', ['commit', '-m', 'init'], { cwd: workDir, stdio: 'ignore' });
-      execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: workDir, stdio: 'ignore' });
-      const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: workDir, encoding: 'utf8' }).trim();
+      runGit(workDir, ['add', 'README.md']);
+      runGit(workDir, ['commit', '-m', 'init'], { stdio: 'ignore' });
+      runGit(workDir, ['push', '-u', 'origin', 'main'], { stdio: 'ignore' });
+      const baseSha = runGit(workDir, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
       // Build a patch touching .github/workflows/evil.yml PLUS 2,200 long paths (>150 KiB total names) to trigger SIGPIPE on any piped grep -q
       const patchChunks = [
@@ -1468,7 +1491,7 @@ exit 0
         cwd: workDir,
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...GIT_ENV,
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: 'signature-studio/signature-studio',
           ISSUE: '99',
@@ -1486,7 +1509,7 @@ exit 0
       assert.match(res.stdout, /must not modify \.github\/workflows/);
       const outcome = JSON.parse(fs.readFileSync(path.join(tmpDir, 'pr-out', 'open-pr.json'), 'utf8'));
       assert.equal(outcome.ok, false);
-      const headRef = execFileSync('git', ['ls-remote', '--heads', remoteDir, 'agent/issue-99'], { encoding: 'utf8' });
+      const headRef = runGit(null, ['ls-remote', '--heads', remoteDir, 'agent/issue-99'], { encoding: 'utf8' });
       assert.equal(headRef.trim(), '', 'open-pr.sh must never push a forbidden branch');
     });
   });
