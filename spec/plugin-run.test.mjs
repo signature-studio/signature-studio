@@ -28,7 +28,7 @@ try {
   console.log(`FAIL 道具が読めない: ${e.message.split('\n')[0]}`);
   process.exit(1);
 }
-const { keyOf, isExternalVst3Guest, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, pluginKindOf, isSilentUtilityPlugin, isSilenceOnlyFailure, requiresAudioFor, parseCliArgs, readExternalPresetFromBundle, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, emitFailCapture, selectTargetAttempt, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
+const { keyOf, externalVst3Stem, isExternalVst3Guest, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, pluginKindOf, isSilentUtilityPlugin, isSilenceOnlyFailure, requiresAudioFor, parseCliArgs, readExternalPresetFromBundle, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, emitFailCapture, selectTargetAttempt, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
 const flp = await import(pathToFileURL(path.join(ROOT, 'tools/plugin-run/flp.mjs')).href);
 
 // 1) 存在しない名前は 1 で止まる(標準出力は空。バンドルの場所は読まれないので、在るディレクトリを渡す)
@@ -1545,18 +1545,23 @@ try {
         }
       };
 
-      // q1: isExternalVst3Guest & effectRows() derive .vst3 stem + isExternal=true for OTT, kHs Filter, Vital while rejecting path traversal and leaving built-in Fruity plugins unchanged
-      ok('external VST3: isExternalVst3Guest matches VST3\\<Name>.vst3 and rejects path traversal, slashes, malformed, and built-in paths',
+      // q1: externalVst3Stem, isExternalVst3Guest & effectRows() derive .vst3 stem + isExternal=true for OTT, kHs Filter, Vital while rejecting path traversal, nested paths, and leaving built-in Fruity plugins unchanged
+      ok('external VST3: isExternalVst3Guest and externalVst3Stem match VST3\\<Name>.vst3 and reject path traversal, slashes, malformed, nested, and built-in paths',
         isExternalVst3Guest('VST3\\OTT.vst3') === true &&
+        externalVst3Stem('VST3\\OTT.vst3') === 'OTT' &&
         isExternalVst3Guest('VST3\\kHs Filter.vst3') === true &&
+        externalVst3Stem('VST3\\kHs Filter.vst3') === 'kHs Filter' &&
         isExternalVst3Guest('VST3\\Vital.vst3') === true &&
+        externalVst3Stem('VST3\\Vital.vst3') === 'Vital' &&
         isExternalVst3Guest('VST3\\.vst3') === false &&
+        externalVst3Stem('VST3\\.vst3') === null &&
         isExternalVst3Guest('VST3\\..vst3') === false &&
         isExternalVst3Guest('VST3\\a/../../x.vst3') === false &&
         isExternalVst3Guest('VST3\\a..b.vst3') === false &&
         isExternalVst3Guest('VST3\\sub\\OTT.vst3') === false &&
         isExternalVst3Guest('VST3\\OTT.dll') === false &&
-        isExternalVst3Guest('Plugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll') === false);
+        isExternalVst3Guest('Plugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll') === false &&
+        externalVst3Stem('Plugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll') === null);
 
       const synthPluginsDir = path.join(tmpQ, 'plugins');
       const writePluginTsv = (folder, bodyLines) => {
@@ -1607,14 +1612,17 @@ try {
       }
       const liveBuiltinRows = rows.filter((r) => !isExternalVst3Guest(liveGuestByRow.get(`${r.folder}\0${r.key}`)));
       const liveExternalRows = rows.filter((r) => isExternalVst3Guest(liveGuestByRow.get(`${r.folder}\0${r.key}`)));
-      ok('external VST3: real repo built-in rows have isExternal=false, any external VST3 rows have isExternal=true with valid stem, and absent external names fail closed in resolveNames',
+      const independentVst3Re = /^VST3\\([^\\/.][^\\]*)\.vst3$/i;
+      ok('external VST3: real repo built-in rows have isExternal=false, live external VST3 rows match independent 2-segment path oracle (including OTT), and absent external names fail closed in resolveNames',
         rows.every((r) => liveGuestByRow.has(`${r.folder}\0${r.key}`)) &&
         liveBuiltinRows.some((r) => r.folder === 'fruity-balance') &&
         liveBuiltinRows.some((r) => r.folder === 'sytrus') &&
         liveBuiltinRows.every((r) => r.isExternal === false) &&
+        liveExternalRows.some((r) => r.folder === 'ott' && r.name === 'OTT') &&
         liveExternalRows.every((r) => {
           const guest = liveGuestByRow.get(`${r.folder}\0${r.key}`);
-          return r.isExternal === true && r.name.length > 0 && guest.slice(0, 5).toUpperCase() === 'VST3\\' && guest.slice(-5).toLowerCase() === '.vst3' && guest.slice(5, -5) === r.name;
+          const m = independentVst3Re.exec(guest);
+          return r.isExternal === true && m !== null && m[1] === r.name && !r.name.includes('..');
         }) &&
         assertThrows(
           () => resolveNames(['__nonexistent_external_vst3__'], rows),

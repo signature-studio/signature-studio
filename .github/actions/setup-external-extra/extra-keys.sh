@@ -3,8 +3,8 @@
 # (origin/main on pull_request/merge_group, else HEAD). Data files (ci/external-extra.tsv, ci/artifacts.lock) come from
 # the trusted ref, except L-133b trusted-operator data-only pull_request mode (external-extra-mode.mjs => use_head=true)
 # which reads them from HEAD. When RETAIN_NEEDED=true, also resolves groups referenced by lift/plugins/*/plugin.tsv.
-# outputs ($GITHUB_OUTPUT): small, massive_xl, kilohearts, bundles, softube,
-#   need_small, need_massive_xl, need_kilohearts, need_bundles, need_softube, need_any
+# outputs ($GITHUB_OUTPUT): per-group key digests, groups (comma-separated manifest groups),
+#   need_<group> for each declared group in ci/external-extra.tsv, and need_any
 set -euo pipefail
 action_dir=$(cd "$(dirname "$0")" && pwd)
 tm="$RUNNER_TEMP/trusted-main-ext-keys"
@@ -16,10 +16,21 @@ if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] \
     node "$tm/tools/harness/external-extra-mode.mjs") && [ "$mode" = "use_head=true" ]; then
   data_dir="$PWD"
 fi
-bash "$tm/tools/harness/extract-external-extra.sh" --keys "$data_dir/ci/external-extra.tsv" "$data_dir/ci/artifacts.lock" \
+manifest="$data_dir/ci/external-extra.tsv"
+manifest_groups=$(bash "$action_dir/manifest-groups.sh" "$manifest")
+[ -n "$manifest_groups" ] || { echo "setup-external-extra: no valid group rows in manifest" >&2; exit 1; }
+mapfile -t groups <<< "$manifest_groups"
+bash "$tm/tools/harness/extract-external-extra.sh" --keys "$manifest" "$data_dir/ci/artifacts.lock" \
   "$tm/tools/harness/extract-external-extra.sh" >> "$GITHUB_OUTPUT"
+(
+  IFS=,
+  printf 'groups=%s\n' "${groups[*]}"
+) >> "$GITHUB_OUTPUT"
 if [ "${RETAIN_NEEDED:-false}" = "true" ]; then
-  bash "$action_dir/needed-groups.sh" "$data_dir/ci/external-extra.tsv" "inputs/external-plugins.tsv" "lift/plugins" >> "$GITHUB_OUTPUT"
+  bash "$action_dir/needed-groups.sh" "$manifest" "inputs/external-plugins.tsv" "lift/plugins" >> "$GITHUB_OUTPUT"
 else
-  printf 'need_small=false\nneed_massive_xl=false\nneed_kilohearts=false\nneed_bundles=false\nneed_softube=false\nneed_any=false\n' >> "$GITHUB_OUTPUT"
+  for g in "${groups[@]}"; do
+    printf 'need_%s=false\n' "${g//-/_}" >> "$GITHUB_OUTPUT"
+  done
+  printf 'need_any=false\n' >> "$GITHUB_OUTPUT"
 fi
