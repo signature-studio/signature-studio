@@ -15,7 +15,7 @@
  *   host file   an absolute path, or a path relative to $SS_VFS_SEED_ROOT (an absolute directory; a relative path without it, or with a
  *               ".." component, is refused). The repository holds no absolute host path.
  *   SHA-256     checked when the guest first reads the file (#1345: the start-up neither reads nor hashes the files of the list; pack-seed.mjs
- *               checks them when the pack is made). A file that cannot be stat'ed, one over 64 MiB, or a duplicate guest path stops the harness
+ *               checks them when the pack is made). A file that cannot be stat'ed, one over 128 MiB, or a duplicate guest path stops the harness
  *               by name before the guest runs; a mismatch stops the run by name at that read.
  * Decision 0129 (PROVISIONAL, an extension of this mechanism): a line whose guest path ends with a backslash and whose two other fields are both the single character '-' makes the directory (and the
  * directories above it) without any file in it: the installed product has directories that hold files this list does not give, and the guest looks at the directory itself (GetFileAttributesW,
@@ -44,7 +44,7 @@
 #define VFS_SEED_ROOT_ENV "SS_VFS_SEED_ROOT"
 
 #define VS_MAX_ENTRIES 4096   /* #1605: was 2048 (the second wave's Data makes about 2,190 rows); decision 0129: was 256 */
-#define VS_MAX_FILE_BYTES (UINT64_C(64) << 20)
+#define VS_MAX_FILE_BYTES (UINT64_C(128) << 20)   /* #2893: was 64 MiB; the shared core of an external plugin (HeartCore.core_64) is 76,642,304 B */
 #define VS_GUEST_MAX 259        /* UTF-16 code units of a guest path (decision 0178: the list is UTF-8, so a path of up to 259 units can take 3 bytes per unit) */
 #define VS_GUEST_BYTES (VS_GUEST_MAX * 3 + 1)
 #define VS_HOST_MAX 4096
@@ -257,7 +257,7 @@ static int vs_read_host(const char *list, unsigned line, vs_entry *e)
     size_t got;
     if (stat(e->host, &st) != 0) return vs_fail(list, line, "cannot stat the host file %s", e->host);
     if (!S_ISREG(st.st_mode)) return vs_fail(list, line, "the host file %s is not a regular file", e->host);
-    if ((uint64_t)st.st_size > VS_MAX_FILE_BYTES) return vs_fail(list, line, "the host file %s is larger than 64 MiB", e->host);
+    if ((uint64_t)st.st_size > VS_MAX_FILE_BYTES) return vs_fail(list, line, "the host file %s is larger than %llu MiB", e->host, (unsigned long long)(VS_MAX_FILE_BYTES >> 20));
     e->size = (size_t)st.st_size;
     e->data = malloc(e->size ? e->size : 1);
     if (!e->data) return vs_fail(list, line, "out of memory for %s", e->host);
@@ -454,12 +454,12 @@ static int vs_ensure_dirs(const char *list, const vs_entry *e, size_t *ndirs)
     return 0;
 }
 
-/* #1345: a file row's host file is a regular file of at most 64 MiB (checked for every row before anything is put) */
+/* #1345: a file row's host file is a regular file of at most 128 MiB (checked for every row before anything is put) */
 static int vs_host_check(const char *list, const vs_entry *e)
 {
     struct stat st;
     if (stat(e->host, &st) != 0 || !S_ISREG(st.st_mode)) return vs_fail(list, e->line, "cannot stat the host file %s", e->host);
-    if ((uint64_t)st.st_size > VS_MAX_FILE_BYTES) return vs_fail(list, e->line, "the host file %s is larger than 64 MiB", e->host);
+    if ((uint64_t)st.st_size > VS_MAX_FILE_BYTES) return vs_fail(list, e->line, "the host file %s is larger than %llu MiB", e->host, (unsigned long long)(VS_MAX_FILE_BYTES >> 20));
     return 0;
 }
 
@@ -473,7 +473,7 @@ static int vs_put_lazy_file(const char *list, vs_entry *e, size_t *ndirs)
     size_t hl = strlen(e->host);
     int id, rc;
     if (stat(e->host, &st) != 0 || !S_ISREG(st.st_mode)) return vs_fail(list, e->line, "cannot stat the host file %s", e->host);
-    if ((uint64_t)st.st_size > VS_MAX_FILE_BYTES) return vs_fail(list, e->line, "the host file %s is larger than 64 MiB", e->host);
+    if ((uint64_t)st.st_size > VS_MAX_FILE_BYTES) return vs_fail(list, e->line, "the host file %s is larger than %llu MiB", e->host, (unsigned long long)(VS_MAX_FILE_BYTES >> 20));
     if (vl_n_streams >= VL_REG_MAX) return vs_fail(list, e->line, "more than %u seed files", (unsigned)VL_REG_MAX);
     if (vs_ensure_dirs(list, e, ndirs) != 0) return -1;
     vl_streams[vl_n_streams].path = malloc(hl + 1);
