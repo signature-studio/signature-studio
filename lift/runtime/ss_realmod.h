@@ -56,8 +56,11 @@ uint64_t ss_realmod_base(int idx) SS_REALMOD_REF;
 /* kernel32!LoadLibraryW / LoadLibraryExW of a real module. Not loaded: DllMain(hinst = base, DLL_PROCESS_ATTACH, NULL) runs before
  * this returns; a zero result runs DllMain(hinst = base, DLL_PROCESS_DETACH, NULL), leaves the module not loaded and returns 0 (the
  * last error stays what DllMain set). Otherwise returns the base and the reference count is one. Already loaded (or being loaded by
- * its own DllMain): one more reference, DllMain is not entered again. */
-uint64_t ss_realmod_load(const char *api, int idx) SS_REALMOD_REF;
+ * its own DllMain): one more reference, DllMain is not entered again.
+ * Issue #3008: path is the guest path (UTF-16, n units) that LoadLibrary named the module by (ss_load.c, load_with_path), NULL and 0 for a bare
+ * name. The load that runs DllMain records it (ss_realmod_load_path) before DllMain runs, with '/' written as '\'; a DllMain that fails drops it.
+ * A load of a module that is already loaded does not change the record. */
+uint64_t ss_realmod_load(const char *api, int idx, const uint16_t *path, size_t n) SS_REALMOD_REF;
 
 /* kernel32!FreeLibrary of a real module. A module that is not loaded stops, and so does a count that would reach zero (decision
  * 0082 D11: fail-closed, as for a virtual module). Otherwise one reference less and 1. */
@@ -130,6 +133,9 @@ const uint16_t *ss_realmod_running_cmdline_w(void) SS_REALMOD_REF;
 const char *ss_realmod_running_cmdline_a(void) SS_REALMOD_REF;
 /* Issue #1501 (Phase B): the base of the program whose path u[0..n) names, when its image is in memory (it was started), else 0 (its version resource is the one of that image). */
 uint64_t ss_realmod_program_image_base(const uint16_t *u, size_t n) SS_REALMOD_REF;
+/* Issue #3008: the guest path that real module idx was loaded by (ss_realmod_load with a path) or started from (ss_realmod_shell_program), ASCII with '\',
+ * copied to out (n bytes with the NUL); its length, or -1 when no path is recorded (a module loaded by its bare name, or not loaded) or the path does not fit. */
+int ss_realmod_load_path(int idx, char *out, unsigned n) SS_REALMOD_REF;
 /* Issue #1499 (Phase B): the full path that the program of real module idx was started from, copied to out (n bytes with the NUL); its length, or -1 when the module is not a program or the path does not fit. */
 int ss_realmod_program_file(int idx, char *out, unsigned n) SS_REALMOD_REF;
 /* Issue #1499 (Phase B): the protection of the program's image page at addr..addr+size (0x20 or 0x04), or 0 when the range is not in a program's image. */

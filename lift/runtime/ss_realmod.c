@@ -53,7 +53,7 @@ typedef struct {
     uint32_t refs;
     int headers;        /* PE headers read */
     int program;        /* Issue #1499: an .exe image (no IMAGE_FILE_DLL): started by ShellExecute, never by LoadLibrary */
-    char *file;         /* Issue #1499: a program's full path (ASCII), the file it was started from; made at its first start */
+    char *file;         /* the guest path (ASCII, '\'): a program's full path, the file it was started from (Issue #1499, made at its first start); a DLL's path of the load that ran its DllMain (Issue #3008, dropped when that DllMain fails); NULL when none */
     int has_tls;        /* PE IMAGE_DIRECTORY_ENTRY_TLS present for a program (.exe) */
     uint64_t tls_idx_va;/* AddressOfIndex VA in the PE image */
     size_t tls_raw;     /* EndAddressOfRawData - StartAddressOfRawData */
@@ -694,7 +694,28 @@ static int pre_attach_guarded(uint64_t base, int idx)
     return 0;
 }
 
-uint64_t ss_realmod_load(const char *api, int idx)
+/* Issue #3008: records the guest path u[0..n) of the module m (ASCII, '/' written as '\'), replacing any record. */
+static void path_record(const char *api, rm_t *m, const uint16_t *u, size_t n)
+{
+    size_t i;
+
+    free(m->file);
+    m->file = malloc(n + 1);
+    if (m->file == NULL) ss_stop(api, "out of memory for a real module's file name");
+    for (i = 0; i < n; i++) {
+        uint16_t c = u[i] == '/' ? '\\' : u[i];
+        m->file[i] = (char)(c >= 0x20 && c < 0x7F ? c : '?');
+    }
+    m->file[n] = 0;
+}
+
+static void path_drop(rm_t *m)
+{
+    free(m->file);
+    m->file = NULL;
+}
+
+uint64_t ss_realmod_load(const char *api, int idx, const uint16_t *path, size_t n)
 {
     rm_t *m = &mods[idx];
     uint64_t base = ss_realmod_table[idx].base;
@@ -716,10 +737,12 @@ uint64_t ss_realmod_load(const char *api, int idx)
     if (m->program) ss_stop(api, "LoadLibrary of a program (an .exe image of the table): only ShellExecute starts it (ss_realmod_shell_program); loading it as a DLL is not modelled");
     m->state = ST_LOADING;
     m->refs = 1;
+    if (path != NULL) path_record(api, m, path, n);   /* Issue #3008: before the TLS callbacks and DllMain (DLL_PROCESS_ATTACH) run */
     if (pre_attach_guarded(base, idx)) {   /* the TLS callbacks stopped: a failed attach, and DllMain (DLL_PROCESS_ATTACH) is not called */
         ss_set_last_error(SS_ERROR_DLL_INIT_FAILED);
         m->state = ST_NOT_LOADED;
         m->refs = 0;
+        path_drop(m);
         return 0;
     }
     {
@@ -731,6 +754,7 @@ uint64_t ss_realmod_load(const char *api, int idx)
             (void)call_dllmain(idx, 0, &detach_faulted);
             m->state = ST_NOT_LOADED;
             m->refs = 0;
+            path_drop(m);
             return 0;
         }
     }
@@ -1199,13 +1223,19 @@ uint64_t ss_realmod_program_image_base(const uint16_t *u, size_t n)
     return ss_realmod_table[idx].base;
 }
 
-int ss_realmod_program_file(int idx, char *out, unsigned n)
+int ss_realmod_load_path(int idx, char *out, unsigned n)
 {
     size_t len;
 
-    if (idx < 0 || (uint64_t)idx >= ss_realmod_count || !mods[idx].program || mods[idx].file == NULL) return -1;
+    if (idx < 0 || (uint64_t)idx >= ss_realmod_count || mods[idx].file == NULL) return -1;
     len = strlen(mods[idx].file);
     if (len + 1 > n) return -1;
     memcpy(out, mods[idx].file, len + 1);
     return (int)len;
+}
+
+int ss_realmod_program_file(int idx, char *out, unsigned n)
+{
+    if (idx < 0 || (uint64_t)idx >= ss_realmod_count || !mods[idx].program) return -1;
+    return ss_realmod_load_path(idx, out, n);
 }
