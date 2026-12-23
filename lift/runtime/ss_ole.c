@@ -23,8 +23,11 @@
 
 /* Weak hooks so standalone unit tests linking a subset of runtime files keep building cleanly. */
 extern int ss_glob_movable_bytes(uint64_t h, const uint8_t **p, uint64_t *n) __attribute__((weak));
+extern int ss_glob_movable_live(uint64_t h) __attribute__((weak));
+extern uint64_t ss_glob_movable_from(const void *src, uint64_t bytes) __attribute__((weak));
+extern int ss_glob_movable_resize(uint64_t h, uint64_t bytes) __attribute__((weak));
 extern void ss_glob_movable_drop(uint64_t h) __attribute__((weak));
-extern void ss_imp_GlobalSize(void) __attribute__((weak));
+extern int ss_glob_fixed_size(uint64_t h, uint64_t *bytes) __attribute__((weak));
 
 /* decision 0178: weak, so that a program that links ss_ole.c without ss_filedlg.c (many tests) is unchanged */
 extern int ss_filedlg_cocreate(uint64_t rclsid, uint64_t punkouter, uint32_t clsctx, uint64_t riid, uint64_t ppv, uint32_t *hr) __attribute__((weak));
@@ -1138,9 +1141,12 @@ void ss_imp_IMalloc_unimplemented(void)
 /* ---- ole32!CreateStreamOnHGlobal (IStream slots 0..13) and shell32!SHGetDesktopFolder (IShellFolder slots 14..26) ---- */
 #define SS_ISTREAM_SLOTS       14u
 #define SS_ISHELLFOLDER_SLOTS  13u
-#define SS_OLE_TOTAL_SLOTS     (SS_ISTREAM_SLOTS + SS_ISHELLFOLDER_SLOTS)
+#define SS_IENUMFMT_SLOTS      7u
+#define SS_OLE_TOTAL_SLOTS     (SS_ISTREAM_SLOTS + SS_ISHELLFOLDER_SLOTS + SS_IENUMFMT_SLOTS)
 #define SS_ISTREAM_MAGIC       0x4F4C4553u /* "OLES" */
 #define SS_ISHELLFOLDER_MAGIC  0x4F4C5346u /* "OLSF" */
+#define SS_IENUMFMT_MAGIC      0x4F4C4546u /* "OLEF" */
+#define SS_FORMATETC_SIZE      32u /* sizeof(FORMATETC) on x64 */
 #define SS_MARSHAL_MAGIC       0x4D525348u /* "MRSH" */
 #define SS_HR_E_NOTIMPL        0x80004001u
 #define SS_HR_E_NOINTERFACE    0x80004002u
@@ -1161,6 +1167,9 @@ static const uint8_t SS_IID_ISTREAM[16] = {
 };
 static const uint8_t SS_IID_ISHELLFOLDER[16] = {
     0xE6, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
+};
+static const uint8_t SS_IID_IENUMFORMATETC[16] = {
+    0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
 };
 
 typedef struct {
@@ -1210,6 +1219,8 @@ static int istream_ensure(ss_hglob_stream *st, uint64_t need)
     return 1;
 }
 
+/* A stream over a handle keeps no copy of its bytes (init_bytes is not read; init_len is the size of the handle's memory). A stream without a
+ * handle (from Clone, or CoMarshalInterThreadInterfaceInStream) is a copy of init_bytes in buf. */
 static ss_hglob_stream *istream_new(const uint8_t *init_bytes, uint64_t init_len, uint64_t hglobal, int delete_on_release, int hglobal_movable)
 {
     ss_hglob_stream *st;
@@ -1223,6 +1234,11 @@ static ss_hglob_stream *istream_new(const uint8_t *init_bytes, uint64_t init_len
     st->hglobal = hglobal;
     st->delete_on_release = delete_on_release ? 1 : 0;
     st->hglobal_movable = hglobal_movable ? 1 : 0;
+    st->size = init_len;
+    if (hglobal != 0) {
+        if (!st->hglobal_movable) st->cap = init_len;
+        return st;
+    }
     if (init_len > 0) {
         if (!istream_ensure(st, init_len)) {
             free(st);
@@ -1230,7 +1246,6 @@ static ss_hglob_stream *istream_new(const uint8_t *init_bytes, uint64_t init_len
         }
         if (init_bytes) memcpy(st->buf, init_bytes, (size_t)init_len);
         else memset(st->buf, 0, (size_t)init_len);
-        st->size = init_len;
     }
     return st;
 }
@@ -1264,18 +1279,61 @@ static ss_hglob_stream *istream_from_ptr(uint64_t p)
     return st;
 }
 
+/* The bytes of a stream over a handle are the bytes of that memory, read and written in place: a write through the guest's pointer is seen by the
+ * stream, and a write of the stream is seen through the guest's pointer. A movable object's size is the object's size (a GlobalReAlloc changes it).
+ * A GMEM_FIXED block keeps its address, and its size is the stream's capacity (istream_resize never grows past it). A stream from Clone keeps its
+ * copy in buf. The stream stops by name when its memory was freed (GlobalFree, or LocalFree of a fixed block). */
+static uint8_t *istream_data(ss_hglob_stream *st)
+{
+    const uint8_t *p = NULL;
+    uint64_t n = 0;
+
+    if (st->hglobal == 0) return st->buf;
+    if (st->hglobal_movable) {
+        if (ss_glob_movable_live && !ss_glob_movable_live(st->hglobal)) ss_stop("IStream", "the HGLOBAL of the stream was freed with GlobalFree");
+        if (ss_glob_movable_bytes) (void)ss_glob_movable_bytes(st->hglobal, &p, &n);
+        st->size = n;
+        return (uint8_t *)(uintptr_t)p;
+    }
+    if (ss_glob_fixed_size && !ss_glob_fixed_size(st->hglobal, &n)) ss_stop("IStream", "the GMEM_FIXED block of the stream is no longer live (freed by the guest)");
+    return (uint8_t *)ss_addr(st->hglobal, (unsigned)st->cap, 1);
+}
+
+/* Sets the size of the stream to n. A grown stream has zero bytes at its end. A stream over a movable object grows the object: a movable object that
+ * cannot hold the new size stops the run (the page does not say what the stream does then). A stream over a GMEM_FIXED block cannot grow past the block:
+ * the block cannot move, and the page does not say what the stream does then, so the run stops by name. False only when a copy cannot be made. */
+static int istream_resize(ss_hglob_stream *st, uint64_t n)
+{
+    if (st->hglobal_movable) {
+        if (!ss_glob_movable_resize || !ss_glob_movable_resize(st->hglobal, n)) ss_stop("IStream", "the HGLOBAL of the stream cannot hold its bytes (it is locked and would have to move, or the host refuses the memory)");
+        st->size = n;
+        return 1;
+    }
+    if (st->hglobal != 0) {
+        if (n > st->cap) ss_stop("IStream", "a write or SetSize past the end of a GMEM_FIXED block (the block cannot grow in place; the page does not say what the stream does then)");
+        if (n > st->size) memset(istream_data(st) + st->size, 0, (size_t)(n - st->size));
+        st->size = n;
+        return 1;
+    }
+    if (n > st->size) {
+        if (!istream_ensure(st, n)) return 0;
+        memset(st->buf + st->size, 0, (size_t)(n - st->size));
+    }
+    st->size = n;
+    return 1;
+}
+
 static uint32_t istream_write_raw(ss_hglob_stream *st, const uint8_t *src, uint32_t cb)
 {
     uint64_t end;
 
     if (cb == 0) return SS_HR_S_OK;
+    (void)istream_data(st);
     if (st->pos > SS_COTASK_MAX - (uint64_t)cb) return SS_HR_STG_E_MEDFULL;
     end = st->pos + (uint64_t)cb;
-    if (!istream_ensure(st, end)) return SS_HR_STG_E_MEDFULL;
-    if (st->pos > st->size) memset(st->buf + st->size, 0, (size_t)(st->pos - st->size));
-    memcpy(st->buf + st->pos, src, (size_t)cb);
+    if (end > st->size && !istream_resize(st, end)) return SS_HR_STG_E_MEDFULL;
+    memmove(istream_data(st) + st->pos, src, (size_t)cb);
     st->pos = end;
-    if (end > st->size) st->size = end;
     return SS_HR_S_OK;
 }
 
@@ -1285,9 +1343,9 @@ void ss_imp_CreateStreamOnHGlobal(void)
     uint64_t hglob = R[1];
     int del = (uint32_t)R[2] != 0;
     uint64_t ppstm = R[8];
-    const uint8_t *mptr = NULL;
-    uint64_t mlen = 0;
+    uint64_t hlen = 0;
     int is_movable = 0;
+    int own = 0;
     ss_hglob_stream *st;
 
     check_thread(api);
@@ -1296,29 +1354,52 @@ void ss_imp_CreateStreamOnHGlobal(void)
         return;
     }
     ss_st(ppstm, 8, 0);
-    if (hglob != 0) {
-        if (ss_glob_movable_bytes && ss_glob_movable_bytes(hglob, &mptr, &mlen)) {
-            is_movable = 1;
-        } else if (ss_imp_GlobalSize) {
-            uint64_t s0 = R[0], s1 = R[1], gsz;
-
-            R[1] = hglob;
-            ss_imp_GlobalSize();
-            gsz = R[0];
-            R[0] = s0;
-            R[1] = s1;
-            if (gsz > 0 && gsz <= SS_COTASK_MAX) {
-                mptr = (const uint8_t *)ss_addr(hglob, (size_t)gsz, 0);
-                mlen = gsz;
-            }
+    if (hglob == 0) {
+        /* A NULL hGlobal makes the stream allocate its own memory object (a movable one, with no bytes yet), and GetHGlobalFromStream gives that handle. */
+        if (!ss_glob_movable_from) ss_stop(api, "no memory object allocator is linked for a NULL hGlobal");
+        hglob = ss_glob_movable_from(NULL, 0);
+        if (hglob == 0) {
+            R[0] = SS_HR_E_OUTOFMEMORY;
+            return;
         }
+        own = 1;
     }
-    st = istream_new(mptr, mlen, hglob, del, is_movable);
+    if (ss_glob_movable_live && ss_glob_movable_live(hglob)) {
+        const uint8_t *mptr = NULL;
+
+        is_movable = 1;
+        if (ss_glob_movable_bytes) (void)ss_glob_movable_bytes(hglob, &mptr, &hlen);
+    } else if (!ss_glob_fixed_size || !ss_glob_fixed_size(hglob, &hlen)) {
+        ss_stop(api, "hGlobal is not a live GlobalAlloc block (freed, or a stray value)");
+    } else if (hlen > SS_COTASK_MAX) {
+        ss_stop(api, "the GMEM_FIXED block is larger than the stream can address (1 GiB; the page does not say what the stream does then)");
+    }
+    st = istream_new(NULL, hlen, hglob, del, is_movable);
     if (!st) {
+        if (own) ss_glob_movable_drop(hglob);
         R[0] = SS_HR_E_OUTOFMEMORY;
         return;
     }
     ss_st(ppstm, 8, (uint64_t)(uintptr_t)st);
+    R[0] = SS_HR_S_OK;
+}
+
+/* ole32!GetHGlobalFromStream: HRESULT f(IStream *pstm rcx, HGLOBAL *phglobal rdx). The handle the stream is based on is written to *phglobal and S_OK is
+ * returned: the handle that CreateStreamOnHGlobal was given, or for a NULL one the object it allocated (the stream's bytes are that object's bytes).
+ * A pstm that CreateStreamOnHGlobal did not make, a stream without a handle (a stream from Clone), and a NULL phglobal are not defined by the page: the
+ * run stops. */
+void ss_imp_GetHGlobalFromStream(void)
+{
+    static const char api[] = "GetHGlobalFromStream";
+    ss_hglob_stream *st;
+
+    check_thread(api);
+    st = istream_from_ptr(R[1]);
+    if (st == NULL) ss_stop(api, "pstm is not an IStream made by CreateStreamOnHGlobal (the page does not give the result for other streams)");
+    if (st->hglobal == 0) ss_stop(api, "pstm has no HGLOBAL (a stream from Clone); the page does not give the result for it");
+    if (R[2] == 0) ss_stop(api, "phglobal is NULL (the page does not give the result)");
+    (void)istream_data(st);
+    ss_st(R[2], 8, st->hglobal);
     R[0] = SS_HR_S_OK;
 }
 
@@ -1487,9 +1568,13 @@ void ss_imp_CoGetInterfaceAndReleaseStream(void)
         return;
     }
     st = istream_from_ptr(pstm);
-    if (st && st->size >= 16u && st->buf) {
-        memcpy(&magic, st->buf, 4);
-        if (magic == SS_MARSHAL_MAGIC) memcpy(&punk, st->buf + 8, 8);
+    if (st) {
+        uint8_t *data = istream_data(st);
+
+        if (st->size >= 16u && data) {
+            memcpy(&magic, data, 4);
+            if (magic == SS_MARSHAL_MAGIC) memcpy(&punk, data + 8, 8);
+        }
     }
     dragdrop_unknown(api, pstm, 2u);
     if (punk == 0) {
@@ -1683,6 +1768,208 @@ static int ishellfolder_call_slot(uint64_t slot)
     }
 }
 
+/* ---- shell32!SHCreateStdEnumFmtEtc (ordinal 74) and the IEnumFORMATETC it returns (Learn: an IEnumFORMATETC object over an array of FORMATETC
+ * structures; NULL on failure). The structures are copied when the object is made (SS_FORMATETC_SIZE bytes each). ptd is copied as the pointer the caller
+ * gave: the DVTARGETDEVICE it points to is not copied. Next gives S_OK when celt structures were fetched and S_FALSE when fewer were left; pceltFetched may
+ * be NULL only when celt is 1. Skip goes to the end and gives S_FALSE when fewer are left. */
+typedef struct {
+    uint64_t vt;
+    uint32_t magic;
+    uint32_t refs;
+    uint32_t count;     /* structures in fmts */
+    uint32_t index;     /* the structure that Next gives first */
+    uint8_t *fmts;      /* count * SS_FORMATETC_SIZE bytes (NULL when count is 0) */
+} ss_enum_fmt;
+
+static uint64_t ienumfmt_vtable[SS_IENUMFMT_SLOTS];
+static int ienumfmt_vt_ready;
+
+static void ienumfmt_vt_init(void)
+{
+    unsigned i;
+
+    if (ienumfmt_vt_ready) return;
+    for (i = 0; i < SS_IENUMFMT_SLOTS; i++) {
+        ienumfmt_vtable[i] = SS_OLE_SLOT_BASE + (uint64_t)(SS_ISTREAM_SLOTS + SS_ISHELLFOLDER_SLOTS + i) * SS_OLE_SLOT_STEP;
+    }
+    ienumfmt_vt_ready = 1;
+}
+
+static ss_enum_fmt *ienumfmt_from_ptr(uint64_t p)
+{
+    ss_enum_fmt *e;
+
+    if (p == 0) return NULL;
+    e = (ss_enum_fmt *)(uintptr_t)p;
+    if (e->magic != SS_IENUMFMT_MAGIC) return NULL;
+    return e;
+}
+
+/* shell32!SHCreateStdEnumFmtEtc: HRESULT f(UINT cfmt rcx, const FORMATETC *afmt rdx, IEnumFORMATETC **ppenumFormatEtc r8). */
+void ss_imp_SHCreateStdEnumFmtEtc(void)
+{
+    static const char api[] = "SHCreateStdEnumFmtEtc";
+    uint32_t cfmt = (uint32_t)R[1];
+    uint64_t afmt = R[2], ppenum = R[8];
+    uint64_t bytes = (uint64_t)cfmt * SS_FORMATETC_SIZE;
+    ss_enum_fmt *e;
+
+    check_thread(api);
+    if (ppenum == 0) {
+        R[0] = SS_HR_E_INVALIDARG;
+        return;
+    }
+    ss_st(ppenum, 8, 0);
+    if (cfmt != 0 && afmt == 0) ss_stop(api, "afmt is NULL with cfmt > 0 (the page does not give the result)");
+    if (bytes > SS_COTASK_MAX) {
+        R[0] = SS_HR_E_OUTOFMEMORY;
+        return;
+    }
+    e = calloc(1, sizeof *e);
+    if (!e) {
+        R[0] = SS_HR_E_OUTOFMEMORY;
+        return;
+    }
+    if (cfmt != 0) {
+        e->fmts = malloc((size_t)bytes);
+        if (!e->fmts) {
+            free(e);
+            R[0] = SS_HR_E_OUTOFMEMORY;
+            return;
+        }
+        memcpy(e->fmts, (const void *)ss_addr(afmt, (unsigned)bytes, 0), (size_t)bytes);
+    }
+    ienumfmt_vt_init();
+    e->vt = (uint64_t)(uintptr_t)ienumfmt_vtable;
+    e->magic = SS_IENUMFMT_MAGIC;
+    e->refs = 1;
+    e->count = cfmt;
+    ss_st(ppenum, 8, (uint64_t)(uintptr_t)e);
+    R[0] = SS_HR_S_OK;
+}
+
+static int ienumfmt_call_slot(uint64_t slot)
+{
+    ss_enum_fmt *e = ienumfmt_from_ptr(R[1]);
+
+    if (!e) {
+        R[0] = SS_HR_E_INVALIDARG;
+        return 1;
+    }
+    switch (slot) {
+    case 0: { /* QueryInterface(this, riid, ppv) */
+        uint64_t riid = R[2], ppv = R[8];
+        uint8_t g[16];
+        unsigned i;
+
+        if (ppv == 0) {
+            R[0] = SS_HR_E_POINTER;
+            return 1;
+        }
+        ss_st(ppv, 8, 0);
+        if (riid == 0) {
+            R[0] = SS_HR_E_INVALIDARG;
+            return 1;
+        }
+        for (i = 0; i < 16; i++) g[i] = (uint8_t)ss_ld(riid + i, 1);
+        if (memcmp(g, SS_IID_IUNKNOWN, 16) == 0 || memcmp(g, SS_IID_IENUMFORMATETC, 16) == 0) {
+            e->refs++;
+            ss_st(ppv, 8, R[1]);
+            R[0] = SS_HR_S_OK;
+        } else {
+            R[0] = SS_HR_E_NOINTERFACE;
+        }
+        return 1;
+    }
+    case 1: /* AddRef */
+        e->refs++;
+        R[0] = e->refs;
+        return 1;
+    case 2: /* Release */
+        if (e->refs > 0) e->refs--;
+        if (e->refs == 0) {
+            e->magic = 0;
+            free(e->fmts);
+            free(e);
+            R[0] = 0;
+        } else {
+            R[0] = e->refs;
+        }
+        return 1;
+    case 3: { /* Next(this, celt rdx, rgelt r8, pceltFetched r9) */
+        uint32_t celt = (uint32_t)R[2], n;
+        uint64_t rgelt = R[8], pfetched = R[9];
+
+        if (celt != 0 && rgelt == 0) {
+            R[0] = SS_HR_E_POINTER;
+            return 1;
+        }
+        if (pfetched == 0 && celt != 1) {
+            R[0] = SS_HR_E_INVALIDARG;
+            return 1;
+        }
+        n = e->count - e->index;
+        if (n > celt) n = celt;
+        if (n != 0) memcpy((void *)ss_addr(rgelt, n * SS_FORMATETC_SIZE, 1), e->fmts + (size_t)e->index * SS_FORMATETC_SIZE, (size_t)n * SS_FORMATETC_SIZE);
+        e->index += n;
+        if (pfetched != 0) ss_st(pfetched, 4, n);
+        R[0] = n == celt ? SS_HR_S_OK : SS_HR_S_FALSE;
+        return 1;
+    }
+    case 4: { /* Skip(this, celt rdx) */
+        uint32_t celt = (uint32_t)R[2];
+
+        if (celt > e->count - e->index) {
+            e->index = e->count;
+            R[0] = SS_HR_S_FALSE;
+        } else {
+            e->index += celt;
+            R[0] = SS_HR_S_OK;
+        }
+        return 1;
+    }
+    case 5: /* Reset */
+        e->index = 0;
+        R[0] = SS_HR_S_OK;
+        return 1;
+    case 6: { /* Clone(this, ppenum rdx) */
+        uint64_t ppenum = R[2];
+        ss_enum_fmt *c;
+
+        if (ppenum == 0) {
+            R[0] = SS_HR_E_POINTER;
+            return 1;
+        }
+        ss_st(ppenum, 8, 0);
+        c = calloc(1, sizeof *c);
+        if (!c) {
+            R[0] = SS_HR_E_OUTOFMEMORY;
+            return 1;
+        }
+        if (e->count != 0) {
+            c->fmts = malloc((size_t)e->count * SS_FORMATETC_SIZE);
+            if (!c->fmts) {
+                free(c);
+                R[0] = SS_HR_E_OUTOFMEMORY;
+                return 1;
+            }
+            memcpy(c->fmts, e->fmts, (size_t)e->count * SS_FORMATETC_SIZE);
+        }
+        c->vt = (uint64_t)(uintptr_t)ienumfmt_vtable;
+        c->magic = SS_IENUMFMT_MAGIC;
+        c->refs = 1;
+        c->count = e->count;
+        c->index = e->index;
+        ss_st(ppenum, 8, (uint64_t)(uintptr_t)c);
+        R[0] = SS_HR_S_OK;
+        return 1;
+    }
+    default:
+        R[0] = SS_HR_E_INVALIDARG;
+        return 1;
+    }
+}
+
 int ss_ole_try_slot(uint64_t va)
 {
     uint64_t slot;
@@ -1691,6 +1978,7 @@ int ss_ole_try_slot(uint64_t va)
     if (va < SS_OLE_SLOT_BASE || va >= SS_OLE_SLOT_BASE + SS_OLE_TOTAL_SLOTS * SS_OLE_SLOT_STEP) return 0;
     if ((va - SS_OLE_SLOT_BASE) % SS_OLE_SLOT_STEP != 0) return 0;
     slot = (va - SS_OLE_SLOT_BASE) / SS_OLE_SLOT_STEP;
+    if (slot >= SS_ISTREAM_SLOTS + SS_ISHELLFOLDER_SLOTS) return ienumfmt_call_slot(slot - SS_ISTREAM_SLOTS - SS_ISHELLFOLDER_SLOTS);
     if (slot >= SS_ISTREAM_SLOTS) return ishellfolder_call_slot(slot - SS_ISTREAM_SLOTS);
     st = istream_from_ptr(R[1]);
     if (!st) {
@@ -1739,6 +2027,7 @@ int ss_ole_try_slot(uint64_t va)
     case 3: { /* Read(this, pv, cb, pcbRead) */
         uint64_t pv = R[2], pcb = R[9];
         uint32_t cb = (uint32_t)R[8];
+        uint8_t *data = istream_data(st);
         uint64_t avail = st->pos < st->size ? (st->size - st->pos) : 0;
         uint32_t n = (uint64_t)cb < avail ? cb : (uint32_t)avail;
 
@@ -1747,7 +2036,7 @@ int ss_ole_try_slot(uint64_t va)
             return 1;
         }
         if (n > 0) {
-            memcpy((void *)ss_addr(pv, n, 1), st->buf + st->pos, n);
+            memcpy((void *)ss_addr(pv, n, 1), data + st->pos, n);
             st->pos += n;
         }
         if (pcb != 0) ss_st(pcb, 4, n);
@@ -1774,6 +2063,7 @@ int ss_ole_try_slot(uint64_t va)
         uint64_t pnew = R[9];
         int64_t base, next;
 
+        (void)istream_data(st);
         if (origin == 0u) base = 0;
         else if (origin == 1u) base = (int64_t)st->pos;
         else if (origin == 2u) base = (int64_t)st->size;
@@ -1802,21 +2092,18 @@ int ss_ole_try_slot(uint64_t va)
             R[0] = SS_HR_STG_E_MEDFULL;
             return 1;
         }
-        if (nsz > st->size) {
-            if (!istream_ensure(st, nsz)) {
-                R[0] = SS_HR_STG_E_MEDFULL;
-                return 1;
-            }
-            memset(st->buf + st->size, 0, (size_t)(nsz - st->size));
+        (void)istream_data(st);
+        if (!istream_resize(st, nsz)) {
+            R[0] = SS_HR_STG_E_MEDFULL;
+            return 1;
         }
-        st->size = nsz;
         R[0] = SS_HR_S_OK;
         return 1;
     }
     case 7: { /* CopyTo(this, pstm, cb, pcbRead, pcbWritten) */
         uint64_t pstm = R[2], cb = R[8], pcb_read = R[9], pcb_written = ss_arg(5);
-        uint64_t avail = st->pos < st->size ? (st->size - st->pos) : 0;
-        uint64_t todo = cb < avail ? cb : avail;
+        uint64_t avail;
+        uint64_t todo;
         uint64_t done = 0;
         uint32_t hr = SS_HR_S_OK;
         ss_hglob_stream *dst;
@@ -1825,13 +2112,27 @@ int ss_ole_try_slot(uint64_t va)
             R[0] = SS_HR_STG_E_INVPTR;
             return 1;
         }
+        (void)istream_data(st);
+        avail = st->pos < st->size ? (st->size - st->pos) : 0;
+        todo = cb < avail ? cb : avail;
         dst = istream_from_ptr(pstm);
         if (dst != NULL) {
             if (todo > 0) {
+                /* The bytes are copied to a host temporary first: dst may be a stream over the same handle, and its write may grow (move) that memory. */
+                uint64_t from = st->pos;
+                uint8_t *tmp;
+
                 if (todo > UINT32_MAX) todo = UINT32_MAX;
-                hr = istream_write_raw(dst, st->buf + st->pos, (uint32_t)todo);
+                tmp = malloc((size_t)todo);
+                if (tmp == NULL) {
+                    hr = SS_HR_E_OUTOFMEMORY;
+                } else {
+                    memcpy(tmp, istream_data(st) + from, (size_t)todo);
+                    hr = istream_write_raw(dst, tmp, (uint32_t)todo);
+                    free(tmp);
+                }
                 if (hr == SS_HR_S_OK) {
-                    st->pos += todo;
+                    st->pos = from + todo;
                     done = todo;
                 }
             }
@@ -1846,7 +2147,7 @@ int ss_ole_try_slot(uint64_t va)
             while (done < todo) {
                 uint32_t chunk = (todo - done) > 65536u ? 65536u : (uint32_t)(todo - done);
                 uint32_t written = 0;
-                uint64_t res = ss_call_guest(wfn, pstm, (uint64_t)(uintptr_t)(st->buf + st->pos), chunk, (uint64_t)(uintptr_t)&written);
+                uint64_t res = ss_call_guest(wfn, pstm, (uint64_t)(uintptr_t)(istream_data(st) + st->pos), chunk, (uint64_t)(uintptr_t)&written);
 
                 st->pos += written;
                 done += written;
@@ -1876,6 +2177,7 @@ int ss_ole_try_slot(uint64_t va)
             R[0] = SS_HR_STG_E_INVPTR;
             return 1;
         }
+        (void)istream_data(st);
         memset((void *)ss_addr(pstat, 80, 1), 0, 80);
         ss_st(pstat + 8u, 4, 2u);        /* STGTY_STREAM */
         ss_st(pstat + 16u, 8, st->size); /* cbSize */
@@ -1892,7 +2194,8 @@ int ss_ole_try_slot(uint64_t va)
             return 1;
         }
         ss_st(ppstm, 8, 0);
-        cl = istream_new(st->buf, st->size, 0, 0, 0);
+        (void)istream_data(st);
+        cl = istream_new(istream_data(st), st->size, 0, 0, 0);
         if (!cl) {
             R[0] = SS_HR_E_OUTOFMEMORY;
             return 1;

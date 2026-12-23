@@ -417,6 +417,7 @@ void ss_imp_GetDesktopWindow(void);
 void ss_imp_GetTopWindow(void);
 void ss_imp_BringWindowToTop(void);
 void ss_imp_GetWindowTextW(void);
+void ss_imp_GetWindowTextLengthW(void);
 void ss_imp_EnumChildWindows(void);
 void ss_imp_EnumThreadWindows(void);
 void ss_imp_GetUpdateRect(void);

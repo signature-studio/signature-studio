@@ -3,8 +3,6 @@
 #pragma once
 
 /* kernel32 */
-void ss_imp_InitializeConditionVariable(void);
-void ss_imp_SleepConditionVariableCS(void);
 void ss_imp_CreateActCtxW(void);
 void ss_imp_ActivateActCtx(void);
 void ss_imp_DeactivateActCtx(void);
@@ -25,9 +23,6 @@ void ss_imp_GetFinalPathNameByHandleW(void);
 void ss_imp_CopyFileExW(void);
 void ss_imp_MoveFileExW(void);
 void ss_imp_CreateDirectoryExW(void);
-
-/* shell32 */
-void ss_imp_SHCreateStdEnumFmtEtc(void);
 
 /* user32 */
 void ss_imp_DialogBoxIndirectParamW(void);

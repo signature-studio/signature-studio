@@ -1027,6 +1027,154 @@ void ss_imp_LoadIconW(void)
     R[0] = slot_handle(SS_GDI_ICON_SLOT);
 }
 
+/* ---- Font resources (Issue #2991, OTT.vst3): gdi32!AddFontResourceExW and RemoveFontResourceExW (PROVISIONAL) ----
+ * Learn (AddFontResourceExW): "adds the font resource from the specified file to the system font table"; fl "FR_PRIVATE" (0x10): the font is loaded
+ * only for the calling process; "FR_NOT_ENUM" (0x20): the font is not enumerated by the EnumFontFamilies functions; pdv is reserved. "If the function
+ * succeeds, the return value specifies the number of fonts added. If the function fails, the return value is zero. To get extended error information,
+ * call GetLastError." Learn (RemoveFontResourceExW): "removes the fonts in the specified file from the system font table"; nonzero on success.
+ * Answered: the file is read through the virtual volume (ss_vfs_path_read); its bytes are not kept. The count is the number of fonts in the file: 1
+ * for a TrueType (0x00010000, 'true') or OpenType ('OTTO') font, numFonts of a TrueType collection ('ttcf'). A missing file gives zero with
+ * ERROR_FILE_NOT_FOUND (CHOICE: the page names no code for the failure). Each add keeps one entry (the name and fl). RemoveFontResourceExW removes the
+ * first entry with the same name (case folded, as everywhere in this runtime) and the same fl, and returns TRUE; with no entry it returns FALSE and
+ * leaves the last error alone (CHOICE: the page names no code). The family name in the file is not read: a text lookup answers by lfFaceName alone
+ * (text_row_for). A face with no substitute row stops by name (its metrics are not modelled), and a face whose name matches a substitute row is drawn
+ * with that row. EnumFontFamiliesExW stops while a registered font without FR_NOT_ENUM is present (the family would be missing from its answer).
+ * Stops: lpszFilename NULL, fl with a bit other than FR_PRIVATE and FR_NOT_ENUM, pdv not NULL, a name of 1023 or more units, no virtual volume, a
+ * file that is not a TrueType, OpenType or collection font, a collection with numFonts 0, out of memory. */
+extern int ss_vfs_path_read(const uint16_t *wpath, uint64_t off, void *dst, size_t len, uint64_t *size) __attribute__((weak));
+
+#define SS_GDI_FR_PRIVATE            0x10u
+#define SS_GDI_FR_NOT_ENUM           0x20u
+#define SS_GDI_FONT_NAME_MAX         1024u
+#define SS_GDI_ERROR_FILE_NOT_FOUND_ 2u
+
+typedef struct {
+    uint16_t *name;
+    uint32_t fl;
+} gdi_font_res;
+
+static gdi_font_res *font_res;
+static size_t font_res_n, font_res_cap;
+
+/* The guest's NUL-terminated UTF-16 file name into w, after the checks of the arguments. */
+static void font_res_args(const char *api, uint64_t name, uint32_t fl, uint64_t pdv, uint16_t w[SS_GDI_FONT_NAME_MAX])
+{
+    size_t n = 0;
+
+    if (name == 0) ss_stop(api, "lpszFilename is NULL: not modelled");
+    if ((fl & ~(SS_GDI_FR_PRIVATE | SS_GDI_FR_NOT_ENUM)) != 0) ss_stop(api, "fl has a bit other than FR_PRIVATE and FR_NOT_ENUM: not modelled");
+    if (pdv != 0) ss_stop(api, "pdv is not NULL (reserved): not modelled");
+    for (;;) {
+        if (n == SS_GDI_FONT_NAME_MAX - 1) ss_stop(api, "lpszFilename is 1023 units or longer: not modelled");
+        w[n] = (uint16_t)ss_ld(name + 2u * n, 2);
+        if (w[n] == 0) return;
+        n++;
+    }
+}
+
+static int font_res_same(const uint16_t *a, const uint16_t *b)
+{
+    for (; *a && *b; a++, b++) {
+        if (ss_w_fold(*a) != ss_w_fold(*b)) return 0;
+    }
+    return *a == *b;
+}
+
+static int font_res_enumerable(void)
+{
+    for (size_t i = 0; i < font_res_n; i++) {
+        if ((font_res[i].fl & SS_GDI_FR_NOT_ENUM) == 0) return 1;
+    }
+    return 0;
+}
+
+/* The number of fonts in the file at w: 1 for a TrueType or OpenType font, numFonts for a TrueType collection. Other content stops. */
+static uint32_t font_res_fonts(const char *api, const uint16_t *w)
+{
+    uint8_t h[12];
+    uint64_t size = 0;
+    uint32_t tag;
+
+    if (!ss_vfs_path_read(w, 0, h, sizeof h, &size) || size < sizeof h) ss_stop(api, "the file is shorter than a font header: not modelled");
+    tag = (uint32_t)h[0] << 24 | (uint32_t)h[1] << 16 | (uint32_t)h[2] << 8 | h[3];
+    if (tag == 0x00010000u || tag == 0x74727565u || tag == 0x4F54544Fu) return 1;
+    if (tag == 0x74746366u) {
+        uint32_t n = (uint32_t)h[8] << 24 | (uint32_t)h[9] << 16 | (uint32_t)h[10] << 8 | h[11];
+
+        if (n == 0) ss_stop(api, "a TrueType collection with numFonts 0: not modelled");
+        return n;
+    }
+    ss_stop(api, "the file is not a TrueType, OpenType or collection font: not modelled");
+    return 0;
+}
+
+static void font_res_push(const char *api, const uint16_t *w, uint32_t fl)
+{
+    size_t len = 0;
+    uint16_t *name;
+    gdi_font_res *t;
+
+    while (w[len]) len++;
+    name = malloc((len + 1) * sizeof *name);
+    if (name == NULL) ss_stop(api, "out of memory for the name of a font resource");
+    memcpy(name, w, (len + 1) * sizeof *name);
+    if (font_res_n == font_res_cap) {
+        size_t cap = font_res_cap ? 2 * font_res_cap : 4;
+
+        t = realloc(font_res, cap * sizeof *t);
+        if (t == NULL) {
+            free(name);
+            ss_stop(api, "out of memory for the font resource table");
+        }
+        font_res = t;
+        font_res_cap = cap;
+    }
+    font_res[font_res_n].name = name;
+    font_res[font_res_n].fl = fl;
+    font_res_n++;
+}
+
+void ss_imp_AddFontResourceExW(void)
+{
+    static const char api[] = "AddFontResourceExW";
+    uint16_t w[SS_GDI_FONT_NAME_MAX];
+    uint32_t fl = (uint32_t)R[2];
+    uint64_t size = 0;
+
+    ss_gdi_check_thread(api);
+    font_res_args(api, R[1], fl, R[8], w);
+    if (ss_vfs_path_read == NULL) ss_stop(api, "no virtual file system is linked: the font file cannot be read");
+    if (!ss_vfs_path_read(w, 0, NULL, 0, &size)) {
+        ss_set_last_error(SS_GDI_ERROR_FILE_NOT_FOUND_);
+        R[0] = 0;
+        return;
+    }
+    R[0] = font_res_fonts(api, w);
+    font_res_push(api, w, fl);
+}
+
+void ss_imp_RemoveFontResourceExW(void)
+{
+    static const char api[] = "RemoveFontResourceExW";
+    uint16_t w[SS_GDI_FONT_NAME_MAX];
+    uint32_t fl = (uint32_t)R[2];
+    size_t i;
+
+    ss_gdi_check_thread(api);
+    font_res_args(api, R[1], fl, R[8], w);
+    for (i = 0; i < font_res_n; i++) {
+        if (font_res[i].fl == fl && font_res_same(font_res[i].name, w)) break;
+    }
+    if (i == font_res_n) {
+        R[0] = 0;
+        return;
+    }
+    free(font_res[i].name);
+    memmove(&font_res[i], &font_res[i + 1], (font_res_n - i - 1) * sizeof *font_res);
+    font_res_n--;
+    R[0] = 1;
+}
+
 /* gdi32!EnumFontFamiliesExW (decision 0098, PROVISIONAL). Learn (EnumFontFamiliesExW): "enumerates all uniquely-named fonts in the system that match
  * the font characteristics specified by the LOGFONT structure"; lfCharSet "If set to DEFAULT_CHARSET, the function enumerates all uniquely-named fonts
  * in all character sets"; lfFaceName "If set to an empty string, the function enumerates one font in each available typeface name. If set to a valid
@@ -1055,6 +1203,7 @@ void ss_imp_EnumFontFamiliesExW(void)
     int match = 1;
 
     ss_gdi_check_thread(api);
+    if (font_res_enumerable()) ss_stop(api, "a font added by AddFontResourceExW (without FR_NOT_ENUM) is not enumerated here: its family is not modelled");
     if (!ss_gdc_is_live(hdc) || lf == 0 || proc == 0) {
         R[0] = 0;
         return;
@@ -4848,7 +4997,6 @@ uint64_t ss_gdi_dc_font(uint64_t hdc)
 }
 #define GDI_TEXT_STOP(Name, Why) void ss_imp_##Name(void) { if (ss_text_hook) ss_text_hook(#Name, R[1]); ss_stop(#Name, Why " (decision 0111)"); }
 extern int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size) __attribute__((weak));
-extern int ss_vfs_path_read(const uint16_t *wpath, uint64_t off, void *dst, size_t len, uint64_t *size) __attribute__((weak));
 
 /* ---- Text metrics and extents from the substitute font (#1711) ----
  * GetTextMetricsW, GetTextExtentPoint32W and GetTextExtentPointW answer from the TrueType tables (head, hhea, hmtx, OS/2, cmap) of the

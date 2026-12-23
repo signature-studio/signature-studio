@@ -119,6 +119,9 @@ int ss_gdi_bitmap_info(uint64_t h, uint32_t out[4]);
 #define SS_GDI_DEFAULT_CHARSET      1
 #define SS_GDI_TRUETYPE_FONTTYPE    4
 void ss_imp_EnumFontFamiliesExW(void);
+/* gdi32!AddFontResourceExW: int f(LPCWSTR name rcx, DWORD fl edx, PVOID pdv r8). gdi32!RemoveFontResourceExW: BOOL f(LPCWSTR name rcx, DWORD fl edx, PVOID pdv r8). See ss_gdi.c. */
+void ss_imp_AddFontResourceExW(void);
+void ss_imp_RemoveFontResourceExW(void);
 
 /* Inspection of fonts (for tests and tools; no state moves): the number of live created fonts, and the copy of the LOGFONTW of a
  * live created font (1 and 92 bytes written to out; 0 and nothing written for any other handle, a stock font included). */

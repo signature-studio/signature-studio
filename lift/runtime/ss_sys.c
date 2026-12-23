@@ -26,6 +26,7 @@
 #define SS_ERROR_NOT_ENOUGH_MEMORY 8u
 #define SS_ERROR_INVALID_PARAMETER 87u
 #define SS_ERROR_INVALID_ADDRESS   487u
+#define SS_ERROR_TIMEOUT           1460u
 
 #define SS_INFINITE 0xFFFFFFFFu
 
@@ -607,11 +608,13 @@ void ss_imp_DeleteCriticalSection(void)
 
 /* ---- Slim reader/writer locks and condition variables (decision 0092, provisional) ----
  * MSDN (Slim Reader/Writer (SRW) Locks, InitializeSRWLock): the lock "must not be modified" by the process and is "logically
- * opaque", so the state is kept outside it, in a table keyed by the lock's address, and the guest's 8 bytes are never read or
- * written. The same holds for a CONDITION_VARIABLE. A table entry exists only while the lock is held; an address with no entry is
+ * opaque", so the state is kept outside it, in a table keyed by the lock's address, and the guest's 8 bytes are never read.
+ * The same holds for a CONDITION_VARIABLE. InitializeSRWLock and InitializeConditionVariable write zero to the 8 bytes
+ * (the initial state, see below), and no other call writes them. A table entry exists only while the lock is held; an address with no entry is
  * an unlocked lock in its initial state ("An unlocked SRW lock with no waiting threads is in its initial state"). The page lets a
  * lock be initialized statically with SRWLOCK_INIT but gives no value for it, so treating the first use of an unknown address as
- * an unlocked lock is an assumption (the DLL does not import InitializeSRWLock). The state of a held lock is exclusive
+ * an unlocked lock is an assumption (a lock that the guest never initializes is one that SRWLOCK_INIT left zero; InitializeSRWLock
+ * is answered below). The state of a held lock is exclusive
  * (shared == 0) or shared with `shared` acquisitions.
  * There is one thread, so a held lock is never released by anyone but the caller. Acquire stops the run where the page says the
  * call deadlocks (exclusive twice by one thread) or where nothing could ever release the lock (exclusive over shared, shared over
@@ -843,6 +846,30 @@ void ss_imp_ReleaseSRWLockShared(void)
     if (freed) ss_srw_notify(a);
 }
 
+/* kernel32!InitializeSRWLock: VOID f(PSRWLOCK rcx). MSDN: the lock is initialized to the unlocked state, the state of SRWLOCK_INIT. An unlocked lock has no
+ * table entry, so the table is not changed; the guest's 8 bytes are set to zero (the value of SRWLOCK_INIT). A held lock is not initialized by the page
+ * (the result is not given), so the run stops. */
+void ss_imp_InitializeSRWLock(void)
+{
+    uint64_t a = ss_srw_arg("InitializeSRWLock");
+    int held;
+
+    ss_spin_lock(&ss_srw_lock);
+    held = ss_srw_find(a) != NULL;
+    ss_spin_unlock(&ss_srw_lock);
+    if (held) STOP("InitializeSRWLock on a lock %#llx that is held: the page does not give the result\n", (unsigned long long)a);
+    ss_st(a, 8, 0);
+}
+
+/* kernel32!InitializeConditionVariable: VOID f(PCONDITION_VARIABLE rcx). MSDN: the variable is initialized to the state of CONDITION_VARIABLE_INIT (zero). Its state
+ * is kept outside the variable (see above), so only the guest's 8 bytes are set. */
+void ss_imp_InitializeConditionVariable(void)
+{
+    ss_sys_check_thread("InitializeConditionVariable");
+    if (R[1] == 0) STOP("InitializeConditionVariable(NULL) is not defined\n");
+    ss_st(R[1], 8, 0);
+}
+
 /* kernel32!WakeConditionVariable, WakeAllConditionVariable: VOID f(PCONDITION_VARIABLE rcx). MSDN: they wake one (all) of the
  * threads waiting on the variable. There is one thread and it is the caller, so nothing waits and nothing happens: R[0] is left
  * alone and no signal is kept for a later Sleep. The page does not say what a Wake with no waiter does (it compares one wake to
@@ -886,6 +913,34 @@ void ss_imp_SleepConditionVariableSRW(void)
     STOP("SleepConditionVariableSRW(ConditionVariable %#llx, SRWLock %#llx, dwMilliseconds %u, Flags %u): the lock is held %s; %s\n",
          (unsigned long long)cv, (unsigned long long)lock, ms, flags,
          s->shared == 0 ? "exclusively" : "in shared mode", why);
+}
+
+/* kernel32!SleepConditionVariableCS: BOOL f(PCONDITION_VARIABLE rcx, PCRITICAL_SECTION rdx, DWORD dwMilliseconds r8d). MSDN: the section is released, the thread
+ * waits until WakeConditionVariable, WakeAllConditionVariable or the time-out, and the section is acquired again. Modelled for a run with one guest thread: no
+ * other thread can call the wake functions (they keep no signal, see above), so the wait ends by the time-out. The section is not released in the model,
+ * because no other thread can take it while this one waits. A finite time-out advances the clock as Sleep does and returns FALSE with ERROR_TIMEOUT (1460,
+ * System Error Codes); 0 is the same with no time. INFINITE never returns and stops the run. With more than one guest thread the wake of another thread
+ * would have to be modelled, so the run stops. The section must be held by the caller; the page does not give the result otherwise, so the run stops. */
+void ss_imp_SleepConditionVariableCS(void)
+{
+    uint64_t cv = R[1], cs = R[2];
+    uint32_t ms = (uint32_t)R[8];
+    uint32_t me = ss_thread_current ? ss_thread_current() : 0u;
+    ss_cs_slot *s;
+    int held;
+
+    ss_sys_check_thread("SleepConditionVariableCS");
+    if (cv == 0 || cs == 0) STOP("SleepConditionVariableCS(%#llx, %#llx) is not defined for a NULL argument\n", (unsigned long long)cv, (unsigned long long)cs);
+    ss_spin_lock(&ss_cs_lock);
+    s = ss_cs_find(cs);
+    held = s != NULL && s->recursion > 0 && s->owner == me;
+    ss_spin_unlock(&ss_cs_lock);
+    if (!held) STOP("SleepConditionVariableCS(%#llx, %#llx, %u): the critical section is not held by the caller; the page does not give the result\n", (unsigned long long)cv, (unsigned long long)cs, ms);
+    if (ss_thread_count && ss_thread_count() > 1u) STOP("SleepConditionVariableCS(%#llx, %#llx, %u) with more than one guest thread: the wake of another thread is not modelled\n", (unsigned long long)cv, (unsigned long long)cs, ms);
+    if (ms == SS_INFINITE) STOP("SleepConditionVariableCS(%#llx, %#llx, INFINITE): no other thread can call WakeConditionVariable or WakeAllConditionVariable, so it would never return\n", (unsigned long long)cv, (unsigned long long)cs);
+    __atomic_fetch_add(&ss_clock_elapsed, (uint64_t)ms * SS_TICKS_PER_MS, __ATOMIC_ACQ_REL);
+    ss_set_last_error(SS_ERROR_TIMEOUT);
+    R[0] = 0;
 }
 
 /* MSVC STL x64 ABI (__msvc_threads_core.hpp): _Type at 0, a 64-byte

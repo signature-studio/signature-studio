@@ -91,6 +91,10 @@ void ss_imp_ReleaseStgMedium(void);
 
 /* ole32!CreateStreamOnHGlobal: HRESULT f(HGLOBAL hGlobal rcx, BOOL fDeleteOnRelease edx, LPSTREAM *ppstm r8). */
 void ss_imp_CreateStreamOnHGlobal(void);
+/* ole32!GetHGlobalFromStream: HRESULT f(IStream *pstm rcx, HGLOBAL *phglobal rdx). */
+void ss_imp_GetHGlobalFromStream(void);
+/* shell32!SHCreateStdEnumFmtEtc (ordinal 74): HRESULT f(UINT cfmt rcx, const FORMATETC *afmt rdx, IEnumFORMATETC **ppenumFormatEtc r8). */
+void ss_imp_SHCreateStdEnumFmtEtc(void);
 
 /* shell32!SHGetDesktopFolder: HRESULT f(IShellFolder **ppshf rcx). */
 void ss_imp_SHGetDesktopFolder(void);
