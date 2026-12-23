@@ -7537,6 +7537,115 @@ static void scenario_boot_floor_keeps_higher_priority(void)
     CHECK(boot_sched_lowprio_turns >= 1);
 }
 
+/* Issue #2970: the first thread waits for FW_WAIT_MS of virtual time (CloseSplash) with paced audio, before the first host idle. Threads 1 to 3 and 5 are ready from that time on: they
+ * sleep until it, then thread 5 runs ss_loop_slice until the virtual clock reaches FW_LOOP_END_MS (the span FW_LOOP_SPAN_MS after the wait) or until FW_LOOP_CAP slices have run, and threads 1 to 3
+ * spin in ss_loop_slice until thread 5 is done. Thread 4 ends at once, so that the numbering is the spec's. Each slice moves the fake wall clock by FW_SLICE_MS and is charged to the running thread.
+ * The release of the first thread must come at or after 3.0 s; the clocks and the end reason (completed or cap reached) are only measured (stderr), the ratio of the wall clock to the virtual clock is not asserted. */
+#define FW_WAIT_MS      3000u
+#define FW_SLICE_MS     0.1
+#define FW_LOOP_SPAN_MS 5000u
+#define FW_LOOP_END_MS ((double)(FW_WAIT_MS + FW_LOOP_SPAN_MS))
+#define FW_LOOP_CAP     20000u
+#define FW_SECONDS      64u
+static uint64_t fw_t0;
+static double fw_consumed_ms[6];
+static double fw_release_ms = -1.0;
+static uint64_t fw_slices_per_s[FW_SECONDS];
+static unsigned fw_max_s, fw_t5_slices;
+static int fw_t5_completed, fw_loop_done;
+
+static double fw_elapsed_ms(void) { return (double)(ss_sys_clock_ticks() - fw_t0) / (double)SS_TICKS_PER_MS; }
+
+/* The time left to 3.0 s of the scenario, rounded up to whole ms, so that a wait of that length ends at or after 3.0 s. */
+static void fw_wait_until_3s(const char *api)
+{
+    uint64_t end = fw_t0 + (uint64_t)FW_WAIT_MS * SS_TICKS_PER_MS;
+    uint64_t now = ss_sys_clock_ticks();
+
+    if (now < end) ss_thread_sleep(api, (uint32_t)((end - now + SS_TICKS_PER_MS - 1u) / SS_TICKS_PER_MS));
+}
+
+static void fw_slice(void)
+{
+    g_wall_ms += FW_SLICE_MS;
+    fw_consumed_ms[cur] += FW_SLICE_MS;
+    ss_loop_slice();
+}
+
+static void fw_spinner(uint64_t arg)
+{
+    unsigned n;
+
+    (void)arg;
+    fw_wait_until_3s("ready at 3.0 s");
+    for (n = 0; n < FW_LOOP_CAP && !fw_loop_done; n++) fw_slice();
+}
+
+static void fw_idle(uint64_t arg)
+{
+    (void)arg;
+}
+
+static void fw_loop(uint64_t arg)
+{
+    size_t sec;
+
+    (void)arg;
+    fw_wait_until_3s("ready at 3.0 s");
+    while (fw_elapsed_ms() < FW_LOOP_END_MS && fw_t5_slices < FW_LOOP_CAP) {
+        sec = (size_t)(fw_elapsed_ms() / 1000.0);
+        if (sec < FW_SECONDS) {
+            fw_slices_per_s[sec]++;
+            if (sec > fw_max_s) fw_max_s = (unsigned)sec;
+        }
+        fw_t5_slices++;
+        fw_slice();
+    }
+    fw_t5_completed = fw_elapsed_ms() >= FW_LOOP_END_MS;
+    fw_loop_done = 1;
+}
+
+static int fw_all_done(void)
+{
+    unsigned i;
+
+    for (i = 1; i <= 5; i++)
+        if (!ss_thread_is_done(i)) return 0;
+    return 1;
+}
+
+static void scenario_boot_first_wait_ready_workers(void)
+{
+    uint64_t h[6];
+    unsigned i, waits;
+
+    fw_t0 = ss_sys_clock_ticks();
+    g_audio_playing = 1;
+    g_wall_ms = 100.0;
+    ss_thread_set_priorities(1);
+    h[1] = ss_thread_spawn(fw_spinner, 0);
+    h[2] = ss_thread_spawn(fw_spinner, 0);
+    h[3] = ss_thread_spawn(fw_spinner, 0);
+    h[4] = ss_thread_spawn(fw_idle, 0);
+    h[5] = ss_thread_spawn(fw_loop, 0);
+    for (i = 1; i <= 5; i++) CHECK(h[i] != 0 && handle_index(h[i]) == (int)i);
+    fw_wait_until_3s("CloseSplash");
+    fw_release_ms = fw_elapsed_ms();
+    CHECK(fw_release_ms >= (double)FW_WAIT_MS);
+    for (waits = 0; !fw_all_done() && waits < 100000u; waits++) ss_thread_sleep("wait for the loop", 1);
+    CHECK(fw_all_done());
+
+    fprintf(stderr, "first-wait: the first thread was released %.1f ms of virtual time after the start (wait %u ms)\n", fw_release_ms, FW_WAIT_MS);
+    for (i = 0; i <= fw_max_s; i++)
+        fprintf(stderr, "first-wait: vclock second %u: T[5] slices %llu\n", i, (unsigned long long)fw_slices_per_s[i]);
+    fprintf(stderr, "first-wait: fake wall ms consumed: T[0] %.1f, T[1] %.1f, T[2] %.1f, T[3] %.1f, T[4] %.1f, T[5] %.1f\n",
+            fw_consumed_ms[0], fw_consumed_ms[1], fw_consumed_ms[2], fw_consumed_ms[3], fw_consumed_ms[4], fw_consumed_ms[5]);
+    fprintf(stderr, "first-wait: T[5] %s after %u slices (loop end %.0f ms of virtual time, cap %u slices)\n",
+            fw_t5_completed ? "completed" : "reached the cap", fw_t5_slices, FW_LOOP_END_MS, FW_LOOP_CAP);
+    fprintf(stderr, "first-wait: end at %.1f ms of virtual time, fake wall clock advanced %.1f ms (wall/virtual %.2f)\n",
+            fw_elapsed_ms(), g_wall_ms - 100.0, (g_wall_ms - 100.0) / fw_elapsed_ms());
+}
+
 /* Issue #2999: the back edge of a spin-wait (ss_spin_tick) at depth 1 keeps the scheduler points of ss_loop_slice: a point that is not yet due (less than 0.8 ms after the last one) is skipped. */
 static void idle_body(uint64_t arg)
 {
@@ -7624,6 +7733,7 @@ int main(int argc, char **argv)
     else if (argc == 2 && strcmp(argv[1], "boot-splash-behind-spinners-no-clock") == 0) scenario_boot_splash_behind_spinners(0);
     else if (argc == 2 && strcmp(argv[1], "boot-splash-behind-spinning-first-thread") == 0) scenario_boot_splash_behind_spinning_first_thread(1);
     else if (argc == 2 && strcmp(argv[1], "boot-floor-keeps-higher-priority") == 0) scenario_boot_floor_keeps_higher_priority();
+    else if (argc == 2 && strcmp(argv[1], "boot-first-wait-ready-workers") == 0) scenario_boot_first_wait_ready_workers();
     else if (argc == 2 && strcmp(argv[1], "spin-keeps-loop-interval") == 0) scenario_spin_keeps_the_loop_interval();
     else if (argc == 2 && strcmp(argv[1], "spin-deep-yields-after-the-long-spin") == 0) scenario_spin_deep_yields_after_the_long_spin();
     else if (argc == 2 && strcmp(argv[1], "first-thread-exit") == 0) scenario_first_thread_exit_ends_the_process();
@@ -7750,6 +7860,21 @@ fn boot_splash_is_not_starved_while_the_first_thread_waits_for_it() {
 #[test]
 fn boot_floor_keeps_a_ready_higher_priority_thread_first() {
     run_native_thread_harness("boot_floor_higher_priority", "boot-floor-keeps-higher-priority");
+}
+
+/// Issue #2970: the first thread waits for 3.0 s of virtual time while threads 1 to 3 and 5 are ready from then on and run ss_loop_slice (paced audio, before the first host idle).
+/// The run must end without an abort and the first thread must be released at or after 3.0 s. The measured clocks go to stderr (shown with --nocapture) and are not asserted.
+#[test]
+fn boot_first_thread_is_released_after_its_wait_while_ready_threads_loop() {
+    let run = run_native_thread_harness_output("boot_first_wait", "boot-first-wait-ready-workers");
+    eprint!("{}", String::from_utf8_lossy(&run.stderr));
+    assert!(
+        run.status.success(),
+        "the first thread wait with ready threads failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
 }
 
 /// Issue #2999: the back edge of a spin-wait keeps the scheduler points of ss_loop_slice at depth 1, and inside a callback it gives the processor only after
