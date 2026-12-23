@@ -834,7 +834,8 @@ pub struct RuntimeFunction {
 }
 
 /// The fixed part of an UNWIND_INFO and its tail: the exception handler RVA (UNW_FLAG_EHANDLER or
-/// UNW_FLAG_UHANDLER) or the chained RUNTIME_FUNCTION (UNW_FLAG_CHAININFO). The unwind codes are not decoded.
+/// UNW_FLAG_UHANDLER) or the chained RUNTIME_FUNCTION (UNW_FLAG_CHAININFO). The unwind codes are read by
+/// `Pe::unwind_codes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnwindInfo {
     pub version: u8,
@@ -971,6 +972,238 @@ impl<'a> Pe<'a> {
     /// `function_starts` as virtual addresses.
     pub fn function_start_vas(&self) -> Result<Vec<u64>, PeError> {
         Ok(self.function_starts()?.into_iter().map(|r| self.rva_to_va(r)).collect())
+    }
+}
+
+/// One operation of an UNWIND_CODE node (Microsoft Learn, "x64 exception handling", "Unwind operation code").
+/// `reg` is an integer register number (0 = RAX, ..., 15 = R15), or an XMM register number for the XMM forms.
+/// Every offset and size is in bytes, already scaled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnwindOp {
+    /// UWOP_PUSH_NONVOL (0): a PUSH of `reg`; RSP drops by 8.
+    PushNonvol { reg: u8 },
+    /// UWOP_ALLOC_LARGE (1): RSP drops by `size`. The OpInfo 0 and 1 forms both decode to this.
+    AllocLarge { size: u32 },
+    /// UWOP_ALLOC_SMALL (2): RSP drops by `size`, which is 8 to 128.
+    AllocSmall { size: u32 },
+    /// UWOP_SET_FPREG (3): the frame register is set to RSP plus 16 times `UnwindInfo::frame_offset`.
+    /// OpInfo is reserved, and the register itself is named by `UnwindInfo::frame_register`.
+    SetFpreg,
+    /// UWOP_SAVE_NONVOL (4): `reg` is stored at `offset` from the base of the fixed allocation (a MOV, not a PUSH).
+    SaveNonvol { reg: u8, offset: u32 },
+    /// UWOP_SAVE_NONVOL_FAR (5): as `SaveNonvol`, with an unscaled 32-bit offset.
+    SaveNonvolFar { reg: u8, offset: u32 },
+    /// UWOP_SAVE_XMM128 (8): the 128-bit XMM register `reg` is stored at `offset`.
+    SaveXmm128 { reg: u8, offset: u32 },
+    /// UWOP_SAVE_XMM128_FAR (9): as `SaveXmm128`, with an unscaled 32-bit offset.
+    SaveXmm128Far { reg: u8, offset: u32 },
+    /// UWOP_PUSH_MACHFRAME (10): a machine frame pushed by the hardware. `error_code` is OpInfo 1.
+    PushMachframe { error_code: bool },
+}
+
+/// One UNWIND_CODE node: the prolog offset of the end of its instruction, and its operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnwindCode {
+    pub code_offset: u8,
+    pub op: UnwindOp,
+}
+
+/// Decodes the first `count` slots (CountOfCodes) of an unwind code array, in stored order (descending prolog
+/// offset). `bytes` starts at the first slot and holds at least `2 * count` bytes. The padding slot after an odd count
+/// is not decoded. `Malformed` is returned for a node whose prolog offset is not below the one before it, for an
+/// operation whose extra slots reach past `count`, for an unknown operation code (the version 2 UWOP_EPILOG and
+/// UWOP_SPARE_CODE included), and for an OpInfo outside the defined forms.
+pub fn decode_unwind_codes(bytes: &[u8], count: u8) -> Result<Vec<UnwindCode>, PeError> {
+    let count = count as usize;
+    if bytes.len() < 2 * count {
+        return Err(PeError::Malformed("unwind code array shorter than CountOfCodes"));
+    }
+    let slot = |i: usize| le16(bytes, 2 * i);
+    let long = |i: usize| u32::from(slot(i)) | (u32::from(slot(i + 1)) << 16);
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut previous: Option<u8> = None;
+    while i < count {
+        let code_offset = bytes[2 * i];
+        if previous.is_some_and(|p| code_offset >= p) {
+            return Err(PeError::Malformed("unwind codes not in descending prolog offset order"));
+        }
+        previous = Some(code_offset);
+        let op = bytes[2 * i + 1] & 0x0f;
+        let info = bytes[2 * i + 1] >> 4;
+        let slots: usize = match (op, info) {
+            (0 | 2 | 3, _) | (10, 0 | 1) => 1,
+            (4 | 8, _) | (1, 0) => 2,
+            (5 | 9, _) | (1, 1) => 3,
+            (1, _) => return Err(PeError::Malformed("UWOP_ALLOC_LARGE with an unknown OpInfo")),
+            (10, _) => return Err(PeError::Malformed("UWOP_PUSH_MACHFRAME with an unknown OpInfo")),
+            _ => return Err(PeError::Malformed("unknown unwind operation code")),
+        };
+        if i + slots > count {
+            return Err(PeError::Malformed("unwind operation runs past CountOfCodes"));
+        }
+        let decoded = match op {
+            0 => UnwindOp::PushNonvol { reg: info },
+            1 if info == 0 => UnwindOp::AllocLarge {
+                size: 8 * u32::from(slot(i + 1)),
+            },
+            1 => UnwindOp::AllocLarge { size: long(i + 1) },
+            2 => UnwindOp::AllocSmall {
+                size: 8 * (u32::from(info) + 1),
+            },
+            3 => UnwindOp::SetFpreg,
+            4 => UnwindOp::SaveNonvol {
+                reg: info,
+                offset: 8 * u32::from(slot(i + 1)),
+            },
+            5 => UnwindOp::SaveNonvolFar {
+                reg: info,
+                offset: long(i + 1),
+            },
+            8 => UnwindOp::SaveXmm128 {
+                reg: info,
+                offset: 16 * u32::from(slot(i + 1)),
+            },
+            9 => UnwindOp::SaveXmm128Far {
+                reg: info,
+                offset: long(i + 1),
+            },
+            _ => UnwindOp::PushMachframe { error_code: info == 1 },
+        };
+        out.push(UnwindCode {
+            code_offset,
+            op: decoded,
+        });
+        i += slots;
+    }
+    Ok(out)
+}
+
+/// The stack positions of one frame, found by `unwind_frame`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnwoundFrame {
+    /// Address of the slot that holds the return address (the RIP the caller resumes at).
+    pub return_address_slot: u64,
+    /// The caller's RSP after the return.
+    pub caller_rsp: CallerRsp,
+    /// The saved nonvolatile integer registers, in execution order: (register number, address of the saved value).
+    pub saved_gprs: Vec<(u8, u64)>,
+    /// The saved nonvolatile XMM registers, in execution order: (register number, address of the 16-byte value).
+    pub saved_xmm: Vec<(u8, u64)>,
+}
+
+/// The caller's RSP. It is a value for a normal frame, and for a machine frame (UWOP_PUSH_MACHFRAME) it is in memory,
+/// so the address of the slot that holds it is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerRsp {
+    Value(u64),
+    SlotAddress(u64),
+}
+
+/// The stack positions of a frame at a RIP that is `rip_offset` bytes past the function start, given its UNWIND_INFO
+/// `info` and decoded `codes` (for a chained entry, the start of its primary function). `rsp` is RSP at the RIP, and
+/// `frame_value` is the value of the register named by `info.frame_register` at the RIP (not read when it is 0).
+///
+/// Only the codes whose prolog offset is at most `rip_offset` have run, so the others are skipped. Once UWOP_SET_FPREG
+/// has run, the entry RSP comes from `frame_value - 16 * frame_offset`, so a dynamic allocation in the body does not
+/// change the result. Before that, it comes from `rsp`. Save offsets are from the frame base: where RSP was when the
+/// frame register was set (so an allocation after UWOP_SET_FPREG does not move it), or, without a frame register, RSP
+/// after all the prolog's allocations. A PUSH stores its register at the RSP it leaves. `Malformed` is returned for
+/// UWOP_SET_FPREG without a frame register, for a frame value below `16 * frame_offset`, and for an address outside
+/// 64 bits.
+pub fn unwind_frame(
+    info: &UnwindInfo,
+    codes: &[UnwindCode],
+    rip_offset: u32,
+    rsp: u64,
+    frame_value: u64,
+) -> Result<UnwoundFrame, PeError> {
+    const OVERFLOW: PeError = PeError::Malformed("unwind frame address overflows 64 bits");
+    let cost = |op: &UnwindOp| match *op {
+        UnwindOp::PushNonvol { .. } => 8,
+        UnwindOp::AllocLarge { size } | UnwindOp::AllocSmall { size } => u64::from(size),
+        _ => 0,
+    };
+    let ran = |c: &&UnwindCode| u32::from(c.code_offset) <= rip_offset;
+    let fpreg_at = codes
+        .iter()
+        .position(|c| c.op == UnwindOp::SetFpreg && u32::from(c.code_offset) <= rip_offset);
+    let (entry, base) = match fpreg_at {
+        Some(at) => {
+            if info.frame_register == 0 {
+                return Err(PeError::Malformed("UWOP_SET_FPREG without a frame register"));
+            }
+            let base = frame_value
+                .checked_sub(16 * u64::from(info.frame_offset))
+                .ok_or(PeError::Malformed("frame register below its frame offset"))?;
+            // The array is in descending prolog offset, so the codes after SET_FPREG ran before it.
+            let before: u64 = codes[at + 1..].iter().map(|c| cost(&c.op)).sum();
+            (base.checked_add(before).ok_or(OVERFLOW)?, base)
+        }
+        None => {
+            let ran_cost: u64 = codes.iter().filter(ran).map(|c| cost(&c.op)).sum();
+            let total: u64 = codes.iter().map(|c| cost(&c.op)).sum();
+            let entry = rsp.checked_add(ran_cost).ok_or(OVERFLOW)?;
+            (entry, entry.checked_sub(total).ok_or(OVERFLOW)?)
+        }
+    };
+
+    let mut dropped = 0u64;
+    let mut machine: Option<bool> = None;
+    let mut saved_gprs = Vec::new();
+    let mut saved_xmm = Vec::new();
+    for c in codes.iter().rev().filter(ran) {
+        match c.op {
+            UnwindOp::PushNonvol { reg } => {
+                dropped = dropped.checked_add(8).ok_or(OVERFLOW)?;
+                saved_gprs.push((reg, entry.checked_sub(dropped).ok_or(OVERFLOW)?));
+            }
+            UnwindOp::AllocLarge { size } | UnwindOp::AllocSmall { size } => {
+                dropped = dropped.checked_add(u64::from(size)).ok_or(OVERFLOW)?;
+            }
+            UnwindOp::SetFpreg => {}
+            UnwindOp::SaveNonvol { reg, offset } | UnwindOp::SaveNonvolFar { reg, offset } => {
+                saved_gprs.push((reg, base.checked_add(u64::from(offset)).ok_or(OVERFLOW)?));
+            }
+            UnwindOp::SaveXmm128 { reg, offset } | UnwindOp::SaveXmm128Far { reg, offset } => {
+                saved_xmm.push((reg, base.checked_add(u64::from(offset)).ok_or(OVERFLOW)?));
+            }
+            UnwindOp::PushMachframe { error_code } => machine = Some(error_code),
+        }
+    }
+
+    let (return_address_slot, caller_rsp) = match machine {
+        None => (entry, CallerRsp::Value(entry.checked_add(8).ok_or(OVERFLOW)?)),
+        Some(error_code) => {
+            let slot = if error_code {
+                entry.checked_add(8).ok_or(OVERFLOW)?
+            } else {
+                entry
+            };
+            (slot, CallerRsp::SlotAddress(slot.checked_add(24).ok_or(OVERFLOW)?))
+        }
+    };
+    Ok(UnwoundFrame {
+        return_address_slot,
+        caller_rsp,
+        saved_gprs,
+        saved_xmm,
+    })
+}
+
+impl<'a> Pe<'a> {
+    /// The unwind codes of the UNWIND_INFO at `rva`, decoded by `decode_unwind_codes`. The array is read as its slot
+    /// count rounded up to an even number, as the format pads it, so the padding slot must lie in the image.
+    pub fn unwind_codes(&self, rva: u32) -> Result<Vec<UnwindCode>, PeError> {
+        let info = self.unwind_info(rva)?;
+        if info.count_of_codes == 0 {
+            return Ok(Vec::new());
+        }
+        let slots = (info.count_of_codes as usize + 1) & !1;
+        let start = rva
+            .checked_add(4)
+            .ok_or(PeError::Malformed("unwind code array RVA overflow"))?;
+        decode_unwind_codes(self.slice_at_rva(start, 2 * slots)?, info.count_of_codes)
     }
 }
 
