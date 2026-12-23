@@ -334,6 +334,7 @@ export interface FaceHost {
 }
 
 type FaceWindow = Window & { chrome?: unknown; CSSStyleSheet: new () => CSSStyleSheet };
+type AppWindow = Window & { iframeLoaded?: () => undefined };
 
 interface FaceInstance {
   readonly id: number;
@@ -367,6 +368,10 @@ export class WebView2Face {
     this.root = root;
     this.host = host;
     this.onMsg = (ev: MessageEvent) => this.handleFrameMessage(ev);
+    // Issue #2898: the upstream page calls parent.iframeLoaded() on load; undefined stops it from calling again
+    if (typeof window !== 'undefined' && typeof (window as AppWindow).iframeLoaded !== 'function') {
+      (window as AppWindow).iframeLoaded = (): undefined => undefined;
+    }
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('message', this.onMsg);
     }
