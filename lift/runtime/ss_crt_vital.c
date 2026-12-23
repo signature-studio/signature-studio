@@ -1,7 +1,7 @@
 /* Issue #2915 (Vital.vst3, IMP-01): the api-ms-win-crt-{convert,heap,locale,runtime,time,utility} and vcruntime140 imports that no earlier row answered.
  * The rows are the end of harness/seeds/ship6-imports.txt. Arguments are in R[1] (rcx), R[2] (rdx), R[8] (r8), R[9] (r9), the result in R[0].
  * In this runtime a guest pointer is a host pointer (ss_addr is the identity on the native build), so a block that malloc returns is the guest's block too.
- * What the runtime does not model stops the run by name (ss_stop): C++ exception objects, RTTI, setjmp and longjmp, the SEH filter, the invalid
+ * What the runtime does not model stops the run by name (ss_stop): C++ exception objects, setjmp and longjmp, the SEH filter, the invalid
  * parameter handler, the scanf engine (ss_ucrt_stdio.c) and the end of the process (exit, abort, terminate). */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -670,7 +670,7 @@ void ss_imp_wcsftime(void)
 }
 
 /* ---- vcruntime140 (C++ runtime and setjmp) ----
- * A C++ exception object, RTTI and the exception_ptr copies are not modelled (a throw stops the run, see ss_env.c). The setjmp/longjmp pair needs the
+ * A C++ exception object and the exception_ptr copies are not modelled (a throw stops the run, see ss_env.c). The setjmp/longjmp pair needs the
  * register state of a frame, which no code here saves; both stop. __std_type_info_destroy_list frees the list that __std_type_info_name builds. The import
  * table of Vital.vst3 (Issue #2915, checked on the extracted file) has no __std_type_info_name and no type_info::name entry, so the list is never built and
  * this call frees nothing. */
@@ -680,9 +680,54 @@ void ss_imp___C_specific_handler(void)
     ss_stop("__C_specific_handler", "an SEH scope table is answered by ss_seh.c only: this entry is not called here");
 }
 
+/* ---- x64 run-time type information (__RTDynamicCast, Issue #3034) ----
+ * The vtable of the source object holds the Complete Object Locator (COL) at vtable[-1]. Its 32-bit fields are RVAs from the image base, and pSelf (the COL's
+ * own RVA) gives that base. The Class Hierarchy Descriptor lists the complete object and each of its bases, and a base's PMD (mdisp, pdisp, vdisp) places it.
+ * A target that matches one entry gives the adjusted pointer; no match, or two (an ambiguous base), gives NULL. SrcType (R8) is not read: the target is searched
+ * among all bases of the complete object. A failing reference cast (std::bad_cast) is not modelled and stops the run, as does a COL that is not x64 (signature 0). */
+static int64_t rtti_i32(uint64_t a)
+{
+    return (int32_t)ss_ld(a, 4);
+}
+
 void ss_imp___RTDynamicCast(void)
 {
-    ss_stop("__RTDynamicCast", "C++ run-time type information is not modelled: the run stops here");
+    uint64_t vfptr_at = R[1] + (uint64_t)(int64_t)(int32_t)R[2];
+    uint64_t target = R[9];
+    uint64_t col, base, chd, bca, complete, hit = 0;
+    uint32_t n, i, matches = 0;
+
+    R[0] = 0;
+    if (R[1] != 0) {
+        col = ss_ld(ss_ld(vfptr_at, 8) - 8u, 8);
+        if (ss_ld(col, 4) != 1) ss_stop("__RTDynamicCast", "a Complete Object Locator that is not the x64 layout (signature 0) is not modelled: the run stops here");
+        base = col - ss_ld(col + 20, 4);
+        complete = vfptr_at - ss_ld(col + 4, 4);
+        chd = base + ss_ld(col + 16, 4);
+        n = (uint32_t)ss_ld(chd + 8, 4);
+        bca = base + ss_ld(chd + 12, 4);
+        for (i = 0; i < n; i++) {
+            uint64_t bcd = base + ss_ld(bca + 4u * i, 4);
+
+            if (base + ss_ld(bcd, 4) == target) {
+                hit = bcd;
+                matches++;
+            }
+        }
+        if (matches == 1) {
+            uint64_t p = complete + (uint64_t)rtti_i32(hit + 8);
+            int64_t pdisp = rtti_i32(hit + 12);
+
+            if (pdisp >= 0) {
+                uint64_t vbptr = p + (uint64_t)pdisp;
+
+                p = vbptr + (uint64_t)rtti_i32(ss_ld(vbptr, 8) + (uint64_t)rtti_i32(hit + 16));
+            }
+            R[0] = p;
+            return;
+        }
+    }
+    if ((uint32_t)ss_arg(5) != 0) ss_stop("__RTDynamicCast", "a reference cast that fails (std::bad_cast) is not modelled: the run stops here");
 }
 
 void ss_imp___current_exception(void)
