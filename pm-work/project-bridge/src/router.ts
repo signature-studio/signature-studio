@@ -1,17 +1,17 @@
 import { Hono } from "hono";
 import { BRIDGE_VERSION, resolveDispatchMode } from "./config.ts";
 import { executeClientErrorRedrive } from "./client-error.ts";
-import { isKillSwitchEnabled, reconcileLiveIssue } from "./cron.ts";
+import {
+  isKillSwitchEnabled,
+  reconcileClosedIssueWithDependents,
+  reconcileLiveIssue,
+} from "./cron.ts";
 import {
   processDependabotWebhook,
   releaseDeferredAgentPrsAfterDependabot,
   releaseDeferredDependabotAfterAgent,
 } from "./dependabot.ts";
-import {
-  fetchBlockingDependentNumbers,
-  mintInstallationToken,
-  resolveProjectContentNode,
-} from "./github.ts";
+import { mintInstallationToken, resolveProjectContentNode } from "./github.ts";
 import type { Env } from "./types.ts";
 import { normalizeWebhook, verifyHmacSha256, type WebhookPayload } from "./webhooks.ts";
 
@@ -169,51 +169,32 @@ app.post("/webhook", async (c) => {
 
   // normalized.kind === "reconcile-issue"
   const token = await getToken();
-  const unblocked: number[] = [];
+  let unblocked: number[] = [];
   let dependentUnblockFailed = false;
-  if (normalized.trigger === "issue.closed") {
-    // Reconcile dependents BEFORE marking the closed issue Done so if dependent lookup or any
-    // dependent reconcile fails transiently, the closed issue stays != Done in Project #3 and
-    // cron Step 1 (ProjectV2.items query "is:closed -status:Done") retries unblock + Done cleanly!
-    try {
-      const dependentNums = await fetchBlockingDependentNumbers(token, normalized.issueNumber);
-      for (const depNum of dependentNums) {
-        try {
-          const depRes = await reconcileLiveIssue(token, c.env, depNum, {
-            trigger: "blocker.closed",
-            killSwitch,
-            nowMs,
-          });
-          if (
-            depRes.plan &&
-            (depRes.plan.desiredStatus === "Ready" || depRes.plan.desiredStatus === "In progress")
-          ) {
-            unblocked.push(depNum);
-          }
-        } catch (err) {
-          dependentUnblockFailed = true;
-          console.error(
-            `reconcile dependent #${depNum} failed after #${normalized.issueNumber}; deferring Done for cron retry:`,
-            err,
-          );
-        }
-      }
-    } catch (err) {
-      dependentUnblockFailed = true;
-      console.error(
-        `fetchBlockingDependentNumbers(#${normalized.issueNumber}) failed; deferring Done for cron retry:`,
-        err,
-      );
-    }
-  }
-
   let res: Awaited<ReturnType<typeof reconcileLiveIssue>> = {
     snapshot: null,
     plan: null,
     completedCount: 0,
     interceptedByMq: false,
+    closedOrphanPrs: [],
   };
-  if (!dependentUnblockFailed) {
+
+  if (normalized.trigger === "issue.closed") {
+    // Shared with cron.ts Step 1 (`ProjectV2.items` query `"is:closed -status:Done"`):
+    // reconciles native + body-only dependents BEFORE marking Done so any transient failure
+    // leaves Status != Done and guarantees cron Step 1 retries both unblock and Done!
+    const closedOutcome = await reconcileClosedIssueWithDependents(
+      token,
+      c.env,
+      normalized.issueNumber,
+      { closedTrigger: "issue.closed", killSwitch, nowMs },
+    );
+    unblocked = closedOutcome.unblocked;
+    dependentUnblockFailed = closedOutcome.dependentUnblockDeferred;
+    if (closedOutcome.closedResult) {
+      res = closedOutcome.closedResult;
+    }
+  } else {
     res = await reconcileLiveIssue(token, c.env, normalized.issueNumber, {
       trigger: normalized.trigger,
       killSwitch,
@@ -245,3 +226,5 @@ app.post("/webhook", async (c) => {
     ...(releasedDependabot.length > 0 ? { releasedDependabot } : {}),
   });
 });
+
+app.notFound((c) => c.json({ ok: false, error: "not found" }, 404));

@@ -198,6 +198,11 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
         assert.equal(r1.issueNumber, 700);
         const body700 = issues.get(700).body;
         assert.equal(hasClientErrorTriageMarker(body700), true);
+        assert.equal(
+          body700.includes('harness-v2:'),
+          false,
+          'L-103: created body must contain zero legacy harness-v2 markers',
+        );
         assert.equal(parseClientErrorIssueBody(body700).fingerprint, r1.fingerprint);
         assert.equal((comments.get(700) ?? []).length, 1);
 
@@ -255,7 +260,7 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
         assert.equal(nbHit3.action, 'refiled-regression');
         assert.equal(nbHit3.priorIssue, 700);
 
-        // Close the refiled #701 as not_planned too, then test 15-day expiry refile on hit 1
+        // Close the refiled #701 as not_planned too, then test past-14-day expiry (15d) refile on hit 1
         issues.get(nbHit3.issueNumber).state = 'closed';
         issues.get(nbHit3.issueNumber).state_reason = 'not_planned';
         issues.get(nbHit3.issueNumber).closed_at = new Date(T0).toISOString();
@@ -599,6 +604,135 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
       },
     );
 
+    // (a2) deduped-race winner PATCH failure (503) MUST NOT be swallowed as action:'created' or dispatch PM on duplicate!
+    let raceFailSearch = 0;
+    const raceFailComments = [];
+    await withMockFetch(
+      async (url, init) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (u.includes('/access_tokens')) {
+          return Response.json({ token: 'ghs_rf', expires_at: new Date(T0 + 3600_000).toISOString() });
+        }
+        if (u.includes('/search/issues')) {
+          if (u.includes('created%3A%3E%3D')) return Response.json({ total_count: 0, items: [] });
+          raceFailSearch++;
+          if (raceFailSearch === 1) return Response.json({ total_count: 0, items: [] });
+          return Response.json({
+            total_count: 2,
+            items: [
+              { number: 701, state: 'open', body: `${marker}\nolder`, user: { login: BOT_LOGINS.bridge, type: 'Bot' } },
+              { number: 706, state: 'open', body: `${marker}\nnewer`, user: { login: BOT_LOGINS.bridge, type: 'Bot' } },
+            ],
+          });
+        }
+        if (method === 'POST' && u.endsWith('/issues')) return Response.json({ number: 706 });
+        if (method === 'GET' && u.endsWith('/issues/701')) {
+          return Response.json({
+            number: 701,
+            state: 'open',
+            body: `${marker}\nolder`,
+            created_at: new Date(T0 - 5000).toISOString(),
+            user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+          });
+        }
+        if (method === 'PATCH' && u.endsWith('/issues/701')) {
+          return new Response('upstream unavailable', { status: 503 });
+        }
+        if (method === 'POST' && u.includes('/comments')) {
+          raceFailComments.push(u);
+          return Response.json({ id: 1 });
+        }
+        return Response.json({});
+      },
+      async () => {
+        const failRace = await handleClientErrorReport(basePayload({ message: 'race-crash-unique' }), env, {
+          nowMs: T0,
+        });
+        assert.equal(failRace.ok, false, 'winner PATCH failure must propagate error, never return ok:true');
+        assert.equal(failRace.action, 'error');
+        assert.equal(failRace.retryable, true);
+        assert.equal(
+          raceFailComments.some((u) => u.endsWith('/issues/706/comments')),
+          false,
+          'must NEVER fall through to PM dispatch on duplicate #706 when winner PATCH fails',
+        );
+      },
+    );
+
+    // (a3) Live REST GET prevents stale Search eventual consistency from reverting Occurrences!
+    const staleSearchPatches = [];
+    await withMockFetch(
+      async (url, init) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (u.includes('/access_tokens')) {
+          return Response.json({ token: 'ghs_stale', expires_at: new Date(T0 + 3600_000).toISOString() });
+        }
+        if (u.includes('/search/issues')) {
+          // Search returns STALE Occurrences = 1!
+          return Response.json({
+            total_count: 1,
+            items: [
+              {
+                number: 790,
+                state: 'open',
+                body: `${marker}\n${updateClientErrorStatsBlock('', {
+                  fingerprint: fp,
+                  count: 1,
+                  firstSeen: new Date(T0 - 60_000).toISOString(),
+                  lastSeen: new Date(T0 - 60_000).toISOString(),
+                  latestBuild: '2026.12.17-1',
+                  seenBuilds: ['2026.12.17-1'],
+                })}`,
+                created_at: new Date(T0 - 60_000).toISOString(),
+                user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+              },
+            ],
+          });
+        }
+        if (method === 'GET' && u.endsWith('/issues/790')) {
+          // Live REST GET has the fresh Occurrences = 2!
+          return Response.json({
+            number: 790,
+            state: 'open',
+            body: `${marker}\n${updateClientErrorStatsBlock('', {
+              fingerprint: fp,
+              count: 2,
+              firstSeen: new Date(T0 - 60_000).toISOString(),
+              lastSeen: new Date(T0 - 5_000).toISOString(),
+              latestBuild: '2026.12.17-1',
+              seenBuilds: ['2026.12.17-1'],
+            })}`,
+            created_at: new Date(T0 - 60_000).toISOString(),
+            user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+          });
+        }
+        if (method === 'GET' && u.includes('/issues/790/comments')) {
+          return Response.json([
+            {
+              id: 1,
+              user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+              body: `${BRIDGE_CONFIG.dispatchMarkerPrefix}{"target":"pm","issue":790,"mode":"client-error","idempotency_key":"pm:client-error:790"} -->`,
+            },
+          ]);
+        }
+        if (method === 'PATCH' && u.endsWith('/issues/790')) {
+          staleSearchPatches.push(JSON.parse(String(init.body)).body);
+          return Response.json({ number: 790 });
+        }
+        return Response.json({});
+      },
+      async () => {
+        const res = await handleClientErrorReport(basePayload({ message: 'race-crash-unique' }), env, { nowMs: T0 });
+        assert.equal(res.ok, true);
+        assert.equal(res.action, 'updated-stats');
+        assert.equal(res.count, 3, 'live REST GET count=2 must increment to 3, never revert from stale Search count=1');
+        assert.equal(staleSearchPatches.length, 1);
+        assert.equal(staleSearchPatches[0].includes('| Occurrences | 3 |'), true);
+      },
+    );
+
     // (b) & (c) Closed issue with >100 comments (verdict will_fix_at_other_issues on page 2 targeting open #850)
     // -> posts merged-target occurrence note on #850 and throttles repeats within 60m.
     const target850Comments = [];
@@ -630,6 +764,24 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
                 user: { login: BOT_LOGINS.bridge, type: 'Bot' },
               },
             ],
+          });
+        }
+        if (method === 'GET' && u.endsWith('/issues/710')) {
+          return Response.json({
+            number: 710,
+            state: 'closed',
+            state_reason: 'completed',
+            body: `${marker}\n${updateClientErrorStatsBlock('', {
+              fingerprint: fp,
+              count: 2,
+              firstSeen: new Date(T0 - 7200_000).toISOString(),
+              lastSeen: new Date(T0 - 7200_000).toISOString(),
+              latestBuild: '2026.12.17-1',
+              seenBuilds: ['2026.12.17-1'],
+            })}`,
+            created_at: new Date(T0 - 7200_000).toISOString(),
+            closed_at: new Date(T0 - 3600_000).toISOString(),
+            user: { login: BOT_LOGINS.bridge, type: 'Bot' },
           });
         }
         if (method === 'GET' && u.includes('/issues/710/comments?per_page=100&page=1')) {
@@ -722,6 +874,9 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
           });
           retryComments.set(780, []);
           return Response.json({ number: 780 });
+        }
+        if (method === 'GET' && u.endsWith('/issues/780')) {
+          return Response.json(retryIssues.get(780));
         }
         if (method === 'GET' && u.includes('/issues/780/comments')) {
           return Response.json(retryComments.get(780) ?? []);

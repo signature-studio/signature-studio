@@ -656,9 +656,20 @@ export const handleClientErrorReport = async (
     const token = await mintInstallationToken(env, nowMs);
     const found = await searchBridgeClientErrorIssues(token, fp);
 
-    const openHit = found
-      .filter((i) => i.state === "open")
-      .sort((a, b) => (a.number ?? 0) - (b.number ?? 0))[0];
+    // Candidate discovery uses Search, then ALWAYS fetches the live REST issue body/state
+    // before routing or PATCHing Occurrences so Search eventual consistency never reverts counts.
+    const fetchLiveRestIssue = async (issueNum: number): Promise<RestIssue | null> => {
+      try {
+        return await ghRest<RestIssue>(
+          token,
+          "GET",
+          `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNum}`,
+        );
+      } catch (err) {
+        if (isMissingIssueError(err)) return null;
+        throw err;
+      }
+    };
 
     const createIssue = async (
       priorIssue?: number,
@@ -685,9 +696,9 @@ export const handleClientErrorReport = async (
         false,
       );
 
-      // ADR-001: Post-create bidirectional GitHub Search duplicate race reconciliation (best-effort).
-      const closedHigherDuplicates: number[] = [];
+      // ADR-001: Post-create bidirectional GitHub Search duplicate discovery (best-effort search).
       let lowerWinner: RestIssue | null = null;
+      const higherLiveCandidates: RestIssue[] = [];
       try {
         const searchHits = (await searchBridgeClientErrorIssues(token, fp!)).filter(
           (i) => i.state === "open" && typeof i.number === "number" && i.number !== created.number,
@@ -697,22 +708,54 @@ export const handleClientErrorReport = async (
           .sort((a, b) => (a.number ?? 0) - (b.number ?? 0));
         for (const cand of lowerCandidates) {
           if (typeof cand.number !== "number") continue;
-          let liveCand: RestIssue | null = null;
-          try {
-            liveCand = await ghRest<RestIssue>(
-              token,
-              "GET",
-              `/repos/${BRIDGE_CONFIG.repoFull}/issues/${cand.number}`,
-            );
-          } catch (err) {
-            if (!isMissingIssueError(err)) throw err;
-          }
+          const liveCand = await fetchLiveRestIssue(cand.number);
           if (liveCand && liveCand.state === "open") {
             lowerWinner = liveCand;
             break;
           }
         }
-        if (lowerWinner && typeof lowerWinner.number === "number") {
+        if (!lowerWinner) {
+          const higherCandidates = searchHits
+            .filter((i) => (i.number ?? 0) > created.number)
+            .sort((a, b) => (a.number ?? 0) - (b.number ?? 0));
+          for (const cand of higherCandidates) {
+            if (typeof cand.number !== "number") continue;
+            const liveCand = await fetchLiveRestIssue(cand.number);
+            if (liveCand && liveCand.state === "open") {
+              higherLiveCandidates.push(liveCand);
+            }
+          }
+        }
+      } catch {
+        /* best-effort duplicate discovery per ADR-001 */
+      }
+
+      // OUTSIDE best-effort try/catch: if a lower-numbered winner was found, durably PATCH winner
+      // stats FIRST (propagating errors as retryable: true so counts are never silently dropped
+      // and we never fall through to PM dispatch on a duplicate!), then close created duplicate.
+      if (lowerWinner && typeof lowerWinner.number === "number") {
+        const winnerStats = parseStatsFromIssueBody(
+          lowerWinner.body ?? "",
+          lowerWinner.created_at ?? nowIso,
+        );
+        const nextWinnerCount = Math.max(winnerStats.count, 1) + 1;
+        await ghRest(
+          token,
+          "PATCH",
+          `/repos/${BRIDGE_CONFIG.repoFull}/issues/${lowerWinner.number}`,
+          {
+            body: updateClientErrorStatsBlock(lowerWinner.body ?? "", {
+              fingerprint: fp!,
+              count: nextWinnerCount,
+              firstSeen: winnerStats.firstSeen,
+              lastSeen: nowIso,
+              latestBuild: ver ?? winnerStats.lastBuildVersion,
+              seenBuilds: appendSeenBuild(winnerStats.seenBuildVersions, ver),
+              newBuildHits: winnerStats.newBuildHits,
+            }),
+          },
+        );
+        try {
           await ghRest(
             token,
             "POST",
@@ -726,89 +769,64 @@ export const handleClientErrorReport = async (
             `/repos/${BRIDGE_CONFIG.repoFull}/issues/${created.number}`,
             { state: "closed", state_reason: "not_planned" },
           );
-          const winnerStats = parseStatsFromIssueBody(
-            lowerWinner.body ?? "",
-            lowerWinner.created_at ?? nowIso,
+        } catch {
+          /* winner count is already persisted; duplicate close is best-effort */
+        }
+        return {
+          ok: true,
+          action: "deduped-race",
+          fingerprint: fp,
+          issueNumber: lowerWinner.number,
+          count: nextWinnerCount,
+          closedDuplicate: created.number,
+        };
+      }
+
+      const closedHigherDuplicates: number[] = [];
+      let mergedHigherCount = 0;
+      for (const liveCand of higherLiveCandidates) {
+        if (typeof liveCand.number !== "number") continue;
+        try {
+          await ghRest(
+            token,
+            "POST",
+            `/repos/${BRIDGE_CONFIG.repoFull}/issues/${liveCand.number}/comments`,
+            { body: formatBridgeDuplicateComment(created.number) },
+            false,
           );
-          const nextWinnerCount = Math.max(winnerStats.count, 1) + 1;
           await ghRest(
             token,
             "PATCH",
-            `/repos/${BRIDGE_CONFIG.repoFull}/issues/${lowerWinner.number}`,
+            `/repos/${BRIDGE_CONFIG.repoFull}/issues/${liveCand.number}`,
             {
-              body: updateClientErrorStatsBlock(lowerWinner.body ?? "", {
-                fingerprint: fp!,
-                count: nextWinnerCount,
-                firstSeen: winnerStats.firstSeen,
-                lastSeen: nowIso,
-                latestBuild: ver ?? winnerStats.lastBuildVersion,
-                seenBuilds: appendSeenBuild(winnerStats.seenBuildVersions, ver),
-                newBuildHits: winnerStats.newBuildHits,
-              }),
-            },
-          );
-          return {
-            ok: true,
-            action: "deduped-race",
-            fingerprint: fp,
-            issueNumber: lowerWinner.number,
-            count: nextWinnerCount,
-            closedDuplicate: created.number,
-          };
-        }
-
-        const higherCandidates = searchHits
-          .filter((i) => (i.number ?? 0) > created.number)
-          .sort((a, b) => (a.number ?? 0) - (b.number ?? 0));
-        for (const cand of higherCandidates) {
-          if (typeof cand.number !== "number") continue;
-          let liveCand: RestIssue | null = null;
-          try {
-            liveCand = await ghRest<RestIssue>(
-              token,
-              "GET",
-              `/repos/${BRIDGE_CONFIG.repoFull}/issues/${cand.number}`,
-            );
-          } catch (err) {
-            if (!isMissingIssueError(err)) throw err;
-          }
-          if (liveCand && liveCand.state === "open") {
-            await ghRest(
-              token,
-              "POST",
-              `/repos/${BRIDGE_CONFIG.repoFull}/issues/${cand.number}/comments`,
-              { body: formatBridgeDuplicateComment(created.number) },
-              false,
-            );
-            await ghRest(token, "PATCH", `/repos/${BRIDGE_CONFIG.repoFull}/issues/${cand.number}`, {
               state: "closed",
               state_reason: "not_planned",
-            });
-            closedHigherDuplicates.push(cand.number);
-          }
-        }
-        if (closedHigherDuplicates.length > 0) {
-          await ghRest(
-            token,
-            "PATCH",
-            `/repos/${BRIDGE_CONFIG.repoFull}/issues/${created.number}`,
-            {
-              body: updateClientErrorStatsBlock(
-                buildIssueBody(payload, fp!, nowIso, priorIssue, priorTargetIssue),
-                {
-                  fingerprint: fp!,
-                  count: 1 + closedHigherDuplicates.length,
-                  firstSeen: nowIso,
-                  lastSeen: nowIso,
-                  latestBuild: ver,
-                  seenBuilds: ver ? [ver] : [],
-                },
-              ),
             },
           );
+          const dupStats = parseStatsFromIssueBody(
+            liveCand.body ?? "",
+            liveCand.created_at ?? nowIso,
+          );
+          mergedHigherCount += Math.max(dupStats.count, 1);
+          closedHigherDuplicates.push(liveCand.number);
+        } catch {
+          /* best-effort duplicate close */
         }
-      } catch {
-        /* best-effort duplicate reconciliation per ADR-001 */
+      }
+      if (closedHigherDuplicates.length > 0) {
+        await ghRest(token, "PATCH", `/repos/${BRIDGE_CONFIG.repoFull}/issues/${created.number}`, {
+          body: updateClientErrorStatsBlock(
+            buildIssueBody(payload, fp!, nowIso, priorIssue, priorTargetIssue),
+            {
+              fingerprint: fp!,
+              count: 1 + mergedHigherCount,
+              firstSeen: nowIso,
+              lastSeen: nowIso,
+              latestBuild: ver,
+              seenBuilds: ver ? [ver] : [],
+            },
+          ),
+        });
       }
 
       await dispatchWorkflow(token, resolveDispatchMode(env.DISPATCH_MODE), {
@@ -822,16 +840,16 @@ export const handleClientErrorReport = async (
         action: priorIssue ? "refiled-regression" : "created",
         fingerprint: fp,
         issueNumber: created.number,
-        count: 1 + closedHigherDuplicates.length,
+        count: 1 + mergedHigherCount,
         ...(closedHigherDuplicates.length > 0 ? { closedDuplicates: closedHigherDuplicates } : {}),
         ...(priorIssue ? { priorIssue } : {}),
         ...(priorTargetIssue ? { priorTargetIssue } : {}),
       };
     };
 
-    // Open issue with same fingerprint exists -> ensure PM dispatched & durably increment Occurrences on GitHub (ZERO KV).
-    if (openHit && typeof openHit.number === "number") {
-      const openComments = await fetchAllIssueComments(token, openHit.number);
+    const handleLiveOpenIssue = async (liveOpen: RestIssue): Promise<ClientErrorBridgeResult> => {
+      const issueNum = liveOpen.number!;
+      const openComments = await fetchAllIssueComments(token, issueNum);
       const hasPmDispatchOrVerdict =
         parseClientErrorVerdict(openComments.items).verdict !== null ||
         openComments.items.some(
@@ -844,18 +862,18 @@ export const handleClientErrorReport = async (
       if (!openComments.truncated && !hasPmDispatchOrVerdict) {
         await dispatchWorkflow(token, resolveDispatchMode(env.DISPATCH_MODE), {
           target: "pm",
-          issue: openHit.number,
+          issue: issueNum,
           mode: "client-error",
-          idempotency_key: `pm:client-error:${openHit.number}`,
+          idempotency_key: `pm:client-error:${issueNum}`,
         });
       }
-      const stats = parseStatsFromIssueBody(openHit.body ?? "", openHit.created_at ?? nowIso);
+      const stats = parseStatsFromIssueBody(liveOpen.body ?? "", liveOpen.created_at ?? nowIso);
       const nextCount = stats.count + 1;
       const nextBuilds = appendSeenBuild(stats.seenBuildVersions, ver);
       const latestBuild = ver ?? stats.lastBuildVersion;
-      await ghRest(token, "PATCH", `/repos/${BRIDGE_CONFIG.repoFull}/issues/${openHit.number}`, {
-        body: updateClientErrorStatsBlock(openHit.body ?? "", {
-          fingerprint: fp,
+      await ghRest(token, "PATCH", `/repos/${BRIDGE_CONFIG.repoFull}/issues/${issueNum}`, {
+        body: updateClientErrorStatsBlock(liveOpen.body ?? "", {
+          fingerprint: fp!,
           count: nextCount,
           firstSeen: stats.firstSeen,
           lastSeen: nowIso,
@@ -867,28 +885,56 @@ export const handleClientErrorReport = async (
         ok: true,
         action: "updated-stats",
         fingerprint: fp,
-        issueNumber: openHit.number,
+        issueNumber: issueNum,
         count: nextCount,
       };
+    };
+
+    // Re-fetch Search open candidates live via REST before updating Occurrences or routing.
+    const liveClosedFromOpenSearch: RestIssue[] = [];
+    const openSearchHits = found
+      .filter((i) => i.state === "open" && typeof i.number === "number")
+      .sort((a, b) => (a.number ?? 0) - (b.number ?? 0));
+    for (const cand of openSearchHits) {
+      const live = await fetchLiveRestIssue(cand.number!);
+      if (!live || typeof live.number !== "number") continue;
+      if (live.state === "open") {
+        return await handleLiveOpenIssue(live);
+      }
+      liveClosedFromOpenSearch.push(live);
     }
 
-    // Check latest closed non-duplicate issue for this fingerprint.
-    const closedCandidates = found
-      .filter((i) => i.state !== "open")
-      .sort((a, b) => (b.number ?? 0) - (a.number ?? 0));
+    // Check latest closed non-duplicate issue for this fingerprint (verified live via REST!).
+    const closedCandidateMap = new Map<number, RestIssue>();
+    for (const c of found) {
+      if (c.state !== "open" && typeof c.number === "number") closedCandidateMap.set(c.number, c);
+    }
+    for (const c of liveClosedFromOpenSearch) {
+      if (typeof c.number === "number") closedCandidateMap.set(c.number, c);
+    }
+    const closedCandidates = [...closedCandidateMap.values()].sort(
+      (a, b) => (b.number ?? 0) - (a.number ?? 0),
+    );
     let matchedClosed: RestIssue | undefined;
     let verdict: ClientErrorVerdictKind = null;
     let targetIssue: number | null = null;
     let stateReason: "completed" | "not_planned" | null = null;
     for (const candidate of closedCandidates) {
       if (typeof candidate.number !== "number") continue;
-      const commentsResp = await fetchAllIssueComments(token, candidate.number);
+      const liveCandidate = liveClosedFromOpenSearch.some((x) => x.number === candidate.number)
+        ? candidate
+        : await fetchLiveRestIssue(candidate.number);
+      if (!liveCandidate || typeof liveCandidate.number !== "number") continue;
+      if (liveCandidate.state === "open") {
+        return await handleLiveOpenIssue(liveCandidate);
+      }
+      const commentsResp = await fetchAllIssueComments(token, liveCandidate.number);
       const parsed = parseClientErrorVerdict(commentsResp.items);
       if (parsed.verdict === null && findBridgeDuplicateTarget(commentsResp.items) !== null) {
         continue;
       }
-      matchedClosed = candidate;
-      stateReason = parseStateReason(candidate.state_reason);
+      matchedClosed = liveCandidate;
+      stateReason = parseStateReason(liveCandidate.state_reason);
       verdict =
         parsed.verdict ??
         (commentsResp.truncated

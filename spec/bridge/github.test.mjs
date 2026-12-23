@@ -314,8 +314,18 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
 
   it('fetchBlockingDependentNumbers fails closed on missing/truncated connection and fetchLiveIssueSnapshot propagates SubrequestBudget', async () => {
     await withMockFetch(
-      async () =>
-        Response.json({
+      async (url) => {
+        if (String(url).includes('/search/issues')) {
+          return Response.json({
+            total_count: 3,
+            items: [
+              { number: 305, state: 'open', body: 'Blocked by #100', user: { login: 'pycabbage' } },
+              { number: 306, state: 'open', body: 'Blocked by #100', user: { login: 'untrusted' } },
+              { number: 307, state: 'open', body: 'Related to #100', user: { login: 'pycabbage' } },
+            ],
+          });
+        }
+        return Response.json({
           data: {
             repository: {
               issue: {
@@ -345,9 +355,14 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
               },
             },
           },
-        }),
+        });
+      },
       async () => {
-        assert.deepEqual(await fetchBlockingDependentNumbers('tok', 100), [301]);
+        assert.deepEqual(
+          await fetchBlockingDependentNumbers('tok', 100),
+          [301, 305],
+          'must combine native GraphQL blocking (#301) with trusted body-only Blocked by #100 (#305)',
+        );
       },
     );
     await withMockFetch(

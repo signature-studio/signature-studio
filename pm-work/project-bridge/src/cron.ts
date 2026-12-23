@@ -88,6 +88,7 @@ export const reconcileLiveIssue = async (
   plan: ReconcileResult | null;
   completedCount: number;
   interceptedByMq: boolean;
+  closedOrphanPrs: number[];
 }> => {
   const nowMs = options.nowMs ?? Date.now();
   const snapshot = await fetchLiveIssueSnapshot(token, issueNumber, {
@@ -97,7 +98,13 @@ export const reconcileLiveIssue = async (
     incomingReview: options.incomingReview,
   });
   if (!snapshot) {
-    return { snapshot: null, plan: null, completedCount: 0, interceptedByMq: false };
+    return {
+      snapshot: null,
+      plan: null,
+      completedCount: 0,
+      interceptedByMq: false,
+      closedOrphanPrs: [],
+    };
   }
   const plan = reconcileIssue(snapshot, {
     trigger: options.trigger,
@@ -108,7 +115,7 @@ export const reconcileLiveIssue = async (
     deliveryId: options.deliveryId,
   });
   if (plan.effects.length === 0) {
-    return { snapshot, plan, completedCount: 0, interceptedByMq: false };
+    return { snapshot, plan, completedCount: 0, interceptedByMq: false, closedOrphanPrs: [] };
   }
   const exec = await executeEffects(token, env, plan.effects, { budget: options.budget });
   return {
@@ -116,6 +123,107 @@ export const reconcileLiveIssue = async (
     plan,
     completedCount: exec.completedCount,
     interceptedByMq: exec.interceptedByMq,
+    closedOrphanPrs: exec.closedOrphanPrs,
+  };
+};
+
+/**
+ * Shared closed-issue reconciliation used by BOTH `router.ts` (`issue.closed` webhook) AND
+ * `cron.ts` Step 1 (`ProjectV2.items` query `"is:closed -status:Done"`).
+ * Reconciles all native + body-only dependents BEFORE marking `closedIssueNumber` Done so any
+ * transient failure leaves the closed card != Done and guarantees cron Step 1 retries both!
+ */
+export const reconcileClosedIssueWithDependents = async (
+  token: string,
+  env: Pick<Env, "DISPATCH_MODE">,
+  closedIssueNumber: number,
+  options: {
+    closedTrigger: "issue.closed" | "cron";
+    killSwitch: boolean;
+    nowMs: number;
+    budget?: SubrequestBudget;
+  },
+): Promise<{
+  dependentUnblockDeferred: boolean;
+  unblocked: number[];
+  reconciledDependents: number[];
+  unblockedWorkers: number[];
+  closedResult: Awaited<ReturnType<typeof reconcileLiveIssue>> | null;
+}> => {
+  const { closedTrigger, killSwitch, nowMs, budget } = options;
+  const unblocked: number[] = [];
+  const reconciledDependents: number[] = [];
+  const unblockedWorkers: number[] = [];
+  let dependentUnblockDeferred = false;
+
+  try {
+    const depNums = await fetchBlockingDependentNumbers(token, closedIssueNumber, budget);
+    for (const depNum of depNums) {
+      if (budget && budget.used + 3 > budget.limit) {
+        dependentUnblockDeferred = true;
+        break;
+      }
+      try {
+        const depRes = await reconcileLiveIssue(token, env, depNum, {
+          trigger: "blocker.closed",
+          killSwitch,
+          nowMs,
+          budget,
+        });
+        reconciledDependents.push(depNum);
+        if (
+          depRes.plan &&
+          (depRes.plan.desiredStatus === "Ready" || depRes.plan.desiredStatus === "In progress")
+        ) {
+          unblocked.push(depNum);
+        }
+        if (
+          depRes.completedCount > 0 &&
+          !depRes.interceptedByMq &&
+          depRes.plan?.effects.some((e) => e.kind === "dispatch-worker")
+        ) {
+          unblockedWorkers.push(depNum);
+        }
+      } catch (err) {
+        if (err instanceof SubrequestBudgetError) throw err;
+        dependentUnblockDeferred = true;
+        console.error(
+          `reconcile dependent #${depNum} failed after #${closedIssueNumber}; deferring Done for cron retry:`,
+          err,
+        );
+      }
+    }
+  } catch (err) {
+    if (err instanceof SubrequestBudgetError) throw err;
+    dependentUnblockDeferred = true;
+    console.error(
+      `fetchBlockingDependentNumbers(#${closedIssueNumber}) failed; deferring Done for cron retry:`,
+      err,
+    );
+  }
+
+  if (dependentUnblockDeferred) {
+    return {
+      dependentUnblockDeferred: true,
+      unblocked,
+      reconciledDependents,
+      unblockedWorkers,
+      closedResult: null,
+    };
+  }
+
+  const closedResult = await reconcileLiveIssue(token, env, closedIssueNumber, {
+    trigger: closedTrigger,
+    killSwitch,
+    nowMs,
+    budget,
+  });
+  return {
+    dependentUnblockDeferred: false,
+    unblocked,
+    reconciledDependents,
+    unblockedWorkers,
+    closedResult,
   };
 };
 
@@ -243,67 +351,41 @@ export const handleScheduled = async (
 
   let actionsTaken = 0;
 
-  // 1. Closed issues whose Project #3 Status != Done -> unblock dependents first, then reconcile
-  // full live state (dispatch-pm replenish BEFORE set-project-status("Done") so transient errors
-  // in either unblock or replenish leave Status != Done for next-tick retry; hasReplenishDispatch
-  // prevents duplicate replenish if only the Done status write fails).
+  // 1. Closed issues whose Project #3 Status != Done -> unblock dependents first via shared
+  // reconcileClosedIssueWithDependents (dispatch-pm replenish BEFORE Done; rotates starting offset
+  // when > MAX_CLOSED_INSPECT_PER_TICK so permanently failing cards never starve later items).
+  // Track every issue reconciled in Step 1 so Step 3 never double-dispatches from the older snapshot.
+  const step1Reconciled = new Set<number>();
+  const closedStartOffset =
+    board.closedNeedsDone.length > MAX_CLOSED_INSPECT_PER_TICK
+      ? Math.floor(nowMs / 120_000) % board.closedNeedsDone.length
+      : 0;
   let closedInspected = 0;
-  for (const closed of board.closedNeedsDone) {
+  for (let i = 0; i < board.closedNeedsDone.length; i++) {
+    const closed = board.closedNeedsDone[(closedStartOffset + i) % board.closedNeedsDone.length]!;
     if (
       actionsTaken >= CRON_LIMITS.maxActionsPerTick ||
       closedInspected >= MAX_CLOSED_INSPECT_PER_TICK ||
-      !hasBudget(4)
+      !hasBudget(5)
     ) {
       break;
     }
     closedInspected++;
     try {
-      let depFailed = false;
-      try {
-        const depNums = await fetchBlockingDependentNumbers(token, closed.issueNumber, budget);
-        for (const depNum of depNums) {
-          if (!hasBudget(3)) {
-            depFailed = true;
-            break;
-          }
-          try {
-            const depRes = await reconcileLiveIssue(token, env, depNum, {
-              trigger: "blocker.closed",
-              killSwitch: false,
-              nowMs,
-              budget,
-            });
-            if (
-              depRes.completedCount > 0 &&
-              !depRes.interceptedByMq &&
-              depRes.plan?.effects.some((e) => e.kind === "dispatch-worker")
-            ) {
-              workersDispatched.push(depNum);
-              actionsTaken++;
-            }
-          } catch (err) {
-            if (err instanceof SubrequestBudgetError) throw err;
-            depFailed = true;
-            console.error(`cron step 1 unblock dependent #${depNum} failed:`, err);
-          }
-        }
-      } catch (err) {
-        if (err instanceof SubrequestBudgetError) throw err;
-        depFailed = true;
-        console.error(
-          `cron step 1 fetchBlockingDependentNumbers(#${closed.issueNumber}) failed:`,
-          err,
-        );
-      }
-      if (depFailed) continue;
-
-      const res = await reconcileLiveIssue(token, env, closed.issueNumber, {
-        trigger: "cron",
+      const stepRes = await reconcileClosedIssueWithDependents(token, env, closed.issueNumber, {
+        closedTrigger: "cron",
         killSwitch: false,
         nowMs,
         budget,
       });
-      if (res.completedCount > 0) {
+      step1Reconciled.add(closed.issueNumber);
+      for (const depNum of stepRes.reconciledDependents) step1Reconciled.add(depNum);
+      for (const depNum of stepRes.unblockedWorkers) {
+        workersDispatched.push(depNum);
+        actionsTaken++;
+      }
+      const res = stepRes.closedResult;
+      if (res && res.completedCount > 0) {
         if (res.plan?.effects.some((e) => e.kind === "set-project-status" && e.status === "Done")) {
           doneSynced.push(closed.issueNumber);
         }
@@ -340,7 +422,7 @@ export const handleScheduled = async (
           nowMs,
           budget,
         });
-        if (res.completedCount > 0 && res.plan?.effects.some((e) => e.kind === "close-orphan-pr")) {
+        if (res.closedOrphanPrs.includes(orphan.pr.prNumber)) {
           orphanPrsClosed.push(orphan.pr.prNumber);
           actionsTaken++;
         }
@@ -354,13 +436,15 @@ export const handleScheduled = async (
     }
   }
 
-  // 3. Reconcile all open trusted Tasks & open agent PRs directly against live GitHub truth.
+  // 3. Reconcile all open trusted Tasks & open agent PRs directly against live GitHub truth
+  // (excluding any issue already reconciled live in Step 1 to prevent same-tick double dispatch).
   const candidates: Array<{
     snap: LiveIssueSnapshot;
     plan: ReconcileResult;
     priority: number;
   }> = [];
   for (const snap of board.openIssues) {
+    if (step1Reconciled.has(snap.issueNumber)) continue;
     const plan = reconcileIssue(snap, {
       trigger: "cron",
       killSwitch: false,
@@ -477,9 +561,9 @@ export const handleScheduled = async (
       draft: pr.isDraft,
       changed_files: pr.changedFiles,
       auto_merge: null,
-      user: { login: BOT_LOGINS.dependabot },
-      head: { ref: pr.headRef, sha: pr.headSha, repo: { full_name: BRIDGE_CONFIG.repoFull } },
-      base: { ref: pr.baseRef, repo: { full_name: BRIDGE_CONFIG.repoFull } },
+      user: { login: pr.authorLogin },
+      head: { ref: pr.headRef, sha: pr.headSha, repo: { full_name: pr.headRepoFullName } },
+      base: { ref: pr.baseRef, repo: { full_name: pr.baseRepoFullName } },
     };
     try {
       const decision = await processDependabotWebhook(

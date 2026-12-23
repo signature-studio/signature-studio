@@ -512,6 +512,41 @@ export const fetchBlockingDependentNumbers = async (
     }
     cursor = conn.pageInfo.endCursor;
   }
+
+  // Also discover open trusted issues that declare a body-only "Blocked by #N" / "Depends on #N"
+  // reference (outside native GraphQL blocking) via GitHub Search API.
+  const searchQuery = `repo:${BRIDGE_CONFIG.repoFull} is:issue is:open "#${closedIssueNumber}" in:body`;
+  const searchResp = await ghRest<{
+    items?: Array<{
+      number?: number;
+      state?: string;
+      body?: string | null;
+      pull_request?: unknown;
+      user?: { login?: string | null } | null;
+    }>;
+  }>(
+    token,
+    "GET",
+    `/search/issues?q=${encodeURIComponent(searchQuery)}&per_page=100`,
+    undefined,
+    true,
+    budget,
+  );
+  for (const item of Array.isArray(searchResp?.items) ? searchResp.items : []) {
+    if (
+      !item ||
+      item.pull_request ||
+      typeof item.number !== "number" ||
+      item.number === closedIssueNumber ||
+      item.state?.toLowerCase() !== "open"
+    ) {
+      continue;
+    }
+    if (!isTrustedTaskAuthor(item.user?.login)) continue;
+    if (!parseBlockedByFromBody(item.body).includes(closedIssueNumber)) continue;
+    numbers.add(item.number);
+  }
+
   return [...numbers].sort((a, b) => a - b);
 };
 
@@ -1085,6 +1120,9 @@ export const fetchLiveIssueSnapshot = async (
 
 export interface BoardDependabotPr {
   prNumber: number;
+  authorLogin: string;
+  headRepoFullName: string;
+  baseRepoFullName: string;
   headRef: string;
   headSha: string;
   baseRef: string;
@@ -1367,6 +1405,9 @@ export const fetchBoardSnapshot = async (
       if (mapped) {
         dependabotPrs.push({
           prNumber: mapped.prNumber,
+          authorLogin: login ?? "",
+          headRepoFullName: prNode.headRepository?.nameWithOwner ?? "",
+          baseRepoFullName: BRIDGE_CONFIG.repoFull,
           headRef: mapped.headRef,
           headSha: mapped.headSha,
           baseRef: mapped.baseRef,
@@ -1785,11 +1826,12 @@ export const executeEffects = async (
   env: Pick<Env, "DISPATCH_MODE">,
   effects: readonly BridgeEffect[],
   options?: ExecuteEffectsOptions,
-): Promise<{ completedCount: number; interceptedByMq: boolean }> => {
+): Promise<{ completedCount: number; interceptedByMq: boolean; closedOrphanPrs: number[] }> => {
   const mode = resolveDispatchMode(env.DISPATCH_MODE);
   const budget = options?.budget;
   let completed = 0;
   let interceptedByMq = false;
+  const closedOrphanPrs: number[] = [];
 
   for (const effect of effects) {
     const cost = estimateEffectSubrequests(effect);
@@ -1931,47 +1973,46 @@ export const executeEffects = async (
             budget,
           );
         } catch (err) {
-          if (isMissingIssueError(err)) continue;
-          throw err;
+          if (!isMissingIssueError(err)) throw err;
         }
         if (
-          !liveLinked ||
-          liveLinked.pull_request ||
-          liveLinked.state?.toLowerCase() !== "closed"
+          liveLinked &&
+          !liveLinked.pull_request &&
+          liveLinked.state?.toLowerCase() === "closed"
         ) {
-          continue;
-        }
-        if (!effect.suppressComment) {
-          const marker = `${BRIDGE_CONFIG.orphanPrClosedPrefix}issue=#${effect.issueNumber} -->`;
-          const comments = await fetchAllIssueComments(token, effect.prNumber, 2, budget);
-          const alreadyPosted = comments.items.some(
-            (c) => typeof c.body === "string" && c.body.includes(marker),
-          );
-          if (!alreadyPosted) {
-            await ghRest(
-              token,
-              "POST",
-              `/repos/${BRIDGE_CONFIG.repoFull}/issues/${effect.prNumber}/comments`,
-              {
-                body: `${marker}\nClosing orphan PR #${effect.prNumber} (\`${effect.headRef}\`): linked issue #${effect.issueNumber} is already closed.`,
-              },
-              false,
-              budget,
+          if (!effect.suppressComment) {
+            const marker = `${BRIDGE_CONFIG.orphanPrClosedPrefix}issue=#${effect.issueNumber} -->`;
+            const comments = await fetchAllIssueComments(token, effect.prNumber, 2, budget);
+            const alreadyPosted = comments.items.some(
+              (c) => typeof c.body === "string" && c.body.includes(marker),
             );
+            if (!alreadyPosted) {
+              await ghRest(
+                token,
+                "POST",
+                `/repos/${BRIDGE_CONFIG.repoFull}/issues/${effect.prNumber}/comments`,
+                {
+                  body: `${marker}\nClosing orphan PR #${effect.prNumber} (\`${effect.headRef}\`): linked issue #${effect.issueNumber} is already closed.`,
+                },
+                false,
+                budget,
+              );
+            }
           }
+          await ghRest(
+            token,
+            "PATCH",
+            `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${effect.prNumber}`,
+            { state: "closed" },
+            true,
+            budget,
+          );
+          closedOrphanPrs.push(effect.prNumber);
         }
-        await ghRest(
-          token,
-          "PATCH",
-          `/repos/${BRIDGE_CONFIG.repoFull}/pulls/${effect.prNumber}`,
-          { state: "closed" },
-          true,
-          budget,
-        );
         break;
       }
     }
     completed++;
   }
-  return { completedCount: completed, interceptedByMq };
+  return { completedCount: completed, interceptedByMq, closedOrphanPrs };
 };

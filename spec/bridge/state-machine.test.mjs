@@ -311,6 +311,57 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     assert.equal(staleReportRes.reason, 'active-run-in-flight');
     assert.equal(staleReportRes.effects.length, 0);
 
+    // Bug B (#2381/#2387) live PR variant: un-reported new attempt 2 is in-flight while older open PR
+    // remains on GitHub -> across pr.opened / worker.pr_opened / cron / operator.sendback, MUST stay
+    // 'In progress' with 0 effects (NEVER rewind to 'In review'!).
+    const livePrInFlightSnap = makeSnap({
+      projectStatus: 'In progress',
+      openPr: makePr({ headSha: SHA(2) }),
+      comments: [
+        dispatchComment(
+          { target: 'worker', issue: 101, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:101:1' },
+          T0 - 20 * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.pr_opened',
+            issue: 101,
+            attempt: 1,
+            pr: 501,
+            head_sha: SHA(2),
+            idempotency_key: 'worker:101:1',
+          },
+          T0 - 15 * 60_000,
+        ),
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: 2,
+            model_tier: 'primary',
+            reason: 'ci-failure',
+            idempotency_key: 'worker:101:2',
+          },
+          T0 - 5 * 60_000,
+        ),
+      ],
+    });
+    for (const trig of ['pr.opened', 'worker.pr_opened', 'cron', 'operator.sendback']) {
+      const r = reconcileIssue(livePrInFlightSnap, {
+        trigger: trig,
+        senderTrusted: true,
+        killSwitch: false,
+        nowMs: T0,
+      });
+      assert.equal(
+        r.desiredStatus,
+        'In progress',
+        `Bug B live PR: ${trig} must NOT rewind in-flight attempt to In review`,
+      );
+      assert.equal(r.reason, 'active-run-in-flight');
+      assert.deepEqual(r.effects, []);
+    }
+
     // Truncated comments or unknown open PR state MUST fail closed (zero mutating effects)
     const truncRes = reconcileIssue(makeSnap({ projectStatus: 'Ready', commentsTruncated: true }), {
       trigger: 'cron',
@@ -806,6 +857,51 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     );
     assertFullHaltEffects(crHalt, 'cr_pingpong');
 
+    // Operator reset and project.moved_to_ready BOTH succeed on a cr_pingpong-halted issue!
+    const crHaltedSnap = makeSnap({
+      projectStatus: 'Backlog',
+      hasNeedsOwnerLabel: true,
+      openPr: crPr,
+      comments: [
+        dispatchComment(
+          { target: 'worker', issue: 101, attempt: 1, model_tier: 'slow', idempotency_key: 'worker:101:1' },
+          T0 - 90_000,
+        ),
+        reportComment(
+          { event: 'worker.pr_opened', issue: 101, attempt: 1, pr: 501, idempotency_key: 'worker:101:1' },
+          T0 - 70_000,
+        ),
+        {
+          authorLogin: BOT_LOGINS.bridge,
+          body: `${BRIDGE_CONFIG.haltMarkerPrefix}${JSON.stringify({ reason: 'cr_pingpong', attempt: 1 })} -->\nHalted`,
+          createdAtMs: T0 - 50_000,
+        },
+      ],
+    });
+    for (const [trig, expectedReason] of [
+      ['operator.reset', 'operator-reset'],
+      ['project.moved_to_ready', 'moved-to-ready'],
+    ]) {
+      const resReset = reconcileIssue(crHaltedSnap, {
+        trigger: trig,
+        senderTrusted: true,
+        killSwitch: false,
+        nowMs: T0,
+      });
+      assert.equal(resReset.desiredStatus, 'In progress');
+      assert.equal(
+        resReset.effects.some((e) => e.kind === 'remove-label' && e.label === BRIDGE_CONFIG.needsOwnerLabel),
+        true,
+      );
+      assert.equal(
+        resReset.effects.some(
+          (e) => e.kind === 'dispatch-worker' && e.modelTier === 'primary' && e.reason === expectedReason,
+        ),
+        true,
+        `${trig} must recover cr_pingpong-halted issue cleanly`,
+      );
+    }
+
     // Missing LLM Code Review after 3m grace -> ensure review
     const ensureRes = reconcileIssue(
       makeSnap({
@@ -872,6 +968,98 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     assert.deepEqual(
       unblockedPaused.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
       ['set-project-status:Ready'],
+    );
+
+    // #1453 / L-113 slow_used carryover: a former-Halted task whose slow tier was ALREADY spent
+    // auto-resumes via blocker.closed on primary, carries slowUsed=true into the fresh cycle, and
+    // on 4 consecutive identical failures halts immediately with identical_failure (NEVER re-escalating to slow)!
+    const priorSlowHaltedComments = [
+      ...[1, 2, 3, 4].flatMap((i) => [
+        dispatchComment(
+          { target: 'worker', issue: 101, attempt: i, model_tier: 'primary', idempotency_key: `worker:101:${i}` },
+          T0 - (50 - i) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: i,
+            stage: 'judge',
+            signature: 'aaaa000011112222',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (50 - i) * 60_000 + 5_000,
+        ),
+      ]),
+      dispatchComment(
+        { target: 'worker', issue: 101, attempt: 5, model_tier: 'slow', idempotency_key: 'worker:101:5' },
+        T0 - 40 * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 5,
+          stage: 'judge',
+          signature: 'aaaa000011112222',
+          idempotency_key: 'worker:101:5',
+        },
+        T0 - 39 * 60_000,
+      ),
+      {
+        authorLogin: BOT_LOGINS.bridge,
+        body: `${BRIDGE_CONFIG.haltMarkerPrefix}${JSON.stringify({ reason: 'identical_failure', attempt: 5 })} -->\nHalted`,
+        createdAtMs: T0 - 38 * 60_000,
+      },
+    ];
+    const autoResumedPrimary = reconcileIssue(
+      makeSnap({ projectStatus: 'Backlog', hasNeedsOwnerLabel: false, comments: priorSlowHaltedComments }),
+      { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 - 30 * 60_000 },
+    );
+    assert.equal(autoResumedPrimary.desiredStatus, 'In progress');
+    assert.equal(
+      autoResumedPrimary.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.attempt === 6 && e.modelTier === 'primary' && e.reason === 'unblocked',
+      ),
+      true,
+    );
+    const postUnblockComments = [
+      ...priorSlowHaltedComments,
+      ...[6, 7, 8, 9].flatMap((i) => [
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: i,
+            model_tier: 'primary',
+            reason: i === 6 ? 'unblocked' : 'retry',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (25 - i) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: i,
+            stage: 'agent',
+            signature: 'bbbb333344445555',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (25 - i) * 60_000 + 5_000,
+        ),
+      ]),
+    ];
+    assert.equal(parseIssueTimeline(postUnblockComments, [], T0).slowUsed, true, '#1453: slowUsed must carry over');
+    const postUnblock4thFail = reconcileIssue(
+      makeSnap({ projectStatus: 'In progress', comments: postUnblockComments }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assertFullHaltEffects(postUnblock4thFail, 'identical_failure');
+    assert.equal(
+      postUnblock4thFail.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
+      false,
+      '#1453 / L-113: attempt after slow_used must NEVER re-escalate to slow',
     );
 
     // (b) review.changes_requested SHA de-duplication (same SHA twice counts as 1) and stale-SHA ignore (CR on SHA1 when head is SHA2)

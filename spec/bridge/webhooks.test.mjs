@@ -64,6 +64,7 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
     for (const p of ['/internal/seed', '/internal/report', '/internal/do/issues']) {
       const r = await app.fetch(new Request(`https://bridge${p}`, { method: 'POST', body: '{}' }), env);
       assert.equal(r.status, 404, `expected 404 for retired route ${p}`);
+      assert.deepEqual(await r.json(), { ok: false, error: 'not found' });
     }
   });
 
@@ -1272,6 +1273,15 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         }
         return Response.json({ data: {} });
       }
+      if (method === 'GET' && u.includes('/search/issues')) {
+        // Discover body-only "Blocked by #201" dependent #209 outside native GraphQL blocking!
+        return Response.json({
+          total_count: 1,
+          items: [
+            { number: 209, state: 'open', body: 'Body-only task\nBlocked by #201', user: { login: 'pycabbage' } },
+          ],
+        });
+      }
       if (method === 'GET' && u.endsWith('/issues/204')) {
         return Response.json({ number: 204, state: 'closed' });
       }
@@ -1314,7 +1324,7 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         env,
       );
       assert.equal(resp.status, 200);
-      assert.deepEqual((await resp.json()).unblocked, [202, 205]);
+      assert.deepEqual((await resp.json()).unblocked, [202, 205, 209]);
       assert.equal(
         statusUpdates.some((s) => s.item === 'PVTI_202' && s.option === BRIDGE_CONFIG.statusOptions['In progress']),
         true,
@@ -1323,6 +1333,16 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         postedComments.some((c) => c.u.endsWith('/issues/202/comments') && c.body.includes('"target":"worker"')),
         true,
         'unblocked dependent #202 must relaunch worker under killSwitch=false',
+      );
+      assert.equal(
+        statusUpdates.some((s) => s.item === 'PVTI_209' && s.option === BRIDGE_CONFIG.statusOptions['In progress']),
+        true,
+        'body-only Blocked by #201 dependent #209 must move to In progress on issue.closed',
+      );
+      assert.equal(
+        postedComments.some((c) => c.u.endsWith('/issues/209/comments') && c.body.includes('"target":"worker"')),
+        true,
+        'body-only Blocked by #201 dependent #209 must dispatch worker on issue.closed',
       );
       // Live MQ guard: dependent #205 had a live queued PR -> intercepted to In review with zero worker dispatch!
       assert.equal(
@@ -1819,9 +1839,11 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       assert.equal(issueComments.length, 1);
       assert.equal(issueComments[0].body.includes('"reason":"merge-conflict"'), true);
 
-      // 4. L-119 bounded stateless resume across multiple cron ticks (replaces DO resumePending/maxResumeTicks):
-      // 15 Ready tasks deferred during kill-switch ON -> tick 1 launches strictly <= maxActionsPerTick (12)
-      // with 0 KV writes, and tick 2 finishes the remaining tasks cleanly!
+      // 4. L-119 kill-switch deferral + bounded stateless resume across multiple cron ticks
+      // (replaces DO resumePending/maxResumeTicks):
+      // First enable kill-switch ON -> verify cron skips with 0 dispatches & 0 KV writes;
+      // then switch kill-switch OFF -> tick 1 launches strictly <= maxActionsPerTick (12)
+      // with 0 KV writes, and tick 2 finishes draining all 15 tasks cleanly!
       const dispatchedSet = new Set();
       const pendingIssues = Array.from({ length: 15 }, (_, idx) => ({
         issueNumber: 600 + idx,
@@ -1838,8 +1860,10 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         commentsTruncated: false,
         openPr: null,
       }));
+      let apiCallsWhileIgnored = 0;
       const prev2 = globalThis.fetch;
       globalThis.fetch = async (url, init) => {
+        apiCallsWhileIgnored++;
         const u = String(url);
         const body = init?.body ? JSON.parse(String(init.body)) : null;
         if (u.includes('/access_tokens')) {
@@ -1868,8 +1892,23 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
             dependabotPrs: [],
           };
         };
-        const tick1 = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+
+        // Kill-switch ON: cron skips completely with 0 dispatches, 0 GitHub API calls, and 0 KV writes!
+        ksKv.store.set('agent_kill_switch', 'on');
+        const pausedTick = await handleScheduled({ cron: '*/2 * * * *' }, env, {
           nowMs: Date.now(),
+          fetchSnapshot: mkRemainingSnapshot,
+        });
+        assert.equal(pausedTick.killSwitch, true);
+        assert.equal(pausedTick.skipped, true);
+        assert.equal(dispatchedSet.size, 0);
+        assert.equal(apiCallsWhileIgnored, 0);
+        assert.equal(ksKv.writes.length, 0);
+
+        // Flip kill-switch OFF -> bounded multi-tick stateless resume drains all 15 Ready tasks!
+        ksKv.store.set('agent_kill_switch', 'off');
+        const tick1 = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+          nowMs: Date.now() + 120_000,
           fetchSnapshot: mkRemainingSnapshot,
         });
         assert.ok(tick1.reconciled.workersDispatched.length > 0);
@@ -1878,12 +1917,45 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         for (const n of tick1.reconciled.workersDispatched) dispatchedSet.add(n);
 
         const tick2 = await handleScheduled({ cron: '*/2 * * * *' }, env, {
-          nowMs: Date.now() + 120_000,
+          nowMs: Date.now() + 240_000,
           fetchSnapshot: mkRemainingSnapshot,
         });
         for (const n of tick2.reconciled.workersDispatched) dispatchedSet.add(n);
         assert.equal(dispatchedSet.size, 15, 'bounded multi-tick stateless resume drains all deferred Ready issues');
         assert.equal(ksKv.writes.length, 0);
+
+        // 5. Trust-boundary negatives via signed /webhook: untrusted outsider posting ANY marker
+        // (codeql-blocked, restack-conflict, client-error-drain, @oc-bridge reset) MUST return
+        // kind: 'ignore' with strictly ZERO GitHub API calls / side effects!
+        apiCallsWhileIgnored = 0;
+        for (const spoofBody of [
+          `<!-- harness-v3:codeql-blocked pr=#710 sha=${SHA40} -->`,
+          '<!-- harness-v3:restack-conflict pr=#710 -->',
+          '<!-- harness-v3:client-error-drain -->',
+          '@oc-bridge reset',
+        ]) {
+          const spoofPayload = JSON.stringify({
+            action: 'created',
+            repository: REPO,
+            sender: { login: 'outsider', type: 'User' },
+            issue: { number: 310, state: 'open' },
+            comment: { body: spoofBody },
+          });
+          const resp = await app.fetch(
+            new Request('https://bridge/webhook', {
+              method: 'POST',
+              headers: {
+                'x-hub-signature-256': sign('wh-deq', spoofPayload),
+                'x-github-event': 'issue_comment',
+              },
+              body: spoofPayload,
+            }),
+            env,
+          );
+          assert.equal(resp.status, 200);
+          assert.deepEqual(await resp.json(), { ok: true, kind: 'ignore' });
+        }
+        assert.equal(apiCallsWhileIgnored, 0, 'untrusted marker webhooks must trigger zero GitHub API side effects');
       } finally {
         globalThis.fetch = prev2;
       }

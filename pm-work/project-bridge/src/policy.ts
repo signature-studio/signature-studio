@@ -278,6 +278,11 @@ export const parseIssueTimeline = (
         const tier = d.model_tier ?? "primary";
         if (tier === "slow") slowUsed = true;
         const reason = d.reason ?? "";
+        if (hasHaltComment && reason === "unblocked") {
+          // #1453 / L-113: blocker.closed auto-resumed a former-Halted task -> start a fresh
+          // failure cycle while strictly preserving slowUsed = true (never re-escalates to slow).
+          resetCycle(true, c.createdAtMs);
+        }
         if (reason) {
           workerDispatchesByReason.set(reason, (workerDispatchesByReason.get(reason) ?? 0) + 1);
         }
@@ -809,6 +814,15 @@ export const reconcileIssue = (
         desiredStatus: snap.projectStatus,
         effects: [],
         reason: "duplicate-delivery",
+      };
+    }
+    // Bug B (#2381/#2387): while a newer worker attempt is actively in-flight, keep the issue in
+    // "In progress" with 0 effects even if an older open PR exists (never rewind to "In review").
+    if (timeline.activeRun && !isOperatorReset) {
+      return {
+        desiredStatus: "In progress",
+        effects: statusFxIfNeeded(snap, "In progress"),
+        reason: "active-run-in-flight",
       };
     }
     const reviewsForGate = pr.reviews.map((r, i) => ({

@@ -236,6 +236,9 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
         ],
         dependabotPrs: [91, 92, 93, 99].map((prNumber) => ({
           prNumber,
+          authorLogin: BOT_LOGINS.dependabot,
+          headRepoFullName: BRIDGE_CONFIG.repoFull,
+          baseRepoFullName: BRIDGE_CONFIG.repoFull,
           headRef: `dependabot/npm_and_yarn/app/dep-${prNumber}`,
           headSha: SHA,
           baseRef: 'main',
@@ -243,6 +246,7 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
           changedFiles: 1,
           autoMergeEnabled: false,
           comments: [],
+          commentsTruncated: false,
           checkRuns: [],
           checkRunsTruncated: false,
         })),
@@ -477,6 +481,9 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
       // in-memory fast-paths cost 0 API inspect slots so #999 MUST still be dispatched!
       const alreadyDispatched = Array.from({ length: 12 }, (_, i) => ({
         prNumber: 600 + i,
+        authorLogin: BOT_LOGINS.dependabot,
+        headRepoFullName: BRIDGE_CONFIG.repoFull,
+        baseRepoFullName: BRIDGE_CONFIG.repoFull,
         headRef: `dependabot/npm_and_yarn/app/old-${i}`,
         headSha: SHA,
         baseRef: 'main',
@@ -497,6 +504,9 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
       const depList = [
         {
           prNumber: 2223,
+          authorLogin: BOT_LOGINS.dependabot,
+          headRepoFullName: BRIDGE_CONFIG.repoFull,
+          baseRepoFullName: BRIDGE_CONFIG.repoFull,
           headRef: 'dependabot/npm_and_yarn/app/auto-merged',
           headSha: SHA,
           baseRef: 'main',
@@ -510,6 +520,9 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
         },
         {
           prNumber: 2224,
+          authorLogin: BOT_LOGINS.dependabot,
+          headRepoFullName: BRIDGE_CONFIG.repoFull,
+          baseRepoFullName: BRIDGE_CONFIG.repoFull,
           headRef: 'dependabot/npm_and_yarn/app/draft-dep',
           headSha: SHA,
           baseRef: 'main',
@@ -524,6 +537,9 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
         ...alreadyDispatched,
         {
           prNumber: 999,
+          authorLogin: BOT_LOGINS.dependabot,
+          headRepoFullName: BRIDGE_CONFIG.repoFull,
+          baseRepoFullName: BRIDGE_CONFIG.repoFull,
           headRef: 'dependabot/npm_and_yarn/app/eligible',
           headSha: SHA,
           baseRef: 'main',
@@ -988,7 +1004,68 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
       );
 
       // Next cron tick succeeds on blocking lookup -> unblocks #820 AND marks #810 Done + pm replenish!
+      // Also include stale #820 in board.openIssues (Backlog, openBlockedBy: []) in the SAME tick to verify
+      // Step 1 exclusion prevents Step 3 from double-dispatching #820!
+      // Also verify Step 4 rejects a fork/non-dependabot PR with real authorLogin/headRepoFullName AND caps
+      // eligible Dependabot PR dispatches at maxDependabotSweepPerTick = 3!
       failBlockingLookup = false;
+      const depSweep5 = [
+        {
+          prNumber: 7001,
+          authorLogin: 'attacker-user',
+          headRepoFullName: BRIDGE_CONFIG.repoFull,
+          baseRepoFullName: BRIDGE_CONFIG.repoFull,
+          headRef: 'dependabot/npm_and_yarn/app/spoof-author',
+          headSha: SHA,
+          baseRef: 'main',
+          isDraft: false,
+          changedFiles: 1,
+          autoMergeEnabled: false,
+          comments: [],
+          commentsTruncated: false,
+          checkRuns: [],
+          checkRunsTruncated: false,
+        },
+        {
+          prNumber: 7002,
+          authorLogin: BOT_LOGINS.dependabot,
+          headRepoFullName: 'attacker/fork-repo',
+          baseRepoFullName: BRIDGE_CONFIG.repoFull,
+          headRef: 'dependabot/npm_and_yarn/app/spoof-fork',
+          headSha: SHA,
+          baseRef: 'main',
+          isDraft: false,
+          changedFiles: 1,
+          autoMergeEnabled: false,
+          comments: [],
+          commentsTruncated: false,
+          checkRuns: [],
+          checkRunsTruncated: false,
+        },
+        ...[7011, 7012, 7013, 7014, 7015].map((prNumber) => ({
+          prNumber,
+          authorLogin: BOT_LOGINS.dependabot,
+          headRepoFullName: BRIDGE_CONFIG.repoFull,
+          baseRepoFullName: BRIDGE_CONFIG.repoFull,
+          headRef: `dependabot/npm_and_yarn/app/dep-${prNumber}`,
+          headSha: SHA,
+          baseRef: 'main',
+          isDraft: false,
+          changedFiles: 1,
+          autoMergeEnabled: false,
+          comments: [],
+          commentsTruncated: false,
+          checkRuns: [],
+          checkRunsTruncated: false,
+        })),
+      ];
+      const origFetchR6 = globalThis.fetch;
+      globalThis.fetch = async (url, init) => {
+        if ((init?.method ?? 'GET') === 'GET' && /\/pulls\/701\d\/files/.test(String(url))) {
+          return Response.json([{ filename: 'app/package.json', status: 'modified' }]);
+        }
+        return origFetchR6(url, init);
+      };
       const retryTick = await handleScheduled({ cron: '*/2 * * * *' }, env, {
         nowMs: T0 + 120_000,
         fetchSnapshot: async (_t, b) => {
@@ -999,22 +1076,40 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
             closedIssuesTruncated: false,
             closedNeedsDone: [{ issueNumber: 810, nodeId: 'I_810', projectItemId: 'PVTI_810' }],
             orphanAgentPrs: [],
-            openIssues: [],
-            dependabotPrs: [],
+            openIssues: [
+              makeIssue({ issueNumber: 820, projectItemId: 'PVTI_820', projectStatus: 'Backlog', openBlockedBy: [] }),
+            ],
+            dependabotPrs: depSweep5,
           };
         },
       });
-      assert.deepEqual(retryTick.reconciled.workersDispatched, [820]);
+      assert.deepEqual(
+        retryTick.reconciled.workersDispatched,
+        [820],
+        'Step 1 reconciled dependent #820 MUST NOT be double-dispatched by Step 3 from stale board.openIssues',
+      );
+      assert.equal(
+        postedComments.filter((c) => c.u.endsWith('/issues/820/comments') && c.body.includes('"target":"worker"'))
+          .length,
+        1,
+      );
       assert.deepEqual(retryTick.reconciled.pmDispatched, [810]);
       assert.deepEqual(retryTick.reconciled.doneSynced, [810]);
-      assert.equal(
-        postedComments.some((c) => c.u.endsWith('/issues/820/comments') && c.body.includes('"target":"worker"')),
-        true,
-      );
       assert.equal(
         statusUpdates.some((s) => s.item === 'PVTI_810' && s.option === BRIDGE_CONFIG.statusOptions.Done),
         true,
       );
+      assert.deepEqual(
+        retryTick.dependabotSweep?.disarmed,
+        [7001, 7002],
+        'Step 4 must pass real authorLogin & headRepoFullName so non-dependabot & fork PRs are rejected',
+      );
+      assert.equal(
+        retryTick.dependabotSweep?.dispatched.length,
+        CRON_LIMITS.maxDependabotSweepPerTick,
+        'Step 4 must cap eligible Dependabot PR dispatches at maxDependabotSweepPerTick = 3 per tick',
+      );
+      assert.deepEqual(retryTick.dependabotSweep?.dispatched, [7011, 7012, 7013]);
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();
