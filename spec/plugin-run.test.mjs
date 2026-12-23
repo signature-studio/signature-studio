@@ -1629,14 +1629,17 @@ try {
       }
       const liveBuiltinRows = rows.filter((r) => !isExternalVst3Guest(liveGuestByRow.get(`${r.folder}\0${r.key}`)));
       const liveExternalRows = rows.filter((r) => isExternalVst3Guest(liveGuestByRow.get(`${r.folder}\0${r.key}`)));
-      ok('external VST3: real repo built-in rows have isExternal=false, any external VST3 rows have isExternal=true with valid stem, and absent external names fail closed in resolveNames',
+      const independentVst3Re = /^VST3\\([^\\/.][^\\]*)\.vst3(?:\\Contents\\x86_64-win\\[^\\/.][^\\]*\.vst3)?$/i;
+      ok('external VST3: real repo built-in rows have isExternal=false, live external VST3 rows match independent flat/bundle path oracle (including OTT), and absent external names fail closed in resolveNames',
         rows.every((r) => liveGuestByRow.has(`${r.folder}\0${r.key}`)) &&
         liveBuiltinRows.some((r) => r.folder === 'fruity-balance') &&
         liveBuiltinRows.some((r) => r.folder === 'sytrus') &&
         liveBuiltinRows.every((r) => r.isExternal === false) &&
+        liveExternalRows.some((r) => r.folder === 'ott' && r.name === 'OTT') &&
         liveExternalRows.every((r) => {
           const guest = liveGuestByRow.get(`${r.folder}\0${r.key}`);
-          return r.isExternal === true && r.name.length > 0 && externalVst3Stem(guest) === r.name;
+          const m = independentVst3Re.exec(guest);
+          return r.isExternal === true && m !== null && m[1] === r.name && !r.name.includes('..');
         }) &&
         assertThrows(
           () => resolveNames(['__nonexistent_external_vst3__'], rows),

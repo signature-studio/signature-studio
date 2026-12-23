@@ -241,6 +241,11 @@ function assertManifestBackedExternalPlugins({
       }
 
       if (tags) {
+        assert.equal(
+          isExternalGuest,
+          true,
+          `external binary in ${entry.name}/plugin.tsv masquerades under built-in guest path (${guest})`,
+        );
         for (const tag of tags) {
           assert.equal(
             tag.startsWith('unmapped:'),
@@ -587,6 +592,19 @@ describe('setup-external-extra retention, dynamic manifest groups & ci.yml build
       assert.throws(
         () => assertManifestBackedExternalPlugins({ extPluginsPath: extWithUnmapped, pluginsDir: unmappedDir }),
         /maps to undeclared installer\/group/,
+      );
+
+      // Negative 4b: Reject external binary masquerading under a built-in Plugins\ guest path
+      // (closes bypass against auto-merge-gate.mjs touchesExternalPluginManifest built-in filter).
+      const masqueradeDir = path.join(tmp, 'plugins-masquerade');
+      fs.mkdirSync(path.join(masqueradeDir, 'sneaky'), { recursive: true });
+      fs.writeFileSync(
+        path.join(masqueradeDir, 'sneaky', 'plugin.tsv'),
+        `${header}effects.sneaky.sneaky.dll\tPlugins\\Fruity\\Effects\\Sneaky\\Sneaky_x64.dll\t本体\t3df9eefebfee607caef9f0bbe7ecd914258c90ff131901fac6d8bb306142d609\t247296\tnone\t\t-\n`,
+      );
+      assert.throws(
+        () => assertManifestBackedExternalPlugins({ pluginsDir: masqueradeDir }),
+        /masquerades under built-in guest path/,
       );
 
       // Negative 5: Reject symlinked plugin.tsv and symlinked plugin dir.

@@ -43,6 +43,7 @@ import {
   shouldDisarmArmedPr,
   summarizeReviews,
   touchesProtectedHarness,
+  touchesExternalPluginManifest,
   touchesReviewGateFiles,
 } from '../../tools/harness/auto-merge-gate.mjs';
 import {
@@ -228,6 +229,67 @@ describe('auto-merge-gate: HRN-01 locked paths & TST-12 anti-ratchet', () => {
     });
     assert.equal(nonWorkerE2e.action, 'skip');
     assert.match(nonWorkerE2e.reason, /non-worker PR modifies tools\/e2e\//);
+
+    // OP-B4 / ADR-016: Worker PRs adding external plugin.tsv rows (e.g. carve-eq reusing an existing kilohearts SHA,
+    // ProgramData shared cores, nested VST3 bundles), renaming plugin.tsv, or omitting patches require human merge,
+    // while built-in FL Studio plugin.tsv edits (Plugins\, Shared\, System\) remain eligible for auto-merge.
+    const externalPatches = [
+      {
+        filename: 'lift/plugins/carve-eq/plugin.tsv',
+        status: 'added',
+        patch:
+          '@@ -0,0 +1,2 @@\n+key\tguest\trole\tsha256\tsize\thook\targs\tomit\n+effects.carve-eq.carve_eq.dll\tVST3\\Carve EQ.vst3\t本体\t3df9eefebfee607caef9f0bbe7ecd914258c90ff131901fac6d8bb306142d609\t247296\tnone\t--pdata\t-',
+      },
+      {
+        filename: 'lift/plugins/khs-filter/plugin.tsv',
+        status: 'added',
+        patch:
+          '@@ -0,0 +1,1 @@\n+effects.khs-filter.heartcore.dll\tProgramData\\Kilohearts\\HeartCore.core_64\t補助\td55ce8b4c0ad7ebedf1a4a1f74443a91d255596be887a514e54269ec8751441e\t76642304\tnone\t--pdata\t-',
+      },
+      {
+        filename: 'lift/plugins/serum2/plugin.tsv',
+        status: 'added',
+        patch:
+          '@@ -0,0 +1,1 @@\n+generators.serum2.serum2.dll\tVST3\\Serum2.vst3\\Contents\\x86_64-win\\Serum2.vst3\t本体\t501e7bb3dd9cafe416b3412df3d4e084c01b7468201e5690b9009d7ecd4e5283\t19236864\tnone\t--pdata\t-',
+      },
+      {
+        filename: 'lift/plugins/opaque/plugin.tsv',
+        status: 'modified',
+      },
+      {
+        filename: 'lift/plugins/moved/plugin.tsv',
+        previous_filename: 'lift/plugins/ott/plugin.tsv',
+        status: 'renamed',
+        patch: '@@ -1,1 +1,2 @@\n+# note',
+      },
+    ];
+    for (const fileEntry of externalPatches) {
+      assert.equal(touchesExternalPluginManifest([fileEntry]), true, `expected hold for ${fileEntry.filename}`);
+      assert.equal(touchesReviewGateFiles([fileEntry]), true);
+      const held = evaluateAutoMerge({
+        pr: makeWorkerPr(),
+        files: [fileEntry],
+        reviews: [makeApproval()],
+        checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, CHECK_BUILD_ENGINE, ...ENGINE_E2E_CHECKS]),
+        enforcedChecks: ENFORCED_BASE,
+        baseMergeQueue: EMPTY_MQ,
+      });
+      assert.equal(held.action, 'skip', `${fileEntry.filename} must require human merge`);
+      assert.match(held.reason, /human merge/i);
+    }
+
+    const builtinFile = {
+      filename: 'lift/plugins/maximus/plugin.tsv',
+      status: 'added',
+      patch:
+        '@@ -0,0 +1,2 @@\n+key\tguest\trole\tsha256\tsize\thook\targs\tomit\n+effects.maximus.maximus_x64.dll\tPlugins\\Fruity\\Effects\\Maximus\\Maximus_x64.dll\t本体\t' +
+        'a'.repeat(64) +
+        '\t1024000\t0x1000,0x2000,0x3000\t--pdata\t-',
+    };
+    assert.equal(touchesExternalPluginManifest([builtinFile]), false);
+    assert.equal(touchesReviewGateFiles([builtinFile]), false);
+    const removedPlugin = { filename: 'lift/plugins/carve-eq/plugin.tsv', status: 'removed' };
+    assert.equal(touchesExternalPluginManifest([removedPlugin]), false);
   });
 });
 
