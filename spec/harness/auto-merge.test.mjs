@@ -9,10 +9,12 @@ import {
   CHECK_BUILD_ENGINE,
   CHECK_BUNDLE_DEPENDABOT_ENGINE,
   CHECK_LLM_REVIEW,
+  CHECK_PERF_GATE,
   CHECK_RESOLVE_DEPENDABOT_ENGINE,
   CHECK_TIER0,
   CHECK_VERIFY_DEPENDABOT_ENGINE,
   ENGINE_E2E_CHECKS,
+  TIER1_E2E_CHECKS,
   autoMergeExitCode,
   buildMergeCommandArgs,
   closeOrphanPrIfIssueClosed,
@@ -623,9 +625,14 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
     const ciYml = readFileSync(join(repoRoot, '.github', 'workflows', 'ci.yml'), 'utf8');
     const revYml = readFileSync(join(repoRoot, '.github', 'workflows', 'review.yml'), 'utf8');
     assert.ok(ciYml.includes(`name: ${CHECK_TIER0}`), `missing ${CHECK_TIER0} in ci.yml`);
-    assert.ok(ciYml.includes(`name: ${APP_E2E_CHECKS[4]}`), `missing ${APP_E2E_CHECKS[4]} in ci.yml`);
+    assert.ok(ciYml.includes(`name: ${CHECK_PERF_GATE}`), `missing ${CHECK_PERF_GATE} in ci.yml`);
     assert.ok(ciYml.includes(`name: ${CHECK_BUILD_ENGINE}`), `missing ${CHECK_BUILD_ENGINE} in ci.yml`);
-    assert.ok(ciYml.includes(`name: ${ENGINE_E2E_CHECKS[4]}`), `missing ${ENGINE_E2E_CHECKS[4]} in ci.yml`);
+    assert.ok(APP_E2E_CHECKS.includes(CHECK_PERF_GATE), 'APP_E2E_CHECKS must include Perf Gate');
+    assert.ok(ENGINE_E2E_CHECKS.includes(CHECK_PERF_GATE), 'ENGINE_E2E_CHECKS must include Perf Gate');
+    for (const shardCheck of TIER1_E2E_CHECKS) {
+      const m = /^Tier-1 E2E \(([^)]+)\)$/.exec(shardCheck);
+      assert.ok(m && ciYml.includes(`name: ${m[1]}`), `missing E2E shard ${shardCheck} in ci.yml`);
+    }
     for (const depJob of [
       CHECK_RESOLVE_DEPENDABOT_ENGINE,
       CHECK_BUILD_DEPENDABOT_ENGINE,
@@ -635,6 +642,46 @@ describe('auto-merge-gate: native oc-pm APPROVED & check gating', () => {
       assert.ok(ciYml.includes(`name: ${depJob}`), `missing ${depJob} in ci.yml`);
     }
     assert.ok(revYml.includes(`name: ${CHECK_LLM_REVIEW}`), `missing ${CHECK_LLM_REVIEW} in review.yml`);
+
+    // Narrowed E2E scope: pure spec/bridge/docs/guard/non-engine harness diffs require Tier-0 + LLM Review only (zero browser E2E);
+    // runtime/app/e2e/perf-gate/boot-check/smoke diffs still require all 11 sharded Tier-1 E2E checks + Perf Gate.
+    for (const fastPath of [
+      'docs/HARNESS_V3.md',
+      'pm-work/project-bridge/src/index.ts',
+      'spec/bridge/github.test.mjs',
+      'spec/ci/workflows.test.mjs',
+      'spec/harness/auto-merge.test.mjs',
+      'guard/scan.sh',
+      'tools/harness/ci-plan.sh',
+    ]) {
+      const s = detectPrScope([{ filename: fastPath }]);
+      assert.deepEqual(s, { engineChanged: false, appOrHarnessChanged: false }, `${fastPath} must stay Tier-0 only`);
+      assert.deepEqual(requiredChecksForScope(s), [CHECK_TIER0, CHECK_LLM_REVIEW]);
+    }
+    for (const runtimePath of [
+      'app/src/ui/panel.ts',
+      'tools/e2e/scenarios/page/html-title.mjs',
+      'tools/perf-gate/run.mjs',
+      'tools/boot-check/boot-bundle.mjs',
+      'tools/smoke/welcome-flow.mjs',
+    ]) {
+      const s = detectPrScope([{ filename: runtimePath }]);
+      assert.equal(s.appOrHarnessChanged, true, `${runtimePath} must require Tier-1 E2E + Perf Gate`);
+      assert.ok(requiredChecksForScope(s).includes(CHECK_PERF_GATE));
+      assert.ok(requiredChecksForScope(s).includes(TIER1_E2E_CHECKS[0]));
+    }
+
+    // Strict sharded E2E check matching: missing any shard (10/11) MUST wait; no legacy fallback (L-103/L-108).
+    const shardedPartial = evaluateAutoMerge({
+      pr: makeWorkerPr(),
+      files: [{ filename: 'app/src/ui/panel.ts', status: 'modified' }],
+      reviews: [makeApproval()],
+      checkRuns: greenChecks([CHECK_TIER0, CHECK_LLM_REVIEW, ...TIER1_E2E_CHECKS.slice(0, -1), CHECK_PERF_GATE]),
+      enforcedChecks: ENFORCED_BASE,
+      baseMergeQueue: EMPTY_MQ,
+    });
+    assert.equal(shardedPartial.action, 'wait');
+    assert.ok(shardedPartial.pending.includes(TIER1_E2E_CHECKS.at(-1)));
 
     // Failing github-actions LLM review check is tolerated once oc-pm APPROVED HEAD; spoofed app slug still blocks
     assert.equal(isLlmReviewCheck(CHECK_LLM_REVIEW, { app: { slug: 'github-actions' } }), true);

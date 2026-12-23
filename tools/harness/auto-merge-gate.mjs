@@ -44,20 +44,22 @@ export function isLlmReviewCheck(name = '', run = null) {
   );
 }
 
-export const ENGINE_E2E_CHECKS = Object.freeze([
-  'Tier-1 E2E (smoke-dpr1)',
-  'Tier-1 E2E (smoke-dpr2)',
-  'Tier-1 E2E (regression-dpr1)',
-  'Tier-1 E2E (regression-dpr2)',
-  'Tier-1 Perf Gate (L-105)',
+export const CHECK_PERF_GATE = 'Tier-1 Perf Gate (L-105)';
+export const TIER1_E2E_CHECKS = Object.freeze([
+  'Tier-1 E2E (smoke-dpr1-1of3)',
+  'Tier-1 E2E (smoke-dpr1-2of3)',
+  'Tier-1 E2E (smoke-dpr1-3of3)',
+  'Tier-1 E2E (smoke-dpr2-1of2)',
+  'Tier-1 E2E (smoke-dpr2-2of2)',
+  'Tier-1 E2E (regression-dpr1-1of3)',
+  'Tier-1 E2E (regression-dpr1-2of3)',
+  'Tier-1 E2E (regression-dpr1-3of3)',
+  'Tier-1 E2E (regression-dpr2-1of3)',
+  'Tier-1 E2E (regression-dpr2-2of3)',
+  'Tier-1 E2E (regression-dpr2-3of3)',
 ]);
-export const APP_E2E_CHECKS = Object.freeze([
-  'Tier-1 E2E (smoke-dpr1)',
-  'Tier-1 E2E (smoke-dpr2)',
-  'Tier-1 E2E (regression-dpr1)',
-  'Tier-1 E2E (regression-dpr2)',
-  'Tier-1 Perf Gate (L-105)',
-]);
+export const ENGINE_E2E_CHECKS = Object.freeze([...TIER1_E2E_CHECKS, CHECK_PERF_GATE]);
+export const APP_E2E_CHECKS = Object.freeze([...TIER1_E2E_CHECKS, CHECK_PERF_GATE]);
 
 const FAILING_CONCLUSIONS = new Set([
   'failure',
@@ -229,12 +231,11 @@ export function detectPrScope(files = []) {
   const appOrHarnessChanged = names.some(
     (p) =>
       p.startsWith('app/') ||
-      p.startsWith('guard/') ||
       p.startsWith('tools/e2e/') ||
       p.startsWith('tools/ab/') ||
-      p.startsWith('tools/harness/') ||
       p.startsWith('tools/perf-gate/') ||
-      p.startsWith('spec/') ||
+      p.startsWith('tools/boot-check/') ||
+      p.startsWith('tools/smoke/') ||
       p === '.github/workflows/ci.yml' ||
       p.startsWith('.github/actions/'),
   );

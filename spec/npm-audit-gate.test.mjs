@@ -199,7 +199,25 @@ test('C-21: run-tier0.sh skips npm audit on unrelated diffs and audits only touc
     assert.deepEqual(readLogLines(auditCallsLog), ['audit --prefix pm-work/project-bridge --audit-level=high --registry=https://registry.npmjs.org/']);
     assert.deepEqual(readLogLines(auditEnvLog), ['GO=|GE=|GP=|GS=']);
 
-    // 3. Touching ONLY tools/e2e/package.json audits tools/e2e only
+    // 2b. Touching ONLY spec/, guard/, and non-engine tools/harness/ keeps app_or_harness_changed=false (zero browser E2E)
+    runGit(workRepo, 'checkout', '-q', '-B', 'spec-guard-harness', 'origin/main');
+    fs.writeFileSync(path.join(workRepo, 'spec/stub.test.mjs'), "import test from 'node:test';\ntest('ok2', () => {});\n");
+    fs.writeFileSync(path.join(workRepo, 'guard/scan.sh'), '#!/usr/bin/env bash\n# note\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(workRepo, 'tools/harness/diff-review.mjs'), '// note\nprocess.exit(0);\n');
+    runGit(workRepo, 'add', '-A');
+    runGit(workRepo, 'commit', '--no-gpg-sign', '-q', '-m', 'spec guard harness only');
+    const specOnlySha = runGit(workRepo, 'rev-parse', 'HEAD');
+    const prSpecOnly = runTier0({
+      GITHUB_EVENT_NAME: 'pull_request',
+      GITHUB_BASE_REF: 'main',
+      GITHUB_EVENT_PATH: prEventPath,
+      GITHUB_SHA: specOnlySha,
+    });
+    assert.equal(prSpecOnly.status, 0, prSpecOnly.stderr);
+    assert.match(fs.readFileSync(ghOut, 'utf8'), /^engine_changed=false$/m);
+    assert.match(fs.readFileSync(ghOut, 'utf8'), /^app_or_harness_changed=false$/m);
+
+    // 3. Touching ONLY tools/e2e/package.json audits tools/e2e only and sets app_or_harness_changed=true
     runGit(workRepo, 'checkout', '-q', '-B', 'e2e-pkg', 'origin/main');
     fs.writeFileSync(path.join(workRepo, 'tools/e2e/package.json'), '{"name":"tools/e2e","version":"1.0.1"}\n');
     runGit(workRepo, 'add', '-A');

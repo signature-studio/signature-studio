@@ -41,7 +41,7 @@ runs:
           lift/target/wasm32-unknown-unknown/release
           lift/crates/ss-interp/target/wasm32-unknown-unknown/release
           ~/.cargo/registry/cache
-        key: rust-ss-build-v3-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**', 'ci/external-installers.txt') }}
+        key: rust-ss-build-v3-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**', '!lift/crates/**/target/**', 'ci/external-installers.txt') }}
     - if: inputs.save-mutable == 'true' && env.HIT_B2D != 'true'
       uses: runs-on/cache/save@v5.0.7
       env:

@@ -360,6 +360,15 @@ describe('Harness V3 GitHub Actions topology & supply-chain invariants (parsed Y
       'ci.yml must emit exact job name "Merge Gate (engine-build)"',
     );
     assert.deepEqual(ci.jobs['deploy-prod'].permissions, { contents: 'read', actions: 'read' });
+    const deployIf = String(ci.jobs['deploy-prod'].if ?? '');
+    assert.match(deployIf, /needs\.plan\.outputs\.skip_tier1 == 'true'/);
+    assert.match(deployIf, /needs\.e2e\.result == 'success' && needs\.perf-gate\.result == 'success'/);
+    const e2eShards = ci.jobs.e2e?.strategy?.matrix?.include ?? [];
+    assert.equal(e2eShards.length, 11, 'ci.yml e2e matrix must run 11 balanced parallel shards');
+    assert.equal(new Set(e2eShards.map((s) => s.name)).size, 11, 'ci.yml e2e matrix shard names must be unique');
+    for (const s of e2eShards) {
+      assert.match(String(s.args ?? ''), /--shard [1-9]\/[2-9]/, `e2e shard ${s.name} must pass --shard i/n`);
+    }
     const deployRuns = (ci.jobs['deploy-prod'].steps ?? []).map((s) => s.run ?? '');
     assert.ok(
       deployRuns.some((r) => r.includes('tools/harness/post-deploy-check.sh')),
@@ -764,6 +773,78 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
     assert.equal(appMode.status, 0, appMode.stderr);
     assert.match(appMode.stdout, /^mode=app$/m);
     assert.match(appMode.stdout, new RegExp(`^app_dist=app-dist-${sha}$`, 'm'));
+    assert.match(appMode.stdout, /^skip_tier1=false$/m);
+
+    // push: main fast-path skips redundant Tier-1 E2E/Perf ONLY when Tier-0 passed and (app mode OR engine bundle cache hit)
+    const pushApp = spawnSync('bash', [plan], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        EVENT: 'push',
+        T0_RESULT: 'success',
+        T0_ENGINE: 'false',
+        T0_APP: 'true',
+        T0_SHA: sha,
+        GITHUB_SHA: sha,
+        GITHUB_RUN_ID: '123',
+      },
+    });
+    assert.equal(pushApp.status, 0, pushApp.stderr);
+    assert.match(pushApp.stdout, /^mode=app$/m);
+    assert.match(pushApp.stdout, /^skip_tier1=true$/m);
+
+    const pushEngineHit = spawnSync('bash', [plan], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        EVENT: 'push',
+        T0_RESULT: 'success',
+        BUILD_RESULT: 'success',
+        BUILD_BUNDLE_HIT: 'true',
+        ENGINE_KEY: `engine-bundle-${sha}`,
+        GITHUB_SHA: sha,
+        GITHUB_RUN_ID: '123',
+      },
+    });
+    assert.equal(pushEngineHit.status, 0, pushEngineHit.stderr);
+    assert.match(pushEngineHit.stdout, /^mode=engine$/m);
+    assert.match(pushEngineHit.stdout, /^skip_tier1=true$/m);
+
+    // Fallback: push: main engine cache MISS (or failed Tier-0) MUST run full Tier-1 E2E/Perf (skip_tier1=false)
+    const pushEngineMiss = spawnSync('bash', [plan], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        EVENT: 'push',
+        T0_RESULT: 'success',
+        BUILD_RESULT: 'success',
+        BUILD_BUNDLE_HIT: 'false',
+        ENGINE_KEY: `engine-bundle-${sha}`,
+        GITHUB_SHA: sha,
+        GITHUB_RUN_ID: '123',
+      },
+    });
+    assert.equal(pushEngineMiss.status, 0, pushEngineMiss.stderr);
+    assert.match(pushEngineMiss.stdout, /^mode=engine$/m);
+    assert.match(pushEngineMiss.stdout, /^skip_tier1=false$/m);
+
+    // merge_group NEVER sets skip_tier1=true even on exact bundle hit
+    const mgEngineHit = spawnSync('bash', [plan], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        EVENT: 'merge_group',
+        T0_RESULT: 'success',
+        BUILD_RESULT: 'success',
+        BUILD_BUNDLE_HIT: 'true',
+        ENGINE_KEY: `engine-bundle-${sha}`,
+        GITHUB_SHA: sha,
+        GITHUB_RUN_ID: '123',
+      },
+    });
+    assert.equal(mgEngineHit.status, 0, mgEngineHit.stderr);
+    assert.match(mgEngineHit.stdout, /^mode=engine$/m);
+    assert.match(mgEngineHit.stdout, /^skip_tier1=false$/m);
 
     const depPr = spawnSync('bash', [plan], {
       encoding: 'utf8',
@@ -781,6 +862,18 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
     });
     assert.equal(depPr.status, 0);
     assert.match(depPr.stdout, /^mode=none$/m);
+    assert.match(depPr.stdout, /^skip_tier1=false$/m);
+
+    // verify-engine-bundle.sh rejects unknown CLI flags fail-closed (exit 2), and run-engine-gates.sh passes --static-only ONLY on push + BUNDLE_HIT=true
+    const badFlag = spawnSync('bash', [path.join(REPO, 'tools', 'harness', 'verify-engine-bundle.sh'), '--bogus'], {
+      encoding: 'utf8',
+    });
+    assert.equal(badFlag.status, 2);
+    const gatesSrc = fs.readFileSync(path.join(REPO, 'tools', 'harness', 'run-engine-gates.sh'), 'utf8');
+    assert.match(
+      gatesSrc,
+      /if \[ "\$\{BUNDLE_HIT:-\}" = "true" \] && \[ "\$\{GITHUB_EVENT_NAME:-\}" = "push" \]; then\n  bash "\$script_dir\/verify-engine-bundle\.sh" --static-only\nelse\n  bash "\$script_dir\/verify-engine-bundle\.sh"\nfi/,
+    );
   });
 
   it('quarantine-matrix.mjs shards heavy areas and validates display axes (E2E-03/11)', async () => {

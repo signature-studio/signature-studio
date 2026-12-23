@@ -126,7 +126,7 @@ eng_diff=$(git diff --name-only "$ENG_BASE"...HEAD -- \
   .github/workflows/ci.yml .github/actions/ \
   'tools/harness/run-engine-*.sh' 'tools/harness/extract-*.sh' tools/harness/bundle-cache-key.sh tools/harness/verify-engine-bundle.sh)
 app_diff=$(git diff --name-only "$BASE"...HEAD -- \
-  app/ guard/ tools/e2e/ tools/ab/ tools/harness/ tools/perf-gate/ spec/ \
+  app/ tools/e2e/ tools/ab/ tools/perf-gate/ tools/boot-check/ tools/smoke/ \
   .github/workflows/ci.yml .github/actions/)
 
 eng=$([ -n "$eng_diff" ] && echo true || echo false)
