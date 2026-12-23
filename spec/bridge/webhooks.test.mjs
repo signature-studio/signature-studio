@@ -2264,4 +2264,239 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       clearTokenCache();
     }
   });
+
+  it('Bug 1 (#1453) & Bug 2 (#1443) stateless E2E: slow_used + CR cutoff reset after unblock and GraphQL dependent-lookup outage -> next-tick cron recovery', async () => {
+    const T0 = 1_765_000_000_000;
+    const shaN = (n) => String(n).padStart(40, 'b');
+
+    // (a) #2338 former-Halted task (10 prior CR SHAs + slow tier already spent) unblocks on blocker.closed:
+    //     dispatches attempt 11 on primary, clears prior CR cutoff so 1st CR does NOT immediately halt cr_pingpong,
+    //     and still carries slowUsed=true so 4 consecutive identical failures halt identical_failure without slow!
+    const priorCrReviews = Array.from({ length: 10 }, (_, idx) => ({
+      authorLogin: BOT_LOGINS.review,
+      state: 'CHANGES_REQUESTED',
+      commitOid: shaN(idx + 1),
+      submittedAtMs: T0 - (60 - idx) * 60_000,
+    }));
+    const priorHalted2338 = [
+      {
+        authorLogin: BOT_LOGINS.bridge,
+        body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 2338, attempt: 10, model_tier: 'slow', idempotency_key: 'worker:2338:10' })} -->`,
+        createdAtMs: T0 - 45 * 60_000,
+      },
+      {
+        authorLogin: BOT_LOGINS.bridge,
+        body: `${BRIDGE_CONFIG.haltMarkerPrefix}${JSON.stringify({ reason: 'cr_pingpong', attempt: 10 })} -->\nHalted`,
+        createdAtMs: T0 - 40 * 60_000,
+      },
+    ];
+    const unblocked2338 = reconcileIssue(
+      {
+        issueNumber: 2338,
+        nodeId: 'I_2338',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_2338',
+        projectStatus: 'Backlog',
+        comments: priorHalted2338,
+        historicalPrReviews: priorCrReviews,
+        openPr: null,
+      },
+      { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 - 30 * 60_000 },
+    );
+    assert.equal(unblocked2338.desiredStatus, 'In progress');
+    assert.equal(
+      unblocked2338.effects.some(
+        (e) =>
+          e.kind === 'dispatch-worker' && e.attempt === 11 && e.modelTier === 'primary' && e.reason === 'unblocked',
+      ),
+      true,
+    );
+
+    const crAfterUnblock2338 = reconcileIssue(
+      {
+        issueNumber: 2338,
+        nodeId: 'I_2338',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_2338',
+        projectStatus: 'In review',
+        historicalPrReviews: priorCrReviews,
+        comments: [
+          ...priorHalted2338,
+          {
+            authorLogin: BOT_LOGINS.bridge,
+            body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 2338, attempt: 11, model_tier: 'primary', reason: 'unblocked', idempotency_key: 'worker:2338:11' })} -->`,
+            createdAtMs: T0 - 30 * 60_000,
+          },
+          {
+            authorLogin: BOT_LOGINS.worker,
+            body: `<!-- harness-v3:report ${JSON.stringify({ event: 'worker.pr_opened', issue: 2338, attempt: 11, pr: 2339, head_sha: shaN(20), idempotency_key: 'worker:2338:11' })} -->`,
+            createdAtMs: T0 - 20 * 60_000,
+          },
+        ],
+        openPr: {
+          prNumber: 2339,
+          headRef: 'agent/issue-2338',
+          headSha: shaN(20),
+          baseRef: 'main',
+          isDraft: false,
+          mergeable: 'MERGEABLE',
+          autoMergeEnabled: false,
+          inMergeQueue: false,
+          updatedAtMs: T0 - 10_000,
+          reviews: [
+            {
+              authorLogin: BOT_LOGINS.review,
+              state: 'CHANGES_REQUESTED',
+              commitOid: shaN(20),
+              submittedAtMs: T0 - 5_000,
+            },
+          ],
+          checkRuns: [],
+          comments: [],
+        },
+      },
+      { trigger: 'review.changes_requested', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(crAfterUnblock2338.haltedReason, undefined, '#1453: unblock must not immediately halt on 1st new CR');
+    assert.equal(
+      crAfterUnblock2338.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'primary'),
+      true,
+    );
+
+    // (b) Dependent reconcile GraphQL outage on blocker #2521 -> defers Done, then next cron tick recovers #2523!
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh-2521',
+      KILL_SWITCH_KV: ksKv,
+    };
+    let depGqlDown = true;
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_2521', expires_at: new Date(T0 + 3600_000).toISOString() });
+      }
+      if (u.includes('/graphql')) {
+        const q = String(body?.query ?? '');
+        if (q.includes('blocking(first: 50')) {
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  blocking: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        number: 2523,
+                        state: 'OPEN',
+                        issueType: { name: 'Task' },
+                        author: { __typename: 'User', login: 'pycabbage' },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
+        if (q.includes('issue(number: $num)')) {
+          const num = body.variables.num;
+          if (num === 2523 && depGqlDown) {
+            return Response.json({ errors: [{ message: 'transient dependent GraphQL error' }] });
+          }
+          const isClosed = num === 2521;
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  id: `I_${num}`,
+                  number: num,
+                  state: isClosed ? 'CLOSED' : 'OPEN',
+                  stateReason: isClosed ? 'COMPLETED' : null,
+                  body: 'Task',
+                  author: { __typename: 'User', login: 'pycabbage' },
+                  issueType: { name: 'Task' },
+                  labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  projectItems: {
+                    nodes: [
+                      {
+                        id: `PVTI_${num}`,
+                        project: { id: BRIDGE_CONFIG.projectId },
+                        fieldValueByName: { name: isClosed ? 'In review' : 'Backlog' },
+                      },
+                    ],
+                  },
+                  comments: { totalCount: 0, nodes: [] },
+                },
+                pullRequests: { nodes: [] },
+              },
+            },
+          });
+        }
+        if (q.includes('updateProjectV2ItemFieldValue')) {
+          return Response.json({
+            data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: body.variables.item } } },
+          });
+        }
+        return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
+      }
+      if (u.includes('/search/issues')) return Response.json({ total_count: 0, items: [] });
+      if ((init?.method ?? 'GET') === 'GET' && u.includes('/comments')) return Response.json([]);
+      return Response.json({ id: 1 });
+    };
+    try {
+      const close2521 = JSON.stringify({
+        action: 'closed',
+        repository: REPO,
+        issue: { number: 2521, state: 'closed', state_reason: 'completed' },
+      });
+      const whOutage = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: { 'x-hub-signature-256': sign('wh-2521', close2521), 'x-github-event': 'issues' },
+          body: close2521,
+        }),
+        env,
+      );
+      assert.equal((await whOutage.json()).dependentUnblockDeferred, true);
+
+      depGqlDown = false;
+      const recovered = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+        nowMs: T0 + 120_000,
+        fetchSnapshot: async (_t, b) => {
+          b.used += 2;
+          return {
+            openIssuesTruncated: false,
+            openPrsTruncated: false,
+            closedIssuesTruncated: false,
+            closedNeedsDone: [{ issueNumber: 2521, nodeId: 'I_2521', projectItemId: 'PVTI_2521' }],
+            orphanAgentPrs: [],
+            openIssues: [],
+            dependabotPrs: [],
+          };
+        },
+      });
+      assert.deepEqual(recovered.reconciled.workersDispatched, [2523]);
+      assert.deepEqual(recovered.reconciled.doneSynced, [2521]);
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
+  });
 });

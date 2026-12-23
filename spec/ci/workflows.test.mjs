@@ -640,7 +640,7 @@ describe('Harness V3 GitHub Actions topology & supply-chain invariants (parsed Y
 
 describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan, merge-gate, quarantine-matrix)', () => {
   it('dispatch.mjs validates all 4 Path B targets and fails closed on untrusted/malformed comments', async () => {
-    const { parseDispatch } = await import('../../tools/harness/dispatch.mjs');
+    const { hasPriorDuplicateDispatchKey, parseDispatch } = await import('../../tools/harness/dispatch.mjs');
     const sha = 'a'.repeat(40);
     const bot = { login: 'oc-bridge-for-signature-studio[bot]', type: 'Bot' };
     const mk = (payload, { num = 42, isPr = false, user = bot, extra = '\nHuman summary' } = {}) => ({
@@ -724,6 +724,36 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
       false,
     );
     assert.equal(parseDispatch(mk({ target: 'pm', issue: 42, mode: 'evil', idempotency_key: 'k' })).ok, false);
+
+    // Concurrent webhook + cron idempotency dedup: earlier oc-bridge comment with same idempotency_key -> duplicate!
+    const priorComments = [
+      {
+        id: 100,
+        user: { login: 'outsider', type: 'User' },
+        body: '<!-- harness-v3:dispatch {"target":"worker","issue":42,"attempt":1,"model_tier":"primary","idempotency_key":"worker:42:1"} -->',
+      },
+      {
+        id: 101,
+        user: bot,
+        body: '<!-- harness-v3:dispatch {"target":"worker","issue":42,"attempt":1,"model_tier":"primary","idempotency_key":"worker:42:1"} -->',
+      },
+      {
+        id: 102,
+        user: bot,
+        body: '<!-- harness-v3:dispatch {"target":"worker","issue":42,"attempt":1,"model_tier":"primary","idempotency_key":"worker:42:1"} -->',
+      },
+    ];
+    assert.equal(
+      hasPriorDuplicateDispatchKey(priorComments, 101, 'worker:42:1'),
+      false,
+      'untrusted earlier comment ignored',
+    );
+    assert.equal(
+      hasPriorDuplicateDispatchKey(priorComments, 102, 'worker:42:1'),
+      true,
+      'earlier oc-bridge comment skips duplicate',
+    );
+    assert.equal(hasPriorDuplicateDispatchKey(priorComments, 102, 'worker:42:2'), false, 'distinct key allowed');
   });
 
   it('resolve-review-pr.mjs validates open same-repo non-dependabot PRs and maps modes cleanly', async () => {

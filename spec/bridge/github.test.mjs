@@ -301,6 +301,7 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
     assert.equal(parseQueuedAgentPrResponse(wrap([mk({ headRepository: { nameWithOwner: 'other/repo' } })])), null);
     assert.equal(parseQueuedAgentPrResponse(wrap([mk({ mergeQueueEntry: null })])), null);
     assert.equal(parseQueuedAgentPrResponse(wrap([mk({ headRefOid: 'not-a-sha' })])), null);
+    assert.equal(parseQueuedAgentPrResponse({ updateProjectV2ItemFieldValue: { id: 'x' } }), null);
 
     const best = parseQueuedAgentPrResponse(
       wrap([
@@ -855,6 +856,46 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         assert.equal(parsed.outputs.idempotency_key, 'worker:2252:21');
         const statusCall = unqueuedCalls.find((c) => String(c.body?.query).includes('updateProjectV2ItemFieldValue'));
         assert.equal(statusCall.body.variables.option, BRIDGE_CONFIG.statusOptions['In progress']);
+      },
+    );
+
+    // Concurrent webhook + cron idempotency guard: if worker:2252:21 was already posted by oc-bridge,
+    // executeEffects MUST skip posting a duplicate dispatch comment!
+    const dupWorkerPosts = [];
+    await withMockFetch(
+      async (url, init) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (u.includes('/graphql')) {
+          return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
+        }
+        if (method === 'GET' && u.includes('/issues/2252/comments')) {
+          return Response.json([
+            {
+              id: 500,
+              user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+              body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 2252, attempt: 21, model_tier: 'primary', reason: 'merge-conflict', idempotency_key: 'worker:2252:21' })} -->`,
+            },
+          ]);
+        }
+        if (method === 'POST' && u.endsWith('/issues/2252/comments')) {
+          dupWorkerPosts.push(u);
+          return Response.json({ id: 501 });
+        }
+        return Response.json({});
+      },
+      async () => {
+        await executeEffects('tok', {}, [
+          {
+            kind: 'dispatch-worker',
+            issueNumber: 2252,
+            attempt: 21,
+            modelTier: 'primary',
+            reason: 'merge-conflict',
+            idempotencyKey: 'worker:2252:21',
+          },
+        ]);
+        assert.equal(dupWorkerPosts.length, 0, 'pre-POST idempotency check must suppress duplicate worker:2252:21');
       },
     );
 

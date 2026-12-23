@@ -162,6 +162,7 @@ export const reconcileClosedIssueWithDependents = async (
   try {
     const depNums = await fetchBlockingDependentNumbers(token, closedIssueNumber, budget);
     for (const depNum of depNums) {
+      if (reconciledSet?.has(depNum)) continue;
       if (budget && budget.used + 3 > budget.limit) {
         dependentUnblockDeferred = true;
         break;
@@ -408,14 +409,16 @@ export const handleScheduled = async (
     }
   }
 
-  // 2. Orphan open agent/issue-* PRs (strictly skipped when openIssuesTruncated=true to fail closed).
+  // 2. Orphan open agent/issue-* PRs (strictly skipped when openIssuesTruncated=true to fail closed,
+  // and skipping issues already handled/deferred by Step 1 so deferred Done is never overwritten).
   if (!board.openIssuesTruncated) {
     let orphanInspected = 0;
     for (const orphan of board.orphanAgentPrs) {
+      if (step1Reconciled.has(orphan.issueNumber)) continue;
       if (
         actionsTaken >= CRON_LIMITS.maxActionsPerTick ||
         orphanInspected >= MAX_ORPHAN_INSPECT_PER_TICK ||
-        !hasBudget(4)
+        !hasBudget(5)
       ) {
         break;
       }

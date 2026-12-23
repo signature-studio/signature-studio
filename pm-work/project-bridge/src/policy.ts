@@ -296,6 +296,9 @@ export const parseIssueTimeline = (
         }
         if (lastWorkerDispatch && !lastWorkerDispatch.completed) {
           lastWorkerDispatch.completed = true;
+          // ADR-002 / L-130: a superseded unmatched worker dispatch (ghost run that timed out
+          // >180m without posting a report before the next attempt launched) counts as 1 substantive failure.
+          substantiveFailures++;
         }
         lastWorkerDispatch = {
           attempt,
@@ -804,7 +807,12 @@ export const reconcileIssue = (
       };
     }
 
-    if (snap.hasNeedsOwnerLabel && !isOperatorReset) {
+    // Non-halted open PRs ignore operator.reset / project.moved_to_ready (matching base
+    // state-machine.ts; use operator.sendback for active open PRs). Only Halted PRs (needs-owner,
+    // e.g. cr_pingpong) allow operator reset to clear needs-owner and re-run on the existing branch.
+    const isHaltedResetOnPr = isOperatorReset && snap.hasNeedsOwnerLabel;
+
+    if (snap.hasNeedsOwnerLabel && !isHaltedResetOnPr) {
       return {
         desiredStatus: "Backlog",
         effects: statusFxIfNeeded(snap, "Backlog"),
@@ -823,7 +831,7 @@ export const reconcileIssue = (
     }
     // Bug B (#2381/#2387): while a newer worker attempt is actively in-flight, keep the issue in
     // "In progress" with 0 effects even if an older open PR exists (never rewind to "In review").
-    if (timeline.activeRun && !isOperatorReset) {
+    if (timeline.activeRun && !isHaltedResetOnPr) {
       return {
         desiredStatus: "In progress",
         effects: statusFxIfNeeded(snap, "In progress"),
@@ -885,17 +893,17 @@ export const reconcileIssue = (
       isCiFailing ||
       isDequeuedNeedsFix ||
       isOperatorSendback ||
-      isOperatorReset;
+      isHaltedResetOnPr;
 
     if (needsWorkerFix) {
-      if (timeline.activeRun && !isOperatorReset) {
+      if (timeline.activeRun && !isHaltedResetOnPr) {
         return {
           desiredStatus: "In progress",
           effects: statusFxIfNeeded(snap, "In progress"),
           reason: "pr-fix-active-run",
         };
       }
-      if (killSwitch && !isOperatorReset) {
+      if (killSwitch && !isHaltedResetOnPr) {
         return {
           desiredStatus: "In review",
           effects: statusFxIfNeeded(snap, "In review"),
@@ -903,7 +911,7 @@ export const reconcileIssue = (
         };
       }
       const prefixEffects: BridgeEffect[] = [];
-      if (isOperatorReset) {
+      if (isHaltedResetOnPr) {
         if (snap.hasNeedsOwnerLabel) {
           prefixEffects.push({
             kind: "remove-label",
@@ -1051,6 +1059,13 @@ export const reconcileIssue = (
       // Clean MQ dequeue re-check is capped strictly at maxMqRecheckPerSha=1 per SHA and must NOT
       // be swallowed by an earlier review.approved auto-merge cooldown. Embed deliveryId (if present)
       // in idempotencyKey so exact webhook redelivery returns duplicate-delivery (0 effects).
+      // L-119 stateless kill-switch drain: if a PR was updated/dequeued AFTER the last auto-merge
+      // dispatch while kill-switch was ON (`pr.updatedAtMs > prTimeline.lastAutoMergeAt`), the very
+      // first cron tick after kill-switch OFF dispatches the single dequeued-recheck immediately
+      // without waiting autoMergeRetryAfterMs or being blocked by maxAutoMergeRechecksPerSha!
+      const inCooldown =
+        prTimeline.lastAutoMergeAt !== null &&
+        nowMs - prTimeline.lastAutoMergeAt < FSM_THRESHOLDS.autoMergeRecheckCooldownMs;
       if (eligibleCleanDequeueRecheck) {
         const deliverySuffix = cleanDeliveryId ? `:d-${cleanDeliveryId}` : "";
         effects.push({
@@ -1063,9 +1078,6 @@ export const reconcileIssue = (
         });
         return { desiredStatus: "In review", effects, reason: "dispatch-auto-merge-dequeued" };
       }
-      const inCooldown =
-        prTimeline.lastAutoMergeAt !== null &&
-        nowMs - prTimeline.lastAutoMergeAt < FSM_THRESHOLDS.autoMergeRecheckCooldownMs;
       if (!inCooldown) {
         if (prTimeline.autoMergeDispatches.length === 0) {
           effects.push({
@@ -1087,6 +1099,27 @@ export const reconcileIssue = (
             idempotencyKey: `review:recheck:codeql:${pr.prNumber}:${pr.headSha}`,
           });
           return { desiredStatus: "In review", effects, reason: "dispatch-auto-merge-codeql" };
+        }
+        // L-119 stateless kill-switch drain: if a PR was updated/dequeued AFTER the last auto-merge
+        // dispatch while kill-switch was ON (`pr.updatedAtMs > prTimeline.lastAutoMergeAt`), the
+        // first cron tick after kill-switch OFF dispatches the single dequeued-recheck immediately
+        // without waiting autoMergeRetryAfterMs or being blocked by maxAutoMergeRechecksPerSha!
+        if (
+          trigger === "cron" &&
+          prTimeline.lastAutoMergeAt !== null &&
+          pr.updatedAtMs !== null &&
+          pr.updatedAtMs > prTimeline.lastAutoMergeAt &&
+          prTimeline.dequeuedRecheckCount < FSM_THRESHOLDS.maxMqRecheckPerSha
+        ) {
+          effects.push({
+            kind: "dispatch-review",
+            prNumber: pr.prNumber,
+            headSha: pr.headSha,
+            mode: "auto-merge",
+            reason: "dequeued-recheck",
+            idempotencyKey: `review:recheck:deq:${pr.prNumber}:${pr.headSha}:${prTimeline.dequeuedRecheckCount + 1}`,
+          });
+          return { desiredStatus: "In review", effects, reason: "dispatch-auto-merge-dequeued" };
         }
         if (
           prTimeline.lastAutoMergeAt !== null &&

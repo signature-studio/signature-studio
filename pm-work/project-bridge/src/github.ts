@@ -1799,14 +1799,42 @@ export const dispatchWorkflow = async (
   );
 };
 
+const hasExistingDispatchKey = async (
+  token: string,
+  issueNumber: number,
+  idempotencyKey: string,
+  budget?: SubrequestBudget,
+): Promise<boolean> => {
+  const { items } = await fetchAllIssueComments(token, issueNumber, 3, budget);
+  for (const c of items) {
+    if (c.user?.login !== BOT_LOGINS.bridge) continue;
+    if (c.user?.type !== undefined && c.user.type !== "Bot") continue;
+    const firstLine = String(c.body ?? "")
+      .split("\n", 1)[0]
+      ?.replace(/\r$/, "");
+    if (!firstLine?.startsWith(BRIDGE_CONFIG.dispatchMarkerPrefix)) continue;
+    const endIdx = firstLine.indexOf(" -->", BRIDGE_CONFIG.dispatchMarkerPrefix.length);
+    if (endIdx < 0) continue;
+    try {
+      const parsed = JSON.parse(
+        firstLine.slice(BRIDGE_CONFIG.dispatchMarkerPrefix.length, endIdx),
+      ) as { idempotency_key?: unknown };
+      if (parsed?.idempotency_key === idempotencyKey) return true;
+    } catch {
+      /* ignore malformed marker */
+    }
+  }
+  return false;
+};
+
 const estimateEffectSubrequests = (effect: BridgeEffect): number => {
   switch (effect.kind) {
     case "set-project-status":
       return effect.projectItemId ? 1 : effect.nodeId ? 2 : 3;
     case "dispatch-worker":
-      return 2;
+      return 3;
     case "close-orphan-pr":
-      return 4;
+      return 5;
     case "dispatch-pm":
     case "dispatch-review":
     case "add-label":
@@ -1880,6 +1908,26 @@ export const executeEffects = async (
         }
         if (queued) {
           interceptedByMq = true;
+          break;
+        }
+        // Stateless pre-POST idempotency check (paired with dispatch.yml hasPriorDuplicateDispatchKey):
+        // prevents concurrent webhook + cron reconcilers from posting duplicate worker:<N>:<attempt> comments.
+        let alreadyDispatched = false;
+        try {
+          alreadyDispatched = await hasExistingDispatchKey(
+            token,
+            effect.issueNumber,
+            effect.idempotencyKey,
+            budget,
+          );
+        } catch (err) {
+          if (err instanceof SubrequestBudgetError) throw err;
+          console.error(
+            `hasExistingDispatchKey(#${effect.issueNumber}, ${effect.idempotencyKey}) failed; proceeding:`,
+            err,
+          );
+        }
+        if (alreadyDispatched) {
           break;
         }
         await dispatchWorkflow(

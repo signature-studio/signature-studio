@@ -497,7 +497,7 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
     );
   });
 
-  it('reconciles ADR-001 post-create duplicate races, writes/throttles merged-target notes, and paginates >100 comments for verdicts', async () => {
+  it('reconciles ADR-001 post-create duplicate races, persists merged-target occurrence notes, and paginates >100 comments for verdicts', async () => {
     const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
     const env = {
       GITHUB_APP_ID: '123',

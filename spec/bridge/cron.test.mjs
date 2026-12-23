@@ -293,7 +293,7 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
         return new Response('bad gateway', { status: 502 });
       };
       const tightBudget = { used: 0, limit: 2 };
-      await assert.rejects(() => ghRest('tok', 'GET', '/repos/a/b/issues/1', undefined, true, tightBudget));
+      await assert.rejects(() => ghRest('tok', 'GET', '/repos/a/b/issues/1', undefined, true, tightBudget), /502/);
       assert.equal(retryCalls, 2);
       assert.equal(tightBudget.used, 2);
 
@@ -1154,6 +1154,35 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
           `Step 3 MUST NOT double-dispatch #820 when Step 1 throws on ${failTarget}`,
         );
       }
+
+      // 5. Fan-in dedup: 2 closed blockers (#810 and #811) both blocking #820 in the same tick ->
+      // reconciledSet.has(820) ensures #820 is reconciled & dispatched STRICTLY ONCE!
+      postedComments.length = 0;
+      globalThis.fetch = origFetchR6;
+      await handleScheduled({ cron: '*/2 * * * *' }, env, {
+        nowMs: T0 + 360_000,
+        fetchSnapshot: async (_t, b) => {
+          b.used += 2;
+          return {
+            openIssuesTruncated: false,
+            openPrsTruncated: false,
+            closedIssuesTruncated: false,
+            closedNeedsDone: [
+              { issueNumber: 810, nodeId: 'I_810', projectItemId: 'PVTI_810' },
+              { issueNumber: 811, nodeId: 'I_811', projectItemId: 'PVTI_811' },
+            ],
+            orphanAgentPrs: [],
+            openIssues: [],
+            dependabotPrs: [],
+          };
+        },
+      });
+      assert.equal(
+        postedComments.filter((c) => c.u.endsWith('/issues/820/comments') && c.body.includes('"target":"worker"'))
+          .length,
+        1,
+        'fan-in across two closed blockers in the same tick must dispatch dependent #820 strictly once',
+      );
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();

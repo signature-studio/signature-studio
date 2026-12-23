@@ -23,7 +23,7 @@ GitHub ITSELF is the sole source of truth. Both webhooks and the `*/2` cron reco
 | Open trusted `Task` + `openBlockers == 0` + no open PR + no `needs-owner` | `Ready` → `In progress` | When `killSwitch == true`: park in `Ready`. When `killSwitch == false` and no active run (`< 180m` unmatched dispatch): enforce §3 caps/escalation/decompose from comments, then dispatch `worker` and move to `In progress`. |
 | Open `agent/issue-N` PR exists | `In review` / `In progress` | In Merge Queue → `In review` (never dispatch worker). `CONFLICTING` / `CHANGES_REQUESTED` on live `headSha` / failing required check (or `codeql-blocked`) → move `In progress` and dispatch fix/rebase `worker` (respecting §3 caps & 5m conflict cooldown). `oc-pm APPROVED` + checks green + `auto_merge == null` → dispatch `review-recheck` (`auto-merge`). Otherwise `In review` (+ ensure `review.yml` via `review-recheck` `mode=review` if missing/crashed). |
 
-Untrusted authors, non-`Task` issues, and `needs-owner` issues are never auto-launched. Trusted operator (`pycabbage`) `@oc-bridge reset` or Project move to `Ready` clears `needs-owner` and starts a fresh cycle.
+Untrusted authors, non-`Task` issues, and `needs-owner` issues are never auto-launched. Trusted operator (`pycabbage`) `@oc-bridge reset` or Project move to `Ready` clears `needs-owner` and starts a fresh cycle (non-halted open PRs ignore reset; halted PRs re-run on the existing `agent/issue-N` branch).
 
 ## 3. Halts and escalation
 
@@ -96,7 +96,7 @@ curl -fsS "$BRIDGE_BASE_URL/health"               # {"ok":true,"version":"v3-sta
 curl -fsS "$BRIDGE_BASE_URL/kill-switch"          # {"enabled":false}
 ```
 
-Rollback on any anomaly: run `cf workers deployments create --worker signature-studio-project-bridge --version <PREV_VERSION_ID>` and smoke-check.
+Rollback on any anomaly: run `cf workers deployments create --worker signature-studio-project-bridge --version <PREV_VERSION_ID>` and smoke-check (note: DO SQLite deletion is irreversible; rolling back a Worker version does not restore deleted `BridgeStateDO` state — safe because GitHub is the sole source of truth, `ADR-017`).
 
 Public routes only: `GET /health`, `GET /kill-switch`, `POST /webhook` (HMAC-SHA256); all else 404.
 

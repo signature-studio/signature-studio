@@ -282,6 +282,57 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       true,
     );
 
+    // ADR-002 / L-130: repeated >180m ghost recoveries count toward substantiveFailures (12 -> slow -> 13 -> substantive_cap halt!)
+    const ghostComments12 = Array.from({ length: FSM_THRESHOLDS.maxSubstantiveFailures }, (_, idx) =>
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: idx + 1,
+          model_tier: 'primary',
+          reason: idx === 0 ? 'opened' : 'stale-recovery',
+          idempotency_key: `worker:101:${idx + 1}`,
+        },
+        T0 - (FSM_THRESHOLDS.maxSubstantiveFailures - idx) * (FSM_THRESHOLDS.staleRecoveryMs + 60_000),
+      ),
+    );
+    assert.equal(
+      parseIssueTimeline(ghostComments12, [], T0).substantiveFailures,
+      FSM_THRESHOLDS.maxSubstantiveFailures - 1,
+      'each superseded ghost run must increment substantiveFailures',
+    );
+    const ghost12Slow = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: ghostComments12 }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      ghost12Slow.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow' && e.reason === 'stale-lease-slow',
+      ),
+      true,
+    );
+    const ghost13Comments = [
+      ...ghostComments12,
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 13,
+          model_tier: 'slow',
+          reason: 'stale-lease-slow',
+          idempotency_key: 'worker:101:13',
+        },
+        T0 - FSM_THRESHOLDS.staleRecoveryMs - 1,
+      ),
+    ];
+    const ghost13Halt = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: ghost13Comments }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assertFullHaltEffects(ghost13Halt, 'substantive_cap');
+
     // Bug B (#2381/#2387): late report from attempt 1 MUST NOT complete/rewind active attempt 2 or trigger spec halt
     const staleReportSnap = makeSnap({
       projectStatus: 'In progress',
@@ -719,6 +770,75 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       true,
     );
 
+    // L-119 stateless kill-switch clean MQ dequeue drain: even if PR already had 4 prior auto-merge
+    // dispatches (at maxAutoMergeRechecksPerSha) before MQ entry, a dequeue during killSwitch=true
+    // advances pr.updatedAtMs > lastAutoMergeAt -> first cron tick after killSwitch=false IMMEDIATELY
+    // dispatches single dequeued-recheck (and never loops on subsequent ticks)!
+    const prior4AutoMerges = Array.from({ length: FSM_THRESHOLDS.maxAutoMergeRechecksPerSha }, (_, i) =>
+      dispatchComment(
+        {
+          target: 'review-recheck',
+          pr: 501,
+          head_sha: SHA(1),
+          mode: 'auto-merge',
+          idempotency_key: `review:recheck:501:${SHA(1)}:${i + 1}`,
+        },
+        T0 - 600_000 + i * 60_000,
+      ),
+    );
+    const dequeuedDuringKsPr = makePr({
+      ...greenPr,
+      updatedAtMs: T0 - 60_000, // updated on dequeue AFTER last auto-merge dispatch (T0 - 420_000)!
+      comments: prior4AutoMerges,
+    });
+    const ksDeqHeld = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: dequeuedDuringKsPr }), {
+      trigger: 'pr.dequeued',
+      killSwitch: true,
+      nowMs: T0 - 60_000,
+    });
+    assert.equal(ksDeqHeld.desiredStatus, 'In review');
+    assert.deepEqual(ksDeqHeld.effects, []);
+
+    const ksDeqDrained = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: dequeuedDuringKsPr }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(ksDeqDrained.reason, 'dispatch-auto-merge-dequeued');
+    assert.equal(
+      ksDeqDrained.effects.some(
+        (e) => e.kind === 'dispatch-review' && e.mode === 'auto-merge' && e.reason === 'dequeued-recheck',
+      ),
+      true,
+      'L-119: first cron tick after kill-switch OFF must immediately drain clean MQ dequeue',
+    );
+    // Next tick after dequeued-recheck comment posted -> 0 dispatches (no loop!)
+    const afterDrainPr = makePr({
+      ...dequeuedDuringKsPr,
+      comments: [
+        ...prior4AutoMerges,
+        dispatchComment(
+          {
+            target: 'review-recheck',
+            pr: 501,
+            head_sha: SHA(1),
+            mode: 'auto-merge',
+            reason: 'dequeued-recheck',
+            idempotency_key: `review:recheck:deq:501:${SHA(1)}:1`,
+          },
+          T0,
+        ),
+      ],
+    });
+    assert.deepEqual(
+      reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: afterDrainPr }), {
+        trigger: 'cron',
+        killSwitch: false,
+        nowMs: T0 + 360_000,
+      }).effects,
+      [],
+    );
+
     // L-126 MQ dequeue recheck cap: 1st clean dequeue dispatches review-recheck (auto-merge);
     // 2nd dequeue on SAME SHA escalates to merge-conflict worker!
     const deq1 = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: greenPr }), {
@@ -899,6 +1019,31 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
         ),
         true,
         `${trig} must recover cr_pingpong-halted issue cleanly`,
+      );
+    }
+
+    // Non-halted open PR (hasNeedsOwnerLabel: false) MUST reject operator.reset & project.moved_to_ready
+    // (matching base state-machine.ts activePrNumber guard; use operator.sendback for active open PRs!)
+    const activeOpenPrSnap = makeSnap({
+      projectStatus: 'In review',
+      hasNeedsOwnerLabel: false,
+      openPr: makePr({
+        prNumber: 999,
+        checkRuns: [{ id: 1, name: BRIDGE_CONFIG.llmReviewCheckName, status: 'in_progress', conclusion: null }],
+      }),
+    });
+    for (const trig of ['operator.reset', 'project.moved_to_ready']) {
+      const noReset = reconcileIssue(activeOpenPrSnap, {
+        trigger: trig,
+        senderTrusted: true,
+        killSwitch: false,
+        nowMs: T0,
+      });
+      assert.equal(noReset.desiredStatus, 'In review');
+      assert.equal(
+        noReset.effects.some((e) => e.kind === 'dispatch-worker'),
+        false,
+        `${trig} must NOT dispatch worker on a non-halted open PR`,
       );
     }
 

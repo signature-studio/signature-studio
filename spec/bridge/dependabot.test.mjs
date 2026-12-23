@@ -96,6 +96,11 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
     assert.equal(d1.dispatch, 'ci');
     assert.equal(d1.reason, 'dispatch-ci');
 
+    // Dequeued with NO prior dependabot-ci comment -> dispatches full dependabot-ci!
+    const dDeqNoCi = decideDependabotAction('dequeued', validPr(), allowedFiles, [], [], T0, { expectedSha: SHA1 });
+    assert.equal(dDeqNoCi.dispatch, 'ci');
+    assert.equal(dDeqNoCi.reason, 'dequeued-dispatch-ci');
+
     const ciComment = bridgeComment(
       { target: 'dependabot-ci', pr: 42, head_sha: SHA1, idempotency_key: `dependabot:ci:42:${SHA1}` },
       T0,
@@ -445,7 +450,14 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
       const relDep = await releaseDeferredDependabotAfterAgent('tok', {}, T0 + 180_000);
       assert.deepEqual(relDep, [43]);
       assert.deepEqual(singlePrGets, [43]);
-      assert.equal(postedComments.at(-1).body.includes('"target":"review-recheck"'), true);
+      const parsedDepRelease = parseDispatch({
+        action: 'created',
+        issue: { number: 43, pull_request: {} },
+        comment: { user: { login: BOT_LOGINS.bridge, type: 'Bot' }, body: postedComments.at(-1).body },
+      });
+      assert.equal(parsedDepRelease.ok, true, 'releaseDeferredDependabotAfterAgent comment must pass parseDispatch');
+      assert.equal(parsedDepRelease.outputs.target, 'review-recheck');
+      assert.equal(parsedDepRelease.outputs.mode, 'auto-merge');
 
       // Second releaseDeferredDependabotAfterAgent inside 120s cooldown posts 0 comments!
       commentsFor43.push({
@@ -460,6 +472,19 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
 
       const relAgents = await releaseDeferredAgentPrsAfterDependabot('tok', {}, T0 + 180_000);
       assert.deepEqual(relAgents, [500]);
+      const parsedAgentRelease = parseDispatch({
+        action: 'created',
+        issue: { number: 500, pull_request: {} },
+        comment: { user: { login: BOT_LOGINS.bridge, type: 'Bot' }, body: postedComments.at(-1).body },
+      });
+      assert.equal(
+        parsedAgentRelease.ok,
+        true,
+        'releaseDeferredAgentPrsAfterDependabot comment must pass parseDispatch',
+      );
+      assert.equal(parsedAgentRelease.outputs.target, 'review-recheck');
+      assert.equal(parsedAgentRelease.outputs.mode, 'auto-merge');
+      assert.ok(parsedAgentRelease.outputs.idempotency_key.length > 0);
     } finally {
       globalThis.fetch = prevFetch;
     }

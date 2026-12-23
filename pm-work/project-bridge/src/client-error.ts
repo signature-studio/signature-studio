@@ -411,7 +411,9 @@ export const parseStatsFromIssueBody = (
   seenBuildVersions: string[];
   newBuildHits: { version: string; count: number } | null;
 } => {
-  const startIdx = body.indexOf(BRIDGE_CONFIG.clientErrorStatsStart);
+  // Scope stats regex strictly to the trailing bridge stats block (and sanitizeText strips
+  // `<!--`/`-->` from user input on creation) so untrusted message/stack text can never spoof stats.
+  const startIdx = body.lastIndexOf(BRIDGE_CONFIG.clientErrorStatsStart);
   const endIdx = startIdx >= 0 ? body.indexOf(BRIDGE_CONFIG.clientErrorStatsEnd, startIdx) : -1;
   if (startIdx < 0 || endIdx <= startIdx) {
     return {

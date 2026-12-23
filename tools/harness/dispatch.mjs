@@ -112,18 +112,66 @@ export function parseDispatch(event = {}) {
   return { ok: true, outputs };
 }
 
+export function hasPriorDuplicateDispatchKey(comments = [], currentCommentId, idempotencyKey) {
+  if (!Array.isArray(comments) || !idempotencyKey || !Number.isSafeInteger(currentCommentId)) {
+    return false;
+  }
+  for (const c of comments) {
+    if (!c || typeof c.id !== 'number' || c.id >= currentCommentId) continue;
+    const user = c.user ?? {};
+    if (user.login !== BRIDGE_BOT_LOGIN || user.type !== 'Bot') continue;
+    const firstLine = String(c.body ?? '')
+      .split('\n', 1)[0]
+      .replace(/\r$/, '');
+    const m = DISPATCH_MARKER_RE.exec(firstLine);
+    if (!m) continue;
+    try {
+      const payload = JSON.parse(m[1]);
+      if (payload && typeof payload === 'object' && payload.idempotency_key === idempotencyKey) {
+        return true;
+      }
+    } catch {
+      /* ignore malformed historical marker */
+    }
+  }
+  return false;
+}
+
+async function fetchIssueCommentsForDedup(repo, issueNumber, token) {
+  const all = [];
+  for (let page = 1; page <= 10; page++) {
+    const res = await fetch(
+      `https://api.github.com/repos/${repo}/issues/${issueNumber}/comments?per_page=100&page=${page}`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'signature-studio-dispatch',
+        },
+      },
+    );
+    if (!res.ok) return null;
+    const batch = await res.json();
+    if (!Array.isArray(batch) || batch.length === 0) break;
+    all.push(...batch);
+    if (batch.length < 100) break;
+  }
+  return all;
+}
+
 function writeRejected() {
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, 'target=none\n', 'utf8');
 }
 
-function main(argv) {
+async function main(argv) {
   const eventPath = argv[0] || process.env.GITHUB_EVENT_PATH;
   if (!eventPath) {
     process.stderr.write('usage: dispatch.mjs [EVENT_PATH]\n');
     writeRejected();
     return;
   }
-  const result = parseDispatch(JSON.parse(readFileSync(eventPath, 'utf8')));
+  const event = JSON.parse(readFileSync(eventPath, 'utf8'));
+  const result = parseDispatch(event);
   if (!result.ok) {
     if (process.env.GITHUB_ACTIONS === 'true') {
       process.stdout.write(`::notice::dispatch: rejected (${result.reason})\n`);
@@ -132,11 +180,29 @@ function main(argv) {
     writeRejected();
     return;
   }
+  const token = process.env.GH_TOKEN;
+  const repo = process.env.GITHUB_REPOSITORY;
+  const commentId = Number(event?.comment?.id);
+  const issueNum = Number(event?.issue?.number);
+  if (token && repo && Number.isSafeInteger(commentId) && Number.isSafeInteger(issueNum)) {
+    try {
+      const comments = await fetchIssueCommentsForDedup(repo, issueNum, token);
+      if (comments && hasPriorDuplicateDispatchKey(comments, commentId, result.outputs.idempotency_key)) {
+        const msg = `dispatch: duplicate idempotency_key (${result.outputs.idempotency_key}) already dispatched; skipping`;
+        if (process.env.GITHUB_ACTIONS === 'true') process.stdout.write(`::notice::${msg}\n`);
+        process.stderr.write(`${msg}\n`);
+        writeRejected();
+        return;
+      }
+    } catch {
+      /* fail open on transient comment lookup so legitimate runs are never dropped */
+    }
+  }
   const lines = OUTPUT_KEYS.map((k) => `${k}=${result.outputs[k]}`).join('\n');
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${lines}\n`, 'utf8');
   process.stdout.write(`${JSON.stringify(result.outputs)}\n`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main(process.argv.slice(2));
+  await main(process.argv.slice(2));
 }
