@@ -64,14 +64,17 @@ pub struct Code {
 
 use std::cell::Cell;
 // Decision 0234 (mt3, B-prime stage 1; the only form since decision 0243 layer e): the register file R/FL/X of the C path is the thread-local block `ss_ctx` of the C part. TLS_ON != 0 (the module has a C part: `hybrid_r`, with `tls_ctx`) means every access to the
-// register page (addresses TLS_RB .. TLS_RB + 0x300) is `global.get <the imported __tls_base>` + a memarg offset (address - TLS_RB + TLS_OFF). NIMPG = the number of imported
-// globals (1 with it): the globals this module defines come after them. Off (all 0): the module has no C part and no register page.
-// (thread-local: a compile runs on one thread, and the tests compile on many at once.) TLS_LOCAL: the local that the function being lowered keeps `__tls_base` in (u32::MAX = none: the global is read).
+// register page (addresses TLS_RB .. TLS_RB + 0x300) is a memarg offset (address - TLS_RB) from the base `ss_ctx` = `global.get <the imported __tls_base>` + `global.get <the imported c.ss_ctx>`.
+// The link addresses of the C part (the TLS offset of ss_ctx, the address of ss_teb and of ss_dispatch_hook) are imported globals, not constants of the code: the C part exports them, so the code of a module does not change when the link moves them.
+// NIMPG = the number of imported globals: the globals this module defines come after them. GLOB_* = the index of an imported global (u32::MAX = not imported). Off (all 0): the module has no C part and no register page.
+// (thread-local: a compile runs on one thread, and the tests compile on many at once.) TLS_LOCAL: the local that the function being lowered keeps the base `ss_ctx` in (u32::MAX = none: the base is computed).
 thread_local! {
     pub static TLS_ON: Cell<u32> = const { Cell::new(0) };
     pub static TLS_RB: Cell<u32> = const { Cell::new(0) };
-    pub static TLS_OFF: Cell<u32> = const { Cell::new(0) };
     pub static NIMPG: Cell<u32> = const { Cell::new(0) };
+    pub static GLOB_CTX: Cell<u32> = const { Cell::new(u32::MAX) };
+    pub static GLOB_TEB: Cell<u32> = const { Cell::new(u32::MAX) };
+    pub static GLOB_HOOK: Cell<u32> = const { Cell::new(u32::MAX) };
     pub static TLS_LOCAL: Cell<u32> = const { Cell::new(u32::MAX) };
 }
 fn nimpg() -> u32 {
@@ -102,12 +105,18 @@ impl Code {
         self.b.push(0x24);
         uleb(&mut self.b, (i + nimpg()) as u64);
     }
-    /// `global.get` of the imported `__tls_base` (global index 0)
+    /// Pushes the base `ss_ctx` of the thread-local block: `global.get <__tls_base>` + `global.get <c.ss_ctx>` (the TLS offset of `ss_ctx`, an imported global)
     pub fn tls_base_get(&mut self) {
-        self.b.push(0x23);
-        uleb(&mut self.b, 0);
+        self.global_get_import(0);
+        self.global_get_import(GLOB_CTX.with(|c| c.get()));
+        self.i32_add();
     }
-    /// Pushes the base operand for an access to the register page at address `a` and returns the memarg offset of the load/store that follows it: `global.get <__tls_base>` (or the local that keeps it) and `a - TLS_RB + TLS_OFF`, or `i32.const 0` + `a` when single-threaded (`TLS_ON == 0`).
+    /// `global.get` of an imported global of the C part, by its index among the imports (not shifted by NIMPG)
+    pub fn global_get_import(&mut self, i: u32) {
+        self.b.push(0x23);
+        uleb(&mut self.b, i as u64);
+    }
+    /// Pushes the base operand for an access to the register page at address `a` and returns the memarg offset of the load/store that follows it: the base `ss_ctx` (or the local that keeps it) and `a - TLS_RB`, or `i32.const 0` + `a` when single-threaded (`TLS_ON == 0`).
     pub fn reg_base(&mut self, a: u32) -> u32 {
         if TLS_ON.with(|c| c.get()) == 0 {
             self.i32_const(0);
@@ -119,7 +128,7 @@ impl Code {
         } else {
             self.local_get(l);
         }
-        a - TLS_RB.with(|c| c.get()) + TLS_OFF.with(|c| c.get())
+        a - TLS_RB.with(|c| c.get())
     }
     /// Pushes the base operand for a per-thread field in `ss_ctx[0x500]` (when TLS_ON != 0, offset `ctx_field_off` relative to `ss_ctx`;
     /// otherwise absolute `abs_addr` with base `i32.const 0`) and returns the memarg offset for the load/store that follows.
@@ -131,11 +140,27 @@ impl Code {
             } else {
                 self.local_get(l);
             }
-            TLS_OFF.with(|c| c.get()) + ctx_field_off
+            ctx_field_off
         } else {
             self.i32_const(0);
             abs_addr
         }
+    }
+    /// Pushes the TEB (the imported `c.ss_teb`) as the base of a GS-relative access with displacement `d`, and returns the memarg offset of the load/store that follows:
+    /// `d` itself (no add in the code); a negative `d` is added to the base instead, because a memarg offset cannot wrap below the base.
+    pub fn teb_base(&mut self, d: i32) -> u32 {
+        self.global_get_import(GLOB_TEB.with(|c| c.get()));
+        if d >= 0 {
+            return d as u32;
+        }
+        self.i32_const(d);
+        self.i32_add();
+        0
+    }
+    /// Loads the 32-bit function pointer `ss_dispatch_hook` (the imported `c.ss_dispatch_hook`, the address of the hook variable).
+    pub fn hook_load(&mut self) {
+        self.global_get_import(GLOB_HOOK.with(|c| c.get()));
+        self.i32_load(0);
     }
     pub fn local_get(&mut self, i: u32) {
         self.b.push(0x20);
@@ -360,8 +385,10 @@ pub enum ImportKind {
     Table {
         min: u32,
     },
-    /// decision 0234 (mt3, B-prime stage 1): a mutable i32 global (the C part's `__tls_base`)
-    Global,
+    /// decision 0234 (mt3, B-prime stage 1): an i32 global of the C part: `__tls_base` (mutable), or a link address (`ss_ctx`, `ss_teb`, `ss_dispatch_hook`: immutable, the C part exports the address or offset)
+    Global {
+        mutable: bool,
+    },
 }
 
 pub struct Body {
@@ -409,14 +436,17 @@ impl Module {
         n
     }
 
-    /// decision 0234 (mt3, B-prime stage 1): imports a mutable i32 global; it is global index 0 (the defined globals are shifted by NIMPG)
-    pub fn import_global(&mut self, module: &str, nm: &str) {
+    /// decision 0234 (mt3, B-prime stage 1): imports an i32 global of module `module`, mutable or not (`__tls_base` is mutable, the link addresses are not);
+    /// returns its index among the imported globals (the defined globals are shifted by NIMPG)
+    pub fn import_global(&mut self, module: &str, nm: &str, mutable: bool) -> u32 {
         self.imports.push(Import {
             module: module.into(),
             name: nm.into(),
-            kind: ImportKind::Global,
+            kind: ImportKind::Global { mutable },
         });
-        NIMPG.with(|c| c.set(1));
+        let i = NIMPG.with(|c| c.get());
+        NIMPG.with(|c| c.set(i + 1));
+        i
     }
 
     pub fn import_table(&mut self, module: &str, nm: &str, min: u32) {
@@ -495,10 +525,10 @@ impl Module {
                         p.push(0x00);
                         uleb(&mut p, *t as u64);
                     }
-                    ImportKind::Global => {
+                    ImportKind::Global { mutable } => {
                         p.push(0x03);
                         p.push(0x7f);
-                        p.push(0x01);
+                        p.push(*mutable as u8);
                     }
                     ImportKind::Table { min } => {
                         p.push(0x01);

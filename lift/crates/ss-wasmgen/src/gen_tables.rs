@@ -488,6 +488,7 @@ fn run(argv: &[String]) -> Result<(), String> {
     }
     exported.extend(swap_syms);
     exported.extend(hle_syms);
+    exported.extend(crate::hybrid::LINK_ADDR_EXPORTS.map(str::to_string));
     let rsp_text: String = exported
         .iter()
         .map(|n| format!("-Wl,--export-if-defined={n}\n-Wl,--export-if-defined=__wrap_{n}\n"))

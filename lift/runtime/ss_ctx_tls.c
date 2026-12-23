@@ -1,6 +1,6 @@
 /* Decision 0234 (mt3, B-prime stage 1; decision 0243: the wasm build always has it): the thread-local block that holds the guest register file R (+0x000), the flags FL (+0x100), the XMM file X (+0x200) and the AVX upper halves YH (+0x400) (runtime/ss_lowregs.h).
  * One block per WebAssembly instance (per Worker that runs guest code); the cooperative guest threads of one instance still share it and still save and restore it by value (ss_thread.c). The direct wasm of
- * ss-wasmgen --tls-ctx addresses it as `global.get __tls_base; load offset=<offset of ss_ctx in the TLS segment + the field>`; the build reads that offset from the link map (symbol ss_ctx).
+ * ss-wasmgen --tls-ctx addresses it as `global.get __tls_base + global.get c.ss_ctx; load offset=<the field>`; the build exports ss_ctx (a TLS symbol: wasm-ld exports its offset in the segment), so no address of the link is in the code.
  * On native this file is empty. */
 #ifdef __EMSCRIPTEN__
 #include "ss_runtime.h"   /* SS_LOWREGS (the wasm target), ss_lowregs.h, ss_flags.h */

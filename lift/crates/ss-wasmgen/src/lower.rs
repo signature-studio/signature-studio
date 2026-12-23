@@ -44,8 +44,8 @@ impl Sig {
 }
 
 pub struct Opts {
-    /// Address of the thread environment block (GS-relative accesses).
-    pub teb: Option<u32>,
+    /// The TEB is the imported global `c.ss_teb` (GS-relative accesses read it).
+    pub teb: bool,
 }
 
 pub struct Ctx<'a> {
@@ -101,7 +101,7 @@ pub struct Ctx<'a> {
     pub x87_st: u32,
     /// address of the crossing counters (0 = none)
     pub progress_addr: u32,
-    /// Hybrid: function index of `c.ss_hyb_gs_ld8(off) -> i64` (the C path's answer for `mov r64, gs:[off]`; 0 = the TEB is read as memory at `opts.teb`)
+    /// Hybrid: function index of `c.ss_hyb_gs_ld8(off) -> i64` (the C path's answer for `mov r64, gs:[off]`; 0 = the TEB is read as memory at `c.ss_teb`)
     pub gs_ld: u32,
     /// Hybrid: function index of `c.ss_trap_stop(va, kind)` (the stop line of a guest trap); 0 = the module imports none and a trap is a bare `unreachable`
     pub trap_stop: u32,
@@ -111,7 +111,6 @@ pub struct Ctx<'a> {
     pub fast_ind_leaves: &'a [(u64, i32)],
     pub ti_limit: u32,
     pub ti_landing: u32,
-    pub ti_hook: u32,
     pub loop_slice: u32,
     /// `c.ss_hyb_spin_slice` (#2999): the back edge of a loop whose natural loop holds a `pause` (a spin-wait) calls it instead of `loop_slice`; 0 = the module has none
     pub spin_slice: u32,
@@ -701,13 +700,13 @@ impl<'a> L<'a> {
     /// Pushes the i32 guest address of the memory operand and returns the constant offset for the memarg.
     fn mem_addr(&mut self, i: &Instruction) -> R<u32> {
         self.stats.mem_ops += 1;
-        if i.memory_segment() == Register::GS && i.memory_base() == Register::None && i.memory_index() == Register::None
+        if self.cx.opts.teb
+            && i.memory_segment() == Register::GS
+            && i.memory_base() == Register::None
+            && i.memory_index() == Register::None
         {
-            if let Some(t) = self.cx.opts.teb {
-                let d = i.memory_displacement64();
-                self.c.i32_const((t as u64).wrapping_add(d) as u32 as i32);
-                return Ok(0);
-            }
+            let d = i.memory_displacement64();
+            return Ok(self.c.teb_base(d as u32 as i32));
         }
         if matches!(i.memory_segment(), Register::FS | Register::GS) {
             return Err("FS/GS segment".into());
@@ -2128,8 +2127,7 @@ impl<'a> L<'a> {
                         let l_off = self.c.tls_or_abs(0x358, self.cx.ti_landing);
                         self.c.i32_load(l_off);
                         self.c.i32_eqz();
-                        self.c.i32_const(0);
-                        self.c.i32_load(self.cx.ti_hook);
+                        self.c.hook_load();
                         self.c.i32_eqz();
                         self.c.i32_and();
                         self.c.if_();

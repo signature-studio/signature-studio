@@ -350,7 +350,7 @@ function i2f(v){ // v BigInt (signed) -> binary32 bits, round to nearest even
   if (v===0n) return 0; const neg=v<0n; let a=neg?-v:v; const len=a.toString(2).length;
   let mant=a, sh=0; if (len>24){ sh=len-24; mant=a>>BigInt(sh); const rem=a&((1n<<BigInt(sh))-1n), half=1n<<BigInt(sh-1); if (rem>half || (rem===half && (mant&1n)===1n)) mant+=1n; }
   f32[0]=Number(mant)*Math.pow(2,sh); let b=u32[0]; if (neg) b=(b|0x80000000)>>>0; return b; }
-const imports={c:{memory:mem,__tls_base:new WebAssembly.Global({value:'i32',mutable:true},0)}};
+const imports={c:{memory:mem,ss_ctx: new WebAssembly.Global({value:'i32'},0x2000), ss_teb: new WebAssembly.Global({value:'i32'},0x1000), ss_dispatch_hook: new WebAssembly.Global({value:'i32'},0x3318), __tls_base:new WebAssembly.Global({value:'i32',mutable:true},0)}};
 for (const i of WebAssembly.Module.imports(m)) {
   if (i.kind!=='function') continue;
   imports[i.module]=imports[i.module]||{};
@@ -425,12 +425,12 @@ fn hybrid_window_and_c_call_match_the_host_cpu() {
         ci.insert("dummy".into(), "ss_imp_dummy".into());
         let conf = Config {
             hybrid_r: Some(0x2000),
-            tls_ctx: Some(0x2000),
+            tls_ctx: true,
             hybrid_x: Some(0x2200),
             hybrid_mx: Some((0x3000, 0x3100)),
             c_imports: Some(ci),
             mem_import: Some(("c".into(), "memory".into())),
-            teb: Some(0x1000),
+            teb: true,
             ..Config::default()
         };
         let comp = match compile(&pe(&code), &[], &[], &conf) {

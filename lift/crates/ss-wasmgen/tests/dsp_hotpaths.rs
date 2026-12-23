@@ -74,7 +74,7 @@ fn have(tool: &str) -> bool {
 fn hyb_conf() -> Config {
     Config {
         hybrid_r: Some(0x2000),
-        tls_ctx: Some(0x1000),
+        tls_ctx: true,
         hybrid_x: Some(0x2200),
         c_imports: Some(HashMap::new()),
         mem_import: Some(("c".into(), "memory".into())),
@@ -115,7 +115,7 @@ fn rcr_mul_ptest_match_architecture() {
              const mem=new WebAssembly.Memory({initial:16,maximum:65536,shared:true});\n\
              const tls=new WebAssembly.Global({value:'i32',mutable:true},0x1000);\n\
              const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));\n\
-             const imp={c:{memory:mem,__tls_base:tls}};\n\
+             const imp={c:{memory:mem,ss_ctx: new WebAssembly.Global({value:'i32'},0x1000), ss_teb: new WebAssembly.Global({value:'i32'},0x1000), ss_dispatch_hook: new WebAssembly.Global({value:'i32'},0x3318), __tls_base:tls}};\n\
              for(const x of WebAssembly.Module.imports(m)){if(x.kind==='function'&&!imp.c[x.name])imp.c[x.name]=()=>{throw new Error('unexp '+x.name);};}\n\
              const i=new WebAssembly.Instance(m,imp);\n\
              const dv=new DataView(mem.buffer);\n\
@@ -161,7 +161,7 @@ fn rcr_mul_ptest_match_architecture() {
              const mem=new WebAssembly.Memory({initial:16,maximum:65536,shared:true});\n\
              const tls=new WebAssembly.Global({value:'i32',mutable:true},0x1000);\n\
              const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));\n\
-             const imp={c:{memory:mem,__tls_base:tls}};\n\
+             const imp={c:{memory:mem,ss_ctx: new WebAssembly.Global({value:'i32'},0x1000), ss_teb: new WebAssembly.Global({value:'i32'},0x1000), ss_dispatch_hook: new WebAssembly.Global({value:'i32'},0x3318), __tls_base:tls}};\n\
              for(const x of WebAssembly.Module.imports(m)){if(x.kind==='function'&&!imp.c[x.name])imp.c[x.name]=()=>{throw new Error('unexp '+x.name);};}\n\
              const i=new WebAssembly.Instance(m,imp);\n\
              const dv=new DataView(mem.buffer);\n\
@@ -203,7 +203,7 @@ fn rcr_mul_ptest_match_architecture() {
              const mem=new WebAssembly.Memory({initial:16,maximum:65536,shared:true});\n\
              const tls=new WebAssembly.Global({value:'i32',mutable:true},0x1000);\n\
              const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));\n\
-             const imp={c:{memory:mem,__tls_base:tls}};\n\
+             const imp={c:{memory:mem,ss_ctx: new WebAssembly.Global({value:'i32'},0x1000), ss_teb: new WebAssembly.Global({value:'i32'},0x1000), ss_dispatch_hook: new WebAssembly.Global({value:'i32'},0x3318), __tls_base:tls}};\n\
              for(const x of WebAssembly.Module.imports(m)){if(x.kind==='function'&&!imp.c[x.name])imp.c[x.name]=()=>{throw new Error('unexp '+x.name);};}\n\
              const i=new WebAssembly.Instance(m,imp);\n\
              const dv=new DataView(mem.buffer);\n\
@@ -269,7 +269,7 @@ fn pure_leaf_mmx_blendreg_matches_host_and_emits_emms() {
              const tls=new WebAssembly.Global({value:'i32',mutable:true},0x1000);\n\
              let emms=0;\n\
              const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));\n\
-             const imp={c:{memory:mem,__tls_base:tls,ss_hyb_emms:()=>{emms++;}}};\n\
+             const imp={c:{memory:mem,ss_ctx: new WebAssembly.Global({value:'i32'},0x1000), ss_teb: new WebAssembly.Global({value:'i32'},0x1000), ss_dispatch_hook: new WebAssembly.Global({value:'i32'},0x3318), __tls_base:tls,ss_hyb_emms:()=>{emms++;}}};\n\
              for(const x of WebAssembly.Module.imports(m)){if(x.kind==='function'&&!imp.c[x.name])imp.c[x.name]=()=>{throw new Error('unexp '+x.name);};}\n\
              const i=new WebAssembly.Instance(m,imp);\n\
              const dv=new DataView(mem.buffer);\n\
@@ -340,7 +340,7 @@ fn inline_tiny_live_flag_helper_compiles_caller() {
              const mem=new WebAssembly.Memory({initial:16,maximum:65536,shared:true});\n\
              const tls=new WebAssembly.Global({value:'i32',mutable:true},0x1000);\n\
              const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));\n\
-             const imp={c:{memory:mem,__tls_base:tls}};\n\
+             const imp={c:{memory:mem,ss_ctx: new WebAssembly.Global({value:'i32'},0x1000), ss_teb: new WebAssembly.Global({value:'i32'},0x1000), ss_dispatch_hook: new WebAssembly.Global({value:'i32'},0x3318), __tls_base:tls}};\n\
              for(const x of WebAssembly.Module.imports(m)){if(x.kind==='function'&&!imp.c[x.name])imp.c[x.name]=()=>{throw new Error('unexp '+x.name);};}\n\
              const i=new WebAssembly.Instance(m,imp);\n\
              const dv=new DataView(mem.buffer);\n\
@@ -388,7 +388,7 @@ fn tls_shared_atomic_rmw_uses_native_wasm_atomics_for_aligned_and_fallback_for_m
              let fallback=0;\n\
              const dv=new DataView(mem.buffer);\n\
              const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));\n\
-             const imp={c:{memory:mem,__tls_base:tls,ss_hyb_xadd:(a,n,v)=>{fallback++;const o=dv.getUint32(Number(a),true);dv.setUint32(Number(a),(o+Number(v))>>>0,true);return BigInt(o);}}};\n\
+             const imp={c:{memory:mem,ss_ctx: new WebAssembly.Global({value:'i32'},0x1000), ss_teb: new WebAssembly.Global({value:'i32'},0x1000), ss_dispatch_hook: new WebAssembly.Global({value:'i32'},0x3318), __tls_base:tls,ss_hyb_xadd:(a,n,v)=>{fallback++;const o=dv.getUint32(Number(a),true);dv.setUint32(Number(a),(o+Number(v))>>>0,true);return BigInt(o);}}};\n\
              for(const x of WebAssembly.Module.imports(m)){if(x.kind==='function'&&!imp.c[x.name])imp.c[x.name]=()=>{throw new Error('unexp '+x.name);};}\n\
              const i=new WebAssembly.Instance(m,imp);\n\
              dv.setUint32(0x10000,100,true);\n\

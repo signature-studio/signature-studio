@@ -1,6 +1,6 @@
-//! Decision 0234 (mt3, B-prime stage 1): `--tls-ctx`, the only form of the hybrid (decision 0243 layer e removed the fixed-address form). The register page of the C path (R[] at hybrid_r, X[] at hybrid_x = hybrid_r + 0x200) is a block at `global.get c.__tls_base` + OFFSET. The program is the one of
+//! Decision 0234 (mt3, B-prime stage 1): `--tls-ctx`, the only form of the hybrid (decision 0243 layer e removed the fixed-address form). The register page of the C path (R[] at hybrid_r, X[] at hybrid_x = hybrid_r + 0x200) is a block at `global.get c.__tls_base` + `global.get c.ss_ctx` (the TLS offset of ss_ctx, an imported global) + the field. The program is the one of
 //! xabi_passthrough.rs (A is lowered, the trampoline T + g stays on the C path and is a JS function that reads X[0] the way the C path does); it is compiled with `tls_ctx` and run under node, where the
-//! "C path" keeps R and X in a block at TLSBASE + OFFSET and exports TLSBASE as the global `__tls_base`. It must give the host CPU's answer and the wasm must import the one global c.__tls_base (`WebAssembly.Module.imports`); compiling `hybrid_r` without `tls_ctx` (and the reverse) is an error.
+//! "C path" keeps R and X in a block at TLSBASE + SSCTX and exports TLSBASE as the global `__tls_base`, SSCTX as `ss_ctx`. It must give the host CPU's answer and the wasm must import the globals c.__tls_base (mutable) and the link addresses c.ss_ctx, c.ss_teb and c.ss_dispatch_hook (immutable) (`WebAssembly.Module.imports`); compiling `hybrid_r` without `tls_ctx` (and the reverse) is an error.
 //! Skipped (and passing) when node is missing or the host is not x86-64.
 #![cfg(target_arch = "x86_64")]
 
@@ -114,7 +114,9 @@ const u8=new Uint8Array(mem.buffer); const dv=new DataView(mem.buffer);
 const m=new WebAssembly.Module(fs.readFileSync(wasmF));
 const imports={c:{memory:mem}};
 const mi = WebAssembly.Module.imports(m).filter((i)=>i.kind==='global');
-if (mi.length!==1 || mi[0].name!=='__tls_base') throw new Error('expected the global import c.__tls_base'); imports.c.__tls_base = new WebAssembly.Global({value:'i32', mutable:true}, TLSBASE);
+const gv={__tls_base:new WebAssembly.Global({value:'i32', mutable:true}, TLSBASE), ss_ctx:new WebAssembly.Global({value:'i32'}, 0x40), ss_teb:new WebAssembly.Global({value:'i32'}, 0x1000), ss_dispatch_hook:new WebAssembly.Global({value:'i32'}, 0x3318)};
+for (const i of mi) { if (!(i.name in gv)) throw new Error('unexpected global import c.'+i.name); imports.c[i.name]=gv[i.name]; }
+if (!mi.some((i)=>i.name==='__tls_base')) throw new Error('expected the global import c.__tls_base');
 for (const i of WebAssembly.Module.imports(m)) {
   if (i.kind!=='function') continue;
   imports[i.module]=imports[i.module]||{};
@@ -165,8 +167,8 @@ fn run(form: &str, dir: &std::path::Path, ins: &[[u8; 32]]) -> Result<(usize, St
         hybrid_mx: Some((0x3000, 0x3100)),
         c_imports: Some(ci),
         mem_import: Some(("c".into(), "memory".into())),
-        teb: Some(0x1000),
-        tls_ctx: Some(0x40),
+        teb: true,
+        tls_ctx: true,
         hybrid_only: Some(HashSet::from([0x401000u64])),
         ..Config::default()
     };
@@ -273,6 +275,37 @@ fn the_tls_form_gives_the_host_cpus_answer() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
+/// The link addresses of the C part (ss_ctx, ss_teb, ss_dispatch_hook) are imported globals, not constants of the code: the module imports each one
+/// as an immutable i32 global of module c (an import entry: module, name, kind 3 = global, i32, mutability), and `__tls_base` as the mutable one.
+#[test]
+fn the_link_addresses_are_imported_globals_and_not_constants_of_the_code() {
+    let pe = pe(&[(0, vec![0xc3])]);
+    let conf = Config {
+        hybrid_r: Some(0x1000),
+        hybrid_x: Some(0x1200),
+        hybrid_mx: Some((0x340, 0x300)),
+        hybrid_progress: Some(0x348),
+        hybrid_dispatch: Some((0x350, 0x358)),
+        tls_ctx: true,
+        teb: true,
+        mem_import: Some(("c".into(), "memory".into())),
+        ..Config::default()
+    };
+    let comp = compile(&pe, &[0x401000], &[], &conf).expect("the hybrid with the link globals must compile");
+    for (name, mutable) in [
+        ("__tls_base", 1u8),
+        ("ss_ctx", 0),
+        ("ss_teb", 0),
+        ("ss_dispatch_hook", 0),
+    ] {
+        let entry: Vec<u8> = [&[1u8, b'c', name.len() as u8][..], name.as_bytes(), &[3, 0x7f, mutable]].concat();
+        assert!(
+            comp.wasm.windows(entry.len()).any(|w| w == entry.as_slice()),
+            "the module must import c.{name} as a global of mutability {mutable}"
+        );
+    }
+}
+
 #[test]
 fn tls_ctx_needs_hybrid_r_and_single_thread_hybrid_r_works() {
     let pe = pe(&[(0, vec![0xc3])]);
@@ -286,13 +319,29 @@ fn tls_ctx_needs_hybrid_r_and_single_thread_hybrid_r_works() {
         &[0x401000],
         &[],
         &Config {
-            tls_ctx: Some(0x40),
+            tls_ctx: true,
             ..base()
         },
     )
     .err()
     .expect("tls_ctx without hybrid_r must fail");
     assert!(e.contains("--tls-ctx needs --hybrid-r"), "{e}");
+    let e = compile(
+        &pe,
+        &[0x401000],
+        &[],
+        &Config {
+            hybrid_r: Some(0x1000),
+            hybrid_x: Some(0x1200),
+            hybrid_progress: Some(0x348),
+            hybrid_dispatch: Some((0x350, 0x358)),
+            mem_import: Some(("c".into(), "memory".into())),
+            ..Config::default()
+        },
+    )
+    .err()
+    .expect("hybrid_dispatch without tls_ctx must fail");
+    assert!(e.contains("--hybrid-dispatch needs --tls-ctx"), "{e}");
     let comp = compile(
         &pe,
         &[0x401000],
@@ -331,8 +380,8 @@ fn cvtsi2sd_i64_slow_path_uses_tls_buf() {
         hybrid_mx: Some((0x3000, 0x3100)),
         c_imports: Some(ci),
         mem_import: Some(("c".into(), "memory".into())),
-        teb: Some(0x1000),
-        tls_ctx: Some(0x40),
+        teb: true,
+        tls_ctx: true,
         hybrid_only: Some(HashSet::from([0x401000u64])),
         ..Config::default()
     };
@@ -380,7 +429,7 @@ const RB = TLSBASE + OFF, BUF = RB + 0x300;
 const mem=new WebAssembly.Memory({initial:16,maximum:32768,shared:true});
 const u8=new Uint8Array(mem.buffer); const dv=new DataView(mem.buffer);
 const m=new WebAssembly.Module(fs.readFileSync(wasmF));
-const imports={c:{memory:mem, __tls_base: new WebAssembly.Global({value:'i32', mutable:true}, TLSBASE)}};
+const imports={c:{memory:mem, ss_ctx: new WebAssembly.Global({value:'i32'},0x40), ss_teb: new WebAssembly.Global({value:'i32'},0x1000), ss_dispatch_hook: new WebAssembly.Global({value:'i32'},0x3318), __tls_base: new WebAssembly.Global({value:'i32', mutable:true}, TLSBASE)}};
 for (const i of WebAssembly.Module.imports(m)) {
   if (i.kind!=='function') continue;
   imports[i.module]=imports[i.module]||{};

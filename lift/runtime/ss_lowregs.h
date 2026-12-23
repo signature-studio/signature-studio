@@ -3,7 +3,7 @@
  * the same shared memory) has its own guest register file. In wasm every access to a data symbol is `i32.const <index>; i64.load offset=<address>` and the address of a symbol (GLOBAL_BASE =
  * 2^28) takes 5 bytes of LEB128; the block is addressed from __tls_base. This header is checked in and maintained by hand: the former generator lift/harness/two/lowregs.py is not in this tree (L-008).
  * ss_runtime.h includes it only when SS_LOWREGS (and SS_LOWREGS_X) is defined, which it does for the wasm build (__EMSCRIPTEN__); in that build the generated C must not define the names R and FL itself, because they are macros here. The generated C is the same text (it uses the names R, FL, X); the
- * direct wasm of ss-wasmgen (--tls-ctx) addresses the block as `global.get __tls_base` + the offset of `ss_ctx`. */
+ * direct wasm of ss-wasmgen (--tls-ctx) addresses the block as `global.get __tls_base` + `global.get c.ss_ctx` (the export of the offset of `ss_ctx`). */
 #ifndef SS_LOWREGS_H
 #define SS_LOWREGS_H
 #include <stdint.h>

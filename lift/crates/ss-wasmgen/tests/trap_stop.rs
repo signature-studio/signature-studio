@@ -80,12 +80,12 @@ fn compile_hybrid(code: &[u8]) -> Vec<u8> {
     ci.insert("dummy".into(), "ss_imp_dummy".into());
     let conf = Config {
         hybrid_r: Some(0x2000),
-        tls_ctx: Some(0x2000),
+        tls_ctx: true,
         hybrid_x: Some(0x2200),
         hybrid_mx: Some((0x3000, 0x3100)),
         c_imports: Some(ci),
         mem_import: Some(("c".into(), "memory".into())),
-        teb: Some(0x1000),
+        teb: true,
         ..Config::default()
     };
     let comp = compile(&pe(code), &[], &[], &conf).expect("compile");
