@@ -248,7 +248,9 @@ export const handleScheduled = async (
 
   let actionsTaken = 0;
 
-  // 1. Recently closed issues whose Project #3 Status != Done -> reconcile full live state (Done + pm replenish).
+  // 1. Recently closed issues whose Project #3 Status != Done -> reconcile full live state.
+  // policy.ts emits dispatch-pm(replenish) BEFORE set-project-status("Done"), so if replenish
+  // fails transiently the card stays != Done and is retried cleanly on the next tick.
   for (const closed of board.closedNeedsDone) {
     if (actionsTaken >= CRON_LIMITS.maxActionsPerTick || !hasBudget(3)) break;
     try {
@@ -328,16 +330,24 @@ export const handleScheduled = async (
         e.kind === "post-comment",
     );
     // Fail-closed refresh whenever comment history was truncated (on any mutating plan) OR
-    // openPrsTruncated left openPr null (prevents flipping status or launching when an open PR exists).
+    // openPrsTruncated left openPr unknown (prevents flipping status or launching when an open PR exists).
     const needsFullRefresh =
       (isMutating &&
         (Boolean(item.snap.commentsTruncated) || Boolean(item.snap.openPr?.commentsTruncated))) ||
+      Boolean(item.snap.openPrUnknown) ||
       (board.openPrsTruncated && item.snap.openPr === null);
     try {
       if (needsFullRefresh) {
         if (!hasBudget(4)) break;
         const fresh = await fetchLiveIssueSnapshot(token, item.snap.issueNumber, { budget });
-        if (!fresh) continue;
+        if (
+          !fresh ||
+          fresh.commentsTruncated ||
+          fresh.openPr?.commentsTruncated ||
+          fresh.openPrUnknown
+        ) {
+          continue;
+        }
         plan = reconcileIssue(fresh, { trigger: "cron", killSwitch: false, nowMs });
         if (plan.effects.length === 0) continue;
       }
@@ -366,25 +376,33 @@ export const handleScheduled = async (
   }
 
   // 4. Bounded rescue sweep for open same-repo dependabot/* -> main PRs with auto_merge == null.
-  // Count ONLY real dispatches toward maxDependabotSweepPerTick so terminal/disarmed PRs never starve eligible ones.
+  // Skip drafts and auto-merge-enabled PRs upfront, count only API-fetching inspections toward
+  // MAX_DEPENDABOT_INSPECT_PER_TICK (so in-memory already-dispatched / fatal-check fast-paths cost 0),
+  // and rotate starting offset when > MAX_DEPENDABOT_INSPECT_PER_TICK candidates exist so disallowed
+  // PRs ahead in the list can never permanently starve later eligible PRs.
+  const eligibleDepPrs = board.dependabotPrs.filter((pr) => !pr.isDraft && !pr.autoMergeEnabled);
+  const depStartOffset =
+    eligibleDepPrs.length > MAX_DEPENDABOT_INSPECT_PER_TICK
+      ? Math.floor(nowMs / 120_000) % eligibleDepPrs.length
+      : 0;
   let depDispatchedCount = 0;
-  let depInspectedCount = 0;
-  for (const pr of board.dependabotPrs) {
-    if (pr.autoMergeEnabled) continue;
+  let depApiInspectCount = 0;
+  for (let i = 0; i < eligibleDepPrs.length; i++) {
+    const pr = eligibleDepPrs[(depStartOffset + i) % eligibleDepPrs.length]!;
     if (
       depDispatchedCount >= CRON_LIMITS.maxDependabotSweepPerTick ||
-      depInspectedCount >= MAX_DEPENDABOT_INSPECT_PER_TICK ||
+      depApiInspectCount >= MAX_DEPENDABOT_INSPECT_PER_TICK ||
       !hasBudget(3)
     ) {
       break;
     }
-    depInspectedCount++;
+    const subBefore = budget.used;
     const pullSummary: DependabotPullSummary = {
       number: pr.prNumber,
       state: "open",
       draft: pr.isDraft,
       changed_files: pr.changedFiles,
-      auto_merge: pr.autoMergeEnabled ? {} : null,
+      auto_merge: null,
       user: { login: BOT_LOGINS.dependabot },
       head: { ref: pr.headRef, sha: pr.headSha, repo: { full_name: BRIDGE_CONFIG.repoFull } },
       base: { ref: pr.baseRef, repo: { full_name: BRIDGE_CONFIG.repoFull } },
@@ -401,9 +419,11 @@ export const handleScheduled = async (
           budget,
           prefetchedPull: pullSummary,
           prefetchedComments: pr.comments,
+          prefetchedCommentsTruncated: pr.commentsTruncated,
           prefetchedChecks: { runs: pr.checkRuns, truncated: pr.checkRunsTruncated },
         },
       );
+      if (budget.used > subBefore) depApiInspectCount++;
       if (decision.dispatch === "ci") {
         dependabotDispatched.push(pr.prNumber);
         depDispatchedCount++;

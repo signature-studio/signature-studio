@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import { BOT_LOGINS, BRIDGE_CONFIG, resolveDispatchMode } from '../../pm-work/project-bridge/src/config.ts';
 import { parseDispatch } from '../../tools/harness/dispatch.mjs';
 import { clearTokenCache, formatDispatchComment } from '../../pm-work/project-bridge/src/github.ts';
+import { reconcileIssue } from '../../pm-work/project-bridge/src/policy.ts';
 import { createMemoryKv, installCloudflareShim } from './_helpers.mjs';
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -92,7 +93,7 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
     assert.equal(rep.event.stage, 'spec');
     assert.equal('killSwitch' in rep.event, false);
 
-    // Dependabot check_suite conclusion classification
+    // Full table-driven Dependabot check_suite classification
     const mkSuite = (conclusion) =>
       normalizeWebhook('check_suite', {
         action: 'completed',
@@ -104,9 +105,125 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
           pull_requests: [{ number: 88, head: { ref: 'dependabot/npm_and_yarn/app/hono-4.13.25' } }],
         },
       });
-    assert.equal(mkSuite('failure').mode, 'disarm');
-    assert.equal(mkSuite('cancelled').mode, 'verify-failure');
-    assert.equal(mkSuite('success').mode, 'recheck');
+    for (const fatal of ['failure', 'timed_out', 'action_required', 'startup_failure']) {
+      assert.equal(mkSuite(fatal).mode, 'disarm', `expected fatal disarm for ${fatal}`);
+    }
+    for (const verify of ['cancelled', 'stale']) {
+      assert.equal(mkSuite(verify).mode, 'verify-failure', `expected verify-failure for ${verify}`);
+    }
+    for (const ok of ['success', 'neutral']) {
+      assert.equal(mkSuite(ok).mode, 'recheck', `expected recheck for ${ok}`);
+    }
+
+    // Trust-boundary negatives: untrusted drain/codeql/restack, closed typed, non-main Dependabot, stacked agent PRs, oc-pm review gate
+    assert.equal(
+      normalizeWebhook('issue_comment', {
+        action: 'created',
+        repository: REPO,
+        sender: { login: 'outsider', type: 'User' },
+        issue: { number: 808, state: 'open' },
+        comment: { body: '<!-- harness-v3:client-error-drain -->' },
+      }).kind,
+      'ignore',
+    );
+    assert.equal(
+      normalizeWebhook('issue_comment', {
+        action: 'created',
+        repository: REPO,
+        sender: { login: 'outsider', type: 'User' },
+        issue: { number: 77, state: 'open' },
+        comment: { body: `<!-- harness-v3:codeql-blocked pr=#99 sha=${SHA40} -->` },
+      }).kind,
+      'ignore',
+    );
+    assert.equal(
+      normalizeWebhook('issue_comment', {
+        action: 'created',
+        repository: REPO,
+        sender: { login: 'outsider', type: 'User' },
+        issue: { number: 77, state: 'open' },
+        comment: { body: '<!-- harness-v3:restack-conflict pr=#99 -->' },
+      }).kind,
+      'ignore',
+    );
+    assert.equal(
+      normalizeWebhook('issues', {
+        action: 'typed',
+        repository: REPO,
+        issue: { number: 77, state: 'closed' },
+      }).reason,
+      'issue-not-open',
+    );
+    assert.equal(
+      normalizeWebhook('issues', {
+        action: 'reopened',
+        repository: REPO,
+        issue: { number: 77, state: 'open' },
+      }).trigger,
+      'issue.reopened',
+    );
+    assert.equal(
+      normalizeWebhook('pull_request', {
+        action: 'opened',
+        repository: REPO,
+        pull_request: {
+          number: 90,
+          draft: false,
+          user: { login: BOT_LOGINS.dependabot },
+          head: { ref: 'dependabot/npm_and_yarn/app/hono-4.13.25', sha: SHA40, repo: REPO },
+          base: { ref: 'develop', repo: REPO },
+        },
+      }).reason,
+      'dependabot-non-main-base',
+    );
+    // Stacked agent PR targeting agent/issue-50 is accepted; non-agent base is rejected
+    assert.equal(
+      normalizeWebhook('pull_request', {
+        action: 'opened',
+        repository: REPO,
+        pull_request: {
+          number: 91,
+          draft: false,
+          user: { login: BOT_LOGINS.worker },
+          head: { ref: 'agent/issue-77', sha: SHA40, repo: REPO },
+          base: { ref: 'agent/issue-50', repo: REPO },
+        },
+      }).trigger,
+      'pr.opened',
+    );
+    assert.equal(
+      normalizeWebhook('pull_request', {
+        action: 'opened',
+        repository: REPO,
+        pull_request: {
+          number: 92,
+          draft: false,
+          user: { login: BOT_LOGINS.worker },
+          head: { ref: 'agent/issue-77', sha: SHA40, repo: REPO },
+          base: { ref: 'feature/random', repo: REPO },
+        },
+      }).reason,
+      'non-agent-pr',
+    );
+    // pull_request_review CHANGES_REQUESTED oc-pm gate
+    assert.equal(
+      normalizeWebhook('pull_request_review', {
+        action: 'submitted',
+        repository: REPO,
+        review: { id: 5, user: { login: BOT_LOGINS.review }, state: 'changes_requested', commit_id: SHA40 },
+        pull_request: { number: 91, head: { ref: 'agent/issue-77', sha: SHA40 } },
+      }).trigger,
+      'review.changes_requested',
+    );
+    assert.equal(
+      normalizeWebhook('pull_request_review', {
+        action: 'submitted',
+        repository: REPO,
+        review: { id: 6, user: { login: 'random-user' }, state: 'changes_requested', commit_id: SHA40 },
+        pull_request: { number: 91, head: { ref: 'agent/issue-77', sha: SHA40 } },
+      }).kind,
+      'ignore',
+    );
 
     // Trusted operator reset vs untrusted user
     assert.equal(
@@ -130,21 +247,262 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       'ignore',
     );
 
-    const commentBody = formatDispatchComment({
-      target: 'worker',
-      issue: 77,
-      attempt: 1,
-      model_tier: 'primary',
-      reason: 'opened',
-      idempotency_key: 'worker:77:1',
+    // run_id-scoped pm.done dedup key & stale-attempt / infra-loop / per-SHA codeql-blocked regressions
+    const pmDone1 = parseStructuredReport(
+      { event: 'pm.done', issue: 77, prereqs: [], idempotency_key: 'pm:decompose:77:3:1', run_id: 501 },
+      77,
+    );
+    const pmDone2 = parseStructuredReport(
+      { event: 'pm.done', issue: 77, prereqs: [], idempotency_key: 'pm:decompose:77:3:1', run_id: 502 },
+      77,
+    );
+    assert.notEqual(pmDone1.idempotencyKey, pmDone2.idempotencyKey);
+
+    const T0 = 1_765_000_000_000;
+    const mkWorkerDisp = (attempt, ts) => ({
+      authorLogin: BOT_LOGINS.bridge,
+      body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 77, attempt, model_tier: 'primary', idempotency_key: `worker:77:${attempt}` })} -->`,
+      createdAtMs: ts,
     });
-    const parsed = parseDispatch({
-      action: 'created',
-      issue: { number: 77 },
-      comment: { user: { login: BOT_LOGINS.bridge, type: 'Bot' }, body: commentBody },
+    const mkWorkerRep = (payload, ts) => ({
+      authorLogin: BOT_LOGINS.worker,
+      body: `<!-- harness-v3:report ${JSON.stringify(payload)} -->`,
+      createdAtMs: ts,
     });
-    assert.equal(parsed.ok, true);
-    assert.equal(parsed.outputs.target, 'worker');
+    // Late attempt-1 worker.pr_opened ignored during attempt 2; attempt-2 worker.failed launches attempt 3
+    const attempt2Active = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In progress',
+        comments: [
+          mkWorkerDisp(1, T0 - 200 * 60_000),
+          mkWorkerDisp(2, T0 - 5 * 60_000),
+          mkWorkerRep(
+            { event: 'worker.pr_opened', issue: 77, attempt: 1, pr: 91, idempotency_key: 'worker:77:1' },
+            T0 - 10_000,
+          ),
+        ],
+        openPr: null,
+      },
+      { trigger: 'worker.pr_opened', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(attempt2Active.reason, 'active-run-in-flight');
+    const attempt2Failed = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In progress',
+        comments: [
+          mkWorkerDisp(1, T0 - 200 * 60_000),
+          mkWorkerDisp(2, T0 - 5 * 60_000),
+          mkWorkerRep(
+            { event: 'worker.pr_opened', issue: 77, attempt: 1, pr: 91, idempotency_key: 'worker:77:1' },
+            T0 - 20_000,
+          ),
+          mkWorkerRep(
+            {
+              event: 'worker.failed',
+              issue: 77,
+              attempt: 2,
+              stage: 'judge',
+              signature: 'aaaa1111bbbb2222',
+              idempotency_key: 'worker:77:2',
+            },
+            T0 - 10_000,
+          ),
+        ],
+        openPr: null,
+      },
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      attempt2Failed.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 3),
+      true,
+    );
+
+    // 8 identical infra failures halt with infra_loop; per-SHA codeql-blocked dispatches once per SHA
+    const infra8 = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In progress',
+        comments: Array.from({ length: 8 }, (_, i) => [
+          mkWorkerDisp(i + 1, T0 - (20 - i) * 60_000),
+          mkWorkerRep(
+            {
+              event: 'worker.failed',
+              issue: 77,
+              attempt: i + 1,
+              stage: 'infra',
+              signature: 'ffff0000eeee1111',
+              idempotency_key: `worker:77:${i + 1}`,
+            },
+            T0 - (20 - i) * 60_000 + 5_000,
+          ),
+        ]).flat(),
+        openPr: null,
+      },
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(infra8.haltedReason, 'infra_loop');
+
+    const codeqlPr = {
+      prNumber: 91,
+      headRef: 'agent/issue-77',
+      headSha: SHA40,
+      baseRef: 'main',
+      isDraft: false,
+      mergeable: 'MERGEABLE',
+      autoMergeEnabled: false,
+      inMergeQueue: false,
+      updatedAtMs: T0 - 60_000,
+      reviews: [],
+      checkRuns: [],
+      comments: [],
+    };
+    const cqFirst = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In review',
+        comments: [
+          {
+            authorLogin: BOT_LOGINS.worker,
+            body: `<!-- harness-v3:codeql-blocked pr=#91 sha=${SHA40} -->`,
+            createdAtMs: T0 - 5_000,
+          },
+        ],
+        openPr: codeqlPr,
+      },
+      { trigger: 'codeql.blocked', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      cqFirst.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === `codeql-blocked:${SHA40.slice(0, 12)}`),
+      true,
+    );
+    const cqDup = reconcileIssue(
+      {
+        issueNumber: 77,
+        nodeId: 'I_77',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_77',
+        projectStatus: 'In review',
+        comments: [
+          {
+            authorLogin: BOT_LOGINS.worker,
+            body: `<!-- harness-v3:codeql-blocked pr=#91 sha=${SHA40} -->`,
+            createdAtMs: T0 - 20_000,
+          },
+          {
+            authorLogin: BOT_LOGINS.bridge,
+            body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 77, attempt: 1, model_tier: 'primary', reason: `codeql-blocked:${SHA40.slice(0, 12)}`, idempotency_key: 'worker:77:1' })} -->`,
+            createdAtMs: T0 - 15_000,
+          },
+          mkWorkerRep(
+            {
+              event: 'worker.pr_opened',
+              issue: 77,
+              attempt: 1,
+              pr: 91,
+              head_sha: SHA40,
+              idempotency_key: 'worker:77:1',
+            },
+            T0 - 10_000,
+          ),
+        ],
+        openPr: codeqlPr,
+      },
+      { trigger: 'codeql.blocked', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      cqDup.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+      'per-SHA codeql-blocked must not re-dispatch on the same SHA',
+    );
+
+    // Full dispatch.mjs contract round-trip across ALL 4 bridge dispatch targets
+    const roundTrips = [
+      {
+        payload: {
+          target: 'worker',
+          issue: 77,
+          attempt: 1,
+          model_tier: 'primary',
+          reason: 'opened',
+          idempotency_key: 'worker:77:1',
+        },
+        issueObj: { number: 77 },
+      },
+      {
+        payload: { target: 'pm', issue: 808, mode: 'client-error', idempotency_key: 'pm:client-error:808' },
+        issueObj: { number: 808 },
+      },
+      {
+        payload: {
+          target: 'dependabot-ci',
+          pr: 88,
+          head_sha: SHA40,
+          reason: 'dependabot-run',
+          idempotency_key: `dependabot:ci:88:${SHA40}`,
+        },
+        issueObj: { number: 88, pull_request: {} },
+      },
+      {
+        payload: {
+          target: 'review-recheck',
+          pr: 91,
+          head_sha: SHA40,
+          mode: 'auto-merge',
+          reason: 'approved',
+          idempotency_key: `review:recheck:91:${SHA40}`,
+        },
+        issueObj: { number: 91, pull_request: {} },
+      },
+    ];
+    for (const rt of roundTrips) {
+      const commentBody = formatDispatchComment(rt.payload);
+      const parsed = parseDispatch({
+        action: 'created',
+        issue: rt.issueObj,
+        comment: { user: { login: BOT_LOGINS.bridge, type: 'Bot' }, body: commentBody },
+      });
+      assert.equal(parsed.ok, true, `dispatch round-trip failed for ${rt.payload.target}`);
+      assert.equal(parsed.outputs.target, rt.payload.target);
+    }
   });
 
   it('executes end-to-end issue.closed (+ dependent unblock), orphan PR close, client-error-drain redrive, L-111 zero /collaborators/, and server-side kill-switch override', async () => {
@@ -263,6 +621,9 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
           });
         }
         return Response.json({ data: {} });
+      }
+      if (method === 'GET' && u.endsWith('/issues/204')) {
+        return Response.json({ number: 204, state: 'closed' });
       }
       if (method === 'GET' && u.endsWith('/issues/808')) {
         return Response.json({

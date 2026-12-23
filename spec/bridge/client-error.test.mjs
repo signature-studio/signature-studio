@@ -412,4 +412,185 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
       },
     );
   });
+
+  it('reconciles ADR-001 post-create duplicate races, writes/throttles merged-target notes, and paginates >100 comments for verdicts', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh',
+      KILL_SWITCH_KV: ksKv,
+    };
+    const T0 = Date.now();
+    const p = sanitizeClientErrorPayload(basePayload({ message: 'race-crash-unique' })).payload;
+    const fp = await computeClientErrorFingerprint(p);
+    const marker = `${BRIDGE_CONFIG.clientErrorMarkerPrefix}fingerprint=${fp} -->`;
+
+    // (a) Post-create duplicate race: initial search empty, post-create search reveals older open #701 -> closes new #705 as duplicate
+    let searchCalls = 0;
+    const patchedIssues = [];
+    const postedComments = [];
+    await withMockFetch(
+      async (url, init) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (u.includes('/access_tokens')) {
+          return Response.json({ token: 'ghs_race', expires_at: new Date(T0 + 3600_000).toISOString() });
+        }
+        if (u.includes('/search/issues')) {
+          if (u.includes('created%3A%3E%3D')) return Response.json({ total_count: 0, items: [] });
+          searchCalls++;
+          if (searchCalls === 1) return Response.json({ total_count: 0, items: [] });
+          return Response.json({
+            total_count: 2,
+            items: [
+              {
+                number: 701,
+                state: 'open',
+                body: `${marker}\nolder`,
+                created_at: new Date(T0 - 5000).toISOString(),
+                user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+              },
+              {
+                number: 705,
+                state: 'open',
+                body: `${marker}\nnewer`,
+                created_at: new Date(T0).toISOString(),
+                user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+              },
+            ],
+          });
+        }
+        if (method === 'POST' && u.endsWith('/issues')) {
+          return Response.json({ number: 705 });
+        }
+        if (method === 'GET' && u.endsWith('/issues/701')) {
+          return Response.json({
+            number: 701,
+            state: 'open',
+            body: `${marker}\nolder`,
+            created_at: new Date(T0 - 5000).toISOString(),
+            user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+          });
+        }
+        if (method === 'PATCH' && u.endsWith('/issues/705')) {
+          patchedIssues.push({ u, body: JSON.parse(String(init.body)) });
+          return Response.json({ number: 705, state: 'closed' });
+        }
+        if (method === 'POST' && u.includes('/comments')) {
+          postedComments.push({ u, body: JSON.parse(String(init.body)).body });
+          return Response.json({ id: 1 });
+        }
+        return Response.json({});
+      },
+      async () => {
+        const res = await handleClientErrorReport(basePayload({ message: 'race-crash-unique' }), env, { nowMs: T0 });
+        assert.equal(res.ok, true);
+        assert.equal(res.action, 'deduped-race');
+        assert.equal(res.issueNumber, 701);
+        assert.equal(res.closedDuplicate, 705);
+        assert.equal(
+          postedComments.some(
+            (c) =>
+              c.u.endsWith('/issues/705/comments') &&
+              c.body.includes(`${BRIDGE_CONFIG.clientErrorDuplicatePrefix}target=#701 -->`),
+          ),
+          true,
+        );
+        assert.equal(
+          patchedIssues.some((x) => x.body.state === 'closed' && x.body.state_reason === 'not_planned'),
+          true,
+        );
+      },
+    );
+
+    // (b) & (c) Closed issue with >100 comments (verdict will_fix_at_other_issues on page 2 targeting open #850)
+    // -> posts merged-target occurrence note on #850 and throttles repeats within 60m.
+    const target850Comments = [];
+    await withMockFetch(
+      async (url, init) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (u.includes('/access_tokens')) {
+          return Response.json({ token: 'ghs_merge', expires_at: new Date(T0 + 3600_000).toISOString() });
+        }
+        if (u.includes('/search/issues')) {
+          return Response.json({
+            total_count: 1,
+            items: [
+              {
+                number: 710,
+                state: 'closed',
+                state_reason: 'completed',
+                body: `${marker}\n${updateClientErrorStatsBlock('', {
+                  fingerprint: fp,
+                  count: 2,
+                  firstSeen: new Date(T0 - 7200_000).toISOString(),
+                  lastSeen: new Date(T0 - 7200_000).toISOString(),
+                  latestBuild: '2026.12.17-1',
+                  seenBuilds: ['2026.12.17-1'],
+                })}`,
+                created_at: new Date(T0 - 7200_000).toISOString(),
+                closed_at: new Date(T0 - 3600_000).toISOString(),
+                user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+              },
+            ],
+          });
+        }
+        if (method === 'GET' && u.includes('/issues/710/comments?per_page=100&page=1')) {
+          return Response.json(
+            Array.from({ length: 100 }, (_, i) => ({
+              id: i + 1,
+              user: { login: 'someone', type: 'User' },
+              body: `noise-${i}`,
+            })),
+          );
+        }
+        if (method === 'GET' && u.includes('/issues/710/comments?per_page=100&page=2')) {
+          return Response.json([
+            {
+              id: 101,
+              user: { login: BOT_LOGINS.worker, type: 'Bot' },
+              body: '<!-- harness-v3:client-error:verdict=will_fix_at_other_issues -->\n<!-- harness-v3:client-error:linked issues=#850 -->',
+            },
+          ]);
+        }
+        if (method === 'GET' && u.endsWith('/issues/850')) {
+          return Response.json({ number: 850, state: 'open', body: 'Target fix task' });
+        }
+        if (method === 'GET' && u.includes('/issues/850/comments')) {
+          return Response.json(target850Comments);
+        }
+        if (method === 'POST' && u.endsWith('/issues/850/comments')) {
+          const b = JSON.parse(String(init.body)).body;
+          target850Comments.push({
+            id: 500,
+            user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+            body: b,
+            created_at: new Date(T0).toISOString(),
+          });
+          return Response.json({ id: 500 });
+        }
+        return Response.json({});
+      },
+      async () => {
+        const m1 = await handleClientErrorReport(basePayload({ message: 'race-crash-unique' }), env, { nowMs: T0 });
+        assert.equal(m1.ok, true);
+        assert.equal(m1.action, 'merged-target-updated');
+        assert.equal(m1.targetIssue, 850);
+        assert.equal(
+          target850Comments[0].body.includes(`${BRIDGE_CONFIG.clientErrorMergedPrefix}fingerprint=${fp} from=#710 -->`),
+          true,
+        );
+
+        const m2 = await handleClientErrorReport(basePayload({ message: 'race-crash-unique' }), env, {
+          nowMs: T0 + 10 * 60_000,
+        });
+        assert.equal(m2.ok, true);
+        assert.equal(m2.action, 'merged-target-throttled');
+        assert.equal(m2.targetIssue, 850);
+      },
+    );
+  });
 });

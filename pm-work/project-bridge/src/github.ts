@@ -376,7 +376,11 @@ export const fetchOpenBlockedBy = async (
   return [...blockers].sort((a, b) => a - b);
 };
 
-/** Checks live OPEN/CLOSED state of body-only blocker issue numbers in a single GraphQL batch. */
+/**
+ * Checks live OPEN/CLOSED state of body-only blocker issue numbers in a single GraphQL batch.
+ * Tolerates per-alias NOT_FOUND errors (e.g. deleted/transferred issues or non-issue PR numbers)
+ * while still throwing on non-NOT_FOUND GraphQL failures.
+ */
 const fetchOpenIssueNumbersBatch = async (
   token: string,
   issueNumbers: readonly number[],
@@ -385,17 +389,31 @@ const fetchOpenIssueNumbersBatch = async (
   const unique = [...new Set(issueNumbers.filter((n) => Number.isInteger(n) && n > 0))];
   if (unique.length === 0) return [];
   const fields = unique.map((n, idx) => `i${idx}: issue(number: ${n}) { number state }`).join(" ");
-  const data = await ghGraphql<{
-    repository?: Record<string, { number?: number; state?: string | null } | null>;
+  const resp = await ghRest<{
+    data?: { repository?: Record<string, { number?: number; state?: string | null } | null> };
+    errors?: Array<{ type?: string; message?: string }>;
   }>(
     token,
-    `query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { ${fields} } }`,
-    { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo },
+    "POST",
+    "/graphql",
+    {
+      query: `query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { ${fields} } }`,
+      variables: { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo },
+    },
+    true,
     budget,
   );
+  const fatalErrors = (resp.errors ?? []).filter(
+    (e) =>
+      e.type?.toUpperCase() !== "NOT_FOUND" &&
+      !/could not resolve to an issue/i.test(e.message ?? ""),
+  );
+  if (fatalErrors.length > 0) {
+    throw new Error(`GitHub GraphQL error: ${fatalErrors.map((e) => e.message ?? "").join("; ")}`);
+  }
   const open: number[] = [];
   for (let i = 0; i < unique.length; i++) {
-    const node = data.repository?.[`i${i}`];
+    const node = resp.data?.repository?.[`i${i}`];
     if (node && typeof node.number === "number" && node.state?.toUpperCase() !== "CLOSED") {
       open.push(node.number);
     }
@@ -1029,6 +1047,7 @@ export interface BoardDependabotPr {
   changedFiles: number | undefined;
   autoMergeEnabled: boolean;
   comments: LiveComment[];
+  commentsTruncated: boolean;
   checkRuns: CheckRunSummary[];
   checkRunsTruncated: boolean;
 }
@@ -1265,6 +1284,7 @@ export const fetchBoardSnapshot = async (
           changedFiles: typeof prNode.changedFiles === "number" ? prNode.changedFiles : undefined,
           autoMergeEnabled: mapped.autoMergeEnabled,
           comments: [...mapped.comments],
+          commentsTruncated: mapped.commentsTruncated === true,
           checkRuns: [...mapped.checkRuns],
           checkRunsTruncated: mapped.checkRunsTruncated === true,
         });
@@ -1334,6 +1354,7 @@ export const fetchBoardSnapshot = async (
         authorLogin === BOT_LOGINS.bridge &&
         typeof node.body === "string" &&
         node.body.includes(BRIDGE_CONFIG.clientErrorTriageMarker),
+      openPrUnknown: openPrsTruncated && !agentPrByIssue.has(node.number),
       openPr: agentPrByIssue.get(node.number) ?? null,
     });
   }
@@ -1653,7 +1674,7 @@ const estimateEffectSubrequests = (effect: BridgeEffect): number => {
     case "dispatch-worker":
       return 2;
     case "close-orphan-pr":
-      return 3;
+      return 4;
     case "dispatch-pm":
     case "dispatch-review":
     case "add-label":
@@ -1806,6 +1827,29 @@ export const executeEffects = async (
         );
         break;
       case "close-orphan-pr": {
+        // Always re-verify the linked issue live before closing an agent PR so cursor shifts on
+        // paginated board queries can never close a live PR whose issue is still open (L-126).
+        let liveLinked: { state?: string; pull_request?: unknown } | null = null;
+        try {
+          liveLinked = await ghRest<{ state?: string; pull_request?: unknown }>(
+            token,
+            "GET",
+            `/repos/${BRIDGE_CONFIG.repoFull}/issues/${effect.issueNumber}`,
+            undefined,
+            true,
+            budget,
+          );
+        } catch (err) {
+          if (isMissingIssueError(err)) break;
+          throw err;
+        }
+        if (
+          !liveLinked ||
+          liveLinked.pull_request ||
+          liveLinked.state?.toLowerCase() !== "closed"
+        ) {
+          break;
+        }
         const marker = `${BRIDGE_CONFIG.orphanPrClosedPrefix}issue=#${effect.issueNumber} -->`;
         const comments = await fetchAllIssueComments(token, effect.prNumber, 2, budget);
         const alreadyPosted = comments.items.some(

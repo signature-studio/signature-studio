@@ -89,6 +89,8 @@ export interface LiveIssueSnapshot {
   comments: readonly LiveComment[];
   commentsTruncated?: boolean;
   isClientErrorTriage?: boolean;
+  /** True when open PR pagination truncated before proving this issue has no open agent PR. */
+  openPrUnknown?: boolean;
   openPr: LivePrSnapshot | null;
 }
 

@@ -174,6 +174,29 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
     assert.equal(
       hasCodeQlCheckAnnotations([
         {
+          id: 1,
+          name: 'CodeQL',
+          status: 'completed',
+          conclusion: 'success',
+          app: { slug: 'github-advanced-security' },
+          output: { annotations_count: 0 },
+        },
+      ]),
+      false,
+    );
+    // Latest run per check name wins: older CodeQL run with annotations_count 1 superseded by newer run with 0 -> false
+    assert.equal(
+      hasCodeQlCheckAnnotations([
+        {
+          id: 1,
+          name: 'CodeQL',
+          status: 'completed',
+          conclusion: 'success',
+          app: { slug: 'github-advanced-security' },
+          output: { annotations_count: 1 },
+        },
+        {
+          id: 2,
           name: 'CodeQL',
           status: 'completed',
           conclusion: 'success',
@@ -340,7 +363,47 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
       },
     );
 
-    // fetchLiveIssueSnapshot fails closed on truncated labels (hasNeedsOwnerLabel=true) AND enforces budget on REST fallbacks
+    // 1. fetchLiveIssueSnapshot fails closed on truncated labels (hasNeedsOwnerLabel=true) AND tolerates
+    // NOT_FOUND body-only blocker aliases without throwing while keeping real open body blockers.
+    await withMockFetch(
+      async (_url, init) => {
+        const q = JSON.parse(String(init.body)).query;
+        if (q.includes('i0: issue(number:')) {
+          return Response.json({
+            data: { repository: { i0: { number: 77, state: 'OPEN' }, i1: null } },
+            errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to an Issue with the number of 999999.' }],
+          });
+        }
+        return Response.json({
+          data: {
+            repository: {
+              issue: {
+                id: 'I_50',
+                number: 50,
+                state: 'OPEN',
+                stateReason: null,
+                body: 'Blocked by #77, #999999',
+                author: { __typename: 'User', login: 'pycabbage' },
+                issueType: { name: 'Task' },
+                labels: { pageInfo: { hasNextPage: true }, nodes: [] },
+                blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                projectItems: { nodes: [] },
+                comments: { totalCount: 0, nodes: [] },
+              },
+              pullRequests: { nodes: [] },
+            },
+          },
+        });
+      },
+      async () => {
+        const snap = await fetchLiveIssueSnapshot('tok', 50, { budget: { used: 0, limit: 20 } });
+        assert.equal(snap.hasNeedsOwnerLabel, true, 'truncated labels must fail closed as hasNeedsOwnerLabel=true');
+        assert.deepEqual(snap.openBlockedBy, [77], 'NOT_FOUND body blocker must not throw; open blocker #77 kept');
+      },
+    );
+
+    // 2. fetchLiveIssueSnapshot propagates SubrequestBudget into REST comment pagination:
+    // GraphQL takes slot 1, REST page 1 takes slot 2, REST page 2 throws SubrequestBudgetError at limit=2.
     const budget = { used: 0, limit: 2 };
     await withMockFetch(
       async (url) => {
@@ -357,10 +420,10 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
                   body: 'Task',
                   author: { __typename: 'User', login: 'pycabbage' },
                   issueType: { name: 'Task' },
-                  labels: { pageInfo: { hasNextPage: true }, nodes: [] },
+                  labels: { pageInfo: { hasNextPage: false }, nodes: [] },
                   blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
                   projectItems: { nodes: [] },
-                  comments: { totalCount: 80, nodes: [] },
+                  comments: { totalCount: 150, nodes: [] },
                 },
                 pullRequests: { nodes: [] },
               },
@@ -370,7 +433,6 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         return Response.json(Array.from({ length: 100 }, (_, i) => ({ id: i + 1, body: `m${i}` })));
       },
       async () => {
-        // Page 1 of comments uses budget slot 2; page 2 hits budget limit (2/2) -> SubrequestBudgetError!
         await assert.rejects(() => fetchLiveIssueSnapshot('tok', 50, { budget }), SubrequestBudgetError);
         assert.equal(budget.used, 2);
       },
@@ -446,6 +508,11 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         assert.equal(snap.openPrsTruncated, true);
         assert.deepEqual(snap.orphanAgentPrs, [], 'must never flag orphan PRs when openIssues is truncated');
         assert.deepEqual(snap.openIssues[0].openBlockedBy, [999], 'must keep unverified body blocker fail-closed');
+        assert.equal(
+          snap.openIssues[0].openPrUnknown,
+          true,
+          'must mark openPrUnknown=true when openPrsTruncated left openPr null',
+        );
       },
     );
   });
@@ -515,6 +582,39 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
       async () => Response.json({ data: { repository: { pullRequests: { nodes: [] } } } }),
       async () => {
         assert.equal(await fetchQueuedAgentPr('tok', 101), null);
+      },
+    );
+
+    // close-orphan-pr verifies live linked issue state before closing: refuses to close if live issue is OPEN!
+    let liveState = 'open';
+    const closedOrphans = [];
+    await withMockFetch(
+      async (url, init) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && u.endsWith('/issues/204')) {
+          return Response.json({ number: 204, state: liveState });
+        }
+        if (method === 'GET' && u.includes('/issues/904/comments')) {
+          return Response.json([]);
+        }
+        if (method === 'PATCH' && u.endsWith('/pulls/904')) {
+          closedOrphans.push(904);
+          return Response.json({ state: 'closed' });
+        }
+        return Response.json({ id: 1 });
+      },
+      async () => {
+        await executeEffects('tok', {}, [
+          { kind: 'close-orphan-pr', issueNumber: 204, prNumber: 904, headRef: 'agent/issue-204' },
+        ]);
+        assert.deepEqual(closedOrphans, [], 'must never close PR when live linked issue is still open');
+
+        liveState = 'closed';
+        await executeEffects('tok', {}, [
+          { kind: 'close-orphan-pr', issueNumber: 204, prNumber: 904, headRef: 'agent/issue-204' },
+        ]);
+        assert.deepEqual(closedOrphans, [904], 'closes orphan PR once live linked issue is confirmed closed');
       },
     );
   });

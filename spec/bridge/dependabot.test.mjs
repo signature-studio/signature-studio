@@ -245,6 +245,72 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
       };
       const trunc = await processDependabotWebhook('tok', {}, 'verify-failure', 42, SHA1, T0, { fromCheckSuite: true });
       assert.equal(trunc.reason, 'unverified-check-runs');
+
+      // 5. Positive verify-failure 2b: unexpanded ${{ matrix.* }} cancelled check is NOT fatal,
+      // whereas an unstarted non-matrix cancelled check IS fatal and disarms!
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.endsWith('/pulls/42')) return Response.json(validPr());
+        return Response.json({
+          total_count: 2,
+          check_runs: [
+            { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+            { id: 2, name: 'Tier-1 E2E (${{ matrix.shard }})', status: 'completed', conclusion: 'cancelled' },
+          ],
+        });
+      };
+      const matrixIgn = await processDependabotWebhook('tok', {}, 'verify-failure', 42, SHA1, T0, {
+        fromCheckSuite: true,
+      });
+      assert.equal(matrixIgn.reason, 'superseded-by-newer-run');
+
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.endsWith('/pulls/42')) return Response.json(validPr());
+        return Response.json({
+          total_count: 2,
+          check_runs: [
+            { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+            { id: 2, name: 'Tier-1 Perf Gate', status: 'completed', conclusion: 'cancelled', started_at: null },
+          ],
+        });
+      };
+      const nonMatrixDisarm = await processDependabotWebhook('tok', {}, 'verify-failure', 42, SHA1, T0, {
+        fromCheckSuite: true,
+      });
+      assert.equal(nonMatrixDisarm.reason, 'disarmed');
+
+      // 6. Positive verify-failure 3: verified fatal failure check on live SHA -> disarmed
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.endsWith('/pulls/42')) return Response.json(validPr());
+        return Response.json({
+          total_count: 1,
+          check_runs: [
+            { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'failure' },
+          ],
+        });
+      };
+      const fatalDisarm = await processDependabotWebhook('tok', {}, 'verify-failure', 42, SHA1, T0, {
+        fromCheckSuite: true,
+      });
+      assert.equal(fatalDisarm.reason, 'disarmed');
+
+      // 7. Fail-closed on truncated PR comments (prevents infinite dependabot-ci re-dispatch)
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.endsWith('/pulls/42')) return Response.json(validPr({ changed_files: 1 }));
+        if (u.includes('/comments')) {
+          return Response.json(Array.from({ length: 100 }, (_, i) => ({ id: i + 1, body: `c${i}` })));
+        }
+        return Response.json([]);
+      };
+      const truncComments = await processDependabotWebhook('tok', {}, 'run', 42, SHA1, T0, {
+        prefetchedComments: [],
+        prefetchedCommentsTruncated: true,
+      });
+      assert.equal(truncComments.dispatch, null);
+      assert.equal(truncComments.reason, 'comments-truncated');
     } finally {
       globalThis.fetch = prevFetch;
     }

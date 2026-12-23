@@ -1,3 +1,4 @@
+// Stateless test helpers for project-bridge (L-140: WorkerEntrypoint shim + read-only KILL_SWITCH_KV mock; zero DO).
 import { registerHooks } from 'node:module';
 
 let installed = false;

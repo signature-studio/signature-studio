@@ -136,7 +136,7 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
   });
 
   it('enforces trust-boundary negatives (L-111 / HRN-03): rejects untrusted reset, non-Task, untrusted author, blocked reset, and not_planned/untrusted replenish', () => {
-    // Untrusted sender cannot reset needs-owner task
+    // Untrusted sender cannot reset needs-owner task; trusted operator reset removes needs-owner and launches worker
     const untrustedReset = reconcileIssue(makeSnap({ hasNeedsOwnerLabel: true, projectStatus: 'Backlog' }), {
       trigger: 'operator.reset',
       senderTrusted: false,
@@ -146,6 +146,22 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     assert.equal(
       untrustedReset.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'remove-label'),
       false,
+    );
+
+    const trustedReset = reconcileIssue(makeSnap({ hasNeedsOwnerLabel: true, projectStatus: 'Backlog' }), {
+      trigger: 'operator.reset',
+      senderTrusted: true,
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(trustedReset.desiredStatus, 'In progress');
+    assert.equal(
+      trustedReset.effects.some((e) => e.kind === 'remove-label' && e.label === 'needs-owner'),
+      true,
+    );
+    assert.equal(
+      trustedReset.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'operator-reset'),
+      true,
     );
 
     // Untrusted author or non-Task never launches even with trusted operator reset
@@ -259,7 +275,7 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     assert.equal(staleReportRes.reason, 'active-run-in-flight');
     assert.equal(staleReportRes.effects.length, 0);
 
-    // Truncated comments MUST fail closed (zero mutating effects)
+    // Truncated comments or unknown open PR state MUST fail closed (zero mutating effects)
     const truncRes = reconcileIssue(makeSnap({ projectStatus: 'Ready', commentsTruncated: true }), {
       trigger: 'cron',
       killSwitch: false,
@@ -267,6 +283,14 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     });
     assert.equal(truncRes.reason, 'comments-truncated-fail-closed');
     assert.equal(truncRes.effects.length, 0);
+
+    const unknownPrRes = reconcileIssue(makeSnap({ projectStatus: 'Ready', openPrUnknown: true }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(unknownPrRes.reason, 'open-pr-unknown-fail-closed');
+    assert.equal(unknownPrRes.effects.length, 0);
   });
 
   it('enforces L-113 single slow escalation, L-134 substantive_cap (12) / identical_failure (4) / cr_pingpong (10), L-126 decompose cap (3), stage=spec, and infra_loop (8)', () => {
@@ -339,10 +363,39 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       killSwitch: false,
       nowMs: T0,
     });
-    assert.equal(
-      decAt3.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose'),
-      true,
-    );
+    const decFx1 = decAt3.effects.find((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose');
+    assert.ok(decFx1);
+
+    // Bug A regression: repeated pm decompose across an operator reset cycle MUST emit a distinct idempotencyKey
+    const afterResetComments = [
+      ...mkSubstantiveComments(3, 1),
+      { authorLogin: 'pycabbage', body: '@oc-bridge reset', createdAtMs: T0 - 50 * 60_000 },
+      ...[4, 5, 6].flatMap((i) => [
+        dispatchComment(
+          { target: 'worker', issue: 101, attempt: i, model_tier: 'primary', idempotency_key: `worker:101:${i}` },
+          T0 - (40 - i) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: i,
+            stage: 'judge',
+            signature: String(i + 50).padStart(16, '0'),
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (40 - i) * 60_000 + 5_000,
+        ),
+      ]),
+    ];
+    const decAfterReset = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: afterResetComments }), {
+      trigger: 'worker.failed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    const decFx2 = decAfterReset.effects.find((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose');
+    assert.ok(decFx2);
+    assert.notEqual(decFx2.idempotencyKey, decFx1.idempotencyKey);
 
     // At 9 substantive failures with 3 prior decomposes already used -> NO 4th decompose! Launches worker instead.
     const decCapped = reconcileIssue(
@@ -457,7 +510,78 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     );
     assert.equal(idHalt.haltedReason, 'identical_failure');
 
-    // Infra backoff (<60s -> Ready) and 8x identical infra -> infra_loop halt
+    // Infra backoff (<60s -> Ready with 0 dispatches; >=60s -> dispatches; distinct sig resets streak; 8x identical -> infra_loop)
+    const singleInfra = [
+      dispatchComment(
+        { target: 'worker', issue: 101, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:101:1' },
+        T0 - 40_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 1,
+          stage: 'infra',
+          signature: '9999888877776666',
+          idempotency_key: 'worker:101:1',
+        },
+        T0 - 20_000,
+      ),
+    ];
+    const infraWait = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: singleInfra }), {
+      trigger: 'worker.failed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(infraWait.desiredStatus, 'Ready');
+    assert.equal(infraWait.reason, 'infra-backoff');
+    assert.equal(
+      infraWait.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+
+    const infraReady = reconcileIssue(makeSnap({ projectStatus: 'Ready', comments: singleInfra }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0 - 20_000 + FSM_THRESHOLDS.infraRetryBackoffMs,
+    });
+    assert.equal(
+      infraReady.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 2),
+      true,
+    );
+
+    // Distinct infra signature resets consecutive infra streak (7x sig A + 1x sig B does NOT halt!)
+    const mixedInfraComments = [];
+    for (let i = 1; i <= FSM_THRESHOLDS.maxIdenticalInfraFailures; i++) {
+      mixedInfraComments.push(
+        dispatchComment(
+          { target: 'worker', issue: 101, attempt: i, model_tier: 'primary', idempotency_key: `worker:101:${i}` },
+          T0 - (30 - i) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: i,
+            stage: 'infra',
+            signature: i < FSM_THRESHOLDS.maxIdenticalInfraFailures ? '9999888877776666' : '1111222233334444',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (30 - i) * 60_000 + 5_000,
+        ),
+      );
+    }
+    const mixedRes = reconcileIssue(makeSnap({ comments: mixedInfraComments }), {
+      trigger: 'worker.failed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(mixedRes.haltedReason, undefined);
+    assert.equal(
+      mixedRes.effects.some((e) => e.kind === 'dispatch-worker'),
+      true,
+    );
+
     const infraLoopComments = [];
     for (let i = 1; i <= FSM_THRESHOLDS.maxIdenticalInfraFailures; i++) {
       infraLoopComments.push(
@@ -555,6 +679,57 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     assert.equal(
       deq2.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'merge-conflict'),
       true,
+    );
+
+    // Non-MQ CONFLICTING open agent PR & failing required check each move to In progress and dispatch fix worker!
+    const conflictRes = reconcileIssue(
+      makeSnap({ projectStatus: 'In review', openPr: makePr({ mergeable: 'CONFLICTING' }) }),
+      { trigger: 'pr.conflict', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(conflictRes.desiredStatus, 'In progress');
+    assert.equal(
+      conflictRes.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'merge-conflict'),
+      true,
+    );
+
+    const failingCheckRes = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({
+          checkRuns: [
+            { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'failure' },
+          ],
+        }),
+      }),
+      { trigger: 'check_suite', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(failingCheckRes.desiredStatus, 'In progress');
+    assert.equal(
+      failingCheckRes.effects.some((e) => e.kind === 'dispatch-worker' && e.reason.startsWith('ci-failure:')),
+      true,
+    );
+
+    // Non-oc-pm CHANGES_REQUESTED reviews MUST be ignored (neither slow escalation, cr_pingpong, nor fix dispatch)
+    const nonOcPmCrPr = makePr({
+      headSha: SHA(10),
+      checkRuns: [{ id: 1, name: BRIDGE_CONFIG.llmReviewCheckName, status: 'in_progress', conclusion: null }],
+      reviews: Array.from({ length: 10 }, (_, idx) => ({
+        authorLogin: 'random-reviewer',
+        state: 'CHANGES_REQUESTED',
+        commitOid: SHA(idx + 1),
+        submittedAtMs: T0 - (10 - idx) * 60_000,
+      })),
+    });
+    const nonOcPmRes = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: nonOcPmCrPr }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(nonOcPmRes.desiredStatus, 'In review');
+    assert.equal(nonOcPmRes.haltedReason, undefined);
+    assert.equal(
+      nonOcPmRes.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
     );
 
     // PR in Merge Queue -> ALWAYS In review, zero worker dispatches

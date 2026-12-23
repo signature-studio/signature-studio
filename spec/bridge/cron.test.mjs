@@ -345,4 +345,227 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
       clearTokenCache();
     }
   });
+
+  it('skips auto-merge-enabled & draft Dependabot PRs, prevents starvation past >10 terminal/dispatched PRs, recovers closed replenish before Done, and skips truncated refreshes', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh',
+      KILL_SWITCH_KV: ksKv,
+    };
+
+    const fetchedFilesPrs = [];
+    const statusUpdates = [];
+    let failFirstReplenish = true;
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_edge', expires_at: new Date(T0 + 3600_000).toISOString() });
+      }
+      if (u.includes('/graphql')) {
+        const q = String(body?.query ?? '');
+        if (q.includes('updateProjectV2ItemFieldValue')) {
+          statusUpdates.push(body.variables.item);
+          return Response.json({
+            data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: body.variables.item } } },
+          });
+        }
+        if (q.includes('issue(number: $num)') && body.variables.num === 11) {
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  id: 'I_11',
+                  number: 11,
+                  state: 'CLOSED',
+                  stateReason: 'COMPLETED',
+                  body: 'Task',
+                  author: { __typename: 'User', login: 'pycabbage' },
+                  issueType: { name: 'Task' },
+                  labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  projectItems: {
+                    nodes: [
+                      {
+                        id: 'PVTI_11',
+                        project: { id: BRIDGE_CONFIG.projectId },
+                        fieldValueByName: { name: 'In review' },
+                      },
+                    ],
+                  },
+                  comments: { totalCount: 0, nodes: [] },
+                },
+                pullRequests: { nodes: [] },
+              },
+            },
+          });
+        }
+        if (q.includes('issue(number: $num)') && body.variables.num === 55) {
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  id: 'I_55',
+                  number: 55,
+                  state: 'OPEN',
+                  stateReason: null,
+                  body: 'Task',
+                  author: { __typename: 'User', login: 'pycabbage' },
+                  issueType: { name: 'Task' },
+                  labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  projectItems: {
+                    nodes: [
+                      {
+                        id: 'PVTI_55',
+                        project: { id: BRIDGE_CONFIG.projectId },
+                        fieldValueByName: { name: 'Ready' },
+                      },
+                    ],
+                  },
+                  comments: { totalCount: 2000, nodes: [] },
+                },
+                pullRequests: { nodes: [] },
+              },
+            },
+          });
+        }
+        return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
+      }
+      if (method === 'GET' && u.includes('/issues/55/comments')) {
+        return Response.json(Array.from({ length: 100 }, (_, i) => ({ id: i + 1, body: `m${i}` })));
+      }
+      if (method === 'GET' && /\/pulls\/(\d+)\/files/.test(u)) {
+        const m = /\/pulls\/(\d+)\/files/.exec(u);
+        fetchedFilesPrs.push(Number(m[1]));
+        return Response.json([{ filename: 'app/package.json', status: 'modified' }]);
+      }
+      if (method === 'POST' && u.endsWith('/issues/11/comments')) {
+        if (failFirstReplenish) {
+          failFirstReplenish = false;
+          return new Response('temporary outage', { status: 503 });
+        }
+        return Response.json({ id: 1 });
+      }
+      return Response.json({ id: 1 });
+    };
+
+    try {
+      // 12 already-dispatched / fatal / auto-merge / draft PRs sit ahead of eligible #999:
+      // in-memory fast-paths cost 0 API inspect slots so #999 MUST still be dispatched!
+      const alreadyDispatched = Array.from({ length: 12 }, (_, i) => ({
+        prNumber: 600 + i,
+        headRef: `dependabot/npm_and_yarn/app/old-${i}`,
+        headSha: SHA,
+        baseRef: 'main',
+        isDraft: false,
+        changedFiles: 1,
+        autoMergeEnabled: false,
+        comments: [
+          {
+            authorLogin: BOT_LOGINS.bridge,
+            body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'dependabot-ci', pr: 600 + i, head_sha: SHA, idempotency_key: `dependabot:ci:${600 + i}:${SHA}` })} -->`,
+            createdAtMs: T0 - 60_000,
+          },
+        ],
+        commentsTruncated: false,
+        checkRuns: [],
+        checkRunsTruncated: false,
+      }));
+      const depList = [
+        {
+          prNumber: 2223,
+          headRef: 'dependabot/npm_and_yarn/app/auto-merged',
+          headSha: SHA,
+          baseRef: 'main',
+          isDraft: false,
+          changedFiles: 1,
+          autoMergeEnabled: true,
+          comments: [],
+          commentsTruncated: false,
+          checkRuns: [],
+          checkRunsTruncated: false,
+        },
+        {
+          prNumber: 2224,
+          headRef: 'dependabot/npm_and_yarn/app/draft-dep',
+          headSha: SHA,
+          baseRef: 'main',
+          isDraft: true,
+          changedFiles: 1,
+          autoMergeEnabled: false,
+          comments: [],
+          commentsTruncated: false,
+          checkRuns: [],
+          checkRunsTruncated: false,
+        },
+        ...alreadyDispatched,
+        {
+          prNumber: 999,
+          headRef: 'dependabot/npm_and_yarn/app/eligible',
+          headSha: SHA,
+          baseRef: 'main',
+          isDraft: false,
+          changedFiles: 1,
+          autoMergeEnabled: false,
+          comments: [],
+          commentsTruncated: false,
+          checkRuns: [],
+          checkRunsTruncated: false,
+        },
+      ];
+
+      // Tick 1: replenish on closed #11 fails transiently -> Done MUST NOT be written yet!
+      // Issue #55 remains truncated after refresh -> skipped fail-closed (0 worker dispatch).
+      // Dependabot #2223 (autoMergeEnabled) & #2224 (draft) skipped without /files; #999 dispatched!
+      const tick1 = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+        nowMs: T0,
+        fetchSnapshot: async (_t, b) => {
+          b.used += 2;
+          return {
+            openIssuesTruncated: false,
+            openPrsTruncated: false,
+            closedNeedsDone: [{ issueNumber: 11, nodeId: 'I_11', projectItemId: 'PVTI_11' }],
+            orphanAgentPrs: [],
+            openIssues: [makeIssue({ issueNumber: 55, projectStatus: 'Ready', commentsTruncated: true })],
+            dependabotPrs: depList,
+          };
+        },
+      });
+      assert.deepEqual(tick1.reconciled.doneSynced, []);
+      assert.equal(statusUpdates.includes('PVTI_11'), false, 'Done must not be written when replenish fails');
+      assert.deepEqual(tick1.reconciled.workersDispatched, [], 'still-truncated refresh must skip fail-closed');
+      assert.equal(fetchedFilesPrs.includes(2223), false, 'autoMergeEnabled PR must never fetch /files');
+      assert.equal(fetchedFilesPrs.includes(2224), false, 'draft PR must never fetch /files');
+      assert.deepEqual(tick1.dependabotSweep?.dispatched, [999]);
+
+      // Tick 2: closed #11 is still in closedNeedsDone -> replenish succeeds AND Done is written!
+      const tick2 = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+        nowMs: T0 + 120_000,
+        fetchSnapshot: async (_t, b) => {
+          b.used += 2;
+          return {
+            openIssuesTruncated: false,
+            openPrsTruncated: false,
+            closedNeedsDone: [{ issueNumber: 11, nodeId: 'I_11', projectItemId: 'PVTI_11' }],
+            orphanAgentPrs: [],
+            openIssues: [],
+            dependabotPrs: [],
+          };
+        },
+      });
+      assert.deepEqual(tick2.reconciled.doneSynced, [11]);
+      assert.deepEqual(tick2.reconciled.pmDispatched, [11]);
+      assert.equal(statusUpdates.includes('PVTI_11'), true);
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
+  });
 });

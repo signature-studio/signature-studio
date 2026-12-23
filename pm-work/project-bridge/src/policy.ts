@@ -703,12 +703,20 @@ export const reconcileIssue = (
     return { desiredStatus: null, effects: [], reason: "not-trusted-task" };
   }
 
-  // Fail closed whenever the issue or PR comment ledger is truncated (unless cron is probing for refresh).
+  // Fail closed whenever the issue or PR comment ledger is truncated, or open PR pagination
+  // truncated without proving this issue has no open PR (unless cron is probing for refresh).
   if ((snap.commentsTruncated || pr?.commentsTruncated) && !options.probeTruncated) {
     return {
       desiredStatus: snap.projectStatus,
       effects: [],
       reason: "comments-truncated-fail-closed",
+    };
+  }
+  if (snap.openPrUnknown && !pr && !options.probeTruncated) {
+    return {
+      desiredStatus: snap.projectStatus,
+      effects: [],
+      reason: "open-pr-unknown-fail-closed",
     };
   }
 
@@ -758,7 +766,10 @@ export const reconcileIssue = (
       !isChangesRequested &&
       checks.state === "failing" &&
       checks.failedCheckName === BRIDGE_CONFIG.llmReviewCheckName;
+    const codeqlReasonKey = `codeql-blocked:${pr.headSha.slice(0, 12)}`;
+    const codeqlAlreadyDispatchedForSha = timeline.workerDispatchesByReason.has(codeqlReasonKey);
     const codeqlBlocked =
+      !codeqlAlreadyDispatchedForSha &&
       (trigger === "codeql.blocked" ||
         (timeline.codeqlBlockedSha === pr.headSha.toLowerCase() &&
           timeline.codeqlBlockedAt !== null &&
@@ -929,7 +940,9 @@ export const reconcileIssue = (
           ? "review-sendback"
           : isConflicting || isDequeuedNeedsFix
             ? "merge-conflict"
-            : `ci-failure:${pr.headSha.slice(0, 12)}`;
+            : codeqlBlocked
+              ? codeqlReasonKey
+              : `ci-failure:${pr.headSha.slice(0, 12)}`;
       return launchOrReady(snap, timeline, "primary", fixReason, false, nowMs);
     }
 

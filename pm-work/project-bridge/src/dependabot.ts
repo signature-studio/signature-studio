@@ -287,6 +287,7 @@ export const processDependabotWebhook = async (
     budget?: SubrequestBudget;
     prefetchedPull?: DependabotPullSummary;
     prefetchedComments?: readonly LiveComment[];
+    prefetchedCommentsTruncated?: boolean;
     prefetchedChecks?: { runs: readonly CheckRunSummary[]; truncated: boolean };
   },
 ): Promise<DependabotDecision> => {
@@ -328,9 +329,16 @@ export const processDependabotWebhook = async (
     return { dispatch: null, reason: "stale-sha" };
   }
 
-  const comments =
-    options?.prefetchedComments ??
-    mapRestComments((await fetchAllIssueComments(token, prNumber, 3, budget)).items);
+  let comments: readonly LiveComment[];
+  if (options?.prefetchedComments && !options.prefetchedCommentsTruncated) {
+    comments = options.prefetchedComments;
+  } else {
+    const pagedComments = await fetchAllIssueComments(token, prNumber, 10, budget);
+    if (pagedComments.truncated) {
+      return { dispatch: null, reason: "comments-truncated" };
+    }
+    comments = mapRestComments(pagedComments.items);
+  }
 
   // Fast-path skip on "run" when dependabot-ci was already dispatched or live checks already failed fatally.
   if (mode === "run") {
@@ -440,8 +448,9 @@ export const releaseDeferredAgentPrsAfterDependabot = async (
       const [runsResp, reviewsResp, commentsResp] = await Promise.all([
         fetchCommitCheckRuns(token, sha, 3, budget),
         fetchPullReviews(token, prNum, 3, budget),
-        fetchAllIssueComments(token, prNum, 2, budget),
+        fetchAllIssueComments(token, prNum, 5, budget),
       ]);
+      if (commentsResp.truncated) continue;
       const timeline = parsePrTimeline(mapRestComments(commentsResp.items), sha);
       if (
         timeline.lastAutoMergeAt !== null &&
