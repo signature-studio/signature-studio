@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  countRecords,
   encodeRecord,
   guestPathToOpfsParts,
   isFileOp,
@@ -180,5 +181,34 @@ describe('reg-journal: profile file records and Windows <-> OPFS path mapping', 
     expect(guestPathToOpfsParts('D:\\other')).toBeNull();
     const encoded = encodeRecord(REG_OP.filePut, 'C:\\Users\\user\\a.bin', '', 0, Uint8Array.from([7, 8]));
     expect(parseRecord(encoded, 0)?.data).toEqual(Uint8Array.from([7, 8]));
+  });
+});
+
+describe('countRecords: the whole records of a journal image (Issue #3100)', () => {
+  it('counts the records one after another, and leaves out a record cut short at the end', () => {
+    const img = Uint8Array.from([
+      ...rec(REG_OP.key, 'HKCU\\Software'),
+      ...rec(REG_OP.value, 'HKCU\\Software', 'Language', 1, [65, 0]),
+    ]);
+    expect(countRecords(img)).toBe(2);
+    expect(countRecords(img.subarray(0, img.length - 1))).toBe(1);
+    expect(countRecords(new Uint8Array(0))).toBe(0);
+  });
+
+  it('counts the same records parseRecord reads, with their data, and leaves out a record whose data is cut short', () => {
+    const img = Uint8Array.from([
+      ...rec(REG_OP.value, 'HKCU\\Software', 'Language', 1, [65, 0, 66, 0]),
+      ...rec(REG_OP.delValue, 'HKCU\\Software', 'Old'),
+      ...rec(REG_OP.key, 'HKCU\\Software\\New'),
+    ]);
+    let at = 0,
+      parsed = 0;
+    for (let r = parseRecord(img, at); r !== null; r = parseRecord(img, at)) {
+      parsed++;
+      at = r.end;
+    }
+    expect(parsed).toBe(3);
+    expect(countRecords(img)).toBe(parsed);
+    expect(countRecords(img.subarray(0, img.length - 2))).toBe(2);
   });
 });

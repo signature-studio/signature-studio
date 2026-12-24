@@ -2,7 +2,7 @@
 // composes: it says to the render Worker (render-worker.ts, over a MessagePort) that the picture changed, and that Worker draws it from the engine's shared memory (desk-link.ts is the handshake). The page gets no pixel and knows no window.
 // Input arrives through a SharedArrayBuffer ring (input/ring.ts), the cursor and the title as small messages.
 import type { StoredPackLocation } from '../bundle/loader.ts';
-import { classifyEngineError, SigEngine, type EngineHost } from './sig-engine.ts';
+import { classifyEngineError, SigEngine, type EngineExit, type EngineHost } from './sig-engine.ts';
 import { hostPackOf, openStoredPack, type ByteSource } from './hostfiles.ts';
 import { parseOpenUrl } from './open-url.ts';
 import { parseDwmLatch } from './hz.ts';
@@ -45,6 +45,8 @@ import {
   type Taken,
 } from './input-order.ts';
 import { openRegState, type RegState } from './regstore.ts';
+import { countRecords } from './reg-journal.ts';
+import { reloadStopNote } from './stop-note.ts';
 import { MidiDevices } from './midi-devices.ts';
 import { recentAfterOpen, recentListOf } from './recent.ts';
 import { readGuestText } from './guest-text.ts';
@@ -73,6 +75,11 @@ let fruity: SigEngine | null = null;
 let driver: IdleDriver | null = null;
 /** Issue #1383: the saved HKCU tree of the virtual registry (regstore.ts); null when the browser keeps none */
 let regState: RegState | null = null;
+/** Issue #3100: the HKCU records the start-up restore replayed (counted when the saved records are handed over; null until then) */
+let restoredRecords: number | null = null;
+/** Issue #3100: the lazy files' client (its shared block keeps the last read of every engine thread, lazy-file.ts) and the lazy files' paths by slot */
+let lazyClient: LazyByteClient | null = null;
+let lazyPaths: string[] = [];
 /** Issue #1502: FL's Recent list (the MRU values, newest first) as the journal holds it (recent.ts) */
 let recentList: string[] = [];
 const reports = new ReportThrottle();
@@ -227,7 +234,10 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
       recentList = next.list;
       for (const record of next.records) regState.put(record);
     },
-    regSavedDone: () => regState?.releaseSaved(),
+    regSavedDone: () => {
+      restoredRecords ??= regState ? countRecords(regState.registry) : null;
+      regState?.releaseSaved();
+    },
     regPut: (record) => {
       regState?.put(record);
     },
@@ -299,10 +309,12 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
   mark('pack_source_dll', { how: m.assets.dll.kind });
   mark('pack_source_seed', { how: m.assets.seed.kind });
   // Issue #1314: the lazy files are in the host files from the start; a read that comes before their bytes signals 'lazy-need' immediately and waits for delivery (lazy-file.ts)
-  const lazyClient = new LazyByteClient(m.assets.lazyShared);
+  const client = new LazyByteClient(m.assets.lazyShared);
+  lazyClient = client;
+  lazyPaths = m.assets.lazy.map((l) => l.path);
   const lazy = m.assets.lazy.map(
     (l) =>
-      new LazyFileSource(l, lazyClient, {
+      new LazyFileSource(l, client, {
         timeoutMs: LAZY_TIMEOUT_MS,
         onNeed: (path) => post({ t: 'lazy-need', path }),
         onWait: (path, ms) => mark('lazy_wait', { path, ms: Math.round(ms) }),
@@ -911,6 +923,15 @@ function onExitRequest(): void {
   mark('exit_request', { lid });
 }
 
+// Issue #3100: a stop is an end the page did not ask for (exitSent: the page is left, a reload included) that is not the guest's clean exit with code 0. The kind of the stop after a reload is not known
+// yet (settings.tsv: "the engine stops"), so a trap, a return without an exit code and a non-zero exit all get the stop note
+function reportStop(result: EngineExit): void {
+  if (exitSent || (result.kind === 'exit' && result.code === 0)) return;
+  const last = lazyClient?.lastRead() ?? null;
+  const lazyPath = last ? (lazyPaths[last.slot] ?? null) : null;
+  log('warn', reloadStopNote({ lazyPath, lazyWaitMs: last?.waitMs ?? null, restoredRecords }));
+}
+
 async function startFruity(f: SigEngine): Promise<void> {
   mark('engine_start');
   const result = await f.run();
@@ -925,6 +946,7 @@ async function startFruity(f: SigEngine): Promise<void> {
   }
   const drawn = framesSent;
   mark('worker_done', { memoryBytes: curMemory()?.buffer.byteLength ?? null, drawn, hostFiles: f.hostFileStats });
+  reportStop(result);
   if (result.kind === 'trap') {
     const c = classifyEngineError(result.message);
     post({

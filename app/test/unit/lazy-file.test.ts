@@ -195,6 +195,56 @@ describe('LazyFileSource: a host file whose bytes are read from its stored copy'
     ).toBe(0);
   });
 
+  it('the shared block keeps the last read: its slot, and the time it waited (a read that gives up keeps its wait too)', () => {
+    const shared = makeLazyShared(2);
+    expect(new LazyByteClient(shared).lastRead()).toBeNull();
+    new LazyFileFeed(shared, 1).ready();
+    new LazyFileSource(meta('ready', 'ready.moe', 0, 1), new LazyByteClient(shared)).readInto(new Uint8Array(4), 0);
+    expect(new LazyByteClient(shared).lastRead()).toEqual({ slot: 1, waitMs: 0 });
+    const src = new LazyFileSource(meta('x', 'x.dll', 100, 0), new LazyByteClient(shared), { timeoutMs: 40 });
+    expect(() => src.readInto(new Uint8Array(100), 0)).toThrow(/did not arrive within 40 ms/);
+    const last = new LazyByteClient(shared).lastRead();
+    expect(last?.slot).toBe(0);
+    expect(last?.waitMs).toBeGreaterThanOrEqual(35);
+  });
+
+  it('a READY file whose byte channel does not answer: the last read keeps the time it waited for the copy', () => {
+    const shared = makeLazyShared(1);
+    new LazyFileFeed(shared, 0).ready();
+    const src = new LazyFileSource(meta('x', 'x.dll', 100, 0), new LazyByteClient(shared), { timeoutMs: 40 });
+    expect(() => src.readInto(new Uint8Array(100), 0)).toThrow(/did not answer within 40 ms/);
+    expect(new LazyByteClient(shared).lastRead()?.slot).toBe(0);
+    expect(new LazyByteClient(shared).lastRead()?.waitMs).toBeGreaterThanOrEqual(35);
+  });
+
+  it('a read on another thread (a pthread of the engine) is the last read the engine Worker sees in the shared block', async () => {
+    const first = randomBytes(64);
+    const late = randomBytes(256);
+    const shared = makeLazyShared(2);
+    await serve(shared, [new Uint8Array(first), new Uint8Array(late)]);
+    new LazyFileFeed(shared, 0).ready();
+    const engineSide = new LazyByteClient(shared);
+    new LazyFileSource(meta('first', 'first.bin', first.length, 0), engineSide).readInto(new Uint8Array(64), 0);
+    expect(engineSide.lastRead()).toEqual({ slot: 0, waitMs: 0 });
+    // the page's download of slot 1 arrives 60 ms after the other thread asks for it
+    const got = await readLazyInWorker(shared, meta('late.bin', 'late.bin', late.length, 1), () => {
+      setTimeout(() => new LazyFileFeed(shared, 1).ready(), 60);
+    });
+    expect(Buffer.from(got).equals(late)).toBe(true);
+    const last = engineSide.lastRead();
+    expect(last?.slot).toBe(1);
+    expect(last?.waitMs).toBeGreaterThanOrEqual(50);
+  });
+
+  it('the wait of a last read is kept in whole milliseconds', () => {
+    const shared = makeLazyShared(1);
+    const client = new LazyByteClient(shared);
+    client.noteRead(0, 119999.6);
+    expect(client.lastRead()).toEqual({ slot: 0, waitMs: 120000 });
+    client.noteRead(0, 0);
+    expect(client.lastRead()).toEqual({ slot: 0, waitMs: 0 });
+  });
+
   it('as a host file: open and read work from the start, and the file stays after the release at the first idle', async () => {
     const data = randomBytes(64);
     const shared = makeLazyShared(1);
