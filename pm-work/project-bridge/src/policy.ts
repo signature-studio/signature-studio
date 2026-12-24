@@ -263,6 +263,8 @@ export const parseIssueTimeline = (
     hasHaltComment = false;
     pendingDeferredPrFixReason = null;
     workerDispatchesByReason.clear();
+    if (lastWorkerDispatch) lastWorkerDispatch.completed = true;
+    if (lastPmDecomposeDispatch) lastPmDecomposeDispatch.completed = true;
     // Always advance the CR cutoff so prior-cycle CHANGES_REQUESTED reviews do not carry over
     // into a fresh unblock/decompose/reset cycle (while preserveSlowUsed keeps slowUsed=true per L-113).
     lastResetAt = ts;

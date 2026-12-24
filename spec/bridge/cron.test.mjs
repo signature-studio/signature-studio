@@ -1201,7 +1201,7 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
     }
   });
 
-  it('covers L-119 kill-switch clean MQ dequeue resume, >1-tick dependent fan-out convergence via alreadyActiveDependents, and Step 2 closedNeedsDoneSet exclusion', async () => {
+  it('covers L-119 kill-switch clean MQ dequeue resume, >1-tick dependent fan-out convergence, Step 2 orphan isolation, Step 3 rotation, bare-Ready open PR safety, and cron CodeQL-annotations recheck', async () => {
     const ksKv = createMemoryKv({ agent_kill_switch: 'on' });
     const env = {
       GITHUB_APP_ID: '123',
@@ -1814,6 +1814,166 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
           true,
           'cron tick must snap un-marked Ready card on an open PR cleanly back to In review',
         );
+
+        // 6. End-to-end cron tick (via real fetchBoardSnapshot -> mapGqlPrNode with GraphQL
+        //    CheckRun.annotations.totalCount) dispatches review:recheck:codeql:<pr>:<sha> ONCE
+        //    after initial auto-merge dispatch and does NOT loop on the next tick!
+        const codeqlPrComments = [
+          {
+            author: { __typename: 'Bot', login: 'oc-bridge-for-signature-studio' },
+            body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'review-recheck', pr: 980, head_sha: SHA, mode: 'auto-merge', idempotency_key: `review:recheck:980:${SHA}` })} -->`,
+            createdAt: new Date(T0 - 180_000).toISOString(),
+          },
+        ];
+        const codeqlPosts = [];
+        globalThis.fetch = async (url, init) => {
+          const u = String(url);
+          const method = init?.method ?? 'GET';
+          const body = init?.body ? JSON.parse(String(init.body)) : null;
+          if (u.includes('/access_tokens')) {
+            return Response.json({ token: 'ghs_cq', expires_at: new Date(T0 + 3600_000).toISOString() });
+          }
+          if (u.includes('/graphql')) {
+            const q = String(body?.query ?? '');
+            if (q.includes('issues(states: [OPEN]')) {
+              return Response.json({
+                data: {
+                  repository: {
+                    issues: {
+                      pageInfo: { hasNextPage: false, endCursor: null },
+                      nodes: [
+                        {
+                          id: 'I_980',
+                          number: 980,
+                          state: 'OPEN',
+                          body: 'Task',
+                          author: { __typename: 'User', login: 'pycabbage' },
+                          issueType: { name: 'Task' },
+                          labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                          blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                          projectItems: {
+                            nodes: [
+                              {
+                                id: 'PVTI_980',
+                                project: { id: BRIDGE_CONFIG.projectId },
+                                fieldValueByName: { name: 'In review' },
+                              },
+                            ],
+                          },
+                          comments: { totalCount: 0, nodes: [] },
+                        },
+                      ],
+                    },
+                  },
+                },
+              });
+            }
+            if (q.includes('pullRequests(states: [OPEN]')) {
+              return Response.json({
+                data: {
+                  repository: {
+                    pullRequests: {
+                      pageInfo: { hasNextPage: false, endCursor: null },
+                      nodes: [
+                        {
+                          number: 980,
+                          isDraft: false,
+                          headRefName: 'agent/issue-980',
+                          headRefOid: SHA,
+                          baseRefName: 'main',
+                          mergeable: 'MERGEABLE',
+                          updatedAt: new Date(T0 - 200_000).toISOString(),
+                          changedFiles: 1,
+                          isCrossRepository: false,
+                          headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+                          author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                          autoMergeRequest: null,
+                          mergeQueueEntry: null,
+                          reviews: {
+                            pageInfo: { hasPreviousPage: false },
+                            nodes: [
+                              {
+                                author: { __typename: 'Bot', login: 'oc-pm-for-signature-studio' },
+                                state: 'APPROVED',
+                                commit: { oid: SHA },
+                                submittedAt: new Date(T0 - 300_000).toISOString(),
+                              },
+                            ],
+                          },
+                          comments: { totalCount: codeqlPrComments.length, nodes: codeqlPrComments },
+                          commits: {
+                            nodes: [
+                              {
+                                commit: {
+                                  statusCheckRollup: {
+                                    contexts: {
+                                      pageInfo: { hasNextPage: false },
+                                      nodes: [
+                                        {
+                                          databaseId: 1,
+                                          name: BRIDGE_CONFIG.requiredTier0CheckName,
+                                          status: 'COMPLETED',
+                                          conclusion: 'SUCCESS',
+                                          checkSuite: { app: { slug: 'github-actions' } },
+                                          annotations: { totalCount: 0 },
+                                        },
+                                        {
+                                          databaseId: 2,
+                                          name: 'CodeQL',
+                                          status: 'COMPLETED',
+                                          conclusion: 'SUCCESS',
+                                          checkSuite: { app: { slug: 'github-code-scanning' } },
+                                          annotations: { totalCount: 2 },
+                                        },
+                                      ],
+                                    },
+                                  },
+                                },
+                              },
+                            ],
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              });
+            }
+            if (q.includes('is:closed -status:Done')) {
+              return Response.json({
+                data: { node: { items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+              });
+            }
+            return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
+          }
+          if (method === 'POST' && u.endsWith('/issues/980/comments')) {
+            codeqlPosts.push(body.body);
+            codeqlPrComments.push({
+              author: { __typename: 'Bot', login: 'oc-bridge-for-signature-studio' },
+              body: body.body,
+              createdAt: new Date(T0).toISOString(),
+            });
+            return Response.json({ id: codeqlPrComments.length });
+          }
+          return Response.json({});
+        };
+        const codeqlTick1 = await handleScheduled({ cron: '*/2 * * * *' }, env, { nowMs: T0 });
+        assert.deepEqual(
+          codeqlTick1.reconciled.reviewsDispatched,
+          [980],
+          'cron tick must derive hasCodeQlAnnotations from GraphQL CheckRun.annotations.totalCount and dispatch codeql recheck',
+        );
+        assert.equal(codeqlPosts.length, 1);
+        assert.equal(codeqlPosts[0].includes(`"idempotency_key":"review:recheck:codeql:980:${SHA}"`), true);
+        assert.equal(codeqlPosts[0].includes('"reason":"codeql-annotations"'), true);
+
+        const codeqlTick2 = await handleScheduled({ cron: '*/2 * * * *' }, env, { nowMs: T0 + 180_000 });
+        assert.deepEqual(
+          codeqlTick2.reconciled.reviewsDispatched,
+          [],
+          'subsequent cron tick must NOT re-dispatch codeql-annotations recheck once posted',
+        );
+        assert.equal(codeqlPosts.length, 1);
       } finally {
         globalThis.fetch = prevStep3Fetch;
       }

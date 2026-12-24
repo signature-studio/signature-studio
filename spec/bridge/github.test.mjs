@@ -939,6 +939,9 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         if (u.includes('/graphql') && String(body?.query).includes('mergeQueueEntry')) {
           return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
         }
+        if (u.includes('/graphql') && String(body?.query).includes('comments(last: 100)')) {
+          return Response.json({ data: { repository: { issue: { comments: { nodes: [] } } } } });
+        }
         if (u.includes('/graphql') && String(body?.query).includes('updateProjectV2ItemFieldValue')) {
           return Response.json({
             data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_2252' } } },

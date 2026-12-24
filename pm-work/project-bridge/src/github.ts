@@ -650,6 +650,7 @@ interface GqlCheckRunNode {
   completedAt?: string | null;
   startedAt?: string | null;
   checkSuite?: { app?: { slug?: string | null } | null } | null;
+  annotations?: { totalCount?: number | null } | null;
 }
 
 interface GqlPrNode {
@@ -783,6 +784,9 @@ const mapGqlPrNode = (node: GqlPrNode): LivePrSnapshot | null => {
       completed_at: cr.completedAt ?? null,
       started_at: cr.startedAt ?? null,
       app: cr.checkSuite?.app?.slug ? { slug: cr.checkSuite.app.slug } : null,
+      ...(typeof cr.annotations?.totalCount === "number"
+        ? { output: { annotations_count: cr.annotations.totalCount } }
+        : {}),
     });
   }
   const mappedComments = mapGqlComments(node.comments?.nodes);
@@ -803,6 +807,7 @@ const mapGqlPrNode = (node: GqlPrNode): LivePrSnapshot | null => {
     reviewsTruncated: node.reviews?.pageInfo?.hasPreviousPage === true,
     checkRuns,
     checkRunsTruncated: rollup?.pageInfo?.hasNextPage === true,
+    hasCodeQlAnnotations: hasCodeQlCheckAnnotations(checkRuns),
     comments: mappedComments,
     commentsTruncated,
   };
@@ -929,6 +934,7 @@ export const fetchLiveIssueSnapshot = async (
                           completedAt
                           startedAt
                           checkSuite { app { slug } }
+                          annotations { totalCount }
                         }
                       }
                     }
@@ -1282,6 +1288,7 @@ export const fetchBoardSnapshot = async (
                             completedAt
                             startedAt
                             checkSuite { app { slug } }
+                            annotations { totalCount }
                           }
                         }
                       }

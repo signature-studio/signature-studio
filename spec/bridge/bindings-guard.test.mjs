@@ -19,7 +19,11 @@ const FORBIDDEN_PATTERNS = [
   { name: 'DurableObject', re: /\bDurableObject(?:Namespace|Stub|State|Storage)?\b/ },
   { name: 'durableObject config helper', re: /\bdurableObject\b/ },
   { name: 'durable-object type', re: /['"]durable-object['"]/ },
+  { name: 'BRIDGE_INTERNAL_SECRET', re: /\bBRIDGE_INTERNAL_SECRET\b/ },
+  { name: 'shadow KV client_error_fp prefix', re: /\bclient_error_fp\b/ },
+  { name: 'shadow KV client_error_window prefix', re: /\bclient_error_window\b/ },
   { name: '/internal/seed route', re: /\/internal\/seed\b/ },
+  { name: '/internal/report route', re: /\/internal\/report\b/ },
   { name: '/internal/do route', re: /\/internal\/do\b/ },
 ];
 
