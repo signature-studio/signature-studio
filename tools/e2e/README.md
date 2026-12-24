@@ -124,7 +124,9 @@ export default defineScenario({
 - エンジンが止まった場合: 次の visual の場面の開始で、ページを読み直して曲を開き直す(`lib/visual.mjs` の `recover`。DPR は行の基準に戻す)。
 - 印 `new` の場面(ウィンドウの境界・テキスト欄のカーソル・DPR 2.06 の設定ウィンドウ)は、判定の式に合わない値、または測れない値が出た場面。値は run の出力に残る。
 - 実行の順序(#1533): シャードの割り当ては ID の順のまま、シャードの中の実行順だけを、テーマと言語の状態が同じ場面が続くように並べる(`lib/scenario.mjs` の `runOrder`)。テーマや言語の切り替えは 1 回 30 秒ほどかかり、予算(35 分)を超えると後ろの場面が `skipped` になる。
-- テーマの画面(Theme ページ)の四角(デスクトップ色 `#05070a`、ゲストの画素で x 1686〜2154・y 803〜1402)は、どの画面にも出て、タイルの一部を覆う。その下のタイルへのクリックは効かず、テーマは直前のものが残る(#1533 の実行。原因は未確認)。このため、その下のタイルの基準は印 `new`。
+- #2338 の [Actions run 51466659768](https://github.com/signature-studio/signature-studio/actions/runs/51466659768)（worker 試行 37、作業開始時の HEAD `90f17c7a3852ca0d45bacaf8f7d69f0444aef6db`）で、4k-dpr1 の Theme ページを計測した。Dark (2123, 1069)・Ash (1717, 1069) の押下点は、どちらも主ウィンドウ（描画順 1/2）の上にある設定ウィンドウ `TMIDIForm`（2/2、ゲスト座標 `(1586, 630)`、668×900 px）内だった。報告範囲を含む探索範囲（x 1646〜2194、y 763〜1442）内の `#05070a` は、両テーマとも押下前後で 0 画素。各クリックの後に選択した `.flstheme` がログに出て、主ウィンドウ中央の色は Dark が `#1c2125`、Ash が `#3e3e3e` になった。#1533 の遮蔽はこの計測では再現せず、当時の描画元は未特定のため製品の描画は変更していない。
+- 旧 golden との不一致はタイルの遮蔽とは別で、WebView2 の `put_Bounds` が `ss_win_fill_unpainted` で描く左端の帯（`(0, 145)`、364×2009 px、731,276 画素。#1483 / L-080）にあった。両テーマとも旧 golden で RGB の差が 8 を超えたのは左端列の行 1〜15（0 始まり、15/256 区画、5.86 %）だけで、残りの差は最大 6 だった。同じ run の[更新前 JSONL](golden/visual/record/theme-dark-ash-2338-before.jsonl)（`failLog` のみ省略）から `node tools/e2e/lib/visual.mjs record <JSONL> --overwrite` で `theme.tsv` と `theme.cells.tsv` の対象 2 行を同時に記録した。これはゲスト画面の golden で、ネイティブ参照ではない。
+- [受け入れ JSONL](golden/visual/record/theme-dark-ash-2338-accept.jsonl)は同じ Actions run で、更新済み golden と `expectFail` を外した 2 シナリオを使った再実行の出力。両テーマとも `within`（閾値を超えた区画は 0/256、許容差 2 % は変更なし）で終了コードは 0。記録時と再実行時で画素ハッシュは異なるため、判定には既存の区画比較が使われた。計測間で製品コードは変更していない。
 - Browser ウィンドウ(`TEdgeBrowser`)の中身の基準(`window.tsv` の `tedgebrowser@dpr1`)は、#1483 / L-080 のデスクトップ色 `#05070a` に合わせて記録し直した(全区画が `[0,0,0]` から `[5,7,10]` へ変わった。`visual/window-tedgebrowser-golden`。印 `new` は外した)。起動直後の全体の基準(`start`・`picture@dpr1`)の Browser ウィンドウの列も同じ色に合わせて記録し直した(区画が `[0,0,0]` から `[5,7,10]` へ変わった。`visual/picture-start`)。この基準に印 `new` は無い。
 ## 音声の領域(#1491)
 

@@ -1,9 +1,5 @@
-// visual/theme-box-owner-probe: a diagnosis, not a judgement (Issue #2677): ok is always true. On the Theme page of the Settings window (F10) first no tile is pressed ('no press').
-// The desk-coloured box over the tiles (#05070a; guest px x 1686 to 2154, y 803 to 1402 at 4k-dpr1; Issue #2338) is read: its centre, points inside and outside it,
-// the top-level windows over it (drawing order, 1 = bottom), the topmost window at the Dark tile, and the engine log's WebView2 lines (put_Bounds, the painted
-// pixels of K_PUT_RECT, fle: webview2 area). The last note gives the origin of the box, by originOf.
-// Then the Dark tile is pressed (pickTheme, Issue #2852) and, with the Settings window closed, the box is read again with the same notes ('after Dark press'),
-// so that each note of 'no press' pairs with the note of the same text after the press.
+// visual/theme-box-owner-probe (#2338): diagnostic only. Read the reported desk-coloured box on the Theme page
+// before and after each tile press, including top-level drawing order (1 = bottom) and WebView2 fill rectangles.
 import { defineScenario } from '../../lib/scenario.mjs';
 import { absoluteRect, subtree } from '../../lib/dump.mjs';
 import { picture } from '../../lib/common.mjs';
@@ -11,8 +7,7 @@ import { sleep } from '../../lib/flow.mjs';
 import { closeSettings, openSettingsPage, pickTheme, tileOfTheme, tilePoint } from '../../lib/visual.mjs';
 
 const SETTINGS = 'TMIDIForm', GRID = 'TQuickStringGrid', SCROLLER = 'TQuickScrollBoxScroller';
-const PRESSED = 'Dark';
-const NO_PRESS = 'no press', AFTER_PRESS = `after ${PRESSED} press`;
+const THEMES = ['Dark', 'Ash'];
 const DESK = [5, 7, 10];
 const BOX = { x: 1686, y: 803, w: 468, h: 599 };
 const CENTRE = { x: 1920, y: 1100 };
@@ -128,8 +123,7 @@ async function logLength(guest) {
 /** the theme files the engine names in its log: from the mark on (the engine opens the file of a pressed tile), and before it (the start of the page) */
 const themeNote = (label, what, log) => `${label}: theme (${what}); theme files named in the engine log from line ${log.mark}: ${log.themes.join(', ') || 'none'}; before line ${log.mark}: ${log.startupThemes.join(', ') || 'none'} (not necessarily the active theme)`;
 
-/** the box as the desk shows it now (the picture and the windows, the engine log from its mark): the desk-colour pixels, the centre and the points, the windows over the box, the
- * engine log's lines and the origin. Every note starts with the label, so the readings of 'no press' and 'after Dark press' pair. */
+/** Record the box, the windows over it, and the relevant engine log lines for this phase. */
 function boxReading(label, { pic, wins, log }, notes) {
   const centre = rgbAt(pic, CENTRE.x, CENTRE.y);
   const search = deskExtent(pic, { x: BOX.x - SEARCH_MARGIN, y: BOX.y - SEARCH_MARGIN, w: BOX.w + 2 * SEARCH_MARGIN, h: BOX.h + 2 * SEARCH_MARGIN });
@@ -176,8 +170,9 @@ function boxReading(label, { pic, wins, log }, notes) {
   };
 }
 
-async function measure(ctx, notes, results) {
+async function measure(ctx, theme, notes, results) {
   const { guest } = ctx;
+  const label = `before ${theme} press`;
   const mark = await logLength(guest);
   results.wasOpen = (await guest.windows()).some((w) => w.cls === SETTINGS);
   const page = await openSettingsPage(guest, 'Theme');
@@ -185,68 +180,64 @@ async function measure(ctx, notes, results) {
   const grid = kids.find((c) => c.cls === GRID), scroller = kids.find((c) => c.cls === SCROLLER);
   if (!grid || !scroller) throw new Error('the Theme page has no grid or no scroll bar');
   const gridRect = absoluteRect(page.table, grid.lid), scrollRect = absoluteRect(page.table, scroller.lid);
-  const dark = await tilePoint(guest, gridRect, scrollRect, tileOfTheme(PRESSED));
+  const tile = tileOfTheme(theme);
+  const point = await tilePoint(guest, gridRect, scrollRect, tile);
   await sleep(1500);
   const pic = await picture(guest);
   const wins = await guest.windows();
   const settings = wins.find((w) => w.cls === SETTINGS) ?? null;
   const log = await engineLog(guest, mark);
-  notes.push(`${NO_PRESS}: settings window: ${settings ? `lid ${settings.lid} ${rectText(settings)}` : 'none'}, open before the scenario: ${results.wasOpen}; grid ${rectText(gridRect)}, scroll bar ${rectText(scrollRect)}`);
-  if (!dark) {
-    notes.push(`${NO_PRESS}: Dark tile: no point in view of the Theme grid`);
-    results.dark = null;
+  notes.push(`${label}: settings window: ${settings ? `lid ${settings.lid} ${rectText(settings)}` : 'none'}, already open: ${results.wasOpen}; grid ${rectText(gridRect)}, scroll bar ${rectText(scrollRect)}`);
+  if (!point) {
+    notes.push(`${label}: ${theme} tile: no point in view of the Theme grid`);
+    results.tile = null;
   } else {
-    const x = Math.round(dark.x), y = Math.round(dark.y);
+    const x = Math.round(point.x), y = Math.round(point.y);
     const c = rgbAt(pic, x, y);
     const top = topAt(wins, x, y);
-    notes.push(`${NO_PRESS}: Dark tile (tile ${tileOfTheme(PRESSED)}) point (${x}, ${y}): ${rgbText(c)}, inside the box: ${inRect(BOX, x, y) ? 'yes' : 'no'}, topmost window ${topText(top, wins)}`);
-    results.dark = { x, y, rgb: c, inBox: inRect(BOX, x, y), top: top ? { lid: top.lid, cls: top.cls, order: top.order } : null };
+    notes.push(`${label}: ${theme} tile (tile ${tile}) point (${x}, ${y}): ${rgbText(c)}, inside the box: ${inRect(BOX, x, y) ? 'yes' : 'no'}, topmost window ${topText(top, wins)}`);
+    results.tile = { x, y, rgb: c, inBox: inRect(BOX, x, y), top: top ? { lid: top.lid, cls: top.cls, order: top.order } : null };
   }
-  notes.push(themeNote(NO_PRESS, 'no tile pressed', log));
-  const reading = boxReading(NO_PRESS, { pic, wins, log }, notes);
+  notes.push(themeNote(label, 'no tile pressed', log));
+  const reading = boxReading(label, { pic, wins, log }, notes);
   results.box = reading.box;
   results.log = reading.log;
   results.origin = reading.origin;
   results.themes = log.themes;
 }
 
-/** the Dark tile is pressed (pickTheme opens the Settings window, presses the tile and closes the window), then the box is read on the main window */
-async function measurePressed(ctx, notes, results) {
+/** pickTheme presses the requested tile and closes Settings; read the box on the main window. */
+async function measurePressed(ctx, theme, notes, results) {
   const { guest } = ctx;
+  const label = `after ${theme} press`;
   const mark = await logLength(guest);
   // the press changes the theme that the shared page keeps (ensure in lib/visual.mjs keeps its own record of it): this scenario has a page of its own (ownPage)
-  await pickTheme(guest, PRESSED);
+  await pickTheme(guest, theme);
   await sleep(1500);
   const pic = await picture(guest);
   const wins = await guest.windows();
   const settings = wins.find((w) => w.cls === SETTINGS) ?? null;
   const log = await engineLog(guest, mark);
-  notes.push(`${AFTER_PRESS}: settings window: ${settings ? `lid ${settings.lid} ${rectText(settings)} (still open after the press)` : 'none (closed after the press)'}`);
-  notes.push(`${AFTER_PRESS}: Dark tile (tile ${tileOfTheme(PRESSED)}) pressed by pickTheme; its point is not read after the press (the Settings window is closed)`);
-  notes.push(themeNote(AFTER_PRESS, `the tile of ${PRESSED} pressed`, log));
-  const reading = boxReading(AFTER_PRESS, { pic, wins, log }, notes);
+  notes.push(`${label}: settings window: ${settings ? `lid ${settings.lid} ${rectText(settings)} (still open after the press)` : 'none (closed after the press)'}`);
+  notes.push(themeNote(label, `the tile of ${theme} pressed`, log));
+  const reading = boxReading(label, { pic, wins, log }, notes);
   results.pressed = { settingsOpen: settings !== null, box: reading.box, log: reading.log, origin: reading.origin, themes: log.themes };
 }
 
 async function run(ctx) {
   const notes = [], results = {};
-  try {
-    await measure(ctx, notes, results);
-  } catch (err) {
-    notes.push(`${NO_PRESS}: not measured: ${String(err?.message ?? err).slice(0, 300)}`);
-    notes.push(`${NO_PRESS}: box origin: 未確定（計測できなかった）`);
-  } finally {
-    const closed = await closeSettings(ctx.guest).catch(() => false);
-    notes.push(`${NO_PRESS}: settings window closed: ${closed}`);
-  }
-  try {
-    await measurePressed(ctx, notes, results);
-  } catch (err) {
-    notes.push(`${AFTER_PRESS}: not measured: ${String(err?.message ?? err).slice(0, 300)}`);
-    notes.push(`${AFTER_PRESS}: box origin: 未確定（計測できなかった）`);
-  } finally {
-    const closed = await closeSettings(ctx.guest).catch(() => false);
-    notes.push(`${AFTER_PRESS}: settings window closed: ${closed}`);
+  for (const theme of THEMES) {
+    const reading = results[theme] = {};
+    for (const [phase, measurePhase] of [['before', measure], ['after', measurePressed]]) {
+      try {
+        await measurePhase(ctx, theme, notes, reading);
+      } catch (err) {
+        notes.push(`${phase} ${theme} press: not measured: ${String(err?.message ?? err).slice(0, 300)}`);
+      } finally {
+        const closed = await closeSettings(ctx.guest).catch(() => false);
+        notes.push(`${phase} ${theme} press: settings window closed: ${closed}`);
+      }
+    }
   }
   return { ok: true, engineState: (await ctx.guest.state().catch(() => null))?.state ?? null, notes, results };
 }
