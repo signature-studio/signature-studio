@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 // Issue #1379: the SizeOfImage of each plugin DLL of the installer, the input of the layout test of ss-build (plugins.rs). Usage:
 //   node tools/plugin-layout/image-sizes.mjs > inputs/plugin-image-sizes.tsv
-// Input: inputs/plugin-classes.tsv (the installer's DLLs: path, size, SHA-256) and the installer's tree lift/out-app/host (extracted by
-// app/scripts/extract-installer.mjs; not committed). The DLLs of the tree are matched by SHA-256 with the rows; a row without a DLL of the tree is left out
+// Input: inputs/plugin-classes.tsv (the installer's DLLs: path, size, SHA-256) and the installer's trees lift/out-app/host (extracted by
+// app/scripts/extract-installer.mjs; not committed), lift/out-app/host-extra/resources and lift/out-app/host-extra/plugins (extracted by
+// tools/harness/extract-resources.sh). The DLLs of the trees are matched by SHA-256 with the rows; a row without a DLL of the trees is left out
 // (the VFX folders are not extracted; the layout test reads only the plan's folders and says so when a row it needs is missing).
 // Issue #2678: the Shared\ffmpeg\x64\ DLLs of inputs/installer-files.tsv are rows too, and they are required: one of them that the tree does not have
 // stops the script (exit 1) instead of being left out, so the closure of ILVideo_x64.dll is measured whole.
 // Issue #2741: the required rows are looked for in lift/out-app/host-extra/resources too, after host (the installer's Shared\ffmpeg\x64\ DLLs are
-// extracted there); the other rows are looked for in host only, so the output gains the closure's rows and no others.
+// extracted there).
+// Issue #3139: then every row is looked for in lift/out-app/host-extra/plugins (the built-in plugins' DLLs of ci/plugin-builtin-prefixes.txt, extracted
+// there). The trees are searched in the order host, host-extra/resources (required rows only), host-extra/plugins; a tree that is absent is skipped, and
+// the output gains a row only where host lacks its DLL and a later tree has it.
 // Issue #2894: first extract the locked external installers with
 //   node tools/external-inputs/extract.mjs lift/out-app/external lift/out-app/external-vst3
 // Vital and OTT (Issue #2949) are measured from that staging tree, with the file size, SHA-256 and SizeOfImage from inputs/external-plugins.tsv.
@@ -26,6 +30,7 @@ if (process.argv.length !== 2) {
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const host = join(root, 'lift', 'out-app', 'host');
 const hostExtra = join(root, 'lift', 'out-app', 'host-extra', 'resources');
+const hostPlugins = join(root, 'lift', 'out-app', 'host-extra', 'plugins');
 const externalStage = join(root, 'lift', 'out-app', 'external-vst3');
 const rows = fs.readFileSync(join(root, 'inputs', 'plugin-classes.tsv'), 'utf8').replace(/\r\n/g, '\n').split('\n').slice(1).filter((l) => l !== '').map((l) => {
   const f = l.split('\t');
@@ -67,7 +72,7 @@ function* files(dir) {
 }
 
 const found = new Map();
-for (const [dir, wanted] of [[host, () => true], [hostExtra, (r) => r.required]]) {
+for (const [dir, wanted] of [[host, () => true], [hostExtra, (r) => r.required], [hostPlugins, () => true]]) {
   if (!fs.existsSync(dir)) continue;
   for (const p of files(dir)) {
     const size = fs.statSync(p).size;

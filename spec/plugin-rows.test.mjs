@@ -341,13 +341,15 @@ try {
   const ottPe = pe(FFMPEG.length + 1);
   const ottSizeOfImage = 0x10000 * (FFMPEG.length + 2);
   const ottSha = createHash('sha256').update(ottPe).digest('hex');
-  // 一時の木で script を走らせる。omit の DLL は木に置かない
-  const sizeRun = (omit, { wrongHash = false, image = vitalSizeOfImage } = {}) => {
+  // 一時の木で script を走らせる。omit の DLL は木に置かない。plugin(#3139): plugin-classes の 1 行を足し、その実物を host-extra/plugins にだけ置く
+  const sizeRun = (omit, { wrongHash = false, image = vitalSizeOfImage, plugin = null } = {}) => {
     const dir = fs.mkdtempSync(path.join(tmp, 'sz-'));
     fs.mkdirSync(path.join(dir, 'tools/plugin-layout'), { recursive: true });
     fs.copyFileSync(path.join(ROOT, 'tools/plugin-layout/image-sizes.mjs'), path.join(dir, 'tools/plugin-layout/image-sizes.mjs'));
     fs.mkdirSync(path.join(dir, 'inputs'));
-    fs.writeFileSync(path.join(dir, 'inputs/plugin-classes.tsv'), `パス\t大きさ\tSHA-256\n${ABSENT}\t100\t${'0'.repeat(64)}\n`);
+    const classRows = [`${ABSENT}\t100\t${'0'.repeat(64)}`];
+    if (plugin) classRows.push(`${plugin.guest}\t${plugin.bytes.length}\t${createHash('sha256').update(plugin.bytes).digest('hex')}`);
+    fs.writeFileSync(path.join(dir, 'inputs/plugin-classes.tsv'), `パス\t大きさ\tSHA-256\n${classRows.join('\n')}\n`);
     const installer = FFMPEG.map((g, i) => `${g}\t${0x200 + i}\t${createHash('sha256').update(pe(i)).digest('hex')}\tdll\t\n`);
     fs.writeFileSync(path.join(dir, 'inputs/installer-files.tsv'), `# 注釈\nguest\tbytes\tsha256\tkind\timports\n${installer.join('')}Shared\\ffmpeg\\readme.txt\t\t\tother\t\n`);
     const inventory = readRepo('inputs/external-plugins.tsv').split('\n')[0];
@@ -364,6 +366,11 @@ try {
       fs.mkdirSync(path.dirname(f), { recursive: true });
       fs.writeFileSync(f, pe(i));
     });
+    if (plugin) {
+      const f = path.join(dir, 'lift/out-app/host-extra/plugins', ...plugin.guest.split('\\'));
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, plugin.bytes);
+    }
     const r = spawnSync('node', [path.join(dir, 'tools/plugin-layout/image-sizes.mjs')], { encoding: 'utf8' });
     return { status: r.status, out: r.stdout, err: r.stderr };
   };
@@ -386,6 +393,15 @@ try {
     ok(`image-sizes: Vital の行を生成できない場合は空の標準出力と診断を返す (${reason})`,
       [run.status, run.out, run.err.includes(reason)], [1, '', true]);
   }
+  // 12. 内蔵のプラグインの木(#3139): plugin-classes の 1 行(Fruity Slicer 2 の補助 engine_x64.dll と同じ綴り)は、host に無く host-extra/plugins にだけ在れば計測され、その行が出る。
+  //     実物の DLL は置けないので、表の綴りと一時の PE(SizeOfImage は 0x10000 × (i + 1))で作る
+  const SLICER = 'Plugins\\Fruity\\Generators\\Fruity Slicer 2\\engine_x64.dll';
+  const slicerPe = pe(FFMPEG.length + 2);
+  const slicerLine = `${createHash('sha256').update(slicerPe).digest('hex')}\t${slicerPe.length}\t${0x10000 * (FFMPEG.length + 3)}\t${SLICER}`;
+  const slicerRun = sizeRun(null, { plugin: { guest: SLICER, bytes: slicerPe } });
+  ok('image-sizes(#3139): host に無く host-extra/plugins に在る plugin-classes の行は、標準出力に実測の行として出る。木に無い行は従来どおり left out',
+    [slicerRun.status, slicerRun.out.split('\n').includes(slicerLine), slicerRun.err.includes(`left out (no DLL of the tree): ${SLICER}`), slicerRun.err.includes(`left out (no DLL of the tree): ${ABSENT}`)],
+    [0, true, false, true]);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
