@@ -24,7 +24,7 @@ void ss_imp_GetPrivateProfileIntA(void);
 size_t ss_ia2_ini_put(const uint8_t *in, size_t n, const uint16_t *app, const uint16_t *key, const uint16_t *str, uint8_t *out, size_t cap);
 void ss_imp_WritePrivateProfileStringW(void);
 
-/* user32!MessageBoxW (wall ia2-W28): a modal box, a host window of ss_win.c whose owner is disabled while it is shown (Issue #2566); on an OS worker thread it stops by name; see ss_wall_ia2.c */
+/* user32!MessageBoxW (wall ia2-W28): a modal box, a host window of ss_win.c whose owner is disabled while it is shown (Issue #2566); on an OS worker thread the owner thread shows it (or 0 and a stderr line when no scheduler is linked); see ss_wall_ia2.c */
 void ss_imp_MessageBoxW(void);
 /* user32!MessageBoxA (Issue #1512, the ANSI form of the same box; the text and the caption are converted in CP_ACP, ss_locale.c) */
 void ss_imp_MessageBoxA(void);

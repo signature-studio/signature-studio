@@ -11,6 +11,7 @@
 #include "ss_wall_ia2.h"
 #include "ss_open_url.h"
 #include "ss_win.h"
+#include "ss_thread.h"
 #include "ss_input.h"
 #include "ss_gdc.h"
 #include "ss_locale.h"
@@ -118,8 +119,9 @@ int ss_ia2_path_absent(const uint16_t *u, size_t n)
  * Issue #2566 (S-msgbox-host; S-msgbox-look: CHOICES WITHOUT A SOURCE for the look, the page gives no layout): the box is a host window of ss_win.c (ss_win_host_create), owned by hWnd, with no guest window procedure and the caption as its window text (the window table lists it as the title). Its frame, caption,
  * text (one line per "\n", not wrapped) and buttons are drawn with the GDI of ss_gdi.c. The box waits in the cooperative loop of ss_win_drag_next_msg / ss_win_drag_dispatch, so the audio and the other threads go on: a message of another
  * window is dispatched as it is. The answer: a left click on a button (the press and the release on the same button, as a push button answers; a release elsewhere answers nothing), Enter = the default button, Escape = IDCANCEL, else IDNO, else IDOK (a type with none of the three ignores Escape). The box has the keyboard focus while it is shown, and the window that had it gets it back when the box closes. Tab moves the focus to the next button (after the last one, the first; the page gives no rule) and Space answers the focused button, which starts on the default button (Issue #2518). Tab and Space are key-down messages only, so Alt+Tab and Alt+Space stay with the system. The focused button has a 1-pixel frame inside its edge (a CHOICE: the page gives no look). The MB_HELP button is not modelled.
- * An OS worker thread (ss_is_os_worker: an audio thread that ss_thread_spawn_os made a pthread) cannot make the box: the window table belongs to the owner thread, and ss_win_check_thread would stop the run there.
- * So a guest's MessageBox stops by name, as every other window call of a second thread does (no answer is made without a box), and the engine's notice (ss_msgbox_notice) is written to stderr instead.
+ * An OS worker thread (ss_is_os_worker: an audio thread that ss_thread_spawn_os made a pthread) cannot make the box: the window table belongs to the owner thread (thread 0). The box is sent to thread 0
+ * instead (message_box_on_worker): the worker waits for the answer, which is the ID of the button, as a blocked Win32 call does. Without a thread scheduler nothing can be sent: the answer is 0 (failure) and one line goes to stderr.
+ * The engine's notice (ss_msgbox_notice) is not sent: an audio thread does not wait for a box, and it is written to stderr instead.
  * The last error is not touched. */
 static void msg_ascii(char *out, size_t cap, uint64_t p)
 {
@@ -437,12 +439,44 @@ static uint32_t mb_run(const char *api, uint64_t owner, mb_view *view)
     return answer;
 }
 
+/* the request an OS worker sends to the owner thread (message_box_on_worker): the strings stay on the worker's stack, which holds until the answer is given */
+typedef struct {
+    const char *api;
+    uint64_t owner;
+    uint32_t type;
+    const uint16_t *text, *cap;
+} mb_request;
+
+static uint32_t message_box(const char *api, uint64_t owner, uint32_t type, const uint16_t *text, const uint16_t *cap);
+
+/* the box of a guest call on an OS worker thread: a request with no window is sent to thread 0, which shows the box in its own message retrieval (ss_win_process_sent -> ss_msgbox_serve_sent)
+ * and returns the answer through the sent message; the worker is blocked until then (ss_thread_wait_sent). A button set the page does not list is refused here (0 and a stderr line), since the owner thread would stop the run for it. */
+static uint32_t message_box_on_worker(const char *api, uint64_t owner, uint32_t type, const uint16_t *text, const uint16_t *cap)
+{
+    mb_request req = { api, owner, type, text, cap };
+    ss_sent sm;
+
+    if ((type & 0xFu) > 6) {
+        fprintf(stderr, "fle: %s not shown (uType holds a button set that the page does not list)\n", api);
+        return 0;
+    }
+    if (!ss_thread_send || !ss_thread_wait_sent) {
+        fprintf(stderr, "fle: %s not shown (an OS worker thread cannot make the owner's window, and no thread scheduler is linked to send the box to the owner thread)\n", api);
+        return 0;
+    }
+    memset(&sm, 0, sizeof sm);
+    sm.lp = (uint64_t)(uintptr_t)&req;
+    ss_thread_send(0u, &sm);
+    ss_thread_wait_sent(api, &sm, 0u);
+    return (uint32_t)sm.result;
+}
+
 static uint32_t message_box(const char *api, uint64_t owner, uint32_t type, const uint16_t *text, const uint16_t *cap)
 {
     uint32_t kind = type & 0xFu, def = (type >> 8) & 3u, answer;
     mb_view *view;
 
-    if (ss_is_os_worker) ss_stop(api, "called from an OS worker thread: a message box is a window of the owner thread, not supported");
+    if (ss_is_os_worker) return message_box_on_worker(api, owner, type, text, cap);
     if (kind > 6) ss_stop(api, "uType holds a button set that the page does not list");
     if (def >= mb_nbtn[kind]) def = 0;
     view = malloc(sizeof *view);
@@ -495,8 +529,16 @@ void ss_imp_MessageBoxW(void)
     R[0] = message_box("MessageBoxW", R[1], (uint32_t)R[9], text, cap);
 }
 
+/* the owner thread's side of message_box_on_worker: ss_win_process_sent hands the request here (a sent message with hwnd 0) and the answer is the result of the sent message */
+void ss_msgbox_serve_sent(ss_sent *s)
+{
+    const mb_request *q = (const mb_request *)(uintptr_t)s->lp;
+
+    s->result = message_box(q->api, q->owner, q->type, q->text, q->cap);
+}
+
 /* The engine's own OK-box notice (ADR-010): the ASCII text and the caption "Signature Studio", shown as MessageBoxW shows its box, with no owner. route_listed (ss_dsound.c) calls it from a guest import.
- * A guest thread on the host thread shows the box there. On an OS worker thread (a listed device refused by pthread-worker.ts, so route_listed gets here too) the box cannot be made (see ss_imp_MessageBoxW),
+ * A guest thread on the host thread shows the box there. On an OS worker thread (a listed device refused by pthread-worker.ts, so route_listed gets here too) the box is not sent to the owner thread (see message_box_on_worker),
  * and a notice is not a reason to stop the run: the text goes to stderr. */
 void ss_msgbox_notice(const char *text)
 {
