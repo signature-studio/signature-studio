@@ -1,0 +1,5 @@
+# WavPack (Issue #2372): a helper loaded by its bare DLL name, not a Browser plugin.
+# Discover unwind entries and leaf functions reached only by relocated data pointers.
+# args --rva-tables (rva-tables.txt): the 18-entry switch table at RVA 0x6f68 has targets with no .pdata span; without it the indirect jump loses r10 and the handler traps.
+key	guest	role	sha256	size	hook	args	omit
+wavpackdll_x64.dll	Shared\wavpackdll_x64.dll	補助	3bd37cc93bb9e7bda5da35ed1784324b3d7f71c818642ed189ec306c51431bad	271672	none	--pdata --reloc-seeds --rva-tables lift/plugins/wavpack/rva-tables.txt	-

@@ -1,0 +1,6 @@
+# WavPack metadata switch (Issue #2372): the byte index table at 0x6fb0 selects
+# among 18 RVA entries at 0x6f68 for the indirect jump at 0x6ecf.
+# The switch has no .pdata span. During startup sound decoding, selector 0x21
+# reaches the unlifted leaf at 0x6f27, which forwards r10 to the handler at 0xd9b0.
+# Without this table the indirect boundary loses r10 and the handler traps at [rcx+0xc8].
+0x6f68 18
