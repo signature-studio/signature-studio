@@ -296,7 +296,7 @@ fn the_guest_setjmp_and_its_one_landing() {
         assert_eq!(is_setjmp_entry(&text, va), want, "{va:#x}");
     }
     let base = analyze_with_pdata_adjustors(&pe).unwrap();
-    let l = landings(&text, &base.insns);
+    let l = landings(&text, &base.insns, &base.resolved);
     assert_eq!(l.len(), 1, "{l:?}");
     assert_eq!(
         l[&0x1376840],
