@@ -19,6 +19,7 @@ const RESTACK_CONFLICT_RE = /^<!--\s*harness-v3:restack-conflict\s+pr=#([1-9]\d*
 const CODEQL_BLOCKED_RE =
   /^<!--\s*harness-v3:codeql-blocked\s+pr=#([1-9]\d*)\s+sha=([0-9a-f]{40})\s*-->/i;
 const OPERATOR_RESET_RE = /(?:^|\s)@oc-bridge\s+reset(?:\s|$)/i;
+const QUEUED_PR_FAILURE_SIG_RE = /\b(?:gh006|pr_queued|queued[-_\s]+for[-_\s]+merging)\b/i;
 
 const WORKER_FAILURE_STAGES = new Set<string>([
   "infra",
@@ -223,6 +224,7 @@ export const parseIssueTimeline = (
   comments: readonly LiveComment[],
   reviews: readonly LiveReview[],
   nowMs: number,
+  options?: { queuedPrNumber?: number | null },
 ): IssueTimeline => {
   const ordered = [...comments].sort((a, b) => a.createdAtMs - b.createdAtMs);
   let maxAttempt = 0;
@@ -451,6 +453,21 @@ export const parseIssueTimeline = (
         lastInfraFailureAt = null;
         lastReportWasSubstantiveFailure = false;
       } else if (r.event === "worker.failed") {
+        // GH006 / Merge Queue race: a stage="open-pr" push failure against a PR already queued in
+        // Merge Queue is NOT a substantive worker failure (leaves failure counters & decompose
+        // cadence completely untouched, matching base state-machine.ts).
+        const isQueuedOpenPrFailure =
+          r.stage === "open-pr" &&
+          ((options?.queuedPrNumber != null &&
+            (r.pr === undefined || r.pr === options.queuedPrNumber)) ||
+            QUEUED_PR_FAILURE_SIG_RE.test(r.signature ?? ""));
+        if (isQueuedOpenPrFailure) {
+          consecutiveInfraFailures = 0;
+          lastInfraSignature = null;
+          lastInfraFailureAt = null;
+          lastReportWasSubstantiveFailure = false;
+          continue;
+        }
         lastWorkerReportEvent = "failed";
         const sig = normalizeOrKeepHash(r.signature ?? "unknown-failure");
         if (r.stage === "spec") {
@@ -813,7 +830,9 @@ export const reconcileIssue = (
   const allReviews = snap.historicalPrReviews?.length
     ? [...snap.historicalPrReviews, ...(pr?.reviews ?? [])]
     : (pr?.reviews ?? []);
-  const timeline = parseIssueTimeline(snap.comments, allReviews, nowMs);
+  const timeline = parseIssueTimeline(snap.comments, allReviews, nowMs, {
+    queuedPrNumber: pr?.inMergeQueue ? pr.prNumber : null,
+  });
 
   // 1. Closed issue -> Done (+ L-126 orphan PR cleanup + replenish on completed Task).
   if (snap.state === "CLOSED") {

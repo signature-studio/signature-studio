@@ -641,8 +641,10 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     });
     const decFx1 = decAt3.effects.find((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose');
     assert.ok(decFx1);
+    assert.equal(decFx1.idempotencyKey, 'pm:decompose:101:3:1');
 
-    // Bug A regression: repeated pm decompose across an operator reset cycle MUST emit a distinct idempotencyKey
+    // Bug A regression: repeated pm decompose across an operator reset cycle MUST emit a distinct
+    // monotonic idempotencyKey (`pm:decompose:<issue>:<attempt>:<count>`)
     const afterResetComments = [
       ...mkSubstantiveComments(3, 1),
       { authorLogin: 'pycabbage', body: '@oc-bridge reset', createdAtMs: T0 - 50 * 60_000 },
@@ -677,6 +679,7 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     });
     const decFx2 = decAfterReset.effects.find((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose');
     assert.ok(decFx2);
+    assert.equal(decFx2.idempotencyKey, 'pm:decompose:101:6:1');
     assert.notEqual(decFx2.idempotencyKey, decFx1.idempotencyKey);
 
     // At 9 substantive failures with 3 prior decomposes already used -> NO 4th decompose! Launches worker instead.
@@ -3092,34 +3095,37 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       );
     }
 
-    // (m) worker.failed(stage='open-pr') with a live queued PR (GH006) parks In review with 0 worker/decompose dispatches
+    // (m) worker.failed(stage='open-pr') with a live queued PR (GH006) parks In review with 0 worker/decompose
+    // dispatches AND strictly leaves substantive/identical failure counters at 0 (both while queued with an
+    // opaque signature and after dequeue/close for GH006 signatures)!
+    const queuedOpenPrComments = [
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 1,
+          model_tier: 'primary',
+          idempotency_key: 'worker:101:1',
+        },
+        T0 - 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 1,
+          stage: 'open-pr',
+          signature: 'GH006: queued for merging cannot be updated',
+          idempotency_key: 'worker:101:1',
+        },
+        T0 - 5_000,
+      ),
+    ];
     const openPrQueued = reconcileIssue(
       makeSnap({
         projectStatus: 'In progress',
         openPr: makePr({ inMergeQueue: true }),
-        comments: [
-          dispatchComment(
-            {
-              target: 'worker',
-              issue: 101,
-              attempt: 1,
-              model_tier: 'primary',
-              idempotency_key: 'worker:101:1',
-            },
-            T0 - 60_000,
-          ),
-          reportComment(
-            {
-              event: 'worker.failed',
-              issue: 101,
-              attempt: 1,
-              stage: 'open-pr',
-              signature: 'gh006-protected-branch',
-              idempotency_key: 'worker:101:1',
-            },
-            T0 - 5_000,
-          ),
-        ],
+        comments: queuedOpenPrComments,
       }),
       { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
     );
@@ -3128,6 +3134,68 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     assert.equal(
       openPrQueued.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'dispatch-pm'),
       false,
+    );
+    const queuedTl = parseIssueTimeline(queuedOpenPrComments, [], T0, { queuedPrNumber: 501 });
+    assert.equal(queuedTl.substantiveFailures, 0, 'queued open-pr failure must not increment substantiveFailures');
+    assert.equal(queuedTl.consecutiveIdenticalFailures, 0);
+    assert.equal(queuedTl.lastFailureSignature, null);
+    assert.equal(queuedTl.lastReportWasSubstantiveFailure, false);
+    const opaqueQueuedTl = parseIssueTimeline(
+      [
+        queuedOpenPrComments[0],
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: 1,
+            stage: 'open-pr',
+            signature: 'a1b2c3d4e5f60708',
+            idempotency_key: 'worker:101:1',
+          },
+          T0 - 5_000,
+        ),
+      ],
+      [],
+      T0,
+      { queuedPrNumber: 501 },
+    );
+    assert.equal(
+      opaqueQueuedTl.substantiveFailures,
+      0,
+      'hashed open-pr failure while PR is live in Merge Queue must leave substantiveFailures unchanged',
+    );
+    // Even after dequeue (queuedPrNumber: null), GH006 open-pr failure does not inflate substantiveFailures
+    // or trip decomposeCadence (3) prematurely after 2 real failures!
+    const afterDeqComments = [
+      ...queuedOpenPrComments,
+      ...[2, 3].flatMap((a) => [
+        dispatchComment(
+          { target: 'worker', issue: 101, attempt: a, model_tier: 'primary', idempotency_key: `worker:101:${a}` },
+          T0 + a * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: a,
+            stage: 'judge',
+            signature: `real-fail-${a}`,
+            idempotency_key: `worker:101:${a}`,
+          },
+          T0 + a * 60_000 + 5_000,
+        ),
+      ]),
+    ];
+    const afterDeqTl = parseIssueTimeline(afterDeqComments, [], T0 + 300_000);
+    assert.equal(afterDeqTl.substantiveFailures, 2, 'prior GH006 queued open-pr failure must not count post-dequeue');
+    const afterDeqRes = reconcileIssue(
+      makeSnap({ projectStatus: 'In progress', openPr: null, comments: afterDeqComments }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 + 300_000 },
+    );
+    assert.equal(
+      afterDeqRes.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose'),
+      false,
+      '2 real failures + 1 prior GH006 queued open-pr failure must not trip decomposeCadence=3 early',
     );
 
     // (n) Draft agent PR is held in place (never falls through to launch a duplicate worker!)

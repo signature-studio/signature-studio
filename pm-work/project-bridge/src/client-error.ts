@@ -10,6 +10,7 @@ import { isKillSwitchEnabled } from "./cron.ts";
 import {
   dispatchWorkflow,
   fetchAllIssueComments,
+  GhHttpError,
   ghRest,
   isMissingIssueError,
   isTransientGitHubError,
@@ -52,6 +53,17 @@ const NEW_BUILD_REFILE_HITS = 3;
 const MAX_SEEN_VERSIONS = 10;
 const MAX_RAW_BYTES = 24_576;
 const BOT_SLUG = BOT_LOGINS.bridge.replace(/\[bot\]$/, "");
+const RATE_LIMIT_RE =
+  /rate limit|secondary rate limit|abuse detection|retry-after|too many requests/i;
+
+const isRetryableClientErrorError = (err: unknown): boolean => {
+  if (isTransientGitHubError(err)) return true;
+  if (err instanceof GhHttpError) {
+    if (err.status === 429) return true;
+    if (err.status === 403 && RATE_LIMIT_RE.test(err.message)) return true;
+  }
+  return false;
+};
 
 const FP_RE = /<!--\s*project-bridge:client-error\s+fingerprint=([0-9a-f]{24})\s*-->/i;
 const CLIENT_ERROR_VERDICT_RE =
@@ -791,13 +803,27 @@ export const handleClientErrorReport = async (
       // so transient PATCH errors return retryable: true BEFORE any duplicate is closed, preventing
       // permanent occurrence loss on retry), then best-effort close the duplicates!
       let mergedHigherCount = 0;
+      let mergedFirstSeen = nowIso;
+      let mergedSeenBuilds: string[] = [];
       for (const liveCand of higherLiveCandidates) {
         const dupStats = parseStatsFromIssueBody(
           liveCand.body ?? "",
           liveCand.created_at ?? nowIso,
         );
         mergedHigherCount += Math.max(dupStats.count, 1);
+        const candFirstMs = Date.parse(dupStats.firstSeen);
+        const curFirstMs = Date.parse(mergedFirstSeen);
+        if (
+          Number.isFinite(candFirstMs) &&
+          (!Number.isFinite(curFirstMs) || candFirstMs < curFirstMs)
+        ) {
+          mergedFirstSeen = dupStats.firstSeen;
+        }
+        for (const build of dupStats.seenBuildVersions) {
+          mergedSeenBuilds = appendSeenBuild(mergedSeenBuilds, build);
+        }
       }
+      mergedSeenBuilds = appendSeenBuild(mergedSeenBuilds, ver);
       if (higherLiveCandidates.length > 0) {
         await ghRest(token, "PATCH", `/repos/${BRIDGE_CONFIG.repoFull}/issues/${created.number}`, {
           body: updateClientErrorStatsBlock(
@@ -805,10 +831,10 @@ export const handleClientErrorReport = async (
             {
               fingerprint: fp!,
               count: 1 + mergedHigherCount,
-              firstSeen: nowIso,
+              firstSeen: mergedFirstSeen,
               lastSeen: nowIso,
               latestBuild: ver,
-              seenBuilds: ver ? [ver] : [],
+              seenBuilds: mergedSeenBuilds,
             },
           ),
         });
@@ -1122,7 +1148,7 @@ export const handleClientErrorReport = async (
     return {
       ok: false,
       action: "error",
-      ...(isTransientGitHubError(err) ? { retryable: true } : {}),
+      ...(isRetryableClientErrorError(err) ? { retryable: true } : {}),
       ...(fp ? { fingerprint: fp } : {}),
       reason,
     };

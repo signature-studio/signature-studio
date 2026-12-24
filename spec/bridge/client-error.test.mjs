@@ -348,6 +348,49 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
         assert.equal(searchFailWrites, 0, 'Search 5xx must fail closed with zero issue creates or PATCHes');
       },
     );
+
+    // 8. GitHub Search 429 and rate-limit 403 MUST return retryable:true (ADR-017), while
+    //    non-rate-limit permission 403 MUST NOT be marked retryable!
+    for (const tc of [
+      { status: 429, body: JSON.stringify({ message: 'Too Many Requests' }), expectRetryable: true },
+      {
+        status: 403,
+        body: JSON.stringify({ message: 'API rate limit exceeded for installation' }),
+        expectRetryable: true,
+      },
+      {
+        status: 403,
+        body: JSON.stringify({ message: 'You have exceeded a secondary rate limit' }),
+        expectRetryable: true,
+      },
+      {
+        status: 403,
+        body: JSON.stringify({ message: 'Resource not accessible by integration' }),
+        expectRetryable: false,
+      },
+    ]) {
+      let rlWrites = 0;
+      await withMockFetch(
+        async (url, init) => {
+          const u = String(url);
+          const m = init?.method ?? 'GET';
+          if (u.includes('/access_tokens')) {
+            return Response.json({ token: 'ghs_test', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+          }
+          if (u.includes('/search/issues')) {
+            return new Response(tc.body, { status: tc.status });
+          }
+          if (m === 'POST' || m === 'PATCH') rlWrites++;
+          return Response.json({});
+        },
+        async () => {
+          const res = await handleClientErrorReport(basePayload({ message: `search ${tc.status}` }), env);
+          assert.equal(res.ok, false);
+          assert.equal(Boolean(res.retryable), tc.expectRetryable, `status=${tc.status} body=${tc.body}`);
+          assert.equal(rlWrites, 0);
+        },
+      );
+    }
   });
 
   it('enforces stateless client-error redrive cap, 60s cooldown, and needs-owner escalation from GitHub comments', async () => {
