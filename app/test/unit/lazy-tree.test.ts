@@ -8,14 +8,24 @@ import { ChunkCache, ChunkedSource } from '../../src/engine/chunked-source.ts';
 import {
   ChunkIoError,
   SabChunkClient,
+  ERR_BUSY,
   ERR_LENGTH,
   ERR_STORE,
+  LOCK,
   makeChunkIoShared,
   type ChunkIoShared,
 } from '../../src/engine/chunk-io.ts';
-import { ChunkStoreError, FetchChunkStore, sha256Hex } from '../../src/engine/chunk-store.ts';
+import {
+  ChunkStoreError,
+  FetchChunkStore,
+  OpfsChunkStore,
+  sha256Hex,
+  type ChunkDirectory,
+  type ChunkStore,
+} from '../../src/engine/chunk-store.ts';
 import { HostFiles, HostFilesUnsupported, installHostFiles } from '../../src/engine/hostfiles.ts';
 import { mountLazyTree } from '../../src/engine/lazy-tree.ts';
+import { XmodLoader } from '../../src/engine/xmod.ts';
 import { parseIndex, VfsIndexError, type VfsIndex } from '../../src/engine/vfs-index.ts';
 import {
   BASE_FT,
@@ -170,10 +180,10 @@ describe('FetchChunkStore', () => {
   const resp = (b: Uint8Array, status = 200): Response =>
     new Response(status === 200 ? (b as Uint8Array<ArrayBuffer>) : null, { status });
 
-  it('gets vfs/<sha>.chk, checks length and hash, retries after a failure with the HTTP cache bypassed', async () => {
+  it('gets <chunkPrefix><sha>.chk, checks length and hash, retries after a failure with the HTTP cache bypassed', async () => {
     const seen: Array<[string, RequestInit | undefined]> = [];
     let n = 0;
-    const store = new FetchChunkStore('https://example.test/assets/x', {
+    const store = new FetchChunkStore('https://example.test/assets/x/vfs/', {
       fetchFn: (async (u: string | URL | Request, init?: RequestInit) => {
         seen.push([typeof u === 'string' ? u : u instanceof URL ? u.href : u.url, init]);
         n++;
@@ -216,11 +226,138 @@ describe('FetchChunkStore', () => {
   });
 });
 
+describe('FetchChunkStore: a try has a deadline', () => {
+  const body = pattern(2048, 9);
+  const sha = createHash('sha256').update(body).digest('hex');
+
+  it('a try that gets no answer in time is a failed try, and the tries are used up', async () => {
+    const store = new FetchChunkStore('https://e.test/', {
+      attempts: 2,
+      timeoutMs: 40,
+      fetchFn: (() => new Promise(() => {})) as typeof fetch,
+    });
+    const t0 = performance.now();
+    await expect(store.get(sha, 0, 2048)).rejects.toThrow(/no answer in 40 ms.*after 2 tries/);
+    expect(performance.now() - t0).toBeLessThan(2000);
+    expect(store.retries).toBe(1);
+  });
+
+  it('a signal that ends the wait stops the tries at once: nothing is asked again, and the get rejects as abandoned', async () => {
+    let asked = 0;
+    const store = new FetchChunkStore('https://e.test/', {
+      attempts: 3,
+      timeoutMs: 10000,
+      fetchFn: ((_u: string, init?: RequestInit) => {
+        asked++;
+        return new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(new Error('aborted'))));
+      }) as typeof fetch,
+    });
+    const ac = new AbortController();
+    const got = store.get(sha, 0, 2048, ac.signal);
+    setTimeout(() => ac.abort(), 20);
+    await expect(got).rejects.toThrow(/abandoned/);
+    expect(asked).toBe(1);
+    expect(store.retries).toBe(0);
+  });
+});
+
+class MemChunkDirectory implements ChunkDirectory {
+  readonly files = new Map<string, Uint8Array>();
+  failWrites = false;
+  async read(name: string): Promise<Uint8Array | null> {
+    const b = this.files.get(name);
+    return b ? new Uint8Array(b) : null;
+  }
+  async write(name: string, bytes: Uint8Array): Promise<void> {
+    if (this.failWrites) throw new Error('the storage quota is full');
+    this.files.set(name, new Uint8Array(bytes));
+  }
+  async remove(name: string): Promise<void> {
+    this.files.delete(name);
+  }
+}
+
+describe('OpfsChunkStore: a fetched chunk is kept and checked on every use', () => {
+  const body = pattern(2048, 9);
+  const sha = createHash('sha256').update(body).digest('hex');
+  const name = `${sha}.chk`;
+
+  function countingInner(): { inner: ChunkStore; asked: () => number } {
+    let n = 0;
+    return {
+      inner: {
+        async get(_sha, _coding, length) {
+          n++;
+          if (length !== body.length) throw new Error('wrong length asked');
+          return new Uint8Array(body);
+        },
+      },
+      asked: () => n,
+    };
+  }
+
+  it('a chunk is fetched once and answered from the directory after that', async () => {
+    const dir = new MemChunkDirectory();
+    const { inner, asked } = countingInner();
+    const store = new OpfsChunkStore(inner, dir);
+    expect(Buffer.compare(Buffer.from(await store.get(sha, 0, 2048)), Buffer.from(body))).toBe(0);
+    expect(asked()).toBe(1);
+    expect(Buffer.compare(Buffer.from(dir.files.get(name) as Uint8Array), Buffer.from(body))).toBe(0);
+    expect(Buffer.compare(Buffer.from(await store.get(sha, 0, 2048)), Buffer.from(body))).toBe(0);
+    expect(asked()).toBe(1);
+    expect(store.stats).toEqual({ kept: 1, fetched: 1, discarded: 0, unkept: 0 });
+  });
+
+  it('a kept copy with one byte changed, or of another length, is removed and the chunk is fetched again', async () => {
+    const dir = new MemChunkDirectory();
+    const { inner, asked } = countingInner();
+    const store = new OpfsChunkStore(inner, dir);
+    await store.get(sha, 0, 2048);
+    const flipped = new Uint8Array(body);
+    flipped[7] = (flipped[7] as number) ^ 1;
+    dir.files.set(name, flipped);
+    expect(Buffer.compare(Buffer.from(await store.get(sha, 0, 2048)), Buffer.from(body))).toBe(0);
+    expect(asked()).toBe(2);
+    expect(store.stats.discarded).toBe(1);
+    expect(Buffer.compare(Buffer.from(dir.files.get(name) as Uint8Array), Buffer.from(body))).toBe(0);
+    dir.files.set(name, body.subarray(0, 100));
+    expect(Buffer.compare(Buffer.from(await store.get(sha, 0, 2048)), Buffer.from(body))).toBe(0);
+    expect(asked()).toBe(3);
+    expect(store.stats.discarded).toBe(2);
+  });
+
+  it('a copy that cannot be kept (the quota is full) is served all the same and counted', async () => {
+    const dir = new MemChunkDirectory();
+    dir.failWrites = true;
+    const { inner, asked } = countingInner();
+    const store = new OpfsChunkStore(inner, dir);
+    expect(Buffer.compare(Buffer.from(await store.get(sha, 0, 2048)), Buffer.from(body))).toBe(0);
+    expect(store.stats.unkept).toBe(1);
+    expect(dir.files.size).toBe(0);
+    await store.get(sha, 0, 2048);
+    expect(asked()).toBe(2);
+  });
+
+  it('a chunk the inner store refuses is refused, and nothing is kept', async () => {
+    const dir = new MemChunkDirectory();
+    const store = new OpfsChunkStore(
+      {
+        async get() {
+          throw new ChunkStoreError('HTTP 404');
+        },
+      },
+      dir,
+    );
+    await expect(store.get(sha, 0, 2048)).rejects.toThrow(/HTTP 404/);
+    expect(dir.files.size).toBe(0);
+  });
+});
+
 function spawnIoWorker(
   shared: ChunkIoShared,
   streams: VfsIndex['streams'],
   dir: string,
-  opts: { failSha?: string[]; delayMs?: number; wrongLength?: boolean } = {},
+  opts: { failSha?: string[]; hangSha?: string[]; delayMs?: number; wrongLength?: boolean } = {},
 ): Promise<{ w: Worker; done: Promise<number> }> {
   return new Promise((resolve, reject) => {
     const w = new Worker(new URL('./helpers/chunk-io-node-worker.ts', import.meta.url), {
@@ -303,13 +440,97 @@ describe('SabChunkClient + serveChunkIo in a real worker thread (Atomics.wait on
     await w.terminate();
   });
 
-  it('no I/O Worker: the engine thread gives up after the timeout instead of waiting for ever, and the channel stays closed', () => {
+  it('no I/O Worker: the engine thread gives up after the timeout instead of waiting for ever, and the next request is asked again (the channel is not closed)', () => {
     const shared = makeChunkIoShared(4096);
     const client = new SabChunkClient(shared, { timeoutMs: 150 });
     const t0 = performance.now();
     expect(() => client.fetchChunk(0, 0)).toThrow(/no reply/);
     expect(performance.now() - t0).toBeGreaterThanOrEqual(140);
-    expect(() => client.fetchChunk(0, 0)).toThrow(/not idle/);
+    expect(() => client.fetchChunk(0, 0)).toThrow(/no reply/);
+    expect(Atomics.load(new Int32Array(shared.ctrl), LOCK)).toBe(0);
+  });
+
+  it('beforeWait runs once before each request blocks, while the channel is still free for it', () => {
+    const shared = makeChunkIoShared(4096);
+    const lockAtCall: number[] = [];
+    const client = new SabChunkClient(shared, {
+      timeoutMs: 50,
+      beforeWait: () => lockAtCall.push(Atomics.load(new Int32Array(shared.ctrl), LOCK)),
+    });
+    expect(() => client.fetchChunk(0, 0)).toThrow(/no reply/);
+    expect(() => client.fetchChunk(0, 1)).toThrow(/no reply/);
+    expect(lockAtCall).toEqual([0, 0]);
+  });
+
+  it('a reply that comes after its request gave up is not taken for the next request', async () => {
+    const shared = makeChunkIoShared(4096);
+    const { w, done } = await spawnIoWorker(shared, idx.streams, dir, { delayMs: 300 });
+    const impatient = new SabChunkClient(shared, { timeoutMs: 80 });
+    expect(() => impatient.fetchChunk(0, 0)).toThrow(/no reply/);
+    const patient = new SabChunkClient(shared, { timeoutMs: 10000 });
+    const got = patient.fetchChunk(1, 1);
+    expect(await sha256Hex(got)).toBe(idx.streams[1]?.chunks[1]);
+    patient.close();
+    await done;
+    await w.terminate();
+  });
+
+  it('a fetch that never answers is given up by its engine thread, the I/O Worker stops that fetch, and the next chunk is answered within its own deadline', async () => {
+    const shared = makeChunkIoShared(4096);
+    const hung = idx.streams[0]?.chunks[0] as string;
+    const { w, done } = await spawnIoWorker(shared, idx.streams, dir, { hangSha: [hung] });
+    const client = new SabChunkClient(shared, { timeoutMs: 200 });
+    expect(() => client.fetchChunk(0, 0)).toThrow(/no reply/);
+    const got = client.fetchChunk(1, 1);
+    expect(await sha256Hex(got)).toBe(idx.streams[1]?.chunks[1]);
+    client.close();
+    await done;
+    await w.terminate();
+  });
+
+  it('several engine threads share the channel: their requests are taken one at a time, and each thread gets the bytes it asked for', async () => {
+    const shared = makeChunkIoShared(4096);
+    const { w, done } = await spawnIoWorker(shared, idx.streams, dir);
+    const rounds = 4;
+    const clients = [0, 1].map(
+      () =>
+        new Worker(new URL('./helpers/chunk-client-node-worker.ts', import.meta.url), {
+          workerData: { shared, streams: idx.streams, rounds },
+        }),
+    );
+    const results = await Promise.all(
+      clients.map(
+        (c) =>
+          new Promise<{ n: number; bad: number }>((resolve, reject) => {
+            c.on('message', (m: { n: number; bad: number }) => resolve(m));
+            c.on('error', reject);
+          }),
+      ),
+    );
+    const total = idx.streams.reduce((a, s) => a + s.chunks.length, 0);
+    expect(results).toEqual([
+      { n: rounds * total, bad: 0 },
+      { n: rounds * total, bad: 0 },
+    ]);
+    const closer = new SabChunkClient(shared);
+    closer.close();
+    expect(await done).toBe(2 * rounds * total);
+    await Promise.all(clients.map((c) => c.terminate()));
+    await w.terminate();
+  });
+
+  it('a channel held by another engine thread past the timeout is an ERR_BUSY error for this request only', () => {
+    const shared = makeChunkIoShared(4096);
+    Atomics.store(new Int32Array(shared.ctrl), LOCK, 1);
+    const client = new SabChunkClient(shared, { timeoutMs: 60 });
+    try {
+      client.fetchChunk(0, 0);
+      expect.unreachable();
+    } catch (e) {
+      expect(e).toBeInstanceOf(ChunkIoError);
+      expect((e as ChunkIoError).code).toBe(ERR_BUSY);
+    }
+    Atomics.store(new Int32Array(shared.ctrl), LOCK, 0);
   });
 
   it('a store that gives a chunk of the wrong length is an ERR_LENGTH error (not a short read)', async () => {
@@ -424,6 +645,29 @@ describe('HostFiles: lazy streams are persistent host files read with pread', ()
     r.files.close();
     expect(r.files.has('/data/seed/vfs/small-bin')).toBe(false);
     expect(r.sc.__syscall_stat64!(r.str(100, '/data/seed/vfs/small-bin'), 800)).toBe(-ENOENT);
+  });
+});
+
+describe('the lazy tree on the OS workers: the sync descriptor is posted to them as it is', () => {
+  it('a loader with a tree gives a descriptor that structuredClone (postMessage) accepts: the engine thread client, which holds a function, is not sent', () => {
+    const shared = makeChunkIoShared(16);
+    const client = new SabChunkClient(shared, { beforeWait: () => {} });
+    const tree = { index: new Uint8Array(0), shared, client };
+    const loader = new XmodLoader(
+      '/data',
+      [],
+      () => null,
+      () => null,
+      undefined,
+      [],
+      undefined,
+      tree,
+    );
+    const desc = loader.getSyncDescriptor();
+    const copy = structuredClone(desc);
+    expect(Object.keys(copy.vfs ?? {}).sort()).toEqual(['index', 'shared']);
+    expect(copy.vfs?.shared.ctrl).toBeInstanceOf(SharedArrayBuffer);
+    expect(copy.vfs?.shared.data).toBeInstanceOf(SharedArrayBuffer);
   });
 });
 

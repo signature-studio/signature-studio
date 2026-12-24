@@ -2,6 +2,7 @@
 // On the guest's first LoadLibrary, ss_xmod_load reads the lazy wasm in place
 // and instantiates it with the current engine instance's C exports.
 import { LazyDownloadError, type LazyFileMeta, type LazyFileSource, type LazyShared } from './lazy-file.ts';
+import type { LazyTreeSync } from './lazy-tree.ts';
 
 /** a plugin module compiled on some worker, keyed by its lazy file index */
 export interface CompiledXmodModule {
@@ -21,7 +22,7 @@ export interface XmodReleasedMessage {
   t: 'xmod-released';
 }
 
-/** what an OS worker needs to mirror the loaded xmod plugins: the lazy files' metadata, the shared state/byte block (no file data), the modules already compiled, and the worker's owner id */
+/** what an OS worker needs to mirror the loaded xmod plugins: the lazy files' metadata, the shared state/byte block (no file data), the modules already compiled, the worker's owner id, and the lazy install tree (decision 0314) when the bundle has one */
 export interface XmodSyncDescriptor {
   root: string;
   lazy: LazyFileMeta[];
@@ -29,6 +30,7 @@ export interface XmodSyncDescriptor {
   syncSab: SharedArrayBuffer;
   compiledModules: CompiledXmodModule[];
   owner: number;
+  vfs: LazyTreeSync | null;
 }
 
 /** a plugin file that this worker cannot load: its bytes are short, or its module does not match the engine (its imports or its exports). loadAt answers -1 for it. */
@@ -87,6 +89,7 @@ export class XmodLoader {
   private readonly syncSab: SharedArrayBuffer;
   private readonly syncView: Int32Array;
   private readonly owner: number;
+  private readonly vfs: LazyTreeSync | null;
   private readonly compiled = new Map<number, WebAssembly.Module>();
   /** plugins that another worker compiles or has compiled, and that this worker has not instantiated yet: the next sync instantiates them */
   private readonly deferred = new Set<number>();
@@ -107,9 +110,11 @@ export class XmodLoader {
     syncSab?: SharedArrayBuffer,
     compiledModules: ReadonlyArray<CompiledXmodModule> = [],
     owner?: number,
+    vfs: LazyTreeSync | null = null,
   ) {
     this.root = root;
     this.lazy = lazy;
+    this.vfs = vfs;
     this.engineExports = engineExports;
     this.memory = memory;
     this.syncSab = syncSab ?? new SharedArrayBuffer((XMOD_STATE_BASE + lazy.length) * 4);
@@ -127,6 +132,8 @@ export class XmodLoader {
       syncSab: this.syncSab,
       compiledModules: [...this.compiled].map(([lazyIdx, module]) => ({ lazyIdx, module })),
       owner: this.allocateOwner(),
+      // the descriptor is posted to the OS workers: the tree's client (it holds a function) stays in this thread, and each worker makes its own
+      vfs: this.vfs ? { index: this.vfs.index, shared: this.vfs.shared } : null,
     };
   }
 

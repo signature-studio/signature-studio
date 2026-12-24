@@ -257,6 +257,45 @@ describe('manifest schema 1: the lazy files (Issue #1314: downloaded after the e
   });
 });
 
+describe('manifest schema 1: the lazy install tree (decision 0314)', () => {
+  const withTree = (tree: unknown) => {
+    const m = good() as any;
+    m.vfsTree = tree;
+    return m;
+  };
+  const tree = () => ({
+    index: asset('/assets/ss/tree/vfs/index.bin'),
+    chunkPrefix: '/assets/ss/tree/vfs/',
+    chunks: 2,
+  });
+
+  it('accepts a tree with its index, the prefix of its chunks and their count, and a manifest without one', () => {
+    expect(validateManifest(withTree(tree())).ok).toBe(true);
+    expect(validateManifest(good()).ok).toBe(true);
+  });
+
+  it('rejects a chunk prefix without its trailing slash, a prefix on another origin, and an index without its SHA-256', () => {
+    const noSlash = withTree({ ...tree(), chunkPrefix: '/assets/ss/tree/vfs' });
+    const r1 = validateManifest(noSlash);
+    expect(r1.ok).toBe(false);
+    if (!r1.ok) expect(r1.errors.map((e) => e.path)).toContain('/vfsTree/chunkPrefix');
+    expect(validateManifest(withTree({ ...tree(), chunkPrefix: 'https://cdn.example.com/tree/' })).ok).toBe(false);
+    const t = tree() as any;
+    delete t.index.sha256;
+    expect(validateManifest(withTree(t)).ok).toBe(false);
+  });
+
+  it('rejects an index that is not under the chunk prefix, a compressed index, and a chunk count that is not a count', () => {
+    const r = validateManifest(withTree({ ...tree(), chunkPrefix: '/assets/ss/other/' }));
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.errors.map((e) => e.path)).toContain('/vfsTree/index/url');
+    const gz = tree() as any;
+    gz.index.compression = 'gzip';
+    expect(validateManifest(withTree(gz)).ok).toBe(false);
+    expect(validateManifest(withTree({ ...tree(), chunks: -1 })).ok).toBe(false);
+  });
+});
+
 describe('manifest schema 1: the options of the engine', () => {
   const badOpt = (label: string, mutate: (m: any) => void, path: string, text?: string) =>
     it(`rejects: ${label}`, () => {

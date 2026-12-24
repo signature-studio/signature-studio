@@ -19,6 +19,8 @@ import { guestUserFiles } from './guest-user-files.ts';
 import { HostFiles, installHostFiles } from './hostfiles.ts';
 import { hasJspi, wrapPromising, wrapSuspending } from './jspi.ts';
 import { LazyByteClient, LazyFileSource } from './lazy-file.ts';
+import { SabChunkClient } from './chunk-io.ts';
+import { mountLazyTree } from './lazy-tree.ts';
 import { MidiPortTable, pthreadMidiImports } from './midi-ports.ts';
 import { isFileOp } from './reg-journal.ts';
 import { releaseThreadJoin } from './thread-done.ts';
@@ -69,6 +71,8 @@ export interface PthreadWorkerInit {
 }
 
 let activeXmod: XmodLoader | null = null;
+/** Decision 0314: the decoded chunks one OS thread keeps for the lazy install tree (the engine thread keeps the default budget) */
+const PTHREAD_TREE_CACHE_BYTES = 16 * 1024 * 1024;
 
 self.onmessage = (ev: MessageEvent<PthreadWorkerInit | XmodModuleMessage | XmodReleasedMessage>) => {
   const msg = ev.data;
@@ -156,6 +160,15 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
   const lazyClient = xmodDesc.lazyShared ? new LazyByteClient(xmodDesc.lazyShared) : null;
   const lazySources = lazyClient ? xmodDesc.lazy.map((l) => new LazyFileSource(l, lazyClient)) : [];
   for (const lf of lazySources) hostFiles.addPersistent(`${xmodDesc.root}/${lf.path}`, lf);
+  // Decision 0314: the lazy install tree of the bundle, read by this thread through the same channel (each thread keeps its own chunk cache)
+  if (xmodDesc.vfs)
+    mountLazyTree(
+      hostFiles,
+      xmodDesc.root,
+      xmodDesc.vfs.index,
+      new SabChunkClient(xmodDesc.vfs.shared),
+      PTHREAD_TREE_CACHE_BYTES,
+    );
   const xmodLoader = new XmodLoader(
     xmodDesc.root,
     lazySources,

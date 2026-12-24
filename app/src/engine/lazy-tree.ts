@@ -3,7 +3,7 @@
 
 import { MemorySource, type HostFiles } from './hostfiles.ts';
 import { ChunkCache, ChunkedSource } from './chunked-source.ts';
-import type { ChunkClient } from './chunk-io.ts';
+import type { ChunkClient, ChunkIoShared } from './chunk-io.ts';
 import { parseIndex, type VfsIndex } from './vfs-index.ts';
 
 export interface MountedLazyTree {
@@ -11,6 +11,12 @@ export interface MountedLazyTree {
   cache: ChunkCache;
   /** the host file names that were added: the index and one per stream */
   paths: string[];
+}
+
+/** what an engine thread needs to mount the tree: the index's bytes, and the shared block of the channel to the I/O Worker (chunk-io.ts). The engine Worker hands it to its OS pthreads (xmod.ts) */
+export interface LazyTreeSync {
+  index: Uint8Array;
+  shared: ChunkIoShared;
 }
 
 /**

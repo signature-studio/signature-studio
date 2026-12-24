@@ -5,6 +5,8 @@
 import { validate, type Schema, type ValidationError } from './schema.ts';
 
 export const MANIFEST_SCHEMA_VERSION = 1;
+/** the most chunk objects one lazy install tree names (the reader's limit is 16 streams of 65,536 entries; the chunks of a 1 MiB size fit in this) */
+const VFS_MAX_CHUNK_COUNT = 1 << 20;
 
 export type Compression = 'identity' | 'gzip' | 'br';
 /** the format tag of the engine (one engine: the lifted Signature Studio engine) */
@@ -39,6 +41,18 @@ export interface PackRef extends AssetRef {
 export interface LazyRef extends AssetRef {
   name: string;
   path: string;
+}
+
+/**
+ * The lazy install tree (decision 0314, FLVFSIX1 v1; the format is read by src/engine/vfs-index.ts): the index `index` (identity, no Content-Encoding) names every file and
+ * directory of the tree and the SHA-256 of each chunk. A chunk object is `<chunkPrefix><sha256>.chk`: brotli-coded chunks are served with Content-Encoding br, the others as they are.
+ * `chunks` is the number of distinct chunk objects the index names (a count for the progress display and the checks; the index is the list).
+ */
+export interface VfsTreeRef {
+  index: AssetRef;
+  /** the URL prefix of the chunk objects, on this origin, ending with / */
+  chunkPrefix: string;
+  chunks: number;
 }
 
 /** One note for a known way the engine stops: when the engine's stop message contains `contains`, the UI adds `note` to what it says. */
@@ -89,6 +103,8 @@ export interface Manifest {
   dllPack: PackRef;
   /** Issue #1314: the files that are downloaded after the engine has started (everything above is downloaded before it). Absent in a bundle of an older build: none. */
   lazy?: LazyRef[];
+  /** Decision 0314: the lazy install tree (lazy-tree.ts), mounted at the engine's start. Absent: no tree. */
+  vfsTree?: VfsTreeRef;
 }
 
 const sha256Schema: Schema = { type: 'string', pattern: '^[0-9a-f]{64}$' };
@@ -113,6 +129,17 @@ const packSchema: Schema = {
   required: ['url', 'size', 'sha256', 'compression', 'format'],
   additionalProperties: false,
   properties: { ...assetProps, format: { type: 'string', enum: ['sspack1', 'ssseedp1'] } },
+};
+
+const vfsTreeSchema: Schema = {
+  type: 'object',
+  required: ['index', 'chunkPrefix', 'chunks'],
+  additionalProperties: false,
+  properties: {
+    index: { ...assetSchema, properties: { ...assetProps, compression: { type: 'string', enum: ['identity'] } } },
+    chunkPrefix: { type: 'string', format: 'same-origin-url', pattern: '/$', maxLength: 512 },
+    chunks: nonNegInt(VFS_MAX_CHUNK_COUNT),
+  },
 };
 
 const lazySchema: Schema = {
@@ -158,6 +185,7 @@ export const MANIFEST_SCHEMA: Schema = {
     seedPack: packSchema,
     dllPack: packSchema,
     lazy: { type: 'array', maxItems: 1536, items: lazySchema },
+    vfsTree: vfsTreeSchema,
   },
 };
 
@@ -225,6 +253,11 @@ export function validateManifest(input: unknown): ManifestResult {
       if (paths.has(l.path)) errors.push({ path: `/lazy/${i}/path`, message: 'is listed twice' });
       paths.add(l.path);
     });
+    if (m.vfsTree && !m.vfsTree.index.url.startsWith(m.vfsTree.chunkPrefix))
+      errors.push({
+        path: '/vfsTree/index/url',
+        message: 'must lie under vfsTree.chunkPrefix (the chunks and the index are one directory)',
+      });
   }
   return errors.length === 0 ? { ok: true, manifest: input as Manifest } : { ok: false, errors };
 }
