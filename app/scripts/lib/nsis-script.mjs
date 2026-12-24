@@ -3,6 +3,7 @@
 import {
   EW_CREATEDIR,
   EW_EXTRACTFILE,
+  NON_BRANCH_UNKNOWN_OPCODES,
   OP_ASSIGNVAR,
   classifyOpcode,
   entrySize,
@@ -172,8 +173,9 @@ export function registerIndex(name) {
 const landingCache = new WeakMap();
 
 // The jump targets of the script: a Map from each landing entry t to the operands that give it, [{ n, op, operandIndex, value }] in the order of
-// the instructions. Every operand v > 0 of an unclassified opcode is a potential jump target, even outside the extraction's section. The operands
-// of a classified opcode are not jumps (EW_SETFILEATTRIBUTES takes a string and attributes, spec/nsis-source-evidence.tsv 用途 2), so they add no landing.
+// the instructions. Every operand v > 0 of an unclassified opcode is a potential jump target, even outside the extraction's section, except the
+// numbers of NON_BRANCH_UNKNOWN_OPCODES (33: spec/nsis-source-evidence.tsv 用途 3). The operands of a classified opcode are not jumps
+// (EW_SETFILEATTRIBUTES takes a string and attributes, spec/nsis-source-evidence.tsv 用途 2), so they add no landing.
 // v is read as the entry itself. Standard NSIS encodes a jump as the entry + 1 (exec.c line 300); whether this installer does is not verified.
 // operandIndex is the index of the operand in the instruction (0..5), n the entry of the instruction, and value = t.
 function landingSources(script) {
@@ -181,7 +183,7 @@ function landingSources(script) {
   if (sources === undefined) {
     sources = new Map();
     script.words.forEach(([op, ...operands], n) => {
-      if (classifyOpcode(op).cls !== 'unknown') return;
+      if (classifyOpcode(op).cls !== 'unknown' || NON_BRANCH_UNKNOWN_OPCODES.includes(op)) return;
       operands.forEach((v, operandIndex) => {
         if (v > 0 && v < script.words.length) {
           const list = sources.get(v) ?? [];
@@ -274,6 +276,7 @@ export function installTree(script, instdir = DEFAULT_INSTDIR, unresolved = null
 }
 
 const OUTDIR_VAR = 22;
+const UNDERSCORE_OUTDIR_VAR = 31;
 
 // The nearest SetOutPath (OP_CREATEDIR with the flag 1) before entry n, searched down to floor: { entry, stop }. Only opcodes of class a and
 // OP_ASSIGNVAR of other variables pass. entry is null when none is found, and stop then gives why: 'outdir-assigned' (an assignment to $OUTDIR),
@@ -297,15 +300,29 @@ function setOutPathOf(script, n, floor) {
   return { entry: null, stop: 'no-setoutpath' };
 }
 
+// The $_OUTDIR in effect at entry n of the code outside every section: { dir, stop }. $_OUTDIR is the $OUTDIR that the nearest
+// `Assign $_OUTDIR $OUTDIR` before n saved (assignmentOf, with its stops), so dir is the $OUTDIR in effect at that assignment (outdirAt). A value
+// other than $OUTDIR is not tracked here: stop 'underscore-outdir-value'.
+function underscoreOutdirAt(script, n, instdir) {
+  const a = assignmentOf(script, n, 0, UNDERSCORE_OUTDIR_VAR);
+  if (a.entry === null) return { dir: null, stop: a.stop };
+  if (script.string(script.words[a.entry][2]) !== '$OUTDIR') return { dir: null, stop: 'underscore-outdir-value' };
+  return outdirAt(script, a.entry, instdir);
+}
+
 // The $OUTDIR in effect at entry n of the code outside every section: { dir, stop }. dir is the path of its SetOutPath with $INSTDIR expanded.
-// When that path refers to $OUTDIR, the $OUTDIR in effect at that SetOutPath is derived the same way and put in its place, so a chain of
-// SetOutPath is followed. dir is null, with stop (setOutPathOf's stop, or 'outdir-token' when that path refers to $_OUTDIR: its value is not
-// tracked here), when it is not derived.
+// When that path refers to $_OUTDIR or $OUTDIR, the $_OUTDIR (underscoreOutdirAt) or the $OUTDIR in effect at that SetOutPath is derived the same
+// way and put in its place, so a chain of SetOutPath is followed. dir is null, with stop (setOutPathOf's stop, or underscoreOutdirAt's), when it
+// is not derived.
 function outdirAt(script, n, instdir) {
   const k = setOutPathOf(script, n, 0);
   if (k.entry === null) return { dir: null, stop: k.stop };
   let dir = script.string(script.words[k.entry][1]);
-  if (/\$_OUTDIR/i.test(dir)) return { dir: null, stop: 'outdir-token' };
+  if (/\$_OUTDIR/i.test(dir)) {
+    const saved = underscoreOutdirAt(script, k.entry, instdir);
+    if (saved.dir === null) return saved;
+    dir = dir.split('$_OUTDIR').join(saved.dir);
+  }
   if (/\$OUTDIR/i.test(dir)) {
     const outer = outdirAt(script, k.entry, instdir);
     if (outer.dir === null) return outer;
@@ -319,7 +336,7 @@ function outdirAt(script, n, instdir) {
  * before n (a register's value at the SetOutPath before its assignment). Fail closed: guest is null when any opcode between the SetOutPath and n may
  * change $OUTDIR or a register, when a jump lands in that range, when the value refers to $_OUTDIR, $TEMP or $PLUGINSDIR, when the path is not under
  * instdir, or when a segment of it is empty, '.' or '..'. stop then gives why: the stop of assignmentOf or of setOutPathOf, or 'underscore-outdir',
- * 'outdir-token', 'temp-or-pluginsdir', 'outside-instdir' or 'unsafe-segment'. stop is '' when guest is derived. An unresolved NSIS token left in the
+ * 'underscore-outdir-value', 'temp-or-pluginsdir', 'outside-instdir' or 'unsafe-segment'. stop is '' when guest is derived. An unresolved NSIS token left in the
  * guest is not rejected here: the caller checks it with assertSafeGuest, which knows the token boundaries (a literal name such as '$100 Bill.wav').
  * Unlike installTree, a name that begins with $OUTDIR without a register is not expanded here: the absolute-path test then rejects it (fail closed). */
 export function outsideSectionGuest(script, n, instdir) {

@@ -384,6 +384,25 @@ try {
     fs.readFileSync(path.join(wavOut, 'Data/Func/$100 Bill.wav'), 'utf8'),
   ], [0, 'wav bytes']);
 
+  // 節の外の $_OUTDIR: 直前の Assign $_OUTDIR $OUTDIR の時点の出力先(Data)の下の Sub を指す。間に別の SetOutPath(Func)があっても Data\Sub\x.wav に導く
+  const chainInst = path.join(T, 'placed-outdir-chain.exe');
+  fs.writeFileSync(chainInst, nsisInstaller([{ dir: 'Data', name: 'a.dat', data: Buffer.from('section a') }], {
+    outsideData: [Buffer.from('chain wav')],
+    outsideOps: [
+      (str) => [11, str('$INSTDIR\\Data'), 1, 0, 0, 0, 0],
+      (str) => [27, 31, str('$OUTDIR'), 0, 0, 0, 0],
+      (str) => [11, str('$INSTDIR\\Data\\Func'), 1, 0, 0, 0, 0],
+      (str) => [11, str('$_OUTDIR\\Sub'), 1, 0, 0, 0, 0],
+      (str, n, offs) => [20, 1, str('x.wav'), offs[0], 0, 0, 0],
+    ],
+  }));
+  const chainOut = path.join(T, 'placed-outdir-chain-out');
+  const chainRun = spawnSync(process.execPath, [TOOL, chainInst, chainOut, '--all'], { encoding: 'utf8' });
+  ok('CLI --all: $_OUTDIR の連鎖で導けた宛先(Data\\Sub\\x.wav)を展開し、終了コード 0 で中身を書く', [
+    chainRun.status,
+    fs.readFileSync(path.join(chainOut, 'Data/Sub/x.wav'), 'utf8'),
+  ], [0, 'chain wav']);
+
   // 節の範囲が重なり、命令 1 を 2 つの節が展開する(行は 2 件)。照合(assertExtractPartition)が二重を見つけ、何も書かずに止まる
   const overlapInst = path.join(T, 'overlap-sections.exe');
   fs.writeFileSync(overlapInst, nsisInstaller([{ dir: 'Data', name: 'a.dat', data: Buffer.from('overlap') }], { rawSections: [[1, 1]] }));

@@ -13,6 +13,9 @@
 #   同じ番号 11（CREATEDIR）と 20（EXTRACTFILE）は標準と一致する（nsis-opcodes.test.mjs が fileform.h の表と照合する）。
 #   このインストーラの生ヒストグラム（追跡外の生成物 lift/out-app/host-extra/resources/OPCODES.tsv。lift/out-app/ は .gitignore）: 10 は 28928 回、20 は 27574 回。差の 1354 は 3834 行など他の生成箇所の分と見られる（推定）。
 #   未確認: このチェックアウトに元のインストーラが無いため、このインストーラの 10 の操作数の実値は見ていない。RESIDUALS.tsv の unknown-opcode:10 が消えることは #2954 の残余再実行で確かめる。
+# 用途 3（番号 30 と 33 の飛び先。nsis-script.mjs の landingSources、nsis.mjs の NON_BRANCH_UNKNOWN_OPCODES）: このインストーラは代入だけが標準の 25 でなく 27 なので、標準の番号に 2 を足すと仮定する。すると 28・30・33 は標準の STRCMP（26）・INTCMP（28）・PUSHPOP（31）に当たる。この対応は未確認。
+#   標準の戻り値（exec.c）: EW_STRCMP は操作数 2・3 を飛び先として返す（689・696 行）。EW_INTCMP は操作数 2・3・4 を返す（724・725・739 行）。EW_PUSHPOP は戻り値を持たず、操作数 0 を文字列として積む（806 行）。
+#   仮定のもとで、番号 33 は飛ばないので飛び先の候補から外す。番号 30 は INTCMP の等しいときの飛び先になり得るので外さない。実インストーラの番号の意味は #2954 の残余再実行で確かめる。
 # line: 取得した本文の行番号（1 始まり）。text は行の本文（前後の空白を除く）。
 file	line	text
 Source/script.cpp	3834	ent.which=EW_SETFILEATTRIBUTES;
@@ -31,3 +34,12 @@ Source/script.cpp	5469	ent.offsets[0]=add_string(name_override?name_override:buf
 Source/script.cpp	5470	ent.offsets[1]=GetFileAttributes(newfn);
 Source/script.cpp	5505	int ndc = add_asciistring(_T("."));
 Source/script.cpp	5509	if (add_entry_direct(EW_SETFILEATTRIBUTES, ndc, attr) != PS_OK)
+Source/exehead/exec.c	683	case EW_STRCMP:
+Source/exehead/exec.c	689	if (!lstrcmpi(buf2,buf3)) return parm2;
+Source/exehead/exec.c	696	return parm3;
+Source/exehead/exec.c	714	case EW_INTCMP:
+Source/exehead/exec.c	724	if ((signed int)v < (signed int)v2) return parm3;
+Source/exehead/exec.c	725	if ((signed int)v > (signed int)v2) return parm4;
+Source/exehead/exec.c	739	return parm2;
+Source/exehead/exec.c	774	case EW_PUSHPOP:
+Source/exehead/exec.c	806	GetNSISString(s->text,parm0);
