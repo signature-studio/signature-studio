@@ -275,6 +275,10 @@ void ss_imp_OutputDebugStringW(void)
     ss_proc_check_thread("OutputDebugStringW");
 }
 
+/* Issue #3114: the recent GetFileAttributesW and GetProcAddress results (ss_vfs.c, ss_modules.c). Weak: a program that links neither file keeps the stop line as before. */
+void ss_vfs_attr_trace_text(char *out, size_t cap) __attribute__((weak));
+void ss_modules_proc_trace_text(char *out, size_t cap) __attribute__((weak));
+
 /* ---- Requests to end the process ----
  * Reaching one of these means the program asked to stop. Returning would let it run on after an exit
  * request, and a clean exit would hide that the run ended there, so the run is stopped with a message
@@ -282,12 +286,14 @@ void ss_imp_OutputDebugStringW(void)
  * does not catch an exit request (Issue #2515). */
 void ss_imp_ExitProcess(void)
 {
-    char why[160];
+    char why[4096];
 
     /* Issue #1499 (Phase B): a program started by ShellExecute (ss_realmod.c) is a thread of this engine: its ExitProcess ends that thread only, and returns here
      * only when the running thread is not a program's. */
     if (SS_REALMOD_PRESENT()) ss_realmod_program_end((uint32_t)R[1]);
     snprintf(why, sizeof why, "the program asked to end the process (exit code %u); stopped here, not exited", (unsigned)(uint32_t)R[1]);
+    if (ss_vfs_attr_trace_text) ss_vfs_attr_trace_text(why, sizeof why);
+    if (ss_modules_proc_trace_text) ss_modules_proc_trace_text(why, sizeof why);
     ss_stop_process_end("ExitProcess", why);
 }
 

@@ -20930,3 +20930,259 @@ fn heartcore_named_stops_are_the_documented_set() {
         "named stops of the HeartCore walls (ss_wall_heartcore.c, ss_wall_net.c, ss_user_nowin.c)"
     );
 }
+
+/// Issue #3114: the stop line of ExitProcess keeps its text and adds the last GetFileAttributesW and GetProcAddress results, each with its
+/// return value and GetLastError. ss_vfs.c, ss_modules.c and ss_proc.c are linked with ss_load.c; the rest of the runtime stays unresolved.
+const C_EXIT_TRACE_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_modules.h"
+#include "ss_load.h"
+#include "ss_proc.h"
+#include "ss_vfs.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+static uint32_t g_last_err;
+static uint16_t g_wbuf[256];
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_stop_process_end(const char *api, const char *why)
+{
+    printf("STOP %s: %s\n", api, why);
+    exit(0);
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_err = code;
+}
+
+uint32_t ss_get_last_error(void)
+{
+    return g_last_err;
+}
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = ss_w_len(s);
+    uint16_t *out;
+
+    if (n > maxlen) ss_stop(api, "too long");
+    out = (uint16_t *)malloc((n + 1u) * sizeof(uint16_t));
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof(uint16_t));
+    if (len) *len = n;
+    return out;
+}
+
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+int ss_w_icmp(const uint16_t *a, size_t an, const uint16_t *b, size_t bn)
+{
+    size_t i, n = an < bn ? an : bn;
+    for (i = 0; i < n; i++) {
+        uint16_t x = ss_w_fold(a[i]), y = ss_w_fold(b[i]);
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return an < bn ? -1 : (an > bn ? 1 : 0);
+}
+
+int ss_win_api_trace_on(void)
+{
+    return 0;
+}
+
+typedef struct {
+    const uint16_t *ptr;
+    size_t len;
+} ss_rt_wslice;
+
+static int is_sep16(uint16_t c)
+{
+    return c == '\\' || c == '/';
+}
+
+int32_t ss_rt_is_windows_device(const uint16_t *c, size_t cl)
+{
+    static const char *const names[] = { "CON", "PRN", "AUX", "NUL" };
+    size_t k, i;
+    for (k = 0; k < sizeof names / sizeof names[0]; k++) {
+        size_t nl = strlen(names[k]);
+        if (cl != nl) continue;
+        for (i = 0; i < nl && ss_w_fold(c[i]) == ss_w_fold((uint16_t)(unsigned char)names[k][i]); i++) {
+        }
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+
+int32_t ss_rt_path_parse(const uint16_t *s, size_t len, int32_t wild, const ss_rt_wslice *cwd, size_t cwd_n,
+                         ss_rt_wslice *out, size_t out_cap, size_t *out_n, int32_t *out_trail, int32_t *out_wild)
+{
+    size_t n = 0, i = 0, k;
+    *out_n = 0;
+    *out_trail = 0;
+    *out_wild = 0;
+    if (len == 0) return 1;
+    if (len >= 2 && s[1] == ':') {
+        if (len < 3 || ss_w_fold(s[0]) != 'c' || !is_sep16(s[2])) return 1;
+        i = 2;
+    } else if (is_sep16(s[0])) {
+        if (len >= 2 && is_sep16(s[1])) return 1;
+    } else {
+        for (k = 0; k < cwd_n; k++) {
+            if (n >= out_cap) return -1;
+            out[n++] = cwd[k];
+        }
+    }
+    while (i < len) {
+        size_t j = i, cl;
+        while (j < len && !is_sep16(s[j])) j++;
+        cl = j - i;
+        if (cl == 1 && s[i] == '.') {
+        } else if (cl == 2 && s[i] == '.' && s[i + 1] == '.') {
+            if (n > 0) n--;
+        } else if (cl > 0) {
+            size_t c;
+            if (cl > 255u) return 1;
+            for (c = 0; c < cl; c++) {
+                uint16_t ch = s[i + c];
+                if (ch < 32 || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == ':') return 1;
+                if (ch == '*' || ch == '?') {
+                    if (!wild || j != len) return 1;
+                    *out_wild = 1;
+                }
+            }
+            if (ss_rt_is_windows_device(s + i, cl)) return 1;
+            if (n >= out_cap) return -1;
+            out[n].ptr = s + i;
+            out[n].len = cl;
+            n++;
+        }
+        i = j + 1;
+    }
+    *out_n = n;
+    *out_trail = is_sep16(s[len - 1]) ? 1 : 0;
+    return 0;
+}
+
+static int wild_match16(const uint16_t *p, size_t pl, const uint16_t *s, size_t sl)
+{
+    while (pl > 0) {
+        if (p[0] == '*') {
+            size_t k;
+            for (k = 0; k <= sl; k++)
+                if (wild_match16(p + 1, pl - 1, s + k, sl - k)) return 1;
+            return 0;
+        }
+        if (sl == 0) return 0;
+        if (p[0] != '?' && ss_w_fold(p[0]) != ss_w_fold(s[0])) return 0;
+        p++;
+        pl--;
+        s++;
+        sl--;
+    }
+    return sl == 0;
+}
+
+int32_t ss_rt_wild_match(const uint16_t *pat, size_t plen, const uint16_t *name, size_t nlen)
+{
+    return wild_match16(pat, plen, name, nlen);
+}
+
+static uint64_t wstr(const char *s)
+{
+    size_t n = strlen(s), i;
+
+    for (i = 0; i <= n; i++) g_wbuf[i] = (uint16_t)s[i];
+    return (uint64_t)(uintptr_t)g_wbuf;
+}
+
+int main(void)
+{
+    uint64_t h;
+
+    R[1] = wstr("C:\\Missing\\absent.dll");
+    ss_imp_GetFileAttributesW();
+    CHECK((uint32_t)R[0] == 0xFFFFFFFFu);
+
+    R[1] = wstr("user32.dll");
+    ss_imp_LoadLibraryW();
+    h = R[0];
+    CHECK(h != 0u);
+
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)"IsTouchWindow";
+    ss_imp_GetProcAddress();
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 127u);
+
+    R[1] = 3;
+    ss_imp_ExitProcess();
+    return 1;
+}
+"#;
+
+#[test]
+fn exit_process_stop_line_carries_the_last_file_attribute_and_proc_address_results() {
+    let run = run_linked_c_harness_output(
+        "exit_trace",
+        C_EXIT_TRACE_HARNESS,
+        &["ss_load.c", "ss_modules.c", "ss_vfs.c", "ss_proc.c"],
+        "-O1",
+        &[],
+        &["-Wl,--unresolved-symbols=ignore-all"],
+        &[],
+    );
+
+    assert!(
+        run.status.success(),
+        "C harness `exit_trace` failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim_end(),
+        concat!(
+            r#"STOP ExitProcess: the program asked to end the process (exit code 3); stopped here, not exited; "#,
+            r#"GetFileAttributesW("C:\Missing\absent.dll") returned 0xffffffff, GetLastError 3; "#,
+            r#"GetProcAddress("user32.dll", "IsTouchWindow") returned 0x0, GetLastError 127"#,
+        ),
+    );
+}
