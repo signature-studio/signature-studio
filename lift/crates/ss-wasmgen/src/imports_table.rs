@@ -3869,10 +3869,83 @@ pub fn rows_with_extra(extra_text: &str) -> Result<Vec<Row>, String> {
     Ok(out)
 }
 
-/// The first row of `rows` that answers `import` (`dll!name`), compared the way `lookup` compares it (the DLL name without case).
+/// The API Set families (lower-case prefixes) and the host DLL that each one is answered through (Issue #3040). lift/runtime/ss_apiset_schema.inc
+/// (Wine 10.0) is the reference, but the host here is the one the rows of `TABLE` use: for example `api-ms-win-core-com-*` is combase.dll in the schema.
+const API_SET_HOSTS: &[(&str, &str)] = &[
+    ("api-ms-win-core-synch-", "kernel32.dll"),
+    ("api-ms-win-core-processthreads-", "kernel32.dll"),
+    ("api-ms-win-core-rtlsupport-", "kernel32.dll"),
+    ("api-ms-win-core-errorhandling-", "kernel32.dll"),
+    ("api-ms-win-core-interlocked-", "kernel32.dll"),
+    ("api-ms-win-core-debug-", "kernel32.dll"),
+    ("api-ms-win-core-string-", "kernel32.dll"),
+    ("api-ms-win-core-path-", "kernel32.dll"),
+    ("api-ms-win-core-heap-", "kernel32.dll"),
+    ("api-ms-win-core-file-", "kernel32.dll"),
+    ("api-ms-win-core-libraryloader-", "kernel32.dll"),
+    ("api-ms-win-core-memory-", "kernel32.dll"),
+    ("api-ms-win-core-sysinfo-", "kernel32.dll"),
+    ("api-ms-win-core-localization-", "kernel32.dll"),
+    ("api-ms-win-core-datetime-", "kernel32.dll"),
+    ("api-ms-win-core-console-", "kernel32.dll"),
+    ("api-ms-win-core-handle-", "kernel32.dll"),
+    ("api-ms-win-core-io-", "kernel32.dll"),
+    ("api-ms-win-core-namedpipe-", "kernel32.dll"),
+    ("api-ms-win-core-profile-", "kernel32.dll"),
+    ("api-ms-win-core-timezone-", "kernel32.dll"),
+    ("api-ms-win-core-util-", "kernel32.dll"),
+    ("api-ms-win-core-com-", "ole32.dll"),
+    ("api-ms-win-crt-", "ucrtbase.dll"),
+    ("api-ms-win-ntuser-", "user32.dll"),
+    ("api-ms-win-shcore-", "shcore.dll"),
+];
+
+/// DLLs that the table answers through another DLL (Issue #3040): `kernelbase.dll` through `kernel32.dll`, `msvcrt.dll` through `ucrtbase.dll`.
+const FORWARDERS: &[(&str, &str)] = &[("kernelbase.dll", "kernel32.dll"), ("msvcrt.dll", "ucrtbase.dll")];
+
+fn has_prefix_ci(dll: &str, prefix: &str) -> bool {
+    dll.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// The DLL that answers `dll` in the wiring table (Issue #3040): an API Set contract goes to its host DLL and a forwarder
+/// to the DLL it forwards to, and any other name is its own. The result is one of the names above, or `dll` itself, and
+/// is compared without case. `answering_row` uses it for the second match, behind `find_row`, `lookup`, `lookup_call`, `row_index` and `data_row`.
+pub fn canonical_dll(dll: &str) -> &str {
+    if let Some(&(_, host)) = API_SET_HOSTS.iter().find(|&&(prefix, _)| has_prefix_ci(dll, prefix)) {
+        return host;
+    }
+    match FORWARDERS.iter().find(|&&(from, _)| from.eq_ignore_ascii_case(dll)) {
+        Some(&(_, host)) => host,
+        None => dll,
+    }
+}
+
+/// The index of the row that answers `dll!name`, among the `(DLL, API)` pairs that `rows` yields (in row order). The first
+/// row whose DLL name is `dll` without case wins; when no row has that name, the first row whose DLL has the same canonical
+/// name (`canonical_dll`) wins. So a row that matches the name exactly is never passed over for an API Set match.
+/// An ordinal (`#<n>`) is a number of one DLL's export table, so only the exact DLL name answers it (never the canonical DLL).
+fn answering_row<'a, I>(rows: impl Fn() -> I, dll: &str, name: &str) -> Option<usize>
+where
+    I: Iterator<Item = (&'a str, &'a str)>,
+{
+    rows()
+        .position(|(d, n)| n == name && d.eq_ignore_ascii_case(dll))
+        .or_else(|| {
+            if name.starts_with('#') {
+                return None;
+            }
+            let host = canonical_dll(dll);
+            rows().position(|(d, n)| n == name && canonical_dll(d).eq_ignore_ascii_case(host))
+        })
+}
+
+/// The first row of `rows` that answers `import` (`dll!name`), by the rule of `answering_row`.
 pub fn find_row<'a>(rows: &'a [Row], import: &str) -> Option<&'a Row> {
     let (dll, name) = import.rsplit_once('!')?;
-    rows.iter().find(|r| r.dll.eq_ignore_ascii_case(dll) && r.api == name)
+    let k = answering_row(|| rows.iter().map(|r| (r.dll.as_str(), r.api.as_str())), dll, name)?;
+    rows.get(k)
 }
 
 fn extra() -> &'static [ExtraRow] {
@@ -3937,22 +4010,19 @@ pub const DATA_ROWS: &[(&str, &str, &str)] = &[(
 )];
 
 /// The runtime object that the IAT slot of the data import `import` (`dll!name`) holds, or None.
-/// The DLL name is compared without case, as Windows does.
+/// The row is found as `lookup` finds one (the DLL name without case, then its canonical DLL).
 pub fn data_row(import: &str) -> Option<&'static str> {
     let (dll, name) = import.rsplit_once('!')?;
-    DATA_ROWS
-        .iter()
-        .find(|(d, n, _)| d.eq_ignore_ascii_case(dll) && *n == name)
-        .map(|&(_, _, object)| object)
+    let k = answering_row(|| DATA_ROWS.iter().map(|&(d, n, _)| (d, n)), dll, name)?;
+    Some(DATA_ROWS[k].2)
 }
 
 /// The runtime function and handler name for `import` (`dll!name`), or None.
-/// The DLL name is compared without case, as Windows does.
+/// The row is the first one that `answering_row` picks: the DLL name without case, then the canonical DLL (`canonical_dll`).
 pub fn lookup(import: &str) -> Option<(&'static str, &'static str)> {
     let (dll, name) = import.rsplit_once('!')?;
-    rows()
-        .find(|(d, n, _, _)| d.eq_ignore_ascii_case(dll) && *n == name)
-        .map(|(_, _, f, h)| (f, h))
+    let k = answering_row(|| rows().map(|(d, n, _, _)| (d, n)), dll, name)?;
+    rows().nth(k).map(|(_, _, f, h)| (f, h))
 }
 
 /// Handler names `call_imp:<API>` of the `call [IAT slot]` form (decision 0077), one per row of
@@ -3974,8 +4044,8 @@ pub fn lookup_call(import: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// The position of the row that answers `import` (`dll!name`) in `rows()`, which is also its entry in `ss_resp_table`
-/// (`dispatch_and_resp_tables`). The DLL name is compared without case, as Windows does.
+/// (`dispatch_and_resp_tables`). The row is the one that `answering_row` picks, so an API Set import has the row of its host.
 pub fn row_index(import: &str) -> Option<usize> {
     let (dll, name) = import.rsplit_once('!')?;
-    rows().position(|(d, n, _, _)| d.eq_ignore_ascii_case(dll) && n == name)
+    answering_row(|| rows().map(|(d, n, _, _)| (d, n)), dll, name)
 }
