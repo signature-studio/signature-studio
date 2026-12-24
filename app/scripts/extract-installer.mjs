@@ -7,7 +7,7 @@
 //   * --dlls: the engine DLL and the bundled DLLs, found by name in the installer's EXTRACTFILE list, each with the SHA-256 it must have.
 //   * --seed: every row of the VFS seed list that has a host file (guest path TAB host path TAB SHA-256): the guest path is looked up in the install tree of the NSIS
 //             script (decision 0129), the stream is extracted to HOST_ROOT/<host path>.
-//             Exception (decision 0236): a row whose host path is under lift/harness/seeds/os-fonts/ names a file of THIS repository: it is copied to HOST_ROOT/<host path>
+//             Exception (decision 0236): a row whose host path is under lift/harness/seeds/os-fonts/ (or lift/harness/seeds/vital/, Issue #3123) names a file of THIS repository: it is copied to HOST_ROOT/<host path>
 //             and checked against the row's SHA-256 like the others.
 //   * --plugins: the folder of the plugins (Issue #1369). Each lift/plugins/<name>/plugin.tsv adds its DLL rows to --dlls and its seed rows to --seed (lib/plugin-rows.mjs).
 //             Without the folder, nothing is added.
@@ -27,7 +27,8 @@ import { pluginRows } from './lib/plugin-rows.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const PLUGINS = 'lift/plugins';
-const REPO_ROWS = 'lift/harness/seeds/os-fonts/';
+const REPO_ROWS = ['lift/harness/seeds/os-fonts/', 'lift/harness/seeds/vital/']; // Issue #3123: the Vital Work Offline settings (vital/Vital.config)
+const isRepoRow = (rel) => REPO_ROWS.some((prefix) => rel.startsWith(prefix));
 const LAZY_FILE = '@lazy-file:'; // Issue #1345: the host field of a row the page serves after the start (the file is still extracted)
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
 const EXTERNAL = 'lift/out-app/external-vst3';
@@ -102,7 +103,7 @@ function main(argv) {
       .filter((r) => r.length >= 3 && r[1] !== '-')
       .map(([guest, host, want]) => [guest, host.startsWith(LAZY_FILE) ? host.slice(LAZY_FILE.length) : host, want]);
     const installerGuests = new Set(
-      seedRows.filter(([, rel]) => !rel.startsWith(REPO_ROWS)).map(([guest]) => guest.toLowerCase()),
+      seedRows.filter(([, rel]) => !isRepoRow(rel)).map(([guest]) => guest.toLowerCase()),
     );
     const unresolved = [];
     const seedFiles = installTree(new Script(inst), undefined, unresolved)
@@ -148,7 +149,7 @@ function main(argv) {
     let n = 0;
     for (const [guest, rel, want] of seedRows) {
       let data;
-      if (rel.startsWith(REPO_ROWS)) {
+      if (isRepoRow(rel)) {
         data = fs.readFileSync(path.join(ROOT, rel));
       } else {
         const off = tree.get(guest.toLowerCase());
