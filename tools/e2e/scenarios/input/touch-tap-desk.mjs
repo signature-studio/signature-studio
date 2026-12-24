@@ -2,10 +2,17 @@
 import { defineScenario } from '../../lib/scenario.mjs';
 import * as I from '../../lib/input.mjs';
 
-// The desk's centre is covered by the WebView2 face of the closed trial window (an iframe left over the desk after File > New), so the press never reaches the desk (Issue #1532: a product defect, see the notes' element).
 export default defineScenario({
   id: 'input/touch-tap-desk',
-  expectFail: 'new',
   covers: ['input/touch/tap'],
-  run: (ctx) => I.touchTap(ctx, 'desk'),
+  async run(ctx) {
+    const mark = await I.markSeq(ctx.page);
+    const result = await I.touchTap(ctx, 'desk');
+    const buttons = (await I.recordsSince(ctx.page, mark)).filter((r) => r.desc.startsWith('button L '));
+    const { gw, gh } = await ctx.guest.desk();
+    const x = Math.floor(gw * 0.5), y = Math.floor(gh * 0.5);
+    const pair = buttons.length === 2 && ['down', 'up'].every((kind, i) =>
+      buttons[i].processed && !buttons[i].dropped && buttons[i].desc === I.btnDesc('left', kind, x, y));
+    return { ...result, ok: result.ok && pair, notes: [...result.notes, `exactly one left-button pair: ${pair}`] };
+  },
 });

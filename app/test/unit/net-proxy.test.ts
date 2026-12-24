@@ -395,6 +395,17 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
     expect(bridgeJs).toContain('history.replaceState');
   });
 
+  it('omits the inline passive helper that would load a script outside the WebView2 proxy', () => {
+    const path = '/cdn-cgi/challenge-platform/scripts/jsd/main.js';
+    const before = '<script>window.onProductPage = true;</script>';
+    const after = `<script>window.helperPath = '${path}';</script>`;
+    const helper = `<script>window.__CF$cv$params = {}; loadInChild('${path}?ray=example');</script>`;
+    const out = rewriteWv2Html(`<head></head><body>${before}${helper}${after}</body>`, 'www.image-line.com');
+    expect(out).toContain(before + after);
+    expect(out).not.toContain(helper);
+    expect(out).toContain(`src="${WV2_BRIDGE_PATH}"`);
+  });
+
   it('rewrites Next.js __NEXT_DATA__ assetPrefix, inline <style> urls, srcset, inline style attrs, and ignores quotes inside <script>', () => {
     const html = [
       '<!doctype html><html><head>',
@@ -1586,7 +1597,7 @@ describe('same-origin /_wv2/ backoffice stub path', () => {
       async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('upstream 404', { status: 404 }),
     );
     const res = await handleWv2Proxy(
-      new Request(stubUrl('call=get_version_info&callback=jsonp_callback_1700000000000_42&source=wordpress'), {
+      new Request(stubUrl('call=check_login_web&callback=jsonp_callback_1700000000000_42&source=wordpress'), {
         headers: { 'Sec-Fetch-Dest': 'script' },
       }),
       fetcher,
@@ -1599,12 +1610,26 @@ describe('same-origin /_wv2/ backoffice stub path', () => {
     expect(() => new Script(body)).not.toThrow();
   });
 
+  it('lets the installer JSONP client use its fallback instead of passing the login object to JSON.parse', async () => {
+    const fetcher = vi.fn(async () => new Response('upstream 404', { status: 404 }));
+    const res = await handleWv2Proxy(
+      new Request(stubUrl('call=get_version_info&callback=jsonp_callback_1700000000000_42&source=wordpress'), {
+        headers: { 'Sec-Fetch-Dest': 'script' },
+      }),
+      fetcher,
+    );
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toBe('text/javascript; charset=utf-8');
+    expect(await res.text()).toBe('');
+  });
+
   it.each(['alert(1)//', '1abc', 'a-b', 'x.y', '</script><script>alert(1)', 'class', 'null', ''])(
     'answers a <script> load whose callback %j is not a JavaScript identifier with an empty script',
     async (callback) => {
       const fetcher = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('ok'));
       const res = await handleWv2Proxy(
-        new Request(stubUrl(`call=get_version_info&callback=${encodeURIComponent(callback)}`), {
+        new Request(stubUrl(`call=check_login_web&callback=${encodeURIComponent(callback)}`), {
           headers: { 'Sec-Fetch-Dest': 'script' },
         }),
         fetcher,

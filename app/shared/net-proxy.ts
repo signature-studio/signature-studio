@@ -775,6 +775,10 @@ function findRawCloseTag(
   return null;
 }
 
+// The upstream's passive helper creates an about:blank child and loads a script from the
+// app origin's root, outside the proxy. Do not run the helper in a relayed document.
+const WV2_PASSIVE_HELPER_PATH = '/cdn-cgi/challenge-platform/scripts/jsd/main.js';
+
 /** Linear O(n) HTML rewriter: rewrites root-relative / allowlisted URLs to `/_wv2/<host>/...` and injects the WebView2 bridge script at the top of `<head>`. */
 export function rewriteWv2Html(html: string, host: string, baseUrl?: URL): string {
   const safeHost = host.toLowerCase();
@@ -832,6 +836,13 @@ export function rewriteWv2Html(html: string, host: string, baseUrl?: URL): strin
         if (scriptSrc !== null && isDisallowedExternalUrl(scriptSrc)) {
           i = close ? close.end : n;
           continue;
+        }
+        if (scriptSrc === null && close) {
+          const body = html.slice(end, close.start);
+          if (body.includes('__CF$cv$params') && body.includes(WV2_PASSIVE_HELPER_PATH)) {
+            i = close.end;
+            continue;
+          }
         }
       }
       out += rewriteTagAttrs(tag, safeHost, resolvedBase);
@@ -1847,7 +1858,10 @@ function wv2BackofficeStubResponse(request: Request, method: string, upstreamUrl
   let body = WV2_BACKOFFICE_STUB_JSON;
   if (dest === 'script') {
     const callback = upstreamUrl.searchParams.get('callback') ?? '';
-    body = isJsIdentifier(callback) ? `${callback}(${WV2_BACKOFFICE_STUB_JSON});` : '';
+    // Leave version metadata unavailable. The page's JSONP timeout uses its own
+    // installer metadata; feeding it the login object instead throws in JSON.parse.
+    const versionInfo = upstreamUrl.searchParams.get('call') === 'get_version_info';
+    body = !versionInfo && isJsIdentifier(callback) ? `${callback}(${WV2_BACKOFFICE_STUB_JSON});` : '';
     h.set('Content-Type', 'text/javascript; charset=utf-8');
   } else {
     h.set('Content-Type', 'application/json; charset=utf-8');

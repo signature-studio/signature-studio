@@ -1,6 +1,6 @@
 // file/new-after-demo: a demo song is open, then New (Ctrl+N): the title changes to the new project's, the engine stays idle, and no window is left open.
-// expectFail new: Ctrl+N shows the trial window (TInAppShopForm) and, once it is closed, the title stays the demo's (it did not change in 8 s). After a template or the
-// default project the same Ctrl+N makes the new project (Empty_2, Project_2), so the defect is the demo's New, not the box.
+// expectFail new (#2302): Native Ctrl+N is Save new version, not File > New. It opens the trial save window and leaves the demo's title unchanged.
+// Selecting New in the File menu instead clears the title. Keep the requested Ctrl+N check until the shortcut contract is resolved.
 import { defineScenario } from '../../lib/scenario.mjs';
 import { resetProject } from '../../lib/common.mjs';
 import { dataPath, openDataFile, openFacts } from '../../lib/file.mjs';
