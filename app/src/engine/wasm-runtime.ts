@@ -187,6 +187,8 @@ export interface WasmRuntimeOptions {
   clipProbePng?: (id: number) => void;
   midiPortCount?: (dir: number) => number;
   midiPort?: (dir: number, index: number) => number;
+  /** AUD-01: the name the page gives the port at this index of dir (empty when it has none) */
+  midiPortName?: (dir: number, index: number) => string;
   midiSend?: (token: number, bytes: Uint8Array) => void;
   midiTake?: (max: number) => { token: number; msg: number }[];
   /** AUD-01: the page's MIDI ports as the OS pthreads read them (midi-ports.ts) */
@@ -1582,6 +1584,8 @@ export class WasmRuntime {
       ss_midi_host_count: (dir: number): number => (this.opts.midiPortCount?.(dir >>> 0) ?? 0) >>> 0,
       ss_midi_host_port: (dir: number, index: number): number =>
         (this.opts.midiPort?.(dir >>> 0, index >>> 0) ?? 0) >>> 0,
+      ss_midi_host_name: (dir: number, index: number, dst: number, cap: number): number =>
+        writeUtf16Units(this.views().u8, dst >>> 0, cap >>> 0, this.opts.midiPortName?.(dir >>> 0, index >>> 0) ?? ''),
       ss_midi_host_send: (token: number, msg: number, n: number): void => {
         this.opts.midiSend?.(token >>> 0, shortMidiBytes(msg, n));
       },

@@ -279,6 +279,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
     clipProbePng: (id) => post({ t: 'clipboard-probe-png', id }), // the engine's question about the formats asks the page whether there is an image
     midiPortCount: (dir) => midiDevices.count(dir), // AUD-01: the MIDI devices of the guest
     midiPort: (dir, index) => midiDevices.port(dir, index),
+    midiPortName: (dir, index) => midiDevices.name(dir, index), // the port's name from the page (ss_midi_host_name, "Web MIDI n" when it is empty)
     midiSend: (token, bytes) => {
       const id = midiDevices.idOf(token);
       if (id === undefined) return;

@@ -8,6 +8,7 @@ import type { HostFileStats } from './hostfiles.ts';
 import type { LazyFileMeta, LazyShared } from './lazy-file.ts';
 import type { CursorPictureMsg } from './cursor-picture.ts';
 import type { DetachedWindowInfo } from './detached-report.ts';
+import type { MidiPortName } from './midi-ports.ts';
 
 /** decision 0223: what the page hands the engine Worker for the desktop: the input ring (shared), the handshake block with the render Worker (desk-link.ts) and the port to the render Worker. The engine composes; it does not draw. */
 export interface DeskHandover {
@@ -106,8 +107,8 @@ export type ToWorker =
   | { cmd: 'clipboard-probe-answer'; id: number; has: boolean }
   /** the page's answer to a clipboard-read-png request (the operating system's image as a PNG, or null when the page has none or could not read it) */
   | { cmd: 'clipboard-png-answer'; id: number; png: Uint8Array | null }
-  /** AUD-01: the MIDI ports the page has connected now, by id (a guest device is an index into the list of its direction when it is opened) */
-  | { cmd: 'midi-ports'; inputs: string[]; outputs: string[] }
+  /** AUD-01: the MIDI ports the page has connected now, by id and name (a guest device is an index into the list of its direction when it is opened) */
+  | { cmd: 'midi-ports'; inputs: MidiPortName[]; outputs: MidiPortName[] }
   /** AUD-01: a message an input port of the page received (the bytes as the browser gives them, the port's id) */
   | { cmd: 'midi-in'; id: string; bytes: Uint8Array }
   /** Issue #2252 (prerequisite): files dropped on the page at the screen point (x, y), by name; the engine posts WM_DROPFILES to the window there (sig-engine.ts dropFiles) */

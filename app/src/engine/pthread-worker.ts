@@ -341,8 +341,10 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     ss_clip_host_read_png: (): number => 0,
     ss_clip_host_probe_png: (): number => 0,
     // AUD-01: the ports are read from the table the engine Worker writes; a message goes to the engine Worker, which sends it to the page
-    ...pthreadMidiImports(midiSab ? new MidiPortTable(midiSab) : null, (token, bytes) =>
-      self.postMessage({ t: 'midi-out', token, bytes }),
+    ...pthreadMidiImports(
+      midiSab ? new MidiPortTable(midiSab) : null,
+      (token, bytes) => self.postMessage({ t: 'midi-out', token, bytes }),
+      () => views().u8,
     ),
     // The browser's output list is held by the engine Worker only (audio/worker-hook.ts). A guest thread on a pthread can still call DirectSoundCreate (runtime/ss_dsound.c create), so a pthread lists no device and refuses a non-default GUID at once (OUTPUT_FAILURE.noOutputList). No switch is tried there, so there is no fallback either (-1: not attempted). A default route is taken as done: the engine Worker's own answer is the one that counts for the output.
     ss_js_audio_output_count: (): number => 0,
