@@ -671,10 +671,9 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
       },
     );
 
-    // 3. Read-after-write lag exclusion (base fetchBlockingDependents #2338/#2520 invariant):
-    //    When blocker #2520 just closed and GraphQL still reports #2520 as OPEN on dependent #2338's
-    //    blockedBy (and body says 'Blocked by #2520'), knownClosedIssueNumber=2520 excludes #2520 from
-    //    openBlockedBy so #2338 unblocks immediately, while any OTHER still-open blocker (#2521) is kept!
+    // 3. Read-after-write lag exclusion: a just-closed blocker (#2520) is excluded from dependent
+    //    #2338's openBlockedBy even when GitHub GraphQL briefly still reports #2520 as OPEN, while
+    //    any OTHER still-open blocker (#2521) is preserved!
     await withMockFetch(
       async (_url, init) => {
         const q = String(JSON.parse(String(init.body)).query ?? '');
@@ -1340,6 +1339,134 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         assert.equal(snap.openIssues[0].openPr.checkRuns.length, 2);
       },
     );
+
+    // fetchBoardSnapshot hydrates truncated Issue (>15) and agent PR (>10) comment threads budget-aware,
+    // and keeps commentsTruncated=true fail-closed when budget is exhausted!
+    const mkBoardWithLongThreads = async (budgetObj) => {
+      const restCommentFetches = [];
+      const snap = await withMockFetch(
+        async (url, init) => {
+          const u = String(url);
+          if (u.includes('/issues/401/comments')) {
+            restCommentFetches.push(401);
+            return Response.json(
+              Array.from({ length: 20 }, (_, idx) => ({
+                id: idx + 1,
+                user: { login: 'pycabbage', type: 'User' },
+                body: `issue comment ${idx + 1}`,
+                created_at: new Date(1_765_000_000_000 + idx * 1000).toISOString(),
+              })),
+            );
+          }
+          if (u.includes('/issues/9401/comments')) {
+            restCommentFetches.push(9401);
+            return Response.json(
+              Array.from({ length: 14 }, (_, idx) => ({
+                id: idx + 1,
+                user: { login: BOT_LOGINS.bridge, type: 'Bot' },
+                body: `pr comment ${idx + 1}`,
+                created_at: new Date(1_765_000_000_000 + idx * 1000).toISOString(),
+              })),
+            );
+          }
+          const q = String(JSON.parse(String(init.body)).query ?? '');
+          if (q.includes('issues(states: [OPEN]')) {
+            return Response.json({
+              data: {
+                repository: {
+                  issues: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        id: 'I_401',
+                        number: 401,
+                        state: 'OPEN',
+                        body: 'Task with 20 comments',
+                        author: { __typename: 'User', login: 'pycabbage' },
+                        issueType: { name: 'Task' },
+                        labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                        blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                        projectItems: { nodes: [] },
+                        comments: {
+                          totalCount: 20,
+                          nodes: Array.from({ length: 15 }, (_, idx) => ({
+                            author: { __typename: 'User', login: 'pycabbage' },
+                            body: `partial ${idx}`,
+                            createdAt: new Date(1_765_000_000_000 + idx * 1000).toISOString(),
+                          })),
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            });
+          }
+          if (q.includes('pullRequests(states: [OPEN]')) {
+            return Response.json({
+              data: {
+                repository: {
+                  pullRequests: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        number: 9401,
+                        isDraft: false,
+                        headRefName: 'agent/issue-401',
+                        headRefOid: SHA,
+                        baseRefName: 'main',
+                        mergeable: 'MERGEABLE',
+                        updatedAt: new Date().toISOString(),
+                        changedFiles: 1,
+                        isCrossRepository: false,
+                        headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+                        author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                        autoMergeRequest: null,
+                        mergeQueueEntry: null,
+                        reviews: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+                        comments: {
+                          totalCount: 14,
+                          nodes: Array.from({ length: 10 }, (_, idx) => ({
+                            author: { __typename: 'Bot', login: 'oc-bridge-for-signature-studio' },
+                            body: `pr partial ${idx}`,
+                            createdAt: new Date(1_765_000_000_000 + idx * 1000).toISOString(),
+                          })),
+                        },
+                        commits: { nodes: [] },
+                      },
+                    ],
+                  },
+                },
+              },
+            });
+          }
+          if (q.includes('is:closed -status:Done')) {
+            return Response.json({
+              data: { node: { items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+            });
+          }
+          return Response.json({});
+        },
+        () => fetchBoardSnapshot('tok', budgetObj),
+      );
+      return { snap, restCommentFetches };
+    };
+    const hydratedBoard = await mkBoardWithLongThreads({ used: 0, limit: 25 });
+    assert.deepEqual(
+      hydratedBoard.restCommentFetches.sort((a, b) => a - b),
+      [401, 9401],
+      'fetchBoardSnapshot must hydrate >15 issue comments and >10 agent PR comments via REST',
+    );
+    assert.equal(hydratedBoard.snap.openIssues[0].commentsTruncated, false);
+    assert.equal(hydratedBoard.snap.openIssues[0].comments.length, 20);
+    assert.equal(hydratedBoard.snap.openIssues[0].openPr.commentsTruncated, false);
+    assert.equal(hydratedBoard.snap.openIssues[0].openPr.comments.length, 14);
+
+    // Tight budget (only enough for the 3 base GraphQL queries): skips REST hydration and stays fail-closed!
+    const tightBoard = await mkBoardWithLongThreads({ used: 0, limit: 4 });
+    assert.deepEqual(tightBoard.restCommentFetches, []);
+    assert.equal(tightBoard.snap.openIssues[0].commentsTruncated, true);
+    assert.equal(tightBoard.snap.openIssues[0].openPr.commentsTruncated, true);
 
     await withMockFetch(
       async (_url, init) => {

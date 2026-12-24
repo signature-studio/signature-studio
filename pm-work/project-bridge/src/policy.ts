@@ -183,6 +183,7 @@ export interface IssueTimeline {
   decomposeRequestCount: number;
   pmDecomposedCount: number;
   lastWorkerReportEvent: "pr_opened" | "failed" | null;
+  lastPmDecomposeReportEvent: "pm.done" | "pm.failed" | null;
   lastReportWasSubstantiveFailure: boolean;
   decomposedSinceLastFailure: boolean;
   changesRequestedShas: string[];
@@ -235,6 +236,7 @@ export const parseIssueTimeline = (
   let decomposeRequestCount = 0;
   let pmDecomposedCount = 0;
   let lastWorkerReportEvent: "pr_opened" | "failed" | null = null;
+  let lastPmDecomposeReportEvent: "pm.done" | "pm.failed" | null = null;
   let lastReportWasSubstantiveFailure = false;
   let decomposedSinceLastFailure = false;
   let lastWorkerDispatch: IssueTimeline["lastWorkerDispatch"] = null;
@@ -268,6 +270,7 @@ export const parseIssueTimeline = (
     lastSpecFailure = null;
     decomposeRequestCount = 0;
     lastWorkerReportEvent = null;
+    lastPmDecomposeReportEvent = null;
     lastReportWasSubstantiveFailure = false;
     decomposedSinceLastFailure = false;
     hasHaltComment = false;
@@ -369,6 +372,7 @@ export const parseIssueTimeline = (
           completed: false,
         };
         lastWorkerReportEvent = null;
+        lastPmDecomposeReportEvent = null;
         lastReportWasSubstantiveFailure = false;
         continue;
       }
@@ -377,6 +381,7 @@ export const parseIssueTimeline = (
           hasReplenishDispatch = true;
         } else if (d.mode === "decompose") {
           pendingDeferredPrFixReason = null;
+          lastPmDecomposeReportEvent = null;
           decomposeRequestCount++;
           decomposedSinceLastFailure = true;
           lastPmDecomposeDispatch = {
@@ -427,10 +432,16 @@ export const parseIssueTimeline = (
       if (r.event === "pm.done" || r.event === "pm.failed") {
         if (lastPmDecomposeDispatch && c.createdAtMs >= lastPmDecomposeDispatch.createdAtMs) {
           lastPmDecomposeDispatch.completed = true;
+          if (r.event === "pm.failed") {
+            lastPmDecomposeReportEvent = "pm.failed";
+          } else if ((r.prereqs?.length ?? 0) === 0) {
+            lastPmDecomposeReportEvent = "pm.done";
+          }
         }
       }
       if (r.event === "worker.pr_opened") {
         lastWorkerReportEvent = "pr_opened";
+        lastPmDecomposeReportEvent = null;
         consecutiveInfraFailures = 0;
         lastInfraSignature = null;
         lastInfraFailureAt = null;
@@ -523,6 +534,7 @@ export const parseIssueTimeline = (
     decomposeRequestCount,
     pmDecomposedCount,
     lastWorkerReportEvent,
+    lastPmDecomposeReportEvent,
     lastReportWasSubstantiveFailure,
     decomposedSinceLastFailure,
     changesRequestedShas: [...crShaSet],
@@ -1015,6 +1027,18 @@ export const reconcileIssue = (
       ((trigger === "worker.failed" && timeline.lastWorkerReportEvent === "failed") ||
         isTrailingInfraFailureOnPr ||
         deferredPrFix === "worker-failed");
+    // PR-backed decomposition completion: when pm:decompose ends with pm.done (no prereqs) or
+    // pm.failed, relaunch the worker (pm-noop-retry / pm-failed-retry) instead of stalling In review.
+    const isPmDecomposeRetryOnPr =
+      !timeline.activeRun &&
+      Boolean(timeline.lastPmDecomposeDispatch?.completed) &&
+      ((trigger === "pm.done" && timeline.lastPmDecomposeReportEvent === "pm.done") ||
+        (trigger === "pm.failed" && timeline.lastPmDecomposeReportEvent === "pm.failed") ||
+        (trigger === "cron" &&
+          timeline.lastPmDecomposeReportEvent !== null &&
+          (!timeline.lastWorkerDispatch ||
+            timeline.lastPmDecomposeDispatch!.createdAtMs >=
+              timeline.lastWorkerDispatch.createdAtMs)));
     const isDeferredSendbackOnPr = deferredPrFix === "operator-sendback";
     const isDeferredDequeueFixOnPr = deferredPrFix === "merge-conflict";
 
@@ -1026,7 +1050,8 @@ export const reconcileIssue = (
       isDeferredDequeueFixOnPr ||
       isOperatorSendback ||
       isDeferredSendbackOnPr ||
-      isWorkerFailedOnPr;
+      isWorkerFailedOnPr ||
+      isPmDecomposeRetryOnPr;
 
     if (needsWorkerFix) {
       if (timeline.activeRun) {
@@ -1037,13 +1062,13 @@ export const reconcileIssue = (
         };
       }
       if (killSwitch) {
-        // Persist trigger-only requests (operator.sendback / worker.failed / pr.dequeued needing fix)
+        // Persist trigger-only requests (operator.sendback / worker.failed / pm decompose retry / pr.dequeued needing fix)
         // via an idempotent bridge marker comment + Project Status "Ready" so they survive any
         // intervening killSwitch=true checks and resume on the first cron tick after kill-switch OFF.
         const deferredReason: DeferredPrFixReason | null =
           isOperatorSendback || isDeferredSendbackOnPr
             ? "operator-sendback"
-            : isWorkerFailedOnPr
+            : isWorkerFailedOnPr || isPmDecomposeRetryOnPr
               ? "worker-failed"
               : isDequeuedNeedsFix || isDeferredDequeueFixOnPr
                 ? "merge-conflict"
@@ -1202,15 +1227,19 @@ export const reconcileIssue = (
       const fixReason =
         isOperatorSendback || isDeferredSendbackOnPr
           ? "operator-sendback"
-          : isChangesRequested
-            ? `review-sendback:${pr.headSha.toLowerCase()}`
-            : isConflicting || isDequeuedNeedsFix || isDeferredDequeueFixOnPr
-              ? "merge-conflict"
-              : codeqlBlocked
-                ? codeqlReasonKey
-                : isCiFailing
-                  ? `ci-failure:${pr.headSha.slice(0, 12)}`
-                  : "retry";
+          : isPmDecomposeRetryOnPr
+            ? timeline.lastPmDecomposeReportEvent === "pm.failed"
+              ? "pm-failed-retry"
+              : "pm-noop-retry"
+            : isChangesRequested
+              ? `review-sendback:${pr.headSha.toLowerCase()}`
+              : isConflicting || isDequeuedNeedsFix || isDeferredDequeueFixOnPr
+                ? "merge-conflict"
+                : codeqlBlocked
+                  ? codeqlReasonKey
+                  : isCiFailing
+                    ? `ci-failure:${pr.headSha.slice(0, 12)}`
+                    : "retry";
       return launchOrReady(snap, timeline, "primary", fixReason, false, nowMs);
     }
 

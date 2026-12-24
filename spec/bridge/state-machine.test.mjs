@@ -1853,6 +1853,82 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       'unblocking a reopened Task must start a clean primary cycle without carrying over old cap/slow state',
     );
 
+    // PR-backed decomposition completion: when worker.failed on an open agent PR dispatches pm:decompose,
+    // pm.done (no prereqs) MUST relaunch with reason 'pm-noop-retry' and pm.failed MUST relaunch with
+    // 'pm-failed-retry' (both on webhook and on cron resume), while pm.done with prereqs does NOT relaunch!
+    const prDecomposeBaseComments = [
+      dispatchComment(
+        { target: 'worker', issue: 101, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:101:1' },
+        T0 - 600_000,
+      ),
+      reportComment(
+        { event: 'worker.pr_opened', issue: 101, attempt: 1, pr: 501, idempotency_key: 'worker:101:1' },
+        T0 - 540_000,
+      ),
+      dispatchComment(
+        { target: 'pm', issue: 101, mode: 'decompose', idempotency_key: 'pm:decompose:101:3:1' },
+        T0 - 300_000,
+      ),
+    ];
+    const prDecomposeNoopComments = [
+      ...prDecomposeBaseComments,
+      reportComment(
+        { event: 'pm.done', issue: 101, prereqs: [], idempotency_key: 'pm:decompose:101:3:1', run_id: 701 },
+        T0 - 10_000,
+      ),
+    ];
+    for (const trig of ['pm.done', 'cron']) {
+      const prPmNoop = reconcileIssue(
+        makeSnap({ projectStatus: 'In progress', openPr: makePr(), comments: prDecomposeNoopComments }),
+        { trigger: trig, killSwitch: false, nowMs: T0 },
+      );
+      assert.equal(prPmNoop.desiredStatus, 'In progress');
+      const retryFx = prPmNoop.effects.find((e) => e.kind === 'dispatch-worker');
+      assert.ok(retryFx, `PR-backed pm.done (no prereqs) via ${trig} must relaunch worker`);
+      assert.equal(retryFx.reason, 'pm-noop-retry');
+    }
+
+    const prDecomposeFailComments = [
+      ...prDecomposeBaseComments,
+      reportComment(
+        {
+          event: 'pm.failed',
+          issue: 101,
+          signature: 'pm-timeout',
+          idempotency_key: 'pm:decompose:101:3:1',
+          run_id: 702,
+        },
+        T0 - 10_000,
+      ),
+    ];
+    const prPmFail = reconcileIssue(
+      makeSnap({ projectStatus: 'In progress', openPr: makePr(), comments: prDecomposeFailComments }),
+      { trigger: 'pm.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(prPmFail.desiredStatus, 'In progress');
+    const pmFailRetryFx = prPmFail.effects.find((e) => e.kind === 'dispatch-worker');
+    assert.ok(pmFailRetryFx, 'PR-backed pm.failed must relaunch worker');
+    assert.equal(pmFailRetryFx.reason, 'pm-failed-retry');
+
+    // Once retry worker launches and reports pr_opened, cron emits 0 duplicate launches;
+    // and pm.done WITH prereqs clears lastPmDecomposeReportEvent (never relaunches worker!).
+    const prPmWithPrereqsComments = [
+      ...prDecomposeBaseComments,
+      reportComment(
+        { event: 'pm.done', issue: 101, prereqs: [200], idempotency_key: 'pm:decompose:101:3:1', run_id: 703 },
+        T0 - 10_000,
+      ),
+    ];
+    const prPmWithPrereqs = reconcileIssue(
+      makeSnap({ projectStatus: 'In progress', openPr: makePr(), comments: prPmWithPrereqsComments }),
+      { trigger: 'pm.done', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      prPmWithPrereqs.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+      'PR-backed pm.done with prereqs must NOT relaunch worker immediately',
+    );
+
     // 10 distinct CHANGES_REQUESTED SHAs -> slow -> cr_pingpong halt
     const crPr = makePr({
       headSha: SHA(10),

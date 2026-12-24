@@ -1483,21 +1483,74 @@ export const fetchBoardSnapshot = async (
   );
   const agentPrByIssue = new Map<number, LivePrSnapshot>();
   const dependabotPrs: BoardDependabotPr[] = [];
-  const hydrateTruncatedPrChecks = async (mapped: LivePrSnapshot): Promise<LivePrSnapshot> => {
-    if (!mapped.checkRunsTruncated || budget.used + 4 > budget.limit) return mapped;
-    try {
-      const restRuns = await fetchCommitCheckRuns(token, mapped.headSha, 3, budget);
-      return {
-        ...mapped,
-        checkRuns: restRuns.runs,
-        checkRunsTruncated: restRuns.truncated,
-        hasCodeQlAnnotations: hasCodeQlCheckAnnotations(restRuns.runs),
-      };
-    } catch (err) {
-      if (err instanceof SubrequestBudgetError) return mapped;
-      console.error(`fetchBoardSnapshot REST check-run fallback(#${mapped.prNumber}) failed:`, err);
-      return mapped;
+  const hydrateTruncatedPr = async (
+    mapped: LivePrSnapshot,
+    hydrateCommentsAndReviews: boolean,
+  ): Promise<LivePrSnapshot> => {
+    let result = mapped;
+    if (result.checkRunsTruncated && budget.used + 4 <= budget.limit) {
+      try {
+        const restRuns = await fetchCommitCheckRuns(token, result.headSha, 3, budget);
+        result = {
+          ...result,
+          checkRuns: restRuns.runs,
+          checkRunsTruncated: restRuns.truncated,
+          hasCodeQlAnnotations: hasCodeQlCheckAnnotations(restRuns.runs),
+        };
+      } catch (err) {
+        if (err instanceof SubrequestBudgetError) return result;
+        console.error(
+          `fetchBoardSnapshot REST check-run fallback(#${result.prNumber}) failed:`,
+          err,
+        );
+      }
     }
+    if (hydrateCommentsAndReviews && result.commentsTruncated && budget.used + 4 <= budget.limit) {
+      try {
+        const restComments = await fetchAllIssueComments(token, result.prNumber, 3, budget);
+        result = {
+          ...result,
+          comments: restComments.items
+            .filter((c) => typeof c.body === "string")
+            .map((c) => ({
+              authorLogin: c.user?.login ?? null,
+              authorType: c.user?.type ?? null,
+              body: c.body!,
+              createdAtMs: parseIsoMs(c.created_at),
+            })),
+          commentsTruncated: restComments.truncated,
+        };
+      } catch (err) {
+        if (err instanceof SubrequestBudgetError) return result;
+        console.error(
+          `fetchBoardSnapshot REST PR comments fallback(#${result.prNumber}) failed:`,
+          err,
+        );
+      }
+    }
+    if (hydrateCommentsAndReviews && result.reviewsTruncated && budget.used + 4 <= budget.limit) {
+      try {
+        const restRevs = await fetchPullReviews(token, result.prNumber, 3, budget);
+        result = {
+          ...result,
+          reviews: restRevs.reviews.map((r) => ({
+            id: r.id,
+            authorLogin: r.user?.login ?? null,
+            state: r.state ?? "",
+            commitOid: r.commit_id?.toLowerCase() ?? null,
+            submittedAtMs: parseIsoMs(r.submitted_at),
+          })),
+          reviewsTruncated: restRevs.truncated,
+        };
+      } catch (err) {
+        if (err instanceof SubrequestBudgetError) return result;
+        console.error(
+          `fetchBoardSnapshot REST PR reviews fallback(#${result.prNumber}) failed:`,
+          err,
+        );
+      }
+    }
+    return result;
   };
 
   for (const prNode of rawPrs) {
@@ -1514,7 +1567,7 @@ export const fetchBoardSnapshot = async (
     ) {
       const rawMapped = mapGqlPrNode(prNode);
       if (rawMapped) {
-        const mapped = await hydrateTruncatedPrChecks(rawMapped);
+        const mapped = await hydrateTruncatedPr(rawMapped, false);
         dependabotPrs.push({
           prNumber: mapped.prNumber,
           authorLogin: login ?? "",
@@ -1538,7 +1591,7 @@ export const fetchBoardSnapshot = async (
     if (issueNum && isVerifiedSameRepoAgentPr(prNode, issueNum)) {
       const rawMapped = mapGqlPrNode(prNode);
       if (rawMapped && !agentPrByIssue.has(issueNum)) {
-        const mapped = await hydrateTruncatedPrChecks(rawMapped);
+        const mapped = await hydrateTruncatedPr(rawMapped, true);
         agentPrByIssue.set(issueNum, mapped);
       }
     }
@@ -1628,18 +1681,38 @@ export const fetchBoardSnapshot = async (
       }
     }
     const { projectItemId, projectStatus } = extractProjectInfo(node);
-    const mappedComments = mapGqlComments(node.comments?.nodes);
-    const commentsTruncated =
+    const authorLogin = normalizeGraphqlActorLogin(node.author);
+    const isTask = node.issueType?.name === "Task";
+    const authorTrusted = isTrustedTaskAuthor(authorLogin);
+    let mappedComments = mapGqlComments(node.comments?.nodes);
+    let commentsTruncated =
       typeof node.comments?.totalCount === "number" &&
       node.comments.totalCount > mappedComments.length;
-    const authorLogin = normalizeGraphqlActorLogin(node.author);
+    if (commentsTruncated && isTask && authorTrusted && budget.used + 4 <= budget.limit) {
+      try {
+        const restComments = await fetchAllIssueComments(token, node.number, 3, budget);
+        mappedComments = restComments.items
+          .filter((c) => typeof c.body === "string")
+          .map((c) => ({
+            authorLogin: c.user?.login ?? null,
+            authorType: c.user?.type ?? null,
+            body: c.body!,
+            createdAtMs: parseIsoMs(c.created_at),
+          }));
+        commentsTruncated = restComments.truncated;
+      } catch (err) {
+        if (!(err instanceof SubrequestBudgetError)) {
+          console.error(`fetchBoardSnapshot REST comments fallback(#${node.number}) failed:`, err);
+        }
+      }
+    }
     openIssues.push({
       issueNumber: node.number,
       nodeId: typeof node.id === "string" ? node.id : null,
       state: "OPEN",
       stateReason: null,
-      isTask: node.issueType?.name === "Task",
-      authorTrusted: isTrustedTaskAuthor(authorLogin),
+      isTask,
+      authorTrusted,
       hasNeedsOwnerLabel: extractNeedsOwner(node),
       openBlockedBy: [...openBlockers].sort((a, b) => a - b),
       projectItemId,
