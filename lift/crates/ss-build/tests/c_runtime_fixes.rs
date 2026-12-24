@@ -1609,6 +1609,12 @@ int ss_sys_cs_owner(uint64_t addr)
     (void)addr;
     return -1;
 }
+int ss_sys_cs_holder(uint64_t addr, int *os_held)
+{
+    (void)addr;
+    *os_held = 0;
+    return -1;
+}
 
 int ss_event_wait_state(uint64_t h, int consume)
 {
@@ -7252,6 +7258,8 @@ uint64_t ss_sys_clock_ticks(void) { return g_vclock; }
 void ss_sys_clock_advance_to(uint64_t ticks) { if (ticks > g_vclock) g_vclock = ticks; }
 /* Issue #2970: the one section that the holder scenario contends for. cs_owner is the index of its holder (-1 when free); a waiter takes it when it is free. */
 static int cs_owner = -1;
+/* Issue #3194: 1 while the holder is reported as an OS worker (the scheduler then sees no holder, as in ss_sys.c). */
+static int cs_owner_os;
 int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
 {
     (void)addr;
@@ -7259,7 +7267,8 @@ int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
     cs_owner = (int)thread;
     return 1;
 }
-int ss_sys_cs_owner(uint64_t addr) { (void)addr; return cs_owner; }
+int ss_sys_cs_owner(uint64_t addr) { (void)addr; return cs_owner_os ? -1 : cs_owner; }
+int ss_sys_cs_holder(uint64_t addr, int *os_held) { (void)addr; *os_held = cs_owner_os; return cs_owner; }
 void ss_vfs_add_close_hook(int (*hook)(uint64_t h)) { (void)hook; }
 int ss_event_wait_state(uint64_t h, int consume) { (void)h; (void)consume; return -1; }
 int ss_event_wait_os(uint64_t h, uint32_t ms) { (void)h; (void)ms; return -1; }
@@ -7942,6 +7951,92 @@ static void scenario_cs_holder_gets_its_share(void)
     CHECK(all_done);
 }
 
+/* Issue #3194: the boot-sched line names the holder of the section that the first thread waits for. Thread 1 takes the section and holds it asleep for BS_HOLD_MS of virtual time (a
+ * holder in W_SLEEP); with bs_os_holder the section is reported as held by an OS worker, which the scheduler does not see. The line is printed once a second of virtual time, while the
+ * waiter is in W_CS. */
+#define BS_HOLD_MS 1500u
+static int bs_os_holder;
+
+static void bs_holder_sleeps(uint64_t arg)
+{
+    (void)arg;
+    CHECK(ss_sys_cs_try_take(CS_SECTION, cur) == 1);
+    cs_owner_os = bs_os_holder;
+    ss_thread_sleep("the holder works", BS_HOLD_MS);
+    cs_owner_os = 0;
+    cs_owner = -1;
+    ss_thread_wake_cs(CS_SECTION);
+}
+
+static void scenario_boot_sched_names_the_holder(int os_holder)
+{
+    unsigned waits;
+
+    bs_os_holder = os_holder;
+    g_audio_playing = 1;
+    g_wall_ms = 100.0;
+    CHECK(ss_thread_spawn(bs_holder_sleeps, 0) != 0);
+    for (waits = 0; cs_owner != 1 && waits < 100000u; waits++) ss_thread_sleep("the holder takes the section", 1);
+    CHECK(cs_owner == 1);
+    ss_thread_wait_cs("EnterCriticalSection", CS_SECTION);
+    CHECK(cs_owner == 0);
+    cs_owner = -1;
+    for (waits = 0; !ss_thread_is_done(1) && waits < 100000u; waits++) ss_thread_sleep("wait for the holder", 1);
+    CHECK(ss_thread_is_done(1));
+}
+
+/* Issue #3194: the same section with a holder that spins in ss_loop_slice (ready, never blocked) until the spinner has written its line, and a spinner (thread 2). Once the first thread
+ * waits for the section, the spinner writes one boot-sched line: the holder is ready and the spinner runs, so ready_ret is the holder's index. The line is written by a direct call of
+ * boot_sched_note (the harness includes ss_thread.c), so that it does not depend on which thread the once-a-second line falls to. */
+static int bs_waiting, bs_noted;
+static uint64_t bs_holder_spun;
+
+static void bs_holder_spins(uint64_t arg)
+{
+    (void)arg;
+    CHECK(ss_sys_cs_try_take(CS_SECTION, cur) == 1);
+    while (!bs_noted) {
+        g_wall_ms += FW_SLICE_MS;
+        bs_holder_spun++;
+        ss_loop_slice();
+    }
+    cs_owner = -1;
+    ss_thread_wake_cs(CS_SECTION);
+}
+
+static void bs_spinner(uint64_t arg)
+{
+    while (!cs_done) {
+        g_wall_ms += FW_SLICE_MS;
+        cs_spin_iterations[arg]++;
+        if (bs_waiting && !bs_noted) {
+            bs_noted = 1;
+            boot_sched_lines = 0;
+            boot_sched_note(g_wall_ms);
+        }
+        ss_loop_slice();
+    }
+}
+
+static void scenario_boot_sched_names_the_ready_holder(void)
+{
+    unsigned waits;
+
+    g_audio_playing = 1;
+    g_wall_ms = 100.0;
+    CHECK(ss_thread_spawn(bs_holder_spins, 0) != 0);
+    CHECK(ss_thread_spawn(bs_spinner, 2u) != 0);
+    for (waits = 0; cs_owner != 1 && waits < 100000u; waits++) ss_thread_sleep("the holder takes the section", 1);
+    CHECK(cs_owner == 1);
+    bs_waiting = 1;
+    ss_thread_wait_cs("EnterCriticalSection", CS_SECTION);
+    CHECK(cs_owner == 0 && bs_noted == 1 && bs_holder_spun > 0);
+    cs_owner = -1;
+    cs_done = 1;
+    for (waits = 0; !(ss_thread_is_done(1) && ss_thread_is_done(2)) && waits < 100000u; waits++) ss_thread_sleep("wait for the spinner", 1);
+    CHECK(ss_thread_is_done(1) && ss_thread_is_done(2));
+}
+
 /* Issue #2999: the back edge of a spin-wait (ss_spin_tick) at depth 1 keeps the scheduler points of ss_loop_slice: a point that is not yet due (less than 0.8 ms after the last one) is skipped. */
 static void idle_body(uint64_t arg)
 {
@@ -8033,6 +8128,9 @@ int main(int argc, char **argv)
     else if (argc == 2 && strcmp(argv[1], "cs-holder-gets-its-share") == 0) scenario_cs_holder_gets_its_share();
     else if (argc == 2 && strcmp(argv[1], "boot-accounting") == 0) scenario_boot_accounting();
     else if (argc == 2 && strcmp(argv[1], "boot-accounting-nested-callbacks") == 0) scenario_boot_accounting_nested_callbacks();
+    else if (argc == 2 && strcmp(argv[1], "boot-sched-cs-holder-sleeps") == 0) scenario_boot_sched_names_the_holder(0);
+    else if (argc == 2 && strcmp(argv[1], "boot-sched-cs-os-holder") == 0) scenario_boot_sched_names_the_holder(1);
+    else if (argc == 2 && strcmp(argv[1], "boot-sched-cs-holder-ready") == 0) scenario_boot_sched_names_the_ready_holder();
     else if (argc == 2 && strcmp(argv[1], "spin-keeps-loop-interval") == 0) scenario_spin_keeps_the_loop_interval();
     else if (argc == 2 && strcmp(argv[1], "spin-deep-yields-after-the-long-spin") == 0) scenario_spin_deep_yields_after_the_long_spin();
     else if (argc == 2 && strcmp(argv[1], "first-thread-exit") == 0) scenario_first_thread_exit_ends_the_process();
@@ -8218,6 +8316,97 @@ fn boot_accounting_records_the_depth_of_nested_callbacks() {
         run.status,
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+/// The boot-sched lines of a native harness run, and the text after "; spin pc:" in a line (the pc of each spinning thread).
+fn boot_sched_lines(stderr: &str) -> Vec<&str> {
+    stderr.lines().filter(|l| l.starts_with("boot-sched:")).collect()
+}
+
+fn spin_pc_list(line: &str) -> Option<&str> {
+    line.split_once("; spin pc:").map(|(_, tail)| tail)
+}
+
+/// Issue #3194: a boot-sched line names the holder of a section that the first thread waits for: its index, that it is a coop thread (owner_os=0), its wait kind and object, its pc,
+/// and that the scheduler did not see it ready (ready_ret=-1, the holder sleeps).
+#[test]
+fn boot_sched_line_names_the_coop_holder_of_a_waited_section() {
+    let run = run_native_thread_harness_output("boot_sched_holder", "boot-sched-cs-holder-sleeps");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the holder of a section (asleep) was not diagnosed (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+    );
+    assert!(
+        boot_sched_lines(&stderr).iter().any(|l| l.contains(
+            "ready_ret=-1 waiters: 0:cs=0x16b6aa8,owner_tid=1,owner_os=0,h_state=waiting,h_wkind=W_SLEEP,h_wobj=0x0,h_pc=0x"
+        )),
+        "no boot-sched line names the asleep holder of the section:\n{stderr}",
+    );
+}
+
+/// Issue #3194: a section held by an OS worker: the line gives the holder's index with owner_os=1, and no holder state, because the scheduler does not see that holder.
+#[test]
+fn boot_sched_line_marks_a_section_held_by_an_os_worker() {
+    let run = run_native_thread_harness_output("boot_sched_os_holder", "boot-sched-cs-os-holder");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the OS worker holder was not diagnosed (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+    );
+    assert!(
+        boot_sched_lines(&stderr)
+            .iter()
+            .any(|l| l.contains("waiters: 0:cs=0x16b6aa8,owner_tid=1,owner_os=1; spin pc:")),
+        "no boot-sched line marks the section as held by an OS worker:\n{stderr}",
+    );
+}
+
+/// Issue #3194: a holder that is ready (it spins in ss_loop_slice while the waiter waits): ready_ret names it, and its state is ready.
+#[test]
+fn boot_sched_line_names_a_ready_holder_the_scheduler_can_pick() {
+    let run = run_native_thread_harness_output("boot_sched_ready_holder", "boot-sched-cs-holder-ready");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the ready holder was not diagnosed (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+    );
+    assert!(
+        boot_sched_lines(&stderr).iter().any(|l| {
+            l.contains(
+            "ready_ret=1 waiters: 0:cs=0x16b6aa8,owner_tid=1,owner_os=0,h_state=ready,h_wkind=W_NONE,h_wobj=0x0,h_pc=0x"
+        )
+        }),
+        "no boot-sched line names the ready holder as ready_ret:\n{stderr}",
+    );
+}
+
+/// Issue #3194: a thread that spins in ss_loop_slice without progress slices (slices=0, loop_slices counted) has its pc in the spin list of the line.
+#[test]
+fn boot_sched_line_gives_the_pc_of_each_spinning_thread() {
+    let run = run_native_thread_harness_output("boot_sched_spin_pc", "boot-accounting");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the boot accounting failed (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+    );
+    assert!(
+        boot_sched_lines(&stderr).iter().any(|l| spin_pc_list(l)
+            .is_some_and(|tail| { tail.contains(" 1:0x") && tail.contains(" 2:0x") && tail.contains(" 3:0x") })),
+        "no boot-sched line gives the pc of the spinning threads 1 to 3:\n{stderr}",
     );
 }
 
