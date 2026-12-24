@@ -61,13 +61,25 @@ export function inspectInstallTree(script, instdir = ROOT) {
   return { entries, includedEntryNums };
 }
 
-// The guest that the EXTRACTFILE entry n outside every section puts under instdir: { guest, stop }. guest is null, with stop the reason, when it is
+// The FL user-data destination (outsideSectionGuest stop 'user-data') is safe when the part after its token passes assertSafeGuest (no ':', no
+// unresolved NSIS token); otherwise stop 'unsafe-guest', as for a guest under instdir.
+function userDataStopOf(full) {
+  try {
+    assertSafeGuest(full.slice(full.indexOf('\\') + 1), 'user-data-fl-payload');
+  } catch {
+    return 'unsafe-guest';
+  }
+  return 'user-data';
+}
+
+// The guest that the EXTRACTFILE entry n outside every section puts under instdir: { guest, stop, full }. guest is null, with stop the reason, when it is
 // not placed. It is not placed when outsideSectionGuest does not derive it (its stop), when it is not a safe path (stop 'unsafe-guest': assertSafeGuest,
 // e.g. with an unresolved NSIS token), when the residual tables would hide a part of it (stop 'masked-name': sanitizeResidualString), or when read is
 // given and the bytes are an OS-only file (stop 'os-only': osOnly; the entry stays a residual). stop is '' when guest is placed.
+// full is the derived path outside instdir (outsideSectionGuest), '' when there is none. stop 'user-data' is a FL user-data destination (userDataStopOf).
 export function placedGuestOf(script, n, instdir, read = null, osOnly = OS_ONLY_SHA256) {
-  const { guest, stop } = outsideSectionGuest(script, n, instdir);
-  if (guest === null) return { guest: null, stop };
+  const { guest, stop, full } = outsideSectionGuest(script, n, instdir);
+  if (guest === null) return { guest: null, stop: stop === 'user-data' ? userDataStopOf(full) : stop, full: full ?? '' };
   try {
     assertSafeGuest(guest, 'placed-fl-payload');
   } catch {
@@ -164,10 +176,13 @@ export function collectResidualExtracts(script, includedEntryNums, read = null, 
         reason = 'placed-outside-section';
         target = `${rawName} -> ${placed.guest}`;
       } else {
-        stop = placed.stop;
+        if (placed.stop === 'user-data') reason = 'user-data-outside-section';
+        else stop = placed.stop;
+        if (placed.full) target = `${rawName} -> ${placed.full}`;
       }
     }
-    const unresolved = reg >= 0 && reason !== 'placed-outside-section' && (!sec || reason === 'unresolved-register');
+    const resolved = reason === 'placed-outside-section' || reason === 'user-data-outside-section';
+    const unresolved = reg >= 0 && !resolved && (!sec || reason === 'unresolved-register');
     const windowText = unresolved ? instructionWindow(script, n, sec ? sec.code : 0, reg) : '';
     const off = w[3] >>> 0;
     let bytes = '';
@@ -188,6 +203,23 @@ function jumpSourceOf(script, stop) {
   const hit = /^jump-target:(\d+)$/.exec(stop);
   if (hit === null) return '';
   return landingSourcesOf(script, Number(hit[1])).map((s) => `${s.n}:${s.op}:${s.operandIndex}=${s.value}`).join(';');
+}
+
+// The diagnosis of an unplaced residual r (unplaced-fl-payload) for the installer log: the stop, target, bytes, sha256 and the first 16 bytes of the payload
+// in hex (data), then the instructions n-6..n as 'n:operands' with the strings that the operands name (a candidate: an operand may be a plain number).
+// Only the installer has the script and the bytes, so installer-extract --all prints it on stderr; --classify-residuals reads no installer.
+export function unplacedDiagnosis(script, r, data) {
+  const n = Number(r.entry);
+  const lines = [`installer-extract: 診断: 未配置の残余 ${r.entry}(stop=${r.stop || r.reason}, target=${r.target}, bytes=${r.bytes}, sha256=${r.sha256}, 先頭16バイト=${data.subarray(0, 16).toString('hex')})`];
+  for (let k = Math.max(0, n - 6); k <= n; k++) {
+    const w = script.words[k];
+    const names = w.slice(1).flatMap((v, i) => {
+      const s = safeScriptString(script, v);
+      return s === '' ? [] : [`o${i}=${JSON.stringify(sanitizeResidualString(s))}`];
+    });
+    lines.push(`  ${k}: ${w.join(',')}${names.length > 0 ? `  文字列候補: ${names.join(' ')}` : ''}`);
+  }
+  return lines.join('\n');
 }
 
 // The raw opcode counts across script.words, in the order of the opcode number: [opcode, count][] (no opcode names).
@@ -221,9 +253,9 @@ export function residualsTsv(rows) {
 }
 
 const OPCODE_EXTRACTFILE = 20;
-const RESIDUAL_CLASS_NOTE = '# RESIDUALS.tsv(未展開の OP_EXTRACTFILE)の機械分類。class: installer-only = $PLUGINSDIR・$TEMP 宛て(インストーラ専用)、in-tree = 展開ツリーに同じ sha256 の物がある、installer-or-os-only = Windows OS 用の物(OS_ONLY_SHA256 の sha256。ブラウザで動かないので同梱しない)、placed-fl-payload = セクション外の関数内の SetOutPath と登録変数の代入から導出した宛先(guest 列。outsideSectionGuest。展開済みで表にも入る)、unplaced-fl-payload = 宛先が未導出(1 件でもあれば生成は止まる)。生成: node tools/installer-files.mjs --classify-residuals DIR inputs/installer-residuals.tsv';
+const RESIDUAL_CLASS_NOTE = '# RESIDUALS.tsv(未展開の OP_EXTRACTFILE)の機械分類。class: installer-only = $PLUGINSDIR・$TEMP 宛て(インストーラ専用)、in-tree = 展開ツリーに同じ sha256 の物がある、installer-or-os-only = Windows OS 用の物(OS_ONLY_SHA256 の sha256。ブラウザで動かないので同梱しない)、placed-fl-payload = セクション外の関数内の SetOutPath と登録変数の代入から導出した宛先(guest 列。outsideSectionGuest。展開済みで表にも入る)、user-data-fl-payload = FL のユーザーデータ領域($DOCUMENTS・$APPDATA・$USERAPPDATA・$LOCALAPPDATA、登録変数 $0〜$9・$R0〜$R9 の下の DirectWave・FPC・Harmor・Loops)宛て(展開しない。target 列の導出した宛先のみ)、unplaced-fl-payload = 宛先が未導出(1 件でもあれば生成は止まる)。生成: node tools/installer-files.mjs --classify-residuals DIR inputs/installer-residuals.tsv';
 const RESIDUAL_CLASS_HEADER = ['entry', 'location', 'reason', 'target', 'offset', 'bytes', 'sha256', 'class', 'guest', 'evidence', 'window'];
-export const RESIDUAL_CLASSES = ['installer-only', 'in-tree', 'installer-or-os-only', 'placed-fl-payload', 'unplaced-fl-payload'];
+export const RESIDUAL_CLASSES = ['installer-only', 'in-tree', 'installer-or-os-only', 'placed-fl-payload', 'user-data-fl-payload', 'unplaced-fl-payload'];
 // Windows OS 用の物(installer-or-os-only)の sha256 → 名前。値は実測の RESIDUALS.tsv(復元ツリー)から取り、出典の entry 番号を直前のコメントに書く。
 // ブラウザで動かない Windows 専用の物だけを入れる。FL の機能に要る物(プラグイン・データ・言語・テーマ・テンプレート)は入れない。
 // 試験は注入した集合で規則を確かめる。
@@ -248,7 +280,7 @@ export function treeGuestBySha(inventory) {
 }
 
 // residuals: RESIDUALS.tsv の行(target は 'x -> y' の形のとき y を採る)。inventory: 展開ツリーの表(buildInventoryFromDir の行)。osOnly: OS 用の sha256 → 名前。
-// 判定の順は、インストーラ専用・OS 用・導出した宛先(placed-fl-payload)・展開ツリーの順。導出した宛先を展開ツリーの同じ sha256 より優先する。
+// 判定の順は、インストーラ専用・OS 用・導出した宛先(placed-fl-payload)・FL のユーザーデータ領域(user-data-fl-payload)・展開ツリーの順。導出した宛先を展開ツリーの同じ sha256 より優先する。
 // OS 用の sha256 は、宛先が導けても placed-fl-payload にしない(Windows 専用の物をゲスト VFS の payload として扱わないため)。
 // 4 分類のどれにも入らない物は作らない。unplaced-fl-payload は「宛先が未導出」の明示であり、黙って捨てない(--classify-residuals は止める)。
 export function classifyResiduals(residuals, inventory, osOnly = OS_ONLY_SHA256) {
@@ -265,6 +297,9 @@ export function classifyResiduals(residuals, inventory, osOnly = OS_ONLY_SHA256)
     }
     if (r.reason === 'placed-outside-section') {
       return { ...base, class: 'placed-fl-payload', guest: target, evidence: '関数内の SetOutPath と登録変数の代入から導出した宛先(セクション外)' };
+    }
+    if (r.reason === 'user-data-outside-section') {
+      return { ...base, class: 'user-data-fl-payload', guest: '', evidence: '関数内の SetOutPath と登録変数の代入から導出した FL のユーザーデータ領域の宛先(展開しない)' };
     }
     if (treeGuests.has(r.sha256)) {
       return { ...base, class: 'in-tree', guest: treeGuests.get(r.sha256), evidence: '展開ツリーに同じ sha256 の物がある' };
