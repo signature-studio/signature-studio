@@ -10763,6 +10763,140 @@ fn d3d8_module_loads_and_has_no_export() {
     );
 }
 
+/// Issue #3114: Maximus_x64.dll's touch init (VA 0x723920) calls GetProcAddress(user32) for GetTouchInputInfo, CloseTouchInputHandle,
+/// UnregisterTouchWindow and IsTouchWindow, and clears its RegisterTouchWindow slot if any of them is NULL. The names are stored as
+/// UTF-16 in the image and converted to ANSI at run time (VA 0x421cf0), so they reach GetProcAddress as ASCII. The runtime must answer
+/// all five touch names (FALSE, RT_PROC_RET_ZERO), and IsTouchWindowEx must stay a missing procedure (NULL and 127).
+/// The harness links only the module table (ss_modules.c); each answer is run through ss_modules_try_proc, as a call through the pseudo-VA does.
+const C_USER32_TOUCH_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_modules.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+int ss_modules_try_proc(uint64_t va);
+
+uint64_t R[16];
+static uint32_t g_last_err;
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_err = code;
+}
+
+/* One row of kernel32; no row has user32.dll in its dll column, so the user32 names are answered by ss_rt_proc_lookup alone. */
+const ss_resp_entry ss_resp_table[] = {
+    { "kernel32.dll", "GetProcAddress", UINT64_C(0x7FF9000000A0), ss_imp_GetProcAddress },
+};
+const uint64_t ss_resp_count = 1;
+
+static uint64_t module_handle(const char *name)
+{
+    uint64_t i;
+
+    for (i = 0; i < ss_module_count(); i++)
+        if (strcmp(ss_module_name(i), name) == 0) return ss_module_handle(i);
+    return 0;
+}
+
+static const char *const touch_names[] = {
+    "GetTouchInputInfo", "CloseTouchInputHandle", "UnregisterTouchWindow", "IsTouchWindow", "RegisterTouchWindow",
+};
+
+int main(void)
+{
+    uint64_t user32, va;
+    size_t i;
+
+    user32 = module_handle("user32.dll");
+    CHECK(user32 != 0u);
+
+    for (i = 0; i < sizeof touch_names / sizeof touch_names[0]; i++) {
+        R[1] = user32;
+        R[2] = (uint64_t)(uintptr_t)touch_names[i];
+        g_last_err = 0;
+        ss_imp_GetProcAddress();
+        va = R[0];
+        CHECK(va != 0u);
+        CHECK(g_last_err != 127u);
+
+        R[0] = 0xFFu;
+        CHECK(ss_modules_try_proc(va) == 1);
+        CHECK(R[0] == 0u);
+    }
+
+    R[1] = user32;
+    R[2] = (uint64_t)(uintptr_t)"IsTouchWindowEx";
+    g_last_err = 0;
+    ss_imp_GetProcAddress();
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 127u);
+    return 0;
+}
+"#;
+
+#[test]
+fn user32_touch_names_resolve_as_false_for_the_maximus_touch_init() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let base = env::temp_dir().join(format!("ss_user32_touch_{}", std::process::id()));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_USER32_TOUCH_HARNESS).expect("write C user32 touch harness");
+    let compile = Command::new("cc")
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_modules.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile user32 touch test");
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("run compiled user32 touch test");
+    assert!(
+        run.status.success(),
+        "user32 touch test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
 /// The VST3 glue of harness/two/wrp1_vst3.c (Issue #1834): the rows of the module table keyed by ImageBase. The C harness
 /// maps two PE images at fixed addresses (native: guest address = host address), the base 0x8000000 and a second
 /// base 0x9000000, both of which the suite declares, and checks that each module gets only its own TLS slot, TLS block, TLS callbacks,
