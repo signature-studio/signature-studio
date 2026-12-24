@@ -30,7 +30,7 @@ fn the_setjmp_caller_of_each_fruity_delphi_plugin_is_its_entry() {
         let pe = Pe::parse(&d).unwrap();
         let text = Text::from_pe(&pe).unwrap();
         let a = analyze_with_pdata(&pe).unwrap();
-        let l = landings(&text, &a.insns);
+        let l = landings(&text, &a.insns, &a.resolved);
         assert_eq!(l.len(), 1, "{rel}: {l:?}");
         let want = pe.optional.image_base + entry_rva;
         assert_eq!(

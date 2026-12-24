@@ -181,7 +181,7 @@ fn setjmp_entries(path: &str) -> Result<(), String> {
     let pe = Pe::parse(&data).map_err(|e| format!("{path}: {e}"))?;
     let text = Text::from_pe(&pe)?;
     let a = analyze_with_pdata(&pe)?;
-    let landings = ss_decode::setjmp::landings(&text, &a.insns);
+    let landings = ss_decode::setjmp::landings(&text, &a.insns, &a.resolved);
     for va in ss_decode::setjmp::caller_entries(&a.functions, &landings) {
         println!("{va:#x}");
     }

@@ -19325,8 +19325,8 @@ fn crt_heap_convert_locale_time_and_utility_answer_like_the_c_library() {
     );
 }
 
-/// Issue #2915: the vcruntime140 entries that stop by name (the C++ exception objects, setjmp and longjmp are not modelled). The run ends with the
-/// name of the entry in the message, so a guest that reaches one of them is named in the log and nothing goes on past it.
+/// Issue #2915 and #3087: a longjmp whose setjmp frame is not live stops by name (the return address of the jump buffer has no landing). The run
+/// ends with the name of the entry in the message, so nothing goes on past it. A live frame is tested in vcruntime_setjmp.rs.
 const C_VCRUNTIME_STOP_HARNESS: &str = r#"
 #include <stdint.h>
 #include <stdio.h>
@@ -19349,8 +19349,12 @@ uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uin
     return 0;
 }
 
+static uint64_t jump_buffer[32];
+
 int main(void)
 {
+    R[1] = (uint64_t)(uintptr_t)jump_buffer;
+    R[2] = 1;
     ss_imp_longjmp();
     return 0;
 }
@@ -19361,7 +19365,7 @@ fn vcruntime_entries_that_are_not_modelled_stop_by_name() {
     let run = run_linked_c_harness_output(
         "crt_vital_vcruntime_stop",
         C_VCRUNTIME_STOP_HARNESS,
-        &["ss_env.c", "ss_crt_vital.c"],
+        &["ss_env.c", "ss_crt_vital.c", "ss_x87ctl.c", "ss_mxcsr.c"],
         "-O0",
         &[],
         &["-lm", "-Wl,--unresolved-symbols=ignore-all"],
@@ -19371,7 +19375,7 @@ fn vcruntime_entries_that_are_not_modelled_stop_by_name() {
     assert!(!run.status.success(), "longjmp must stop the run");
     let err = String::from_utf8_lossy(&run.stderr);
     assert!(
-        err.contains("fle: longjmp: longjmp is not modelled"),
+        err.contains("fle: longjmp: a longjmp whose setjmp frame is not live"),
         "the stop names the entry: {err}"
     );
 }
@@ -19707,7 +19711,7 @@ fn crt_vital_heap_pointers_above_4_gib_stop_and_null_passes_through() {
 
 /// Issue #2915 (review of PR #3005): the entries that end the run by name. Each one is called in turn with the stop functions of this harness, which record the
 /// name and return by longjmp: exit, abort, terminate and _invoke_watson end the process (ss_stop_process_end); the rest stop the run (ss_stop). A non-NULL
-/// freeaddrinfo list stops, and the __C_specific_handler family, the C++ exception objects and _setjmp are not modelled.
+/// freeaddrinfo list stops, and the __C_specific_handler family and the C++ exception objects are not modelled.
 const C_CRT_VITAL_STOP_HARNESS: &str = r#"
 #include <setjmp.h>
 #include <stdint.h>
@@ -19778,7 +19782,6 @@ int main(void)
     expect_stop("__C_specific_handler", ss_imp___C_specific_handler, 0);
     expect_stop("__current_exception", ss_imp___current_exception, 0);
     expect_stop("__current_exception_context", ss_imp___current_exception_context, 0);
-    expect_stop("_setjmp", ss_imp___intrinsic_setjmp, 0);
     expect_stop("freeaddrinfo", ss_imp_freeaddrinfo, 1);
 
     /* qsort: a count that size_t cannot hold stops by name (Issue #2915 review); on a 32-bit size_t it was cut to 2 and sorted silently. */

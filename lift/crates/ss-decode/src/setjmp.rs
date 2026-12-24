@@ -7,8 +7,10 @@
 //! `setjmp`: the "landing". It lies in the middle of the calling function, so no function entry names it.
 //!
 //! This module finds the landings. A direct near `call` whose target is the shape below, optionally behind a `lea rcx,[rcx+d]; jmp rel32`
-//! trampoline (the guest has one that passes the address of a field), has its return address as a landing. The shape (all of it is
-//! checked on the decoded instructions, nothing else is looked at):
+//! trampoline (the guest has one that passes the address of a field), has its return address as a landing. So does a `call` through the
+//! IAT slot of a vcruntime140 setjmp (`_setjmp`, `_setjmpex`, `__intrinsic_setjmp`, Issue #3087): the C runtime saves the state of the
+//! caller (runtime/ss_crt_vital.c), so no shape is checked for it. The shape (all of it is checked on the decoded instructions, nothing else
+//! is looked at):
 //! ```text
 //! mov rax,[rsp]; lea rdx,[rsp+8]; mov [rcx],rax; mov [rcx+8],rdx;
 //! mov [rcx+0x10],rbx; mov [rcx+0x18],rbp; mov [rcx+0x20],rsi; mov [rcx+0x28],rdi;
@@ -18,7 +20,7 @@
 //! The landing is made a function entry (a seed), so that the code after the `setjmp` call is a function of its own that the runtime can
 //! run a second time (`fe-lift`, `ss_landing` in `runtime/ss_dispatch.h`).
 
-use crate::Text;
+use crate::{Resolved, Text};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -168,12 +170,48 @@ pub fn caller_entries(functions: &BTreeMap<u64, Vec<u64>>, landings: &BTreeMap<u
         .collect()
 }
 
-/// Every landing of the instructions `insns` (the closure of a run), keyed by its VA (the return address of the `call`).
-pub fn landings(text: &Text<'_>, insns: &BTreeMap<u64, Instruction>) -> BTreeMap<u64, Landing> {
+/// Whether an import (`<dll>!<name>`, the name of `Resolved::Import`) is a vcruntime140 entry that saves the register state of its caller:
+/// `_setjmp` and `_setjmpex` and the intrinsic form `__intrinsic_setjmp` that the import directory names (Issue #3087).
+pub fn is_setjmp_import(name: &str) -> bool {
+    let Some((dll, func)) = name.rsplit_once('!') else {
+        return false;
+    };
+    dll.eq_ignore_ascii_case("vcruntime140.dll") && matches!(func, "__intrinsic_setjmp" | "_setjmp" | "_setjmpex")
+}
+
+/// Every landing of the instructions `insns` (the closure of a run), keyed by its VA (the return address of the `call`). A `call` through the
+/// IAT slot of a setjmp import (`resolved`, the imports of the PE) is a landing too; its `callee` is the slot.
+pub fn landings(
+    text: &Text<'_>,
+    insns: &BTreeMap<u64, Instruction>,
+    resolved: &BTreeMap<u64, Resolved>,
+) -> BTreeMap<u64, Landing> {
     let mut known: HashMap<u64, bool> = HashMap::new();
     let mut out = BTreeMap::new();
     for (&va, i) in insns {
-        if i.mnemonic() != Mnemonic::Call || i.op_kind(0) != OpKind::NearBranch64 {
+        if i.mnemonic() != Mnemonic::Call {
+            continue;
+        }
+        if i.op_kind(0) == OpKind::Memory {
+            if let Some(Resolved::Import { name }) = resolved.get(&va) {
+                if is_setjmp_import(name) {
+                    let slot = if i.is_ip_rel_memory_operand() {
+                        i.ip_rel_memory_address()
+                    } else {
+                        i.memory_displacement64()
+                    };
+                    out.insert(
+                        i.next_ip(),
+                        Landing {
+                            call_va: va,
+                            callee: slot,
+                        },
+                    );
+                }
+            }
+            continue;
+        }
+        if i.op_kind(0) != OpKind::NearBranch64 {
             continue;
         }
         let t = i.near_branch_target();

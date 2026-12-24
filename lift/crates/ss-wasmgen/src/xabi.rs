@@ -60,8 +60,13 @@ pub struct Env<'a> {
 
 fn call_info(env: &Env, fun: &Fun, va: u64) -> (u16, u16) {
     let i = fun.insn(va);
-    if env.imports.contains_key(&va) {
-        return (IMP_IN, IMP_W);
+    if let Some(name) = env.imports.get(&va) {
+        // a setjmp saves xmm6..15 from X[] (ss_crt_vital.c), and its landing reloads them: the caller stores them before the call
+        return if ss_decode::setjmp::is_setjmp_import(name) {
+            (ALLX, ALLX)
+        } else {
+            (IMP_IN, IMP_W)
+        };
     }
     if crate::ir::is_near(i) {
         return match env.sums.get(&i.near_branch_target()) {

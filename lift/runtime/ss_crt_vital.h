@@ -56,6 +56,8 @@ void ss_imp___RTDynamicCast(void);
 void ss_imp___current_exception(void);
 void ss_imp___current_exception_context(void);
 void ss_imp___intrinsic_setjmp(void);
+void ss_imp__setjmp(void);
+void ss_imp__setjmpex(void);
 void ss_imp_longjmp(void);
 void ss_imp___std_exception_copy(void);
 void ss_imp___std_exception_destroy(void);

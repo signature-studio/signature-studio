@@ -908,7 +908,10 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         }
     }
     let setjmp_landings: HashSet<u64> = if conf.c_imports.is_some() && conf.hybrid_r.is_some() {
-        ss_decode::setjmp::landings(&text, &a.insns).keys().copied().collect()
+        ss_decode::setjmp::landings(&text, &a.insns, &a.resolved)
+            .keys()
+            .copied()
+            .collect()
     } else {
         HashSet::new()
     };

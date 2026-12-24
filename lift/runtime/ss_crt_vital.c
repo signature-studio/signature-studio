@@ -1,7 +1,7 @@
 /* Issue #2915 (Vital.vst3, IMP-01): the api-ms-win-crt-{convert,heap,locale,runtime,time,utility} and vcruntime140 imports that no earlier row answered.
  * The rows are the end of harness/seeds/ship6-imports.txt. Arguments are in R[1] (rcx), R[2] (rdx), R[8] (r8), R[9] (r9), the result in R[0].
  * In this runtime a guest pointer is a host pointer (ss_addr is the identity on the native build), so a block that malloc returns is the guest's block too.
- * What the runtime does not model stops the run by name (ss_stop): C++ exception objects, setjmp and longjmp, the SEH filter, the invalid
+ * What the runtime does not model stops the run by name (ss_stop): C++ exception objects, the SEH filter, the invalid
  * parameter handler and the end of the process (exit, abort, terminate). */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -18,6 +18,8 @@
 #include "ss_time.h"
 #include "ss_ucrt_stdio.h"
 #include "ss_x87ctl.h"
+#include "ss_xmm.h"
+#include "ss_dispatch.h"
 #include "ss_crt_vital.h"
 
 #define CRT_EINVAL 22
@@ -670,8 +672,8 @@ void ss_imp_wcsftime(void)
 }
 
 /* ---- vcruntime140 (C++ runtime and setjmp) ----
- * A C++ exception object and the exception_ptr copies are not modelled (a throw stops the run, see ss_env.c). The setjmp/longjmp pair needs the
- * register state of a frame, which no code here saves; both stop. __std_type_info_destroy_list frees the list that __std_type_info_name builds. The import
+ * A C++ exception object and the exception_ptr copies are not modelled (a throw stops the run, see ss_env.c). The setjmp/longjmp pair is below (Issue #3087).
+ * __std_type_info_destroy_list frees the list that __std_type_info_name builds. The import
  * table of Vital.vst3 (Issue #2915, checked on the extracted file) has no __std_type_info_name and no type_info::name entry, so the list is never built and
  * this call frees nothing. */
 
@@ -740,14 +742,68 @@ void ss_imp___current_exception_context(void)
     ss_stop("__current_exception_context", "a C++ exception context is not modelled (a throw stops the run): the run stops here");
 }
 
+/* ---- setjmp and longjmp (Issue #3087) ----
+ * The x64 _JUMP_BUFFER of MSVC <setjmp.h>: Frame (0x00, the second argument of _setjmp), Rbx, Rsp, Rbp, Rsi, Rdi, R12..R15 and Rip at 0x08..0x50,
+ * MxCsr (0x58), the x87 control word (0x5c), a spare word (0x5e) and Xmm6..Xmm15 (0x60..0xf0). A call of setjmp is a landing of the lifted caller
+ * (ss-decode setjmp::landings): the call stores its return address at [rsp-8], which is Rip, and the rest of the caller runs under ss_landing_run, whose
+ * C frame is registered at (Rip, Rsp). longjmp restores the state, sets RAX to the value (1 for 0) and ss_landing_try jumps to that registration, the
+ * way the guest's own longjmp does (decision 0100). */
+static const struct { uint32_t off; int reg; } ss_jb_gpr[] = {
+    { 0x08, 3 }, { 0x18, 5 }, { 0x20, 6 }, { 0x28, 7 }, { 0x30, 12 }, { 0x38, 13 }, { 0x40, 14 }, { 0x48, 15 },
+};
+
+static void ss_setjmp_save(void)
+{
+    uint64_t jb = R[1];
+    uint64_t ret = ss_ld(R[4], 8);
+    uint32_t i;
+
+    ss_st(jb + 0x00, 8, R[2]);
+    ss_st(jb + 0x10, 8, R[4] + 8u);
+    for (i = 0; i < sizeof ss_jb_gpr / sizeof ss_jb_gpr[0]; i++) ss_st(jb + ss_jb_gpr[i].off, 8, R[ss_jb_gpr[i].reg]);
+    ss_st(jb + 0x50, 8, ret);
+    ss_st(jb + 0x58, 4, ss_mxcsr);
+    ss_st(jb + 0x5c, 2, ss_x87.cw);
+    ss_st(jb + 0x5e, 2, 0);
+    for (i = 0; i < 10; i++) {
+        ss_st(jb + 0x60u + 16u * i, 8, X[6 + i].u64[0]);
+        ss_st(jb + 0x68u + 16u * i, 8, X[6 + i].u64[1]);
+    }
+    R[0] = 0;
+}
+
 void ss_imp___intrinsic_setjmp(void)
 {
-    ss_stop("_setjmp", "setjmp is not modelled: the register state of a frame is not saved here");
+    ss_setjmp_save();
+}
+
+void ss_imp__setjmp(void)
+{
+    ss_setjmp_save();
+}
+
+void ss_imp__setjmpex(void)
+{
+    ss_setjmp_save();
 }
 
 void ss_imp_longjmp(void)
 {
-    ss_stop("longjmp", "longjmp is not modelled: the run stops here");
+    uint64_t jb = R[1];
+    uint32_t v = (uint32_t)R[2];
+    uint32_t i;
+
+    for (i = 0; i < sizeof ss_jb_gpr / sizeof ss_jb_gpr[0]; i++) R[ss_jb_gpr[i].reg] = ss_ld(jb + ss_jb_gpr[i].off, 8);
+    R[4] = ss_ld(jb + 0x10, 8);
+    ss_mxcsr = (uint32_t)ss_ld(jb + 0x58, 4);
+    ss_x87.cw = (uint16_t)ss_ld(jb + 0x5c, 2);
+    for (i = 0; i < 10; i++) {
+        X[6 + i].u64[0] = ss_ld(jb + 0x60u + 16u * i, 8);
+        X[6 + i].u64[1] = ss_ld(jb + 0x68u + 16u * i, 8);
+    }
+    R[0] = v ? v : 1u;
+    ss_landing_try(ss_ld(jb + 0x50, 8));
+    ss_stop("longjmp", "a longjmp whose setjmp frame is not live (no landing is registered at its return address): the run stops here");
 }
 
 /* std::exception_ptr (Issue #3123): a __std_exception_data is { char *_What (8 B), bool _DoFree (1 B) }. A _What that the data owns (_DoFree) is copied with
