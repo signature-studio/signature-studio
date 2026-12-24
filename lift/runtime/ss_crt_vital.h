@@ -52,7 +52,6 @@ void ss_imp_wcsftime(void);
 
 /* vcruntime140 */
 void ss_imp___C_specific_handler(void);
-void ss_imp___RTDynamicCast(void);
 void ss_imp___current_exception(void);
 void ss_imp___current_exception_context(void);
 void ss_imp___intrinsic_setjmp(void);

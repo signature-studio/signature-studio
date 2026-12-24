@@ -19848,6 +19848,7 @@ const C_CRT_VITAL_RTTI_HARNESS: &str = r#"
 #include "ss_runtime.h"
 #include "ss_imports.h"
 #include "ss_crt_vital.h"
+#include "ss_vcruntime.h"
 #include "ss_xmm.h"
 
 #define CHECK(cond) do { \
@@ -19989,7 +19990,7 @@ fn crt_vital_dynamic_cast_answers_from_the_x64_class_hierarchy() {
     run_linked_c_harness_full(
         "crt_vital_rtti_dynamic_cast",
         C_CRT_VITAL_RTTI_HARNESS,
-        &["ss_crt_vital.c"],
+        &["ss_vcruntime.c"],
         "-O0",
         &[
             "-Wno-unused-parameter",
