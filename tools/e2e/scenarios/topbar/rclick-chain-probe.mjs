@@ -2,7 +2,9 @@
 // that show no menu (Issue #2862): tnewmenu, tquickedittoolbarpanel-4 and tquickedittoolbarpanel-10. Each part is probed as topbar/rclick-centre-probe does: its centre is right clicked,
 // 1200 ms are waited, and the new windows are closed. The window-API trace is on from before the right click (off again at the end). The engine log's increment from its length before
 // the right click is counted: the input lines (input: WM_CONTEXTMENU, target and child), the wndproc: lines of WM_RBUTTONUP and WM_CONTEXTMENU by phase (in; out, which carries ret),
-// the menu-api lines (TrackPopupMenu, CreatePopupMenu) and the window-api CreateWindow lines. results keep the wndproc: lines (60 at most, 180 characters each), in order.
+// the menu-api lines (TrackPopupMenu, CreatePopupMenu and the getters GetMenuItemCount, GetSubMenu, GetMenuState, GetMenuItemInfoW, GetMenuItemID, GetMenuStringW) and the window-api
+// CreateWindow lines. results keep the wndproc: lines (60 at most, 180 characters each, all of them for tnewmenu), in order, and the menu-api lines (180 characters each) with the
+// number of wndproc: lines before each (after). The getters' lines carry no ret (lift/runtime/ss_crash1_menu.c writes their arguments only).
 // At the log's limit (ENGINE_LOG_LIMIT lines) the increment is read from the last 20000 lines, as traceSince does, so it can then hold lines of the earlier parts too.
 // A probe: it covers no feature. ok needs the four parts found with an area and the engine engine-idle; a menu does not change ok.
 import { defineScenario } from '../../lib/scenario.mjs';
@@ -16,9 +18,13 @@ const WAIT_MS = 1200;
 const ENGINE_LOG_LIMIT = 50000;
 const TAIL_LINES = -20000;
 const WNDPROC_MAX = 60;
+/** the parts whose wndproc: lines are all kept (not cut at WNDPROC_MAX): the ret of TNewMenu's WM_CONTEXTMENU out lines past the 60th line was not visible (Issue #2986) */
+const WNDPROC_ALL = ['tnewmenu'];
 const LINE_CHARS = 180;
-/** the engine's trace lines (its stderr, kept with the `[err] ` prefix): the input lines, the wndproc: lines, the menu-api lines and the window-api CreateWindow lines */
-const TRACE = /^(?:\[err\] )?(input: WM_CONTEXTMENU |wndproc: |menu-api: (?:TrackPopupMenu|CreatePopupMenu)|window-api: CreateWindow)/;
+/** the engine's trace lines (its stderr, kept with the `[err] ` prefix): the input lines, the wndproc: lines, the menu-api lines (TrackPopupMenu, CreatePopupMenu and the getters) and the window-api CreateWindow lines */
+const TRACE = /^(?:\[err\] )?(input: WM_CONTEXTMENU |wndproc: |menu-api: (?:TrackPopupMenu|CreatePopupMenu|GetMenuItemCount|GetSubMenu|GetMenuState|GetMenuItemInfoW|GetMenuItemID|GetMenuStringW)|window-api: CreateWindow)/;
+/** the menu-api getters (lift/runtime/ss_crash1_menu.c): their lines carry the arguments only, so their return values are not in the trace */
+const MENU_GET = /^menu-api: (?:GetMenuItemCount|GetSubMenu|GetMenuState|GetMenuItemInfoW|GetMenuItemID|GetMenuStringW) /;
 
 const short = (l) => String(l).slice(0, LINE_CHARS);
 
@@ -44,8 +50,20 @@ function tally(lines) {
     contextmenuOut: phase('WM_CONTEXTMENU', 'out'),
     trackPopupMenu: lines.filter((l) => l.startsWith('menu-api: TrackPopupMenu')).length,
     createPopupMenu: lines.filter((l) => l.startsWith('menu-api: CreatePopupMenu')).length,
+    menuGet: lines.filter((l) => MENU_GET.test(l)).length,
     createWindow: lines.filter((l) => l.startsWith('window-api: CreateWindow')).length,
   };
+}
+
+/** the menu-api lines of the increment in order, each with the number of wndproc: lines before it (after): the place among the wndproc: lines */
+function menuApiRows(lines) {
+  const rows = [];
+  let after = 0;
+  for (const l of lines) {
+    if (l.startsWith('wndproc: ')) after += 1;
+    else if (l.startsWith('menu-api: ')) rows.push({ after, line: short(l) });
+  }
+  return rows;
 }
 
 /** one part: its place, the right click at its centre with the trace on, the counts of the increment, and the new windows (closed after the record) */
@@ -70,13 +88,14 @@ async function probe(guest, slug) {
   const fresh = await newWindows(guest, base);
   const left = await closeNew(guest, base);
   const wnd = inc.lines.filter((l) => l.startsWith('wndproc: '));
-  const note = `${label}: input WM_CONTEXTMENU ${counts.input}; WM_RBUTTONUP in ${counts.rbuttonupIn} out ${counts.rbuttonupOut}; WM_CONTEXTMENU in ${counts.contextmenuIn} out ${counts.contextmenuOut}; TrackPopupMenu ${counts.trackPopupMenu}; CreatePopupMenu ${counts.createPopupMenu}; CreateWindow ${counts.createWindow}; new TQuickPopupMenuWindow ${fresh.pops.length}; lines received ${inc.received}${inc.limited ? '; engine log at its limit (last 20000 lines)' : ''}`;
+  const note = `${label}: input WM_CONTEXTMENU ${counts.input}; WM_RBUTTONUP in ${counts.rbuttonupIn} out ${counts.rbuttonupOut}; WM_CONTEXTMENU in ${counts.contextmenuIn} out ${counts.contextmenuOut}; TrackPopupMenu ${counts.trackPopupMenu}; CreatePopupMenu ${counts.createPopupMenu}; menu-api getters ${counts.menuGet}; CreateWindow ${counts.createWindow}; new TQuickPopupMenuWindow ${fresh.pops.length}; lines received ${inc.received}${inc.limited ? '; engine log at its limit (last 20000 lines)' : ''}`;
   const row = {
     part: slug, found: true, lid: hit.lid, cls: spec.cls, n: spec.n, rect, centre, dpr,
     counts, popups: fresh.pops.length, others: fresh.others.map((w) => w.cls), leftOpen: left.length,
     log: { from: from.length, to: inc.length, received: inc.received, limited: inc.limited, lines: inc.lines.length },
     contextMenu: inc.lines.filter((l) => l.startsWith('input: WM_CONTEXTMENU ')).map(short),
-    wndproc: wnd.slice(0, WNDPROC_MAX).map(short),
+    wndproc: (WNDPROC_ALL.includes(slug) ? wnd : wnd.slice(0, WNDPROC_MAX)).map(short),
+    menuApi: menuApiRows(inc.lines),
   };
   return { found: true, note, row };
 }
