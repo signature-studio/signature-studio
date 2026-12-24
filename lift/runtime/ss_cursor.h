@@ -6,7 +6,8 @@
  * Nothing is read from the host: no cursor, no theme, no mouse settings, no display, no module resource. The handle value is a
  * value of this lift environment (no page gives one), fixed, so that a run does not depend on the machine it runs on.
  *
- * Only the form the guest uses is answered: hInstance NULL and lpCursorName IDC_ARROW. Every other argument (a non-NULL
+ * Only the form the guest uses is answered: hInstance NULL and lpCursorName one of the fourteen standard IDC_ identifiers (IDC_ARROW
+ * to IDC_HAND, Issue #3028). Every other argument (a non-NULL
  * hInstance, a string name, another identifier) stops the run through ss_stop (ss_env.h): "fle: LoadCursorW: <why>" and
  * abort(). A value is never made up for it. */
 #ifndef SS_CURSOR_H
@@ -14,7 +15,7 @@
 
 #include <stdint.h>
 
-/* Learn "About Cursors": IDC_ARROW is MAKEINTRESOURCE(32512) (OFFICIAL). It is the only identifier answered. */
+/* Learn "About Cursors": IDC_ARROW is MAKEINTRESOURCE(32512) (OFFICIAL). */
 #define SS_CURSOR_IDC_ARROW 32512
 
 /* Handles of the virtual standard cursors (decision 0059, a PROVISIONAL choice): SS_CURSOR_HANDLE_BASE + 4 * (idc - 32512 + 1),
@@ -28,9 +29,9 @@
 #define SS_CURSOR_HANDLE_BASE UINT64_C(0x7FCA0000)
 #define SS_CURSOR_REGION_SIZE UINT64_C(0x00100000)
 
-/* The other twelve standard cursors that the guest loads through user32!LoadImageW(NULL, IDC_*, IMAGE_CURSOR, 32, 32,
- * LR_SHARED) (decision 0061; ss_loadimage.c). Learn "About Cursors" (OFFICIAL) gives the numbers. LoadCursorW still answers
- * IDC_ARROW only (decision 0059): the guest calls LoadCursorW for no other identifier. */
+/* The other thirteen standard cursors. The guest loads twelve of them through user32!LoadImageW(NULL, IDC_*, IMAGE_CURSOR, 32, 32,
+ * LR_SHARED) (decision 0061; ss_loadimage.c), and IDC_HAND through user32!LoadCursorW (Issue #3028). Learn "About Cursors" (OFFICIAL)
+ * gives the numbers. */
 #define SS_CURSOR_IDC_IBEAM       32513
 #define SS_CURSOR_IDC_WAIT        32514
 #define SS_CURSOR_IDC_CROSS       32515
@@ -41,6 +42,7 @@
 #define SS_CURSOR_IDC_SIZENS      32645
 #define SS_CURSOR_IDC_SIZEALL     32646
 #define SS_CURSOR_IDC_NO          32648
+#define SS_CURSOR_IDC_HAND        32649
 #define SS_CURSOR_IDC_APPSTARTING 32650
 #define SS_CURSOR_IDC_HELP        32651
 
@@ -72,22 +74,17 @@ typedef struct {
  * stops by name (the page defines no failure for it). */
 void ss_imp_GetClipCursor(void);
 
-/* Inspection (for tests and tools; pure, none of them moves any state). The handle that LoadCursorW answers for an IDC_
- * identifier (0 when that identifier is not answered), and the identifier of a handle that LoadCursorW answers (0 when h is
- * not such a handle). */
+/* Inspection (for tests and tools; pure, none of them moves any state). The handle that LoadCursorW and LoadImageW(NULL, ...) answer for
+ * an IDC_ identifier of the fourteen standard cursors (0 when that identifier is not answered), and the identifier of a handle of those
+ * (0 when h is not such a handle). The handle of an identifier is one formula, so IDC_ARROW has the same handle in LoadCursorW and in
+ * LoadImageW (decision 0061). */
 uint64_t ss_cursor_handle_of(uint32_t idc);
 uint32_t ss_cursor_idc_of(uint64_t h);
 
-/* Decision 0113 wall 8 (pure): 1 when h is a shared cursor of the virtual cursor tables: one of the standard cursors (ss_cursor_image_idc_of: LoadCursorW, LoadImageW with a
+/* Decision 0113 wall 8 (pure): 1 when h is a shared cursor of the virtual cursor tables: one of the standard cursors (ss_cursor_idc_of: LoadCursorW, LoadImageW with a
  * NULL hInst), or a handle of the form LoadImageW(hInst, id, IMAGE_CURSOR, 32, 32, LR_SHARED) answers for a module's RT_GROUP_CURSOR id: 0x7FDA0000 + 0x1000 * k +
  * 4 * (id - 32762 + 1) with k = 0 (the lifted DLL) or 1..8 (a real module) and id in 32762 ..= 32767 (the constants of the header of the module that makes them). LoadImageW is
  * stateless (a handle is a function of the arguments), so this says "has the form", not "was issued". Else 0. */
 int ss_cursor_is_shared_handle(uint64_t h);
-
-/* The same for the thirteen identifiers that LoadImageW(NULL, ...) answers (IDC_ARROW and the twelve above; 0 for any other
- * identifier, IDC_HAND included: the guest loads IDC_HAND only from its own module). The handle of an identifier is the one
- * formula of ss_cursor_handle_of, so IDC_ARROW has the same handle in LoadCursorW and in LoadImageW (decision 0061). */
-uint64_t ss_cursor_image_handle_of(uint32_t idc);
-uint32_t ss_cursor_image_idc_of(uint64_t h);
 
 #endif

@@ -1200,7 +1200,7 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
         "ss_imp_SystemParametersInfoW",
         "jmp_imp:SystemParametersInfoW",
     ),
-    // Virtual standard cursor (decision 0059): runtime/ss_cursor.c. Only LoadCursorW(NULL, IDC_ARROW) is answered; every other form stops by name.
+    // Virtual standard cursor (decision 0059): runtime/ss_cursor.c. LoadCursorW(NULL, IDC_*) answers the fourteen standard cursors; every other form stops by name.
     ("user32.dll", "LoadCursorW", "ss_imp_LoadCursorW", "jmp_imp:LoadCursorW"),
     // Virtual LoadImageW (decision 0061): runtime/ss_loadimage.c. Only (IMAGE_CURSOR, 32, 32, LR_SHARED) with the guest's identifiers; every other form stops by name.
     ("user32.dll", "LoadImageW", "ss_imp_LoadImageW", "jmp_imp:LoadImageW"),

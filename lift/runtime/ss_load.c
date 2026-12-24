@@ -194,6 +194,7 @@ static void read_ansi_name(const char *api, uint64_t p, uint16_t *buf, size_t *n
  *  4. otherwise the search ends without a module: NULL, ERROR_MOD_NOT_FOUND (the boundary (a)). A full path on another drive than C: ends the same way (the volume has the drive C: only, decision 0018).
  * Forms that the volume does not model stop by name as they did: a UNC or device prefix, a drive-relative name (C:name), a ':' elsewhere. */
 extern int ss_vfs_guest_is_file(const char *api, uint64_t guest) __attribute__((weak));
+extern int ss_vfs_full_name(const char *api, const uint16_t *w, size_t n, uint16_t *out, size_t cap) __attribute__((weak));
 
 #define LOAD_PATH_MAX (LOAD_NAME_MAX + 96u)
 
@@ -362,12 +363,15 @@ static void load_with_path(const char *api, const uint16_t *u, size_t n)
     if (SS_REALMOD_PRESENT()) {   /* 1. the link's path table (decision 0183) */
         rm = ss_realmod_find_path(u, n);
         if (rm >= 0) {
-            if (!ss_vfs_guest_is_file) ss_stop(api, "a path names a real module but ss_vfs.c is not linked (no virtual volume to check the file in)");
+            uint16_t full[LOAD_PATH_MAX + 1];
+            if (!ss_vfs_guest_is_file || !ss_vfs_full_name) ss_stop(api, "a path names a real module but ss_vfs.c is not linked (no virtual volume to check the file in)");
             if (!volume_file(api, u)) {
                 not_found(api, u, n);
                 return;
             }
-            R[0] = ss_realmod_load(api, rm, u, n);
+            /* Issue #3028: the module's record is its full path (GetModuleFileNameW answers it): a relative name is joined to the current directory here, while it is still the directory of the load */
+            if (!ss_vfs_full_name(api, u, n, full, LOAD_PATH_MAX + 1)) ss_stop(api, "the full path of a module is longer than 352 characters or is not a name that the volume models");
+            R[0] = ss_realmod_load(api, rm, full, ss_w_len(full));
             return;
         }
     }

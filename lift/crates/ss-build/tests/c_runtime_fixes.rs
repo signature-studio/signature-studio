@@ -11942,6 +11942,626 @@ fn file_info_by_handle_ex_stops_by_name_for_a_class_or_a_buffer_it_does_not_mode
     }
 }
 
+/// Issue #3028: GetModuleFileNameW and GetModuleFileNameA (ss_vfs.c module_path) of a real DLL that LoadLibrary named by a path answer that path, during its
+/// DllMain (DLL_PROCESS_ATTACH) and after the load. A DLL loaded by a bare name has no record and answers SS_VIRTUAL_SHARED_DIR + the file name of its export
+/// directory. Each DllMain stub reads both answers of its own module; the images are built in host memory (a PE32+ DLL header and an export directory with its Name).
+const C_VFS_REALMOD_PATH_HARNESS: &str = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_realmod.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_dispatch.h"
+#include "ss_vfs.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define PATH_BASE UINT64_C(0x8000000)
+#define BARE_BASE UINT64_C(0x9000000)
+#define IMAGE_SIZE 0x1000u
+#define ENTRY_RVA 0x100u
+#define EXPORT_RVA 0x200u
+#define NAME_RVA 0x300u
+#define NAMES_CAP 512u
+
+uint64_t R[16];
+ss_eflags FL;
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+void ss_set_last_error(uint32_t code) { (void)code; }
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
+int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    exit(1);
+}
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+
+    while (s[n]) n++;
+    return n;
+}
+
+void ss_w_write(uint64_t dst, const uint16_t *src, size_t units)
+{
+    size_t i;
+
+    for (i = 0; i < units; i++) ss_st(dst + 2u * i, 2, src[i]);
+}
+
+uint16_t *ss_w_from_ascii(const char *s)
+{
+    size_t i, n = strlen(s);
+    uint16_t *w = malloc((n + 1) * sizeof *w);
+
+    CHECK(w != NULL);
+    for (i = 0; i <= n; i++) w[i] = (uint16_t)(unsigned char)s[i];
+    return w;
+}
+
+const ss_realmod_entry ss_realmod_table[] = {
+    { "path_dll.dll", PATH_BASE },
+    { "bare_dll.dll", BARE_BASE },
+};
+const uint64_t ss_realmod_count = 2;
+
+/* the two answers of each module as its DllMain(DLL_PROCESS_ATTACH) sees them */
+static char during_w[2][NAMES_CAP], during_a[2][NAMES_CAP];
+
+/* GetModuleFileNameW and GetModuleFileNameA of hModule h into w and a; the wide answer must equal the ASCII one */
+static void names_of(uint64_t h, char *w, char *a)
+{
+    uint16_t wb[NAMES_CAP];
+    size_t i, len;
+
+    memset(wb, 0, sizeof wb);
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)wb;
+    R[8] = NAMES_CAP;
+    ss_imp_GetModuleFileNameW();
+    len = (size_t)R[0];
+    CHECK(len < NAMES_CAP && wb[len] == 0);
+    for (i = 0; i <= len; i++) w[i] = (char)wb[i];
+
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)a;
+    R[8] = NAMES_CAP;
+    ss_imp_GetModuleFileNameA();
+    CHECK(R[0] == len && a[len] == 0);
+    CHECK(strcmp(w, a) == 0);
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    int idx;
+
+    (void)r8; (void)r9;
+    idx = ss_realmod_find_handle(rcx);
+    CHECK(idx >= 0 && va == ss_realmod_base(idx) + ENTRY_RVA);
+    if (rdx == 1) names_of(rcx, during_w[idx], during_a[idx]);
+    return 1;
+}
+
+static void put(uint8_t *b, size_t at, unsigned n, uint64_t v)
+{
+    memcpy(b + at, &v, n);
+}
+
+static void build_image(uint64_t base, const char *export_name)
+{
+    uint8_t *m = mmap((void *)(uintptr_t)base, IMAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    uint32_t lfa = 0x80;
+
+    CHECK(m == (void *)(uintptr_t)base);
+    put(m, 0, 2, 0x5a4d);
+    put(m, 0x3c, 4, lfa);
+    memcpy(m + lfa, "PE\0\0", 4);
+    put(m, lfa + 20, 2, 0xf0);
+    put(m, lfa + 22, 2, 0x2000);
+    put(m, lfa + 24, 2, 0x20b);
+    put(m, lfa + 24 + 16, 4, ENTRY_RVA);
+    put(m, lfa + 24 + 56, 4, IMAGE_SIZE);
+    put(m, lfa + 24 + 112, 4, EXPORT_RVA);
+    put(m, lfa + 24 + 116, 4, 40);
+    put(m, EXPORT_RVA + 12, 4, NAME_RVA);
+    memcpy(m + NAME_RVA, export_name, strlen(export_name) + 1);
+}
+
+static size_t wide(const char *s, uint16_t *w)
+{
+    size_t i;
+
+    for (i = 0; s[i]; i++) w[i] = (uint16_t)(unsigned char)s[i];
+    return i;
+}
+
+int main(void)
+{
+    static const char path_in[] = "C:/Program Files/Image-Line/FL Studio 21/Plugins/path_dll.dll";
+    static const char path_out[] = "C:\\Program Files\\Image-Line\\FL Studio 21\\Plugins\\path_dll.dll";
+    static const char bare_out[] = "C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\bare_dll.dll";
+    uint16_t w[256];
+    char after_w[NAMES_CAP], after_a[NAMES_CAP];
+    size_t n;
+
+    build_image(PATH_BASE, "path_dll.dll");
+    build_image(BARE_BASE, "bare_dll.dll");
+
+    n = wide(path_in, w);
+    CHECK(ss_realmod_load("LoadLibraryW", 0, w, n) == PATH_BASE);
+    CHECK(strcmp(during_w[0], path_out) == 0 && strcmp(during_a[0], path_out) == 0);
+    names_of(PATH_BASE, after_w, after_a);
+    CHECK(strcmp(after_w, path_out) == 0 && strcmp(after_a, path_out) == 0);
+
+    CHECK(ss_realmod_load("LoadLibraryW", 1, NULL, 0) == BARE_BASE);
+    CHECK(strcmp(during_w[1], bare_out) == 0 && strcmp(during_a[1], bare_out) == 0);
+    names_of(BARE_BASE, after_w, after_a);
+    CHECK(strcmp(after_w, bare_out) == 0 && strcmp(after_a, bare_out) == 0);
+    return 0;
+}
+"#;
+
+#[test]
+fn real_module_loaded_by_a_path_is_named_by_that_path_and_a_bare_one_by_the_shared_directory() {
+    run_linked_c_harness_ld(
+        "realmod_vfs_path",
+        C_VFS_REALMOD_PATH_HARNESS,
+        &["ss_realmod.c", "ss_vfs.c"],
+        "-O0",
+        &["-Wl,--unresolved-symbols=ignore-all"],
+    );
+}
+
+/// Issue #3028: LoadLibraryW of a relative name (ss_load.c load_with_path) records the full path of the file, not the name as the guest wrote it: the current
+/// directory (SetCurrentDirectoryW to "...\FL Studio 21\Shared") is joined and ".." is resolved, so GetModuleFileNameW and GetModuleFileNameA answer
+/// "C:\Program Files\Image-Line\FL Studio 21\Plugins\path_dll.dll" during its DllMain and after the load. The file is put on the volume (ss_vfs_put_file), and
+/// the path table (decision 0183) maps the name to the module. The path normalizer (ss_rt_path_parse) and the comparison are the reduced ones of the volume
+/// harness above (C_VFS_PERSIST_HARNESS): they resolve "." and ".." from the current directory and do the case folding that this test needs.
+const C_VFS_RELATIVE_PATH_HARNESS: &str = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_realmod.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_dispatch.h"
+#include "ss_vfs.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define PATH_BASE UINT64_C(0x8000000)
+#define IMAGE_SIZE 0x1000u
+#define ENTRY_RVA 0x100u
+#define EXPORT_RVA 0x200u
+#define NAME_RVA 0x300u
+#define NAMES_CAP 512u
+
+void ss_imp_LoadLibraryW(void);
+
+uint64_t R[16];
+ss_eflags FL;
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+void ss_set_last_error(uint32_t code) { (void)code; }
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
+int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    exit(1);
+}
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+
+    while (s[n]) n++;
+    return n;
+}
+
+void ss_w_write(uint64_t dst, const uint16_t *src, size_t units)
+{
+    size_t i;
+
+    for (i = 0; i < units; i++) ss_st(dst + 2u * i, 2, src[i]);
+}
+
+uint16_t *ss_w_from_ascii(const char *s)
+{
+    size_t i, n = strlen(s);
+    uint16_t *w = malloc((n + 1) * sizeof *w);
+
+    CHECK(w != NULL);
+    for (i = 0; i <= n; i++) w[i] = (uint16_t)(unsigned char)s[i];
+    return w;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = ss_w_len(s);
+    uint16_t *out;
+
+    if (n > maxlen) ss_stop(api, "too long");
+    out = malloc((n + 1u) * sizeof *out);
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof *out);
+    if (len) *len = n;
+    return out;
+}
+
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+int ss_w_icmp(const uint16_t *a, size_t an, const uint16_t *b, size_t bn)
+{
+    size_t i, n = an < bn ? an : bn;
+    for (i = 0; i < n; i++) {
+        uint16_t x = ss_w_fold(a[i]), y = ss_w_fold(b[i]);
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return an < bn ? -1 : (an > bn ? 1 : 0);
+}
+
+typedef struct {
+    const uint16_t *ptr;
+    size_t len;
+} ss_rt_wslice;
+
+static int is_sep16(uint16_t c)
+{
+    return c == '\\' || c == '/';
+}
+
+int32_t ss_rt_is_windows_device(const uint16_t *c, size_t cl)
+{
+    static const char *const names[] = { "CON", "PRN", "AUX", "NUL" };
+    size_t k, i;
+    for (k = 0; k < sizeof names / sizeof names[0]; k++) {
+        size_t nl = strlen(names[k]);
+        if (cl != nl) continue;
+        for (i = 0; i < nl && ss_w_fold(c[i]) == ss_w_fold((uint16_t)(unsigned char)names[k][i]); i++) {
+        }
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+
+int32_t ss_rt_path_parse(const uint16_t *s, size_t len, int32_t wild, const ss_rt_wslice *cwd, size_t cwd_n,
+                         ss_rt_wslice *out, size_t out_cap, size_t *out_n, int32_t *out_trail, int32_t *out_wild)
+{
+    size_t n = 0, i = 0, k;
+    *out_n = 0;
+    *out_trail = 0;
+    *out_wild = 0;
+    if (len == 0) return 1;
+    if (len >= 2 && s[1] == ':') {
+        if (len < 3 || ss_w_fold(s[0]) != 'c' || !is_sep16(s[2])) return 1;
+        i = 2;
+    } else if (is_sep16(s[0])) {
+        if (len >= 2 && is_sep16(s[1])) return 1;
+    } else {
+        for (k = 0; k < cwd_n; k++) {
+            if (n >= out_cap) return -1;
+            out[n++] = cwd[k];
+        }
+    }
+    while (i < len) {
+        size_t j = i, cl;
+        while (j < len && !is_sep16(s[j])) j++;
+        cl = j - i;
+        if (cl == 1 && s[i] == '.') {
+        } else if (cl == 2 && s[i] == '.' && s[i + 1] == '.') {
+            if (n > 0) n--;
+        } else if (cl > 0) {
+            size_t c;
+            if (cl > 255u) return 1;
+            for (c = 0; c < cl; c++) {
+                uint16_t ch = s[i + c];
+                if (ch < 32 || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == ':') return 1;
+                if (ch == '*' || ch == '?') {
+                    if (!wild || j != len) return 1;
+                    *out_wild = 1;
+                }
+            }
+            if (ss_rt_is_windows_device(s + i, cl)) return 1;
+            if (n >= out_cap) return -1;
+            out[n].ptr = s + i;
+            out[n].len = cl;
+            n++;
+        }
+        i = j + 1;
+    }
+    *out_n = n;
+    *out_trail = is_sep16(s[len - 1]) ? 1 : 0;
+    return 0;
+}
+
+int32_t ss_rt_wild_match(const uint16_t *pat, size_t plen, const uint16_t *name, size_t nlen)
+{
+    (void)pat; (void)plen; (void)name; (void)nlen;
+    ss_stop("ss_rt_wild_match", "not used by this harness");
+    return 0;
+}
+
+const uint16_t *ss_env_get(const uint16_t *name)
+{
+    (void)name;
+    ss_stop("ss_env_get", "not used by this harness");
+    return NULL;
+}
+
+const ss_realmod_path_entry ss_realmod_path_table[] = { { "plugins\\path_dll.dll", "path_dll.dll" } };
+const uint64_t ss_realmod_path_count = 1;
+const ss_realmod_entry ss_realmod_table[] = { { "path_dll.dll", PATH_BASE } };
+const uint64_t ss_realmod_count = 1;
+
+/* the two answers of the module as its DllMain(DLL_PROCESS_ATTACH) sees them */
+static char during_w[NAMES_CAP], during_a[NAMES_CAP];
+
+/* GetModuleFileNameW and GetModuleFileNameA of hModule h into w and a; the wide answer must equal the ASCII one */
+static void names_of(uint64_t h, char *w, char *a)
+{
+    uint16_t wb[NAMES_CAP];
+    size_t i, len;
+
+    memset(wb, 0, sizeof wb);
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)wb;
+    R[8] = NAMES_CAP;
+    ss_imp_GetModuleFileNameW();
+    len = (size_t)R[0];
+    CHECK(len < NAMES_CAP && wb[len] == 0);
+    for (i = 0; i <= len; i++) w[i] = (char)wb[i];
+
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)a;
+    R[8] = NAMES_CAP;
+    ss_imp_GetModuleFileNameA();
+    CHECK(R[0] == len && a[len] == 0);
+    CHECK(strcmp(w, a) == 0);
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    int idx;
+
+    (void)r8; (void)r9;
+    idx = ss_realmod_find_handle(rcx);
+    CHECK(idx == 0 && va == ss_realmod_base(0) + ENTRY_RVA);
+    if (rdx == 1) names_of(rcx, during_w, during_a);
+    return 1;
+}
+
+static void put(uint8_t *b, size_t at, unsigned n, uint64_t v)
+{
+    memcpy(b + at, &v, n);
+}
+
+static void build_image(uint64_t base, const char *export_name)
+{
+    uint8_t *m = mmap((void *)(uintptr_t)base, IMAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    uint32_t lfa = 0x80;
+
+    CHECK(m == (void *)(uintptr_t)base);
+    put(m, 0, 2, 0x5a4d);
+    put(m, 0x3c, 4, lfa);
+    memcpy(m + lfa, "PE\0\0", 4);
+    put(m, lfa + 20, 2, 0xf0);
+    put(m, lfa + 22, 2, 0x2000);
+    put(m, lfa + 24, 2, 0x20b);
+    put(m, lfa + 24 + 16, 4, ENTRY_RVA);
+    put(m, lfa + 24 + 56, 4, IMAGE_SIZE);
+    put(m, lfa + 24 + 112, 4, EXPORT_RVA);
+    put(m, lfa + 24 + 116, 4, 40);
+    put(m, EXPORT_RVA + 12, 4, NAME_RVA);
+    memcpy(m + NAME_RVA, export_name, strlen(export_name) + 1);
+}
+
+static uint64_t guest_of(const char *s)
+{
+    return (uint64_t)(uintptr_t)ss_w_from_ascii(s);
+}
+
+int main(void)
+{
+    static const char shared[] = "C:\\Program Files\\Image-Line\\FL Studio 21\\Shared";
+    static const char dll[] = "C:\\Program Files\\Image-Line\\FL Studio 21\\Plugins\\path_dll.dll";
+    static const char rel[] = "..\\Plugins\\path_dll.dll";
+    char after_w[NAMES_CAP], after_a[NAMES_CAP];
+
+    build_image(PATH_BASE, "path_dll.dll");
+    CHECK(ss_vfs_make_dirs(ss_w_from_ascii(shared)) == 0);
+    CHECK(ss_vfs_put_file(ss_w_from_ascii(dll), NULL, 0) == 0);
+
+    R[1] = guest_of(shared);
+    ss_imp_SetCurrentDirectoryW();
+    CHECK(R[0] != 0);
+
+    R[1] = guest_of(rel);
+    ss_imp_LoadLibraryW();
+    CHECK(R[0] == PATH_BASE);
+    CHECK(strcmp(during_w, dll) == 0 && strcmp(during_a, dll) == 0);
+    names_of(PATH_BASE, after_w, after_a);
+    CHECK(strcmp(after_w, dll) == 0 && strcmp(after_a, dll) == 0);
+    return 0;
+}
+"#;
+
+#[test]
+fn real_module_loaded_by_a_relative_path_is_named_by_its_full_path() {
+    run_linked_c_harness_ld(
+        "realmod_vfs_relative",
+        C_VFS_RELATIVE_PATH_HARNESS,
+        &["ss_load.c", "ss_realmod.c", "ss_vfs.c"],
+        "-O0",
+        &["-Wl,--unresolved-symbols=ignore-all"],
+    );
+}
+
+/// Issue #3028: user32!LoadCursorW(NULL, IDC_*) answers the fourteen standard cursors (IDC_ARROW to IDC_HAND, the Learn numbers written out here) with the
+/// handle that LoadImageW(NULL, IDC_*, IMAGE_CURSOR, 32, 32, LR_SHARED) answers, the same handle on every call, and stops for any other identifier, a
+/// pointer name and a non-NULL hInstance (ss_stop is caught by longjmp, so one run checks every stop).
+const C_LOADCURSORW_STANDARD_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_cursor.h"
+#include "ss_loadimage.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+
+static jmp_buf stop_point;
+static const char *stop_api;
+static char stop_why[200];
+
+void ss_stop(const char *api, const char *why)
+{
+    stop_api = api;
+    snprintf(stop_why, sizeof stop_why, "%s", why);
+    longjmp(stop_point, 1);
+}
+
+static const uint32_t standard[] = { 32512, 32513, 32514, 32515, 32516, 32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650, 32651 };
+
+static uint64_t load_cursor_w(uint64_t inst, uint64_t name)
+{
+    R[1] = inst;
+    R[2] = name;
+    ss_imp_LoadCursorW();
+    return R[0];
+}
+
+/* the fifth and sixth arguments are at [rsp + 0x28] and [rsp + 0x30] (ss_arg): R[4] points at a host frame that holds them */
+static uint64_t load_image_w(uint64_t name)
+{
+    uint64_t frame[8] = { 0 };
+
+    frame[5] = 32;
+    frame[6] = SS_LR_SHARED;
+    R[1] = 0;
+    R[2] = name;
+    R[8] = SS_IMAGE_CURSOR;
+    R[9] = 32;
+    R[4] = (uint64_t)(uintptr_t)frame;
+    ss_imp_LoadImageW();
+    return R[0];
+}
+
+/* 1 when LoadCursorW(inst, name) stops (the stop is caught: stop_api and stop_why hold it), else 0 */
+static int stops(uint64_t inst, uint64_t name)
+{
+    stop_api = NULL;
+    stop_why[0] = '\0';
+    if (setjmp(stop_point) != 0) return 1;
+    load_cursor_w(inst, name);
+    return 0;
+}
+
+int main(void)
+{
+    uint64_t handles[sizeof standard / sizeof standard[0]];
+    size_t i;
+
+    for (i = 0; i < sizeof standard / sizeof standard[0]; i++) {
+        uint64_t h = load_cursor_w(0, standard[i]);
+
+        CHECK(h != 0);
+        CHECK(h == ss_cursor_handle_of(standard[i]));
+        CHECK(h == load_image_w(standard[i]));
+        CHECK(load_cursor_w(0, standard[i]) == h);
+        CHECK(ss_cursor_idc_of(h) == standard[i]);
+        CHECK(ss_cursor_is_shared_handle(h));
+        handles[i] = h;
+    }
+    CHECK(handles[0] != handles[sizeof standard / sizeof standard[0] - 1]);
+
+    CHECK(stops(0, 32652) == 1);
+    CHECK(stop_api != NULL && strcmp(stop_api, "LoadCursorW") == 0);
+    CHECK(strstr(stop_why, "32652") != NULL);
+
+    CHECK(stops(0, 1) == 1);
+    CHECK(strstr(stop_why, "not one of the fourteen") != NULL);
+
+    CHECK(stops(0, UINT64_C(0x10000)) == 1);
+    CHECK(strstr(stop_why, "pointer to a name") != NULL);
+
+    CHECK(stops(UINT64_C(0x400000), 32512) == 1);
+    CHECK(strstr(stop_why, "hInstance is not NULL") != NULL);
+
+    return 0;
+}
+"#;
+
+#[test]
+fn loadcursorw_answers_the_fourteen_standard_cursors_with_the_loadimage_handle_and_stops_for_any_other() {
+    run_linked_c_harness_ld(
+        "loadcursorw_standard",
+        C_LOADCURSORW_STANDARD_HARNESS,
+        &["ss_cursor.c", "ss_loadimage.c"],
+        "-O0",
+        &["-Wl,--unresolved-symbols=ignore-all"],
+    );
+}
+
 /// PIN-04: the unwinder's image table (ss_seh.c) holds every mapped image: 1100 PE images (the exe and the 512 real modules, and the plugin images after them,
 /// more than the 1024 the table starts with, so that it grows) are all found by their base, where the former fixed table of 513 stopped the run at the 514th.
 /// The images are built in host memory; the runtime symbols that the path does not reach are left unresolved (the link flag).

@@ -101,6 +101,10 @@ int ss_vfs_file_set_end(const char *api, uint64_t h);
 /* Decision 0183 (wrp1, PROVISIONAL), for ss_load.c: 1 when the UTF-16 path at the guest address names a FILE of the virtual volume (a directory, a missing file or a missing directory: 0). The same path rules as GetFileAttributesW. */
 int ss_vfs_guest_is_file(const char *api, uint64_t guest);
 
+/* Issue #3028, for ss_load.c: the full path of the name w (n UTF-16 units, not NUL-terminated) as GetFullPathNameW gives it (the current directory joined, "." and ".." resolved), copied to out (NUL-terminated, cap units).
+ * 1 done; 0 when w is not a name of the volume or the full path does not fit in cap. */
+int ss_vfs_full_name(const char *api, const uint16_t *w, size_t n, uint16_t *out, size_t cap);
+
 /* C-3 (#1316): a guest file request (or a module load) that failed because the file, the directory or the module is not there (2, 3, 126) writes one line to the engine's stderr: missing-path: <api> <code> "<path>".
  * w is the path as the guest passed it (n UTF-16 units; n = 0 for the empty name). ss_vfs.c and ss_load.c call it; ss_load.c calls it through a weak reference (a link without the volume writes nothing). */
 void ss_vfs_note_missing(const char *api, uint32_t err, const uint16_t *w, size_t n);

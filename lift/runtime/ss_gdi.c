@@ -3692,7 +3692,7 @@ void ss_imp_GetPaletteEntries(void)
 }
 
 /* ss_cursor.c is linked in the full runtime; a build without it has no standard cursor, so SetCursor stops on one (a weak reference, like ss_call_guest above). */
-extern uint32_t ss_cursor_image_idc_of(uint64_t h) __attribute__((weak));
+extern uint32_t ss_cursor_idc_of(uint64_t h) __attribute__((weak));
 /* ss_cursor.c (decision 0113 wall 8): the shared cursors of LoadCursorW, LoadImageW(NULL, ...) and LoadImageW(hInst, id, ...) of the lifted DLL and the real modules; weak like the one above. */
 extern int ss_cursor_is_shared_handle(uint64_t h) __attribute__((weak));
 
@@ -3811,7 +3811,7 @@ void ss_imp_SetCursor(void)
 {
     static const char api[] = "SetCursor";
     uint64_t h = R[1], prev;
-    int standard = ss_cursor_image_idc_of != NULL && h != 0 && ss_cursor_image_idc_of(h) != 0;
+    int standard = ss_cursor_idc_of != NULL && h != 0 && ss_cursor_idc_of(h) != 0;
 
     /* decision 0125 (wall 54): a cursor that LoadCursorW or LoadImageW loaded from a module (the shared handle forms of ss_cursor.h) is a cursor "loaded by either the LoadCursor or the LoadImage function" (the page) */
     if (!standard && h != 0 && ss_cursor_is_shared_handle != NULL && ss_cursor_is_shared_handle(h)) standard = 1;
@@ -3820,7 +3820,7 @@ void ss_imp_SetCursor(void)
         ss_stop(api, "hCursor is not a cursor of LoadCursorW, LoadImageW or CreateIconIndirect (an icon of LoadIconW, a deleted handle, another kind of handle): the page lists those four sources");
     prev = cur_cursor;
     cur_cursor = h;
-    if (ss_win_api_trace_on()) fprintf(stderr, "window-api: SetCursor %#" PRIx64 " idc=%u prev=%#" PRIx64 "\n", h, (h != 0 && ss_cursor_image_idc_of != NULL) ? (unsigned)ss_cursor_image_idc_of(h) : 0u, prev);
+    if (ss_win_api_trace_on()) fprintf(stderr, "window-api: SetCursor %#" PRIx64 " idc=%u prev=%#" PRIx64 "\n", h, (h != 0 && ss_cursor_idc_of != NULL) ? (unsigned)ss_cursor_idc_of(h) : 0u, prev);
     R[0] = prev;
 }
 

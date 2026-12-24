@@ -2743,6 +2743,59 @@ void ss_imp_SHGetFileInfoW(void)
     R[0] = (uflags & 0x4000u) ? 0 : 1; /* SHGFI_SYSICONINDEX returns 0 when no system imagelist */
 }
 
+/* The full path of v as GetFullPathNameW gives it: "C:\" and the components, each after a separator, and the trailing separator when v has one (malloc'd).
+ * last_off gets the offset in units of the last component (0 for the root). */
+static uint16_t *full_of(const char *api, const vpath *v, size_t *len, size_t *last_off)
+{
+    size_t total = 2, o = 0, i;
+    uint16_t *s;
+
+    if (v->n == 0) total = 3;
+    for (i = 0; i < v->n; i++) total += 1 + v->l[i];
+    if (v->trail && v->n > 0) total++;
+    s = malloc((total + 1) * sizeof *s);
+    if (!s) ss_stop(api, "out of memory");
+    s[o++] = 'C';
+    s[o++] = ':';
+    if (v->n == 0) s[o++] = '\\';
+    *last_off = 0;
+    for (i = 0; i < v->n; i++) {
+        s[o++] = '\\';
+        *last_off = o;
+        memcpy(s + o, v->p[i], v->l[i] * sizeof *s);
+        o += v->l[i];
+    }
+    if (v->trail && v->n > 0) s[o++] = '\\';
+    s[o] = 0;
+    *len = o;
+    return s;
+}
+
+/* Issue #3028 (ss_load.c load_with_path): the full path of the name w (n units, not NUL-terminated) as GetFullPathNameW gives it, copied to out (NUL-terminated, cap units).
+ * 0 when w is not a name of the volume or the full path does not fit in cap. */
+int ss_vfs_full_name(const char *api, const uint16_t *w, size_t n, uint16_t *out, size_t cap)
+{
+    uint16_t *s = malloc((n + 1) * sizeof *s);
+    vpath v;
+    size_t len, last_off;
+    uint16_t *full;
+    int ok;
+
+    if (!s) ss_stop(api, "out of memory");
+    memcpy(s, w, n * sizeof *s);
+    s[n] = 0;
+    if (parse_units(api, s, n, 0, &v)) {
+        vp_free(&v);
+        return 0;
+    }
+    full = full_of(api, &v, &len, &last_off);
+    ok = len < cap;
+    if (ok) memcpy(out, full, (len + 1) * sizeof *out);
+    free(full);
+    vp_free(&v);
+    return ok;
+}
+
 /* kernel32!GetFullPathNameW (MSDN: GetFullPathNameW). lpFileName rcx, nBufferLength edx, lpBuffer r8,
  * lpFilePart r9. Joins the current directory, resolves "." and "..", keeps a trailing backslash, and does not
  * check that the path exists (page). The return value is the length without the NUL, or the required size
@@ -2755,7 +2808,7 @@ void ss_imp_GetFullPathNameW(void)
     vpath v;
     uint32_t nbuf = (uint32_t)R[2];
     uint64_t buf = R[8], ppart = R[9];
-    size_t total = 2, o = 0, i, last_off = 0;
+    size_t len, last_off;
     uint16_t *s;
     uint32_t r;
 
@@ -2773,24 +2826,9 @@ void ss_imp_GetFullPathNameW(void)
         fail(123, 0);
         return;
     }
-    if (v.n == 0) total = 3;
-    for (i = 0; i < v.n; i++) total += 1 + v.l[i];
-    if (v.trail && v.n > 0) total++;
-    s = malloc((total + 1) * sizeof *s);
-    if (!s) ss_stop(api, "out of memory");
-    s[o++] = 'C';
-    s[o++] = ':';
-    if (v.n == 0) s[o++] = '\\';
-    for (i = 0; i < v.n; i++) {
-        s[o++] = '\\';
-        last_off = o;
-        memcpy(s + o, v.p[i], v.l[i] * sizeof *s);
-        o += v.l[i];
-    }
-    if (v.trail && v.n > 0) s[o++] = '\\';
-    s[o] = 0;
-    r = fit(api, s, o, nbuf, buf);
-    if (r == (uint32_t)o && ppart != 0) {
+    s = full_of(api, &v, &len, &last_off);
+    r = fit(api, s, len, nbuf, buf);
+    if (r == (uint32_t)len && ppart != 0) {
         uint64_t fp = (v.trail || v.n == 0) ? 0 : buf + 2u * last_off;
         ss_st(ppart, 8, fp);
     }
@@ -2932,9 +2970,9 @@ void ss_imp_GetTempPathW(void)
 /* The virtual path of a module for GetModuleFileNameW/A: NULL is the executable file of the process, SS_VIRTUAL_EXE_PATH (decision 0118,
  * provisional: it was SS_VIRTUAL_DLL_PATH from decision 0018 to 0117); the lifted DLL's handle (0x400000, decision 0015) is SS_VIRTUAL_DLL_PATH
  * (decision 0018, the PM's value, not a Windows rule; GetModuleHandleW(NULL) still answers 0x400000, so NULL and 0x400000 are no longer the same module
- * here, which is decision 0118's open point). The handle (= base) of a real module (ss_realmod.h) is
- * SS_VIRTUAL_SHARED_DIR + the file name that the module's own export directory records (decision 0104, provisional; this also settles the
- * value that decision 0082 D6 left open and that decision 0102 W1 first set to the directory of SS_VIRTUAL_DLL_PATH + the table name).
+ * here, which is decision 0118's open point). The handle (= base) of a real module (ss_realmod.h) is the full path that it was loaded by (Issue #3028,
+ * ss_realmod_load_path; ss_load.c joins a relative name to the current directory before the record), or for a bare name SS_VIRTUAL_SHARED_DIR + the file name that the module's own export directory records (decision 0104, provisional;
+ * this also settles the value that decision 0082 D6 left open and that decision 0102 W1 first set to the directory of SS_VIRTUAL_DLL_PATH + the table name).
  * Any other handle stops (the other virtual modules have no path). */
 static const char *module_path(const char *api, uint64_t h, char *buf, size_t cap)
 {
@@ -2955,6 +2993,8 @@ static const char *module_path(const char *api, uint64_t h, char *buf, size_t ca
     rm = SS_REALMOD_PRESENT() ? ss_realmod_find_handle(h) : -1;
     /* Issue #1499 (Phase B): a program started by ShellExecute is the file it was started from */
     if (rm >= 0 && ss_realmod_program_file(rm, buf, (unsigned)cap) >= 0) return buf;
+    /* Issue #3028: a DLL that LoadLibrary named by a path is that file (recorded before its DllMain runs); a bare name records none */
+    if (rm >= 0 && ss_realmod_load_path(rm, buf, (unsigned)cap) >= 0) return buf;
     if (rm < 0 || ss_realmod_file_name(api, rm, nm, sizeof nm) <= 0)
         ss_stop(api, "only the lifted DLL has a path (hModule is not NULL or 0x400000)");
     snprintf(buf, cap, "%s%s", SS_VIRTUAL_SHARED_DIR, nm);

@@ -111,12 +111,12 @@ static void sizing_borders(void)
     for (i = 0; i < sizeof edges / sizeof edges[0]; i++) {
         unsigned calls = 0;
         uint64_t h = set_cursor((uint32_t)edges[i].ht, &calls);
-        uint64_t want = ss_cursor_image_handle_of(edges[i].idc);
+        uint64_t want = ss_cursor_handle_of(edges[i].idc);
 
         CHECK(calls == 1u);
         CHECK(want != 0u);
         CHECK(h == want);
-        CHECK(ss_cursor_image_idc_of(h) == edges[i].idc);
+        CHECK(ss_cursor_idc_of(h) == edges[i].idc);
     }
 }
 

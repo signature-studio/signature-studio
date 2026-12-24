@@ -35,7 +35,7 @@ uint32_t ss_loadimage_module_id_of(uint64_t h)
  * the page names no value). IS_INTRESOURCE(name) true: an integer identifier; otherwise a pointer to a string (Learn: Remarks).
  *
  * Answered: the guest's form only, (type IMAGE_CURSOR, cx 32, cy 32, fuLoad exactly LR_SHARED) and
- *  (a) hInst NULL, name one of the 13 identifiers of ss_cursor.h (ss_cursor_image_handle_of): that cursor's handle, the same
+ *  (a) hInst NULL, name one of the 14 identifiers of ss_cursor.h (ss_cursor_handle_of): that cursor's handle, the same
  *      as LoadCursorW(NULL, IDC_ARROW) gives for IDC_ARROW (LoadCursorW "retrieves the handle to the existing resource", it
  *      "always uses LR_SHARED internally": one shared object per identifier; decision 0061);
  *  (b) hInst the lifted DLL (SS_EXE_HANDLE), name 32762..32767, each an RT_GROUP_CURSOR of the DLL (ss_res_cursor_group_ok
@@ -75,9 +75,9 @@ void ss_imp_LoadImageW(void)
     if ((name >> 16) != 0) ss_stop(api, "name is a pointer to a string, not an integer identifier: not answered (decision 0061)");
 
     if (inst == 0) {
-        h = ss_cursor_image_handle_of((uint32_t)name);
+        h = ss_cursor_handle_of((uint32_t)name);
         if (h == 0) {
-            snprintf(why, sizeof why, "hInst is NULL and name MAKEINTRESOURCE(%u) is not one of the 13 standard cursors the guest loads: not answered (decision 0061)", (unsigned)name);
+            snprintf(why, sizeof why, "hInst is NULL and name MAKEINTRESOURCE(%u) is not one of the 14 standard cursors (ss_cursor.h): not answered (decision 0061)", (unsigned)name);
             ss_stop(api, why);
         }
         R[0] = h;
