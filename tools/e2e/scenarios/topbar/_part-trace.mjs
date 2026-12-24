@@ -11,8 +11,12 @@ export async function tracedPartOperation(guest, slug, op) {
   const from = await guest.ev('window.__app.engineCount()');
   await traceOn(guest);
   const r = await partOperation(guest, slug, op);
+  return { ...r, notes: [...r.notes, ...(await traceHits(guest, from, op))] };
+}
+
+/** the engine's `hit:` lines of an operation (the log from `from`, the engine count before it on); the window-API trace is turned off */
+export async function traceHits(guest, from, op) {
   await guest.ev('window.__app.windowApiTrace(false)');
   const { lines } = await guest.ev(`window.__app.engineLogSince(${Number(from)})`);
-  const hits = lines.map((l) => String(l).replace(/^\[err\] /, '')).filter((l) => KEEP[op].some((p) => l.startsWith(p)));
-  return { ...r, notes: [...r.notes, ...hits] };
+  return lines.map((l) => String(l).replace(/^\[err\] /, '')).filter((l) => KEEP[op].some((p) => l.startsWith(p)));
 }
