@@ -323,6 +323,30 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
         assert.equal(ksKv.writes.length, 0);
       },
     );
+
+    // 7. GitHub Search 5xx fail-closed: returns ok:false, retryable:true with zero issue create/PATCH!
+    ksKv.store.set('agent_kill_switch', 'off');
+    let searchFailWrites = 0;
+    await withMockFetch(
+      async (url, init) => {
+        const u = String(url);
+        const m = init?.method ?? 'GET';
+        if (u.includes('/access_tokens')) {
+          return Response.json({ token: 'ghs_test', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+        }
+        if (u.includes('/search/issues')) {
+          return new Response('search unavailable', { status: 503 });
+        }
+        if (m === 'POST' || m === 'PATCH') searchFailWrites++;
+        return Response.json({});
+      },
+      async () => {
+        const res = await handleClientErrorReport(basePayload({ message: 'search outage crash' }), env);
+        assert.equal(res.ok, false);
+        assert.equal(res.retryable, true);
+        assert.equal(searchFailWrites, 0, 'Search 5xx must fail closed with zero issue creates or PATCHes');
+      },
+    );
   });
 
   it('enforces stateless client-error redrive cap, 60s cooldown, and needs-owner escalation from GitHub comments', async () => {
@@ -523,7 +547,7 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
           },
           target: { title: pageCreated.title, body: pageCreated.body },
         });
-        assert.equal(probeValid.ok, true);
+        assert.equal(probeValid.ok, true, probeValid.error);
 
         // 2. Engine trap body MUST fail closed against not_planned even with invalid_probe category.
         const trapRes = await handleClientErrorReport(basePayload(), env);

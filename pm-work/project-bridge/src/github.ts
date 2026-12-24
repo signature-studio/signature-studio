@@ -1970,9 +1970,69 @@ export const dispatchWorkflow = async (
 };
 
 /**
+ * Scans comments newest-first via GraphQL `issueOrPullRequest` (`comments(last: 100, before: $cursor)`)
+ * for an exact marker substring (works for both Issues and Pull Requests). Fails closed (returns `true`
+ * so duplicate comments are never posted) if older pages remain truncated after `maxPages` or budget cap.
+ */
+const hasExistingCommentMarker = async (
+  token: string,
+  number: number,
+  marker: string,
+  budget?: SubrequestBudget,
+  maxPages = 5,
+): Promise<boolean> => {
+  let cursor: string | null = null;
+  for (let page = 0; page < maxPages; page++) {
+    if (budget && budget.used + 1 > budget.limit) return true;
+    const commentsClause = cursor ? "comments(last: 100, before: $cursor)" : "comments(last: 100)";
+    const data: {
+      repository?: {
+        issueOrPullRequest?: {
+          comments?: {
+            pageInfo?: { hasPreviousPage?: boolean; startCursor?: string | null };
+            nodes?: Array<{ body?: string | null } | null>;
+          } | null;
+        } | null;
+      } | null;
+    } = await ghGraphql(
+      token,
+      cursor
+        ? `query($owner: String!, $repo: String!, $num: Int!, $cursor: String) {
+            repository(owner: $owner, name: $repo) {
+              issueOrPullRequest(number: $num) {
+                ... on Issue { ${commentsClause} { pageInfo { hasPreviousPage startCursor } nodes { body } } }
+                ... on PullRequest { ${commentsClause} { pageInfo { hasPreviousPage startCursor } nodes { body } } }
+              }
+            }
+          }`
+        : `query($owner: String!, $repo: String!, $num: Int!) {
+            repository(owner: $owner, name: $repo) {
+              issueOrPullRequest(number: $num) {
+                ... on Issue { ${commentsClause} { pageInfo { hasPreviousPage startCursor } nodes { body } } }
+                ... on PullRequest { ${commentsClause} { pageInfo { hasPreviousPage startCursor } nodes { body } } }
+              }
+            }
+          }`,
+      cursor
+        ? { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, num: number, cursor }
+        : { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, num: number },
+      budget,
+    );
+    const conn = data.repository?.issueOrPullRequest?.comments;
+    for (const c of conn?.nodes ?? []) {
+      if (typeof c?.body === "string" && c.body.includes(marker)) return true;
+    }
+    if (!conn?.pageInfo?.hasPreviousPage) return false;
+    if (!conn.pageInfo.startCursor || page + 1 >= maxPages) return true;
+    cursor = conn.pageInfo.startCursor;
+  }
+  return true;
+};
+
+/**
  * Stateless deduplicated diagnostic when dependent-unblock lookup fails on a transient GitHub outage:
- * scans issue comments for `<!-- harness-v3:unblock-retry-delayed blocker=#N -->` and posts at most once
- * (L-117/L-126: never applies `needs-owner`; cron Step 1 retries automatically).
+ * scans issue comments newest-first for `<!-- harness-v3:unblock-retry-delayed blocker=#N -->` and
+ * posts at most once (fails closed on truncation; L-117/L-126: never applies `needs-owner`).
  */
 export const notifyUnblockRetryDelayed = async (
   token: string,
@@ -1983,8 +2043,7 @@ export const notifyUnblockRetryDelayed = async (
   if (budget && budget.used + 3 > budget.limit) return false;
   const marker = `${BRIDGE_CONFIG.unblockRetryDelayedPrefix}blocker=#${blockerIssueNumber} -->`;
   try {
-    const comments = await fetchAllIssueComments(token, blockerIssueNumber, 2, budget);
-    if (comments.items.some((c) => typeof c.body === "string" && c.body.includes(marker))) {
+    if (await hasExistingCommentMarker(token, blockerIssueNumber, marker, budget)) {
       return false;
     }
     const cleanDetail = detail.replace(/\s+/g, " ").slice(0, 200);
@@ -2099,7 +2158,7 @@ const estimateEffectSubrequests = (effect: BridgeEffect): number => {
     case "dispatch-worker":
       return 3;
     case "close-orphan-pr":
-      return 5;
+      return effect.suppressComment ? 2 : 5;
     case "dispatch-pm":
       return 2;
     case "dispatch-review":
@@ -2313,9 +2372,11 @@ export const executeEffects = async (
         ) {
           if (!effect.suppressComment) {
             const marker = `${BRIDGE_CONFIG.orphanPrClosedPrefix}issue=#${effect.issueNumber} -->`;
-            const comments = await fetchAllIssueComments(token, effect.prNumber, 2, budget);
-            const alreadyPosted = comments.items.some(
-              (c) => typeof c.body === "string" && c.body.includes(marker),
+            const alreadyPosted = await hasExistingCommentMarker(
+              token,
+              effect.prNumber,
+              marker,
+              budget,
             );
             if (!alreadyPosted) {
               await ghRest(

@@ -546,6 +546,7 @@ export const parseIssueTimeline = (
 export interface PrTimeline {
   autoMergeDispatches: Array<{ reason: string; idempotencyKey: string; createdAtMs: number }>;
   dequeuedRecheckCount: number;
+  hasUpdatedRecheck: boolean;
   hasCodeQlRecheck: boolean;
   lastAutoMergeAt: number | null;
   reviewEnsureCount: number;
@@ -569,6 +570,7 @@ export const parsePrTimeline = (comments: readonly LiveComment[], headSha: strin
   const dependabotCiDispatches: PrTimeline["dependabotCiDispatches"] = [];
   const seenDeliveryIds = new Set<string>();
   let dequeuedRecheckCount = 0;
+  let hasUpdatedRecheck = false;
   let hasCodeQlRecheck = false;
   let lastAutoMergeAt: number | null = null;
   let reviewEnsureCount = 0;
@@ -597,6 +599,9 @@ export const parsePrTimeline = (comments: readonly LiveComment[], headSha: strin
         if (reason === "dequeued-recheck" || d.idempotency_key?.includes(":deq:")) {
           dequeuedRecheckCount++;
         }
+        if (reason === "updated-recheck" || d.idempotency_key?.includes(":upd:")) {
+          hasUpdatedRecheck = true;
+        }
         if (reason === "codeql-annotations" || d.idempotency_key?.includes(":codeql:")) {
           hasCodeQlRecheck = true;
         }
@@ -614,6 +619,7 @@ export const parsePrTimeline = (comments: readonly LiveComment[], headSha: strin
   return {
     autoMergeDispatches,
     dequeuedRecheckCount,
+    hasUpdatedRecheck,
     hasCodeQlRecheck,
     lastAutoMergeAt,
     reviewEnsureCount,
@@ -799,7 +805,7 @@ export const reconcileIssue = (
       });
     }
     const isReplenishableTask =
-      snap.stateReason === "completed" && snap.isTask && snap.authorTrusted;
+      snap.stateReason?.toLowerCase() === "completed" && snap.isTask && snap.authorTrusted;
     // Emit pm replenish BEFORE set-project-status("Done") regardless of trigger, existing Done
     // status, or comment truncation whenever a completed trusted Task has no observed replenish
     // marker. Deterministic idempotency key `pm:replenish:<issue>` (deduped by executeEffects's
@@ -1212,10 +1218,6 @@ export const reconcileIssue = (
       // Clean MQ dequeue re-check is capped strictly at maxMqRecheckPerSha=1 per SHA and must NOT
       // be swallowed by an earlier review.approved auto-merge cooldown. Embed deliveryId (if present)
       // in idempotencyKey so exact webhook redelivery returns duplicate-delivery (0 effects).
-      // L-119 stateless kill-switch drain: if a PR was updated/dequeued AFTER the last auto-merge
-      // dispatch while kill-switch was ON (`pr.updatedAtMs > prTimeline.lastAutoMergeAt`), the very
-      // first cron tick after kill-switch OFF dispatches the single dequeued-recheck immediately
-      // without waiting autoMergeRetryAfterMs or being blocked by maxAutoMergeRechecksPerSha!
       const inCooldown =
         prTimeline.lastAutoMergeAt !== null &&
         nowMs - prTimeline.lastAutoMergeAt < FSM_THRESHOLDS.autoMergeRecheckCooldownMs;
@@ -1253,26 +1255,26 @@ export const reconcileIssue = (
           });
           return { desiredStatus: "In review", effects, reason: "dispatch-auto-merge-codeql" };
         }
-        // L-119 stateless kill-switch drain: if a PR was updated/dequeued AFTER the last auto-merge
-        // dispatch while kill-switch was ON (`pr.updatedAtMs > prTimeline.lastAutoMergeAt`), the
-        // first cron tick after kill-switch OFF dispatches the single dequeued-recheck immediately
-        // without waiting autoMergeRetryAfterMs or being blocked by maxAutoMergeRechecksPerSha!
+        // Stateless PR-update / kill-switch-resume drain: if a PR was updated/dequeued AFTER the
+        // last auto-merge dispatch (`pr.updatedAtMs > prTimeline.lastAutoMergeAt`), dispatch a single
+        // `updated-recheck` immediately without waiting autoMergeRetryAfterMs or consuming the
+        // real `pr.dequeued` per-SHA `dequeuedRecheckCount` budget (`maxMqRecheckPerSha = 1`).
         if (
           trigger === "cron" &&
           prTimeline.lastAutoMergeAt !== null &&
           pr.updatedAtMs !== null &&
           pr.updatedAtMs > prTimeline.lastAutoMergeAt &&
-          prTimeline.dequeuedRecheckCount < FSM_THRESHOLDS.maxMqRecheckPerSha
+          !prTimeline.hasUpdatedRecheck
         ) {
           effects.push({
             kind: "dispatch-review",
             prNumber: pr.prNumber,
             headSha: pr.headSha,
             mode: "auto-merge",
-            reason: "dequeued-recheck",
-            idempotencyKey: `review:recheck:deq:${pr.prNumber}:${pr.headSha}:${prTimeline.dequeuedRecheckCount + 1}`,
+            reason: "updated-recheck",
+            idempotencyKey: `review:recheck:upd:${pr.prNumber}:${pr.headSha}`,
           });
-          return { desiredStatus: "In review", effects, reason: "dispatch-auto-merge-dequeued" };
+          return { desiredStatus: "In review", effects, reason: "dispatch-auto-merge-updated" };
         }
         if (
           prTimeline.lastAutoMergeAt !== null &&

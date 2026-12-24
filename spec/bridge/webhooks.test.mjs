@@ -1415,6 +1415,23 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       }
       if (u.includes('/graphql')) {
         const q = String(body?.query ?? '');
+        if (q.includes('issueOrPullRequest')) {
+          const num = body?.variables?.num;
+          return Response.json({
+            data: {
+              repository: {
+                issueOrPullRequest: {
+                  comments: {
+                    pageInfo: { hasPreviousPage: false, startCursor: null },
+                    nodes: postedWorkerComments
+                      .filter((c) => c.u.endsWith(`/issues/${num}/comments`))
+                      .map((c) => ({ body: c.body })),
+                  },
+                },
+              },
+            },
+          });
+        }
         if (q.includes('blocking(first: 50')) {
           if (failDepLookup) return Response.json({ errors: [{ message: 'transient GraphQL outage' }] });
           return Response.json({
@@ -1762,6 +1779,23 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       }
       if (u.includes('/graphql')) {
         const q = String(body?.query ?? '');
+        if (q.includes('issueOrPullRequest')) {
+          const num = body?.variables?.num;
+          return Response.json({
+            data: {
+              repository: {
+                issueOrPullRequest: {
+                  comments: {
+                    pageInfo: { hasPreviousPage: false, startCursor: null },
+                    nodes: postedComments
+                      .filter((c) => c.u.endsWith(`/issues/${num}/comments`))
+                      .map((c) => ({ body: c.body })),
+                  },
+                },
+              },
+            },
+          });
+        }
         if (q.includes('blocking(first: 50')) {
           return Response.json({
             data: {
@@ -3400,6 +3434,23 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       }
       if (u.includes('/graphql')) {
         const q = String(body?.query ?? '');
+        if (q.includes('issueOrPullRequest')) {
+          const num = body?.variables?.num;
+          return Response.json({
+            data: {
+              repository: {
+                issueOrPullRequest: {
+                  comments: {
+                    pageInfo: { hasPreviousPage: false, startCursor: null },
+                    nodes: outageComments
+                      .filter((c) => c.u.endsWith(`/issues/${num}/comments`))
+                      .map((c) => ({ body: c.body })),
+                  },
+                },
+              },
+            },
+          });
+        }
         if (q.includes('issues(states: [OPEN]')) {
           return Response.json({
             data: {

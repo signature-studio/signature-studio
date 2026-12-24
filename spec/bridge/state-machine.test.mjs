@@ -1101,6 +1101,53 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       'once infra backoff elapses on open PR, next reconcile dispatches retry worker',
     );
 
+    // Per-step infra_loop boundary (2..7 consecutive identical stage=infra failures MUST stay Ready
+    // with infra-backoff, substantiveFailures=0, and ZERO needs-owner; only the 8th halts infra_loop!).
+    for (let count = 2; count < FSM_THRESHOLDS.maxIdenticalInfraFailures; count++) {
+      const stepComments = [];
+      for (let i = 1; i <= count; i++) {
+        stepComments.push(
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: i,
+              model_tier: 'primary',
+              idempotency_key: `worker:101:${i}`,
+            },
+            T0 - (count - i) * 60_000 - 35_000,
+          ),
+          reportComment(
+            {
+              event: 'worker.failed',
+              issue: 101,
+              attempt: i,
+              stage: 'infra',
+              signature: '9999888877776666',
+              idempotency_key: `worker:101:${i}`,
+            },
+            T0 - (count - i) * 60_000 - 20_000,
+          ),
+        );
+      }
+      const stepTl = parseIssueTimeline(stepComments, [], T0);
+      assert.equal(stepTl.consecutiveInfraFailures, count, `expected consecutiveInfraFailures === ${count}`);
+      assert.equal(stepTl.substantiveFailures, 0, `stage=infra x${count} must keep substantiveFailures === 0`);
+      const stepRes = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: stepComments }), {
+        trigger: 'worker.failed',
+        killSwitch: false,
+        nowMs: T0,
+      });
+      assert.equal(stepRes.haltedReason, undefined, `stage=infra x${count} MUST NOT halt early`);
+      assert.equal(stepRes.desiredStatus, 'Ready');
+      assert.equal(stepRes.reason, 'infra-backoff');
+      assert.equal(
+        stepRes.effects.some((e) => e.kind === 'add-label' && e.label === BRIDGE_CONFIG.needsOwnerLabel),
+        false,
+        `stage=infra x${count} MUST NOT add needs-owner`,
+      );
+    }
+
     const infraLoopComments = [];
     for (let i = 1; i <= FSM_THRESHOLDS.maxIdenticalInfraFailures; i++) {
       infraLoopComments.push(
@@ -1432,10 +1479,10 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       true,
     );
 
-    // L-119 stateless kill-switch clean MQ dequeue drain: even if PR already had 4 prior auto-merge
-    // dispatches (at maxAutoMergeRechecksPerSha) before MQ entry, a dequeue during killSwitch=true
-    // advances pr.updatedAtMs > lastAutoMergeAt -> first cron tick after killSwitch=false IMMEDIATELY
-    // dispatches single dequeued-recheck (and never loops on subsequent ticks)!
+    // L-119 stateless kill-switch / PR-update drain: even if PR already had 4 prior auto-merge
+    // dispatches (at maxAutoMergeRechecksPerSha) before MQ entry, an update/dequeue advancing
+    // pr.updatedAtMs > lastAutoMergeAt triggers a single `updated-recheck` on the first cron tick
+    // (never looping, and strictly NOT consuming the real `pr.dequeued` per-SHA `dequeuedRecheckCount`!).
     const prior4AutoMerges = Array.from({ length: FSM_THRESHOLDS.maxAutoMergeRechecksPerSha }, (_, i) =>
       dispatchComment(
         {
@@ -1450,7 +1497,7 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     );
     const dequeuedDuringKsPr = makePr({
       ...greenPr,
-      updatedAtMs: T0 - 60_000, // updated on dequeue AFTER last auto-merge dispatch (T0 - 420_000)!
+      updatedAtMs: T0 - 60_000, // updated AFTER last auto-merge dispatch (T0 - 420_000)!
       comments: prior4AutoMerges,
     });
     const ksDeqHeld = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: dequeuedDuringKsPr }), {
@@ -1466,15 +1513,19 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       killSwitch: false,
       nowMs: T0,
     });
-    assert.equal(ksDeqDrained.reason, 'dispatch-auto-merge-dequeued');
+    assert.equal(ksDeqDrained.reason, 'dispatch-auto-merge-updated');
     assert.equal(
       ksDeqDrained.effects.some(
-        (e) => e.kind === 'dispatch-review' && e.mode === 'auto-merge' && e.reason === 'dequeued-recheck',
+        (e) =>
+          e.kind === 'dispatch-review' &&
+          e.mode === 'auto-merge' &&
+          e.reason === 'updated-recheck' &&
+          e.idempotencyKey === `review:recheck:upd:501:${SHA(1)}`,
       ),
       true,
-      'L-119: first cron tick after kill-switch OFF must immediately drain clean MQ dequeue',
+      'L-119: first cron tick after kill-switch OFF must immediately drain with updated-recheck',
     );
-    // Next tick after dequeued-recheck comment posted -> 0 dispatches (no loop!)
+    // Next tick after updated-recheck comment posted -> 0 dispatches (no loop!)
     const afterDrainPr = makePr({
       ...dequeuedDuringKsPr,
       comments: [
@@ -1485,8 +1536,8 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
             pr: 501,
             head_sha: SHA(1),
             mode: 'auto-merge',
-            reason: 'dequeued-recheck',
-            idempotency_key: `review:recheck:deq:501:${SHA(1)}:1`,
+            reason: 'updated-recheck',
+            idempotency_key: `review:recheck:upd:501:${SHA(1)}`,
           },
           T0,
         ),
@@ -1499,6 +1550,26 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
         nowMs: T0 + 360_000,
       }).effects,
       [],
+    );
+    // Real pr.dequeued AFTER a cron updated-recheck drain on the SAME SHA must STILL have its
+    // full maxMqRecheckPerSha=1 budget intact (dispatches dequeued-recheck, NOT bogus merge-conflict)!
+    const realDeqAfterDrain = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: afterDrainPr }), {
+      trigger: 'pr.dequeued',
+      killSwitch: false,
+      nowMs: T0 + 360_000,
+    });
+    assert.equal(realDeqAfterDrain.reason, 'dispatch-auto-merge-dequeued');
+    assert.equal(realDeqAfterDrain.desiredStatus, 'In review');
+    assert.equal(
+      realDeqAfterDrain.effects.some(
+        (e) => e.kind === 'dispatch-review' && e.mode === 'auto-merge' && e.reason === 'dequeued-recheck',
+      ),
+      true,
+      'cron updated-recheck drain MUST NOT consume the real pr.dequeued per-SHA recheck budget',
+    );
+    assert.equal(
+      realDeqAfterDrain.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
     );
 
     // L-126 MQ dequeue recheck cap: 1st clean dequeue dispatches review-recheck (auto-merge);

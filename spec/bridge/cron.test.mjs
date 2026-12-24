@@ -1465,10 +1465,10 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
           (c) =>
             c.u.endsWith('/issues/960/comments') &&
             c.body.includes('"mode":"auto-merge"') &&
-            c.body.includes('"reason":"dequeued-recheck"'),
+            c.body.includes('"reason":"updated-recheck"'),
         ),
         true,
-        'first cron tick after kill-switch OFF must dispatch single dequeued-recheck for PR #960',
+        'first cron tick after kill-switch OFF must dispatch single updated-recheck for PR #960',
       );
       const pr960AfterDrain = {
         ...pr960BeforeDrain,
@@ -1481,7 +1481,7 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
           },
         ],
       };
-      // Next cron tick (T0 + 120s, dequeuedRecheckCount === maxMqRecheckPerSha === 1): 0 dispatches (no loop!).
+      // Next cron tick (T0 + 120s, hasUpdatedRecheck === true): 0 dispatches (no loop!).
       const drainTick2 = await handleScheduled({ cron: '*/2 * * * *' }, env, {
         nowMs: T0 + 120_000,
         fetchSnapshot: async (_t, b) => {
@@ -1504,24 +1504,50 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
           };
         },
       });
-      assert.deepEqual(drainTick2.reconciled.reviewsDispatched, [], 'subsequent tick must not loop dequeued-recheck');
+      assert.deepEqual(drainTick2.reconciled.reviewsDispatched, [], 'subsequent tick must not loop updated-recheck');
 
-      // Once maxMqRecheckPerSha (1) has been spent on SHA, a 2nd dequeue on the SAME SHA escalates
-      // to merge-conflict worker (ADR-006: never re-sends dequeued-recheck past cap)!
-      const secondDeqPlan = reconcileIssue(
+      // Real 1st pr.dequeued after cron updated-recheck still dispatches dequeued-recheck (not consumed by drain!),
+      // and 2nd real pr.dequeued on the SAME SHA escalates to merge-conflict worker (ADR-006)!
+      const firstRealDeqPlan = reconcileIssue(
         makeIssue({
           issueNumber: 960,
           projectItemId: 'PVTI_960',
           projectStatus: 'In review',
           openPr: pr960AfterDrain,
         }),
-        { trigger: 'pr.dequeued', killSwitch: false, nowMs: T0 + 360_000 },
+        { trigger: 'pr.dequeued', killSwitch: false, nowMs: T0 + 240_000 },
+      );
+      assert.equal(firstRealDeqPlan.reason, 'dispatch-auto-merge-dequeued');
+      assert.equal(
+        firstRealDeqPlan.effects.some((e) => e.kind === 'dispatch-review' && e.reason === 'dequeued-recheck'),
+        true,
+        '1st real pr.dequeued after cron drain must still emit dequeued-recheck',
+      );
+      const pr960AfterRealDeq = {
+        ...pr960AfterDrain,
+        comments: [
+          ...pr960AfterDrain.comments,
+          {
+            authorLogin: BOT_LOGINS.bridge,
+            body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'review-recheck', pr: 960, head_sha: SHA, mode: 'auto-merge', reason: 'dequeued-recheck', idempotency_key: `review:recheck:deq:960:${SHA}:1` })} -->`,
+            createdAtMs: T0 + 240_000,
+          },
+        ],
+      };
+      const secondDeqPlan = reconcileIssue(
+        makeIssue({
+          issueNumber: 960,
+          projectItemId: 'PVTI_960',
+          projectStatus: 'In review',
+          openPr: pr960AfterRealDeq,
+        }),
+        { trigger: 'pr.dequeued', killSwitch: false, nowMs: T0 + 480_000 },
       );
       assert.equal(secondDeqPlan.desiredStatus, 'In progress');
       assert.equal(
         secondDeqPlan.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'merge-conflict'),
         true,
-        'ADR-006: 2nd dequeue on same SHA at maxMqRecheckPerSha=1 must escalate to merge-conflict worker',
+        'ADR-006: 2nd real dequeue on same SHA at maxMqRecheckPerSha=1 must escalate to merge-conflict worker',
       );
       assert.equal(
         secondDeqPlan.effects.some((e) => e.kind === 'dispatch-review'),

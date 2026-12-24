@@ -15,6 +15,7 @@ import {
   hasCodeQlCheckAnnotations,
   hasOcPmApproval,
   inspectCommitChecks,
+  notifyUnblockRetryDelayed,
   parseQueuedAgentPrResponse,
   SubrequestBudgetError,
 } from '../../pm-work/project-bridge/src/github.ts';
@@ -1670,8 +1671,22 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         if (method === 'GET' && u.endsWith('/issues/204')) {
           return Response.json({ number: 204, state: liveState });
         }
-        if (method === 'GET' && u.includes('/issues/904/comments')) {
-          return Response.json([]);
+        if (u.includes('/graphql')) {
+          const parsed = JSON.parse(String(init.body));
+          if (String(parsed.query ?? '').includes('issueOrPullRequest')) {
+            return Response.json({
+              data: {
+                repository: {
+                  issueOrPullRequest: {
+                    comments: {
+                      pageInfo: { hasPreviousPage: false, startCursor: null },
+                      nodes: orphanComments.map((body) => ({ body })),
+                    },
+                  },
+                },
+              },
+            });
+          }
         }
         if (method === 'POST' && u.includes('/issues/904/comments')) {
           orphanComments.push(JSON.parse(String(init.body)).body);
@@ -1706,6 +1721,61 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
           { kind: 'close-orphan-pr', issueNumber: 204, prNumber: 904, headRef: 'agent/issue-204' },
         ]);
         assert.equal(orphanComments.length, 1);
+
+        // Repeat close-orphan-pr after marker already exists -> newest-first GraphQL dedup suppresses duplicate comment!
+        await executeEffects('tok', {}, [
+          { kind: 'close-orphan-pr', issueNumber: 204, prNumber: 904, headRef: 'agent/issue-204' },
+        ]);
+        assert.equal(orphanComments.length, 1, 'close-orphan-pr must not duplicate orphan comment once marker exists');
+      },
+    );
+
+    // notifyUnblockRetryDelayed scans newest-first via GraphQL issueOrPullRequest (handles >200 comments!)
+    // and fails closed (suppresses posting) when comment history stays truncated after maxPages!
+    const delayedPosts = [];
+    let truncFlag = true;
+    await withMockFetch(
+      async (url, init) => {
+        const u = String(url);
+        if (u.includes('/graphql')) {
+          const parsed = JSON.parse(String(init.body));
+          if (String(parsed.query ?? '').includes('issueOrPullRequest')) {
+            return Response.json({
+              data: {
+                repository: {
+                  issueOrPullRequest: {
+                    comments: {
+                      pageInfo: { hasPreviousPage: truncFlag, startCursor: truncFlag ? 'older-cur' : null },
+                      nodes: delayedPosts.map((body) => ({ body })),
+                    },
+                  },
+                },
+              },
+            });
+          }
+        }
+        if (init?.method === 'POST' && u.endsWith('/issues/2521/comments')) {
+          delayedPosts.push(JSON.parse(String(init.body)).body);
+          return Response.json({ id: delayedPosts.length });
+        }
+        return Response.json({});
+      },
+      async () => {
+        // When older pages remain truncated beyond maxPages -> fail closed (0 duplicate posts!)
+        const postedUnderTrunc = await notifyUnblockRetryDelayed('tok', 2521, 'outage');
+        assert.equal(
+          postedUnderTrunc,
+          false,
+          'notifyUnblockRetryDelayed must fail closed when comments stay truncated',
+        );
+        assert.equal(delayedPosts.length, 0);
+
+        // When readable -> posts strictly once and deduplicates subsequent retries newest-first!
+        truncFlag = false;
+        assert.equal(await notifyUnblockRetryDelayed('tok', 2521, 'outage'), true);
+        assert.equal(delayedPosts.length, 1);
+        assert.equal(await notifyUnblockRetryDelayed('tok', 2521, 'outage'), false);
+        assert.equal(delayedPosts.length, 1);
       },
     );
   });
