@@ -857,8 +857,8 @@ void ss_imp_GetCommandLineW(void)
 
 /* kernel32!GetCommandLineA (MSDN: GetCommandLineA, decision 0078): "a pointer to the command-line string for the current process",
  * managed by the system; "a conversion of the Unicode command line to the 8-bit process code page". The Unicode command line is the
- * one of GetCommandLineW above, every character of which is ASCII, and the process code page of this environment (ss_locale.c: 1252)
- * keeps ASCII as it is (general knowledge for 1252, as the code in ss_locale.c already assumes), so the bytes are the same ASCII text. */
+ * one of GetCommandLineW above. Its ASCII characters stay as they are; a character above 0x7F is '?' in the 8-bit text (ss_appfile_cmdline_a, S-appfile-acp:
+ * the conversion to the process code page is not modelled), and the run does not stop. */
 void ss_imp_GetCommandLineA(void)
 {
     static char *cmd;
@@ -1074,99 +1074,10 @@ void ss_imp_getenv(void)
     R[0] = (uint64_t)(uintptr_t)last;
 }
 
-/* shell32!SHGetFolderPathW and shfolder!SHGetFolderPathW (MSDN: SHGetFolderPathW, CSIDL; decisions 0103 and 0107, PROVISIONAL). hwnd rcx
- * ("Reserved"), csidl edx, hToken r8, dwFlags r9d, pszPath the fifth argument at [rsp+0x28] on entry (the first stack slot after the
- * 32-byte shadow space and the return address; R[4] points at the return address here). Two csidl values are answered, nothing else:
- *  - CSIDL_FONTS (0x0014, from shlobj.h: the Learn CSIDL page lists the constants without numbers; decision 0103): the page says
- *    "CSIDL_FONTS: A virtual folder that contains fonts. A typical path is C:\Windows\Fonts", and SHGetFolderPathW says "Only real folders
- *    are valid. If a virtual folder is specified, this function fails": the contradiction is settled by the PM's instruction for that wall
- *    (answer the font folder). Path SS_VIRTUAL_WINDOWS_DIR + "\\Fonts" = C:\Windows\Fonts.
- *  - CSIDL_APPDATA (0x001a, shlobj.h; decision 0107): "the file system directory that serves as a common repository for application-specific
- *    data", a real folder (the page's list of supported values has CSIDL_APPDATA). Path SS_VIRTUAL_USER_PROFILE_DIR + "\\AppData\\Roaming" =
- *    C:\Users\user\AppData\Roaming (the Windows Vista and later default of FOLDERID_RoamingAppData, which the CSIDL maps to; the user name is
- *    a choice of this environment, there is no other user name in it).
- * Both: S_OK (0), no trailing backslash (page: "The returned path does not include a trailing backslash"), never a host path. hToken must be
- * NULL (the "usually NULL" case; any token needs an access-token model that does not exist here) and dwFlags must be SHGFP_TYPE_CURRENT (0)
- * or SHGFP_TYPE_DEFAULT (1), which give the same path because nothing is redirected. A folder that does not exist yields S_FALSE on a real
- * system; the virtual volume holds no system or profile folder (as GetWindowsDirectoryW says), so existence is not tested. Every other csidl
- * (CSIDL_FLAG_CREATE and CSIDL_FLAG_DONT_VERIFY included), flag, token or a NULL pszPath stops the run by name. The buffer is "of length
- * MAX_PATH"; the path and the NUL are written. The last error is not touched (HRESULT function).
- * shfolder.dll: the response table has a second row, ("shfolder.dll", "SHGetFolderPathW"), for the same function. The Windows 2000
- * Application Specification says the redistributable SHFOLDER.DLL is a protected system file of Windows 2000 and later, and the old MSDN text
- * of SHGetFolderPath says that SHFolder.dll "always calls the current platform's version of this function" (see decision 0107 for what was and
- * was not read); FLEngine imports SHFolder.dll!SHGetFolderPathW itself (IAT 0x1971820; thunk 0x4262e0) and looks it up with LoadLibraryW +
- * GetProcAddress at 25 call sites (24 copies of the strings). */
-#define SS_CSIDL_FONTS 0x0014
-#define SS_CSIDL_APPDATA 0x001a
-/* Decision 0126 (PROVISIONAL), wall 59: CSIDL_WINDOWS (0x0024, shlobj.h: UNOFFICIAL; the page learn/CSIDL.txt lists the name with FOLDERID_Windows and no number): "The Windows directory or SYSROOT. This corresponds to the %windir% or
- * %SYSTEMROOT% environment variables. A typical path is C:\Windows." A real folder (the page's list). Path SS_VIRTUAL_WINDOWS_DIR, the directory GetWindowsDirectoryW answers (decision 0103), no trailing backslash. */
-#define SS_CSIDL_WINDOWS 0x0024
-/* Decision 0126 (PROVISIONAL), wall 60: CSIDL_LOCAL_APPDATA (0x001c, shlobj.h: UNOFFICIAL; FOLDERID_LocalAppData on the page): "The file system directory that serves as a data repository for local (nonroaming) applications. A typical
- * path is C:\Documents and Settings\username\Local Settings\Application Data." That typical path is the one of Windows XP; the path of this environment is SS_VIRTUAL_USER_PROFILE_DIR + "\AppData\Local" (the Windows Vista
- * and later default of FOLDERID_LocalAppData, the same reading as CSIDL_APPDATA above): S-localappdata-path, a choice without a source (the page gives the XP path only). A real folder (the page's list). */
-#define SS_CSIDL_LOCAL_APPDATA 0x001c
-/* numbers from shlobj.h (UNOFFICIAL; the page lists names): */
-#define SS_CSIDL_PERSONAL 0x0005
-#define SS_CSIDL_COMMON_APPDATA 0x0023
-#define SS_CSIDL_PROGRAM_FILES 0x0026
-#define SS_CSIDL_PROFILE 0x0028
-#define SS_CSIDL_PROGRAM_FILESX86 0x002a
-#define SS_CSIDL_PROGRAM_FILES_COMMON 0x002b
-#define SS_CSIDL_PROGRAM_FILES_COMMONX86 0x002c
-#define SS_FONTS_SUBDIR "\\Fonts"
-
+/* shell32!SHGetFolderPathW: the body is ss_env_folder_path (ss_filedlg.c, the csidl column of the known-folder table, Issue #3044). */
 void ss_imp_SHGetFolderPathW(void)
 {
     ss_env_folder_path("SHGetFolderPathW");
-}
-
-void ss_env_folder_path(const char *api)
-{
-    uint32_t csidl = (uint32_t)R[2], flags = (uint32_t)R[9];
-    uint64_t token = R[8], path = ss_ld(R[4] + 0x28u, 8);
-    const char *text;
-    uint16_t *w;
-    size_t len;
-    char why[260];
-
-    if (csidl == SS_CSIDL_FONTS) {
-        text = SS_VIRTUAL_WINDOWS_DIR SS_FONTS_SUBDIR;
-    } else if (csidl == SS_CSIDL_APPDATA) {
-        text = SS_VIRTUAL_APPDATA_DIR;
-    } else if (csidl == SS_CSIDL_WINDOWS) {
-        text = SS_VIRTUAL_WINDOWS_DIR;
-    } else if (csidl == SS_CSIDL_LOCAL_APPDATA) {
-        text = SS_VIRTUAL_LOCALAPPDATA_DIR;
-    } else if (csidl == SS_CSIDL_PROGRAM_FILES || csidl == SS_CSIDL_PROGRAM_FILESX86) {
-        /* Decision 0126 (PROVISIONAL), wall 80 (S-programfiles): CSIDL_PROGRAM_FILES: "The Program Files folder. A typical path is C:\Program Files" (learn/CSIDL.txt). CSIDL_PROGRAM_FILESX86 (0x2a) is on the page with FOLDERID_ProgramFilesX86
-         * and NO typical path: this machine is a 64-bit environment whose product lives under "C:\Program Files" (SS_VIRTUAL_DLL_PATH), and has no 32-bit Program Files folder; the guest (a 64-bit program asking for
-         * the 32-bit folder, to look for 32-bit plugins) gets the same path as CSIDL_PROGRAM_FILES: a CHOICE WITHOUT A SOURCE (the real answer is "C:\Program Files (x86)", which the page does not give). */
-        text = SS_VIRTUAL_PROGRAM_FILES_DIR;
-    } else if (csidl == SS_CSIDL_PROFILE || csidl == SS_CSIDL_PERSONAL) {
-        /* Decision 0126 (S-profile-personal): CSIDL_PROFILE (0x28): "The user's profile folder. A typical path is C:\Users\username" (the page): SS_VIRTUAL_USER_PROFILE_DIR. CSIDL_PERSONAL (0x05): the page lists CSIDL_PERSONAL
-         * with CSIDL_MYDOCUMENTS and no typical path of its own; the guest's own "Documents\Image-Line\" base (reg seed [Shared data] C:\Users\user\Documents\Image-Line\) shows that Documents is under the profile:
-         * SS_VIRTUAL_USER_PROFILE_DIR + "\\Documents" (a choice). */
-        text = csidl == SS_CSIDL_PROFILE ? SS_VIRTUAL_USER_PROFILE_DIR : SS_VIRTUAL_DOCUMENTS_DIR;
-    } else if (csidl == SS_CSIDL_PROGRAM_FILES_COMMON || csidl == SS_CSIDL_PROGRAM_FILES_COMMONX86) {
-        /* Decision 0126 (S-programfiles-common, wall 80b): CSIDL_PROGRAM_FILES_COMMON (0x2b): "A folder for components that are shared across applications. A typical path is C:\Program Files\Common" (the page; it adds "Valid
-         * only for Windows XP"); CSIDL_PROGRAM_FILES_COMMONX86 (0x2c) has no typical path on the page. The real path is "C:\Program Files\Common Files": a choice without a source. Both answer it. */
-        text = SS_VIRTUAL_COMMON_FILES_DIR;
-    } else if (csidl == SS_CSIDL_COMMON_APPDATA) {
-        /* Decision 0126 (S-commonappdata): CSIDL_COMMON_APPDATA (0x23, FOLDERID_ProgramData): "application data for all users. A typical path is C:\Documents and Settings\All Users\Application Data" (Windows XP's); the Vista and
-         * later path of FOLDERID_ProgramData is "C:\ProgramData": a choice without a source (the page gives the XP path only). */
-        text = SS_VIRTUAL_COMMON_APPDATA_DIR;
-    } else {
-        snprintf(why, sizeof why, "csidl %#x is not answered (answered: 0x05 PERSONAL, 0x14 FONTS, 0x1a APPDATA, 0x1c LOCAL_APPDATA, 0x23 COMMON_APPDATA, 0x24 WINDOWS, 0x26 PROGRAM_FILES, 0x28 PROFILE, 0x2a PROGRAM_FILESX86, 0x2b/0x2c PROGRAM_FILES_COMMON[X86])", csidl);
-        ss_stop(api, why);
-    }
-    if (token != 0) ss_stop(api, "hToken is not NULL: access tokens are not modelled");
-    if (flags > 1) ss_stop(api, "dwFlags is neither SHGFP_TYPE_CURRENT (0) nor SHGFP_TYPE_DEFAULT (1)");
-    if (path == 0) ss_stop(api, "pszPath is NULL: the page does not define it");
-    w = ss_w_from_ascii(text);
-    len = ss_w_len(w);
-    ss_w_write(path, w, len + 1);
-    free(w);
-    R[0] = 0;
 }
 
 /* ---- computer name and user name (decision 0112, PROVISIONAL) ---- */

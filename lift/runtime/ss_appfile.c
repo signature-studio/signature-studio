@@ -86,15 +86,29 @@ const uint16_t *ss_appfile_cmdline_w(void)
     return w;
 }
 
+/* The 8-bit text of the command line (GetCommandLineA). Each character above 0x7F (one UTF-8 sequence) is '?', the default character of WideCharToMultiByte for a character that the code page does not hold
+ * (S-appfile-acp, a choice: the conversion to the process code page is not modelled, so a character that the code page does hold is '?' as well). */
 const char *ss_appfile_cmdline_a(void)
 {
+    static char *a;
     const char *t = cmd_text();
     const unsigned char *p;
+    size_t i = 0;
 
     if (!t) return NULL;
-    for (p = (const unsigned char *)t; *p; p++)
-        if (*p >= 0x80) ss_stop("GetCommandLineA", "SS_CMDLINE has a character above 0x7F: the conversion to the 8-bit process code page is not modelled for it (decision 0144)");
-    return t;
+    if (a) return a;
+    a = malloc(strlen(t) + 1);
+    if (!a) ss_stop("GetCommandLineA", "out of memory (SS_CMDLINE)");
+    for (p = (const unsigned char *)t; *p; p++) {
+        if (*p < 0x80) {
+            a[i++] = (char)*p;
+        } else {
+            a[i++] = '?';
+            while ((p[1] & 0xC0) == 0x80) p++;
+        }
+    }
+    a[i] = 0;
+    return a;
 }
 
 /* ---- B ---- */
@@ -219,11 +233,10 @@ static void recent_doc_trace(uint32_t flags, uint64_t pv)
 
 /* shell32!SHAddToRecentDocs (Learn): void f(UINT uFlags ecx, LPCVOID pv rdx). "Notifies the system that an item has been accessed"; "Set this parameter to NULL to clear all usage data"; "Return value: None".
  * The forms of pv are the SHARD values (shlobj_core.h: SHARD_PIDL 1, SHARD_PATHA 2, SHARD_PATHW 3; the AppUserModelID forms 4-7 and the IShellLink form 8 are Windows 7 additions). The virtual machine has no
- * Recent folder, jump list or Start menu to update, so the call has no effect the guest can see (S-g8a-recentdocs); the arguments are checked: a path form must point at a NUL-terminated string that can be read, a form
- * that is not modelled stops the run by name. */
+ * Recent folder, jump list or Start menu to update, so the call has no effect the guest can see (S-g8a-recentdocs). A path form is read to its NUL. The other forms are not read and the call has no effect either: the
+ * function returns nothing, so there is no error to report (S-appfile-shard, a choice: the page gives no failure for an unknown form). */
 void ss_imp_SHAddToRecentDocs(void)
 {
-    static const char api[] = "SHAddToRecentDocs";
     uint32_t flags = (uint32_t)R[1];
     uint64_t pv = R[2];
 
@@ -241,7 +254,7 @@ void ss_imp_SHAddToRecentDocs(void)
         return;
     }
     default:
-        ss_stop(api, "this SHARD form of the item is not modelled (decision 0144: only SHARD_PATHA 2, SHARD_PATHW 3 and a NULL item)");
+        return;
     }
 }
 

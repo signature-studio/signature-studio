@@ -374,9 +374,20 @@ static void suite_special_folder(void)
     CHECK(R[4] == (uint64_t)(uintptr_t)frame);
     R[4] = saved;
     CHECK(R[0] == 1 && path[0] == 'C' && path[1] == 0);
-    CHECK(g_fold_hwnd == 0x77 && g_fold_csidl == 0x1A && g_fold_token == 0 && g_fold_flags == 0);
+    CHECK(g_fold_hwnd == 0x77 && g_fold_csidl == (0x1A | 0x8000u) && g_fold_token == 0 && g_fold_flags == 0);
     CHECK(g_fold_path == (uint64_t)(uintptr_t)path);
     CHECK(strcmp(g_fold_api, "SHGetSpecialFolderPathW") == 0);
+
+    g_fold_hr = 0x0u;
+    R[1] = 0x77;
+    R[2] = (uint64_t)(uintptr_t)path;
+    R[8] = 0x1A;
+    R[9] = 0;
+    R[4] = (uint64_t)(uintptr_t)frame;
+    ss_imp_SHGetSpecialFolderPathW();
+    R[4] = saved;
+    CHECK(g_fold_csidl == 0x1A && g_fold_flags == 0);
+    CHECK(R[0] == 1);
 
     g_fold_hr = 0x80070002u;
     R[1] = 0x77;

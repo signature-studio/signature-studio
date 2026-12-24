@@ -5,7 +5,7 @@
  * fails when several items were chosen; Advise: a cookie that Unadvise takes), FILEOPENDIALOGOPTIONS (FOS_PATHMUSTEXIST 'a default value', FOS_FILEMUSTEXIST 'a default value for the Open dialog'),
  * IFileDialogEvents::OnFileOk (S_OK accepts, S_FALSE refuses and the dialog stays open), IShellItem::GetDisplayName (CoTaskMemFree), GetAttributes (S_OK when the attributes match the mask exactly, S_FALSE
  * otherwise), Compare (S_OK same, S_FALSE different), IShellItemArray::GetItemAt (E_FAIL out of bounds), SHCreateItemFromParsingName, SHGetKnownFolderPath (the path without a trailing backslash, CoTaskMemFree;
- * E_INVALIDARG for an id not present), SIGDN values, SFGAO values. HRESULT values: Common HRESULT Values (S_OK, S_FALSE, E_NOINTERFACE 0x80004002, E_FAIL 0x80004005, E_UNEXPECTED, E_INVALIDARG), COM Error Codes
+ * HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) for an id not in the table, S-kf-unknown), SIGDN values, SFGAO values. HRESULT values: Common HRESULT Values (S_OK, S_FALSE, E_NOINTERFACE 0x80004002, E_FAIL 0x80004005, E_UNEXPECTED, E_INVALIDARG), COM Error Codes
  * (CLASS_E_NOAGGREGATION 0x80040110), HRESULT_FROM_WIN32(ERROR_CANCELLED = 1223) = 0x800704C7 (System Error Codes + the macro). GUIDs, vtable orders and COMDLG_FILTERSPEC are the SDK headers' (shobjidl.h of
  * mingw-w64 and shobjidl.idl; knownfolders.h): they are not on the Learn pages. What the pages leave open is a choice named S-dlg1-N in docs/0178-filedialog-and-flp-open.md.
  *
@@ -35,6 +35,15 @@ int ss_win_api_trace_on(void) __attribute__((weak));
 #define HR_CLASS_E_NOAGGREGATION 0x80040110u
 #define HR_CANCELLED 0x800704C7u        /* HRESULT_FROM_WIN32(ERROR_CANCELLED) */
 #define HR_FILE_NOT_FOUND 0x80070002u   /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND): S-dlg1-parse-notfound */
+#define HR_E_INVALIDARG 0x80070057u     /* E_INVALIDARG (HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER)) */
+#define HR_INVALID_NAME 0x8007007Bu     /* HRESULT_FROM_WIN32(ERROR_INVALID_NAME) */
+#define HR_PATH_NOT_FOUND 0x80070003u   /* HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) */
+#define KF_FLAG_CREATE 0x00008000u      /* KNOWN_FOLDER_FLAG (shlobj.h) */
+#define CSIDL_FLAG_CREATE 0x00008000u   /* CSIDL_FLAG_* (shlobj.h): the bits above the value, CSIDL_FLAG_MASK */
+#define CSIDL_FLAG_MASK 0x0000FF00u
+#define SHGFP_TYPE_DEFAULT 1u           /* SHGFP_TYPE_CURRENT is 0 */
+/* every KNOWN_FOLDER_FLAG of shlobj.h (the redirection flags share their bits pairwise, as the header does) */
+#define KF_FLAGS_STANDARD (0x80000000u | 0x00080000u | 0x00040000u | 0x00020000u | 0x00010000u | 0x00008000u | 0x00004000u | 0x00002000u | 0x00001000u | 0x00000800u | 0x00000400u | 0x00000200u | 0x00000100u)
 #define FOS_OVERWRITEPROMPT 0x2u
 #define FOS_PICKFOLDERS 0x20u
 #define FOS_ALLOWMULTISELECT 0x200u
@@ -55,8 +64,6 @@ int ss_win_api_trace_on(void) __attribute__((weak));
 #define SFGAO_FOLDER 0x20000000u
 #define SFGAO_FILESYSTEM 0x40000000u
 #define ATTR_DIRECTORY 0x10u
-#define APPDATA_SUBDIR "\\AppData\\Roaming"        /* as ss_env.c, SHGetFolderPathW */
-#define LOCALAPPDATA_SUBDIR "\\AppData\\Local"
 
 extern const ss_resp_entry ss_resp_table[] __attribute__((weak));
 extern const uint64_t ss_resp_count __attribute__((weak));
@@ -72,22 +79,68 @@ static const guid_t IID_IFileOpenDialog = { 0xd57c7288, 0xd4ad, 0x4768, { 0xbe, 
 static const guid_t IID_IShellItem = { 0x43826d1e, 0xe718, 0x42ee, { 0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe } };
 static const guid_t IID_IShellItemArray = { 0xb63ea76d, 0x1f85, 0x456f, { 0xa1, 0x9c, 0x48, 0x15, 0x9e, 0xfa, 0x85, 0x8b } };
 static const guid_t IID_IFileDialogCustomize = { 0xe6fdd21a, 0x163f, 0x4975, { 0x9c, 0x8c, 0xa6, 0x9f, 0x1b, 0xa3, 0x70, 0x34 } };
-static const guid_t FOLDERID_Desktop = { 0xb4bfcc3a, 0xdb2c, 0x424c, { 0xb0, 0x29, 0x7f, 0xe9, 0x9a, 0x87, 0xc6, 0x41 } };
-static const guid_t FOLDERID_Documents = { 0xfdd39ad0, 0x238f, 0x46af, { 0xad, 0xb4, 0x6c, 0x85, 0x48, 0x03, 0x69, 0xc7 } };
-static const guid_t FOLDERID_Downloads = { 0x374de290, 0x123f, 0x4565, { 0x91, 0x64, 0x39, 0xc4, 0x92, 0x5e, 0x46, 0x7b } };
-static const guid_t FOLDERID_LocalAppData = { 0xf1b32785, 0x6fba, 0x4fcf, { 0x9d, 0x55, 0x7b, 0x8e, 0x7f, 0x15, 0x70, 0x91 } };
-static const guid_t FOLDERID_Profile = { 0x5e6c858f, 0x0e22, 0x4760, { 0x9a, 0xfe, 0xea, 0x33, 0x17, 0xb6, 0x71, 0x73 } };
-static const guid_t FOLDERID_ProgramFiles = { 0x905e63b6, 0xc1bf, 0x494e, { 0xb2, 0x9c, 0x65, 0xb7, 0x32, 0xd3, 0xd2, 0x1a } };
-static const guid_t FOLDERID_RoamingAppData = { 0x3eb685db, 0x65f9, 0x4cf6, { 0xa0, 0x3a, 0xe3, 0xef, 0x65, 0x72, 0x9f, 0x3d } };
-/* Decision 0183 (wrp1, PROVISIONAL): the Program Files folders (Learn, KNOWNFOLDERID: GUIDs and default paths; for a 64-bit application on a 64-bit system ProgramFiles and ProgramFilesX64 are %SystemDrive%\Program Files,
- * ProgramFilesX86 is %SystemDrive%\Program Files (x86), the Common Files folders are below them). The Fruity Wrapper asked for ProgramFilesX64 at CreatePlugInstance. */
-static const guid_t FOLDERID_ProgramFilesX64 = { 0x6d809377, 0x6af0, 0x444b, { 0x89, 0x57, 0xa3, 0x77, 0x3f, 0x02, 0x20, 0x0e } };
-static const guid_t FOLDERID_ProgramFilesX86 = { 0x7c5a40ef, 0xa0fb, 0x4bfc, { 0x87, 0x4a, 0xc0, 0xf2, 0xe0, 0xb9, 0xfa, 0x8e } };
-static const guid_t FOLDERID_ProgramFilesCommon = { 0xf7f1ed05, 0x9f6d, 0x47a2, { 0xaa, 0xae, 0x29, 0xd3, 0x17, 0xc6, 0xf0, 0x66 } };
-static const guid_t FOLDERID_ProgramFilesCommonX64 = { 0x6365d5a7, 0x0f0d, 0x45e5, { 0x87, 0xf6, 0x0d, 0xa5, 0x6b, 0x6a, 0x4f, 0x7d } };
-static const guid_t FOLDERID_ProgramFilesCommonX86 = { 0xde974d24, 0xd9c6, 0x4d3e, { 0xbf, 0x91, 0xf4, 0x45, 0x51, 0x20, 0xb9, 0x17 } };
-/* FOLDERID_ProgramData {62AB5D82-FDC1-4DC3-A9DD-070D1D495D97} = CSIDL_COMMON_APPDATA (Learn KNOWNFOLDERID); its path is the one ss_env.c gives for that CSIDL (decision 0126 S-commonappdata: C:\\ProgramData, a choice without a source). Serum 2 asks for it (decision 0165). */
-static const guid_t FOLDERID_ProgramData = { 0x62ab5d82, 0xfdc1, 0x4dc3, { 0xa9, 0xdd, 0x07, 0x0d, 0x1d, 0x49, 0x5d, 0x97 } };
+/* The known folders (Issue #3044): the KNOWNFOLDERID values of knownfolders.h (the GUIDs; the Learn KNOWNFOLDERID page gives the names) with their paths in the virtual session. The paths of
+ * Profile, Documents, Desktop, Downloads, AppData, the Program Files folders (decision 0183: ProgramFiles and ProgramFilesX64 are C:\Program Files, ProgramFilesX86 is C:\Program Files (x86)) and ProgramData
+ * (decision 0126 S-commonappdata; Serum 2 asks for it, decision 0165) are the ones of ss_env.c where that file gives them. The rest are the Windows 10 and 11 layout of the same profile (a choice without a source: the
+ * Learn pages name the folders but give their paths only in places; SystemX86 is the 64-bit layout's C:\Windows\SysWOW64). The paths have no trailing backslash (Learn).
+ * The csidl column is the CSIDL value of the folder (shlobj.h; the Learn CSIDL page gives its KNOWNFOLDERID), 0 when the folder has none. SHGetFolderPathW/A, SHGetSpecialFolderPathW and SHGetSpecialFolderLocation read this table
+ * by csidl, SHGetKnownFolderPath by the GUID, so every API answers the same path for the same folder. */
+typedef struct { guid_t id; uint32_t csidl; const char *path; } known_folder;
+static const known_folder known_folders[] = {
+    { { 0xb4bfcc3a, 0xdb2c, 0x424c, { 0xb0, 0x29, 0x7f, 0xe9, 0x9a, 0x87, 0xc6, 0x41 } }, 0x0010, SS_VIRTUAL_USER_PROFILE_DIR "\\Desktop" },
+    { { 0xfdd39ad0, 0x238f, 0x46af, { 0xad, 0xb4, 0x6c, 0x85, 0x48, 0x03, 0x69, 0xc7 } }, 0x0005, SS_VIRTUAL_USER_PROFILE_DIR "\\Documents" },
+    { { 0x374de290, 0x123f, 0x4565, { 0x91, 0x64, 0x39, 0xc4, 0x92, 0x5e, 0x46, 0x7b } }, 0, SS_VIRTUAL_USER_PROFILE_DIR "\\Downloads" },
+    { { 0x5e6c858f, 0x0e22, 0x4760, { 0x9a, 0xfe, 0xea, 0x33, 0x17, 0xb6, 0x71, 0x73 } }, 0x0028, SS_VIRTUAL_USER_PROFILE_DIR },
+    { { 0x1777f761, 0x68ad, 0x4d8a, { 0x87, 0xbd, 0x30, 0xb7, 0x59, 0xfa, 0x33, 0xdd } }, 0x0006, SS_VIRTUAL_USER_PROFILE_DIR "\\Favorites" },
+    { { 0x56784854, 0xc6cb, 0x462b, { 0x81, 0x69, 0x88, 0xe3, 0x50, 0xac, 0xb8, 0x82 } }, 0, SS_VIRTUAL_USER_PROFILE_DIR "\\Contacts" },
+    { { 0x7d1d3a04, 0xdebb, 0x4115, { 0x95, 0xcf, 0x2f, 0x29, 0xda, 0x29, 0x20, 0xda } }, 0, SS_VIRTUAL_USER_PROFILE_DIR "\\Searches" },
+    { { 0xbfb9d5e0, 0xc6a9, 0x404c, { 0xb2, 0xb2, 0xae, 0x6d, 0xb6, 0xaf, 0x49, 0x68 } }, 0, SS_VIRTUAL_USER_PROFILE_DIR "\\Links" },
+    { { 0x4c5c32ff, 0xbb9d, 0x43b0, { 0xb5, 0xb4, 0x2d, 0x72, 0xe5, 0x4e, 0xaa, 0xa4 } }, 0, SS_VIRTUAL_USER_PROFILE_DIR "\\Saved Games" },
+    { { 0x4bd8d571, 0x6d19, 0x48d3, { 0xbe, 0x97, 0x42, 0x22, 0x20, 0x08, 0x0e, 0x43 } }, 0x000d, SS_VIRTUAL_USER_PROFILE_DIR "\\Music" },
+    { { 0x33e28130, 0x4e1e, 0x4676, { 0x83, 0x5a, 0x98, 0x39, 0x5c, 0x3b, 0xc3, 0xbb } }, 0x0027, SS_VIRTUAL_USER_PROFILE_DIR "\\Pictures" },
+    { { 0x18989b1d, 0x99b5, 0x455b, { 0x84, 0x1c, 0xab, 0x7c, 0x74, 0xe4, 0xdd, 0xfc } }, 0x000e, SS_VIRTUAL_USER_PROFILE_DIR "\\Videos" },
+    { { 0xde92c1c7, 0x837f, 0x4f69, { 0xa3, 0xbb, 0x86, 0xe6, 0x31, 0x20, 0x4a, 0x23 } }, 0, SS_VIRTUAL_USER_PROFILE_DIR "\\Music\\Playlists" },
+    { { 0xdfdf76a2, 0xc82a, 0x4d63, { 0x90, 0x6a, 0x56, 0x44, 0xac, 0x45, 0x73, 0x85 } }, 0, "C:\\Users\\Public" },
+    { { 0xc4aa340d, 0xf20f, 0x4863, { 0xaf, 0xef, 0xf8, 0x7e, 0xf2, 0xe6, 0xba, 0x25 } }, 0x0019, "C:\\Users\\Public\\Desktop" },
+    { { 0xed4824af, 0xdce4, 0x45a8, { 0x81, 0xe2, 0xfc, 0x79, 0x65, 0x08, 0x36, 0x34 } }, 0x002e, "C:\\Users\\Public\\Documents" },
+    { { 0x3d644c9b, 0x1fb8, 0x4f30, { 0x9b, 0x45, 0xf6, 0x70, 0x23, 0x5f, 0x79, 0xc0 } }, 0, "C:\\Users\\Public\\Downloads" },
+    { { 0x3214fab5, 0x9757, 0x4298, { 0xbb, 0x61, 0x92, 0xa9, 0xde, 0xaa, 0x44, 0xff } }, 0x0035, "C:\\Users\\Public\\Music" },
+    { { 0xb6ebfb86, 0x6907, 0x413c, { 0x9a, 0xf7, 0x4f, 0xc2, 0xab, 0xf0, 0x7c, 0xc5 } }, 0x0036, "C:\\Users\\Public\\Pictures" },
+    { { 0x2400183a, 0x6185, 0x49fb, { 0xa2, 0xd8, 0x4a, 0x39, 0x2a, 0x60, 0x2b, 0xa3 } }, 0x0037, "C:\\Users\\Public\\Videos" },
+    { { 0x3eb685db, 0x65f9, 0x4cf6, { 0xa0, 0x3a, 0xe3, 0xef, 0x65, 0x72, 0x9f, 0x3d } }, 0x001a, SS_VIRTUAL_APPDATA_DIR },
+    { { 0xf1b32785, 0x6fba, 0x4fcf, { 0x9d, 0x55, 0x7b, 0x8e, 0x7f, 0x15, 0x70, 0x91 } }, 0x001c, SS_VIRTUAL_LOCALAPPDATA_DIR },
+    { { 0xa520a1a4, 0x1780, 0x4ff6, { 0xbd, 0x18, 0x16, 0x73, 0x43, 0xc5, 0xaf, 0x16 } }, 0, SS_VIRTUAL_USER_PROFILE_DIR "\\AppData\\LocalLow" },
+    { { 0x2b0f765d, 0xc0e9, 0x4171, { 0x90, 0x8e, 0x08, 0xa6, 0x11, 0xb8, 0x4f, 0xf6 } }, 0x0021, SS_VIRTUAL_LOCALAPPDATA_DIR "\\Microsoft\\Windows\\INetCookies" },
+    { { 0x352481e8, 0x33be, 0x4251, { 0xba, 0x85, 0x60, 0x07, 0xca, 0xed, 0xcf, 0x9d } }, 0x0020, SS_VIRTUAL_LOCALAPPDATA_DIR "\\Microsoft\\Windows\\INetCache" },
+    { { 0xd9dc8a3b, 0xb784, 0x432e, { 0xa7, 0x81, 0x5a, 0x11, 0x30, 0xa7, 0x59, 0x63 } }, 0x0022, SS_VIRTUAL_LOCALAPPDATA_DIR "\\Microsoft\\Windows\\History" },
+    { { 0xae50c081, 0xebd2, 0x438a, { 0x86, 0x55, 0x8a, 0x09, 0x2e, 0x34, 0x98, 0x7a } }, 0x0008, SS_VIRTUAL_APPDATA_DIR "\\Microsoft\\Windows\\Recent" },
+    { { 0x8983036c, 0x27c0, 0x404b, { 0x8f, 0x08, 0x10, 0x2d, 0x10, 0xdc, 0xfd, 0x74 } }, 0x0009, SS_VIRTUAL_APPDATA_DIR "\\Microsoft\\Windows\\SendTo" },
+    { { 0xc5abbf53, 0xe17f, 0x4121, { 0x89, 0x00, 0x86, 0x62, 0x6f, 0xc2, 0xc9, 0x73 } }, 0x0013, SS_VIRTUAL_APPDATA_DIR "\\Microsoft\\Windows\\Network Shortcuts" },
+    { { 0x9274bd8d, 0xcfd1, 0x41c3, { 0xb3, 0x5e, 0xb1, 0x3f, 0x55, 0xa7, 0x58, 0xf4 } }, 0x001b, SS_VIRTUAL_APPDATA_DIR "\\Microsoft\\Windows\\Printer Shortcuts" },
+    { { 0xa63293e8, 0x664e, 0x48db, { 0xa0, 0x79, 0xdf, 0x75, 0x9e, 0x05, 0x09, 0xf7 } }, 0x0015, SS_VIRTUAL_APPDATA_DIR "\\Microsoft\\Windows\\Templates" },
+    { { 0x625b53c3, 0xab48, 0x4ec1, { 0xba, 0x1f, 0xa1, 0xef, 0x41, 0x46, 0xfc, 0x19 } }, 0x000b, SS_VIRTUAL_APPDATA_DIR "\\Microsoft\\Windows\\Start Menu" },
+    { { 0xa77f5d77, 0x2e2b, 0x44c3, { 0xa6, 0xa2, 0xab, 0xa6, 0x01, 0x05, 0x4a, 0x51 } }, 0x0002, SS_VIRTUAL_APPDATA_DIR "\\Microsoft\\Windows\\Start Menu\\Programs" },
+    { { 0xb97d20bb, 0xf46a, 0x4c97, { 0xba, 0x10, 0x5e, 0x36, 0x08, 0x43, 0x08, 0x54 } }, 0x0007, SS_VIRTUAL_APPDATA_DIR "\\Microsoft\\Windows\\Start Menu\\Programs\\Startup" },
+    { { 0x724ef170, 0xa42d, 0x4fef, { 0x9f, 0x26, 0xb6, 0x0e, 0x84, 0x6f, 0xba, 0x4f } }, 0x0030, SS_VIRTUAL_APPDATA_DIR "\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools" },
+    { { 0x5cd7aee2, 0x2219, 0x4a67, { 0xb8, 0x5d, 0x6c, 0x9c, 0xe1, 0x56, 0x60, 0xcb } }, 0, SS_VIRTUAL_LOCALAPPDATA_DIR "\\Programs" },
+    { { 0x905e63b6, 0xc1bf, 0x494e, { 0xb2, 0x9c, 0x65, 0xb7, 0x32, 0xd3, 0xd2, 0x1a } }, 0x0026, SS_VIRTUAL_PROGRAM_FILES_DIR },
+    { { 0x6d809377, 0x6af0, 0x444b, { 0x89, 0x57, 0xa3, 0x77, 0x3f, 0x02, 0x20, 0x0e } }, 0, SS_VIRTUAL_PROGRAM_FILES_DIR },
+    { { 0x7c5a40ef, 0xa0fb, 0x4bfc, { 0x87, 0x4a, 0xc0, 0xf2, 0xe0, 0xb9, 0xfa, 0x8e } }, 0x002a, "C:\\Program Files (x86)" },
+    { { 0xf7f1ed05, 0x9f6d, 0x47a2, { 0xaa, 0xae, 0x29, 0xd3, 0x17, 0xc6, 0xf0, 0x66 } }, 0x002b, SS_VIRTUAL_COMMON_FILES_DIR },
+    { { 0x6365d5a7, 0x0f0d, 0x45e5, { 0x87, 0xf6, 0x0d, 0xa5, 0x6b, 0x6a, 0x4f, 0x7d } }, 0, SS_VIRTUAL_COMMON_FILES_DIR },
+    { { 0xde974d24, 0xd9c6, 0x4d3e, { 0xbf, 0x91, 0xf4, 0x45, 0x51, 0x20, 0xb9, 0x17 } }, 0x002c, "C:\\Program Files (x86)\\Common Files" },
+    { { 0x62ab5d82, 0xfdc1, 0x4dc3, { 0xa9, 0xdd, 0x07, 0x0d, 0x1d, 0x49, 0x5d, 0x97 } }, 0x0023, SS_VIRTUAL_COMMON_APPDATA_DIR },
+    { { 0xa4115719, 0xd62e, 0x491d, { 0xaa, 0x7c, 0xe7, 0x4b, 0x8b, 0xe3, 0xb0, 0x67 } }, 0x0016, SS_VIRTUAL_COMMON_APPDATA_DIR "\\Microsoft\\Windows\\Start Menu" },
+    { { 0x0139d44e, 0x6afe, 0x49f2, { 0x86, 0x90, 0x3d, 0xaf, 0xca, 0xe6, 0xff, 0xb8 } }, 0x0017, SS_VIRTUAL_COMMON_APPDATA_DIR "\\Microsoft\\Windows\\Start Menu\\Programs" },
+    { { 0x82a5ea35, 0xd9cd, 0x47c5, { 0x96, 0x29, 0xe1, 0x5d, 0x2f, 0x71, 0x4e, 0x6e } }, 0x0018, SS_VIRTUAL_COMMON_APPDATA_DIR "\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp" },
+    { { 0xb94237e7, 0x57ac, 0x4347, { 0x91, 0x51, 0xb0, 0x8c, 0x6c, 0x32, 0xd1, 0xf7 } }, 0x002d, SS_VIRTUAL_COMMON_APPDATA_DIR "\\Microsoft\\Windows\\Templates" },
+    { { 0xd0384e7d, 0xbac3, 0x4797, { 0x8f, 0x14, 0xcb, 0xa2, 0x29, 0xb3, 0x92, 0xb5 } }, 0x002f, SS_VIRTUAL_COMMON_APPDATA_DIR "\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools" },
+    { { 0xfd228cb7, 0xae11, 0x4ae3, { 0x86, 0x4c, 0x16, 0xf3, 0x91, 0x0a, 0xb8, 0xfe } }, 0x0014, SS_VIRTUAL_WINDOWS_DIR "\\Fonts" },
+    { { 0xf38bf404, 0x1d43, 0x42f2, { 0x93, 0x05, 0x67, 0xde, 0x0b, 0x28, 0xfc, 0x23 } }, 0x0024, SS_VIRTUAL_WINDOWS_DIR },
+    { { 0x1ac14e77, 0x02e7, 0x4e5d, { 0xb7, 0x44, 0x2e, 0xb1, 0xae, 0x51, 0x98, 0xb7 } }, 0x0025, SS_VIRTUAL_SYSTEM_DIR },
+    { { 0xd65231b0, 0xb2f1, 0x4857, { 0xa4, 0xce, 0xa8, 0xe7, 0xc6, 0xea, 0x7d, 0x27 } }, 0x0029, "C:\\Windows\\SysWOW64" },
+    { { 0x8ad10c31, 0x2adb, 0x4296, { 0xa8, 0xf7, 0xe4, 0x70, 0x12, 0x32, 0xc9, 0x72 } }, 0x0038, SS_VIRTUAL_WINDOWS_DIR "\\Resources" },
+};
 
 static void guid_read(uint64_t a, guid_t *g)
 {
@@ -1653,42 +1706,140 @@ void ss_imp_SHCreateItemFromParsingName(void)
     R[0] = SS_HR_S_OK;
 }
 
+static const known_folder *known_folder_find(const guid_t *g)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof known_folders / sizeof known_folders[0]; i++)
+        if (guid_eq(&known_folders[i].id, g)) return &known_folders[i];
+    return NULL;
+}
+
+/* shell32!SHGetKnownFolderPath (Learn: HRESULT f(REFKNOWNFOLDERID rfid rcx, DWORD dwFlags rdx, HANDLE hToken r8, PWSTR *ppszPath r9)): the path has no trailing backslash, and the caller frees it with CoTaskMemFree.
+ * The folders are the rows of known_folders. Every standard KNOWN_FOLDER_FLAG (shlobj.h) is accepted. KF_FLAG_CREATE makes a missing folder on the virtual volume (ss_vfs_make_dirs; Learn: "create the folder if it does not exist").
+ * The other flags change nothing the guest can see: no redirection, alias or unexpansion exists in this environment, and no folder is verified. A bit that no standard value defines stops the run by name (the page gives no behaviour for it).
+ * A GUID that the table does not hold gives HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) and *ppszPath = NULL (S-kf-unknown: the page does not say what an unknown id gives; a folder without a file-system path in this
+ * environment, such as the Control Panel, is not in the table). A NULL rfid or ppszPath gives E_INVALIDARG and writes nothing (S-kf-null: a choice; the page does not define it). A KF_FLAG_CREATE that fails gives
+ * ERROR_INVALID_NAME for an invalid path and ERROR_PATH_NOT_FOUND for a path whose parent is a file, with *ppszPath = NULL. hToken other than NULL stops: another user's folders are not modelled. */
 void ss_imp_SHGetKnownFolderPath(void)
 {
     static const char api[] = "SHGetKnownFolderPath";
     uint64_t prfid = R[1], pp = R[9];
     uint32_t flags = (uint32_t)R[2];
     guid_t g;
-    const char *text = NULL;
+    const known_folder *kf;
     char gt[40];
     uint16_t *w;
+    int made;
 
-    if (prfid == 0 || pp == 0) ss_stop(api, "NULL rfid / ppszPath: the page gives no behaviour");
+    if (prfid == 0 || pp == 0) {
+        R[0] = HR_E_INVALIDARG;
+        return;
+    }
     if (R[8] != 0) ss_stop(api, "hToken is not NULL: another user's folders are not modelled");
-    /* the KF_FLAG_ bits of ShlObj.h from KF_FLAG_SIMPLE_IDLIST (0x100) to KF_FLAG_FORCE_APP_DATA_REDIRECTION (0x80000) are accepted: they choose how the shell
-     * makes the path (an id list, a redirection, the folder's creation), and the model answers the same path for them; any other bit stops by name */
-    if (flags & ~0x000FFF00u) ss_stop(api, "a KNOWN_FOLDER_FLAG bit outside KF_FLAG_SIMPLE_IDLIST (0x100) to KF_FLAG_FORCE_APP_DATA_REDIRECTION (0x80000) is not modelled");
+    if (flags & ~KF_FLAGS_STANDARD) ss_stop(api, "a KNOWN_FOLDER_FLAG bit that no standard value defines (dwFlags)");
     guid_read(prfid, &g);
     guid_text(&g, gt);
-    /* S-dlg1-kf: the same virtual profile as SHGetFolderPathW (ss_env.c, decision 0126): C:\Users\user; Documents = Profile\Documents; Desktop and Downloads below it (a choice, as there) */
-    if (guid_eq(&g, &FOLDERID_Profile)) text = SS_VIRTUAL_USER_PROFILE_DIR;
-    else if (guid_eq(&g, &FOLDERID_Documents)) text = SS_VIRTUAL_USER_PROFILE_DIR "\\Documents";
-    else if (guid_eq(&g, &FOLDERID_Desktop)) text = SS_VIRTUAL_USER_PROFILE_DIR "\\Desktop";
-    else if (guid_eq(&g, &FOLDERID_Downloads)) text = SS_VIRTUAL_USER_PROFILE_DIR "\\Downloads";
-    else if (guid_eq(&g, &FOLDERID_RoamingAppData)) text = SS_VIRTUAL_USER_PROFILE_DIR APPDATA_SUBDIR;
-    else if (guid_eq(&g, &FOLDERID_LocalAppData)) text = SS_VIRTUAL_USER_PROFILE_DIR LOCALAPPDATA_SUBDIR;
-    else if (guid_eq(&g, &FOLDERID_ProgramFiles)) text = "C:\\Program Files";
-    else if (guid_eq(&g, &FOLDERID_ProgramFilesX64)) text = "C:\\Program Files";
-    else if (guid_eq(&g, &FOLDERID_ProgramFilesX86)) text = "C:\\Program Files (x86)";
-    else if (guid_eq(&g, &FOLDERID_ProgramFilesCommon) || guid_eq(&g, &FOLDERID_ProgramFilesCommonX64)) text = "C:\\Program Files\\Common Files";
-    else if (guid_eq(&g, &FOLDERID_ProgramFilesCommonX86)) text = "C:\\Program Files (x86)\\Common Files";
-    else if (guid_eq(&g, &FOLDERID_ProgramData)) text = "C:\\ProgramData";
-    if (ss_win_api_trace_on && ss_win_api_trace_on()) fprintf(stderr, "shell-api: SHGetKnownFolderPath %s -> %s\n", gt, text != NULL ? text : "(not modelled)");
-    if (text == NULL) ss_stop(api, "a KNOWNFOLDERID that the model does not know (Profile, Documents, Desktop, Downloads, RoamingAppData, LocalAppData, ProgramFiles[X64|X86|Common|CommonX64|CommonX86], ProgramData only)");
-    w = ss_w_from_ascii(text);
+    kf = known_folder_find(&g);
+    if (ss_win_api_trace_on && ss_win_api_trace_on()) fprintf(stderr, "shell-api: SHGetKnownFolderPath %s flags=%#x -> %s\n", gt, (unsigned)flags, kf != NULL ? kf->path : "(not in the table)");
+    if (kf == NULL) {
+        ss_st(pp, 8, 0);
+        R[0] = HR_FILE_NOT_FOUND;
+        return;
+    }
+    w = ss_w_from_ascii(kf->path);
+    if (flags & KF_FLAG_CREATE) {
+        made = ss_vfs_make_dirs(w);
+        if (made != 0) {
+            free(w);
+            ss_st(pp, 8, 0);
+            R[0] = made == 1 ? HR_INVALID_NAME : HR_PATH_NOT_FOUND;
+            return;
+        }
+    }
     ss_st(pp, 8, task_wstr(w, ss_w_len(w)));
     free(w);
     R[0] = SS_HR_S_OK;
+}
+
+/* ---- SHGetFolderPathW/A and SHGetSpecialFolderPathW (Issue #3044): the folder of a csidl is the row of known_folders with that csidl ----
+ * shell32!SHGetFolderPathW and shfolder!SHGetFolderPathW (one function; the ANSI form is SHGetFolderPathA): HRESULT f(HWND hwnd rcx, int csidl edx, HANDLE hToken r8, DWORD dwFlags r9d, LPWSTR pszPath [rsp+0x28] on entry).
+ * The path has no trailing backslash and the buffer is MAX_PATH. CSIDL_FLAG_CREATE (0x8000, the bits above the value) makes the folder on the virtual volume, as KF_FLAG_CREATE does (the same HRESULT for a failure).
+ * The other CSIDL_FLAG_* bits change nothing the guest can see. A csidl that the table does not hold (virtual folders such as CSIDL_DESKTOP, 0, included), a dwFlags other than SHGFP_TYPE_CURRENT (0) and SHGFP_TYPE_DEFAULT (1; both give the same path, nothing is redirected),
+ * and a NULL pszPath give E_INVALIDARG and write nothing (S-csidl-unknown, S-csidl-flags: choices, the pages do not give the answer of each case). hToken other than NULL stops: access tokens are not modelled.
+ * SHGetSpecialFolderPathW (ss_wall_vital.c) calls ss_env_folder_path with the same arguments and csidl | CSIDL_FLAG_CREATE when its fCreate is TRUE (R[9] on entry), so its fCreate makes the folder as CSIDL_FLAG_CREATE does.
+ * The paths of the csidl rows are the ones the earlier csidl answers gave (CSIDL_FONTS 0x14 decision 0103, CSIDL_APPDATA 0x1a decision 0107, the rest decision 0126), except CSIDL_PROGRAM_FILESX86 (0x2a) and
+ * CSIDL_PROGRAM_FILES_COMMONX86 (0x2c): they answer "C:\Program Files (x86)" and "C:\Program Files (x86)\Common Files" (the rows of decision 0183), not the 64-bit folders that decision 0126 gave. SHGetSpecialFolderLocation
+ * and SHGetPathFromIDListW (ss_ole.c) answer the same csidl rows through ss_known_folder_csidl_path, so every csidl of the table has one path in every API. */
+static const known_folder *known_folder_by_csidl(uint32_t csidl)
+{
+    size_t i;
+
+    if (csidl == 0) return NULL;
+    for (i = 0; i < sizeof known_folders / sizeof known_folders[0]; i++)
+        if (known_folders[i].csidl == csidl) return &known_folders[i];
+    return NULL;
+}
+
+const char *ss_known_folder_csidl_path(uint32_t csidl)
+{
+    const known_folder *kf = known_folder_by_csidl(csidl);
+
+    return kf != NULL ? kf->path : NULL;
+}
+
+/* The path of a csidl with its flags, as UTF-16 in *path (the caller frees it); *path is NULL unless the result is S_OK. */
+static uint32_t csidl_folder_path(uint32_t csidl, uint32_t flags, uint16_t **path)
+{
+    const known_folder *kf;
+    uint16_t *w;
+    int made;
+
+    *path = NULL;
+    if (flags > SHGFP_TYPE_DEFAULT) return HR_E_INVALIDARG;
+    kf = known_folder_by_csidl(csidl & ~CSIDL_FLAG_MASK);
+    if (kf == NULL) return HR_E_INVALIDARG;
+    w = ss_w_from_ascii(kf->path);
+    if (csidl & CSIDL_FLAG_CREATE) {
+        made = ss_vfs_make_dirs(w);
+        if (made != 0) {
+            free(w);
+            return made == 1 ? HR_INVALID_NAME : HR_PATH_NOT_FOUND;
+        }
+    }
+    *path = w;
+    return SS_HR_S_OK;
+}
+
+/* The guest's SHGetFolderPathW (wide != 0) or SHGetFolderPathA: the arguments are in R[] (csidl R[2], hToken R[8], dwFlags R[9]) and the buffer in the fifth argument. */
+static void folder_path_call(const char *api, int wide)
+{
+    uint32_t csidl = (uint32_t)R[2], flags = (uint32_t)R[9];
+    uint64_t token = R[8], dst = ss_ld(R[4] + 0x28u, 8);
+    unsigned unit = wide ? 2u : 1u;
+    uint16_t *w;
+    size_t i, n;
+
+    if (token != 0) ss_stop(api, "hToken is not NULL: access tokens are not modelled");
+    if (dst == 0) {
+        R[0] = HR_E_INVALIDARG;
+        return;
+    }
+    R[0] = csidl_folder_path(csidl, flags, &w);
+    if (w == NULL) return;
+    n = ss_w_len(w);
+    for (i = 0; i <= n; i++) ss_st(dst + (uint64_t)i * unit, unit, w[i]);
+    free(w);
+}
+
+void ss_env_folder_path(const char *api)
+{
+    folder_path_call(api, 1);
+}
+
+void ss_env_folder_path_a(const char *api)
+{
+    folder_path_call(api, 0);
 }
 
 /* ---- comdlg32 (Issue #2435, wrp1): GetOpenFileNameW and GetSaveFileNameW ----

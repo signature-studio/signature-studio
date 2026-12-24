@@ -181,9 +181,10 @@ void ss_imp_SHFileOperationW(void)
     R[0] = ERROR_CALL_NOT_IMPLEMENTED;
 }
 
+/* shfolder/shell32!SHGetFolderPathA: the body is ss_env_folder_path_a (ss_filedlg.c, the same folder table as SHGetFolderPathW, Issue #3044). */
 void ss_imp_SHGetFolderPathA(void)
 {
-    R[0] = SS_HR_E_FAIL;
+    ss_env_folder_path_a("SHGetFolderPathA");
 }
 
 void ss_imp_SHOpenFolderAndSelectItems(void)

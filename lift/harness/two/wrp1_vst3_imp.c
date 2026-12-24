@@ -153,29 +153,14 @@ void __wrap_ss_imp_GetModuleHandleExW(void)
     R[0] = R[0] ? 1 : 0;
 }
 
-/* S-wrp1-csidl-personal: SHGetSpecialFolderLocation / SHGetPathFromIDListW for the CSIDLs that SHGetFolderPathW (ss_env.c) already answers (0x05 PERSONAL asked for by the wrapper after Serum 2 hashed the embedded data of the state in r13; 0x23 COMMON_APPDATA right after in r14; the others added together). Learn (CSIDL): "CSIDL_PERSONAL: The virtual folder that represents
- * the My Documents desktop item ... A typical path is C:\Documents and Settings\username\My Documents" (post-Vista: C:\Users\username\Documents); the path is the one ss_env.c gives SHGetFolderPathW for the same CSIDL
- * (C:\Users\user + \Documents; decisions 0103/0107/0126). Used by ss_ole.c through its weak hook ss_special_folder_extra. */
+/* S-wrp1-csidl-personal (Issue #1326): the link's CSIDL for ss_special_folder_extra (ss_ole.c, SHGetSpecialFolderLocation). The known-folder table (ss_filedlg.c) gives every other CSIDL that the link answered
+ * before, with the same path, so only CSIDL_DESKTOP 0x00 is left here: the table holds no row for 0, which is "none" there (S-csidl-unknown). CSIDL_PROGRAM_FILESX86 and CSIDL_PROGRAM_FILES_COMMONX86 (0x2a, 0x2c) are
+ * answered by the table with the x86 folders (decision 0183), not here. */
 #include "ss_env.h"
 const char *ss_special_folder_extra(uint32_t csidl)
 {
     switch (csidl) {
     case 0x00u: return SS_VIRTUAL_USER_PROFILE_DIR "\\Desktop";              /* CSIDL_DESKTOP */
-    case 0x02u: return SS_VIRTUAL_USER_PROFILE_DIR "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"; /* CSIDL_PROGRAMS */
-    case 0x05u: return SS_VIRTUAL_USER_PROFILE_DIR "\\Documents";            /* CSIDL_PERSONAL */
-    case 0x06u: return SS_VIRTUAL_USER_PROFILE_DIR "\\Favorites";            /* CSIDL_FAVORITES */
-    case 0x0bu: return SS_VIRTUAL_USER_PROFILE_DIR "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu"; /* CSIDL_STARTMENU */
-    case 0x10u: return SS_VIRTUAL_USER_PROFILE_DIR "\\Desktop";              /* CSIDL_DESKTOPDIRECTORY */
-    case 0x16u: return "C:\\ProgramData\\Microsoft\\Windows\\Start Menu";     /* CSIDL_COMMON_STARTMENU */
-    case 0x17u: return "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs"; /* CSIDL_COMMON_PROGRAMS */
-    case 0x19u: return "C:\\Users\\Public\\Desktop";                          /* CSIDL_COMMON_DESKTOPDIRECTORY */
-    case 0x1cu: return SS_VIRTUAL_USER_PROFILE_DIR "\\AppData\\Local";       /* CSIDL_LOCAL_APPDATA */
-    case 0x23u: return "C:\\ProgramData";                                    /* CSIDL_COMMON_APPDATA (r14: asked for after PERSONAL) */
-    case 0x24u: return SS_VIRTUAL_WINDOWS_DIR;                              /* CSIDL_WINDOWS */
-    case 0x26u: case 0x2au: return "C:\\Program Files";                       /* CSIDL_PROGRAM_FILES, _FILESX86 (the choice of ss_env.c, S-programfiles) */
-    case 0x28u: return SS_VIRTUAL_USER_PROFILE_DIR;                         /* CSIDL_PROFILE */
-    case 0x2bu: case 0x2cu: return "C:\\Program Files\\Common Files";        /* CSIDL_PROGRAM_FILES_COMMON, _COMMONX86 */
-    case 0x2eu: return "C:\\Users\\Public\\Documents";                        /* CSIDL_COMMON_DOCUMENTS */
     default: return NULL;
     }
 }

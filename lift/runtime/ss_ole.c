@@ -161,9 +161,8 @@ void ss_imp_CoTaskMemFree(void)
  * identifier list to a file system path"; pidl "The address of an item identifier list that specifies a file or directory location relative to the root of the
  * namespace (the desktop)"; pszPath "The address of a buffer to receive the file system path. This buffer must be at least MAX_PATH characters in size";
  * "Returns TRUE if successful; otherwise, FALSE"; "If the location specified by the pidl parameter is not part of the file system, this function will fail."
- * The same two csidl values as SHGetFolderPathW (ss_env.c) are answered, with the same virtual paths (SS_VIRTUAL_WINDOWS_DIR + "\\Fonts" for CSIDL_FONTS 0x14,
- * SS_VIRTUAL_USER_PROFILE_DIR + "\\AppData\\Roaming" for CSIDL_APPDATA 0x1a; the tests of decision 0116 compare the constants with ss_env.c); any other csidl, a
- * non-NULL hwnd (the page says Reserved) or a NULL ppidl stops by name. The ITEMIDLIST is opaque on the pages. The one this runtime issues is a live
+ * The csidl rows of the known-folder table (ss_filedlg.c, Issue #3044) are answered with the same paths as SHGetFolderPathW, through ss_known_folder_csidl_path; the one csidl that the table does not hold
+ * (CSIDL_DESKTOP 0x00) is answered by the link (ss_special_folder_extra). Any other csidl, a non-NULL hwnd (the page says Reserved) or a NULL ppidl stops by name. The ITEMIDLIST is opaque on the pages. The one this runtime issues is a live
  * CoTaskMemAlloc block of 12 bytes: one SHITEMID { USHORT cb = 10; BYTE abID[8] = csidl (4 bytes, little endian) + the marker "PIDL" } and the terminating cb 0
  * (the SHITEMID form is the documented shape of an ITEMIDLIST; the content of abID is this runtime's own and is a choice). SHGetPathFromIDListW accepts only such a
  * block (a pointer that is not a live block of it, or a NULL pidl, stops by name: the page does not define them) and writes the path as SHGetFolderPathW does (no
@@ -171,28 +170,24 @@ void ss_imp_CoTaskMemFree(void)
 #define SS_PIDL_BYTES  12u
 #define SS_PIDL_CB     10u
 #define SS_PIDL_MARKER UINT64_C(0x4c444950) /* "PIDL" */
-#define SS_SPECIAL_CSIDL_FONTS   0x0014u
-#define SS_SPECIAL_CSIDL_APPDATA 0x001au
-/* Decision 0132 (PROVISIONAL), wall 17: CSIDL_SYSTEM (0x0025, shlobj.h: UNOFFICIAL, the Learn page CSIDL lists the name with FOLDERID_System and no number). Learn (CSIDL): "CSIDL_SYSTEM: Version 5.0. The Windows System folder.
- * A typical path is C:\Windows\System32." A real folder (the page's list). Path SS_VIRTUAL_SYSTEM_DIR (the directory GetSystemDirectoryW answers), no trailing backslash. The caller is the Delphi helper f_63ab90
- * (called from the window code of CreateFruityInstance, return 0x63abb7 in the stop of the run). SHGetFolderPathW (ss_env.c) does NOT answer it yet (the tests of decision 0126 pin that). */
-#define SS_SPECIAL_CSIDL_SYSTEM  0x0025u
 
-/* Decision 0183 (wrp1, PROVISIONAL): the link supplies more CSIDLs (harness/two/wrp1_vst3_imp.c, Issue #1326: CSIDL_PERSONAL 0x05, which Serum 2 asks for); a CSIDL that it does not give stops as before, with the same message. */
+/* Decision 0183 (wrp1, PROVISIONAL): the csidl column of the known-folder table (ss_filedlg.c, Issue #3044), and the link's CSIDL that the table does not hold (harness/two/wrp1_vst3_imp.c, Issue #1326). A csidl that neither gives stops as before. */
+const char *ss_known_folder_csidl_path(uint32_t csidl) __attribute__((weak));
 const char *ss_special_folder_extra(uint32_t csidl) __attribute__((weak));
 
 static const char *special_folder_text(const char *api, uint32_t csidl)
 {
     char why[140];
 
-    if (csidl == SS_SPECIAL_CSIDL_FONTS) return SS_VIRTUAL_WINDOWS_DIR "\\Fonts";
-    if (csidl == SS_SPECIAL_CSIDL_APPDATA) return SS_VIRTUAL_USER_PROFILE_DIR "\\AppData\\Roaming";
-    if (csidl == SS_SPECIAL_CSIDL_SYSTEM) return SS_VIRTUAL_SYSTEM_DIR;
+    if (ss_known_folder_csidl_path) {
+        const char *t = ss_known_folder_csidl_path(csidl);
+        if (t != NULL) return t;
+    }
     if (ss_special_folder_extra) {
         const char *t = ss_special_folder_extra(csidl);
         if (t != NULL) return t;
     }
-    snprintf(why, sizeof why, "csidl %#x is not answered (only CSIDL_FONTS 0x14, CSIDL_APPDATA 0x1a and CSIDL_SYSTEM 0x25 are)", csidl);
+    snprintf(why, sizeof why, "csidl %#x is not answered (neither the known-folder table nor the link gives it)", csidl);
     ss_stop(api, why);
 }
 

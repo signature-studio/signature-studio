@@ -59,7 +59,7 @@
 #define SS_VIRTUAL_COMPUTER_NAME "DESKTOP-0000001"
 #define SS_COMPUTERNAME_NETBIOS_MAX 15u
 
-/* Issue #1412: the folders of the virtual Windows session. SHGetFolderPathW (ss_env.c) answers these and the standard environment
+/* Issue #1412: the folders of the virtual Windows session. SHGetFolderPathW (ss_filedlg.c) answers these and the standard environment
  * variables of the block (ss_env.c, env_std) take their values from them, so each text is written once. Where no Microsoft page gives
  * the value, it is a choice of this environment (the comments at each use say which). */
 #define SS_VIRTUAL_DRIVE                "C:"
@@ -215,11 +215,14 @@ void ss_imp_GetStartupInfoA(void);
 void ss_imp_GetEnvironmentStrings(void);
 void ss_imp_FreeEnvironmentStringsA(void);
 /* shell32!SHGetFolderPathW and shfolder!SHGetFolderPathW (one function, two response-table rows): HRESULT f(HWND hwnd rcx, int csidl edx,
- * HANDLE hToken r8, DWORD dwFlags r9d, LPWSTR pszPath [rsp+0x28] on entry). Answers CSIDL_FONTS (0x14, decision 0103) and CSIDL_APPDATA (0x1a,
- * decision 0107), both provisional; every other csidl stops. */
+ * HANDLE hToken r8, DWORD dwFlags r9d, LPWSTR pszPath [rsp+0x28] on entry). The folders are the csidl rows of the known-folder table (ss_filedlg.c, Issue #3044). */
 void ss_imp_SHGetFolderPathW(void);
-/* The body of SHGetFolderPathW (ss_env.c) with the name of the calling API in every stop: SHGetSpecialFolderPathW (ss_wall_vital.c) passes its own name. The arguments are read from R[] as for SHGetFolderPathW. */
+/* The body of SHGetFolderPathW (ss_filedlg.c) with the name of the calling API in every stop: SHGetSpecialFolderPathW (ss_wall_vital.c) passes its own name. The arguments are read from R[] as for SHGetFolderPathW. */
 void ss_env_folder_path(const char *api);
+/* The same for SHGetFolderPathA (the buffer receives an 8-bit string). */
+void ss_env_folder_path_a(const char *api);
+/* The path of a csidl of the known-folder table (ss_filedlg.c, the csidl column, exact value; no CSIDL_FLAG_* bits), NULL when the table does not hold it. SHGetSpecialFolderLocation (ss_ole.c) answers through it. */
+const char *ss_known_folder_csidl_path(uint32_t csidl);
 
 /* Computer name and user name (decision 0112, PROVISIONAL). All four take an in/out size pointer; the name is SS_VIRTUAL_COMPUTER_NAME or SS_VIRTUAL_USER_NAME.
  * kernel32!GetComputerNameExW: BOOL f(COMPUTER_NAME_FORMAT NameType ecx, LPWSTR lpBuffer rdx, LPDWORD nSize r8). Formats 0 (NetBIOS), 4 (PhysicalNetBIOS), 1 (DnsHostname)
