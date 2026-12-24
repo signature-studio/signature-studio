@@ -20886,19 +20886,81 @@ fn sleep_condition_variable_cs_stops_for_an_unheld_section_or_unwakeupable_wait(
     }
 }
 
-/// Issue #2892: each row of the HeartCore section of ship6-imports.txt names a function that is defined in one of the files below, and each
-/// ordinal row names the Wine export of its number (the fixture of its DLL: ws2_32, oleaut32 or shell32, tests/fixtures/wine-*-ordinals.txt).
+/// The section of a seed that starts at its line `head` (`# Issue #2892 `): the text from that line up to the next line that starts with `# Issue #`,
+/// or to the end. Returns the section and the text after it (empty when the section is the last one), or None when there is no such line.
+fn split_seed_section<'a>(seed: &'a str, head: &str) -> Option<(&'a str, &'a str)> {
+    let mut start = None;
+    let mut offset = 0;
+    for line in seed.split_inclusive('\n') {
+        match start {
+            Some(from) if line.starts_with("# Issue #") => return Some((&seed[from..offset], &seed[offset..])),
+            Some(_) => {}
+            None if line.starts_with(head) => start = Some(offset),
+            None => {}
+        }
+        offset += line.len();
+    }
+    start.map(|from| (&seed[from..], ""))
+}
+
+/// The rows of a seed text: the lines that are neither comments nor blank, each split into its fields.
+fn seed_rows(text: &str) -> Vec<Vec<&str>> {
+    text.lines()
+        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+        .map(|line| line.split_whitespace().collect())
+        .collect()
+}
+
+/// The C sources (*.c, not the headers) of the folders `dirs`, one after another.
+fn c_sources(dirs: &[PathBuf]) -> String {
+    let mut text = String::new();
+    for dir in dirs {
+        let mut files: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("c"))
+            .collect();
+        files.sort();
+        for file in files {
+            text.push_str(&fs::read_to_string(file).unwrap());
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// Whether `sources` defines the handler `func` as `void <func>(void)` followed by its body's `{`. A prototype ends in `;` and is not a definition.
+fn defines_handler(sources: &str, func: &str) -> bool {
+    let signature = format!("void {func}(void)");
+    sources
+        .match_indices(&signature)
+        .any(|(i, _)| sources[i + signature.len()..].trim_start().starts_with('{'))
+}
+
+/// The rows of `text` whose handler (`ss_imp_` function, the third field) is not defined in `sources`, as `<dll>!<API>: <function>`.
+fn undefined_handlers(text: &str, sources: &str) -> Vec<String> {
+    seed_rows(text)
+        .iter()
+        .map(|row| match row.as_slice() {
+            [dll, api, func] => {
+                assert!(func.starts_with("ss_imp_"), "{dll}!{api}: {func}");
+                (*dll, *api, *func)
+            }
+            _ => panic!("a seed row is not `<dll> <API> <function>`: {row:?}"),
+        })
+        .filter(|(_, _, func)| !defines_handler(sources, func))
+        .map(|(dll, api, func)| format!("{dll}!{api}: {func}"))
+        .collect()
+}
+
+/// Issue #2892: each row of the HeartCore section of ship6-imports.txt (from its header up to the next `# Issue #` header) names a function that is
+/// defined in one of the files below, and each ordinal row names the Wine export of its number (the fixture of its DLL: ws2_32, oleaut32 or shell32,
+/// tests/fixtures/wine-*-ordinals.txt).
 #[test]
 fn heartcore_rows_name_defined_walls_and_wine_ordinals() {
     let seed = include_str!("../../../harness/seeds/ship6-imports.txt");
-    let start = seed
-        .find("# Issue #2892")
-        .expect("ship6-imports.txt: the Issue #2892 rows");
-    let rows: Vec<Vec<&str>> = seed[start..]
-        .lines()
-        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
-        .map(|line| line.split_whitespace().collect())
-        .collect();
+    let (section, _) = split_seed_section(seed, "# Issue #2892 ").expect("ship6-imports.txt: the Issue #2892 rows");
+    let rows = seed_rows(section);
     assert!(!rows.is_empty(), "the Issue #2892 rows");
 
     let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
@@ -20953,6 +21015,77 @@ fn heartcore_rows_name_defined_walls_and_wine_ordinals() {
             assert_eq!(func, format!("ss_imp_{wine}"), "{dll}!{api} names the Wine export");
         }
     }
+}
+
+/// Issue #2892: every row after the HeartCore section (the sections appended later, decision 0015) names a handler that runtime/*.c or
+/// harness/two/*.c defines. The HeartCore rows are checked by the test above; this one covers the rows that come after them.
+#[test]
+fn seed_rows_after_the_heartcore_section_name_defined_handlers() {
+    let seed = include_str!("../../../harness/seeds/ship6-imports.txt");
+    let (_, after) = split_seed_section(seed, "# Issue #2892 ").expect("ship6-imports.txt: the Issue #2892 rows");
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sources = c_sources(&[base.join("runtime"), base.join("harness/two")]);
+    let undefined = undefined_handlers(after, &sources);
+    assert!(
+        undefined.is_empty(),
+        "the rows after the Issue #2892 section name handlers that no C source defines: {undefined:?}"
+    );
+}
+
+#[test]
+fn seed_section_ends_before_the_next_issue_header() {
+    let seed = "\
+row.dll EarlierApi ss_imp_EarlierApi
+# Issue #1 (first)
+a.dll ApiA ss_imp_ApiA
+# a comment
+b.dll ApiB ss_imp_ApiB
+# Issue #2 (next)
+c.dll ApiC ss_imp_ApiC
+";
+    let (section, after) = split_seed_section(seed, "# Issue #1 ").unwrap();
+    assert_eq!(
+        seed_rows(section),
+        vec![
+            vec!["a.dll", "ApiA", "ss_imp_ApiA"],
+            vec!["b.dll", "ApiB", "ss_imp_ApiB"]
+        ]
+    );
+    assert!(after.starts_with("# Issue #2 (next)\n"));
+    assert_eq!(seed_rows(after), vec![vec!["c.dll", "ApiC", "ss_imp_ApiC"]]);
+}
+
+#[test]
+fn seed_section_without_a_later_header_runs_to_the_end() {
+    let seed = "# Issue #1 (last)\na.dll ApiA ss_imp_ApiA\n";
+    let (section, after) = split_seed_section(seed, "# Issue #1 ").unwrap();
+    assert_eq!(seed_rows(section), vec![vec!["a.dll", "ApiA", "ss_imp_ApiA"]]);
+    assert_eq!(after, "");
+    assert!(split_seed_section(seed, "# Issue #9 ").is_none());
+}
+
+#[test]
+fn undefined_handlers_reports_only_the_rows_without_a_definition() {
+    let rows = "\
+a.dll ApiA ss_imp_ApiA
+a.dll ApiSleep ss_imp_Sleep
+a.dll ApiDecl ss_imp_ApiDecl
+a.dll ApiB ss_imp_ApiB
+";
+    let sources = "\
+void ss_imp_ApiA(void)
+{
+}
+void ss_imp_SleepEx(void)
+{
+}
+void ss_imp_ApiDecl(void);
+void ss_imp_ApiB(void) { }
+";
+    assert_eq!(
+        undefined_handlers(rows, sources),
+        vec!["a.dll!ApiSleep: ss_imp_Sleep", "a.dll!ApiDecl: ss_imp_ApiDecl"]
+    );
 }
 
 /// Issue #2892: `audit-imports` counts a row with a handler as resolved, and a named stop is a handler. So the named stops of the HeartCore walls are
