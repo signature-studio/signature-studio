@@ -530,6 +530,7 @@ struct ss_plugin_guard {
     uint8_t mmx_active;
     uint64_t va, arg[4];   /* the call: the entry and rcx, rdx, r8, r9 */
     int *faulted;
+    uint64_t vcalls0;      /* Issue #3176: vc_calls when the call started: a Vital.vst3 call counted after it is one of this call */
     jmp_buf jb;
 };
 
@@ -563,6 +564,113 @@ static void plugin_guard_restore_state(const struct ss_plugin_guard *g)
     ss_x87_mmx_active = g->mmx_active;
 }
 
+/* Issue #3176: the counts of the real module of Vital.vst3, for the diagnosis of its silent output (Issue #3144). They are count-only: no call takes another path.
+ * A call into its image is counted once, by what: at the entry of a guard (ss_plugin_call, plugin_guard_enter) or at an indirect call under a guard that is not the
+ * entry of that guard (ss_plugin_boundary). The guard faults are counted for the guards whose call entered Vital.vst3 (g->vcalls0 differs from vc_calls). The return of
+ * an indirect call is not seen, so such a fault may come after the Vital.vst3 call returned: the count is "a fault in a call that entered Vital.vst3". The names that
+ * GetProcAddress resolves on it are counted in ss_realmod_getproc. The event lines "fle: warn: vital.vst3 ..." print for the first VC_PRINT_FIRST events and then at each
+ * power of two, so a loop cannot flood the log. The totals line "fle: warn: vital.vst3 totals: ..." (ss_realmod_vital_totals) prints the running counts with the idle
+ * report and before each stop line (ss_env.c), so it shows the counts up to that stop.
+ * The prefix is the one of ss_warn that harness/wasm/trace_sigengine.c does not take as fatal; it is not the "fle-warns:" beacon line (app/src/perf/warns.ts). */
+#define VC_WHAT_MAX 8u
+#define VC_NAME_MAX 64u
+#define VC_PRINT_FIRST 32u
+
+typedef struct {
+    char what[VC_NAME_MAX];
+    uint64_t calls;
+} vc_what_t;
+
+static vc_what_t vc_what[VC_WHAT_MAX];
+static unsigned vc_nwhat;
+static uint64_t vc_calls, vc_faults, vc_procs, vc_other;   /* vc_other: the calls whose what had no slot in vc_what */
+static uint64_t vc_reported_calls, vc_reported_faults, vc_reported_procs;
+static char vc_last_fault[VC_NAME_MAX];
+static const char *vc_last_what = "-";   /* the what of the last counted call: the strings are the names of the table or literals, so the pointer stays valid */
+static int vc_idx = -2;   /* the real module of Vital.vst3: -2 until looked up, -1 when the table has none */
+
+/* The real module whose path row is the guest path VST3\Vital.vst3 (the Vital row of lift/plugins/vital/plugin.tsv, Issue #3123), or -1. */
+static int vital_idx(void)
+{
+    uint64_t i;
+
+    if (vc_idx != -2) return vc_idx;
+    vc_idx = -1;
+    for (i = 0; i < ss_realmod_path_count; i++) {
+        if (strcmp(ss_realmod_path_table[i].suffix, "vst3\\vital.vst3") == 0) {
+            vc_idx = ss_realmod_find(ss_realmod_path_table[i].name);
+            break;
+        }
+    }
+    return vc_idx;
+}
+
+/* 1 when va is in the image of the real module of Vital.vst3 and its headers are read. */
+static int vital_contains(uint64_t va)
+{
+    int i = vital_idx();
+    uint64_t base;
+
+    if (i < 0 || !mods[i].headers) return 0;
+    base = ss_realmod_table[i].base;
+    return va >= base && va - base < mods[i].size;
+}
+
+static int vc_print_due(uint64_t n)
+{
+    return n <= VC_PRINT_FIRST || (n & (n - 1)) == 0;
+}
+
+static void vc_count_call(const char *what, uint64_t va)
+{
+    unsigned k, slot = VC_WHAT_MAX;
+
+    vc_calls++;
+    vc_last_what = what;
+    for (k = 0; k < vc_nwhat; k++)
+        if (strcmp(vc_what[k].what, what) == 0) slot = k;
+    if (slot == VC_WHAT_MAX && vc_nwhat < VC_WHAT_MAX) {
+        slot = vc_nwhat++;
+        snprintf(vc_what[slot].what, sizeof vc_what[slot].what, "%s", what);
+    }
+    if (slot < VC_WHAT_MAX) vc_what[slot].calls++;
+    else vc_other++;
+    if (!vc_print_due(vc_calls)) return;
+    fprintf(stderr, "fle: warn: vital.vst3 call %llu \"%s\" at %#llx\n", (unsigned long long)vc_calls, what, (unsigned long long)va);
+}
+
+static void vc_count_fault(const struct ss_plugin_guard *g, const char *api)
+{
+    vc_faults++;
+    snprintf(vc_last_fault, sizeof vc_last_fault, "%s", g->what ? g->what : "?");
+    if (!vc_print_due(vc_faults)) return;
+    fprintf(stderr, "fle: warn: vital.vst3 guard fault %llu in the call \"%s\" (stop from %s; last vital.vst3 call \"%s\")\n", (unsigned long long)vc_faults,
+            vc_last_fault, api, vc_last_what);
+}
+
+static void vc_count_proc(const char *name, uint64_t va)
+{
+    vc_procs++;
+    if (!vc_print_due(vc_procs)) return;
+    fprintf(stderr, "fle: warn: vital.vst3 GetProcAddress %llu \"%s\" -> %#llx\n", (unsigned long long)vc_procs, name, (unsigned long long)va);
+}
+
+void ss_realmod_vital_totals(void)
+{
+    unsigned k;
+
+    if (vc_calls == vc_reported_calls && vc_faults == vc_reported_faults && vc_procs == vc_reported_procs) return;
+    vc_reported_calls = vc_calls;
+    vc_reported_faults = vc_faults;
+    vc_reported_procs = vc_procs;
+    fprintf(stderr, "fle: warn: vital.vst3 totals: calls %llu (by what:", (unsigned long long)vc_calls);
+    for (k = 0; k < vc_nwhat; k++)
+        fprintf(stderr, "%s \"%s\" %llu", k ? "," : "", vc_what[k].what, (unsigned long long)vc_what[k].calls);
+    if (vc_other) fprintf(stderr, ", other %llu", (unsigned long long)vc_other);
+    fprintf(stderr, "), guard faults %llu (last what \"%s\"), GetProcAddress %llu\n", (unsigned long long)vc_faults, vc_faults ? vc_last_fault : "-",
+            (unsigned long long)vc_procs);
+}
+
 void ss_plugin_guard_fault(const char *api)
 {
     struct ss_plugin_guard *g = ss_plugin_top;
@@ -572,6 +680,7 @@ void ss_plugin_guard_fault(const char *api)
     if (g == NULL) return;
     fprintf(stderr, "fle: plugin fault isolated (%s): the stop above, from %s, ends the call of the plugin only; the call returns 0 and the run goes on\n",
             g->what ? g->what : "?", api ? api : "?");
+    if (g->vcalls0 != vc_calls) vc_count_fault(g, api ? api : "?");
     ss_plugin_top = g->prev;
     for (l = ss_landing_top; l && l != g->landing; l = l->prev) dropped++;
     if (dropped) __atomic_fetch_sub(&ss_landing_active, dropped, __ATOMIC_RELEASE);
@@ -590,6 +699,8 @@ uint64_t ss_plugin_call(const char *what, uint64_t va, uint64_t rcx, uint64_t rd
     struct ss_plugin_guard g;
     uint64_t r;
 
+    g.vcalls0 = vc_calls;
+    if (vital_contains(va)) vc_count_call(what, va);
     /* after _setjmp the arguments are read from g only (a local that changes between setjmp and longjmp is not reliable, -Wclobbered) */
     g.prev = ss_plugin_top;
     g.what = what;
@@ -633,6 +744,8 @@ static void plugin_guard_enter(struct ss_plugin_guard *g, const char *what, uint
     g->what = what;
     g->va = va;
     g->faulted = NULL;
+    g->vcalls0 = vc_calls;
+    if (vital_contains(va)) vc_count_call(what, va);
     g->landing = ss_landing_top;
     g->seh = ss_seh_top;
     g->sehd = ss_seh_cur;
@@ -658,8 +771,9 @@ static void plugin_dispatch_guarded(uint64_t va, int count_progress)
 /* Issue #2515 (PIN-04): the dispatch boundary, the one test of every indirect call that ss_dispatch_core makes in the span or under a guard (ss_dispatch.h). With no
  * guard running, a call into the code of a real module runs under a guard (plugin_dispatch_guarded): a stop inside it ends that call only, R[0] is 0, and the guest sees
  * a call that returned. With a guard running, a call into host code (ss_plugin_host_code) suspends the guard for the call, as ss_call_guest does for a host callback:
- * a stop in the host's code is the host's and aborts the run, and the guard is taken back when the call returns. A call into plugin code under a guard goes on
- * under that guard (0 returned: the normal lookup of ss_dispatch_core). Returns 1 when the call was made here. */
+ * a stop in the host's code is the host's and aborts the run, and the guard is taken back when the call returns. A call into plugin code under a guard goes on under that
+ * guard (0 returned: the normal lookup of ss_dispatch_core); a call into Vital.vst3 under a guard is counted here first (Issue #3176), unless it is the entry of that guard,
+ * which the entry has counted. Returns 1 when the call was made here. */
 int ss_plugin_boundary(uint64_t va, int count_progress)
 {
     struct ss_plugin_guard *outer = ss_plugin_top;
@@ -669,7 +783,10 @@ int ss_plugin_boundary(uint64_t va, int count_progress)
         plugin_dispatch_guarded(va, count_progress);
         return 1;
     }
-    if (!ss_plugin_host_code(va)) return 0;
+    if (!ss_plugin_host_code(va)) {
+        if (outer->va != va && vital_contains(va)) vc_count_call("an indirect call into a plugin", va);
+        return 0;
+    }
     ss_plugin_top = NULL;
     ss_dispatch_core(va, 0, count_progress);
     ss_plugin_top = outer;
@@ -876,6 +993,7 @@ uint64_t ss_realmod_getproc(const char *api, int idx, const char *name)
                 frva = ss_ld(afunc + 4 * ord, 4);
                 if (frva == 0) ss_stop(api, "an export of a real module has a zero RVA");
                 if (frva >= m->exp_rva && frva < m->exp_rva + m->exp_size) ss_stop(api, "an export forwarder of a real module is not modelled");
+                if (idx == vital_idx()) vc_count_proc(name, base + frva);
                 return base + frva;
             }
         }

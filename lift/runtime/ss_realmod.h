@@ -90,6 +90,9 @@ int ss_realmod_code_contains(uint64_t va) SS_REALMOD_REF;
 /* Issue #2515 (PIN-04): 1 when va is a known function entry of the host as a call under a plugin guard sees it (not a real module's code, not a separate plugin module), else 0. */
 int ss_plugin_host_code(uint64_t va) SS_REALMOD_REF;
 
+/* Issue #3176: prints the running counts of the real module of Vital.vst3 as one line "fle: warn: vital.vst3 totals: ..." when they changed since the last print (count-only). */
+void ss_realmod_vital_totals(void) SS_REALMOD_REF;
+
 /* Base of the real module with index idx (0-based, in table order), or 0 when idx is not below the number of real modules. */
 uint64_t ss_realmod_base_of(int idx) SS_REALMOD_REF;
 
