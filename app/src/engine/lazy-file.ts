@@ -55,7 +55,7 @@ export interface LazyFileMeta {
   slot: number;
 }
 
-/** the memory the page and every engine thread share: one state word per lazy file (`states`), and the control block and scratch buffer of the byte server (`ctl`, `scratch`) */
+/** the memory the page and every engine thread share: one state word per lazy file (`states`), and the control block of the byte server, which also holds the last read of any thread (`ctl`), and its scratch buffer (`scratch`) */
 export interface LazyShared {
   states: SharedArrayBuffer;
   ctl: SharedArrayBuffer;
@@ -70,6 +70,9 @@ const CTL_LOCK = 0,
   CTL_LEN = 5,
   CTL_RESULT = 6,
   CTL_WORDS = 8;
+// the last read of a lazy file on any thread (LazyByteClient.noteRead): one 64-bit word after the control words, so the slot and the wait are always written and read together
+const CTL_LAST = CTL_WORDS * 4,
+  CTL_BYTES = CTL_LAST + 8;
 const REQ_IDLE = 0,
   REQ_ASKED = 1,
   REQ_DONE = 2,
@@ -90,7 +93,7 @@ export function rearmLazySlot(states: Int32Array, slot: number): void {
 export function makeLazyShared(count: number): LazyShared {
   return {
     states: new SharedArrayBuffer(Math.max(1, count) * 4),
-    ctl: new SharedArrayBuffer(CTL_WORDS * 4),
+    ctl: new SharedArrayBuffer(CTL_BYTES),
     scratch: new SharedArrayBuffer(LAZY_SCRATCH_BYTES),
   };
 }
@@ -200,12 +203,25 @@ export class LazyByteClient {
   readonly shared: LazyShared;
   private readonly states: Int32Array;
   private readonly ctl: Int32Array;
+  private readonly last: BigUint64Array;
   private readonly scratch: Uint8Array;
   constructor(shared: LazyShared) {
     this.shared = shared;
     this.states = new Int32Array(shared.states);
     this.ctl = new Int32Array(shared.ctl);
+    this.last = new BigUint64Array(shared.ctl, CTL_LAST, 1);
     this.scratch = new Uint8Array(shared.scratch);
+  }
+  /** notes the read of `slot` that has waited `waitMs` for its bytes as the last read of any thread that shares the block (the stop note reads it, lastRead); the wait is in whole ms */
+  noteRead(slot: number, waitMs: number): void {
+    const ms = BigInt(Math.min(0xffffffff, Math.max(0, Math.round(waitMs))));
+    Atomics.store(this.last, 0, (ms << 32n) | BigInt(slot + 1));
+  }
+  /** the last read of a lazy file by any thread that shares the block: its slot and how long it waited (ms), or null when there was none */
+  lastRead(): LazyLastRead | null {
+    const v = Atomics.load(this.last, 0);
+    const slot1 = Number(v & 0xffffffffn);
+    return slot1 === 0 ? null : { slot: slot1 - 1, waitMs: Number(v >> 32n) };
   }
   state(slot: number): number {
     return lazyStateOf(Atomics.load(this.states, slot));
@@ -270,6 +286,12 @@ export interface LazyFileSourceOptions {
   onWait?: (path: string, ms: number) => void;
 }
 
+/** the last read of a lazy file (LazyByteClient.lastRead, the stop note reads it: stop-note.ts): its slot, and how long it waited for its bytes (ms) */
+export interface LazyLastRead {
+  slot: number;
+  waitMs: number;
+}
+
 /** the engine's end: a file whose size is known and whose bytes may arrive later (hostfiles.ts addPersistent keeps it open for the whole run) */
 export class LazyFileSource implements ByteSource {
   readonly name: string;
@@ -306,6 +328,13 @@ export class LazyFileSource implements ByteSource {
   readInto(dst: Uint8Array, at: number): number {
     const t0 = performance.now();
     const slot = this.meta.slot;
+    // the read is the last one of every thread that shares the block (noteRead), from its start, and its wait is kept as it grows, also when the read fails
+    const noteWait = (): number => {
+      const ms = performance.now() - t0;
+      this.client.noteRead(slot, ms);
+      return ms;
+    };
+    noteWait();
     let waited = false;
     // a download that failed (in the background, or on demand) is asked for again, while the page can be asked and the asks are not used up (Issue #2160)
     if (this.client.state(slot) === LAZY_FAILED && this.onNeed && this.asks < LAZY_ASKS) {
@@ -319,15 +348,21 @@ export class LazyFileSource implements ByteSource {
     }
     while (this.client.state(slot) === LAZY_WAITING) {
       waited = true;
-      const left = this.timeoutMs - (performance.now() - t0);
+      const elapsed = noteWait();
+      const left = this.timeoutMs - elapsed;
       if (left <= 0) throw new LazyFileError(`${this.path}: its bytes did not arrive within ${this.timeoutMs} ms`);
       try {
         this.client.waitState(slot, Math.min(left, 1000));
       } catch (e) {
+        noteWait();
         throw new LazyFileError(`${this.path}: wait failed (${String((e as Error)?.message ?? e)})`);
       }
     }
-    if (waited) this.onWait?.(this.path, performance.now() - t0);
+    if (waited) {
+      // noted whether or not there is an onWait: the arguments of an optional call are not evaluated without one
+      const elapsed = noteWait();
+      this.onWait?.(this.path, elapsed);
+    }
     if (this.client.state(slot) !== LAZY_READY)
       throw new LazyDownloadError(`${this.path}: the download failed (${lazyFailText(this.client.failure(slot))})`);
     if (at < 0 || at >= this.length || dst.length === 0) return 0;
@@ -335,7 +370,14 @@ export class LazyFileSource implements ByteSource {
     let done = 0;
     while (done < total) {
       const piece = dst.subarray(done, done + Math.min(total - done, LAZY_SCRATCH_BYTES));
-      const n = this.client.copy(slot, at + done, piece, this.timeoutMs);
+      let n: number;
+      try {
+        n = this.client.copy(slot, at + done, piece, this.timeoutMs);
+      } catch (e) {
+        // a byte channel that does not answer is a wait too: the stop note must not say 0 ms for it
+        noteWait();
+        throw e;
+      }
       // the size was checked when the copy was stored, so a short answer is an I/O error (hostfiles answers it with EIO), not the end of the file
       if (n <= 0) throw new LazyFileError(`${this.path}: the stored copy gave no bytes at ${at + done}`);
       done += n;
