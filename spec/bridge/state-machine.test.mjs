@@ -949,6 +949,158 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       true,
     );
 
+    // Stale >180m lease expiry resets consecutive infra failure streak:
+    // 7x identical infra -> attempt 8 stale >180m (lease expiry) -> attempt 9 infra x1 (same sig) MUST NOT halt!
+    const infra7PlusStale = [];
+    for (let i = 1; i <= 7; i++) {
+      infra7PlusStale.push(
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: i,
+            model_tier: 'primary',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (300 - i * 5) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: i,
+            stage: 'infra',
+            signature: '9999888877776666',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (300 - i * 5) * 60_000 + 5_000,
+        ),
+      );
+    }
+    infra7PlusStale.push(
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 8,
+          model_tier: 'primary',
+          idempotency_key: 'worker:101:8',
+        },
+        T0 - FSM_THRESHOLDS.staleRecoveryMs - 1_000,
+      ),
+    );
+    const tlAtStale = parseIssueTimeline(infra7PlusStale, [], T0);
+    assert.equal(tlAtStale.staleWorkerDispatch, true);
+    assert.equal(tlAtStale.consecutiveInfraFailures, 0, 'lease expiry must reset consecutiveInfraFailures to 0');
+    assert.equal(tlAtStale.lastInfraSignature, null, 'lease expiry must reset lastInfraSignature to null');
+    const staleLaunchRes = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: infra7PlusStale }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(staleLaunchRes.haltedReason, undefined);
+    assert.equal(
+      staleLaunchRes.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.attempt === 9 && e.reason === 'stale-recovery',
+      ),
+      true,
+    );
+    const afterStaleInfra1 = [
+      ...infra7PlusStale,
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 9,
+          model_tier: 'primary',
+          reason: 'stale-recovery',
+          idempotency_key: 'worker:101:9',
+        },
+        T0,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 9,
+          stage: 'infra',
+          signature: '9999888877776666',
+          idempotency_key: 'worker:101:9',
+        },
+        T0 + 10_000,
+      ),
+    ];
+    const tlAfterStaleInfra1 = parseIssueTimeline(afterStaleInfra1, [], T0 + 30_000);
+    assert.equal(
+      tlAfterStaleInfra1.consecutiveInfraFailures,
+      1,
+      '7x infra + lease expiry + 1x infra must count as streak 1 (not 8)',
+    );
+    assert.equal(tlAfterStaleInfra1.lastInfraSignature, '9999888877776666');
+    const afterStaleRes = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: afterStaleInfra1 }), {
+      trigger: 'worker.failed',
+      killSwitch: false,
+      nowMs: T0 + 30_000,
+    });
+    assert.equal(afterStaleRes.haltedReason, undefined, '7x infra + lease expiry + 1x infra MUST NOT halt infra_loop');
+    assert.equal(afterStaleRes.desiredStatus, 'Ready');
+    assert.equal(afterStaleRes.reason, 'infra-backoff');
+
+    // Matching-attempt stage=infra failure while PR is already In review moves to Ready with infra-backoff
+    // (<60s -> Ready + 0 dispatches; >=60s -> cron retries cleanly).
+    const inReviewInfraComments = [
+      dispatchComment(
+        { target: 'worker', issue: 101, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:101:1' },
+        T0 - 600_000,
+      ),
+      reportComment(
+        { event: 'worker.pr_opened', issue: 101, attempt: 1, pr: 501, idempotency_key: 'worker:101:1' },
+        T0 - 540_000,
+      ),
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 2,
+          model_tier: 'primary',
+          reason: 'retry',
+          idempotency_key: 'worker:101:2',
+        },
+        T0 - 40_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 2,
+          stage: 'infra',
+          signature: '7777666655554444',
+          idempotency_key: 'worker:101:2',
+        },
+        T0 - 20_000,
+      ),
+    ];
+    const inReviewInfraWait = reconcileIssue(
+      makeSnap({ projectStatus: 'In review', openPr: makePr(), comments: inReviewInfraComments }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(inReviewInfraWait.desiredStatus, 'Ready');
+    assert.equal(inReviewInfraWait.reason, 'infra-backoff');
+    assert.deepEqual(
+      inReviewInfraWait.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
+      ['set-project-status:Ready'],
+      'matching-attempt stage=infra on an open PR in In review must move to Ready with 0 worker dispatches during backoff',
+    );
+    const inReviewInfraResume = reconcileIssue(
+      makeSnap({ projectStatus: 'Ready', openPr: makePr(), comments: inReviewInfraComments }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 - 20_000 + FSM_THRESHOLDS.infraRetryBackoffMs },
+    );
+    assert.equal(
+      inReviewInfraResume.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 3),
+      true,
+      'once infra backoff elapses on open PR, next reconcile dispatches retry worker',
+    );
+
     const infraLoopComments = [];
     for (let i = 1; i <= FSM_THRESHOLDS.maxIdenticalInfraFailures; i++) {
       infraLoopComments.push(
@@ -1456,6 +1608,97 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     assert.equal(
       mqRes.effects.some((e) => e.kind === 'dispatch-worker'),
       false,
+    );
+
+    // ADR-006: pr.dequeued with dirty=true (mergeable='CONFLICTING') MUST relaunch a merge-conflict worker
+    // immediately (even when oc-pm APPROVED + checks green + 0 prior dequeued rechecks!).
+    const dirtyDeqPr = makePr({
+      headSha: SHA(11),
+      mergeable: 'CONFLICTING',
+      reviews: [{ authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA(11), submittedAtMs: T0 - 120_000 }],
+      checkRuns: [{ id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' }],
+    });
+    const dirtyDeqRes = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: dirtyDeqPr }), {
+      trigger: 'pr.dequeued',
+      dequeueReason: 'MERGE_CONFLICT',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(dirtyDeqRes.desiredStatus, 'In progress');
+    const dirtyDeqWorker = dirtyDeqRes.effects.find((e) => e.kind === 'dispatch-worker');
+    assert.ok(dirtyDeqWorker, 'pr.dequeued with CONFLICTING PR must dispatch merge-conflict worker');
+    assert.equal(dirtyDeqWorker.reason, 'merge-conflict');
+    assert.equal(
+      dirtyDeqRes.effects.some((e) => e.kind === 'dispatch-review'),
+      false,
+      'CONFLICTING pr.dequeued must not emit dequeued-recheck review dispatch',
+    );
+
+    // pr.enqueued guard set: In progress -> In review, idempotent in In review, Done/Halted/no-PR/untrusted/non-Task no-ops,
+    // plus issue.typed on a non-Task active issue MUST NOT downgrade In progress!
+    const enqFromRunning = reconcileIssue(
+      makeSnap({ projectStatus: 'In progress', openPr: makePr({ inMergeQueue: true }) }),
+      { trigger: 'pr.enqueued', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(enqFromRunning.desiredStatus, 'In review');
+    assert.deepEqual(
+      enqFromRunning.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
+      ['set-project-status:In review'],
+    );
+    const enqIdempotent = reconcileIssue(
+      makeSnap({ projectStatus: 'In review', openPr: makePr({ inMergeQueue: true }) }),
+      { trigger: 'pr.enqueued', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(enqIdempotent.desiredStatus, 'In review');
+    assert.deepEqual(enqIdempotent.effects, [], 'pr.enqueued when already In review must be idempotent (0 effects)');
+
+    for (const [label, snapOverrides] of [
+      [
+        'Done',
+        {
+          state: 'CLOSED',
+          stateReason: 'completed',
+          projectStatus: 'Done',
+          openPr: null,
+          comments: [
+            dispatchComment(
+              { target: 'pm', issue: 101, mode: 'replenish', idempotency_key: 'pm:replenish:101' },
+              T0 - 60_000,
+            ),
+          ],
+        },
+      ],
+      ['Halted (no PR)', { projectStatus: 'Backlog', hasNeedsOwnerLabel: true, openPr: null }],
+      [
+        'Halted (with queued PR)',
+        { projectStatus: 'Backlog', hasNeedsOwnerLabel: true, openPr: makePr({ inMergeQueue: true }) },
+      ],
+      ['unseeded / no live PR', { projectStatus: 'Ready', openPr: null }],
+      [
+        'untrusted author',
+        { authorTrusted: false, projectStatus: 'In progress', openPr: makePr({ inMergeQueue: true }) },
+      ],
+      ['non-Task issue', { isTask: false, projectStatus: 'In progress', openPr: makePr({ inMergeQueue: true }) }],
+    ]) {
+      const guarded = reconcileIssue(makeSnap(snapOverrides), {
+        trigger: 'pr.enqueued',
+        killSwitch: false,
+        nowMs: T0,
+      });
+      assert.deepEqual(guarded.effects, [], `pr.enqueued on ${label} must be a strict no-op (0 effects)`);
+    }
+
+    const typedNonTaskActive = reconcileIssue(makeSnap({ isTask: false, projectStatus: 'In progress', openPr: null }), {
+      trigger: 'issue.typed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(typedNonTaskActive.desiredStatus, null);
+    assert.equal(typedNonTaskActive.reason, 'not-trusted-task');
+    assert.deepEqual(
+      typedNonTaskActive.effects,
+      [],
+      'issue.typed on a non-Task active issue must never downgrade Project Status',
     );
 
     // 10 distinct CHANGES_REQUESTED SHAs -> slow -> cr_pingpong halt

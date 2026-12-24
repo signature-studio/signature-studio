@@ -351,8 +351,12 @@ export const parseIssueTimeline = (
         if (lastWorkerDispatch && !lastWorkerDispatch.completed) {
           lastWorkerDispatch.completed = true;
           // ADR-002 / L-130: a superseded unmatched worker dispatch (ghost run that timed out
-          // >180m without posting a report before the next attempt launched) counts as 1 substantive failure.
+          // >180m without posting a report before the next attempt launched) counts as 1 substantive
+          // failure and resets any prior consecutive infra failure streak.
           substantiveFailures++;
+          consecutiveInfraFailures = 0;
+          lastInfraSignature = null;
+          lastInfraFailureAt = null;
         }
         lastWorkerDispatch = {
           attempt,
@@ -490,6 +494,11 @@ export const parseIssueTimeline = (
       };
     } else {
       staleWorkerDispatch = true;
+      // Stale (>180m) lease expiry transitions to a substantive timeout failure and resets any
+      // prior consecutive infra failure streak (matching ADR-002 / ADR-006).
+      consecutiveInfraFailures = 0;
+      lastInfraSignature = null;
+      lastInfraFailureAt = null;
     }
   }
 
@@ -859,6 +868,14 @@ export const reconcileIssue = (
     };
   }
   if (pr && !pr.isDraft) {
+    // Halted issues (needs-owner) stay strictly untouched in Backlog even on pr.enqueued.
+    if (snap.hasNeedsOwnerLabel) {
+      return {
+        desiredStatus: "Backlog",
+        effects: statusFxIfNeeded(snap, "Backlog"),
+        reason: "halted-needs-owner",
+      };
+    }
     // Never touch or dispatch worker while PR is inside GitHub Merge Queue.
     if (pr.inMergeQueue) {
       return {
@@ -868,16 +885,9 @@ export const reconcileIssue = (
       };
     }
 
-    // Match base state-machine.ts (activePrNumber !== null -> no-op) & docs/HARNESS_V3.md §2
-    // (`no PR` guard): operator.reset & project.moved_to_ready ALWAYS no-op while an open PR exists.
-    // Use operator.sendback for active open PRs, or close the PR before resetting a halted issue.
-    if (snap.hasNeedsOwnerLabel) {
-      return {
-        desiredStatus: "Backlog",
-        effects: statusFxIfNeeded(snap, "Backlog"),
-        reason: "halted-needs-owner",
-      };
-    }
+    // Match docs/HARNESS_V3.md §2 (`no PR` guard): operator.reset & project.moved_to_ready
+    // ALWAYS no-op while an open PR exists. Use operator.sendback for active open PRs, or close
+    // the PR before resetting a halted issue.
     if (isOperatorReset) {
       return {
         desiredStatus: snap.projectStatus,
@@ -1366,14 +1376,22 @@ export const reconcileIssue = (
     return launchOrReady(snap, timeline, "primary", "operator-sendback", killSwitch, nowMs);
   }
 
-  // Reject/no-op worker.pr_opened and non-stale operator.sendback when no live open agent PR exists
-  // (prevents bogus transitions from Ready/Backlog or double-launch when PR visibility lags report comment).
-  if (trigger === "worker.pr_opened" || trigger === "operator.sendback") {
+  // Reject/no-op worker.pr_opened, pr.enqueued, and non-stale operator.sendback when no live open
+  // agent PR exists (prevents bogus launches from Ready/Backlog when no PR is active).
+  if (
+    trigger === "worker.pr_opened" ||
+    trigger === "operator.sendback" ||
+    trigger === "pr.enqueued"
+  ) {
     return {
       desiredStatus: snap.projectStatus,
       effects: [],
       reason:
-        trigger === "operator.sendback" ? "sendback-without-open-pr" : "pr-opened-without-live-pr",
+        trigger === "operator.sendback"
+          ? "sendback-without-open-pr"
+          : trigger === "pr.enqueued"
+            ? "pr-enqueued-without-live-pr"
+            : "pr-opened-without-live-pr",
     };
   }
 
