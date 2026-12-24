@@ -102,3 +102,5 @@ generators.flex.engine_x64.dll	0x26ec0000	26869760	Plugins\Fruity\Generators\FLE
 generators.flex.enginev2_x64.dll	0x28860000	8323072	Plugins\Fruity\Generators\FLEX\engineV2_x64.dll
 generators.flex.flex_x64.dll	0x29050000	5308416	Plugins\Fruity\Generators\FLEX\FLEX_x64.dll
 effects.ott.ott.dll	0x29560000	3342336	VST3\OTT.vst3
+effects.khs-filter.khs_filter.dll	0x29890000	327680	VST3\kHs Filter.vst3
+effects.khs-filter.heartcore.dll	0x298e0000	103153664	ProgramData\Kilohearts\HeartCore.core_64
