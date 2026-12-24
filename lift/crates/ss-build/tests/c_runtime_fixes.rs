@@ -98,6 +98,7 @@ void ss_stop(const char *api, const char *why)
     fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
     abort();
 }
+void ss_warn_once(const char *api, const char *why) { (void)api; (void)why; }
 
 int ss_vfs_file_info(const char *api, uint64_t h, const uint8_t **data, uint64_t *size,
                      unsigned *can_read, unsigned *can_write)
@@ -1285,6 +1286,7 @@ void ss_stop(const char *api, const char *why)
     abort();
 }
 
+void ss_warn_once(const char *api, const char *why) { (void)api; (void)why; }
 void ss_warn(const char *api, uint64_t value)
 {
     (void)api;
@@ -1896,6 +1898,8 @@ void ss_midi_host_long_send(uint32_t dev)
     long_n = 0;
     long_calls++;
 }
+void ss_warn_once(const char *api, const char *why) { (void)api; (void)why; }
+void ss_w_write(uint64_t dst, const uint16_t *src, size_t units) { memcpy((void *)(uintptr_t)dst, src, units * sizeof *src); }
 void ss_stop(const char *api, const char *why) { fprintf(stderr, "fle: %s: %s\n", api, why); abort(); }
 
 /* The guest callbacks the runtime makes (ss_call_guest_args): what each one was called with, in order. */
@@ -5194,6 +5198,7 @@ void ss_stop(const char *api, const char *why)
     abort();
 }
 
+void ss_warn_once(const char *api, const char *why) { (void)api; (void)why; }
 void ss_warn(const char *api, uint64_t value)
 {
     (void)api;
@@ -6441,58 +6446,59 @@ fn gdi_text_system_font_is_96_dpi_at_every_page_ratio() {
 /// A case that must stop by name: the API the call is, the height and weight of the face, the text, the drawing call's arguments, the API the stop names and the reason.
 type StopCase<'a> = (&'a str, i64, i64, Vec<u16>, Vec<String>, &'a str, &'a str);
 
+/// Issue #3046: the ExtTextOutW options and lpDx, and the DrawTextW flags and '&' that are not modelled are not drawn and are not a stop: the call returns
+/// its failure value and the run goes on. C_GDI_TEXT_HARNESS prints the return value of DrawTextW only (RET), and its ss_warn_once and ss_set_last_error are no-ops.
+#[test]
+fn gdi_text_unmodelled_flags_return_their_failure_value() {
+    let (_cleanup, bin, seed) = compile_and_gdi_text_seed("unmodelled");
+    let ab: Vec<u16> = "AB".encode_utf16().collect();
+    let amp: Vec<u16> = "A&B".encode_utf16().collect();
+    let cases: Vec<(&str, Vec<u16>, Vec<String>)> = vec![
+        (
+            "ExtTextOutW lpDx",
+            ab.clone(),
+            draw_args("etodx", (2, 2), "-", 0, (30, 30), 2, (0, 0xFFFFFF)),
+        ),
+        (
+            "ExtTextOutW options",
+            ab.clone(),
+            draw_args("eto", (2, 2), "0,0,30,30", 0x10, (30, 30), 2, (0, 0xFFFFFF)),
+        ),
+        (
+            "DrawTextW DT_SINGLELINE",
+            ab.clone(),
+            draw_args("dt", (-1, 0), "0,0,30,30", 0x0, (30, 30), 2, (0, 0xFFFFFF)),
+        ),
+        (
+            "DrawTextW format",
+            ab.clone(),
+            draw_args("dt", (-1, 0), "0,0,30,30", 0x20 | 0x400, (30, 30), 2, (0, 0xFFFFFF)),
+        ),
+        (
+            "DrawTextW '&'",
+            amp,
+            draw_args("dt", (-1, 0), "0,0,30,30", 0x20, (30, 30), 2, (0, 0xFFFFFF)),
+        ),
+    ];
+    for (what, text, draw) in cases {
+        let out = run_gdi_draw(&bin, &seed, "Arial", -16, 0, &text, &draw);
+        assert!(!out.contains("STOP "), "{what}: the call stopped:\n{out}");
+        assert!(out.contains("DONE"), "{what}: the call did not finish:\n{out}");
+        if what.starts_with("DrawTextW") {
+            assert!(
+                out.lines().any(|l| l == "RET 0"),
+                "{what}: the failure value is not 0:\n{out}"
+            );
+        }
+    }
+}
+
 #[test]
 fn gdi_text_draw_stops_by_name() {
     let (_cleanup, bin, seed) = compile_and_gdi_text_seed("stops");
     let ab: Vec<u16> = "AB".encode_utf16().collect();
-    let amp: Vec<u16> = "A&B".encode_utf16().collect();
     let cjk: Vec<u16> = "\u{4e00}".encode_utf16().collect();
     let cases: Vec<StopCase> = vec![
-        (
-            "ExtTextOutW",
-            -16,
-            0,
-            ab.clone(),
-            draw_args("etodx", (2, 2), "-", 0, (30, 30), 2, (0, 0xFFFFFF)),
-            "ExtTextOutW",
-            "lpDx",
-        ),
-        (
-            "ExtTextOutW",
-            -16,
-            0,
-            ab.clone(),
-            draw_args("eto", (2, 2), "0,0,30,30", 0x10, (30, 30), 2, (0, 0xFFFFFF)),
-            "ExtTextOutW",
-            "options",
-        ),
-        (
-            "DrawTextW",
-            -16,
-            0,
-            ab.clone(),
-            draw_args("dt", (-1, 0), "0,0,30,30", 0x0, (30, 30), 2, (0, 0xFFFFFF)),
-            "DrawTextW",
-            "DT_SINGLELINE",
-        ),
-        (
-            "DrawTextW",
-            -16,
-            0,
-            ab.clone(),
-            draw_args("dt", (-1, 0), "0,0,30,30", 0x20 | 0x400, (30, 30), 2, (0, 0xFFFFFF)),
-            "DrawTextW",
-            "format",
-        ),
-        (
-            "DrawTextW",
-            -16,
-            0,
-            amp,
-            draw_args("dt", (-1, 0), "0,0,30,30", 0x20, (30, 30), 2, (0, 0xFFFFFF)),
-            "DrawTextW",
-            "'&'",
-        ),
         (
             "TextOutW",
             -16,
@@ -8152,6 +8158,7 @@ void ss_stop(const char *api, const char *why)
     abort();
 }
 
+void ss_warn_once(const char *api, const char *why) { (void)api; (void)why; }
 void ss_warn(const char *api, uint64_t value)
 {
     (void)api;
@@ -11102,6 +11109,7 @@ static jmp_buf g_stop_jmp;
 static char g_stop_why[512];
 static uint64_t g_probe;
 
+void ss_warn_once(const char *api, const char *why) { (void)api; (void)why; }
 void ss_stop(const char *api, const char *why)
 {
     if (g_expect_stop) {
@@ -17319,7 +17327,7 @@ fn flex_non_opengl_imports_answer_their_win32_values() {
 }
 
 /// Issue #2889 (IMP-01): ole32!CoGetClassObject against ole32!CoCreateInstance on the same CLSIDs. The class factory is not modelled, so a CLSID that CoCreateInstance serves (the WIC factory)
-/// or that the virtual registry holds stops by name; a NULL rclsid or ppv stops; any other CLSID is REGDB_E_CLASSNOTREG with *ppv = NULL. ss_ole.c and ss_wic.c are compiled for real.
+/// or that the virtual registry holds stops by name; a NULL rclsid is E_INVALIDARG and a NULL ppv is E_POINTER (Issue #3046: no stop); any other CLSID is REGDB_E_CLASSNOTREG with *ppv = NULL. ss_ole.c and ss_wic.c are compiled for real.
 const C_COGETCLASS_HARNESS: &str = r#"
 #include <setjmp.h>
 #include <stdint.h>
@@ -17342,6 +17350,7 @@ static uint64_t frame[8];
 
 void ss_stop(const char *api, const char *why) { (void)api; (void)why; stops++; longjmp(stop_jmp, 1); }
 void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+void ss_warn_once(const char *api, const char *why) { (void)api; (void)why; }
 void ss_set_last_error(uint32_t code) { (void)code; }
 
 /* the virtual registry: every key is absent, or every key is present (reg_has_key reads the status only) */
@@ -17416,8 +17425,15 @@ int main(void)
     get_class_object_stops((uint64_t)(uintptr_t)other, (uint64_t)(uintptr_t)&out_ptr);
     reg_found = 0;
 
-    get_class_object_stops(0, (uint64_t)(uintptr_t)&out_ptr);
-    get_class_object_stops((uint64_t)(uintptr_t)other, 0);
+    stops = 0;
+    out_ptr = 0x1234;
+    call_with(ss_imp_CoGetClassObject, 0, 1, (uint64_t)(uintptr_t)iunknown, (uint64_t)(uintptr_t)&out_ptr);
+    CHECK(R[0] == 0x80070057u && out_ptr == 0 && stops == 0);
+    out_ptr = 0x1234;
+    call_with(ss_imp_CoCreateInstance, 0, 1, (uint64_t)(uintptr_t)iunknown, (uint64_t)(uintptr_t)&out_ptr);
+    CHECK(R[0] == 0x80070057u && out_ptr == 0 && stops == 0);
+    call_with(ss_imp_CoGetClassObject, (uint64_t)(uintptr_t)other, 1, (uint64_t)(uintptr_t)iunknown, 0);
+    CHECK(R[0] == 0x80004003u && stops == 0);
     printf("ok\n");
     return 0;
 }

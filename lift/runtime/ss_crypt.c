@@ -19,7 +19,15 @@
 #define ERROR_MORE_DATA 234u
 #define NTE_BAD_UID 0x80090001u    /* wincrypt/winerror.h; the pages name the symbols */
 #define NTE_BAD_HASH 0x80090002u
+#define NTE_BAD_KEY 0x80090003u
+#define NTE_BAD_ALGID 0x80090008u
+#define NTE_BAD_FLAGS 0x80090009u
+#define NTE_BAD_TYPE 0x8009000Au
 #define NTE_BAD_HASH_STATE 0x8009000Cu   /* "NTE_BAD_HASH_STATE": data added after the hash value was read */
+#define NTE_NO_MEMORY 0x8009000Eu
+#define NTE_BAD_PROV_TYPE 0x80090014u
+#define NTE_KEYSET_NOT_DEF 0x80090019u
+#define NTE_PROV_DLL_NOT_FOUND 0x8009001Eu
 #define MD5_LEN 16u
 
 /* ---- MD5 (RFC 1321). T[i] = floor(2^32 * abs(sin(i + 1))), the table of section 3.4 ---- */
@@ -97,6 +105,7 @@ static unsigned live_prov, live_hash;
 unsigned ss_crypt_live_providers(void) { return live_prov; }
 unsigned ss_crypt_live_hashes(void) { return live_hash; }
 
+/* a new entry's handle value, or 0 when the handle region is full (the caller fails with NTE_NO_MEMORY; an allocation that fails stops, as out of memory does) */
 static uint64_t new_ent(const char *api, int kind)
 {
     if (ents_n == ents_cap) {
@@ -106,22 +115,22 @@ static uint64_t new_ent(const char *api, int kind)
         ents = n;
         ents_cap = nc;
     }
-    if (ents_n + 2 >= SS_CRYPT_REGION_SIZE / 4u) ss_stop(api, "crypt handle region exhausted");
+    if (ents_n + 2 >= SS_CRYPT_REGION_SIZE / 4u) { ss_warn_once(api, "crypt handle region exhausted: NTE_NO_MEMORY"); return 0; }
     memset(&ents[ents_n], 0, sizeof ents[ents_n]);
     ents[ents_n].kind = kind;
     ents_n++;
     return SS_CRYPT_HANDLE_BASE + 4u * ents_n;
 }
 
-/* the live entry of a kind for a handle value; NULL when the value is 0, destroyed or of another kind (the caller fails); a value in no region of this file stops */
-static cr_ent *get_ent(const char *api, uint64_t h, int kind)
+/* the live entry of a kind for a handle value; NULL when the value is 0, destroyed, of another kind or not issued by this file (the caller fails) */
+static cr_ent *get_ent(uint64_t h, int kind)
 {
     uint64_t off, i;
     if (h == 0) return NULL;
-    if (h <= SS_CRYPT_HANDLE_BASE || h >= SS_CRYPT_HANDLE_BASE + SS_CRYPT_REGION_SIZE || ((h - SS_CRYPT_HANDLE_BASE) % 4u)) ss_stop(api, "handle was not issued by this runtime's CryptoAPI");
+    if (h <= SS_CRYPT_HANDLE_BASE || h >= SS_CRYPT_HANDLE_BASE + SS_CRYPT_REGION_SIZE || ((h - SS_CRYPT_HANDLE_BASE) % 4u)) return NULL;
     off = h - SS_CRYPT_HANDLE_BASE;
     i = off / 4u - 1u;
-    if (i >= ents_n) ss_stop(api, "handle was not issued by this runtime's CryptoAPI");
+    if (i >= ents_n) return NULL;
     return ents[i].kind == kind ? &ents[i] : NULL;
 }
 
@@ -130,18 +139,22 @@ static void fail(uint32_t code) { ss_set_last_error(code); R[0] = 0; }
 
 /* advapi32!CryptAcquireContextA(HCRYPTPROV *phProv rcx, LPCSTR szContainer rdx, LPCSTR szProvider r8, DWORD dwProvType r9d, DWORD dwFlags [rsp+0x28]): BOOL.
  * Learn: with CRYPT_VERIFYCONTEXT "the application has no access to persisted private keys" and szContainer "must be NULL"; PROV_RSA_FULL (1) is the default provider type, PROV_RSA_AES (24) the AES provider; a NULL szProvider
- * means the default provider of the type. Implemented: NULL container, NULL provider name, those two types, flags exactly CRYPT_VERIFYCONTEXT (0xF0000000). Everything else stops by name (S-wrp1-crypt-scope). */
+ * means the default provider of the type. Implemented: NULL container, NULL provider name, those two types, flags exactly CRYPT_VERIFYCONTEXT (0xF0000000).
+ * Everything else is a failure (Issue #3046): phProv NULL is ERROR_INVALID_PARAMETER; a named container (no persisted container exists) NTE_KEYSET_NOT_DEF;
+ * a named provider (no provider DLL exists) NTE_PROV_DLL_NOT_FOUND; another type NTE_BAD_PROV_TYPE; other flags NTE_BAD_FLAGS. */
 void ss_imp_CryptAcquireContextA(void)
 {
     static const char api[] = "CryptAcquireContextA";
-    uint64_t pp = R[1];
+    uint64_t pp = R[1], h;
     uint32_t type = (uint32_t)R[9], flags = (uint32_t)ss_arg(5);
-    if (pp == 0) ss_stop(api, "phProv is NULL");
-    if (R[2] != 0) ss_stop(api, "szContainer is not NULL (named key containers are not modelled)");
-    if (R[8] != 0) ss_stop(api, "szProvider is not NULL (named providers are not modelled)");
-    if (type != PROV_RSA_FULL && type != PROV_RSA_AES) ss_stop(api, "dwProvType is not PROV_RSA_FULL / PROV_RSA_AES");
-    if (flags != CRYPT_VERIFYCONTEXT) ss_stop(api, "dwFlags is not exactly CRYPT_VERIFYCONTEXT (persisted containers are not modelled)");
-    ss_st(pp, 8, new_ent(api, 1));
+    if (pp == 0) { ss_warn_once(api, "phProv is NULL: ERROR_INVALID_PARAMETER"); fail(SS_W32_ERR_INVALID_PARAMETER); return; }
+    if (R[2] != 0) { ss_warn_once(api, "szContainer is not NULL (named key containers are not modelled): NTE_KEYSET_NOT_DEF"); fail(NTE_KEYSET_NOT_DEF); return; }
+    if (R[8] != 0) { ss_warn_once(api, "szProvider is not NULL (named providers are not modelled): NTE_PROV_DLL_NOT_FOUND"); fail(NTE_PROV_DLL_NOT_FOUND); return; }
+    if (type != PROV_RSA_FULL && type != PROV_RSA_AES) { ss_warn_once(api, "dwProvType is not PROV_RSA_FULL / PROV_RSA_AES: NTE_BAD_PROV_TYPE"); fail(NTE_BAD_PROV_TYPE); return; }
+    if (flags != CRYPT_VERIFYCONTEXT) { ss_warn_once(api, "dwFlags is not exactly CRYPT_VERIFYCONTEXT (persisted containers are not modelled): NTE_BAD_FLAGS"); fail(NTE_BAD_FLAGS); return; }
+    h = new_ent(api, 1);
+    if (!h) { fail(NTE_NO_MEMORY); return; }
+    ss_st(pp, 8, h);
     live_prov++;
     R[0] = 1;
 }
@@ -151,8 +164,8 @@ void ss_imp_CryptReleaseContext(void)
 {
     static const char api[] = "CryptReleaseContext";
     cr_ent *e;
-    if ((uint32_t)R[2] != 0) ss_stop(api, "dwFlags is not 0");
-    e = get_ent(api, R[1], 1);
+    if ((uint32_t)R[2] != 0) { ss_warn_once(api, "dwFlags is not 0 (reserved): NTE_BAD_FLAGS"); fail(NTE_BAD_FLAGS); return; }
+    e = get_ent(R[1], 1);
     if (!e) { fail(NTE_BAD_UID); return; }
     e->kind = 0;
     live_prov--;
@@ -160,20 +173,21 @@ void ss_imp_CryptReleaseContext(void)
 }
 
 /* advapi32!CryptCreateHash(HCRYPTPROV hProv rcx, ALG_ID Algid edx, HCRYPTKEY hKey r8, DWORD dwFlags r9d, HCRYPTHASH *phHash [rsp+0x28]): BOOL. Learn: hKey "must be zero" for a nonkeyed algorithm such as MD5, dwFlags "is reserved ... must be zero".
- * Only CALG_MD5 (0x8003) is implemented; another ALG_ID stops by name (S-wrp1-crypt-scope). A bad provider handle: FALSE + NTE_BAD_UID. */
+ * Only CALG_MD5 (0x8003) is implemented; another ALG_ID is NTE_BAD_ALGID (Issue #3046), a hKey other than 0 NTE_BAD_KEY (no keyed hash), dwFlags other than 0 NTE_BAD_FLAGS,
+ * phHash NULL ERROR_INVALID_PARAMETER. A bad provider handle: FALSE + NTE_BAD_UID. */
 void ss_imp_CryptCreateHash(void)
 {
     static const char api[] = "CryptCreateHash";
-    uint64_t pph = ss_arg(5);
+    uint64_t pph = ss_arg(5), h;
     cr_ent *e;
-    uint64_t h;
-    if (pph == 0) ss_stop(api, "phHash is NULL");
-    if ((uint32_t)R[2] != CALG_MD5) ss_stop(api, "Algid is not CALG_MD5 (only MD5 is implemented)");
-    if (R[8] != 0) ss_stop(api, "hKey is not 0 (keyed hashes are not implemented)");
-    if ((uint32_t)R[9] != 0) ss_stop(api, "dwFlags is not 0");
-    e = get_ent(api, R[1], 1);
+    if (pph == 0) { ss_warn_once(api, "phHash is NULL: ERROR_INVALID_PARAMETER"); fail(SS_W32_ERR_INVALID_PARAMETER); return; }
+    if ((uint32_t)R[2] != CALG_MD5) { ss_warn_once(api, "Algid is not CALG_MD5 (only MD5 is implemented): NTE_BAD_ALGID"); fail(NTE_BAD_ALGID); return; }
+    if (R[8] != 0) { ss_warn_once(api, "hKey is not 0 (keyed hashes are not implemented): NTE_BAD_KEY"); fail(NTE_BAD_KEY); return; }
+    if ((uint32_t)R[9] != 0) { ss_warn_once(api, "dwFlags is not 0: NTE_BAD_FLAGS"); fail(NTE_BAD_FLAGS); return; }
+    e = get_ent(R[1], 1);
     if (!e) { fail(NTE_BAD_UID); return; }
     h = new_ent(api, 2);
+    if (!h) { fail(NTE_NO_MEMORY); return; }
     md5_init(&ents[(h - SS_CRYPT_HANDLE_BASE) / 4u - 1u].ctx);
     ss_st(pph, 8, h);
     live_hash++;
@@ -181,7 +195,7 @@ void ss_imp_CryptCreateHash(void)
 }
 
 /* advapi32!CryptHashData(HCRYPTHASH hHash rcx, const BYTE *pbData rdx, DWORD dwDataLen r8d, DWORD dwFlags r9d): BOOL. Learn: adds data to the hash; "Once CryptGetHashParam has been called to get the hash value, no more data can be added"
- * (NTE_BAD_HASH_STATE); dwFlags 0 (CRYPT_USERDATA stops). A bad hash handle: FALSE + NTE_BAD_HASH. With SS_CRYPT_TRACE the data is printed. */
+ * (NTE_BAD_HASH_STATE); dwFlags 0 (another value is NTE_BAD_FLAGS, Issue #3046). A bad hash handle: FALSE + NTE_BAD_HASH. With SS_CRYPT_TRACE the data is printed. */
 void ss_imp_CryptHashData(void)
 {
     static const char api[] = "CryptHashData";
@@ -190,11 +204,11 @@ void ss_imp_CryptHashData(void)
     uint32_t n = (uint32_t)R[8];
     uint32_t i;
     uint8_t *tmp;
-    if ((uint32_t)R[9] != 0) ss_stop(api, "dwFlags is not 0");
-    e = get_ent(api, R[1], 2);
+    if ((uint32_t)R[9] != 0) { ss_warn_once(api, "dwFlags is not 0 (CRYPT_USERDATA is not modelled): NTE_BAD_FLAGS"); fail(NTE_BAD_FLAGS); return; }
+    e = get_ent(R[1], 2);
     if (!e) { fail(NTE_BAD_HASH); return; }
     if (e->finished) { fail(NTE_BAD_HASH_STATE); return; }
-    if (n != 0 && p == 0) ss_stop(api, "pbData is NULL with a nonzero length");
+    if (n != 0 && p == 0) { ss_warn_once(api, "pbData is NULL with a nonzero length: ERROR_INVALID_PARAMETER"); fail(SS_W32_ERR_INVALID_PARAMETER); return; }
     tmp = malloc(n ? n : 1);
     if (!tmp) ss_stop(api, "out of memory");
     for (i = 0; i < n; i++) tmp[i] = (uint8_t)ss_ld(p + i, 1);
@@ -205,7 +219,7 @@ void ss_imp_CryptHashData(void)
 
 /* advapi32!CryptGetHashParam(HCRYPTHASH hHash rcx, DWORD dwParam edx, BYTE *pbData r8, DWORD *pdwDataLen r9, DWORD dwFlags [rsp+0x28]): BOOL. Learn: HP_ALGID (the ALG_ID, a DWORD), HP_HASHSIZE (the hash length in bytes, a DWORD: 16 for MD5),
  * HP_HASHVAL (the hash value, 16 bytes; reading it finishes the hash). "If pbData is NULL, the required size is returned in *pdwDataLen"; a too small buffer sets ERROR_MORE_DATA and returns the required size in *pdwDataLen. dwFlags 0.
- * Other dwParam values stop by name. A bad hash handle: FALSE + NTE_BAD_HASH. */
+ * Other dwParam values are NTE_BAD_TYPE. A bad hash handle: FALSE + NTE_BAD_HASH. */
 void ss_imp_CryptGetHashParam(void)
 {
     static const char api[] = "CryptGetHashParam";
@@ -214,14 +228,14 @@ void ss_imp_CryptGetHashParam(void)
     uint64_t pb = R[8], pl = R[9];
     uint8_t dw[4];
     const uint8_t *src;
-    if ((uint32_t)ss_arg(5) != 0) ss_stop(api, "dwFlags is not 0");
-    if (pl == 0) ss_stop(api, "pdwDataLen is NULL");
-    e = get_ent(api, R[1], 2);
+    if ((uint32_t)ss_arg(5) != 0) { ss_warn_once(api, "dwFlags is not 0: NTE_BAD_FLAGS"); fail(NTE_BAD_FLAGS); return; }
+    if (pl == 0) { ss_warn_once(api, "pdwDataLen is NULL: ERROR_INVALID_PARAMETER"); fail(SS_W32_ERR_INVALID_PARAMETER); return; }
+    e = get_ent(R[1], 2);
     if (!e) { fail(NTE_BAD_HASH); return; }
     if (param == HP_HASHVAL) { need = MD5_LEN; src = NULL; }
     else if (param == HP_HASHSIZE) { need = 4; dw[0] = MD5_LEN; dw[1] = dw[2] = dw[3] = 0; src = dw; }
     else if (param == HP_ALGID) { need = 4; dw[0] = CALG_MD5 & 0xff; dw[1] = CALG_MD5 >> 8; dw[2] = dw[3] = 0; src = dw; }
-    else { ss_stop(api, "dwParam is none of HP_ALGID / HP_HASHSIZE / HP_HASHVAL"); return; }
+    else { ss_warn_once(api, "dwParam is none of HP_ALGID / HP_HASHSIZE / HP_HASHVAL: NTE_BAD_TYPE"); fail(NTE_BAD_TYPE); return; }
     have = (uint32_t)ss_ld(pl, 4);
     if (pb == 0) { ss_st(pl, 4, need); R[0] = 1; return; }
     if (have < need) { ss_st(pl, 4, need); fail(ERROR_MORE_DATA); return; }
@@ -244,8 +258,7 @@ void ss_imp_CryptGetHashParam(void)
 /* advapi32!CryptDestroyHash(HCRYPTHASH hHash rcx): BOOL. Learn: destroys the hash object; a bad handle: FALSE + NTE_BAD_HASH. */
 void ss_imp_CryptDestroyHash(void)
 {
-    static const char api[] = "CryptDestroyHash";
-    cr_ent *e = get_ent(api, R[1], 2);
+    cr_ent *e = get_ent(R[1], 2);
     if (!e) { fail(NTE_BAD_HASH); return; }
     e->kind = 0;
     live_hash--;

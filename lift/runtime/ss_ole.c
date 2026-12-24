@@ -39,6 +39,9 @@ static void check_thread(const char *api)
     (void)api;
 }
 
+#define SS_HR_E_NOTIMPL 0x80004001u
+#define SS_HR_E_POINTER 0x80004003u
+
 /* ---- COM initialization ----
  * CoInitialize page: initializes COM on the current thread as a single-thread apartment (STA); a call on an initialized
  * thread succeeds with S_FALSE as long as it does not change the concurrency model; every successful call, S_FALSE ones
@@ -55,13 +58,17 @@ uint32_t ss_ole_com_depth(void) { return com_depth; }
 uint32_t ss_ole_ole_depth(void) { return ole_depth; }
 
 /* Both initializers: S_OK for the call that initializes, S_FALSE for a later one. pvReserved must be NULL (page: "reserved
- * and must be NULL"); the page names no result for a non-NULL one, so it stops. A counter at its maximum stops. */
+ * and must be NULL"); the page names no result for a non-NULL one, so it returns E_INVALIDARG (assumption) with a warning and
+ * the count is not changed. A counter at its maximum stops. */
 static uint32_t com_init(const char *api, int ole)
 {
     uint32_t hr;
 
     check_thread(api);
-    if (R[1] != 0) ss_stop(api, "pvReserved is not NULL (the page: must be NULL)");
+    if (R[1] != 0) {
+        ss_warn_once(api, "pvReserved is not NULL (the page: must be NULL): E_INVALIDARG (assumption)");
+        return SS_HR_E_INVALIDARG;
+    }
     if (com_depth == UINT32_MAX) ss_stop(api, "initialization count overflow");
     hr = com_depth == 0 ? SS_HR_S_OK : SS_HR_S_FALSE;
     com_depth++;
@@ -181,10 +188,8 @@ void ss_imp_CoTaskMemFree(void)
 /* Decision 0183 (wrp1, PROVISIONAL): the link supplies more CSIDLs (harness/two/wrp1_vst3_imp.c, Issue #1326: CSIDL_PERSONAL 0x05, which Serum 2 asks for); a CSIDL that it does not give stops as before, with the same message. */
 const char *ss_special_folder_extra(uint32_t csidl) __attribute__((weak));
 
-static const char *special_folder_text(const char *api, uint32_t csidl)
+static const char *special_folder_text(uint32_t csidl)
 {
-    char why[140];
-
     if (csidl == SS_SPECIAL_CSIDL_FONTS) return SS_VIRTUAL_WINDOWS_DIR "\\Fonts";
     if (csidl == SS_SPECIAL_CSIDL_APPDATA) return SS_VIRTUAL_USER_PROFILE_DIR "\\AppData\\Roaming";
     if (csidl == SS_SPECIAL_CSIDL_SYSTEM) return SS_VIRTUAL_SYSTEM_DIR;
@@ -192,8 +197,15 @@ static const char *special_folder_text(const char *api, uint32_t csidl)
         const char *t = ss_special_folder_extra(csidl);
         if (t != NULL) return t;
     }
-    snprintf(why, sizeof why, "csidl %#x is not answered (only CSIDL_FONTS 0x14, CSIDL_APPDATA 0x1a and CSIDL_SYSTEM 0x25 are)", csidl);
-    ss_stop(api, why);
+    return NULL;
+}
+
+static void csidl_not_answered(const char *api, uint32_t csidl, const char *answer)
+{
+    char why[160];
+
+    snprintf(why, sizeof why, "csidl %#x is not answered (only CSIDL_FONTS 0x14, CSIDL_APPDATA 0x1a and CSIDL_SYSTEM 0x25 are): %s (assumption)", csidl, answer);
+    ss_warn_once(api, why);
 }
 
 /* shell32!SHGetSpecialFolderLocation: HRESULT f(HWND hwnd rcx, int csidl edx, PIDLIST_ABSOLUTE *ppidl r8). */
@@ -203,9 +215,21 @@ void ss_imp_SHGetSpecialFolderLocation(void)
     uint32_t csidl = (uint32_t)R[2];
     uint64_t pout = R[8], blk;
 
-    if (R[1] != 0) ss_stop(api, "hwnd is not NULL (the page says Reserved)");
-    (void)special_folder_text(api, csidl);
-    if (pout == 0) ss_stop(api, "ppidl is NULL: the page does not define it");
+    if (R[1] != 0) {
+        ss_warn_once(api, "hwnd is not NULL (the page says Reserved): E_INVALIDARG (assumption)");
+        R[0] = SS_HR_E_INVALIDARG;
+        return;
+    }
+    if (special_folder_text(csidl) == NULL) {
+        csidl_not_answered(api, csidl, "E_INVALIDARG");
+        R[0] = SS_HR_E_INVALIDARG;
+        return;
+    }
+    if (pout == 0) {
+        ss_warn_once(api, "ppidl is NULL: the page does not define it: E_INVALIDARG (assumption)");
+        R[0] = SS_HR_E_INVALIDARG;
+        return;
+    }
     blk = task_alloc(api, SS_PIDL_BYTES);
     if (blk == 0) {
         R[0] = 0x8007000Eu; /* E_OUTOFMEMORY: the page says "an HRESULT error code" and names none (inference); the task allocator never fails below its limit */
@@ -232,8 +256,15 @@ static uint16_t *pidl_extract_wstr(const char *api, uint64_t pidl, size_t *out_l
     if (pidl < 2) return NULL;
     cb = (uint16_t)ss_ld(pidl, 2);
     if (cb == SS_PIDL_CB && ss_ld(pidl + 6, 4) == SS_PIDL_MARKER && ss_ld(pidl + 10, 2) == 0) {
-        const char *text = special_folder_text(api, (uint32_t)ss_ld(pidl + 2, 4));
-        uint16_t *w = ss_w_from_ascii(text);
+        uint32_t csidl = (uint32_t)ss_ld(pidl + 2, 4);
+        const char *text = special_folder_text(csidl);
+        uint16_t *w;
+
+        if (text == NULL) {
+            csidl_not_answered(api, csidl, "the path is not returned");
+            return NULL;
+        }
+        w = ss_w_from_ascii(text);
         if (out_len) *out_len = ss_w_len(w);
         return w;
     }
@@ -320,8 +351,18 @@ void ss_imp_ILCreateFromPathW(void)
     uint32_t cb;
 
     check_thread(api);
-    if (R[1] == 0) ss_stop(api, "pszPath is NULL: the page does not define it");
-    if (ss_ld(R[1], 2) == 0) ss_stop(api, "pszPath is empty: the page does not define it");
+    if (R[1] == 0) {
+        ss_warn_once(api, "pszPath is NULL: the page does not define it: NULL, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    if (ss_ld(R[1], 2) == 0) {
+        ss_warn_once(api, "pszPath is empty: the page does not define it: NULL, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     if (ss_vfs_path_exists == NULL) ss_stop(api, "no virtual file system is linked: the path cannot be looked up");
     if (!ss_vfs_path_exists(api, R[1])) {
         R[0] = 0;
@@ -496,8 +537,16 @@ void ss_imp_SHChangeNotifyRegister(void)
 
     check_thread(api);
     pe = ss_arg(6);
-    if (n != 1) ss_stop(api, "cEntries is not 1: the page says the array should always be set to one and gives no behaviour for another count");
-    if (pe == 0) ss_stop(api, "pshcne is NULL: the page does not define it");
+    if (n != 1) {
+        ss_warn_once(api, "cEntries is not 1: the page says the array should always be set to one and gives no behaviour for another count: 0, invalid parameter (assumption)");
+        R[0] = 0;
+        return;
+    }
+    if (pe == 0) {
+        ss_warn_once(api, "pshcne is NULL: the page does not define it: 0, invalid parameter (assumption)");
+        R[0] = 0;
+        return;
+    }
     pidl = ss_ld(pe, 8);
     /* anim1 (decision 0225): a NULL pidl is a normal registration, whatever rows the build has (it no longer depends on the layer-4 marker row of decision 0191). Learn (SHChangeNotifyEntry.pidl: "PIDL for which to receive
      * notifications"; SHChangeNotifyRegister: "Returns a positive integer registration ID. Returns 0 if out of memory or in response to invalid parameters") says nothing about a NULL pidl. Wine 10.0
@@ -629,7 +678,11 @@ void ss_imp_RegisterDragDrop(void)
     unsigned k;
 
     check_thread(api);
-    if (target == 0) ss_stop(api, "pDropTarget is NULL: the page does not define it");
+    if (target == 0) {
+        ss_warn_once(api, "pDropTarget is NULL: the page does not define it: E_INVALIDARG (assumption)");
+        R[0] = SS_HR_E_INVALIDARG;
+        return;
+    }
     if (ss_win_get == NULL) ss_stop(api, "no window table is linked: the window cannot be checked");
     if (hwnd == 0 || !ss_win_get(hwnd, &v) || !v.live) {
         R[0] = SS_DRAGDROP_E_INVALIDHWND;
@@ -811,8 +864,8 @@ static int guid_parse(const uint16_t *s, uint8_t out[16])
 }
 
 /* ole32!StringFromCLSID: HRESULT f(REFCLSID rclsid rcx, LPOLESTR *lplpsz rdx). Page: the string includes the braces and is
- * freed by the caller with CoTaskMemFree (so it is a CoTaskMemAlloc block); S_OK, or E_OUTOFMEMORY. NULL arguments are
- * not defined by the page and stop. */
+ * freed by the caller with CoTaskMemFree (so it is a CoTaskMemAlloc block); S_OK, or E_OUTOFMEMORY. A NULL argument is not
+ * defined by the page: E_INVALIDARG (assumption) with a warning. */
 void ss_imp_StringFromCLSID(void)
 {
     static const char api[] = "StringFromCLSID";
@@ -820,7 +873,11 @@ void ss_imp_StringFromCLSID(void)
     uint16_t txt[GUID_CHARS + 1];
 
     check_thread(api);
-    if (g == 0 || pp == 0) ss_stop(api, "NULL argument (the page does not define it)");
+    if (g == 0 || pp == 0) {
+        ss_warn_once(api, "NULL argument (the page does not define it): E_INVALIDARG (assumption)");
+        R[0] = SS_HR_E_INVALIDARG;
+        return;
+    }
     p = task_alloc(api, (GUID_CHARS + 1u) * 2u);
     if (p == 0) {
         R[0] = SS_HR_E_OUTOFMEMORY;
@@ -835,8 +892,8 @@ void ss_imp_StringFromCLSID(void)
 /* ole32!CLSIDFromString: HRESULT f(LPCOLESTR lpsz rcx, LPCLSID pclsid rdx). Page: converts {xxxxxxxx-...} to the CLSID;
  * NULL gives GUID_NULL; a ProgID string is looked up (registry); NOERROR on success, CO_E_CLASSSTRING when the string is
  * improperly formatted, E_INVALIDARG is a standard value. pclsid NULL is E_INVALIDARG (inference). A string that does
- * not start with '{' is a ProgID, and the virtual registry has no ProgID resolution, so it stops. A string that starts
- * with '{' and is not exactly the 38-character form is CO_E_CLASSSTRING. pclsid is not written on a failure (setting). */
+ * not start with '{' is not the form this function reads (a ProgID is resolved by CLSIDFromProgID), so it is CO_E_CLASSSTRING.
+ * A string that starts with '{' and is not exactly the 38-character form is CO_E_CLASSSTRING. pclsid is not written on a failure (setting). */
 void ss_imp_CLSIDFromString(void)
 {
     static const char api[] = "CLSIDFromString";
@@ -856,7 +913,11 @@ void ss_imp_CLSIDFromString(void)
         R[0] = SS_HR_S_OK;
         return;
     }
-    if ((uint16_t)ss_ld(sp, 2) != '{') ss_stop(api, "a string that does not start with '{' is a ProgID; ProgID resolution is not modelled");
+    if ((uint16_t)ss_ld(sp, 2) != '{') {
+        ss_warn_once(api, "a string that does not start with '{' is a ProgID; this function reads only the {CLSID} form (CLSIDFromProgID resolves ProgIDs): CO_E_CLASSSTRING (assumption)");
+        R[0] = SS_HR_CO_E_CLASSSTRING;
+        return;
+    }
     for (n = 0; n <= GUID_CHARS; n++) {
         s[n] = (uint16_t)ss_ld(sp + 2u * n, 2);
         if (s[n] == 0) break;
@@ -870,20 +931,24 @@ void ss_imp_CLSIDFromString(void)
 }
 
 /* ole32!IsEqualGUID: BOOL f(REFGUID rguid1 rcx, REFGUID rguid2 rdx). Page: TRUE when the two GUIDs are equal, else FALSE.
- * The 16 bytes are compared. A NULL argument is not defined and stops. */
+ * The 16 bytes are compared. A NULL argument is not defined: FALSE with a warning. */
 void ss_imp_IsEqualGUID(void)
 {
     uint64_t a = R[1], b = R[2];
 
     check_thread("IsEqualGUID");
-    if (a == 0 || b == 0) ss_stop("IsEqualGUID", "NULL argument (the page does not define it)");
+    if (a == 0 || b == 0) {
+        ss_warn_once("IsEqualGUID", "NULL argument (the page does not define it): FALSE (assumption)");
+        R[0] = 0;
+        return;
+    }
     R[0] = memcmp((const void *)ss_addr(a, 16, 0), (const void *)ss_addr(b, 16, 0), 16) == 0 ? 1u : 0u;
 }
 
 /* ole32!StringFromGUID2: int f(REFGUID rguid rcx, LPOLESTR lpsz rdx, int cchMax r8d). Learn: the GUID as "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}"
  * (38 characters and the terminating NUL, upper case), the return value is the number of characters written, the NUL included (39), and 0 when the
  * buffer is too small. The fields are those of the GUID structure: Data1 (4 bytes), Data2 and Data3 (2 bytes each, little-endian in memory), Data4
- * (8 bytes in order). A NULL pointer is not defined and stops. */
+ * (8 bytes in order). A NULL pointer is not defined: 0 (no characters) with a warning. */
 void ss_imp_StringFromGUID2(void)
 {
     char s[40];
@@ -895,7 +960,11 @@ void ss_imp_StringFromGUID2(void)
     int i;
 
     check_thread("StringFromGUID2");
-    if (g == 0 || p == 0) ss_stop("StringFromGUID2", "a NULL pointer: the page does not define it");
+    if (g == 0 || p == 0) {
+        ss_warn_once("StringFromGUID2", "a NULL pointer: the page does not define it: 0 (assumption)");
+        R[0] = 0;
+        return;
+    }
     if (cch < 39) {
         R[0] = 0;
         return;
@@ -915,7 +984,8 @@ void ss_imp_StringFromGUID2(void)
  * holds the class and corresponds to HKEY_CLASSES_ROOT; HKEY_CLASSES_ROOT page: it merges HKLM\Software\Classes with
  * HKCU\Software\Classes. The virtual registry (ss_reg.c) is empty at start and has no merged view, so the class is
  * "not registered" when none of the three locations holds the key. When the guest has created one of them, the page does
- * not fix how the ProgID value is read, so that case stops. */
+ * not fix how the ProgID value is read, so that case returns REGDB_E_READREGDB ("could not read the registry") with a
+ * warning (assumption). */
 static int reg_has_key(const char *api, uint64_t root, const char *path)
 {
     uint64_t save[6] = { R[0], R[1], R[2], R[4], R[8], R[9] };
@@ -950,6 +1020,12 @@ static int reg_has_key(const char *api, uint64_t root, const char *path)
     return found;
 }
 
+static void progid_unreadable(const char *api)
+{
+    ss_warn_once(api, "the CLSID key exists in the virtual registry: the page does not fix how its ProgID is read: REGDB_E_READREGDB (assumption)");
+    R[0] = SS_HR_REGDB_E_READREGDB;
+}
+
 void ss_imp_ProgIDFromCLSID(void)
 {
     static const char api[] = "ProgIDFromCLSID";
@@ -959,15 +1035,28 @@ void ss_imp_ProgIDFromCLSID(void)
     unsigned i;
 
     check_thread(api);
-    if (g == 0 || pp == 0) ss_stop(api, "NULL argument (the page does not define it)");
+    if (g == 0 || pp == 0) {
+        ss_warn_once(api, "NULL argument (the page does not define it): E_INVALIDARG (assumption)");
+        R[0] = SS_HR_E_INVALIDARG;
+        return;
+    }
     guid_text(g, txt);
     for (i = 0; i <= GUID_CHARS; i++) a[i] = (char)txt[i];
     snprintf(path, sizeof path, "CLSID\\%s", a);
-    if (reg_has_key(api, SS_HKEY_CLASSES_ROOT, path)) ss_stop(api, "the CLSID key exists in the virtual registry; reading its ProgID is not defined by the page");
+    if (reg_has_key(api, SS_HKEY_CLASSES_ROOT, path)) {
+        progid_unreadable(api);
+        return;
+    }
     snprintf(path, sizeof path, "SOFTWARE\\Classes\\CLSID\\%s", a);
-    if (reg_has_key(api, SS_HKEY_LOCAL_MACHINE, path)) ss_stop(api, "the CLSID key exists in the virtual registry; reading its ProgID is not defined by the page");
+    if (reg_has_key(api, SS_HKEY_LOCAL_MACHINE, path)) {
+        progid_unreadable(api);
+        return;
+    }
     snprintf(path, sizeof path, "Software\\Classes\\CLSID\\%s", a);
-    if (reg_has_key(api, SS_HKEY_CURRENT_USER, path)) ss_stop(api, "the CLSID key exists in the virtual registry; reading its ProgID is not defined by the page");
+    if (reg_has_key(api, SS_HKEY_CURRENT_USER, path)) {
+        progid_unreadable(api);
+        return;
+    }
     R[0] = SS_HR_REGDB_E_CLASSNOTREG;
 }
 
@@ -978,8 +1067,9 @@ void ss_imp_ProgIDFromCLSID(void)
  * HKCU\Software\Classes\CLSID\{...} in the virtual registry ss_reg.c, which the harness fills from the seed lists of decisions 0116 and 0117): a CLSID that none of the three keys holds is
  * "not registered": *ppv = NULL and REGDB_E_CLASSNOTREG (0x80040154: the value is the one decision 0037 took from Learn's COM Error Codes). That the virtual environment registers no shell class (the shell's
  * TaskbarList, CLSID 56FDF344-FD6D-11D0-958A-006097C9A090, in particular) is a definition of THE ENVIRONMENT, a CHOICE WITHOUT A SOURCE (S-com-registry-empty): Windows registers it, and a measurement on a real Windows
- * would show an ITaskbarList. Withdrawn when that is shown, or when a shell COM model is made. A CLSID that IS registered in the virtual registry stops (no class is implemented: a different decision), and a
- * NULL ppv stops (E_POINTER's value 0x80004003 is winerror.h, not a Learn page: UNOFFICIAL, and the guest never passes NULL). pUnkOuter and dwClsContext do not change the answer (the page's class lookup
+ * would show an ITaskbarList. Withdrawn when that is shown, or when a shell COM model is made. A CLSID that IS registered in the virtual registry stops (no class is implemented: a different decision). A NULL ppv
+ * is E_POINTER (Issue #3046; the value 0x80004003 is winerror.h, not a Learn page: UNOFFICIAL, and the guest never passes NULL), and *ppv is written NULL before the rclsid test, so a NULL
+ * rclsid (E_INVALIDARG, ss_warn_once) also leaves *ppv NULL. pUnkOuter and dwClsContext do not change the answer (the page's class lookup
  * is by registration; a context with no server type of that class is also REGDB_E_CLASSNOTREG on the page). */
 void ss_imp_CoCreateInstance(void)
 {
@@ -990,11 +1080,19 @@ void ss_imp_CoCreateInstance(void)
     unsigned i;
 
     check_thread(api);
-    if (g == 0) ss_stop(api, "rclsid is NULL: the page does not define it");
-    if (ppv == 0) ss_stop(api, "ppv is NULL: the page's E_POINTER (0x80004003) is winerror.h, not a Learn page (decision 0129)");
+    if (ppv == 0) {
+        ss_warn_once(api, "ppv is NULL: E_POINTER (the page lists it for ppv NULL; the value is winerror.h, decision 0129)");
+        R[0] = SS_HR_E_POINTER;
+        return;
+    }
+    ss_st(ppv, 8, 0);
+    if (g == 0) {
+        ss_warn_once(api, "rclsid is NULL: E_INVALIDARG (assumption)");
+        R[0] = SS_HR_E_INVALIDARG;
+        return;
+    }
     guid_text(g, txt);
     for (i = 0; i <= GUID_CHARS; i++) a[i] = (char)txt[i];
-    ss_st(ppv, 8, 0);
     {   /* decision 0178 (opt-in): the common item dialog model answers CLSID_FileOpenDialog when the build holds its rows (ss_filedlg.c); every other case is as before */
         uint32_t hr;
 
@@ -1014,7 +1112,8 @@ void ss_imp_CoCreateInstance(void)
 /* ---- ole32!CoGetClassObject ----
  * Learn (CoGetClassObject): HRESULT f(REFCLSID rclsid rcx, DWORD dwClsContext rdx, COSERVERINFO *pServerInfo r8, REFIID riid r9, LPVOID *ppv [5]); "ppv ... Upon failure, *ppv contains NULL";
  * REGDB_E_CLASSNOTREG for a class that is not registered. The same registration test as CoCreateInstance above. No class factory is modelled, so a CLSID that CoCreateInstance serves (ss_filedlg.c,
- * ss_asio.c, ss_wic.c) stops by name: REGDB_E_CLASSNOTREG there would contradict CoCreateInstance. A CLSID that the virtual registry holds stops for the same reason. A NULL rclsid or ppv stops, as in CoCreateInstance. */
+ * ss_asio.c, ss_wic.c) stops by name: REGDB_E_CLASSNOTREG there would contradict CoCreateInstance. A CLSID that the virtual registry holds stops for the same reason. A NULL ppv is E_POINTER and a NULL rclsid
+ * is E_INVALIDARG, both with *ppv = NULL, as in CoCreateInstance (Issue #3046: no stop). */
 void ss_imp_CoGetClassObject(void)
 {
     static const char api[] = "CoGetClassObject";
@@ -1024,11 +1123,19 @@ void ss_imp_CoGetClassObject(void)
     unsigned i;
 
     check_thread(api);
-    if (g == 0) ss_stop(api, "rclsid is NULL: the page does not define it");
-    if (ppv == 0) ss_stop(api, "ppv is NULL: the page does not define it");
+    if (ppv == 0) {
+        ss_warn_once(api, "ppv is NULL: E_POINTER (as CoCreateInstance; decision 0129)");
+        R[0] = SS_HR_E_POINTER;
+        return;
+    }
+    ss_st(ppv, 8, 0);
+    if (g == 0) {
+        ss_warn_once(api, "rclsid is NULL: E_INVALIDARG (assumption)");
+        R[0] = SS_HR_E_INVALIDARG;
+        return;
+    }
     guid_text(g, txt);
     for (i = 0; i <= GUID_CHARS; i++) a[i] = (char)txt[i];
-    ss_st(ppv, 8, 0);
     if ((ss_filedlg_serves_clsid != NULL && ss_filedlg_serves_clsid(g)) || (ss_asio_serves_clsid != NULL && ss_asio_serves_clsid(g)) || (ss_wic_serves_clsid != NULL && ss_wic_serves_clsid(g)))
         ss_stop(api, "the CLSID is served by CoCreateInstance, which has no class factory here: not modelled (decision 0129)");
     snprintf(path, sizeof path, "CLSID\\%s", a);
@@ -1072,7 +1179,11 @@ void ss_imp_SHGetMalloc(void)
     uint64_t pp = R[1];
 
     check_thread(api);
-    if (pp == 0) ss_stop(api, "ppMalloc is NULL: the page does not define it (decision 0098)");
+    if (pp == 0) {
+        ss_warn_once(api, "ppMalloc is NULL: the page does not define it (decision 0098): E_INVALIDARG (assumption)");
+        R[0] = SS_HR_E_INVALIDARG;
+        return;
+    }
     if (imalloc_obj == 0) {
         uint64_t *o = calloc(1, (1u + IMALLOC_SLOTS) * sizeof *o);
         uint64_t unimpl = imalloc_slot_va(api, "IMalloc::unimplemented");
@@ -1130,6 +1241,9 @@ void ss_imp_IMalloc_DidAlloc(void)
     else R[0] = ss_pm_get(&tasks, p, NULL) ? 1u : 0u;
 }
 
+/* The six other slots (QueryInterface, AddRef, Alloc, Realloc, GetSize, HeapMinimize) share this stub, which cannot tell them apart, so it cannot
+ * give each slot its own failure value (QueryInterface E_NOINTERFACE with *ppv NULL, Alloc and Realloc NULL, GetSize (SIZE_T)-1). The guest's call
+ * sites (Release, Free, DidAlloc) reach none of them, so the run stops by name instead (decision 0098). */
 void ss_imp_IMalloc_unimplemented(void)
 {
     ss_stop("IMalloc", "a method other than Release, Free and DidAlloc was called through the SHGetMalloc object: the guest's call sites use no other (decision 0098)");
@@ -1142,9 +1256,7 @@ void ss_imp_IMalloc_unimplemented(void)
 #define SS_ISTREAM_MAGIC       0x4F4C4553u /* "OLES" */
 #define SS_ISHELLFOLDER_MAGIC  0x4F4C5346u /* "OLSF" */
 #define SS_MARSHAL_MAGIC       0x4D525348u /* "MRSH" */
-#define SS_HR_E_NOTIMPL        0x80004001u
 #define SS_HR_E_NOINTERFACE    0x80004002u
-#define SS_HR_E_POINTER        0x80004003u
 #define SS_HR_E_FAIL           0x80004005u
 #define SS_HR_STG_E_INVFUNC    0x80030001u
 #define SS_HR_STG_E_INVPTR     0x80030009u

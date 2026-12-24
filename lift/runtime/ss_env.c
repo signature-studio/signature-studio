@@ -10,6 +10,7 @@
 #include "ss_imports.h"
 #include "ss_sse.h"
 #include "ss_env.h"
+#include "ss_com.h"
 #include "ss_callback.h"
 #include "ss_realmod.h"
 
@@ -65,6 +66,28 @@ void ss_warn_idle(void)
     if (++warn_idles < SS_WARN_IDLE_EVERY) return;
     warn_idles = 0;
     warn_counts_print();
+}
+
+#define SS_WARN_ONCE_MAX 64u
+static const char *warn_once_api[SS_WARN_ONCE_MAX];
+static unsigned warn_once_n;
+static int warn_once_full_printed;
+
+void ss_warn_once(const char *api, const char *why)
+{
+    unsigned i;
+
+    for (i = 0; i < warn_once_n; i++)
+        if (strcmp(warn_once_api[i], api) == 0) return;
+    if (warn_once_n == SS_WARN_ONCE_MAX) {
+        if (!warn_once_full_printed) {
+            warn_once_full_printed = 1;
+            fprintf(stderr, "fle-warn: ss_warn_once: more than %u APIs have a first warning; the warnings of the others are not printed\n", SS_WARN_ONCE_MAX);
+        }
+        return;
+    }
+    warn_once_api[warn_once_n++] = api;
+    fprintf(stderr, "fle-warn: %s: %s\n", api, why);
 }
 
 static void stop_line(const char *api, const char *why)
@@ -213,6 +236,14 @@ static void env_log(unsigned *seen, const char *api, const uint16_t *name, size_
     fprintf(stderr, "\" %s %zu\n", what, n);
 }
 
+/* Issue #3046: a request the page defines as a failure returns `ret` with the last error `err`; `why` (with the code named) is the one warning line of its API. */
+static void env_fail(const char *api, const char *why, uint32_t err, uint64_t ret)
+{
+    ss_warn_once(api, why);
+    ss_set_last_error(err);
+    R[0] = ret;
+}
+
 static void env_boot(void);
 
 static long env_find(const uint16_t *name, size_t nlen)
@@ -247,8 +278,9 @@ static void env_store(uint16_t *name, size_t nl, uint16_t *value)
     env_n++;
 }
 
-/* The expansion of ExpandEnvironmentStringsW (the rules are on its stub below). Returns a malloc'd NUL-terminated copy; *len is its length without the NUL. */
-static uint16_t *expand_units(const char *api, const uint16_t *s, size_t sl, size_t *len)
+/* The expansion of ExpandEnvironmentStringsW (the rules are on its stub below). Returns a malloc'd NUL-terminated copy; *len is its length without the NUL.
+ * Returns NULL, with *bad set to the warning, when the source has a '%' that the page does not define (no closing '%', or "%%"). */
+static uint16_t *expand_units(const char *api, const uint16_t *s, size_t sl, size_t *len, const char **bad)
 {
     size_t i = 0, on = 0, ocap = 256;
     uint16_t *out = malloc(ocap * sizeof *out);
@@ -263,8 +295,12 @@ static uint16_t *expand_units(const char *api, const uint16_t *s, size_t sl, siz
             add = 1;
         } else {
             for (j = i + 1; j < sl && s[j] != '%'; j++) {}
-            if (j >= sl) ss_stop(api, "'%' without a closing '%' is not defined");
-            if (j == i + 1) ss_stop(api, "empty %% is not defined");
+            if (j >= sl || j == i + 1) {
+                *bad = j >= sl ? "'%' without a closing '%' is not defined: 0, ERROR_INVALID_PARAMETER (assumption)"
+                               : "empty %% is not defined: 0, ERROR_INVALID_PARAMETER (assumption)";
+                free(out);
+                return NULL;
+            }
             e = env_find(&s[i + 1], j - i - 1);
             span = j - i + 1;
             if (e >= 0) {
@@ -317,17 +353,15 @@ const uint16_t *ss_env_get(const uint16_t *name)
     return i < 0 ? NULL : env_v[i].value;
 }
 
-/* The name rules come from MSDN (Environment Variables: the name cannot include '='). A NULL, empty or
- * '='-containing name is not defined by the GetEnvironmentVariableW / SetEnvironmentVariable pages and stops
- * the run. */
-static uint16_t *env_name(const char *api, uint64_t p, size_t *len)
+/* The name rules come from MSDN (Environment Variables: the name cannot include '='). An empty or '='-containing name is not
+ * defined by the GetEnvironmentVariableW / SetEnvironmentVariable pages: it names no variable, and the callers fail with a warning. */
+static int env_name_ok(const uint16_t *n, size_t len)
 {
     size_t i;
-    uint16_t *n = ss_w_read_alloc(api, p, SS_ENV_VALUE_MAX, len);
-    if (*len == 0) ss_stop(api, "empty variable name is not defined");
-    for (i = 0; i < *len; i++)
-        if (n[i] == '=') ss_stop(api, "variable name containing '=' is not defined");
-    return n;
+    if (len == 0) return 0;
+    for (i = 0; i < len; i++)
+        if (n[i] == '=') return 0;
+    return 1;
 }
 
 /* kernel32!GetEnvironmentVariableW (MSDN: GetEnvironmentVariableW). lpName rcx, lpBuffer rdx, nSize r8.
@@ -342,8 +376,20 @@ void ss_imp_GetEnvironmentVariableW(void)
     uint64_t pb = R[2];
     uint32_t nsize = (uint32_t)R[8];
     size_t nl, vl;
-    uint16_t *name = env_name(api, R[1], &nl);
-    long i = env_find(name, nl);
+    uint16_t *name;
+    long i;
+
+    if (R[1] == 0) {
+        env_fail(api, "lpName is NULL: 0, ERROR_INVALID_PARAMETER (assumption)", SS_W32_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
+    name = ss_w_read_alloc(api, R[1], SS_ENV_VALUE_MAX, &nl);
+    if (!env_name_ok(name, nl)) {
+        free(name);
+        env_fail(api, "lpName is empty or contains '=': it names no variable: 0, ERROR_ENVVAR_NOT_FOUND (assumption)", SS_W32_ERR_ENVVAR_NOT_FOUND, 0);
+        return;
+    }
+    i = env_find(name, nl);
 
     if (i < 0) env_log(&seen, api, name, nl, "absent", 0);
     else env_log(&seen, api, name, nl, "found", ss_w_len(env_v[i].value));
@@ -355,7 +401,10 @@ void ss_imp_GetEnvironmentVariableW(void)
     }
     vl = ss_w_len(env_v[i].value);
     if (nsize > vl) {
-        if (pb == 0) ss_stop(api, "lpBuffer is NULL but nSize leaves room for the value");
+        if (pb == 0) {
+            env_fail(api, "lpBuffer is NULL but nSize leaves room for the value: 0, ERROR_INVALID_PARAMETER (assumption)", SS_W32_ERR_INVALID_PARAMETER, 0);
+            return;
+        }
         ss_w_write(pb, env_v[i].value, vl + 1);
         R[0] = (uint32_t)vl;
         return;
@@ -364,22 +413,39 @@ void ss_imp_GetEnvironmentVariableW(void)
 }
 
 /* kernel32!SetEnvironmentVariableW (MSDN: SetEnvironmentVariable). lpName rcx, lpValue rdx. A NULL value deletes
- * the variable. Deleting a variable that is not there is not defined by the page and stops the run. A value
+ * the variable. Deleting a variable that is not there is not defined by the page: nothing is removed and the call succeeds
+ * (inference, one warning line). An empty or '='-containing name fails with ERROR_INVALID_PARAMETER (an assumption). A value
  * above 32,767 characters (the documented maximum) stops. Success returns 1. */
 void ss_imp_SetEnvironmentVariableW(void)
 {
     static const char api[] = "SetEnvironmentVariableW";
     static unsigned seen;
     size_t nl, vl = 0;
-    uint16_t *name = env_name(api, R[1], &nl);
+    uint16_t *name;
     uint16_t *val = NULL;
-    long i = env_find(name, nl);
+    long i;
 
+    if (R[1] == 0) {
+        env_fail(api, "lpName is NULL: 0, ERROR_INVALID_PARAMETER (assumption)", SS_W32_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
+    name = ss_w_read_alloc(api, R[1], SS_ENV_VALUE_MAX, &nl);
+    if (!env_name_ok(name, nl)) {
+        free(name);
+        env_fail(api, "lpName is empty or contains '=': it names no variable: 0, ERROR_INVALID_PARAMETER (assumption)", SS_W32_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
+    i = env_find(name, nl);
     if (R[2] != 0) {
         val = ss_w_read_alloc(api, R[2], SS_ENV_VALUE_MAX, &vl);
     }
     if (val == NULL) {
-        if (i < 0) ss_stop(api, "deleting a variable that does not exist is not defined");
+        if (i < 0) {
+            free(name);
+            ss_warn_once(api, "deleting a variable that does not exist: the page does not define it; nothing is removed and the call succeeds (inference)");
+            R[0] = 1;
+            return;
+        }
         env_log(&seen, api, name, nl, "deleted", 0);
         free(env_v[i].name);
         free(env_v[i].value);
@@ -396,10 +462,10 @@ void ss_imp_SetEnvironmentVariableW(void)
 
 /* kernel32!ExpandEnvironmentStringsW (MSDN: ExpandEnvironmentStringsW). lpSrc rcx, lpDst rdx, nSize r8.
  * %name% is replaced by the value (case ignored); a name that is not found stays as written (page). The page
- * does not define: a '%' without a closing '%', an empty %%, lpSrc == lpDst (the page forbids it), a NULL lpDst
- * with nSize > 0. Those stop the run. After a name that is not found, scanning continues after its closing '%'
- * (inference; the page is silent). Return: the size including the NUL; when nSize is smaller than that, the
- * required size is returned and lpDst is left alone. */
+ * does not define: a '%' without a closing '%', an empty %%, lpSrc == lpDst (the page forbids it), a NULL lpSrc or lpDst
+ * with nSize > 0. Those return 0 with ERROR_INVALID_PARAMETER (an assumption; Issue #3046) and one warning line. After a name
+ * that is not found, scanning continues after its closing '%' (inference; the page is silent). Return: the size including
+ * the NUL; when nSize is smaller than that, the required size is returned and lpDst is left alone. */
 void ss_imp_ExpandEnvironmentStringsW(void)
 {
     static const char api[] = "ExpandEnvironmentStringsW";
@@ -408,12 +474,27 @@ void ss_imp_ExpandEnvironmentStringsW(void)
     uint32_t nsize = (uint32_t)R[8];
     size_t sl, on;
     uint16_t *s, *out;
+    const char *bad = NULL;
 
-    if (src == 0) ss_stop(api, "lpSrc is NULL");
-    if (dst != 0 && dst == src) ss_stop(api, "lpDst equals lpSrc (the page forbids it)");
-    if (dst == 0 && nsize > 0) ss_stop(api, "lpDst is NULL with nSize > 0");
+    if (src == 0) {
+        env_fail(api, "lpSrc is NULL: 0, ERROR_INVALID_PARAMETER (assumption)", SS_W32_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
+    if (dst != 0 && dst == src) {
+        env_fail(api, "lpDst equals lpSrc (the page forbids it): 0, ERROR_INVALID_PARAMETER (assumption)", SS_W32_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
+    if (dst == 0 && nsize > 0) {
+        env_fail(api, "lpDst is NULL with nSize > 0: 0, ERROR_INVALID_PARAMETER (assumption)", SS_W32_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
     s = ss_w_read_alloc(api, src, SS_ENV_VALUE_MAX * 2, &sl);
-    out = expand_units(api, s, sl, &on);
+    out = expand_units(api, s, sl, &on, &bad);
+    if (out == NULL) {
+        free(s);
+        env_fail(api, bad, SS_W32_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
     env_log(&seen, api, s, sl, "expanded", on);
     if (dst != 0 && nsize >= on + 1) ss_w_write(dst, out, on + 1);
     R[0] = (uint32_t)(on + 1);
@@ -887,7 +968,7 @@ void ss_imp_FreeEnvironmentStringsW(void)
             return;
         }
     }
-    ss_stop(api, "a pointer that GetEnvironmentStringsW did not return (or that was already freed); the page names no error code");
+    env_fail(api, "a pointer that GetEnvironmentStringsW did not return (or that was already freed): 0, ERROR_INVALID_PARAMETER (assumption)", SS_W32_ERR_INVALID_PARAMETER, 0);
 }
 
 /* kernel32!GetStartupInfoW (MSDN: GetStartupInfoW, STARTUPINFOW). lpStartupInfo rcx. The page gives the members
@@ -897,14 +978,17 @@ void ss_imp_FreeEnvironmentStringsW(void)
  * 0x40738d). cbReserved2 is 0 and lpReserved2 is NULL (no inherited handles). The page makes lpStartupInfo an [out]
  * parameter and states no rule for the incoming cb, so the incoming cb is not read: whatever it holds (the CRT of
  * dsp_ippv2_x64.dll passes an uninitialised buffer), all 0x68 bytes are zeroed and cb is set (decision 0083, provisional:
- * whether a real kernel32 reads the incoming cb is not in the primary sources). NULL has no rule on the page and stops. */
+ * whether a real kernel32 reads the incoming cb is not in the primary sources). NULL has no rule on the page: nothing is written and a warning is printed (Issue #3046). */
 #define SS_STARTUPINFOW_SIZE 0x68u
 
 void ss_imp_GetStartupInfoW(void)
 {
     static const char api[] = "GetStartupInfoW";
     uint64_t p = R[1];
-    if (p == 0) ss_stop(api, "lpStartupInfo is NULL");
+    if (p == 0) {
+        ss_warn_once(api, "lpStartupInfo is NULL: the page's [out] structure is not given, nothing is written");
+        return;
+    }
     memset((void *)ss_addr(p, SS_STARTUPINFOW_SIZE, 1), 0, SS_STARTUPINFOW_SIZE);
     ss_st(p, 4, SS_STARTUPINFOW_SIZE);
 }
@@ -917,7 +1001,10 @@ void ss_imp_GetStartupInfoA(void)
 {
     static const char api[] = "GetStartupInfoA";
     uint64_t p = R[1];
-    if (p == 0) ss_stop(api, "lpStartupInfo is NULL");
+    if (p == 0) {
+        ss_warn_once(api, "lpStartupInfo is NULL: the page's [out] structure is not given, nothing is written");
+        return;
+    }
     memset((void *)ss_addr(p, SS_STARTUPINFOW_SIZE, 1), 0, SS_STARTUPINFOW_SIZE);
     ss_st(p, 4, SS_STARTUPINFOW_SIZE);
 }
@@ -989,7 +1076,7 @@ void ss_imp_FreeEnvironmentStringsA(void)
             return;
         }
     }
-    ss_stop(api, "a pointer that GetEnvironmentStrings did not return (or that was already freed); the page names no error code");
+    env_fail(api, "a pointer that GetEnvironmentStrings did not return (or that was already freed): 0, ERROR_INVALID_PARAMETER (assumption)", SS_W32_ERR_INVALID_PARAMETER, 0);
 }
 
 /* api-ms-win-crt-environment!getenv, the C standard's function (Issue #2915): char *f(const char *name rcx). The name is narrow (ASCII; the bytes are the characters),
@@ -1031,7 +1118,8 @@ void ss_imp_getenv(void)
  * NULL (the "usually NULL" case; any token needs an access-token model that does not exist here) and dwFlags must be SHGFP_TYPE_CURRENT (0)
  * or SHGFP_TYPE_DEFAULT (1), which give the same path because nothing is redirected. A folder that does not exist yields S_FALSE on a real
  * system; the virtual volume holds no system or profile folder (as GetWindowsDirectoryW says), so existence is not tested. Every other csidl
- * (CSIDL_FLAG_CREATE and CSIDL_FLAG_DONT_VERIFY included), flag, token or a NULL pszPath stops the run by name. The buffer is "of length
+ * (CSIDL_FLAG_CREATE and CSIDL_FLAG_DONT_VERIFY included), flag, token or a NULL pszPath returns E_INVALIDARG (an assumption; the
+ * page names no value for them; Issue #3046) with one warning line. The buffer is "of length
  * MAX_PATH"; the path and the NUL are written. The last error is not touched (HRESULT function).
  * shfolder.dll: the response table has a second row, ("shfolder.dll", "SHGetFolderPathW"), for the same function. The Windows 2000
  * Application Specification says the redistributable SHFOLDER.DLL is a protected system file of Windows 2000 and later, and the old MSDN text
@@ -1060,6 +1148,13 @@ void ss_imp_getenv(void)
 void ss_imp_SHGetFolderPathW(void)
 {
     ss_env_folder_path("SHGetFolderPathW");
+}
+
+/* Issue #3046: SHGetFolderPath is an HRESULT function; a request it does not answer returns E_INVALIDARG and the last error is not touched. */
+static void folder_fail(const char *api, const char *why)
+{
+    ss_warn_once(api, why);
+    R[0] = SS_HR_E_INVALIDARG;
 }
 
 void ss_env_folder_path(const char *api)
@@ -1098,12 +1193,22 @@ void ss_env_folder_path(const char *api)
          * later path of FOLDERID_ProgramData is "C:\ProgramData": a choice without a source (the page gives the XP path only). */
         text = SS_VIRTUAL_COMMON_APPDATA_DIR;
     } else {
-        snprintf(why, sizeof why, "csidl %#x is not answered (answered: 0x05 PERSONAL, 0x14 FONTS, 0x1a APPDATA, 0x1c LOCAL_APPDATA, 0x23 COMMON_APPDATA, 0x24 WINDOWS, 0x26 PROGRAM_FILES, 0x28 PROFILE, 0x2a PROGRAM_FILESX86, 0x2b/0x2c PROGRAM_FILES_COMMON[X86])", csidl);
-        ss_stop(api, why);
+        snprintf(why, sizeof why, "csidl %#x is not answered (answered: 0x05 PERSONAL, 0x14 FONTS, 0x1a APPDATA, 0x1c LOCAL_APPDATA, 0x23 COMMON_APPDATA, 0x24 WINDOWS, 0x26 PROGRAM_FILES, 0x28 PROFILE, 0x2a PROGRAM_FILESX86, 0x2b/0x2c PROGRAM_FILES_COMMON[X86]): E_INVALIDARG (assumption)", csidl);
+        folder_fail(api, why);
+        return;
     }
-    if (token != 0) ss_stop(api, "hToken is not NULL: access tokens are not modelled");
-    if (flags > 1) ss_stop(api, "dwFlags is neither SHGFP_TYPE_CURRENT (0) nor SHGFP_TYPE_DEFAULT (1)");
-    if (path == 0) ss_stop(api, "pszPath is NULL: the page does not define it");
+    if (token != 0) {
+        folder_fail(api, "hToken is not NULL: access tokens are not modelled: E_INVALIDARG (assumption)");
+        return;
+    }
+    if (flags > 1) {
+        folder_fail(api, "dwFlags is neither SHGFP_TYPE_CURRENT (0) nor SHGFP_TYPE_DEFAULT (1): E_INVALIDARG (assumption)");
+        return;
+    }
+    if (path == 0) {
+        folder_fail(api, "pszPath is NULL: the page does not define it: E_INVALIDARG (assumption)");
+        return;
+    }
     w = ss_w_from_ascii(text);
     len = ss_w_len(w);
     ss_w_write(path, w, len + 1);
@@ -1138,13 +1243,16 @@ static const char *computer_name_for_format(const char *api, uint32_t fmt)
     case 3:
     case 6:
     case 7:
-        snprintf(why, sizeof why, "NameType %u (a DNS domain or a fully qualified name): the pages do not say what a computer that is not joined to a domain returns", fmt);
-        ss_stop(api, why);
+        snprintf(why, sizeof why, "NameType %u (a DNS domain or a fully qualified name): the pages do not say what a computer that is not joined to a domain returns: 0, ERROR_NOT_SUPPORTED", fmt);
+        env_fail(api, why, SS_W32_ERR_NOT_SUPPORTED, 0);
+        return NULL;
     case 8:
-        ss_stop(api, "NameType 8 (ComputerNameMax) is \"Not used\" on the COMPUTER_NAME_FORMAT page and no error is documented for it");
+        env_fail(api, "NameType 8 (ComputerNameMax) is \"Not used\" on the COMPUTER_NAME_FORMAT page: 0, ERROR_INVALID_PARAMETER (assumption)", SS_W32_ERR_INVALID_PARAMETER, 0);
+        return NULL;
     default:
-        snprintf(why, sizeof why, "NameType %u is outside the COMPUTER_NAME_FORMAT enumeration (0 to 8)", fmt);
-        ss_stop(api, why);
+        snprintf(why, sizeof why, "NameType %u is outside the COMPUTER_NAME_FORMAT enumeration (0 to 8): 0, ERROR_INVALID_PARAMETER (assumption)", fmt);
+        env_fail(api, why, SS_W32_ERR_INVALID_PARAMETER, 0);
+        return NULL;
     }
 }
 
@@ -1170,16 +1278,25 @@ static void name_answer(const char *api, const char *text, int wide, uint64_t bu
     size_t need = strlen(text) + 1;
     uint32_t cap;
 
-    if (psize == 0) ss_stop(api, "the size pointer is NULL: the page does not define it");
+    if (psize == 0) {
+        env_fail(api, "the size pointer is NULL: 0, ERROR_INVALID_PARAMETER (assumption)", SS_W32_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
     cap = (uint32_t)ss_ld(psize, 4);
-    if (is_ex && buf == 0 && cap != 0) ss_stop(api, "lpBuffer is NULL but *nSize is not zero: the page says it must be zero");
+    if (is_ex && buf == 0 && cap != 0) {
+        env_fail(api, "lpBuffer is NULL but *nSize is not zero: the page says it must be zero: 0, ERROR_INVALID_PARAMETER (assumption)", SS_W32_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
     if (cap < need) {
         ss_st(psize, 4, (uint32_t)need);
         ss_set_last_error(err);
         R[0] = 0;
         return;
     }
-    if (buf == 0) ss_stop(api, "lpBuffer is NULL and the size would hold the name: the page defines no such call");
+    if (buf == 0) {
+        env_fail(api, "lpBuffer is NULL and the size would hold the name: the page defines no such call: 0, ERROR_INVALID_PARAMETER (assumption)", SS_W32_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
     put_name(buf, text, wide);
     ss_st(psize, 4, (uint32_t)(count_nul ? need : need - 1));
     R[0] = 1;
@@ -1191,7 +1308,8 @@ static void name_answer(const char *api, const char *text, int wide, uint64_t bu
 void ss_imp_GetComputerNameExW(void)
 {
     static const char api[] = "GetComputerNameExW";
-    name_answer(api, computer_name_for_format(api, (uint32_t)R[1]), 1, R[2], R[8], SS_W32_ERR_MORE_DATA, 1, 0);
+    const char *text = computer_name_for_format(api, (uint32_t)R[1]);
+    if (text != NULL) name_answer(api, text, 1, R[2], R[8], SS_W32_ERR_MORE_DATA, 1, 0);
 }
 
 /* kernel32!GetComputerNameExA: the 8-bit form (Learn: the page is that of GetComputerNameExW with "(ANSI)"). The name is ASCII, so the bytes are the characters
@@ -1200,7 +1318,8 @@ void ss_imp_GetComputerNameExW(void)
 void ss_imp_GetComputerNameExA(void)
 {
     static const char api[] = "GetComputerNameExA";
-    name_answer(api, computer_name_for_format(api, (uint32_t)R[1]), 0, R[2], R[8], SS_W32_ERR_MORE_DATA, 1, 0);
+    const char *text = computer_name_for_format(api, (uint32_t)R[1]);
+    if (text != NULL) name_answer(api, text, 0, R[2], R[8], SS_W32_ERR_MORE_DATA, 1, 0);
 }
 
 /* kernel32!GetComputerNameW (Learn: GetComputerNameW): "retrieves only the NetBIOS name"; lpBuffer rcx, nSize rdx. "The buffer size should be large enough to

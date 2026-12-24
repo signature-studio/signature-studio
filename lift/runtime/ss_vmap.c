@@ -3,7 +3,9 @@
  * protections of views are recorded and not enforced. Everything below that mentions memfd or mmap is the native build.)
  * Memory protection and file mapping (docs/decisions/0024-apis-a3-a5-a13.md; the pages read are listed in
  * docs/investigations/apis-a3-a5-a13-run.md). Single guest thread. A case the Microsoft pages leave open, and every
- * case this runtime does not implement, stops the run through ss_stop (ss_env.h); where a page states that the
+ * case this runtime does not implement, answers the page's failure value with the last error and records it with
+ * ss_warn_once (ss_env.h), except where the runtime cannot answer at all (a table full, an image it cannot describe,
+ * a handle it never issued, a size above its limit): those stop the run through ss_stop. Where a page states that the
  * function fails without naming the error code, the code set here is a runtime choice and is marked "assumption".
  * A file mapping object is backed by an anonymous memfd (process memory, not a host file); a view is a MAP_SHARED
  * (or, for copy-on-write, MAP_PRIVATE) mapping of it. The host file system is never touched. */
@@ -77,7 +79,7 @@ static int is_private_protection(uint32_t p)
  * regions (ss_sys.c) and the views made here. Any other address (the lifted image, the host stack and heap, free
  * address space) was not described because the runtime did not track it and stopped the run; since decision 0123 a loaded image, a registered range and free memory answer (below). An address above the
  * highest address accessible to the process fails with ERROR_INVALID_PARAMETER (page). A buffer smaller than the
- * structure is not defined by the page and stops. The returned size is the structure size (page: the number of bytes
+ * structure, and a NULL buffer, are not defined by the page: ERROR_INVALID_PARAMETER with ss_warn_once (assumption). The returned size is the structure size (page: the number of bytes
  * returned in the buffer). PartitionId is 0 (the page gives no meaning to it; assumption). */
 typedef struct {
     uint64_t base;
@@ -401,8 +403,8 @@ void ss_imp_VirtualQuery(void)
         fail(SS_ERR_INVALID_PARAMETER_A /* named on the page */, 0);
         return;
     }
-    if (len < SS_MBI_SIZE) ss_stop(api, "dwLength is smaller than MEMORY_BASIC_INFORMATION (the page gives no behavior)");
-    if (out == 0) ss_stop(api, "lpBuffer is NULL");
+    if (len < SS_MBI_SIZE) { ss_warn_once(api, "dwLength is smaller than MEMORY_BASIC_INFORMATION: ERROR_INVALID_PARAMETER"); fail(SS_ERR_INVALID_PARAMETER_A, 0); return; }
+    if (out == 0) { ss_warn_once(api, "lpBuffer is NULL: ERROR_INVALID_PARAMETER"); fail(SS_ERR_INVALID_PARAMETER_A, 0); return; }
     pg = down(addr, SS_PAGE_SIZE);
     if (ss_sys_region_at(pg, &r)) {
         uint64_t i = (pg - r.base) / SS_PAGE_SIZE, n = r.size / SS_PAGE_SIZE, j = i;
@@ -587,10 +589,11 @@ static void ih_protect(const char *api, const ih_mod *m, uint64_t addr, uint64_t
  * modifying the access protection of any pages", and the pages "cannot span adjacent reserved regions": both fail
  * with 0 (the page names no code; ERROR_INVALID_ADDRESS 487 is an assumption). The previous protection of the first
  * page is stored. flNewProtect is one of the six values VirtualAlloc accepts (ss_sys.c); the other constants (guard,
- * no-cache, write-combine, write-copy, CFG flags, enclave) are not modelled and stop the run, as does dwSize 0 (the
- * page does not define it). A view made by MapViewOfFile, and any memory the runtime does not track (the lifted
- * image, the host heap and stack), is not implemented and stops the run; the one exception is the 5-byte hook points
- * of a registered image (ih_protect above, decision 0105). */
+ * no-cache, write-combine, write-copy, CFG flags, enclave) are not modelled and fail with ERROR_INVALID_PARAMETER, as
+ * does dwSize 0 (the page does not define it; Issue #3046). A view made by MapViewOfFile, and any memory the runtime does
+ * not track (the lifted image, the host heap and stack), is a change this runtime does not implement: it fails with
+ * ERROR_NOT_SUPPORTED (50). The address exists, so ERROR_INVALID_ADDRESS would be wrong. The 5-byte hook points of a
+ * registered image are the exception (ih_protect above, decision 0105), and stop as before. */
 void ss_imp_VirtualProtect(void)
 {
     static const char api[] = "VirtualProtect";
@@ -602,16 +605,23 @@ void ss_imp_VirtualProtect(void)
     char why[512]; /* a real module's name is up to 255 characters (Issue #1523) */
 
     ss_vmap_check_thread(api);
-    if (!is_private_protection(np)) ss_stop(api, "flNewProtect is not one of the six protections modelled");
-    if (size == 0) ss_stop(api, "dwSize 0 is not defined by the page");
-    if (addr + size < addr || addr > SS_MAX_APP_ADDR) ss_stop(api, "range overflows the address space (not defined by the page)");
+    if (!is_private_protection(np)) {
+        ss_warn_once(api, "flNewProtect is not one of the six protections modelled: ERROR_INVALID_PARAMETER");
+        fail(SS_ERR_INVALID_PARAMETER_A, 0);
+        return;
+    }
+    if (size == 0) { ss_warn_once(api, "dwSize 0 is not defined by the page: ERROR_INVALID_PARAMETER"); fail(SS_ERR_INVALID_PARAMETER_A, 0); return; }
+    if (addr + size < addr || addr > SS_MAX_APP_ADDR) { ss_warn_once(api, "range overflows the address space: ERROR_INVALID_ADDRESS"); fail(SS_ERR_INVALID_ADDRESS_A, 0); return; }
     if ((m = ih_image_at(addr)) != NULL) {
         ih_protect(api, m, addr, size, np, pold);
         return;
     }
-    /* Issue #1499 (Phase B): a page of a program's image (ss_realmod.c) is not a registered image here, so its protection change stops by name (decision 0105) */
-    if (SS_REALMOD_PRESENT() && ss_realmod_program_protect(addr, size) != 0)
-        ss_stop(api, "a protection change of a program's image: the program's code is patched by an inline hook (decision 0105); not modelled for a program's image (S-ia2-program-vprotect)");
+    /* Issue #1499 (Phase B): a page of a program's image (ss_realmod.c) is not a registered image here, so its protection change is not implemented (decision 0105) */
+    if (SS_REALMOD_PRESENT() && ss_realmod_program_protect(addr, size) != 0) {
+        ss_warn_once(api, "a protection change of a program's image: the program's code is patched by an inline hook (decision 0105); not modelled for a program's image (S-ia2-program-vprotect): ERROR_NOT_SUPPORTED");
+        fail(SS_W32_ERR_NOT_SUPPORTED, 0);
+        return;
+    }
     if (pold == 0) {
         fail(SS_ERR_INVALID_PARAMETER_A, 0);
         return;
@@ -621,7 +631,11 @@ void ss_imp_VirtualProtect(void)
     if (!ss_sys_region_at(from, &r)) {
         int ri;
 
-        if (view_containing(from)) ss_stop(api, "changing the protection of a file view is not implemented");
+        if (view_containing(from)) {
+            ss_warn_once(api, "changing the protection of a file view is not implemented: ERROR_NOT_SUPPORTED");
+            fail(SS_W32_ERR_NOT_SUPPORTED, 0);
+            return;
+        }
         ri = SS_REALMOD_PRESENT() ? ss_realmod_image_at(addr) : -1;
         if (ri >= 0) {
             snprintf(why, sizeof why,
@@ -630,10 +644,12 @@ void ss_imp_VirtualProtect(void)
                      (unsigned long long)ss_realmod_base_of(ri), (unsigned long long)(addr - ss_realmod_base_of(ri)));
         } else {
             snprintf(why, sizeof why,
-                     "address is not in a VirtualAlloc region (the runtime does not track other memory): address %#llx, size %llu, new protection %#x; no image with hook points or real module holds the address",
+                     "address is not in a VirtualAlloc region (the runtime does not track other memory): address %#llx, size %llu, new protection %#x; no image with hook points or real module holds the address: ERROR_NOT_SUPPORTED",
                      (unsigned long long)addr, (unsigned long long)size, (unsigned)np);
         }
-        ss_stop(api, why);
+        ss_warn_once(api, why);
+        fail(SS_W32_ERR_NOT_SUPPORTED, 0);
+        return;
     }
     if (to > r.base + r.size) {
         fail(SS_ERR_INVALID_ADDRESS_A, 0);
@@ -755,14 +771,18 @@ static void hook_once(void)
 
 /* kernel32!OpenFileMappingW (Issue #1501, Phase B: the Plugin Manager's start asks for a named mapping). HANDLE f(DWORD dwDesiredAccess ecx, BOOL bInheritHandle edx, LPCWSTR lpName r8). Learn: the function opens
  * a named file mapping object; on failure the return value is NULL and GetLastError gives the reason (the page names no code for an unknown name; ERROR_FILE_NOT_FOUND (2) is the reading).
- * A READING: a named object is never made by this runtime (CreateFileMappingW stops for a name), so no object of any name exists here and the call fails with ERROR_FILE_NOT_FOUND. The
- * access mask and the inherit flag are not looked at. lpName NULL stops (the page does not define it). */
+ * A READING: a named object is never made by this runtime (CreateFileMappingW answers NULL with ERROR_NOT_SUPPORTED for a name, Issue #3046), so no object of any name exists here and the call fails with ERROR_FILE_NOT_FOUND. The
+ * access mask and the inherit flag are not looked at. lpName NULL is NULL with ERROR_INVALID_PARAMETER (the page does not define it: ss_warn_once, assumption). */
 void ss_imp_OpenFileMappingW(void)
 {
     static const char api[] = "OpenFileMappingW";
 
     ss_vmap_check_thread(api);
-    if (R[8] == 0) ss_stop(api, "lpName is NULL: the page does not define it");
+    if (R[8] == 0) {
+        ss_warn_once(api, "lpName is NULL: the page does not define it: NULL, ERROR_INVALID_PARAMETER (assumption)");
+        fail(SS_W32_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
     fail(SS_W32_ERR_FILE_NOT_FOUND, 0);
 }
 
@@ -775,13 +795,14 @@ void ss_imp_OpenFileMappingW(void)
  *    0 (page). The size must be given (page); size 0 is a failure the page does not give a code for and stops.
  *  - hFile a handle of the virtual file system: the object has the file's content as it is now (a snapshot; the page
  *    says a mapped file and ReadFile/WriteFile "are not necessarily coherent", and nothing is ever written back to the
- *    virtual file, so a PAGE_READWRITE object over a file stops the run). The file must be open for reading (page:
- *    PAGE_READONLY needs GENERIC_READ; a handle without it is not defined and stops). Maximum size 0 means the file's
+ *    virtual file, so a PAGE_READWRITE object over a file is NULL with ERROR_NOT_SUPPORTED, see below). The file must be
+ *    open for reading (page: PAGE_READONLY needs GENERIC_READ; a handle without it is NULL with ERROR_ACCESS_DENIED, the
+ *    code being an assumption: the page names none). Maximum size 0 means the file's
  *    size; a file of length 0 fails with ERROR_FILE_INVALID (1006, page). A size above the file's length is not
  *    defined for a read-only object and stops. A size below the length is kept as the object's size.
  *  - NULL, a closed or a find handle: 0 with ERROR_INVALID_HANDLE (6; the page names no code; assumption).
- *  - not implemented, stop: named objects, security attributes, the other PAGE_* values, SEC_IMAGE, SEC_RESERVE,
- *    SEC_LARGE_PAGES and the other attributes.
+ *  - not implemented (Issue #3046): named objects, security attributes, the other PAGE_* values, SEC_IMAGE, SEC_RESERVE,
+ *    SEC_LARGE_PAGES and the other attributes are NULL with ERROR_NOT_SUPPORTED and a warning (ss_warn_once).
  * A new object leaves the last error alone; the page's ERROR_ALREADY_EXISTS case needs a name. */
 void ss_imp_CreateFileMappingW(void)
 {
@@ -798,10 +819,26 @@ void ss_imp_CreateFileMappingW(void)
     uint64_t abuf = 0;
 
     ss_vmap_check_thread(api);
-    if (attrs != 0) ss_stop(api, "lpFileMappingAttributes is not NULL (security descriptors are not implemented)");
-    if (name != 0) ss_stop(api, "a named file mapping object is not implemented");
-    if (prot != P_READONLY && prot != P_READWRITE) ss_stop(api, "flProtect is not PAGE_READONLY or PAGE_READWRITE (not implemented)");
-    if (sec != 0 && sec != SEC_COMMIT_) ss_stop(api, "flProtect has a SEC_* attribute that is not implemented");
+    if (attrs != 0) {
+        ss_warn_once(api, "lpFileMappingAttributes is not NULL (security descriptors are not implemented): NULL, ERROR_NOT_SUPPORTED");
+        fail(SS_W32_ERR_NOT_SUPPORTED, 0);
+        return;
+    }
+    if (name != 0) {
+        ss_warn_once(api, "a named file mapping object is not implemented: NULL, ERROR_NOT_SUPPORTED");
+        fail(SS_W32_ERR_NOT_SUPPORTED, 0);
+        return;
+    }
+    if (prot != P_READONLY && prot != P_READWRITE) {
+        ss_warn_once(api, "flProtect is not PAGE_READONLY or PAGE_READWRITE (not implemented): NULL, ERROR_NOT_SUPPORTED");
+        fail(SS_W32_ERR_NOT_SUPPORTED, 0);
+        return;
+    }
+    if (sec != 0 && sec != SEC_COMMIT_) {
+        ss_warn_once(api, "flProtect has a SEC_* attribute that is not implemented: NULL, ERROR_NOT_SUPPORTED");
+        fail(SS_W32_ERR_NOT_SUPPORTED, 0);
+        return;
+    }
     if (hfile == SS_INVALID_HANDLE_VALUE) {
         if (size == 0) ss_stop(api, "an anonymous object needs a size; size 0 is a failure the page gives no code for");
         osize = size;
@@ -811,8 +848,16 @@ void ss_imp_CreateFileMappingW(void)
             fail(SS_W32_ERR_INVALID_HANDLE, 0);
             return;
         }
-        if (!rd) ss_stop(api, "the file handle has no read access (the page requires GENERIC_READ; failure code not given)");
-        if (prot == P_READWRITE) ss_stop(api, "PAGE_READWRITE over a virtual file is not implemented (no write-back to the file)");
+        if (!rd) {
+            ss_warn_once(api, "the file handle has no read access (the page requires GENERIC_READ): NULL, ERROR_ACCESS_DENIED (assumption: the page gives no code)");
+            fail(SS_W32_ERR_ACCESS_DENIED, 0);
+            return;
+        }
+        if (prot == P_READWRITE) {
+            ss_warn_once(api, "PAGE_READWRITE over a virtual file is not implemented (no write-back to the file): NULL, ERROR_NOT_SUPPORTED");
+            fail(SS_W32_ERR_NOT_SUPPORTED, 0);
+            return;
+        }
         if (size == 0 && fsize == 0) {
             fail(SS_ERR_FILE_INVALID, 0);
             return;
@@ -888,10 +933,12 @@ void ss_imp_CreateFileMappingW(void)
  *  - dwDesiredAccess: FILE_MAP_READ (needs PAGE_READONLY or PAGE_READWRITE), FILE_MAP_WRITE and FILE_MAP_ALL_ACCESS
  *    (same thing; needs PAGE_READWRITE; with FILE_MAP_READ added the same), FILE_MAP_COPY (copy-on-write; needs either
  *    protection, and the page says writes become private and are never written back). Any other value (FILE_MAP_EXECUTE,
- *    large pages, CFG) stops. A request the object's protection does not allow is a failure the page gives no code for
- *    and stops.
+ *    large pages, CFG) is NULL with ERROR_INVALID_PARAMETER (ss_warn_once, assumption). A request the object's protection
+ *    does not allow is NULL with ERROR_INVALID_PARAMETER (the page gives no code: ss_warn_once, assumption).
  *  - the offset must be a multiple of the allocation granularity (65536) and inside the mapping; the length must lie
- *    within the object's size, 0 meaning "to the end"; a request that breaks these stops (the page does not give a code).
+ *    within the object's size, 0 meaning "to the end"; a request that breaks these is NULL with ERROR_INVALID_PARAMETER
+ *    (the page gives no code: ss_warn_once, assumption). Only a second live view at the same offset (a view cannot be
+ *    aliased at another address in wasm) and a handle this runtime never issued stop the run.
  *  - the view is a new range of address space aligned to the allocation granularity, of the length rounded up to the
  *    page size, whose bytes are the object's. Views of one object are coherent (page). The return value is its base.
  *  - a copy-on-write view reports PAGE_WRITECOPY in VirtualQuery (the page lists it as a possible access); that choice is
@@ -927,7 +974,11 @@ void ss_imp_MapViewOfFile(void)
         vprot = P_READONLY;
         hprot = PROT_READ;
     } else if (acc == FMAP_WRITE || acc == (FMAP_WRITE | FMAP_READ) || acc == FMAP_ALL_ACCESS) {
-        if (x->prot != P_READWRITE) ss_stop(api, "write access to an object that was not created PAGE_READWRITE (failure code not given)");
+        if (x->prot != P_READWRITE) {
+            ss_warn_once(api, "write access to an object that was not created PAGE_READWRITE (failure code not given): NULL, ERROR_INVALID_PARAMETER (assumption)");
+            fail(SS_W32_ERR_INVALID_PARAMETER, 0);
+            return;
+        }
         vprot = P_READWRITE;
         hprot = PROT_READ | PROT_WRITE;
     } else if (acc == FMAP_COPY) {
@@ -935,12 +986,26 @@ void ss_imp_MapViewOfFile(void)
         hprot = PROT_READ | PROT_WRITE;
         copy = 1;
     } else {
-        ss_stop(api, "dwDesiredAccess is not FILE_MAP_READ, FILE_MAP_WRITE, FILE_MAP_ALL_ACCESS or FILE_MAP_COPY");
+        ss_warn_once(api, "dwDesiredAccess is not FILE_MAP_READ, FILE_MAP_WRITE, FILE_MAP_ALL_ACCESS or FILE_MAP_COPY: NULL, ERROR_INVALID_PARAMETER (assumption)");
+        fail(SS_W32_ERR_INVALID_PARAMETER, 0);
+        return;
     }
-    if (off % SS_ALLOC_GRANULARITY) ss_stop(api, "file offset is not a multiple of the allocation granularity (failure code not given)");
-    if (off >= x->size) ss_stop(api, "file offset is outside the mapping (failure code not given)");
+    if (off % SS_ALLOC_GRANULARITY) {
+        ss_warn_once(api, "file offset is not a multiple of the allocation granularity (failure code not given): NULL, ERROR_INVALID_PARAMETER (assumption)");
+        fail(SS_W32_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
+    if (off >= x->size) {
+        ss_warn_once(api, "file offset is outside the mapping (failure code not given): NULL, ERROR_INVALID_PARAMETER (assumption)");
+        fail(SS_W32_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
     if (bytes == 0) bytes = x->size - off;
-    if (bytes > x->size - off) ss_stop(api, "dwNumberOfBytesToMap goes beyond the object's size (failure code not given)");
+    if (bytes > x->size - off) {
+        ss_warn_once(api, "dwNumberOfBytesToMap goes beyond the object's size (failure code not given): NULL, ERROR_INVALID_PARAMETER (assumption)");
+        fail(SS_W32_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
     len = up(bytes, SS_PAGE_SIZE);
 
 #ifdef SS_VMEM_ARENA

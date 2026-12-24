@@ -1,11 +1,12 @@
 /* Memory protection and file-mapping answers for IAT slots reached by a tail jump
  * (docs/decisions/0024-apis-a3-a5-a13.md). Same convention as ss_imports.h: arguments in R[1] (rcx), R[2] (rdx),
  * R[8] (r8), R[9] (r9), then [rsp + 0x28 + 8 * (n - 5)]; the Win32 return value in R[0]; the guest return address stays
- * on the stack for the caller's ret. Single guest thread only. A case the Microsoft pages do not define stops the run
- * through ss_stop (ss_env.h). VirtualProtect and VirtualQuery work on the regions of ss_sys.c (VirtualAlloc) and on
- * the views made here; any other address stops (VirtualProtect also answers for the 5-byte inline hook points of a registered
- * image, decision 0105, below). File mapping objects are backed by an anonymous in-memory file; the
- * host file system is never touched. */
+ * on the stack for the caller's ret. Single guest thread only. A request that the Microsoft pages define as a failure returns
+ * that failure value and prints one "fle-warn:" line per API (ss_warn_once, ss_env.h; Issue #3046). A case the pages leave
+ * open stops the run through ss_stop (ss_env.h). VirtualProtect and VirtualQuery work on the regions of ss_sys.c (VirtualAlloc)
+ * and on the views made here. VirtualProtect fails with ERROR_NOT_SUPPORTED for an address it does not track (the warning
+ * names the reason), and still stops for the 5-byte inline hook points of a registered image, decision 0105, below. File
+ * mapping objects are backed by an anonymous in-memory file; the host file system is never touched. */
 #ifndef SS_VMAP_H
 #define SS_VMAP_H
 

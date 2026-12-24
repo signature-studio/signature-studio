@@ -510,7 +510,7 @@ void ss_imp_SHCreateShellItem(void)
 
 /* shell32!SHGetSpecialFolderPathW: BOOL f(HWND hwnd rcx, LPWSTR pszPath rdx, int csidl r8d, BOOL fCreate r9d). The folder is the one SHGetFolderPathW answers for the same csidl
  * (ss_env.c, the virtual folders), called with that function's arguments: hToken NULL, SHGFP_TYPE_CURRENT, and pszPath as its fifth argument. fCreate is not used, because the
- * virtual folders exist without being created. TRUE when that answer is S_OK; a csidl that SHGetFolderPathW does not answer stops the run there, by the name SHGetSpecialFolderPathW. */
+ * virtual folders exist without being created. TRUE when that answer is S_OK: a csidl that SHGetFolderPathW does not answer is E_INVALIDARG there (ss_env.c, Issue #3046), so FALSE here, and the run continues. */
 void ss_imp_SHGetSpecialFolderPathW(void)
 {
     uint64_t stk[8], path = R[2], save = R[4];

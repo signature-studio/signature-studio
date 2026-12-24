@@ -38,6 +38,15 @@ static void ss_gdi_check_thread(const char *api)
     if (tid != ss_gdi_owner_tid) ss_stop(api, "called from a second thread, not supported");
 }
 
+/* Issue #3046: a request this runtime does not answer (a palette colour, an unmodelled style) returns the failure value of its page
+ * (fail_value) with ERROR_NOT_SUPPORTED, and prints one "fle-warn:" line for the first such request of each API (ss_warn_once). */
+static void gdi_unsupported(const char *api, const char *why, uint64_t fail_value)
+{
+    ss_warn_once(api, why);
+    ss_set_last_error(SS_W32_ERR_NOT_SUPPORTED);
+    R[0] = fail_value;
+}
+
 #define ST_NEVER   0u
 #define ST_LIVE    1u
 #define ST_DELETED 2u
@@ -586,11 +595,23 @@ void ss_imp_CreatePalette(void)
     gdi_obj *o;
 
     ss_gdi_check_thread(api);
-    if (p == 0) ss_stop(api, "plpal is NULL: the page does not define this call");
+    if (p == 0) {
+        ss_warn_once(api, "plpal is NULL: the page does not define it: NULL (the failure value of the return, no error code given)");
+        R[0] = 0;
+        return;
+    }
     ver = (uint32_t)ss_ld(p, 2);
     n = (uint32_t)ss_ld(p + 2u, 2);
-    if (ver != SS_GDI_PALETTE_VERSION) ss_stop(api, "palVersion is not 0x300 (the only value the guest passes; the page gives none)");
-    if (n != SS_GDI_PALETTE_ENTRIES) ss_stop(api, "palNumEntries is not 16 (the only count the guest passes)");
+    if (ver != SS_GDI_PALETTE_VERSION) {
+        ss_warn_once(api, "palVersion is not 0x300 (the only value the guest passes; the page gives none): NULL (the failure value of the return, no error code given)");
+        R[0] = 0;
+        return;
+    }
+    if (n != SS_GDI_PALETTE_ENTRIES) {
+        ss_warn_once(api, "palNumEntries is not 16 (the only count the guest passes): NULL (the failure value of the return, no error code given)");
+        R[0] = 0;
+        return;
+    }
     for (uint32_t i = 0; i < n; i++) e[i] = (uint32_t)ss_ld(p + 4u + 4u * i, 4);
     slot = objs_n < SS_GDI_FIRST_CREATED_SLOT ? SS_GDI_FIRST_CREATED_SLOT : objs_n;
     o = slot_get(api, slot);
@@ -603,7 +624,7 @@ void ss_imp_CreatePalette(void)
 /* gdi32!CreateFontIndirectW: HFONT f(const LOGFONTW *lplf rcx) (decision 0066). Learn (CreateFontIndirectW): "creates a logical font
  * that has the specified characteristics"; the return value is a handle to a logical font, NULL on failure; "When you no longer
  * need the font, call the DeleteObject function". The page gives no GetLastError for the failure and says nothing about a NULL
- * lplf or about field values it would reject, so NULL stops the run and every other content is accepted as is (the font mapper
+ * lplf or about field values it would reject, so NULL returns NULL with a warning (ss_warn_once) and every other content is accepted as is (the font mapper
  * runs when a font is selected, which this runtime does not do). The 92 bytes are copied (the guest's buffer is its stack). Every
  * call returns a new handle; the last error is left alone. */
 void ss_imp_CreateFontIndirectW(void)
@@ -614,7 +635,11 @@ void ss_imp_CreateFontIndirectW(void)
     gdi_obj *o;
 
     ss_gdi_check_thread(api);
-    if (p == 0) ss_stop(api, "lplf is NULL: the page does not define this call");
+    if (p == 0) {
+        ss_warn_once(api, "lplf is NULL: the page does not define this call: NULL (the failure value of the return, no error code given)");
+        R[0] = 0;
+        return;
+    }
     for (uint32_t i = 0; i < SS_GDI_LOGFONTW_SIZE / 4; i++) w[i] = (uint32_t)ss_ld(p + 4u * i, 4);
     slot = objs_n < SS_GDI_FIRST_CREATED_SLOT ? SS_GDI_FIRST_CREATED_SLOT : objs_n;
     o = slot_get(api, slot);
@@ -680,7 +705,8 @@ void ss_imp_CreateBitmap(void)
  * on a 4-byte boundary; otherwise, GetObject fails" (zero). Learn (BITMAP): bmType "must be zero", bmWidthBytes "must be divisible by 2". Answered: a
  * device-dependent bitmap with c >= sizeof(BITMAP) = 32 (32 bytes are stored, 32 is returned: bmWidthBytes is the CreateBitmap page's ((w * planes * bpp + 15) >> 4)
  * << 1, bmBits is 0 because the page gives no bit pointer for it: a choice), and a DIB section with c == 32 (bmWidthBytes is the stride of the BITMAPINFOHEADER page,
- * bmBits the pointer the guest got). Stops: pv NULL (the byte count differs for the two kinds and the page names it for neither), c below 32, a DIB section with
+ * bmBits the pointer the guest got). pv NULL answers the byte count the same call would store (32, or 104 for a DIB section with c == 104), and stores nothing:
+ * the page's "if lpvObject is NULL, the return value is the number of bytes required" (Learn GetObject). Stops: c below 32, a DIB section with
  * c >= sizeof(DIBSECTION) = 104 (biSizeImage, biClrUsed, biClrImportant, dsBitfields and dsOffset are not on the pages), a DIB section with another c.
  * Nothing is stored before a stop. A pv that is not 4-byte aligned returns 0.
  * Decision 0113 wall 5 (PROVISIONAL; PM decision 2 of 0108 kept this a stop "until reached", and the guest's Delphi CopyBitmap reached it with c = 104): a DIB
@@ -699,7 +725,6 @@ static void get_bitmap(const char *api, const gdi_obj *o, uint32_t c, uint64_t p
     uint64_t bits = 0;
     char why[200];
 
-    if (pv == 0) ss_stop(api, "handle is a bitmap and pv is NULL: the page gives the byte count for it but not for a DIB section (decision 0108)");
     if (c < SS_GDI_BITMAP_SIZE) {
         snprintf(why, sizeof why, "handle is a bitmap: c is 0x%x, below sizeof(BITMAP) = 0x20: the page does not say what is stored for a smaller c", (unsigned)c);
         ss_stop(api, why);
@@ -716,6 +741,10 @@ static void get_bitmap(const char *api, const gdi_obj *o, uint32_t c, uint64_t p
                 ss_stop(api, "handle is a 24-bit BI_RGB DIB section and c asks for a DIBSECTION: no page gives dsBitfields for it (decision 0113)");
             if (d->comp == SS_GDI_BI_RGB && d->bpp == 16) { mk[0] = 0x7C00u; mk[1] = 0x03E0u; mk[2] = 0x001Fu; }
             if (d->comp == SS_GDI_BI_RGB && d->bpp == 32) { mk[0] = 0x00FF0000u; mk[1] = 0x0000FF00u; mk[2] = 0x000000FFu; }
+            if (pv == 0) {
+                R[0] = SS_GDI_DIBSECTION_SIZE;
+                return;
+            }
             if (pv & 3u) {
                 R[0] = 0;
                 return;
@@ -757,6 +786,11 @@ static void get_bitmap(const char *api, const gdi_obj *o, uint32_t c, uint64_t p
         bits = (uint64_t)(size_t)d->bits;
     } else {
         wb = (uint32_t)((((uint64_t)w * planes * bpp + 15u) >> 4) << 1);
+    }
+    if (pv == 0) {
+        /* Learn (GetObject): with lpvObject NULL the return value is the number of bytes the call would store (BITMAP, 32) */
+        R[0] = SS_GDI_BITMAP_SIZE;
+        return;
     }
     if (pv & 3u) {
         R[0] = 0;
@@ -1180,7 +1214,8 @@ void ss_imp_DeleteDC(void)
  * CreateBrushIndirect), a pen (stock or default) or a font (stock, default or made by CreateFontIndirectW) into a memory DC: the object is selected, the previous object of that
  * type is returned (the first call of a new DC returns the placeholder or the default object). A bitmap that is selected into another DC: NULL. A bitmap into a DC of
  * GetDC(NULL): NULL (the page lists memory DCs). Stops: any other object into a DC of GetDC(NULL) (its state is not modelled), a palette (SelectPalette is the call; the page's
- * list has none), a DC, an icon, a handle that was never issued or is deleted (the page names NULL for "an error" and not which handles are errors). The last error is left alone. */
+ * list has none), a DC, an icon, a handle that was never issued or is deleted (the page names NULL for "an error" and not which handles are errors). A NULL hdc or h is NULL
+ * (the page's error value, no code named: ss_warn_once, assumption). The last error is left alone. */
 void ss_imp_SelectObject(void)
 {
     static const char api[] = "SelectObject";
@@ -1190,6 +1225,11 @@ void ss_imp_SelectObject(void)
     int64_t i;
 
     ss_gdi_check_thread(api);
+    if (hdc == 0 || h == 0) {
+        ss_warn_once(api, "hdc or h is NULL: the page names NULL for an error and no code: NULL (assumption)");
+        R[0] = 0;
+        return;
+    }
     i = slot_of(h);
     if (i < 0) ss_stop(api, "h was not issued by this runtime's GDI table (NULL, a DC, a cursor or a number never issued): the page names NULL for an error and not which handles are errors");
     o = &objs[i];
@@ -1344,7 +1384,7 @@ static int std_masks(uint32_t bpp, const uint32_t m[3])
  * Answered: hdc a live DC (the page uses it only for DIB_PAL_COLORS), usage DIB_RGB_COLORS, hSection NULL, ppvBits not NULL, a BITMAPINFOHEADER of 40 bytes with biPlanes 1, biWidth above 0,
  * biHeight not 0, biBitCount 1, 4, 8, 16, 24 or 32, biCompression BI_RGB (or BI_BITFIELDS for 16 and 32 bits with the masks of RGB 555, RGB 565 or the 8-8-8 layout), biSizeImage 0 or the
  * computed size, and a block of stride * |biHeight| bytes below 2 GiB. The block is calloc'd (ZERO-FILLED: a choice, no page gives the initial bytes), its address is stored at *ppvBits, the
- * colour table of 8 bpp and less is copied from pbmi. Everything else stops (the pages give a failure value and name no case that fails). The last error is left alone. */
+ * colour table of 8 bpp and less is copied from pbmi. Every other case the pages leave open (a NULL argument, an unmodelled flag or header) is NULL with the last error and a warning (Issue #3046); the stops left are an hdc that is not a live DC, the 2 GiB size and out of memory. */
 void ss_imp_CreateDIBSection(void)
 {
     static const char api[] = "CreateDIBSection";
@@ -1361,12 +1401,26 @@ void ss_imp_CreateDIBSection(void)
     k = dc_class(R[1], NULL);
     if (k != DCK_SCREEN && k != DCK_MEM) ss_stop(api, "hdc is not a live DC of this runtime: the page uses it for DIB_PAL_COLORS only and does not say whether a DIB_RGB_COLORS call needs a valid one");
     if (usage != SS_GDI_DIB_RGB_COLORS) {
-        snprintf(why, sizeof why, "usage is %u, not DIB_RGB_COLORS (0): DIB_PAL_COLORS needs the logical palette of the DC (decision 0108)", (unsigned)usage);
-        ss_stop(api, why);
+        snprintf(why, sizeof why, "usage is %u, not DIB_RGB_COLORS (0): DIB_PAL_COLORS needs the logical palette of the DC (decision 0108): NULL, ERROR_NOT_SUPPORTED", (unsigned)usage);
+        gdi_unsupported(api, why, 0);
+        return;
     }
-    if (pbmi == 0) ss_stop(api, "pbmi is NULL: the page does not define it");
-    if (ppv == 0) ss_stop(api, "ppvBits is NULL: the page does not define it");
-    if (ss_arg(5) != 0) ss_stop(api, "hSection is not NULL: a DIB over a file-mapping object is not modelled (decision 0108)");
+    if (pbmi == 0) {
+        ss_warn_once(api, "pbmi is NULL: the page does not define it: NULL, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    if (ppv == 0) {
+        ss_warn_once(api, "ppvBits is NULL: the page does not define it: NULL, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    if (ss_arg(5) != 0) {
+        gdi_unsupported(api, "hSection is not NULL: a DIB over a file-mapping object is not modelled (decision 0108): NULL, ERROR_NOT_SUPPORTED", 0);
+        return;
+    }
     size = (uint32_t)ss_ld(pbmi, 4);
     w = (int32_t)(uint32_t)ss_ld(pbmi + 4u, 4);
     h = (int32_t)(uint32_t)ss_ld(pbmi + 8u, 4);
@@ -1376,31 +1430,57 @@ void ss_imp_CreateDIBSection(void)
     simg = (uint32_t)ss_ld(pbmi + 20u, 4);
     clrused = (uint32_t)ss_ld(pbmi + 32u, 4);
     if (size != SS_GDI_BMIH_SIZE) {
-        snprintf(why, sizeof why, "biSize is %u, not 40 (BITMAPINFOHEADER): the core, V4 and V5 headers are not modelled", (unsigned)size);
-        ss_stop(api, why);
+        snprintf(why, sizeof why, "biSize is %u, not 40 (BITMAPINFOHEADER): the core, V4 and V5 headers are not modelled: NULL, ERROR_NOT_SUPPORTED", (unsigned)size);
+        gdi_unsupported(api, why, 0);
+        return;
     }
-    if (planes != 1) ss_stop(api, "biPlanes is not 1: the page says it must be 1");
-    if (w <= 0 || h == 0) ss_stop(api, "biWidth is not above 0 or biHeight is 0: the page does not define it");
+    if (planes != 1) {
+        ss_warn_once(api, "biPlanes is not 1: the page says it must be 1: NULL, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    if (w <= 0 || h == 0) {
+        ss_warn_once(api, "biWidth is not above 0 or biHeight is 0: the page does not define it: NULL, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) {
-        snprintf(why, sizeof why, "biBitCount is %u: only 1, 4, 8, 16, 24 and 32 are modelled", (unsigned)bpp);
-        ss_stop(api, why);
+        snprintf(why, sizeof why, "biBitCount is %u: only 1, 4, 8, 16, 24 and 32 are modelled: NULL, ERROR_NOT_SUPPORTED", (unsigned)bpp);
+        gdi_unsupported(api, why, 0);
+        return;
     }
     if (comp != SS_GDI_BI_RGB && !(comp == SS_GDI_BI_BITFIELDS && (bpp == 16 || bpp == 32))) {
-        snprintf(why, sizeof why, "biCompression is %u: only BI_RGB, and BI_BITFIELDS for 16 and 32 bits, are modelled", (unsigned)comp);
-        ss_stop(api, why);
+        snprintf(why, sizeof why, "biCompression is %u: only BI_RGB, and BI_BITFIELDS for 16 and 32 bits, are modelled: NULL, ERROR_NOT_SUPPORTED", (unsigned)comp);
+        gdi_unsupported(api, why, 0);
+        return;
     }
     stride = (((uint64_t)(uint32_t)w * bpp + 31u) & ~UINT64_C(31)) >> 3;
     nabs = h < 0 ? (uint64_t)(-(int64_t)h) : (uint64_t)h;
     bytes = stride * nabs;
     if (bytes >= UINT64_C(0x80000000)) ss_stop(api, "the size of the bits is 2 GiB or more: the page gives no rule for it");
-    if (simg != 0 && simg != bytes) ss_stop(api, "biSizeImage is neither 0 nor stride * |biHeight|: the page does not say what the call does with another value");
+    if (simg != 0 && simg != bytes) {
+        ss_warn_once(api, "biSizeImage is neither 0 nor stride * |biHeight|: the page does not say what the call does with another value: NULL, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     if (comp == SS_GDI_BI_BITFIELDS) {
         for (uint32_t i = 0; i < 3; i++) masks[i] = (uint32_t)ss_ld(pbmi + SS_GDI_BMIH_SIZE + 4u * i, 4);
-        if (!std_masks(bpp, masks)) ss_stop(api, "the BI_BITFIELDS masks are not RGB 555, RGB 565 (16 bits) or 8-8-8 (32 bits): the page does not say which masks are valid");
+        if (!std_masks(bpp, masks)) {
+            gdi_unsupported(api, "the BI_BITFIELDS masks are not RGB 555, RGB 565 (16 bits) or 8-8-8 (32 bits): the page does not say which masks are valid: NULL, ERROR_NOT_SUPPORTED", 0);
+            return;
+        }
     } else if (bpp <= 8) {
         maxc = 1u << bpp;
         ncol = clrused ? clrused : maxc;
-        if (ncol > maxc) ss_stop(api, "biClrUsed is above 2^biBitCount: the page does not define it");
+        if (ncol > maxc) {
+            ss_warn_once(api, "biClrUsed is above 2^biBitCount: the page does not define it: NULL, ERROR_INVALID_PARAMETER (assumption)");
+            ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+            R[0] = 0;
+            return;
+        }
     }
     if (!ss_host_size_fits(bytes)) ss_stop(api, "out of memory");
     bits = (uint8_t *)calloc(1, (size_t)bytes);
@@ -1474,7 +1554,11 @@ static void dib_color_table(const char *api, int set)
         R[0] = 0;
         return;
     }
-    if (prgbq == 0) ss_stop(api, "prgbq is NULL: the page does not define it");
+    if (prgbq == 0) {
+        ss_warn_once(api, "prgbq is NULL: the page does not define it: 0 entries set (the failure value of the return, no error code given)");
+        R[0] = 0;
+        return;
+    }
     n = start >= d->ncolors ? 0 : (count < d->ncolors - start ? count : d->ncolors - start);
     for (uint32_t i = 0; i < n; i++) {
         if (set) d->clr[start + i] = (uint32_t)ss_ld(prgbq + 4u * i, 4);
@@ -1518,7 +1602,10 @@ static void set_dc_color(const char *api, int bk)
 
     ss_gdi_check_thread(api);
     dc = drawn_dc(api, R[1], "hdc is a DC of GetDC(NULL): its colours are not modelled (only memory DCs are)");
-    if (!color_plain(c, &rgb)) ss_stop(api, "the colour has a high-order byte other than 0 and 2 (PALETTEINDEX needs a palette: the page does not describe it for this DC)");
+    if (!color_plain(c, &rgb)) {
+        gdi_unsupported(api, "the colour has a high-order byte other than 0 and 2 (PALETTEINDEX needs a palette this DC does not have): CLR_INVALID, ERROR_NOT_SUPPORTED", 0xFFFFFFFFu);
+        return;
+    }
     c = rgb;
     at = bk ? &dc->bk : &dc->text;
     R[0] = *at;
@@ -1542,14 +1629,23 @@ void ss_imp_CreateBrushIndirect(void)
     char why[200];
 
     ss_gdi_check_thread(api);
-    if (p == 0) ss_stop(api, "plbrush is NULL: the page does not define it");
+    if (p == 0) {
+        ss_warn_once(api, "plbrush is NULL: the page does not define it: NULL, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     style = (uint32_t)ss_ld(p, 4);
     color = (uint32_t)ss_ld(p + 4u, 4);
     if (style != SS_GDI_BS_SOLID && style != SS_GDI_BS_HOLLOW) {
-        snprintf(why, sizeof why, "lbStyle is %u: only BS_SOLID (0) and BS_HOLLOW (1) are answered, the hatched and pattern styles need patterns and pixels (decision 0108)", (unsigned)style);
-        ss_stop(api, why);
+        snprintf(why, sizeof why, "lbStyle is %u: only BS_SOLID (0) and BS_HOLLOW (1) are answered, the hatched and pattern styles need patterns and pixels (decision 0108): NULL, ERROR_NOT_SUPPORTED", (unsigned)style);
+        gdi_unsupported(api, why, 0);
+        return;
     }
-    if (style == SS_GDI_BS_SOLID && !color_plain(color, &color)) ss_stop(api, "lbColor has a high-order byte other than 0 and 2 (PALETTEINDEX needs a palette): the page does not describe it for a solid brush");
+    if (style == SS_GDI_BS_SOLID && !color_plain(color, &color)) {
+        gdi_unsupported(api, "lbColor has a high-order byte other than 0 and 2 (PALETTEINDEX needs a palette): NULL, ERROR_NOT_SUPPORTED", 0);
+        return;
+    }
     slot = new_slot(api);
     o = &objs[slot];
     o->u[0] = style;
@@ -1820,24 +1916,58 @@ void ss_imp_CreateIconIndirect(void)
     gdi_obj *m, *c, *o;
 
     ss_gdi_check_thread(api);
-    if (p == 0) ss_stop(api, "piconinfo is NULL: the page does not define it");
+    if (p == 0) {
+        ss_warn_once(api, "piconinfo is NULL: the page does not define it: NULL, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     ficon = (uint32_t)ss_ld(p, 4);
     hx = (uint32_t)ss_ld(p + 4u, 4);
     hy = (uint32_t)ss_ld(p + 8u, 4);
     hmask = ss_ld(p + 16u, 8);
     hcolor = ss_ld(p + 24u, 8);
     m = live_obj(hmask);
-    if (!m || m->kind != SS_GDI_KIND_BITMAP) ss_stop(api, "hbmMask is not a live bitmap of this runtime: the page does not define it");
-    if (m->bm[2] != 1 || m->bm[3] != 1) ss_stop(api, "hbmMask is not a monochrome bitmap (1 plane, 1 bit): the page calls it the icon monochrome mask");
-    if (m->sel) ss_stop(api, "hbmMask is selected into a DC: the page says it should not be and not what the call does then");
+    if (!m || m->kind != SS_GDI_KIND_BITMAP) {
+        ss_warn_once(api, "hbmMask is not a live bitmap of this runtime (NULL or another value): NULL, ERROR_INVALID_HANDLE (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_HANDLE);
+        R[0] = 0;
+        return;
+    }
+    if (m->bm[2] != 1 || m->bm[3] != 1) {
+        ss_warn_once(api, "hbmMask is not a monochrome bitmap (1 plane, 1 bit): the page calls it the icon monochrome mask: NULL, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    if (m->sel) {
+        gdi_unsupported(api, "hbmMask is selected into a DC: the page says it should not be and not what the call does then: NULL, ERROR_NOT_SUPPORTED", 0);
+        return;
+    }
     has_color = hcolor != 0;
     if (has_color) {
         c = live_obj(hcolor);
-        if (!c || c->kind != SS_GDI_KIND_BITMAP) ss_stop(api, "hbmColor is not NULL and not a live bitmap of this runtime: the page does not define it");
-        if (c->sel) ss_stop(api, "hbmColor is selected into a DC: the page says it should not be and not what the call does then");
-        if (c->bm[0] != m->bm[0] || c->bm[1] != m->bm[1]) ss_stop(api, "hbmColor and hbmMask differ in size: the page says that for a colour icon they are the same size");
+        if (!c || c->kind != SS_GDI_KIND_BITMAP) {
+            ss_warn_once(api, "hbmColor is not NULL and not a live bitmap of this runtime: NULL, ERROR_INVALID_HANDLE (assumption)");
+            ss_set_last_error(SS_W32_ERR_INVALID_HANDLE);
+            R[0] = 0;
+            return;
+        }
+        if (c->sel) {
+            gdi_unsupported(api, "hbmColor is selected into a DC: the page says it should not be and not what the call does then: NULL, ERROR_NOT_SUPPORTED", 0);
+            return;
+        }
+        if (c->bm[0] != m->bm[0] || c->bm[1] != m->bm[1]) {
+            ss_warn_once(api, "hbmColor and hbmMask differ in size: the page says that for a colour icon they are the same size: NULL, ERROR_INVALID_PARAMETER (assumption)");
+            ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+            R[0] = 0;
+            return;
+        }
     } else if (m->bm[1] & 1u) {
-        ss_stop(api, "hbmColor is NULL and the height of hbmMask is odd: the page says the mask of a monochrome icon is twice the height of the icon");
+        ss_warn_once(api, "hbmColor is NULL and the height of hbmMask is odd: the page says the mask of a monochrome icon is twice the height of the icon: NULL, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
     }
     slot = new_slot(api);
     o = &objs[slot];
@@ -2321,13 +2451,21 @@ static uint32_t brush_color(const char *api, const char *pre, uint64_t hbr, int 
 
 /* ---- the raster-operation argument ---- */
 
-static uint32_t ternary(const char *api, const char *pre, uint32_t rop, int needs_src)
+/* Validate the guest's ROP before looking up any drawing surfaces. */
+static int ternary(const char *api, uint32_t rop, int has_source, uint32_t *idx)
 {
-    uint32_t idx;
+    const char *why;
 
-    if (!ss_r_rop3_valid(rop & ~UINT32_C(0x40000000), &idx)) pixel_stop(api, pre, "rop is not one of the 256 ternary raster-operation codes of the page (a CAPTUREBLT or NOMIRRORBITMAP flag is accepted and ignored)");
-    if (!needs_src && ss_r_idx_uses_source(idx)) pixel_stop(api, pre, "the raster operation uses a source and this call has none");
-    return idx;
+    if (!ss_r_rop3_valid(rop & ~UINT32_C(0x40000000), idx))
+        why = "unknown ternary raster-operation code: ERROR_INVALID_PARAMETER";
+    else if (!has_source && ss_r_idx_uses_source(*idx))
+        why = "the raster operation requires a source: ERROR_INVALID_PARAMETER";
+    else
+        return 1;
+
+    ss_set_last_error(SS_GDI_ERROR_INVALID_PARAMETER_);
+    ss_warn_once(api, why);
+    return 0;
 }
 
 /* The pattern colour of a ternary operation that uses the brush, taken from the brush selected into the DC. A hollow brush with a pattern operation: nothing is painted (S-hollow-fill). */
@@ -2381,7 +2519,10 @@ static void blit_call(const char *api, const char *pre, uint64_t hdst, int64_t x
     uint64_t n = 0;
     int us;
 
-    idx = ternary(api, pre, rop, 1);
+    if (!ternary(api, rop, 1, &idx)) {
+        R[0] = 0;
+        return;
+    }
     us = ss_r_idx_uses_source(idx);
     get_target(api, pre, hdst, "hdc", &td);
     dd = target_attrs(hdst);
@@ -2786,20 +2927,14 @@ void ss_imp_PatBlt(void)
     uint64_t n;
 
     ss_gdi_check_thread(api);
-    if (!ss_r_rop3_valid(rop & ~UINT32_C(0x40000000), &idx)) {
-        char epre[200];
-        snprintf(epre, sizeof epre, "painting a rectangle with the selected brush (rop 0x%x, %d x %d at (%d, %d))", (unsigned)rop, (int)w, (int)h, (int)x, (int)y);
-        pixel_stop(api, epre, "rop is not one of the 256 ternary raster-operation codes of the page");
+    if (!ternary(api, rop, 0, &idx)) {
+        R[0] = 0;
+        return;
     }
     get_target(api, pre, R[1], "hdc", &t);
     dc = target_attrs(R[1]);
     mode_check(api, pre, dc, "hdc");
     fill_check(api, pre, &t, "hdc");
-    if (ss_r_idx_uses_source(idx)) {
-        ss_set_last_error(SS_GDI_ERROR_INVALID_PARAMETER_);
-        R[0] = 0;
-        return;
-    }
     if (!pattern_of(api, pre, idx, dc, &pat)) {
         R[0] = 1;
         return;
@@ -2839,7 +2974,12 @@ void ss_imp_FillRect(void)
     dc = target_attrs(R[1]);
     mode_check(api, pre, dc, "hDC");
     fill_check(api, pre, &t, "hDC");
-    if (prc == 0) pixel_stop(api, pre, "lprc is NULL: the page does not define it");
+    if (prc == 0) {
+        ss_warn_once(api, "lprc is NULL: the page does not define it: 0, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     cref = brush_color(api, pre, hbr, 1, &hollow);
     l = (int32_t)(uint32_t)ss_ld(prc, 4);
     t_ = (int32_t)(uint32_t)ss_ld(prc + 4u, 4);
@@ -3018,7 +3158,12 @@ void ss_imp_InvertRect(void)
     dc = target_attrs(R[1]);
     mode_check(api, pre, dc, "hDC");
     fill_check(api, pre, &t, "hDC");
-    if (prc == 0) pixel_stop(api, pre, "lprc is NULL: the page does not define it");
+    if (prc == 0) {
+        ss_warn_once(api, "lprc is NULL: the page does not define it: 0, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     l = (int32_t)(uint32_t)ss_ld(prc, 4);
     t_ = (int32_t)(uint32_t)ss_ld(prc + 4u, 4);
     rt = (int32_t)(uint32_t)ss_ld(prc + 8u, 4);
@@ -3170,7 +3315,7 @@ void ss_imp_MoveToEx(void)
     R[0] = 1;
 }
 
-/* gdi32!GetCurrentPositionEx: BOOL f(HDC hdc rcx, LPPOINT lppt rdx). Learn: "retrieves the current position in logical coordinates"; nonzero on success. A NULL lppt has no result on the page: stop. */
+/* gdi32!GetCurrentPositionEx: BOOL f(HDC hdc rcx, LPPOINT lppt rdx). Learn: "retrieves the current position in logical coordinates"; nonzero on success. A NULL lppt has no result on the page: FALSE and ERROR_INVALID_PARAMETER (assumption). */
 void ss_imp_GetCurrentPositionEx(void)
 {
     static const char api[] = "GetCurrentPositionEx";
@@ -3179,7 +3324,12 @@ void ss_imp_GetCurrentPositionEx(void)
 
     ss_gdi_check_thread(api);
     if (!attr_dc(api, R[1], &dc)) return;
-    if (lppt == 0) ss_stop(api, "lppt is NULL: the page does not define it (decision 0111)");
+    if (lppt == 0) {
+        ss_warn_once(api, "lppt is NULL: the page does not define it (decision 0111): FALSE, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     write_point(lppt, dc->pos[0], dc->pos[1]);
     R[0] = 1;
 }
@@ -3306,7 +3456,12 @@ void ss_imp_GetWindowOrgEx(void)
 
     ss_gdi_check_thread(api);
     if (!attr_dc(api, R[1], &dc)) return;
-    if (lppt == 0) ss_stop(api, "lppoint is NULL: the page does not define it (decision 0111)");
+    if (lppt == 0) {
+        ss_warn_once(api, "lppoint is NULL: the page does not define it (decision 0111): FALSE, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     write_point(lppt, dc->worg[0], dc->worg[1]);
     R[0] = 1;
 }
@@ -3352,8 +3507,18 @@ void ss_imp_LPtoDP(void)
             ss_stop(api, why);
         }
     }
-    if (p == 0) ss_stop(api, "lppt is NULL: the page does not define it (decision 0111)");
-    if (c <= 0) ss_stop(api, "c is not positive: the page does not define it (decision 0111)");
+    if (p == 0) {
+        ss_warn_once(api, "lppt is NULL: the page does not define it (decision 0111): FALSE, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    if (c <= 0) {
+        ss_warn_once(api, "c is not positive: the page does not define it (decision 0111): FALSE, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     for (int pass = 0; pass < 2; pass++) {
         for (int32_t i = 0; i < c; i++) {
             int64_t d[2];
@@ -3404,7 +3569,12 @@ void ss_imp_GetBrushOrgEx(void)
 
     ss_gdi_check_thread(api);
     if (!attr_dc(api, R[1], &dc)) return;
-    if (lppt == 0) ss_stop(api, "lppt is NULL: the page does not define it (decision 0111)");
+    if (lppt == 0) {
+        ss_warn_once(api, "lppt is NULL: the page does not define it (decision 0111): FALSE, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     write_point(lppt, dc->borg[0], dc->borg[1]);
     R[0] = 1;
 }
@@ -3549,7 +3719,12 @@ void ss_imp_GetClipBox(void)
         snprintf(why, sizeof why, "the mapping mode is %u, not MM_TEXT: the extents of the other modes are not on the pages", (unsigned)dc->map_mode);
         ss_stop(api, why);
     }
-    if (p == 0) ss_stop(api, "lprect is NULL: the page does not define it (decision 0111)");
+    if (p == 0) {
+        ss_warn_once(api, "lprect is NULL: the page does not define it (decision 0111): ERROR (0), ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     b = live_obj(dc->bmp);
     if (!b || b->kind != SS_GDI_KIND_BITMAP) ss_stop(api, "the bitmap selected into the DC is gone");
     wd = (int64_t)b->bm[0];
@@ -3620,7 +3795,10 @@ void ss_imp_CreateSolidBrush(void)
     gdi_obj *o;
 
     ss_gdi_check_thread(api);
-    if (!color_plain(color, &color)) ss_stop(api, "color has a high-order byte other than 0 and 2 (PALETTEINDEX needs a palette): the page does not describe it");
+    if (!color_plain(color, &color)) {
+        gdi_unsupported(api, "color has a high-order byte other than 0 and 2 (PALETTEINDEX needs a palette): NULL, ERROR_NOT_SUPPORTED", 0);
+        return;
+    }
     slot = new_slot(api);
     o = &objs[slot];
     o->u[0] = SS_GDI_BS_SOLID;
@@ -3645,16 +3823,30 @@ void ss_imp_CreatePenIndirect(void)
     char why[140];
 
     ss_gdi_check_thread(api);
-    if (p == 0) ss_stop(api, "plpen is NULL: the page does not define it");
+    if (p == 0) {
+        ss_warn_once(api, "plpen is NULL: the page does not define it: NULL, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     style = (uint32_t)ss_ld(p, 4);
     width = (int32_t)(uint32_t)ss_ld(p + 4u, 4);
     color = (uint32_t)ss_ld(p + 12u, 4);
     if (style > SS_GDI_PS_INSIDEFRAME) {
-        snprintf(why, sizeof why, "lopnStyle is %u: only PS_SOLID to PS_INSIDEFRAME (0 to 6) are answered", (unsigned)style);
-        ss_stop(api, why);
+        snprintf(why, sizeof why, "lopnStyle is %u: only PS_SOLID to PS_INSIDEFRAME (0 to 6) are answered: NULL, ERROR_NOT_SUPPORTED", (unsigned)style);
+        gdi_unsupported(api, why, 0);
+        return;
     }
-    if (width < 0) ss_stop(api, "lopnWidth.x is negative: the page does not define it");
-    if (!color_plain(color, &color)) ss_stop(api, "lopnColor has a high-order byte other than 0 and 2 (PALETTEINDEX needs a palette): the page does not describe it");
+    if (width < 0) {
+        ss_warn_once(api, "lopnWidth.x is negative: the page does not define it: NULL, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    if (!color_plain(color, &color)) {
+        gdi_unsupported(api, "lopnColor has a high-order byte other than 0 and 2 (PALETTEINDEX needs a palette): NULL, ERROR_NOT_SUPPORTED", 0);
+        return;
+    }
     slot = new_slot(api);
     o = &objs[slot];
     o->u[0] = style;
@@ -3669,7 +3861,7 @@ void ss_imp_CreatePenIndirect(void)
  * palette"; the return value is "the number of entries retrieved from the logical palette", zero on failure; "If the nEntries parameter specifies more entries than exist in the palette, the remaining members of the
  * PALETTEENTRY structure are not altered". Learn (PALETTEENTRY): four bytes peRed, peGreen, peBlue, peFlags. Answered: a live palette made by CreatePalette (its 16 entries are kept) and a non-NULL pPalEntries:
  * min(cEntries, 16 - iStart) entries from iStart are copied (4 bytes each) and that number returned (0 when iStart is 16 or more). The page's sentence about a NULL handle or pointer is garbled (it returns the number of
- * entries in the palette for one of them): a NULL hpal or pPalEntries stops. A halftone palette (its entries are an implementation detail), the default palette of a memory DC and any other handle stop. */
+ * entries in the palette for one of them): a NULL hpal or pPalEntries is 0 with a warning (Issue #3046). A halftone palette (its entries are an implementation detail), the default palette of a memory DC and any other handle stop. */
 void ss_imp_GetPaletteEntries(void)
 {
     static const char api[] = "GetPaletteEntries";
@@ -3678,8 +3870,18 @@ void ss_imp_GetPaletteEntries(void)
     gdi_obj *o;
 
     ss_gdi_check_thread(api);
-    if (h == 0) ss_stop(api, "hpal is NULL: the page's sentence for it is garbled and defines no result (decision 0111)");
-    if (out == 0) ss_stop(api, "pPalEntries is NULL: the page's sentence for it is garbled and defines no result (decision 0111)");
+    if (h == 0) {
+        ss_warn_once(api, "hpal is NULL: the page's sentence for it is garbled and defines no result (decision 0111): 0 entries, ERROR_INVALID_HANDLE (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_HANDLE);
+        R[0] = 0;
+        return;
+    }
+    if (out == 0) {
+        ss_warn_once(api, "pPalEntries is NULL: the page's sentence for it is garbled and defines no result (decision 0111): 0 entries, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     o = live_obj(h);
     if (!o || o->kind != SS_GDI_KIND_PALETTE) ss_stop(api, "hpal is not a live palette made by CreatePalette: the default palette of a memory DC and the other handles have no entries here");
     if (o->flags & GF_OPAQUE_PAL) ss_stop(api, "hpal is a halftone palette: the page says its entries are an implementation detail");
@@ -3751,7 +3953,7 @@ void ss_imp_DestroyCursor(void) { destroy_icon_or_cursor("DestroyCursor", 1); }
  * members of ICONINFO. The calling application must manage these bitmaps and delete them with DeleteObject call"; nonzero on success. Learn (ICONINFO): fIcon TRUE for an icon, FALSE for a cursor; "If this structure
  * defines an icon, the hot spot is always in the center of the icon". Answered: a live cursor made by CreateIconIndirect (fIcon FALSE): fIcon, the hot spot it was given, and two new bitmaps of this table, like
  * the ones CreateBitmap and CreateCompatibleBitmap make (no pixels): hbmMask a monochrome bitmap of the size of the mask given at creation, hbmColor (only if a colour bitmap was given) a colour bitmap of the
- * virtual display's format and the same size (the page gives neither format: a READING). An icon made by CreateIconIndirect (fIcon TRUE: the hot spot "in the center" is not given as a number), a shared handle, NULL and a NULL piconinfo stop.
+ * virtual display's format and the same size (the page gives neither format: a READING). An icon made by CreateIconIndirect (fIcon TRUE: the hot spot "in the center" is not given as a number) and a shared handle stop; a NULL piconinfo returns 0 with ERROR_INVALID_PARAMETER, and a NULL hIcon returns 0 with ERROR_INVALID_HANDLE (assumption).
  * Decision 0118 wall 8 (PROVISIONAL): the shared icon of LoadIconW(hInstance, name) (GF_MODICON) is answered: fIcon TRUE, the hot spot (w / 2, h / 2) taken from the page's "always in the center" (a READING; the
  * page gives no number and says the member is ignored for an icon), hbmMask a monochrome bitmap and, for a colour icon, hbmColor a colour bitmap of the virtual display's format, both the size of the chosen entry (the ICONINFO page:
  * "the hbmMask and hbmColor bitmaps are the same size, each of which is the size of the icon"); for a monochrome entry hbmMask is twice the height and hbmColor NULL. New bitmaps every call, to be deleted by the guest. */
@@ -3764,9 +3966,20 @@ void ss_imp_GetIconInfo(void)
     int has_color;
 
     ss_gdi_check_thread(api);
-    if (p == 0) ss_stop(api, "piconinfo is NULL: the page does not define it");
+    if (p == 0) {
+        ss_warn_once(api, "piconinfo is NULL: the page does not define it: 0, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    if (h == 0) {
+        ss_warn_once(api, "hIcon is NULL: the page does not define it: 0, ERROR_INVALID_HANDLE (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_HANDLE);
+        R[0] = 0;
+        return;
+    }
     o = live_obj(h);
-    if (!o || (o->kind != SS_GDI_KIND_ICONCUR && !(o->kind == SS_GDI_KIND_ICON && (o->flags & GF_MODICON)))) ss_stop(api, "hIcon is not an icon or cursor made by CreateIconIndirect (a shared handle, NULL, a deleted object or another kind): the page defines no result for it");
+    if (!o || (o->kind != SS_GDI_KIND_ICONCUR && !(o->kind == SS_GDI_KIND_ICON && (o->flags & GF_MODICON)))) ss_stop(api, "hIcon is not an icon or cursor made by CreateIconIndirect (a shared handle, a deleted object or another kind): the page defines no result for it");
     if (o->u[0] && o->kind == SS_GDI_KIND_ICONCUR) ss_stop(api, "hIcon is an icon (fIcon TRUE): its hot spot is 'always in the center' on the page, with no number (decision 0111)");
     w = o->u[3];
     ht = o->u[4];
@@ -3974,40 +4187,66 @@ GDI_STOP(FrameRgn, GDI_WHY_DRAW)
 /* ---- Decision 0126: the DIB transfers, the pixel calls, the pen and the rectangles (the part of the model that follows the Learn pages named in the block comment above) ---- */
 
 /* The image of a DIB passed by the guest (BITMAPINFO + bits) as a surface view: a 40-byte BITMAPINFOHEADER, one plane, 1, 4, 8, 24 or 32 bits (8 and less with a colour table of iUsage DIB_RGB_COLORS), BI_RGB (or
- * BI_BITFIELDS with the 8-8-8 masks for 32 bits). Anything else stops (JPEG and PNG are the stop (d')). `ct` receives the colour table (256 entries). */
-static void dib_image(const char *api, const char *pre, uint64_t pbmi, uint64_t bits, uint32_t usage, uint32_t start, uint32_t clines, int whole, ss_rsurf *v, uint32_t ct[256], int32_t *height_out)
+ * BI_BITFIELDS with the 8-8-8 masks for 32 bits). Anything else is a request this runtime does not answer (JPEG and PNG are the stop (d') of decision 0126 and fail here, Issue #3046): the failure is set
+ * (ss_warn_once, ERROR_NOT_SUPPORTED or ERROR_INVALID_PARAMETER), R[0] is 0 and the function returns 0, and the caller returns 0 as the page says. Only a 2 GiB image stops (a resource limit, as out of memory).
+ * `ct` receives the colour table (256 entries). Returns 1 when `v` is set. */
+static int dib_image(const char *api, uint64_t pbmi, uint64_t bits, uint32_t usage, uint32_t start, uint32_t clines, int whole, ss_rsurf *v, uint32_t ct[256], int32_t *height_out)
 {
     uint32_t size, bpp, comp, ncol = 0, clrused, masks[3] = { 0, 0, 0 };
     int32_t w, h;
     uint64_t stride, nabs, bytes, ctab;
 
-    if (pbmi == 0 || bits == 0) pixel_stop(api, pre, "lpbmi or lpBits is NULL: the page does not define it");
     size = (uint32_t)ss_ld(pbmi, 4);
     w = (int32_t)(uint32_t)ss_ld(pbmi + 4u, 4);
     h = (int32_t)(uint32_t)ss_ld(pbmi + 8u, 4);
     bpp = (uint32_t)ss_ld(pbmi + 14u, 2);
     comp = (uint32_t)ss_ld(pbmi + 16u, 4);
     clrused = (uint32_t)ss_ld(pbmi + 32u, 4);
-    if (size != SS_GDI_BMIH_SIZE) pixel_stop(api, pre, "biSize is not 40: the core, V4 and V5 headers (and JPEG or PNG data) are not modelled (stop condition (d') of decision 0126)");
-    if ((uint32_t)ss_ld(pbmi + 12u, 2) != 1 || w <= 0 || h == 0) pixel_stop(api, pre, "biPlanes is not 1, biWidth is not above 0 or biHeight is 0: the page does not define it");
-    if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 24 && bpp != 32) pixel_stop(api, pre, "biBitCount is not 1, 4, 8, 24 or 32: the 16-bit forms (5-5-5, 5-6-5) have no page for the conversion to a colour");
-    if (comp != SS_GDI_BI_RGB && !(comp == SS_GDI_BI_BITFIELDS && bpp == 32)) pixel_stop(api, pre, "biCompression is not BI_RGB (or BI_BITFIELDS for 32 bits): compressed and RLE images are not modelled");
-    if (usage != SS_GDI_DIB_RGB_COLORS) pixel_stop(api, pre, "iUsage is not DIB_RGB_COLORS: DIB_PAL_COLORS needs the logical palette of the DC");
+    if (size != SS_GDI_BMIH_SIZE) {
+        gdi_unsupported(api, "biSize is not 40: the core, V4 and V5 headers (and JPEG or PNG data) are not modelled (stop condition (d') of decision 0126): 0, ERROR_NOT_SUPPORTED", 0);
+        return 0;
+    }
+    if ((uint32_t)ss_ld(pbmi + 12u, 2) != 1 || w <= 0 || h == 0) {
+        ss_warn_once(api, "biPlanes is not 1, biWidth is not above 0 or biHeight is 0: the page does not define it: 0, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return 0;
+    }
+    if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 24 && bpp != 32) {
+        gdi_unsupported(api, "biBitCount is not 1, 4, 8, 24 or 32: the 16-bit forms (5-5-5, 5-6-5) have no page for the conversion to a colour: 0, ERROR_NOT_SUPPORTED", 0);
+        return 0;
+    }
+    if (comp != SS_GDI_BI_RGB && !(comp == SS_GDI_BI_BITFIELDS && bpp == 32)) {
+        gdi_unsupported(api, "biCompression is not BI_RGB (or BI_BITFIELDS for 32 bits): compressed and RLE images are not modelled: 0, ERROR_NOT_SUPPORTED", 0);
+        return 0;
+    }
+    if (usage != SS_GDI_DIB_RGB_COLORS) {
+        gdi_unsupported(api, "iUsage is not DIB_RGB_COLORS: DIB_PAL_COLORS needs the logical palette of the DC: 0, ERROR_NOT_SUPPORTED", 0);
+        return 0;
+    }
     ctab = pbmi + SS_GDI_BMIH_SIZE;
     if (comp == SS_GDI_BI_BITFIELDS) {
         for (uint32_t i = 0; i < 3; i++) masks[i] = (uint32_t)ss_ld(ctab + 4u * i, 4);
-        if (masks[0] != 0x00FF0000u || masks[1] != 0x0000FF00u || masks[2] != 0x000000FFu) pixel_stop(api, pre, "the BI_BITFIELDS masks are not the 8-8-8 layout: the other layouts have no page for the conversion to a colour");
+        if (masks[0] != 0x00FF0000u || masks[1] != 0x0000FF00u || masks[2] != 0x000000FFu) {
+            gdi_unsupported(api, "the BI_BITFIELDS masks are not the 8-8-8 layout: the other layouts have no page for the conversion to a colour: 0, ERROR_NOT_SUPPORTED", 0);
+            return 0;
+        }
     } else if (bpp <= 8) {
         uint32_t maxc = 1u << bpp;
 
         ncol = clrused ? clrused : maxc;
-        if (ncol > maxc) pixel_stop(api, pre, "biClrUsed is above 2^biBitCount: the page does not define it");
+        if (ncol > maxc) {
+            ss_warn_once(api, "biClrUsed is above 2^biBitCount: the page does not define it: 0, ERROR_INVALID_PARAMETER (assumption)");
+            ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+            R[0] = 0;
+            return 0;
+        }
         for (uint32_t i = 0; i < ncol; i++) ct[i] = (uint32_t)ss_ld(ctab + 4u * i, 4);
     }
     stride = (((uint64_t)(uint32_t)w * bpp + 31u) & ~UINT64_C(31)) >> 3;
     nabs = h < 0 ? (uint64_t)(-(int64_t)h) : (uint64_t)h;
     bytes = stride * nabs;
-    if (bytes >= UINT64_C(0x80000000)) pixel_stop(api, pre, "the image is 2 GiB or more: the page gives no rule for it");
+    if (bytes >= UINT64_C(0x80000000)) ss_stop(api, "the image is 2 GiB or more: the page gives no rule for it");
     (void)start;
     (void)clines;
     (void)whole;
@@ -4026,6 +4265,7 @@ static void dib_image(const char *api, const char *pre, uint64_t pbmi, uint64_t 
     v->bottom_up = h > 0;
     v->keep_x = 1;   /* the guest's image is a DIB like a DIB section: a same-format SRCCOPY copies the unused byte too (decision 0111 wall 6, the memcpy of StretchDIBits) */
     *height_out = h;
+    return 1;
 }
 
 /* gdi32!StretchDIBits: int f(HDC hdc rcx, int xDest edx, int yDest r8d, int DestWidth r9d, int DestHeight [5], int xSrc [6], int ySrc [7], int SrcWidth [8], int SrcHeight [9], const VOID *lpBits [10], const
@@ -4057,12 +4297,24 @@ void ss_imp_StretchDIBits(void)
     static const char pre[] = "pixel transfer from a DIB";
 
     ss_gdi_check_thread(api);
-    idx = ternary(api, pre, rop, 1);
+    if (!ternary(api, rop, 1, &idx)) {
+        R[0] = 0;
+        return;
+    }
     get_target(api, pre, R[1], "hdc", &t);
     dc = target_attrs(R[1]);
     mode_check(api, pre, dc, "hdc");
     fill_check(api, pre, &t, "hdc");
-    dib_image(api, pre, pbmi, bits, usage, 0, 0, 0, &img, ct, &hdr_h);
+    if (pbmi == 0 || bits == 0) {
+        ss_warn_once(api, "lpBits or lpbmi is NULL: the page does not define it: 0, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    if (!dib_image(api, pbmi, bits, usage, 0, 0, 0, &img, ct, &hdr_h)) {
+        R[0] = 0;
+        return;
+    }
     if (!pattern_of(api, pre, idx, dc, &pat)) {
         R[0] = 0;
         return;
@@ -4148,9 +4400,21 @@ void ss_imp_SetDIBitsToDevice(void)
     dc = target_attrs(R[1]);
     mode_check(api, pre, dc, "hdc");
     fill_check(api, pre, &t, "hdc");
-    dib_image(api, pre, pbmi, bits, usage, start, nl, 1, &img, ct, &hdr_h);
+    if (pbmi == 0 || bits == 0) {
+        ss_warn_once(api, "lpvBits or lpbmi is NULL: the page does not define it: 0, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    if (!dib_image(api, pbmi, bits, usage, start, nl, 1, &img, ct, &hdr_h)) {
+        R[0] = 0;
+        return;
+    }
     nrows = (int64_t)img.height;
-    if (start != 0 || (int64_t)nl != nrows) pixel_stop(api, pre, "StartScan is not 0 or cLines is not all the rows of the image: a banded call is not modelled (S-banding)");
+    if (start != 0 || (int64_t)nl != nrows) {
+        gdi_unsupported(api, "StartScan is not 0 or cLines is not all the rows of the image: a banded call is not modelled (S-banding): 0, ERROR_NOT_SUPPORTED", 0);
+        return;
+    }
     R[0] = 0;
     if (w == 0 || h == 0 || !target_live(api, &t)) return;
     /* the source rectangle: x from xSrc; y counts up from the lower-left corner of the image, so the rows [ys, ys + h) from the bottom are the image rows [nrows - ys - h, nrows - ys) from the top */
@@ -4289,7 +4553,12 @@ static void bitmap_bits(const char *api, int set)
     ss_gdi_check_thread(api);
     snprintf(pre, sizeof pre, "%s of bitmap 0x%" PRIx64 ", %u bytes", api, h, (unsigned)cb);
     o = ddb_arg(api, pre, h, &v);
-    if (buf == 0) pixel_stop(api, pre, "the buffer is NULL: the page does not define it");
+    if (buf == 0) {
+        ss_warn_once(api, "the buffer is NULL: the page does not define it: 0, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     ws = ddb_word_stride(o);
     total = ws * o->bm[1];
     if (cb > total) cb = total;
@@ -4356,7 +4625,8 @@ void ss_imp_GetBitmapBits(void) { bitmap_bits("GetBitmapBits", 0); }
  * context to which it is drawn. Pixels represented by a 0 bit are drawn with the current text color; pixels represented by a 1 bit are drawn with the current background color". Answered: hbm a live device-dependent bitmap of
  * 8 x 8 pixels, 1 plane, 1 bit (the guest's): a new brush handle of the kind of CreateBrushIndirect with style BS_PATTERN; the table keeps a COPY of the eight rows (S-patternbrush-copy: a choice without a source; the page does not say
  * whether later writes to the bitmap reach the brush). The page does not say how a pattern is laid on the surface (the brush origin, SetBrushOrgEx, is the Learn page's) and no pixel of a pattern fill is written: a fill, PatBlt or
- * BitBlt with a pattern operation that uses such a brush stops by name (brush_color). Every other bitmap (a colour one, another size, a DIB section, a handle that is not a live bitmap) stops: the page names no failure case. */
+ * BitBlt with a pattern operation that uses such a brush stops by name (brush_color). Every other bitmap (a colour one, another size, a DIB section) returns NULL with ERROR_NOT_SUPPORTED, and a handle that is not a live bitmap
+ * returns NULL with ERROR_INVALID_HANDLE; each prints one "fle-warn:" line per API (Issue #3046). The page names no error code for either, so both codes are this runtime's choice. */
 void ss_imp_CreatePatternBrush(void)
 {
     static const char api[] = "CreatePatternBrush";
@@ -4367,9 +4637,13 @@ void ss_imp_CreatePatternBrush(void)
 
     ss_gdi_check_thread(api);
     o = live_obj(h);
-    if (!o || o->kind != SS_GDI_KIND_BITMAP) ss_stop(api, "hbm is not a live bitmap of this runtime: the page does not define it");
-    if (o->fmt == SS_GDI_BMP_DIB) ss_stop(api, "hbm is a DIB section: only the 8-by-8 monochrome device-dependent bitmap of the guest is answered");
-    if (o->bm[0] != 8 || o->bm[1] != 8 || o->bm[2] != 1 || o->bm[3] != 1) ss_stop(api, "hbm is not 8 by 8 pixels, 1 plane, 1 bit: only the monochrome pattern of the guest is answered");
+    if (!o || o->kind != SS_GDI_KIND_BITMAP) { ss_warn_once(api, "hbm is not a live bitmap of this runtime: NULL, ERROR_INVALID_HANDLE"); ss_set_last_error(SS_W32_ERR_INVALID_HANDLE); R[0] = 0; return; }
+    if (o->fmt == SS_GDI_BMP_DIB || o->bm[0] != 8 || o->bm[1] != 8 || o->bm[2] != 1 || o->bm[3] != 1) {
+        ss_warn_once(api, "hbm is not the 8 by 8 monochrome device-dependent bitmap this runtime answers (a DIB section, another size, or colour): NULL, ERROR_NOT_SUPPORTED (Issue #3046)");
+        ss_set_last_error(SS_W32_ERR_NOT_SUPPORTED);
+        R[0] = 0;
+        return;
+    }
     if (!ddb_view(o, &v)) ss_stop(api, "out of memory for the pixels of a device-dependent bitmap");
     for (uint32_t row = 0; row < 8; row++) rows[row >> 2] |= (uint32_t)v.bits[(uint64_t)row * v.stride] << (8u * (row & 3u));
     slot = new_slot(api);
@@ -4531,8 +4805,19 @@ void ss_imp_FrameRect(void)
     dc = target_attrs(R[1]);
     mode_check(api, pre, dc, "hDC");
     fill_check(api, pre, &t, "hDC");
-    if (prc == 0) pixel_stop(api, pre, "lprc is NULL: the page does not define it");
-    if (hbr <= SS_GDI_SYS_COLOR_COUNT) pixel_stop(api, pre, "hbr is a system colour index plus 1 or NULL: the page asks for a brush");
+    if (prc == 0) {
+        ss_warn_once(api, "lprc is NULL: the page does not define it: 0, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    if (hbr == 0) {
+        ss_warn_once(api, "hbr is NULL: the page asks for a brush and defines no result for NULL: 0, ERROR_INVALID_HANDLE (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_HANDLE);
+        R[0] = 0;
+        return;
+    }
+    if (hbr <= SS_GDI_SYS_COLOR_COUNT) pixel_stop(api, pre, "hbr is a system colour index plus 1: the page asks for a brush");
     col = brush_color(api, pre, hbr, 0, &hollow);
     l = (int32_t)(uint32_t)ss_ld(prc, 4);
     t_ = (int32_t)(uint32_t)ss_ld(prc + 4u, 4);
@@ -4566,11 +4851,20 @@ void ss_imp_CreatePen(void)
 
     ss_gdi_check_thread(api);
     if (style < 0 || style > SS_GDI_PS_INSIDEFRAME) {
-        snprintf(why, sizeof why, "iStyle is %d: only PS_SOLID to PS_INSIDEFRAME (0 to 6) are answered", (int)style);
-        ss_stop(api, why);
+        snprintf(why, sizeof why, "iStyle is %d: only PS_SOLID to PS_INSIDEFRAME (0 to 6) are answered: NULL, ERROR_NOT_SUPPORTED", (int)style);
+        gdi_unsupported(api, why, 0);
+        return;
     }
-    if (width < 0) ss_stop(api, "cWidth is negative: the page does not define it");
-    if (!color_plain(color, &color)) ss_stop(api, "color has a high-order byte other than 0 and 2 (PALETTEINDEX needs a palette): the page does not describe it");
+    if (width < 0) {
+        ss_warn_once(api, "cWidth is negative: the page does not define it: NULL, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    if (!color_plain(color, &color)) {
+        gdi_unsupported(api, "color has a high-order byte other than 0 and 2 (PALETTEINDEX needs a palette): NULL, ERROR_NOT_SUPPORTED", 0);
+        return;
+    }
     if (width > 1 && style >= 1 && style <= 4) style = SS_GDI_PS_SOLID;
     slot = new_slot(api);
     o = &objs[slot];
@@ -4605,15 +4899,23 @@ void ss_imp_SetDIBits(void)
 
     ss_gdi_check_thread(api);
     snprintf(pre, sizeof pre, "SetDIBits of bitmap 0x%" PRIx64 " (start %u, cLines %u, usage %u)", hbm, (unsigned)start, (unsigned)nl, (unsigned)usage);
+    R[0] = 0;
+    if (pbmi == 0 || bits == 0) {
+        ss_warn_once(api, "lpvBits or lpbmi is NULL: the page does not define it: 0, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        return;
+    }
     o = ddb_arg(api, pre, hbm, &v);
     if (!ss_r_direct(&v) && v.bpp != 1) pixel_stop(api, pre, "the bitmap has a format that cannot be written");
-    dib_image(api, pre, pbmi, bits, usage, start, nl, 0, &img, ct, &hdr_h);
-    R[0] = 0;
+    if (!dib_image(api, pbmi, bits, usage, start, nl, 0, &img, ct, &hdr_h)) return;
     if (o->sel) {
         ss_set_last_error(SS_GDI_ERROR_INVALID_PARAMETER_);
         return;
     }
-    if (img.width != v.width) pixel_stop(api, pre, "the width of the DIB differs from the width of the bitmap: the page does not say what is stored");
+    if (img.width != v.width) {
+        gdi_unsupported(api, "the width of the DIB differs from the width of the bitmap: the page does not say what is stored: 0, ERROR_NOT_SUPPORTED", 0);
+        return;
+    }
     if ((uint64_t)start + nl > img.height) {
         ss_set_last_error(SS_GDI_ERROR_INVALID_PARAMETER_);
         return;
@@ -4648,10 +4950,10 @@ void ss_imp_SetDIBits(void)
  * bitmap"; "If the lpvBits parameter is NULL and GetDIBits successfully fills the BITMAPINFO structure, the return value is nonzero"; "If lpvBits is NULL and the bit count member of BITMAPINFO is initialized to zero,
  * GetDIBits fills in a BITMAPINFOHEADER ... without the color table"; "If the lpvBits parameter is a valid pointer, the first six members of the BITMAPINFOHEADER structure must be initialized to specify the size and
  * format of the DIB"; "If the requested format for the DIB matches its internal format, the RGB values for the bitmap are copied. If the requested format doesn't match the internal format, a color table is
- * synthesized" (1 bpp: black and white; 4 and 8 bpp: tables the pages describe in words: they stop; 24 bpp: none). Answered: a DDB not selected into a DC; (1) lpvBits NULL and biBitCount 0: the header is filled
+ * synthesized" (1 bpp: black and white; 4 and 8 bpp: tables the pages describe in words: not modelled; 24 bpp: none). Answered: a DDB not selected into a DC; (1) lpvBits NULL and biBitCount 0: the header is filled
  * (biSize 40, biWidth, biHeight = the positive height of a bottom-up image, biPlanes 1, biBitCount of the bitmap, BI_RGB, biSizeImage 0, the rest 0) and 1 is returned; (2) lpvBits given and a requested 24- or 32-bit
  * BI_RGB DIB (biBitCount 24 or 32, biPlanes 1, biWidth equal to the bitmap's, biHeight not 0): the lines [start, start + cLines) are written (bottom-up for a positive height, top-down for a negative one) and their
- * number returned; a monochrome bitmap converted to a 24- or 32-bit DIB gives black (bit 0) and white (bit 1) (S-ddb-mono-convert). Every other request stops (the colour tables of 4 and 8 bits, a different width). */
+ * number returned; a monochrome bitmap converted to a 24- or 32-bit DIB gives black (bit 0) and white (bit 1) (S-ddb-mono-convert). Every other request is not modelled (the colour tables of 4 and 8 bits, a different width, DIB_PAL_COLORS): it returns 0 with ERROR_NOT_SUPPORTED and prints its "fle-warn:" line (Issue #3046). */
 void ss_imp_GetDIBits(void)
 {
     static const char api[] = "GetDIBits";
@@ -4664,16 +4966,30 @@ void ss_imp_GetDIBits(void)
     ss_gdi_check_thread(api);
     snprintf(pre, sizeof pre, "GetDIBits of bitmap 0x%" PRIx64 " (start %u, cLines %u, lpvBits %s, usage %u)", hbm, (unsigned)start, (unsigned)nl, bits ? "given" : "NULL", (unsigned)usage);
     o = ddb_arg(api, pre, hbm, &v);
-    if (pbmi == 0) pixel_stop(api, pre, "lpbmi is NULL: the page does not define it");
-    if (usage != SS_GDI_DIB_RGB_COLORS) pixel_stop(api, pre, "usage is not DIB_RGB_COLORS: DIB_PAL_COLORS needs the logical palette of the DC");
+    if (pbmi == 0) {
+        ss_warn_once(api, "lpbmi is NULL: the page does not define it: 0, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    if (usage != SS_GDI_DIB_RGB_COLORS) {
+        gdi_unsupported(api, "usage is not DIB_RGB_COLORS: DIB_PAL_COLORS needs the logical palette of the DC: 0, ERROR_NOT_SUPPORTED", 0);
+        return;
+    }
     if (o->sel) {
         ss_set_last_error(SS_GDI_ERROR_INVALID_PARAMETER_);
         R[0] = 0;
         return;
     }
-    if ((uint32_t)ss_ld(pbmi, 4) != SS_GDI_BMIH_SIZE) pixel_stop(api, pre, "biSize is not 40: the core header is not modelled");
+    if ((uint32_t)ss_ld(pbmi, 4) != SS_GDI_BMIH_SIZE) {
+        gdi_unsupported(api, "biSize is not 40: the core header is not modelled: 0, ERROR_NOT_SUPPORTED", 0);
+        return;
+    }
     if (bits == 0) {
-        if ((uint32_t)ss_ld(pbmi + 14u, 2) != 0) pixel_stop(api, pre, "lpvBits is NULL and biBitCount is not 0: the synthesized colour table of the page is not modelled");
+        if ((uint32_t)ss_ld(pbmi + 14u, 2) != 0) {
+            gdi_unsupported(api, "lpvBits is NULL and biBitCount is not 0: the synthesized colour table of the page is not modelled: 0, ERROR_NOT_SUPPORTED", 0);
+            return;
+        }
         ss_st(pbmi + 4u, 4, v.width);
         ss_st(pbmi + 8u, 4, v.height);                 /* a positive height: a bottom-up DIB, the form of a DDB's rows from the bottom (the page's lower-left origin) */
         ss_st(pbmi + 12u, 2, 1);
@@ -4690,9 +5006,14 @@ void ss_imp_GetDIBits(void)
         uint64_t stride;
         uint32_t rows, done = 0;
 
-        if ((bpp != 24 && bpp != 32) || comp != SS_GDI_BI_RGB || (uint32_t)ss_ld(pbmi + 12u, 2) != 1 || h == 0)
-            pixel_stop(api, pre, "the requested DIB is not a 24- or 32-bit BI_RGB one of one plane: the colour tables synthesized for the other formats are described in words only");
-        if (w != v.width) pixel_stop(api, pre, "biWidth differs from the width of the bitmap: the page does not say what is copied");
+        if ((bpp != 24 && bpp != 32) || comp != SS_GDI_BI_RGB || (uint32_t)ss_ld(pbmi + 12u, 2) != 1 || h == 0) {
+            gdi_unsupported(api, "the requested DIB is not a 24- or 32-bit BI_RGB one of one plane: the colour tables synthesized for the other formats are not modelled: 0, ERROR_NOT_SUPPORTED", 0);
+            return;
+        }
+        if (w != v.width) {
+            gdi_unsupported(api, "biWidth differs from the width of the bitmap: the page does not say what is copied: 0, ERROR_NOT_SUPPORTED", 0);
+            return;
+        }
         stride = (((uint64_t)w * bpp + 31u) & ~UINT64_C(31)) >> 3;
         rows = h < 0 ? (uint32_t)(-(int64_t)h) : (uint32_t)h;
         if ((uint64_t)start + nl > v.height || nl > rows) {
@@ -5153,8 +5474,18 @@ static void tf_extent(const char *api, uint64_t hdc, uint64_t s, int64_t c, uint
     text_font f;
     int64_t cx = 0;
 
-    if (psz == 0) ss_stop(api, "psizl is NULL: the page does not define it");
-    if (c < 0 || (c > 0 && s == 0)) ss_stop(api, "lpString is NULL or cchString is negative: the page does not define it");
+    if (psz == 0) {
+        ss_warn_once(api, "psizl is NULL: the page does not define it: FALSE, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    if (c < 0 || (c > 0 && s == 0)) {
+        ss_warn_once(api, "lpString is NULL or cchString is negative: the page does not define it: FALSE, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     tf_for_dc(api, hdc, lf, &f);
     for (int64_t i = 0; i < c; i++) {
         uint32_t ch = (uint32_t)ss_ld(s + 2u * (uint64_t)i, 2), g = tf_glyph(api, &f, ch);
@@ -5179,7 +5510,12 @@ void ss_imp_GetTextMetricsW(void)
     text_font f;
 
     ss_gdi_check_thread(api);
-    if (R[2] == 0) ss_stop(api, "lptm is NULL: the page does not define it");
+    if (R[2] == 0) {
+        ss_warn_once(api, "lptm is NULL: the page does not define it: FALSE, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     tf_for_dc(api, R[1], lf, &f);
     tf_put_tm(api, &f, lf, R[2]);
     free(f.owned);
@@ -5243,9 +5579,10 @@ uint64_t ss_gdi_glyph_indices(uint64_t hdc, uint64_t s, uint64_t c, uint64_t pgi
  *    on each of SS_R_SUB sub-scanlines); ss_r_text_blend mixes the text colour with the destination by the coverage.
  *  - OPAQUE background mode fills the text cell (the advance sum by tmHeight) with the background colour before the glyphs; ETO_OPAQUE fills its lprect.
  *  - ETO_CLIPPED, and DrawTextW without DT_NOCLIP, clip the glyphs to the rectangle.
- * Named stops (decision 0111): a character that the font does not map (no advance is made up either), a target that is not a 24- or 32-bit direct surface,
- * an ETO option other than ETO_OPAQUE and ETO_CLIPPED, a non-NULL lpDx, a DrawTextW without DT_SINGLELINE or with a flag other than DT_LEFT, DT_CENTER,
- * DT_RIGHT, DT_TOP, DT_VCENTER, DT_BOTTOM, DT_SINGLELINE, DT_NOCLIP and DT_NOPREFIX, a '&' without DT_NOPREFIX (the accelerator is not modelled). */
+ * Named stops (decision 0111): a character that the font does not map (no advance is made up either), a target that is not a 24- or 32-bit direct surface.
+ * Issue #3046: an ETO option other than ETO_OPAQUE and ETO_CLIPPED, a non-NULL lpDx, a DrawTextW without DT_SINGLELINE or with a flag other than DT_LEFT, DT_CENTER,
+ * DT_RIGHT, DT_TOP, DT_VCENTER, DT_BOTTOM, DT_SINGLELINE, DT_NOCLIP and DT_NOPREFIX, a '&' without DT_NOPREFIX (the accelerator is not modelled) are not drawn: the
+ * call returns its failure value (FALSE or 0) with ERROR_NOT_SUPPORTED and ss_warn_once (gdi_unsupported), and the run goes on. */
 #define TF_FP 256                           /* the device units of a glyph edge: 1/256 pixel */
 #define TF_ETO_OPAQUE  0x0002u              /* ExtTextOutW options (wingdi.h; the Learn page gives the names only: UNOFFICIAL numbers) */
 #define TF_ETO_CLIPPED 0x0004u
@@ -5612,12 +5949,6 @@ static ss_rrect lrect_dev(const gdi_dc *dc, const target *t, const ss_rrect *lr)
     return dev_rect(dc, t, lr->x0, lr->y0, lr->x1 - lr->x0, lr->y1 - lr->y0);
 }
 
-static void text_stop(const char *api, uint64_t hdc, const char *why)
-{
-    if (ss_text_hook) ss_text_hook(api, hdc);
-    ss_stop(api, why);
-}
-
 /* The window-API trace of one text call (ss_win_api_trace_on): one line with the API, the hdc, the logical point, the count and the first TEXT_TRACE_UNITS
  * UTF-16 units of the string (read only while the trace is on); a longer string is marked truncated. */
 #define TEXT_TRACE_UNITS 256
@@ -5698,7 +6029,12 @@ void ss_imp_TextOutW(void)
     uint64_t hdc = R[1], s = R[9];
 
     ss_gdi_check_thread(api);
-    if (c < 0 || (c > 0 && s == 0)) ss_stop(api, "lpString is NULL or cchString is negative: the page does not define it");
+    if (c < 0 || (c > 0 && s == 0)) {
+        ss_warn_once(api, "lpString is NULL or cchString is negative: the page does not define it: FALSE, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     text_run(api, hdc, x, y, s, c, NULL, NULL);
     R[0] = 1;
 }
@@ -5715,13 +6051,27 @@ void ss_imp_ExtTextOutW(void)
 
     ss_gdi_check_thread(api);
     if (opts & ~(uint32_t)(TF_ETO_OPAQUE | TF_ETO_CLIPPED)) {
-        snprintf(why, sizeof why, "options %#x: only ETO_OPAQUE (2) and ETO_CLIPPED (4) are answered (the page's other flags are not modelled)", (unsigned)opts);
-        text_stop(api, hdc, why);
+        snprintf(why, sizeof why, "options %#x: only ETO_OPAQUE (2) and ETO_CLIPPED (4) are answered (the page's other flags are not modelled): FALSE, ERROR_NOT_SUPPORTED", (unsigned)opts);
+        gdi_unsupported(api, why, 0);
+        return;
     }
-    if (lpdx != 0) text_stop(api, hdc, "lpDx is not NULL: the positions of the characters are not modelled (only the advances of the font)");
-    if (c < 0 || (c > 0 && s == 0)) ss_stop(api, "lpString is NULL or cchString is negative: the page does not define it");
+    if (lpdx != 0) {
+        gdi_unsupported(api, "lpDx is not NULL: the positions of the characters are not modelled (only the advances of the font): FALSE, ERROR_NOT_SUPPORTED", 0);
+        return;
+    }
+    if (c < 0 || (c > 0 && s == 0)) {
+        ss_warn_once(api, "lpString is NULL or cchString is negative: the page does not define it: FALSE, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     if (opts & (TF_ETO_OPAQUE | TF_ETO_CLIPPED)) {
-        if (lprect == 0) ss_stop(api, "lprect is NULL with ETO_OPAQUE or ETO_CLIPPED: the page does not define it");
+        if (lprect == 0) {
+            ss_warn_once(api, "lprect is NULL with ETO_OPAQUE or ETO_CLIPPED: the page does not define it: FALSE, ERROR_INVALID_PARAMETER (assumption)");
+            ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+            R[0] = 0;
+            return;
+        }
         r.x0 = (int32_t)(uint32_t)ss_ld(lprect, 4);
         r.y0 = (int32_t)(uint32_t)ss_ld(lprect + 4u, 4);
         r.x1 = (int32_t)(uint32_t)ss_ld(lprect + 8u, 4);
@@ -5743,27 +6093,47 @@ void ss_imp_DrawTextW(void)
     ss_rrect rc;
     uint8_t lf[SS_GDI_LOGFONTW_SIZE];
     text_font f;
-    char why[160];
+    char why[200];
 
     ss_gdi_check_thread(api);
-    if (!(fmt & 0x20)) text_stop(api, hdc, "DT_SINGLELINE is not set: only one line is answered (the word breaks and the line breaks are not modelled)");
-    if ((fmt & 3) == 3 || (fmt & 0x0C) == 0x0C || (fmt & ~(uint32_t)(0x03 | 0x0C | 0x20 | 0x100 | 0x800)) != 0) {
-        snprintf(why, sizeof why, "format %#x: only DT_LEFT, DT_CENTER, DT_RIGHT, DT_TOP, DT_VCENTER, DT_BOTTOM, DT_SINGLELINE, DT_NOCLIP and DT_NOPREFIX are answered", (unsigned)fmt);
-        text_stop(api, hdc, why);
+    if (!(fmt & 0x20)) {
+        gdi_unsupported(api, "DT_SINGLELINE is not set: only one line is answered (the word breaks and the line breaks are not modelled): 0, ERROR_NOT_SUPPORTED", 0);
+        return;
     }
-    if (prc == 0) ss_stop(api, "lprc is NULL: the page does not define it");
+    if ((fmt & 3) == 3 || (fmt & 0x0C) == 0x0C || (fmt & ~(uint32_t)(0x03 | 0x0C | 0x20 | 0x100 | 0x800)) != 0) {
+        snprintf(why, sizeof why, "format %#x: only DT_LEFT, DT_CENTER, DT_RIGHT, DT_TOP, DT_VCENTER, DT_BOTTOM, DT_SINGLELINE, DT_NOCLIP and DT_NOPREFIX are answered: 0, ERROR_NOT_SUPPORTED", (unsigned)fmt);
+        gdi_unsupported(api, why, 0);
+        return;
+    }
+    if (prc == 0) {
+        ss_warn_once(api, "lprc is NULL: the page does not define it: 0, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     if (cch == -1) {
         while (s != 0 && n < 4096 && ss_ld(s + 2u * (uint64_t)n, 2) != 0) n++;
         if (n == 4096) ss_stop(api, "the string of cchText -1 has no NUL within 4096 units (not modelled)");
     } else if (cch < 0) {
-        ss_stop(api, "cchText is negative (other than -1): the page does not define it");
+        ss_warn_once(api, "cchText is negative (other than -1): the page does not define it: 0, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
     } else {
         n = cch;
     }
-    if (n > 0 && s == 0) ss_stop(api, "lpchText is NULL: the page does not define it");
+    if (n > 0 && s == 0) {
+        ss_warn_once(api, "lpchText is NULL: the page does not define it: 0, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     if (!(fmt & 0x800)) {
         for (int64_t i = 0; i < n; i++) {
-            if (ss_ld(s + 2u * (uint64_t)i, 2) == '&') text_stop(api, hdc, "the text has '&' and DT_NOPREFIX is not set: the accelerator prefix is not modelled");
+            if (ss_ld(s + 2u * (uint64_t)i, 2) == '&') {
+                gdi_unsupported(api, "the text has '&' and DT_NOPREFIX is not set: the accelerator prefix is not modelled: 0, ERROR_NOT_SUPPORTED", 0);
+                return;
+            }
         }
     }
     l = (int32_t)(uint32_t)ss_ld(prc, 4);
@@ -5805,7 +6175,12 @@ void ss_imp_RectVisible(void)
     get_target(api, pre, R[1], "hdc", &t);
     dc = target_attrs(R[1]);
     mode_check(api, pre, dc, "hdc");
-    if (prc == 0) pixel_stop(api, pre, "lprect is NULL: the page does not define it");
+    if (prc == 0) {
+        ss_warn_once(api, "lprect is NULL: the page does not define it: 0, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     l = (int32_t)(uint32_t)ss_ld(prc, 4);
     tp = (int32_t)(uint32_t)ss_ld(prc + 4u, 4);
     rt = (int32_t)(uint32_t)ss_ld(prc + 8u, 4);
@@ -6313,7 +6688,12 @@ void ss_imp_CreateRectRgnIndirect(void)
     uint64_t p = R[1];
 
     ss_gdi_check_thread(api);
-    if (p == 0) ss_stop(api, "lprect is NULL: the page gives no behaviour");
+    if (p == 0) {
+        ss_warn_once(api, "lprect is NULL: the page gives no behaviour: NULL, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     R[0] = rgn_make(api, (int32_t)ss_ld(p, 4), (int32_t)ss_ld(p + 4, 4), (int32_t)ss_ld(p + 8, 4), (int32_t)ss_ld(p + 12, 4));
 }
 
@@ -6517,7 +6897,12 @@ void ss_imp_GetRgnBox(void)
         R[0] = 0;
         return;
     }
-    if (p == 0) ss_stop(api, "lprc is NULL: the page gives no behaviour");
+    if (p == 0) {
+        ss_warn_once(api, "lprc is NULL: the page gives no behaviour: 0 (the ERROR value), ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     for (i = 0; i < s->n; i++) {
         if (i == 0 || s->r[i].l < l) l = s->r[i].l;
         if (i == 0 || s->r[i].t < t) t = s->r[i].t;
@@ -6628,7 +7013,12 @@ void ss_imp_RectInRegion(void)
         R[0] = 0;
         return;
     }
-    if (p == 0) ss_stop(api, "lprect is NULL: the page gives no behaviour");
+    if (p == 0) {
+        ss_warn_once(api, "lprect is NULL: the page gives no behaviour: FALSE, ERROR_INVALID_PARAMETER (assumption)");
+        ss_set_last_error(SS_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     l = (int32_t)ss_ld(p, 4);
     t = (int32_t)ss_ld(p + 4, 4);
     r = (int32_t)ss_ld(p + 8, 4);

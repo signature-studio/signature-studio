@@ -21,6 +21,7 @@
 #define SS_W32_ERR_ACCESS_DENIED       5u
 #define SS_W32_ERR_INVALID_HANDLE      6u
 #define SS_W32_ERR_NO_MORE_FILES       18u
+#define SS_W32_ERR_NOT_SUPPORTED       50u
 #define SS_W32_ERR_NOT_IMPLEMENTED     120u
 #define SS_W32_ERR_SHARING_VIOLATION   32u
 #define SS_W32_ERR_HANDLE_EOF          38u
@@ -90,6 +91,14 @@ void ss_stop_process_end(const char *api, const char *why) __attribute__((noretu
  * stop (ss_stop), when they changed since the line was last printed. */
 void ss_warn(const char *api, uint64_t value);
 void ss_warn_idle(void);
+
+/* Issue #3046: a request that the Win32 or COM pages define as a failure (NULL argument, optional flag not modelled, unknown
+ * enumerator, unimplemented auxiliary query) is answered with that failure value and SetLastError, and the run goes on. The
+ * first request of each `api` (a string literal) prints the line
+ *   fle-warn: <api>: <why>
+ * to stderr; later requests of the same `api` print nothing. The 65th distinct `api` prints one "fle-warn: ss_warn_once: ..."
+ * line that says the warnings are full, and the names after it print nothing (SS_WARN_ONCE_MAX is 64). */
+void ss_warn_once(const char *api, const char *why);
 
 /* Argument n (1-based) of the Microsoft x64 call. Arguments 1-4 are in rcx, rdx, r8, r9; argument n >= 5 is at
  * [rsp + 0x28 + 8 * (n - 5)] when the stub starts, because [rsp] holds the guest return address and

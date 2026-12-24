@@ -44,7 +44,8 @@ void ss_imp_IsEqualGUID(void);
  * (shell32.dll, "IMalloc::Release", "IMalloc::Free", "IMalloc::DidAlloc", "IMalloc::unimplemented"), found through ss_resp_table, so the
  * lifted code reaches them through ss_dispatch. Each SHGetMalloc counts one reference; Release answers the count after the decrement.
  * Free and DidAlloc are those of the pages: Free(NULL) has no effect, a live block is freed; DidAlloc(NULL) is -1, a live block 1, any other
- * pointer 0. The six other slots share one function that stops by name: the guest's call sites use Release, Free and DidAlloc only. */
+ * pointer 0. The six other slots share one function that stops by name: their results are pointers, sizes or void, so no failure value
+ * is one the pages give for them, and the guest's call sites use Release, Free and DidAlloc only. */
 void ss_imp_SHGetMalloc(void);
 void ss_imp_IMalloc_Release(void);
 void ss_imp_IMalloc_Free(void);
