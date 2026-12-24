@@ -1,4 +1,10 @@
-import { BOT_LOGINS, BRIDGE_CONFIG, isTrustedOperator, parseAgentIssueNumber } from "./config.ts";
+import {
+  BOT_LOGINS,
+  BRIDGE_CONFIG,
+  isTrustedOperator,
+  isTrustedTaskAuthor,
+  parseAgentIssueNumber,
+} from "./config.ts";
 import type { LiveComment, LiveReview, ReconcileTrigger, WorkerFailureStage } from "./types.ts";
 
 export type WebhookPayload = Record<string, unknown>;
@@ -8,6 +14,7 @@ export type NormalizedWebhook =
       kind: "reconcile-issue";
       issueNumber: number;
       trigger: ReconcileTrigger;
+      authorTrusted?: boolean;
       senderTrusted?: boolean;
       dequeueReason?: string | null;
       deliveryId?: string;
@@ -240,9 +247,11 @@ export const normalizeWebhook = (
         if (issueState !== null && issueState.toLowerCase() !== "open") {
           return { kind: "ignore", reason: "issue-not-open" };
         }
+        const authorLogin = isRecord(issue.user) ? asStr(issue.user.login) : null;
         return {
           kind: "reconcile-issue",
           issueNumber,
+          authorTrusted: isTrustedTaskAuthor(authorLogin),
           trigger:
             action === "opened"
               ? "issue.opened"

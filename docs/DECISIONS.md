@@ -4,7 +4,7 @@
 
 ## 依頼者指示（`instructions.tsv`）との境界
 
-- **依頼者の不変指示**: `pm-work/ledger/instructions.tsv`（`L-001`〜`L-139`）に記録されています。エージェントは依頼者の指示を独断で改変・上書きしてはなりません。
+- **依頼者の不変指示**: `pm-work/ledger/instructions.tsv`（`L-001`〜`L-140`）に記録されています。エージェントは依頼者の指示を独断で改変・上書きしてはなりません。
 - **エージェント自律設計（本書）**: `L-025`・`L-130`・`L-131` の自律運用原則に基づき、テストと保護パス境界（人間マージ必須）を通じてエージェントが設計・実装した具体的な閾値、セキュリティ境界、統合方式を記録します。**依頼者による個別承認は未取得**であり、依頼者の不変指示と混同しないよう本書へ分離して管理します。
 - ワークフローや `oc-bridge` の現行アーキテクチャは `docs/HARNESS_V3.md`、製品ロードマップと実測分母は `pm-work/plan.md` を参照します。ADR-001〜ADR-007 に残る `tools/harness-v2/` 等の旧パスは決定当時の記録であり、現行の対応先は `tools/harness/` です（ADR-011）。
 
@@ -12,7 +12,7 @@
 
 ## ADR-001: `L-129` 本番ブラウザエラーの信頼境界と 5 段階機械検証ゲート
 
-- **状態**: 実装済み（Phase 1: PR `#1992`、Phase 2: `#2057`）
+- **状態**: 実装済み（Phase 1: PR `#1992`、Phase 2: `#2057`；KV 依存部分は ADR-017 により完全ステートレス化へ置換済み）
 - **背景**: 依頼者指示 `L-129` により、本番ブラウザエラーを Workers Service Binding 経由で `oc-bridge` へ転送し、重複統合のうえ自動起票・3 択トリアージ（`not_planned` / `will_fix_at_other_issues` / `ready_for_fix`）を行う仕組みが求められた。
 - **決定（エージェント自律設計）**:
   - `oc-bridge` 側は非 HTTPS の内部 RPC `ClientErrorBridge.reportClientError` のみを公開し、`app/wrangler.jsonc` の `previews.services` は未定義のまま維持する。
@@ -23,7 +23,7 @@
 
 ## ADR-002: `L-130` 孤立作業者の 180 分超過自動復旧（Layer 4b / 4c / 4d）
 
-- **状態**: Harness V3（ADR-011）へ置換済み（旧実装: Layer 4b PR `#2078`・Layer 4c/4d 拡張）
+- **状態**: Harness V3（ADR-011）および完全ステートレス `oc-bridge`（ADR-017）へ置換済み（旧実装: Layer 4b PR `#2078`・Layer 4c/4d 拡張）
 - **背景**: 依頼者指示 `L-130` により、Layers 1〜3 の恒久耐障害性（`#1906`・`#2031`・`#2034`・`#2049`・`#2058`）の上で、1 回限りの手動復旧ではない狭い恒久的な自動復旧例外を設ける方針が示された。
 - **決定（エージェント自律設計）**:
   - `oc-bridge` の `scheduled()`（`*/2 * * * *`）内で `agent_kill_switch === "off"` 時のみ動作し、`L-111` を維持して `actions: read` 権限を一切追加しない。
@@ -65,7 +65,7 @@
 
 ## ADR-006: モデルエスカレーション・再分解・再試行制御の実装閾値
 
-- **状態**: Harness V3（ADR-011）へ一部置換済み（`L-113`・`L-117`・`L-119`・`L-126`・`L-134` 実装パラメータ）
+- **状態**: Harness V3（ADR-011）および完全ステートレス `oc-bridge`（ADR-017）へ置換済み（`L-113`・`L-117`・`L-119`・`L-126`・`L-134` 実装パラメータ）
 - **決定（エージェント自律設計）**:
   - `OPENCODE_MODEL_SLOW` 単発起動および自動停止閾値は ADR-011 により Harness V3 の値（同一失敗 4 回、実質失敗 12 回、異なる head SHA の `oc-pm` `CHANGES_REQUESTED` 10 回、単発 `OPENCODE_MODEL_SLOW` 後に `Halted` へ遷移、`stage=infra` は実質失敗へ計上せず同一署名連続 8 回のみ `infra_loop` で停止、pre-agent `task-accept.mjs` 拒否の `stage=spec` はリトライ 0 回で即時 `spec_invalid` 停止）へ置き換えた（`docs/HARNESS_V3.md` §3）。
   - 前提分解（`pm` `mode=decompose`）: Issue 単位最大 `maxDecomposeRequests = 3` / `maxPmDecomposed = 3`（1 回 1 件、`MAX_ISSUES_PER_DECOMPOSE = 1`、`L-126`）、実質失敗 3 回ごと（`decomposeCadence = 3`）。
@@ -84,7 +84,7 @@
 
 ## ADR-008: Harness V3 の起動経路 — Path B 単一コメントルーター（Path A は将来切替）
 
-- **状態**: 採用（Harness V3 カットオーバー PR で実装）
+- **状態**: 採用（Harness V3 カットオーバー PR で実装；`/internal/report` 廃止およびステートレス化は ADR-017 により置換済み）
 - **背景**: 旧トポロジーでは 5 本のワークフローがすべて `issue_comment: created` で起動していた。そのため 1,000 run 中 877 run が `skipped` になり、ボットの合図コメントは 1 日約 7,000 件に達していた（`GHS-16`）。`workflow_dispatch` で直接起動する案（Path A）には `oc-bridge` への `actions: write` 付与が必要だが、`L-111`・`L-120` の最小権限を変えない方針を優先した。
 - **決定（エージェント自律設計）**:
   - `issue_comment` を受けるのは `.github/workflows/dispatch.yml` 1 本だけとする。ジョブ単位で作成者 `oc-bridge-for-signature-studio[bot]` と 1 行目のマーカー `<!-- harness-v3:dispatch {json} -->` を検証し、`workflow_call` で `worker.yml`・`pm.yml`・`ci.yml`（Dependabot）・`review.yml`（再確認）へ振り分ける。JSON 契約と検証規則は `docs/HARNESS_V3.md` §5 を一次定義とする。
@@ -113,7 +113,7 @@
 
 ## ADR-011: Harness V3 トポロジーとモジュール化された仕様テスト
 
-- **状態**: 採用（Harness V3 カットオーバー PR とブリッジ PR で実装）
+- **状態**: 採用（Harness V3 カットオーバー PR とブリッジ PR で実装；`BridgeStateDO`・影 KV・`/internal/seed` 部分は ADR-017 により完全ステートレス化へ置換済み）
 - **背景**: 依頼者は `L-136` で、監査対応はリポジトリ全体の再構築であり GitHub Actions 全体の再設計を伴い得ると明言した。これに基づき、11,441 行の単一ファイル `oc-bridge`、5 本のワークフローによる `issue_comment` の連鎖、43,093 行の文字列・行数ロック型の仕様テストを、パッチの積み重ねではなく置き換える。
 - **決定（エージェント自律設計）**:
   - ワークフローは `ci.yml`・`worker.yml`・`review.yml`・`pm.yml`・`quarantine.yml`・`dispatch.yml` の 6 本とする。`workflow_call` は再利用ワークフローに限り、`workflow_dispatch` は `quarantine.yml` に限る。`L-039` のトリガー条項（`agent.yml` 前提）は `L-136` によって置き換えられたものとして扱い、台帳 5 列目に `superseded:L-136;adr:ADR-011` と記録する。
@@ -201,7 +201,7 @@
   1. **バインディング境界と恒久ガード（`L-020`・`L-140`）**: `pm-work/project-bridge/cloudflare.config.ts` の `env` は読取専用 `KILL_SWITCH_KV` のみ（`exports` は `L-129` Service Binding RPC 用の `ClientErrorBridge` のみ、Durable Object 0 件）とし、`spec/bridge/bindings-guard.test.mjs` で機械強制する。廃止した `src/issue-do.ts`・`src/state-machine.ts`・`spec/bridge/issue-do.test.mjs` は `L-103`／`L-108` に従いシムを残さず削除し、`guard/flags.sh` に既存 `wrangler.jsonc` と同形式の正確な 3 ファイル除外を追加する（`spec/ci/guard.test.mjs` で保護維持を検証）。`/internal/seed`・`/internal/report`・`/internal/do/*` および `tools/harness/worker-handoff.mjs` の `sign-payload` HMAC 署名経路を廃止する。
   2. **ライブ GitHub 真実源の整合化（Webhook + `*/2` Cron、最大 40 サブリクエスト）**:
      - `fetchBoardSnapshot` はオープン Issue・オープン PR に加え、`ProjectV2.items(first: 50, after: $cursor, query: "is:closed -status:Done")` をカーソルページング（最大 3 ページ＝150 件、各リストを番号で重複排除）して recency window なしに未同期のクローズ済みカードを取得し、さらに 0 サブリクエスト追加のページ 0 `recentClosedIssues` エイリアスで既に `Done` かつ `pm replenish` 未実行の完了 `Task` も回収する。ページネーション打ち切り（`openIssuesTruncated`・`openPrsTruncated`・`closedIssuesTruncated`）および `blockedBy` の null/読取不能ノードは fail-closed で伝播する（`openIssuesTruncated` 時は孤立 PR 閉鎖を停止、`openPrsTruncated` または PR ページ跨ぎ（`prPagesFetched > 1`）時は `UPDATED_AT DESC` カーソル飛びを fail-closed として `openPrUnknown` を立て `fetchLiveIssueSnapshot` で個別再確認）。本文の `Blocked by #N` 参照で一覧外の番号は 1 tick 1 回の `fetchOpenIssueNumbersBatch` で一括確認し、`issue(number: N)` のエイリアス別 `NOT_FOUND` のみ非オープン扱いとする（リポジトリ解決失敗やキー欠落は fail-closed で例外化）。
-     - クローズ済み完了 `Task` は `reconcileClosedIssueWithDependents`（`router.ts` `issue.closed`・`cron.ts` Step 1 共通）により依存先 unblock（GraphQL `blocking` ＋ GitHub Search `per_page=100` による本文のみの `Blocked by #N` / `Depends on #N` 依存先）と `dispatch-pm(replenish)` → `set-project-status("Done")` を整合化する。Webhook `issue.closed` 経路では依存先 unblock を先行し失敗時に `Done` を保留して次 tick の cron Step 1 に委ねる一方、cron Step 1 では先に `closedResult`（`replenish` → `Done`）を実行した上で、tick 回転オフセットと `shouldSkipDependent`（`In progress`/`In review`/`needs-owner`/別オープン blocker 残存を 0 コスト除外）付きで残余予算内の依存先を best-effort unblock する（依存先の予算超過・`SubrequestBudgetError`・恒久失敗があっても `Done`/`replenish` は 1 tick で確定し、残りの依存先は優先度バケット別の tick 回転オフセット＋失敗上限（2 件/バケット）付きの Step 3 全件ライブ走査が独立収束するため、恒久失敗候補が同一・下位優先度の健全な候補を飢餓させることもない）。Step 2（孤立 PR 閉鎖）は `close-orphan-pr` 単体（回転オフセット付き、`policy.ts` の CLOSED 分岐と同じく Draft 孤立 PR も対象）のみを実行し `Done`/`replenish` を一切書かないため、`closedIssuesTruncated` 時でも Step 1 より先に `Done` を上書きしない。オープンな Draft `agent/issue-*` PR は重複作業者を起動せずそのまま保持し、キルスイッチ ON 中の孤立 PR 閉鎖はコメント投稿を抑止して `PATCH closed` のみ行う。`@oc-bridge reset` / `project.moved_to_ready` は基底 `state-machine.ts`・`docs/HARNESS_V3.md` §2 と完全に同一の「オープン PR なし（`no PR`）」かつ非 stale（`<= 180m`）進行中ラン不在ガード（非 Halted 時は純 no-op；進行中の `@oc-bridge reset` コメントは `parseIssueTimeline` でも無視し並行作業者起動を防止）を維持し、キルスイッチ ON 中に完了 `Task` が既に `Done` で閉じられた未 replenish カードは一時的に `In review` へ退避させて `is:closed -status:Done` 走査による解除後 replenish → `Done` を保証する。`mapGqlPrNode` は GraphQL `CheckRun.annotations.totalCount` から `hasCodeQlAnnotations` を全経路で導出する。オープン PR 付きの `operator.sendback` / `worker.failed` / `pr.dequeued`（要修正）がキルスイッチ ON 中に届いた場合は Project Status=`Ready` に加え冪等なブリッジマーカーコメント `<!-- harness-v3:deferred-pr-fix {"reason":"..."} -->` を永続化する（cron はこの明示マーカーのみを参照し素の `Ready` 移動では絶対に作業者を起動しない；また `handleScheduled` 自体はキルスイッチ ON で即時 return して照合を行わず、`policy.ts` 単体でも `killSwitch=true` 呼び出し時は `Ready` を維持する）。並行 Webhook/Cron による同一 `worker:N:attempt` 二重起動は、(a) `executeEffects` の投稿前 GraphQL `comments(last: 100)` による最新 100 件 `hasExistingDispatchKey` 照会、および (b) `dispatch.yml` / `tools/harness/dispatch.mjs` の `hasPriorDuplicateDispatchKey`（より小さい `comment.id` で同一 `idempotency_key` が既発火なら `target=none` スキップ）の二層で防止する。`pull_request` `dequeued` の Webhook 再送は `X-GitHub-Delivery` ID をディスパッチ `idempotency_key` の `:d-<id>` 接尾辞へ埋め込み、同一配信 ID の再送を 0 効果（`duplicate-delivery`）で抑止する。
+     - クローズ済み完了 `Task` は `reconcileClosedIssueWithDependents`（`router.ts` `issue.closed`・`cron.ts` Step 1 共通）により依存先 unblock（GraphQL `blocking` ＋ GitHub Search `per_page=100` による本文のみの `Blocked by #N` / `Depends on #N` 依存先）と `dispatch-pm(replenish)` → `set-project-status("Done")` を整合化する。Webhook `issue.closed` 経路では依存先 unblock を先行し失敗時に `Done` を保留して次 tick の cron Step 1 に委ねる一方、cron Step 1 では先に `closedResult`（`replenish` → `Done`）を実行した上で、tick 回転オフセットと `shouldSkipDependent`（`In progress`/`In review`/`needs-owner`/別オープン blocker 残存を 0 コスト除外）付きで残余予算内の依存先を best-effort unblock する（依存先の予算超過・`SubrequestBudgetError`・恒久失敗があっても `Done`/`replenish` は 1 tick で確定し、残りの依存先は優先度バケット別の tick 回転オフセット＋失敗上限（2 件/バケット）付きの Step 3 全件ライブ走査が独立収束するため、恒久失敗候補が同一・下位優先度の健全な候補を飢餓させることもない）。Step 2（孤立 PR 閉鎖）は `close-orphan-pr` 単体（回転オフセット付き、`policy.ts` の CLOSED 分岐と同じく Draft 孤立 PR も対象）のみを実行し `Done`/`replenish` を一切書かないため、`closedIssuesTruncated` 時でも Step 1 より先に `Done` を上書きしない。オープンな Draft `agent/issue-*` PR は重複作業者を起動せずそのまま保持し、キルスイッチ ON 中の孤立 PR 閉鎖はコメント投稿を抑止して `PATCH closed` のみ行う。`@oc-bridge reset` / `project.moved_to_ready` は `policy.ts` および `docs/HARNESS_V3.md` §2 の「オープン PR なし（`no PR`）」かつ非 stale（`<= 180m`）進行中ラン不在ガード（非 Halted 時は純 no-op；進行中の `@oc-bridge reset` コメントは `parseIssueTimeline` でも無視し並行作業者起動を防止）を維持し、キルスイッチ ON 中に完了 `Task` が既に `Done` で閉じられた未 replenish カードは一時的に `In review` へ退避させて `is:closed -status:Done` 走査による解除後 replenish → `Done` を保証する。`mapGqlPrNode` は GraphQL `CheckRun.annotations.totalCount` から `hasCodeQlAnnotations` を全経路で導出する。オープン PR 付きの `operator.sendback` / `worker.failed` / `pr.dequeued`（要修正）がキルスイッチ ON 中に届いた場合は Project Status=`Ready` に加え冪等なブリッジマーカーコメント `<!-- harness-v3:deferred-pr-fix {"reason":"..."} -->` を永続化する（cron はこの明示マーカーのみを参照し素の `Ready` 移動では絶対に作業者を起動しない；また `handleScheduled` 自体はキルスイッチ ON で即時 return して照合を行わず、`policy.ts` 単体でも `killSwitch=true` 呼び出し時は `Ready` を維持する）。並行 Webhook/Cron による同一 `worker:N:attempt` 二重起動は、(a) `executeEffects` の投稿前 GraphQL `comments(last: 100)` による最新 100 件 `hasExistingDispatchKey` 照会、および (b) `dispatch.yml` / `tools/harness/dispatch.mjs` の `hasPriorDuplicateDispatchKey`（より小さい `comment.id` で同一 `idempotency_key` が既発火なら `target=none` スキップ）の二層で防止する。`pull_request` `dequeued` の Webhook 再送は `X-GitHub-Delivery` ID をディスパッチ `idempotency_key` の `:d-<id>` 接尾辞へ埋め込み、同一配信 ID の再送を 0 効果（`duplicate-delivery`）で抑止する。
      - `L-134` の Issue 単位 `cr_pingpong` 上限（10 異なる SHA）は、オープン PR のレビューに加えて `fetchLiveIssueSnapshot` のクローズ済み同一 Issue PR レビュー（`closedPrs`）および Issue 上の Bridge `review-sendback:<sha>` コメントを合算して PR 差し替えを跨いで維持する。180 分超過（厳密 `> 180m`）の未報告 ghost run 復旧も `parseIssueTimeline` で `substantiveFailures++` として積算し、連続復旧で `substantive_cap`（12→slow→13 停止）に到達させる。
      - `L-119` キルスイッチ ON 時の PR 自動マージ再確認保留は、DO の `defer-review-recheck` キュー＋`notBefore` を廃止し、`KILL_SWITCH_KV !== "off"` 中は一切のディスパッチ・KV 書き込みを行わず（`operator.sendback`・`worker.failed`・要修正 `pr.dequeued` は `Ready` 永続化、他 PR 修正は `In review` 維持）、解除後の `*/2` cron がライブ状態から直接再評価・ディスパッチする方式へ置き換える（キルスイッチ中の clean MQ 退去は `pr.updatedAtMs > lastAutoMergeAt` かつ `dequeuedRecheckCount < maxMqRecheckPerSha` により解除直後の初回 tick で即時 `dequeued-recheck` を発火）。ADR-006 の `FSM_THRESHOLDS` へステートレス運用用の明示パラメータを追加する：`pmActiveWindowMs = 45m`（PM decompose 進行窓）、`autoMergeRetryAfterMs = 5m`（cron 自動マージ再試行間隔）、`maxAutoMergeRechecksPerSha = 4`（通常 cron 再試行上限；MQ 退去直後の即時 `dequeued-recheck` 上限 `maxMqRecheckPerSha = 1` とは別枠で `pr.updatedAtMs > lastAutoMergeAt` 解除時に 1 回発火、2 回目以降の退去は ADR-006 どおり `merge-conflict` 復旧へ昇格）、`reviewEnsureGraceMs = 3m`・`maxReviewEnsurePerSha = 2`（欠落レビュー補完の猶予と上限）、`maxDependabotCiDispatchesPerSha = 2`（`#1378` 6 時間再実行の無限ループ防止上限）。120 秒クールダウンは PR コメントのタイムスタンプから算出し、1 tick の stale 復旧上限は ADR-002 の `maxDeadRecoveriesPerTick = 8` を維持、DO 撤去に伴い `SCHEDULED_RESERVE_SUBREQUESTS = 4` に更新、また依頼者指示「Ready に入ったチケットは run を発火」に従い DO 期の `STEADY_READY_SWEEP_MIN_AGE_MS` 5 分待機を廃止する（Step 4 の `dependabotDisarmed` は非対象／失敗 PR のスキップ件数で 1 tick 最大 10 件検査を回転）。
   3. **`L-129` 完全ステートレス `client-error`（影 KV ゼロ）**:

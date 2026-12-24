@@ -1193,7 +1193,7 @@ export const fetchBoardSnapshot = async (
                   }
                 }
               }
-              comments(last: 15) {
+              comments(last: 30) {
                 totalCount
                 nodes { author { __typename login } body createdAt }
               }
@@ -1546,7 +1546,7 @@ export const fetchBoardSnapshot = async (
     }
   }
   let verifiedOpenBodyRefs: Set<number> | null = null;
-  if (unverifiedBodyRefs.size > 0 && !openIssuesTruncated && budget.used + 1 <= budget.limit) {
+  if (unverifiedBodyRefs.size > 0 && budget.used + 1 <= budget.limit) {
     try {
       verifiedOpenBodyRefs = new Set(
         await fetchOpenIssueNumbersBatch(token, [...unverifiedBodyRefs], budget),
@@ -1587,10 +1587,9 @@ export const fetchBoardSnapshot = async (
     for (const bodyRef of parseBlockedByFromBody(node.body)) {
       if (bodyRef === node.number || knownClosedBlockers.has(bodyRef)) continue;
       if (closedNeedsDoneNums.has(bodyRef)) continue;
-      // Fail closed when openIssues truncated or batch verification unavailable/confirmed open.
+      // Fail closed when batch verification failed/exhausted budget or confirmed blocker is open.
       if (
         openIssueNums.has(bodyRef) ||
-        openIssuesTruncated ||
         verifiedOpenBodyRefs === null ||
         verifiedOpenBodyRefs.has(bodyRef)
       ) {
@@ -1938,59 +1937,87 @@ export const dispatchWorkflow = async (
 };
 
 /**
- * Reads the newest 100 comments via GraphQL (`comments(last: 100)`) in 1 subrequest so pre-POST
- * idempotency dedup works identically even on 300+ comment threads (paired with dispatch.yml dedup).
+ * Scans comments newest-first via GraphQL (`comments(last: 100, before: $cursor)`) for an existing
+ * dispatch `idempotency_key` (1 subrequest in the common case, paging backwards when `hasPreviousPage`
+ * is true within budget). Paired with `dispatch.yml`'s full-history dedup.
  */
 const hasExistingDispatchKey = async (
   token: string,
   issueNumber: number,
   idempotencyKey: string,
   budget?: SubrequestBudget,
+  maxPages = 5,
 ): Promise<boolean> => {
-  const data = await ghGraphql<{
-    repository?: {
-      issue?: {
-        comments?: {
-          nodes?: Array<{
-            author?: { __typename?: string | null; login?: string | null } | null;
-            body?: string | null;
-          } | null>;
+  let cursor: string | null = null;
+  for (let page = 0; page < maxPages; page++) {
+    if (page > 0 && budget && budget.used + 1 > budget.limit) break;
+    const commentsClause = cursor ? "comments(last: 100, before: $cursor)" : "comments(last: 100)";
+    const data: {
+      repository?: {
+        issue?: {
+          comments?: {
+            pageInfo?: { hasPreviousPage?: boolean; startCursor?: string | null };
+            nodes?: Array<{
+              author?: { __typename?: string | null; login?: string | null } | null;
+              body?: string | null;
+            } | null>;
+          } | null;
         } | null;
       } | null;
-    } | null;
-  }>(
-    token,
-    `query($owner: String!, $repo: String!, $issueNum: Int!) {
-      repository(owner: $owner, name: $repo) {
-        issue(number: $issueNum) {
-          comments(last: 100) {
-            nodes {
-              author { __typename login }
-              body
+    } = await ghGraphql(
+      token,
+      cursor
+        ? `query($owner: String!, $repo: String!, $issueNum: Int!, $cursor: String) {
+            repository(owner: $owner, name: $repo) {
+              issue(number: $issueNum) {
+                ${commentsClause} {
+                  pageInfo { hasPreviousPage startCursor }
+                  nodes {
+                    author { __typename login }
+                    body
+                  }
+                }
+              }
             }
-          }
-        }
+          }`
+        : `query($owner: String!, $repo: String!, $issueNum: Int!) {
+            repository(owner: $owner, name: $repo) {
+              issue(number: $issueNum) {
+                ${commentsClause} {
+                  pageInfo { hasPreviousPage startCursor }
+                  nodes {
+                    author { __typename login }
+                    body
+                  }
+                }
+              }
+            }
+          }`,
+      cursor
+        ? { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, issueNum: issueNumber, cursor }
+        : { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, issueNum: issueNumber },
+      budget,
+    );
+    const conn = data.repository?.issue?.comments;
+    for (const c of conn?.nodes ?? []) {
+      if (!c || normalizeGraphqlActorLogin(c.author) !== BOT_LOGINS.bridge) continue;
+      const firstLine = String(c.body ?? "")
+        .split("\n", 1)[0]
+        ?.replace(/\r$/, "");
+      if (!firstLine?.startsWith(BRIDGE_CONFIG.dispatchMarkerPrefix)) continue;
+      const endIdx = firstLine.indexOf(" -->", BRIDGE_CONFIG.dispatchMarkerPrefix.length);
+      if (endIdx < 0) continue;
+      try {
+        const parsed = JSON.parse(
+          firstLine.slice(BRIDGE_CONFIG.dispatchMarkerPrefix.length, endIdx),
+        ) as { idempotency_key?: unknown };
+        if (parsed?.idempotency_key === idempotencyKey) return true;
+      } catch {
+        /* ignore malformed marker */
       }
-    }`,
-    { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, issueNum: issueNumber },
-    budget,
-  );
-  for (const c of data.repository?.issue?.comments?.nodes ?? []) {
-    if (!c || normalizeGraphqlActorLogin(c.author) !== BOT_LOGINS.bridge) continue;
-    const firstLine = String(c.body ?? "")
-      .split("\n", 1)[0]
-      ?.replace(/\r$/, "");
-    if (!firstLine?.startsWith(BRIDGE_CONFIG.dispatchMarkerPrefix)) continue;
-    const endIdx = firstLine.indexOf(" -->", BRIDGE_CONFIG.dispatchMarkerPrefix.length);
-    if (endIdx < 0) continue;
-    try {
-      const parsed = JSON.parse(
-        firstLine.slice(BRIDGE_CONFIG.dispatchMarkerPrefix.length, endIdx),
-      ) as { idempotency_key?: unknown };
-      if (parsed?.idempotency_key === idempotencyKey) return true;
-    } catch {
-      /* ignore malformed marker */
     }
+    if (!conn?.pageInfo?.hasPreviousPage || !conn.pageInfo.startCursor) break;
+    cursor = conn.pageInfo.startCursor;
   }
   return false;
 };
@@ -2004,6 +2031,7 @@ const estimateEffectSubrequests = (effect: BridgeEffect): number => {
     case "close-orphan-pr":
       return 5;
     case "dispatch-pm":
+      return 2;
     case "dispatch-review":
     case "add-label":
     case "remove-label":
@@ -2113,7 +2141,23 @@ export const executeEffects = async (
         );
         break;
       }
-      case "dispatch-pm":
+      case "dispatch-pm": {
+        let alreadyDispatched = false;
+        try {
+          alreadyDispatched = await hasExistingDispatchKey(
+            token,
+            effect.triggerIssue,
+            effect.idempotencyKey,
+            budget,
+          );
+        } catch (err) {
+          if (err instanceof SubrequestBudgetError) throw err;
+          console.error(
+            `hasExistingDispatchKey(#${effect.triggerIssue}, ${effect.idempotencyKey}) failed; proceeding:`,
+            err,
+          );
+        }
+        if (alreadyDispatched) break;
         await dispatchWorkflow(
           token,
           mode,
@@ -2126,6 +2170,7 @@ export const executeEffects = async (
           budget,
         );
         break;
+      }
       case "dispatch-review":
         await dispatchWorkflow(
           token,

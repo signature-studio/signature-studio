@@ -200,6 +200,9 @@ export const decideDependabotAction = (
   if (checkStatus.fatal) {
     return { dispatch: null, reason: "fatal-check-disarmed" };
   }
+  if (options?.checksTruncated && (mode === "recheck" || mode === "dequeued")) {
+    return { dispatch: null, reason: "checks-truncated-fail-closed" };
+  }
 
   const timeline = parsePrTimeline(prComments, headSha);
   const latestCiAt =

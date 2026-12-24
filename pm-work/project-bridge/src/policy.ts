@@ -783,21 +783,14 @@ export const reconcileIssue = (
     }
     const isReplenishableTask =
       snap.stateReason === "completed" && snap.isTask && snap.authorTrusted;
-    // Fail closed if comments are truncated on a completed trusted Task (even if Project Status
-    // is already Done): we cannot prove whether pm replenish was already dispatched.
-    if (isReplenishableTask && snap.commentsTruncated) {
-      return {
-        desiredStatus: snap.projectStatus,
-        effects,
-        reason: "closed-comments-truncated-fail-closed",
-      };
-    }
-    // Emit pm replenish BEFORE set-project-status("Done") regardless of trigger or existing Done
-    // status whenever a completed trusted Task has not yet been replenished (backed by cron's
-    // recentClosedIssues scan when status was already Done). While killSwitch is ON, defer BOTH
-    // replenish and Done (parking Done/unset cards in "In review") so cron Step 1 picks them up!
-    const needsReplenish =
-      isReplenishableTask && !snap.commentsTruncated && !timeline.hasReplenishDispatch;
+    // Emit pm replenish BEFORE set-project-status("Done") regardless of trigger, existing Done
+    // status, or comment truncation whenever a completed trusted Task has no observed replenish
+    // marker. Deterministic idempotency key `pm:replenish:<issue>` (deduped by executeEffects's
+    // backward-paginated GraphQL lookup and dispatch.yml's full-history dedup) guarantees replenish
+    // runs once and is never permanently suppressed on long-lived >1000-comment Tasks. While
+    // killSwitch is ON, defer BOTH replenish and Done (parking Done/unset cards in "In review")
+    // so cron Step 1 picks them up after resume.
+    const needsReplenish = isReplenishableTask && !timeline.hasReplenishDispatch;
     if (needsReplenish && !killSwitch) {
       effects.push({
         kind: "dispatch-pm",
