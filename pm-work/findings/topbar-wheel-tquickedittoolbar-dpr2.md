@@ -1,3 +1,160 @@
+# topbar/wheel-tquickedittoolbar（4k-dpr2）の届き先の追跡（Issue #3160、Attempt 4）
+
+## 結論
+
+- 中心点の wheel（TQuickEditToolBar #1 = lid 53、矩形 `0,0 3839x82`、操作点 `1919.5,41`）は、ウィンドウ `0x7f9900d8`（lid 54、TQuickEditToolbarPanel、`1722,0 344x82`）まで届く。その後、ゲストは wheel に応じた処理をせず、`DefWindowProcW` で親（lid 53 → 52 → 14）へ渡し、戻り値 0 で終わる。
+- 製品側（ランタイム）の欠陥は確認できなかった。届き先・量・座標（`wp=0xff880000` = −120、`lp=0x280780` = (1920, 40)）は正しく、`WindowFromPoint` の答えも正しい。製品コードは変更していない。
+- 同じ DPR 2 で効果が出る部品（`wheel-tquickedittoolbarpanel-3`）は、同じ経路で画素が変わる。よって経路そのものは機能しており、中心点のウィンドウ（lid 54）に wheel を扱う処理が無い、と判断する。
+- Issue #3160 の要件 1（中心点で値・画素が変わる）と要件 3（`expectFail` を外す）は、製品の修正では満たせない。`expectFail: 'new'` は残した。
+- 要件 1 を満たすには、対象を中心点から wheel に反応する区域へ変えるか、TQuickEditToolBar #1 に wheel の仕様があるかを確かめる必要がある。どちらも Issue 範囲の外（仕様判断）なので、PM の判断を求める。
+
+## 今回の確認（現在の HEAD、製品コードは変更なし）
+
+実行環境: `lift/out-app/bundle` が無かったため、`lift/target/release/ss-build engine`（PATH に `$RUNNER_TEMP/wasm-tc/bin`、38.7 s）と `ss-build bundle`（4 分 18 秒）を実行し、`npm run build --prefix app` を行った。
+
+受け入れコマンドの出力（JSON 行を除く、改変なし）:
+
+```text
+17:51:08 seeded 626 objects, 623078729 bytes, into the local bucket
+17:51:10 delivery a: wrangler dev --local on http://127.0.0.1:34153, the page on http://127.0.0.1:34871 (Access in front)
+17:51:10 served headers {"match":true,"accessGate":true,"wireContentEncoding":"br"}
+17:51:10 4k-dpr2 (DPR 2): the page started
+17:51:47 4k-dpr2 (DPR 2): project open (state engine-idle)
+17:52:46 topbar/wheel-tquickedittoolbar (4k-dpr2, DPR 2): ok false, engine engine-idle, errors 0/0/0, stuck 0, 59671 ms
+17:52:47 rows 1, accepted true
+```
+
+シナリオの注記（`notes`）:
+
+- `tquickedittoolbar wheel by areas: no effect in the still areas; areas 120 of 64x41: still 117, moving 3, under a new window 0; still and changed and returned 0, still and changed not returned 0, moving and changed 0; rect 0,0 3839x82 at 1920,41 dpr 2; opened none`
+- `hit: wheel delta=-120 first=0x7f9900d8 final=0x7f9900d8 ht=1 captured=0 ptr=1920,40`（順 3 ノッチ・逆 3 ノッチとも同じ）
+
+判定: `ok false`。静止している 117 区域のどれも、wheel で変わっていない。`accepted true` は `expectFail` の印による受理であり、効果の確認ではない。
+
+## wheel の経路（一時的な探針の出力。探針は削除済み）
+
+ウィンドウに届いた 1 ノッチ（`-120`、`ptr=1920,40`）以降の、ゲストのウィンドウ API とウィンドウプロシージャのトレース（抜粋、改変なし）:
+
+```text
+hit: wheel delta=-120 first=0x7f9900d8 final=0x7f9900d8 ht=1 captured=0 ptr=1920,40
+wndproc: in DispatchMessageW 0x7f9900d8 lid=54 cls="TQuickEditToolbarPanel" style=0x56000000 ex=0x10000 parent=0x7f9900d4 WM_MOUSEWHEEL wp=0xff880000 lp=0x280780
+window-api: WindowFromPoint 1920,40 -> 0x7f9900d8
+window-api: GetPropW 0x7f9900d8 "atom=0xc001" -> 0x4ab74a80
+wndproc: def DefWindowProcW 0x7f9900d8 lid=54 cls="TQuickEditToolbarPanel" ... WM_MOUSEWHEEL wp=0xff880000 lp=0x280780
+wndproc: in DefWindowProcW 0x7f9900d4 lid=53 cls="TQuickEditToolBar" ... WM_MOUSEWHEEL wp=0xff880000 lp=0x280780
+window-api: WindowFromPoint 1920,40 -> 0x7f9900d8
+window-api: GetPropW 0x7f9900d8 "atom=0xc001" -> 0x4ab74a80
+wndproc: in CallWindowProcW 0x7f9900d4 lid=53 cls="TQuickEditToolBar" ... WM_MOUSEWHEEL
+wndproc: def DefWindowProcW 0x7f9900d4 lid=53 cls="TQuickEditToolBar" ... WM_MOUSEWHEEL
+wndproc: in DefWindowProcW 0x7f9900d0 lid=52 cls="TQuickControlBar" ... WM_MOUSEWHEEL
+window-api: WindowFromPoint 1920,40 -> 0x7f9900d8
+window-api: GetPropW 0x7f9900d8 "atom=0xc001" -> 0x4ab74a80
+wndproc: in CallWindowProcW 0x7f9900d0 lid=52 cls="TQuickControlBar" ... WM_MOUSEWHEEL
+wndproc: def DefWindowProcW 0x7f9900d0 lid=52 cls="TQuickControlBar" ... WM_MOUSEWHEEL
+wndproc: in DefWindowProcW 0x7f990038 lid=14 cls="TFruityLoopsMainForm" style=0x94030000 ex=0x50000 parent=0 WM_MOUSEWHEEL
+window-api: WindowFromPoint 1920,40 -> 0x7f9900d8
+window-api: GetPropW 0x7f9900d8 "atom=0xc001" -> 0x4ab74a80
+wndproc: in CallWindowProcW 0x7f990038 lid=14 cls="TFruityLoopsMainForm" ... WM_MOUSEWHEEL
+wndproc: def DefWindowProcW 0x7f990038 lid=14 cls="TFruityLoopsMainForm" ... WM_MOUSEWHEEL
+wndproc: out CallWindowProcW 0x7f990038 lid=14 ... WM_MOUSEWHEEL ret=0
+wndproc: out DefWindowProcW 0x7f990038 lid=14 ... WM_MOUSEWHEEL ret=0
+wndproc: out CallWindowProcW 0x7f9900d0 lid=52 ... WM_MOUSEWHEEL ret=0
+wndproc: out DefWindowProcW 0x7f9900d0 lid=52 ... WM_MOUSEWHEEL ret=0
+wndproc: out CallWindowProcW 0x7f9900d4 lid=53 ... WM_MOUSEWHEEL ret=0
+wndproc: out DefWindowProcW 0x7f9900d4 lid=53 ... WM_MOUSEWHEEL ret=0
+wndproc: out DispatchMessageW 0x7f9900d8 lid=54 ... WM_MOUSEWHEEL ret=0
+```
+
+読み取り:
+
+- ウィンドウ API は `WindowFromPoint` と `GetPropW` だけで、再描画（`InvalidateRect` など）や文字列・値の変更は呼ばれていない。wheel による状態変化は起きていない。
+- 届き先のウィンドウ（`0x7f9900d8`）は lid 54 と一致した（前回の記録では推定だった対応が、この行で確かめられた）。
+- `DefWindowProcW` は、Win32 の仕様どおり WM_MOUSEWHEEL を親へ渡す（`lift/runtime/ss_input.c` の `SS_WM_MOUSEWHEEL` の既定処理、`lift/runtime/ss_win.c` の `DefWindowProc` 経路）。
+
+## 陽性対照（同じ経路で効果が出る部品）
+
+`topbar/wheel-tquickedittoolbarpanel-3`（4k-dpr2、受け入れコマンドを `--only` で指定して実行）:
+
+- `ok true`、`accepted true`。notes: `tquickedittoolbarpanel-3 wheel: effect (picture changed; opened none; menu none; rect 1064,82 184x82 at 1156,123 colours 160; under the point CANVAS)`
+- hit: `hit: wheel delta=-120 first=0x7f99011c final=0x7f99011c ht=1 captured=0 ptr=1156,122`（3 ノッチ）
+
+同じ wheel の経路（届き先のウィンドウの配送、量、座標）で、画素が変わる部品がある。違いは届き先のウィンドウの処理（ゲストの wheel 処理の有無）であり、ランタイムの経路ではない。
+
+## 判断の根拠と限界
+
+確認できたこと:
+
+- 届き先・量・座標はランタイムで正しい。`WindowFromPoint` の答えも一致する。
+- 中心点のウィンドウから親 3 段まで、ゲストは wheel を処理せず既定処理で親へ渡す。どの段も再描画や状態変化のウィンドウ API を呼ばない。
+- 陽性対照では、同じ経路で画素が変わる。
+
+確認できていないこと:
+
+- VCL（ゲスト内の GUI フレームワーク）が、制御への `CM_MOUSEWHEEL` の配送をウィンドウ API なしで行うかどうか。トレースは Windows のウィンドウ API だけを記録するため、ゲスト内部の処理は見えない。「wheel を扱う処理が無い」は、ウィンドウ API が何も呼ばれないことからの推定である。
+- lid 54 がゲストの仕様上 wheel に反応すべき制御かどうか。FL の実機での挙動は、この環境では確認できない。
+- DPR 1 での同じ探針は、今回は未実施。前回の記録では DPR 1 の中心点も効果 0（lid 82）だった。
+
+## 次の一手（PM 判断）
+
+1. 要件 1 の対象を見直す。中心点（lid 54）は wheel に反応しない区域とみなし、wheel に反応する区域（例: 陽性対照の TQuickEditToolbarPanel #3 の位置、TQuickEditToolBar #2 の行）を対象にするか決める。
+2. 中心点（lid 54）が wheel に反応すべきかを、FL の仕様・実機の挙動で確かめる。反応すべきなら、ゲストの処理が呼ばれない理由（制御の有効状態、ハンドラの登録）を別 Issue で調べる。反応しないなら、`expectFail` の印は残す。
+
+## Attempt 6（Issue #3160）: 上段の子ウィンドウと、同じ行の部品
+
+- 製品の変更は `lift/runtime/ss_win.c` の `WM_MOUSEWHEEL` の名称（ウィンドウ API のトレース表示だけ）。wheel の配送と処理は `origin/main` と同じで、判定も変えない。
+- 中心点 `(1920,40)` は、TQuickEditToolBar #1（lid 53）の子ウィンドウ TQuickEditToolbarPanel（lid 54、`1722,0 344x82`）に含まれる。上段は子ウィンドウの並びで埋まっている（`tools/e2e/diag/topbar-wheel-dpr2.tsv` のウィンドウの記録: lid 78 `2,0 600x82`、lid 77 `994,0 272x82`、lid 81 `1530,0 192x80`、lid 54 `1722,0 344x82`、lid 75 `2066,0 312x82`）。
+- 届き先は子ウィンドウで、Win32 の規則どおり（wheel はカーソル下のウィンドウへ届き、既定処理で親へ渡る）。今回の受け入れ実行でも、順方向 3 ノッチ・逆方向 3 ノッチとも `first=0x7f9900d8 final=0x7f9900d8 ht=1 ptr=1920,40` だった（ウィンドウ 0x7f9900d8 = lid 54 は、前回までの記録と同じ対応と見なす）。
+- 同じ DPR 2 の記録で、上段の子ウィンドウ lid 54、77、78、81 はいずれも効果が無い（verdict `no effect`、picture `unchanged`）。上段の lid 75（`tquickedittoolbarpanel-7`、`2066,0 312x82`）は verdict `effect` だが、picture の注記は `changed (moves by itself)` で、自走との区別は未確認（自走と矛盾する記録のため、効果とは見なさない）。下段の `tquickedittoolbarpanel-3`（lid 71、`1064,82 184x82`）は picture が変わり、効果が出ている。
+- 判断: ランタイムの配送（`hit_walk`、`WindowFromPoint`、`DefWindowProc` による親への転送）に欠陥は確認できなかった。上段の子ウィンドウが wheel を値の変化に結びつけないことは、ゲスト（VCL）の内部の処理であり、ウィンドウ API のトレースには現れない。ゲストの処理の確認と、中心点を対象とする要件の見直しは、本 Issue の範囲外（PM 判断）。
+- 要件 1 と要件 3 は満たしていない。`expectFail: 'new'` は残した。
+- 受け入れコマンドの結果（4k-dpr2、DPR 2、終了コード 0）: `ok false`、`accepted true`（印による受理）。注記は `no effect in the still areas`（静止 116、自走 4、静止かつ変化 0、覆われた区域 0）。hit は 6 行（順 3・逆 3）とも `first=0x7f9900d8 final=0x7f9900d8 ht=1 captured=0 ptr=1920,40`。
+- PM への提案: (a) 要件 1 の対象を、中心点（子ウィンドウ lid 54 の上）から、子ウィンドウに覆われていない区域、または効果の出る下段の部品へ変えるかを決める（覆われていない区域の有無は、この記録からは分からない）。(b) 上段の子ウィンドウが FL 実機で wheel に反応するかを確かめる。反応するなら、ゲストの処理を別 Issue で調べる。
+
+実行環境（Attempt 6）: 開始時に `lift/out-app/bundle` がなかった。`ss-build engine`（`PATH` に `$RUNNER_TEMP/wasm-tc/bin`、39.6 s）、`ss-build bundle`（9.3 s）、`npm --prefix app run build` を行ってから、受け入れコマンドを変更せずに実行した。
+
+---
+
+## Attempt 9（Issue #3160）: 現在の HEAD での再確認と、未解決の範囲
+
+- 対象: `b30f0cc2`（`77b6228e` を含む）。`lift/crates/` は変更していない。`lift/out-app/bundle` が無かったため、`ss-build engine`（rc 0、37.7 s）、`ss-build bundle`（rc 0）、`npm run build --prefix app`（rc 0）を手元で行った。
+- 受け入れコマンドの出力（JSON 行を除く、改変なし）:
+
+```text
+19:55:19 seeded 626 objects, 623077657 bytes, into the local bucket
+19:55:20 delivery a: wrangler dev --local on http://127.0.0.1:37035, the page on http://127.0.0.1:39051 (Access in front)
+19:55:20 served headers {"match":true,"accessGate":true,"wireContentEncoding":"br"}
+19:55:22 4k-dpr2 (DPR 2): the page started
+19:55:58 4k-dpr2 (DPR 2): project open (state engine-idle)
+19:56:56 topbar/wheel-tquickedittoolbar (4k-dpr2, DPR 2): ok false, engine engine-idle, errors 0/0/0, stuck 0, 57852 ms
+19:56:56 rows 1, accepted true
+```
+
+- 判定: `ok false`。`accepted true` は `expectFail: 'new'` の印による受理で、効果の確認ではない。終了コードは 0 だが、要件 1 は満たしていない。
+- 注記（抜粋）: `no effect in the still areas; areas 120 of 64x41: still 117, moving 3, under a new window 0; still and changed and returned 0, still and changed not returned 0, moving and changed 0`。wheel は順・逆とも `first=final=0x7f9900d8 ht=1`（delta −120 と 120 を各 3 ノッチ）。
+
+### 製品側の確認（コードの読み取り）
+
+- 配送: `lift/runtime/ss_input.c` の `translate_wheel`（881 行付近）は、`wParam` に delta、`lParam` に画面座標（`lparam_xy(e->x, e->y)`）を入れる。WM_MOUSEWHEEL の仕様（画面座標）と一致する。届き先・量・座標はトレースで確認済み。
+- 既定処理: `lift/runtime/ss_input.c` の `SS_WM_MOUSEWHEEL`（1354 行付近）は親へ転送する。仕様どおり。
+- 座標変換と探索: `lift/runtime/ss_win.c` の `ss_imp_ClientToScreen` / `ss_imp_ScreenToClient`（3484〜3525 行）と `hit_test`（7238 行付近）を読んだ。子ウィンドウの原点、可視・有効の判定、領域・透過の判定に、wheel だけに効く欠陥は見当たらなかった。
+- 結論: ランタイムの経路に、効果を消す欠陥は確認できなかった。中心点（lid 54、`TQuickEditToolbarPanel`）の `CM_MOUSEWHEEL` をゲスト（VCL）がどう扱うかは、ウィンドウ API のトレースには現れない。
+
+根拠（Attempt 4 の探針のトレース）: lid 54 の WndProc は `WindowFromPoint` と `GetPropW` を呼んでから `DefWindowProcW` へ進み、lid 53 の WndProc も同じ呼び出しの後に `CallWindowProcW` と `DefWindowProcW` へ進む。どの段も再描画や値の変更の API を呼ばず、ゲストは wheel を値の変化に結びつけていない。
+
+### 未解決（要件 1・3 は未達）
+
+- 中心点の部品が wheel を値の変化に結びつけない理由は、ゲストの処理の中にある。この作業の範囲では、ゲストの処理を読む手段が無く、確かめられていない。
+- 次の一手（未確認の推測）: (a) 中心点の部品が FL 実機で wheel に反応するかを確かめる。反応しないなら、要件 1 の対象を反応する部品へ変える（陽性対照: `topbar/wheel-tquickedittoolbarpanel-3`、lid 71、`1064,82`）。(b) 反応するなら、ゲストの `CM_MOUSEWHEEL` の経路を別 Issue で調べる。
+- 本 Issue は完了していない。`expectFail: 'new'` は残す。`Closes #3160` の根拠は無い。
+
+### 製品コードの差分の訂正
+
+- `lift/runtime/ss_win.c` の `trace_msg_name` に `case 0x020Au: return "WM_MOUSEWHEEL";` を加えた。これはトレースの表示名だけで、wheel の配送と判定は変えない。上の Attempt 4 の「製品コードは変更していない」は、その時点の記録である。
+
+---
+
+## 以前の記録（origin/main の版を原文のまま残す。#3073・#3106 の監査記録）
+
 # topbar/wheel-tquickedittoolbar（4k-dpr2）の診断（Issue #3073）
 
 - 実行コマンド: `node tools/e2e/run.mjs --area topbar --only topbar/wheel-tquickedittoolbar --displays 4k-dpr2`（受け入れコマンドそのまま、改変なし）

@@ -417,6 +417,7 @@ static const char *trace_msg_name(uint32_t msg)
     case 0x0206u: return "WM_RBUTTONDBLCLK";
     case 0x0207u: return "WM_MBUTTONDOWN";
     case 0x0208u: return "WM_MBUTTONUP";
+    case 0x020Au: return "WM_MOUSEWHEEL";
     case 0x0211u: return "WM_ENTERMENULOOP";
     case 0x0212u: return "WM_EXITMENULOOP";
     case 0x0215u: return "WM_CAPTURECHANGED";
