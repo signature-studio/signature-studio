@@ -1,8 +1,4 @@
-export type IssueState = "Backlog" | "Ready" | "Running" | "InReview" | "Done" | "Halted";
-
 export type ProjectStatus = "Backlog" | "Ready" | "In progress" | "In review" | "Done";
-
-export type ModelTier = "primary" | "slow_pending" | "slow_used";
 
 export type HaltedReason =
   | "identical_failure"
@@ -10,161 +6,127 @@ export type HaltedReason =
   | "cr_pingpong"
   | "needs_owner"
   | "spec_invalid"
-  | "infra_loop"
-  | null;
+  | "infra_loop";
 
 export type DispatchMode = "comment-router";
 
-export type DependabotState = "Pending" | "Running" | "Approved" | "Disarmed" | "Merged";
-
-export interface IssueRecord {
-  issueNumber: number;
-  nodeId: string | null;
-  state: IssueState;
-  isTask: boolean;
-  authorTrusted: boolean;
-  attemptCount: number;
-  substantiveFailures: number;
-  lastFailureSignature: string | null;
-  consecutiveIdenticalFailures: number;
-  lastInfraSignature: string | null;
-  consecutiveInfraFailures: number;
-  changesRequestedShas: string[];
-  decomposeRequestCount: number;
-  pmDecomposedCount: number;
-  modelTier: ModelTier;
-  activePrNumber: number | null;
-  activePrSha: string | null;
-  activeRunId: number | null;
-  leaseExpiresAt: number | null;
-  blockedBy: number[];
-  haltedReason: HaltedReason;
-  updatedAt: number;
-}
-
-export interface PrRecord {
-  prNumber: number;
-  headSha: string;
-  state: DependabotState;
-  dispatchedSha: string | null;
-  lastRecheckAt: number | null;
-  updatedAt: number;
-}
-
 export type WorkerFailureStage = "infra" | "spec" | "agent" | "judge" | "diff-review" | "open-pr";
 
-export interface QueuedAgentPrRef {
-  prNumber: number;
-  headSha: string;
+export interface ReadOnlyKv {
+  get(key: string): Promise<string | null>;
 }
 
-export interface LiveBlockedDependent {
+export interface Env {
+  GITHUB_APP_ID: string;
+  GITHUB_APP_INSTALLATION_ID: string;
+  GITHUB_APP_PRIVATE_KEY: string;
+  GITHUB_WEBHOOK_SECRET: string;
+  DISPATCH_MODE?: DispatchMode;
+  KILL_SWITCH_KV?: ReadOnlyKv;
+}
+
+export interface LiveComment {
+  authorLogin: string | null;
+  authorType?: string | null;
+  body: string;
+  createdAtMs: number;
+}
+
+export interface LiveReview {
+  id?: number;
+  authorLogin: string | null;
+  state: string;
+  commitOid: string | null;
+  submittedAtMs: number;
+}
+
+export interface CheckRunSummary {
+  id?: number;
+  name?: string;
+  status?: string | null;
+  conclusion?: string | null;
+  completed_at?: string | null;
+  started_at?: string | null;
+  app?: { slug?: string | null } | null;
+  output?: {
+    annotations_count?: number | null;
+    title?: string | null;
+    summary?: string | null;
+  } | null;
+}
+
+export interface LivePrSnapshot {
+  prNumber: number;
+  headRef: string;
+  headSha: string;
+  baseRef: string;
+  isDraft: boolean;
+  mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
+  autoMergeEnabled: boolean;
+  inMergeQueue: boolean;
+  updatedAtMs: number | null;
+  reviews: readonly LiveReview[];
+  reviewsTruncated?: boolean;
+  checkRuns: readonly CheckRunSummary[];
+  checkRunsTruncated?: boolean;
+  comments: readonly LiveComment[];
+  commentsTruncated?: boolean;
+  hasCodeQlAnnotations?: boolean;
+}
+
+export interface LiveIssueSnapshot {
   issueNumber: number;
   nodeId: string | null;
-  isOpen: boolean;
+  state: "OPEN" | "CLOSED";
+  stateReason: string | null;
   isTask: boolean;
   authorTrusted: boolean;
   hasNeedsOwnerLabel: boolean;
-  /** Open blockers discovered on GitHub (native open blockedBy unioned with body-text blockers). */
-  openBlockedBy: number[];
-  /** Blocker issue numbers GitHub confirmed are CLOSED (always includes the closed trigger issue). */
-  closedBlockedBy?: number[];
-  /** True when returned by GitHub's native `blocking` connection on the closed issue. */
-  fromNativeBlocking: boolean;
-  failClosed?: boolean;
-  /** Live open same-repo PR for `agent/issue-<N>` currently queued in GitHub Merge Queue. */
-  queuedPr?: QueuedAgentPrRef | null;
+  /** Live open blocker issue numbers (native open blockedBy unioned with open body blockers). */
+  openBlockedBy: readonly number[];
+  projectItemId: string | null;
+  projectStatus: ProjectStatus | null;
+  comments: readonly LiveComment[];
+  commentsTruncated?: boolean;
+  isClientErrorTriage?: boolean;
+  /** Verified same-issue reviews from closed agent/issue-* PRs (preserves per-issue cr_pingpong across PR replacement). */
+  historicalPrReviews?: readonly LiveReview[];
+  /** True when open PR pagination truncated before proving this issue has no open agent PR. */
+  openPrUnknown?: boolean;
+  openPr: LivePrSnapshot | null;
 }
 
-export type TransitionEvent =
-  | {
-      type: "issue.opened" | "issue.typed" | "issue.reopened";
-      isTask: boolean;
-      authorTrusted: boolean;
-      blockedBy: number[];
-      nodeId?: string | null;
-      killSwitch: boolean;
-    }
-  | {
-      type: "blocker.closed";
-      blockerNumber: number;
-      liveOpenBlockedBy?: number[];
-      liveClosedBlockedBy?: number[];
-      fromNativeBlocking: boolean;
-      hasNeedsOwnerLabel?: boolean;
-      isTask?: boolean;
-      authorTrusted?: boolean;
-      nodeId?: string | null;
-      queuedPr?: QueuedAgentPrRef | null;
-      killSwitch: boolean;
-    }
-  | { type: "project.moved_to_ready"; senderTrusted: boolean; killSwitch: boolean }
-  | { type: "operator.reset"; senderTrusted: boolean; killSwitch: boolean }
-  | { type: "operator.sendback"; senderTrusted: boolean; killSwitch: boolean }
-  | { type: "dispatch.launch"; killSwitch: boolean }
-  | { type: "worker.pr_opened"; prNumber: number; headSha?: string | null; attempt?: number | null }
-  | { type: "pr.enqueued"; prNumber: number; headSha: string }
-  | {
-      type: "worker.failed";
-      stage: WorkerFailureStage;
-      summary: string;
-      attempt?: number | null;
-      runId?: number | null;
-      queuedPr?: QueuedAgentPrRef | null;
-      killSwitch: boolean;
-    }
-  | { type: "pm.done"; prereqNumbers?: number[]; killSwitch: boolean }
-  | { type: "pm.failed"; summary?: string; killSwitch: boolean }
-  | { type: "cron.lease_expired"; killSwitch: boolean }
-  | { type: "review.changes_requested"; headSha: string; killSwitch: boolean }
-  | { type: "ci.failed"; headSha: string; checkName: string; killSwitch: boolean }
-  | {
-      type: "pr.dequeued";
-      reason: string | null;
-      headSha?: string | null;
-      dirty?: boolean;
-      allRequiredGreen?: boolean;
-      pmApproved?: boolean;
-      priorMqRecheckCount?: number;
-      suppressDispatch?: boolean;
-      killSwitch: boolean;
-    }
-  | {
-      type: "pr.conflict";
-      headSha?: string | null;
-      suppressDispatch?: boolean;
-      killSwitch: boolean;
-    }
-  | {
-      type: "check_suite.succeeded";
-      headSha: string;
-      allRequiredGreen: boolean;
-      pmApproved: boolean;
-      killSwitch: boolean;
-    }
-  | {
-      type: "review.approved";
-      headSha: string;
-      allRequiredGreen: boolean;
-      suppressDispatch?: boolean;
-      killSwitch: boolean;
-    }
-  | { type: "pr.closed_unmerged"; issueOpen: boolean; killSwitch: boolean }
-  | {
-      type: "issue.closed";
-      stateReason: string | null;
-      liveDependents?: LiveBlockedDependent[];
-      unblockRetryNeeded?: boolean;
-      killSwitch: boolean;
-    }
-  | { type: "pm.decomposed"; prereqNumbers: number[]; killSwitch: boolean };
+export type ReconcileTrigger =
+  | "issue.opened"
+  | "issue.typed"
+  | "issue.reopened"
+  | "issue.closed"
+  | "blocker.closed"
+  | "project.moved_to_ready"
+  | "operator.reset"
+  | "operator.sendback"
+  | "worker.pr_opened"
+  | "worker.failed"
+  | "pm.done"
+  | "pm.failed"
+  | "pr.opened"
+  | "pr.enqueued"
+  | "pr.dequeued"
+  | "pr.conflict"
+  | "pr.closed_unmerged"
+  | "review.changes_requested"
+  | "review.approved"
+  | "check_suite"
+  | "codeql.blocked"
+  | "cron";
 
-export type TransitionEffect =
+export type BridgeEffect =
   | {
       kind: "set-project-status";
       issueNumber: number;
       status: ProjectStatus;
       nodeId?: string | null;
+      projectItemId?: string | null;
     }
   | {
       kind: "dispatch-worker";
@@ -174,7 +136,6 @@ export type TransitionEffect =
       reason: string;
       idempotencyKey: string;
     }
-  | { kind: "schedule-retry-alarm"; issueNumber: number; runAt: number; reason: string }
   | {
       kind: "dispatch-pm";
       mode: "replenish" | "decompose" | "client-error";
@@ -185,47 +146,26 @@ export type TransitionEffect =
       kind: "dispatch-review";
       prNumber: number;
       headSha: string;
-      mode: "review" | "auto-merge-recheck";
+      mode: "review" | "auto-merge";
+      reason?: string;
       idempotencyKey: string;
     }
   | { kind: "add-label"; issueNumber: number; label: string }
+  | { kind: "remove-label"; issueNumber: number; label: string }
   | { kind: "post-comment"; issueNumber: number; body: string; idempotencyKey: string }
-  | { kind: "unblock-dependents"; closedIssue: number }
   | {
-      kind: "defer-review-recheck";
+      kind: "close-orphan-pr";
       issueNumber: number;
       prNumber: number;
-      headSha: string;
-      notBefore?: number;
+      headRef: string;
+      suppressComment?: boolean;
     };
 
-export interface TransitionResult {
-  next: IssueRecord;
-  effects: TransitionEffect[];
-}
-
-export interface ReadOnlyKv {
-  get(key: string): Promise<string | null>;
-}
-
-export interface KillSwitchResumeState {
-  lastSeen: "on" | "off";
-  resumePending: boolean;
-  resumeTicks: number;
-  unprocessedCount?: number;
-  updatedAt: string;
-}
-
-export interface Env {
-  GITHUB_APP_ID: string;
-  GITHUB_APP_INSTALLATION_ID: string;
-  GITHUB_APP_PRIVATE_KEY: string;
-  GITHUB_WEBHOOK_SECRET: string;
-  BRIDGE_INTERNAL_SECRET?: string;
-  DISPATCH_MODE?: DispatchMode;
-  KILL_SWITCH_KV?: ReadOnlyKv;
-  BRIDGE_STATE_KV?: KVNamespace;
-  BRIDGE_STATE_DO?: DurableObjectNamespace;
+export interface ReconcileResult {
+  desiredStatus: ProjectStatus | null;
+  effects: BridgeEffect[];
+  reason: string;
+  haltedReason?: HaltedReason;
 }
 
 export const CLIENT_ERROR_KINDS = [
@@ -299,42 +239,20 @@ export type ClientErrorVerdictKind =
   | "ready_for_fix"
   | null;
 
-export interface ClientErrorKvState {
-  fingerprint: string;
-  issueNumber: number;
-  issueState: "open" | "closed";
-  stateReason: "completed" | "not_planned" | null;
-  count: number;
-  firstSeen: string;
-  lastSeen: string;
-  lastGitHubSyncAt: string | null;
-  lastBuildVersion: string | null;
-  seenBuildVersions: string[];
-  verdict: ClientErrorVerdictKind;
-  targetIssue: number | null;
-  suppressedUntil: string | null;
-  newBuildVersion: string | null;
-  newBuildHits: number;
-  pmDispatched?: boolean;
-}
-
 export interface ClientErrorBridgeResult {
   ok: boolean;
   action:
     | "invalid-payload"
     | "kill-switch"
     | "rate-limited"
-    | "kv-unavailable"
-    | "kv-sync-failed"
     | "dedup-search-failed"
     | "error"
     | "created"
     | "refiled-regression"
     | "updated-stats"
-    | "deduped-kv"
+    | "deduped-github"
     | "deduped-race"
     | "merged-target-updated"
-    | "merged-target-throttled"
     | "suppressed-not-planned"
     | "suppressed-stale-build";
   fingerprint?: string;

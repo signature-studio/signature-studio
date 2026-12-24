@@ -1,74 +1,41 @@
 import {
   BOT_LOGINS,
   BRIDGE_CONFIG,
-  FSM_THRESHOLDS,
   isTrustedOperator,
   isTrustedTaskAuthor,
   parseAgentIssueNumber,
-  parseBlockedByFromBody,
 } from "./config.ts";
-import { extractClientErrorFingerprint } from "./client-error.ts";
-import type { TransitionEvent, WorkerFailureStage } from "./types.ts";
+import type { LiveComment, LiveReview, ReconcileTrigger, WorkerFailureStage } from "./types.ts";
 
 export type WebhookPayload = Record<string, unknown>;
 
 export type NormalizedWebhook =
   | {
-      kind: "issue-event";
+      kind: "reconcile-issue";
       issueNumber: number;
-      event: TransitionEvent;
-      idempotencyKey?: string;
-      cooldown?: { key: string; ms: number };
-      closedClientError?: {
-        fingerprint: string;
-        issueNumber: number;
-        body: string;
-        stateReason: string | null;
-        closedAt: string | null;
-      };
-      orphanPrCheck?: {
-        prNumber: number;
-        headRef: string;
-      };
+      trigger: ReconcileTrigger;
+      authorTrusted?: boolean;
+      senderTrusted?: boolean;
+      dequeueReason?: string | null;
+      deliveryId?: string;
+      prNumber?: number;
+      headSha?: string;
+      inspectRestChecks?: boolean;
+      incomingComment?: LiveComment;
+      incomingReview?: LiveReview;
+      releaseDependabot?: boolean;
     }
   | {
       kind: "project-event";
       contentNodeId: string;
-      targetStatus: "Ready" | "In progress";
+      trigger: "project.moved_to_ready" | "operator.sendback";
       senderTrusted: boolean;
-      killSwitch: boolean;
-    }
-  | {
-      kind: "check-suite-agent";
-      issueNumber: number;
-      prNumber: number;
-      headSha: string;
-      conclusion: string;
-      killSwitch: boolean;
-    }
-  | {
-      kind: "review-approved-agent";
-      issueNumber: number;
-      prNumber: number;
-      headSha: string;
-      killSwitch: boolean;
-    }
-  | {
-      kind: "agent-pr-dequeued";
-      issueNumber: number;
-      prNumber: number;
-      headSha: string;
-      reason: string | null;
-      dirty: boolean;
-      idempotencyKey?: string;
-      killSwitch: boolean;
     }
   | {
       kind: "agent-pr-merged";
       issueNumber: number;
       prNumber: number;
       headSha: string;
-      killSwitch: boolean;
     }
   | {
       kind: "dependabot";
@@ -81,7 +48,6 @@ export type NormalizedWebhook =
       kind: "client-error-redrive";
       issueNumber: number;
       rearm: boolean;
-      killSwitch: boolean;
     }
   | { kind: "push-main"; headSha: string }
   | { kind: "ignore"; reason: string };
@@ -138,15 +104,34 @@ const DEPENDABOT_FATAL_CONCLUSIONS = new Set([
 const DEPENDABOT_VERIFY_FAILURE_CONCLUSIONS = new Set(["cancelled", "stale"]);
 const DEPENDABOT_RECHECK_CONCLUSIONS = new Set(["success", "neutral"]);
 
+export interface ParsedStructuredReport {
+  issueNumber: number;
+  event:
+    | {
+        type: "worker.failed";
+        stage: WorkerFailureStage;
+        summary: string;
+        attempt: number | null;
+        runId: number | null;
+      }
+    | {
+        type: "worker.pr_opened";
+        prNumber: number;
+        headSha: string | null;
+        attempt: number | null;
+      }
+    | { type: "pm.done"; prereqNumbers: number[] }
+    | { type: "pm.failed"; summary?: string };
+  idempotencyKey?: string;
+}
+
 /**
- * Strictly parses the single canonical Harness V3 report contract (#1264, docs/HARNESS_V3.md §5).
- * Never accepts raw TransitionEvent objects or caller-supplied trust/killSwitch flags.
+ * Strictly parses the canonical Harness V3 report contract (#1264, docs/HARNESS_V3.md §5).
  */
 export const parseStructuredReport = (
   raw: unknown,
   fallbackIssue: number | null,
-  killSwitch: boolean,
-): { issueNumber: number; event: TransitionEvent; idempotencyKey?: string } | null => {
+): ParsedStructuredReport | null => {
   if (!isRecord(raw)) return null;
   const reportedIssue = asNum(raw.issue);
   if (fallbackIssue !== null && reportedIssue !== null && reportedIssue !== fallbackIssue) {
@@ -179,7 +164,6 @@ export const parseStructuredReport = (
         summary,
         attempt,
         runId,
-        killSwitch,
       },
     };
   }
@@ -193,7 +177,7 @@ export const parseStructuredReport = (
       event: { type: "worker.pr_opened", prNumber, headSha, attempt },
     };
   }
-  if (kind === "pm.done" || kind === "pm.decomposed") {
+  if (kind === "pm.done") {
     const prereqs = Array.isArray(raw.prereqs)
       ? raw.prereqs.filter(
           (n): n is number => typeof n === "number" && Number.isInteger(n) && n > 0,
@@ -202,17 +186,14 @@ export const parseStructuredReport = (
     return {
       issueNumber,
       idempotencyKey: reportKeyBase ? `${reportKeyBase}:pm-done` : undefined,
-      event:
-        kind === "pm.decomposed"
-          ? { type: "pm.decomposed", prereqNumbers: prereqs, killSwitch }
-          : { type: "pm.done", prereqNumbers: prereqs, killSwitch },
+      event: { type: "pm.done", prereqNumbers: prereqs },
     };
   }
   if (kind === "pm.failed") {
     return {
       issueNumber,
       idempotencyKey: reportKeyBase ? `${reportKeyBase}:pm-failed` : undefined,
-      event: { type: "pm.failed", summary: asStr(raw.signature) ?? undefined, killSwitch },
+      event: { type: "pm.failed", summary: asStr(raw.signature) ?? undefined },
     };
   }
   return null;
@@ -221,8 +202,7 @@ export const parseStructuredReport = (
 const parseWorkerReportComment = (
   body: string,
   issueNumber: number,
-  killSwitch: boolean,
-): { event: TransitionEvent; idempotencyKey?: string } | null => {
+): ParsedStructuredReport | null => {
   const match = WORKER_REPORT_RE.exec(body.trimStart());
   if (!match?.[1]) return null;
   let raw: unknown;
@@ -231,15 +211,21 @@ const parseWorkerReportComment = (
   } catch {
     return null;
   }
-  const parsed = parseStructuredReport(raw, issueNumber, killSwitch);
-  return parsed ? { event: parsed.event, idempotencyKey: parsed.idempotencyKey } : null;
+  return parseStructuredReport(raw, issueNumber);
+};
+
+const commentTsMs = (comment: Record<string, unknown>, nowMs: number): number => {
+  const raw = asStr(comment.created_at);
+  if (!raw) return nowMs;
+  const ms = Date.parse(raw);
+  return Number.isNaN(ms) ? nowMs : ms;
 };
 
 export const normalizeWebhook = (
   eventName: string,
   payload: WebhookPayload,
-  killSwitch: boolean,
-  deliveryId = "",
+  nowMs = Date.now(),
+  deliveryId?: string,
 ): NormalizedWebhook => {
   const repoFull = isRecord(payload.repository) ? asStr(payload.repository.full_name) : null;
   if (repoFull !== null && repoFull !== BRIDGE_CONFIG.repoFull) {
@@ -247,6 +233,7 @@ export const normalizeWebhook = (
   }
   const action = asStr(payload.action);
   const senderLogin = isRecord(payload.sender) ? asStr(payload.sender.login) : null;
+  const cleanDelivery = deliveryId?.trim() || undefined;
 
   switch (eventName) {
     case "issues": {
@@ -255,48 +242,26 @@ export const normalizeWebhook = (
       if (!issue || !issueNumber || issue.pull_request) {
         return { kind: "ignore", reason: "not-an-issue" };
       }
-      const authorLogin = isRecord(issue.user) ? asStr(issue.user.login) : null;
-      const issueType = isRecord(issue.type) ? asStr(issue.type.name) : null;
-      const nodeId = asStr(issue.node_id);
-      const body = asStr(issue.body) ?? "";
-
       if (action === "opened" || action === "typed" || action === "reopened") {
         const issueState = asStr(issue.state);
         if (issueState !== null && issueState.toLowerCase() !== "open") {
           return { kind: "ignore", reason: "issue-not-open" };
         }
+        const authorLogin = isRecord(issue.user) ? asStr(issue.user.login) : null;
         return {
-          kind: "issue-event",
+          kind: "reconcile-issue",
           issueNumber,
-          idempotencyKey: deliveryId ? `webhook:${deliveryId}` : undefined,
-          event: {
-            type:
-              action === "opened"
-                ? "issue.opened"
-                : action === "reopened"
-                  ? "issue.reopened"
-                  : "issue.typed",
-            isTask: issueType === "Task",
-            authorTrusted: isTrustedTaskAuthor(authorLogin),
-            blockedBy: parseBlockedByFromBody(body),
-            nodeId,
-            killSwitch,
-          },
+          authorTrusted: isTrustedTaskAuthor(authorLogin),
+          trigger:
+            action === "opened"
+              ? "issue.opened"
+              : action === "reopened"
+                ? "issue.reopened"
+                : "issue.typed",
         };
       }
       if (action === "closed") {
-        const stateReason = asStr(issue.state_reason);
-        const closedAt = asStr(issue.closed_at);
-        const fp = authorLogin === BOT_LOGINS.bridge ? extractClientErrorFingerprint(body) : null;
-        return {
-          kind: "issue-event",
-          issueNumber,
-          idempotencyKey: deliveryId ? `webhook:${deliveryId}` : undefined,
-          event: { type: "issue.closed", stateReason, killSwitch },
-          ...(fp
-            ? { closedClientError: { fingerprint: fp, issueNumber, body, stateReason, closedAt } }
-            : {}),
-        };
+        return { kind: "reconcile-issue", issueNumber, trigger: "issue.closed" };
       }
       return { kind: "ignore", reason: `issues:${action ?? "none"}` };
     }
@@ -307,31 +272,42 @@ export const normalizeWebhook = (
       const comment = isRecord(payload.comment) ? payload.comment : null;
       const issueNumber = issue ? asNum(issue.number) : null;
       const body = comment ? asStr(comment.body) : null;
-      if (!issue || !issueNumber || !body || issue.pull_request || issue.state !== "open") {
+      if (
+        !issue ||
+        !comment ||
+        !issueNumber ||
+        !body ||
+        issue.pull_request ||
+        issue.state !== "open"
+      ) {
         return { kind: "ignore", reason: "comment-ineligible" };
       }
       const senderType = isRecord(payload.sender) ? asStr(payload.sender.type) : null;
+      const incomingComment: LiveComment = {
+        authorLogin: senderLogin,
+        authorType: senderType,
+        body,
+        createdAtMs: commentTsMs(comment, nowMs),
+      };
+
       if (senderLogin === BOT_LOGINS.worker && (senderType === null || senderType === "Bot")) {
         if (RESTACK_CONFLICT_RE.test(body.trimStart())) {
           return {
-            kind: "issue-event",
+            kind: "reconcile-issue",
             issueNumber,
-            cooldown: {
-              key: `conflict:${issueNumber}`,
-              ms: FSM_THRESHOLDS.mergeConflictCooldownMs,
-            },
-            event: { type: "pr.conflict", headSha: null, killSwitch },
+            trigger: "pr.conflict",
+            incomingComment,
           };
         }
         const codeQlMatch = CODEQL_BLOCKED_RE.exec(body.trimStart());
         if (codeQlMatch?.[1] && codeQlMatch[2]) {
-          const prNumber = Number.parseInt(codeQlMatch[1], 10);
-          const headSha = codeQlMatch[2].toLowerCase();
           return {
-            kind: "issue-event",
+            kind: "reconcile-issue",
             issueNumber,
-            idempotencyKey: `codeql-blocked:${prNumber}:${headSha}`,
-            event: { type: "ci.failed", headSha, checkName: "CodeQL", killSwitch },
+            trigger: "codeql.blocked",
+            prNumber: Number.parseInt(codeQlMatch[1], 10),
+            headSha: codeQlMatch[2].toLowerCase(),
+            incomingComment,
           };
         }
         const drainMatch = CLIENT_ERROR_DRAIN_RE.exec(body.trimStart());
@@ -340,35 +316,26 @@ export const normalizeWebhook = (
             kind: "client-error-redrive",
             issueNumber,
             rearm: Boolean(drainMatch[1]),
-            killSwitch,
           };
         }
-        const parsed = parseWorkerReportComment(body, issueNumber, killSwitch);
+        const parsed = parseWorkerReportComment(body, issueNumber);
         if (!parsed) return { kind: "ignore", reason: "worker-comment-non-report" };
         return {
-          kind: "issue-event",
+          kind: "reconcile-issue",
           issueNumber,
-          idempotencyKey:
-            parsed.idempotencyKey ?? (deliveryId ? `webhook:${deliveryId}` : undefined),
-          event: parsed.event,
+          trigger: parsed.event.type,
+          incomingComment,
         };
       }
       if (!isTrustedOperator(senderLogin)) {
         return { kind: "ignore", reason: "untrusted-commenter" };
       }
-      if (isResetCommand(body)) {
-        return {
-          kind: "issue-event",
-          issueNumber,
-          idempotencyKey: deliveryId ? `webhook:${deliveryId}` : undefined,
-          event: { type: "operator.reset", senderTrusted: true, killSwitch },
-        };
-      }
       return {
-        kind: "issue-event",
+        kind: "reconcile-issue",
         issueNumber,
-        idempotencyKey: deliveryId ? `webhook:${deliveryId}` : undefined,
-        event: { type: "operator.sendback", senderTrusted: true, killSwitch },
+        trigger: isResetCommand(body) ? "operator.reset" : "operator.sendback",
+        senderTrusted: true,
+        incomingComment,
       };
     }
 
@@ -424,60 +391,49 @@ export const normalizeWebhook = (
         action === "reopened" ||
         action === "ready_for_review"
       ) {
-        const orphanPrCheck =
-          action === "opened" || action === "reopened" ? { prNumber, headRef } : undefined;
         if (pr.draft === true) return { kind: "ignore", reason: "draft-pr" };
-        if (pr.mergeable === false || asStr(pr.mergeable_state)?.toLowerCase() === "dirty") {
-          return {
-            kind: "issue-event",
-            issueNumber,
-            cooldown: {
-              key: `conflict:${issueNumber}`,
-              ms: FSM_THRESHOLDS.mergeConflictCooldownMs,
-            },
-            ...(orphanPrCheck ? { orphanPrCheck } : {}),
-            event: { type: "pr.conflict", headSha, killSwitch },
-          };
-        }
+        const dirty =
+          pr.mergeable === false || asStr(pr.mergeable_state)?.toLowerCase() === "dirty";
         return {
-          kind: "issue-event",
+          kind: "reconcile-issue",
           issueNumber,
-          idempotencyKey: deliveryId ? `webhook:${deliveryId}` : undefined,
-          ...(orphanPrCheck ? { orphanPrCheck } : {}),
-          event: { type: "worker.pr_opened", prNumber, headSha },
+          trigger: dirty ? "pr.conflict" : "pr.opened",
+          prNumber,
+          headSha: headSha.toLowerCase(),
         };
       }
       if (action === "enqueued") {
         return {
-          kind: "issue-event",
+          kind: "reconcile-issue",
           issueNumber,
-          idempotencyKey: deliveryId ? `webhook:${deliveryId}` : undefined,
-          event: { type: "pr.enqueued", prNumber, headSha },
+          trigger: "pr.enqueued",
+          prNumber,
+          headSha: headSha.toLowerCase(),
         };
       }
       if (action === "dequeued") {
-        const dirty =
-          pr.mergeable === false || asStr(pr.mergeable_state)?.toLowerCase() === "dirty";
         return {
-          kind: "agent-pr-dequeued",
+          kind: "reconcile-issue",
           issueNumber,
+          trigger: "pr.dequeued",
+          dequeueReason: asStr(payload.reason),
+          ...(cleanDelivery ? { deliveryId: cleanDelivery } : {}),
           prNumber,
-          headSha,
-          reason: asStr(payload.reason),
-          dirty,
-          idempotencyKey: deliveryId ? `webhook:${deliveryId}` : undefined,
-          killSwitch,
+          headSha: headSha.toLowerCase(),
+          inspectRestChecks: true,
+          releaseDependabot: true,
         };
       }
       if (action === "closed" && pr.merged === true) {
-        return { kind: "agent-pr-merged", issueNumber, prNumber, headSha, killSwitch };
+        return { kind: "agent-pr-merged", issueNumber, prNumber, headSha: headSha.toLowerCase() };
       }
       if (action === "closed" && pr.merged === false) {
         return {
-          kind: "issue-event",
+          kind: "reconcile-issue",
           issueNumber,
-          idempotencyKey: deliveryId ? `webhook:${deliveryId}` : undefined,
-          event: { type: "pr.closed_unmerged", issueOpen: false, killSwitch },
+          trigger: "pr.closed_unmerged",
+          prNumber,
+          headSha: headSha.toLowerCase(),
         };
       }
       return { kind: "ignore", reason: `agent-pr:${action ?? "none"}` };
@@ -493,26 +449,45 @@ export const normalizeWebhook = (
       const headRef = head ? asStr(head.ref) : null;
       const headSha = asStr(review?.commit_id) ?? (head ? asStr(head.sha) : null);
       const issueNumber = parseAgentIssueNumber(headRef);
+      const prNumber = pr ? asNum(pr.number) : null;
       if (reviewer !== BOT_LOGINS.review || !issueNumber || !headSha) {
         return { kind: "ignore", reason: "review-ineligible" };
       }
+      const submittedAtRaw = asStr(review?.submitted_at);
+      const parsedSubmittedAt = submittedAtRaw ? Date.parse(submittedAtRaw) : Number.NaN;
+      const submittedAtMs = Number.isNaN(parsedSubmittedAt) ? nowMs : parsedSubmittedAt;
       if (reviewState === "changes_requested") {
         return {
-          kind: "issue-event",
+          kind: "reconcile-issue",
           issueNumber,
-          idempotencyKey: deliveryId ? `webhook:${deliveryId}` : undefined,
-          event: { type: "review.changes_requested", headSha, killSwitch },
+          trigger: "review.changes_requested",
+          ...(prNumber ? { prNumber } : {}),
+          headSha: headSha.toLowerCase(),
+          incomingReview: {
+            id: asNum(review?.id) ?? undefined,
+            authorLogin: reviewer,
+            state: "CHANGES_REQUESTED",
+            commitOid: headSha.toLowerCase(),
+            submittedAtMs,
+          },
         };
       }
       if (reviewState === "approved") {
-        const prNumber = pr ? asNum(pr.number) : null;
         if (!prNumber) return { kind: "ignore", reason: "review-missing-pr-number" };
         return {
-          kind: "review-approved-agent",
+          kind: "reconcile-issue",
           issueNumber,
+          trigger: "review.approved",
           prNumber,
-          headSha,
-          killSwitch,
+          headSha: headSha.toLowerCase(),
+          inspectRestChecks: true,
+          incomingReview: {
+            id: asNum(review?.id) ?? undefined,
+            authorLogin: reviewer,
+            state: "APPROVED",
+            commitOid: headSha.toLowerCase(),
+            submittedAtMs,
+          },
         };
       }
       return { kind: "ignore", reason: `review:${reviewState ?? "none"}` };
@@ -565,7 +540,14 @@ export const normalizeWebhook = (
       }
       const issueNumber = parseAgentIssueNumber(headBranch);
       if (!issueNumber) return { kind: "ignore", reason: "check-suite-non-agent" };
-      return { kind: "check-suite-agent", issueNumber, prNumber, headSha, conclusion, killSwitch };
+      return {
+        kind: "reconcile-issue",
+        issueNumber,
+        trigger: "check_suite",
+        prNumber,
+        headSha: headSha.toLowerCase(),
+        inspectRestChecks: true,
+      };
     }
 
     case "projects_v2_item": {
@@ -596,18 +578,16 @@ export const normalizeWebhook = (
         return {
           kind: "project-event",
           contentNodeId,
-          targetStatus: "Ready",
+          trigger: "project.moved_to_ready",
           senderTrusted: isTrustedOperator(senderLogin),
-          killSwitch,
         };
       }
       if (toId === BRIDGE_CONFIG.statusOptions["In progress"]) {
         return {
           kind: "project-event",
           contentNodeId,
-          targetStatus: "In progress",
+          trigger: "operator.sendback",
           senderTrusted: isTrustedOperator(senderLogin),
-          killSwitch,
         };
       }
       return { kind: "ignore", reason: "project-other-status" };

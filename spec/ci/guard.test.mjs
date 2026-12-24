@@ -134,17 +134,26 @@ describe('guard/flags.sh behavioral flag & protected-deletion checks', () => {
       assert.equal(delRes.status, 1);
       assert.match(delRes.stdout, /^deleted_protected\tguard\/scan\.sh/m);
 
-      // ADR-011 / L-103: narrow exclusion allows ONLY retired pm-work/project-bridge/wrangler.jsonc deletion,
-      // while still catching deletion of any other file under pm-work/project-bridge/
+      // ADR-011 / L-103 / L-140: narrow exclusions allow ONLY retired bridge shadow-state files
+      // (wrangler.jsonc, src/issue-do.ts, src/state-machine.ts, spec/bridge/issue-do.test.mjs),
+      // while still catching deletion of any other file under pm-work/project-bridge/ or spec/bridge/.
       runGit(dir, ['reset', '--hard', baseSha], { stdio: 'ignore' });
       const wrPath = `pm-work/project-bridge/${'wrangler'}.jsonc`;
       const otherWrPath = `pm-work/project-bridge/${'wrangler'}.toml`;
+      const retiredDoPath = 'pm-work/project-bridge/src/issue-do.ts';
+      const retiredFsmPath = 'pm-work/project-bridge/src/state-machine.ts';
+      const retiredDoTestPath = 'spec/bridge/issue-do.test.mjs';
+      const otherBridgeSpecPath = 'spec/bridge/other.test.mjs';
       writeAndCommit(dir, wrPath, '{}\n', 'add retired bridge config');
+      writeAndCommit(dir, retiredDoPath, 'export const x = 1;\n', 'add retired DO');
+      writeAndCommit(dir, retiredFsmPath, 'export const y = 1;\n', 'add retired FSM');
+      writeAndCommit(dir, retiredDoTestPath, 'export const z = 1;\n', 'add retired DO test');
       writeAndCommit(dir, otherWrPath, 'name = "x"\n', 'add other bridge config');
+      writeAndCommit(dir, otherBridgeSpecPath, 'export const q = 1;\n', 'add other bridge spec');
       const bridgeBase = runGit(dir, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
-      runGit(dir, ['rm', wrPath], { stdio: 'ignore' });
-      runGit(dir, ['commit', '-m', 'retire old bridge config'], { stdio: 'ignore' });
+      runGit(dir, ['rm', wrPath, retiredDoPath, retiredFsmPath, retiredDoTestPath], { stdio: 'ignore' });
+      runGit(dir, ['commit', '-m', 'retire old bridge shadow-state files'], { stdio: 'ignore' });
       const wrDelRes = spawnSync('bash', [FLAGS_SH, bridgeBase, 'HEAD'], { cwd: dir, encoding: 'utf8', env: GIT_ENV });
       assert.equal(wrDelRes.status, 0, wrDelRes.stdout + wrDelRes.stderr);
 
@@ -157,6 +166,17 @@ describe('guard/flags.sh behavioral flag & protected-deletion checks', () => {
       });
       assert.equal(otherDelRes.status, 1);
       assert.match(otherDelRes.stdout, /^deleted_protected\tpm-work\/project-bridge\//m);
+
+      runGit(dir, ['reset', '--hard', bridgeBase], { stdio: 'ignore' });
+      runGit(dir, ['rm', otherBridgeSpecPath], { stdio: 'ignore' });
+      runGit(dir, ['commit', '-m', 'delete non-exempt bridge spec'], { stdio: 'ignore' });
+      const otherSpecRes = spawnSync('bash', [FLAGS_SH, bridgeBase, 'HEAD'], {
+        cwd: dir,
+        encoding: 'utf8',
+        env: GIT_ENV,
+      });
+      assert.equal(otherSpecRes.status, 1);
+      assert.match(otherSpecRes.stdout, /^deleted_protected\tspec\/bridge\/other\.test\.mjs$/m);
     });
   });
 });

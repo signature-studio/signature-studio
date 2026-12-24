@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # tools/harness/report-worker-attempt.sh
-# Emits a structured JSON outcome for BridgeStateDO (line-1 marker `<!-- harness-v3:report {json} -->`
+# Emits a structured JSON outcome for oc-bridge (line-1 marker `<!-- harness-v3:report {json} -->`
 # + $RUNNER_TEMP/outcome.json) and a concise human summary comment on the target Issue.
-# Optionally posts signed HMAC-SHA256 JSON to BRIDGE_REPORT_URL when configured.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -146,7 +145,7 @@ if [ "$event" = "worker.failed" ]; then
   sig=$(node "$script_dir/worker-handoff.mjs" failure-sig "$stage" "$sig_src")
 fi
 
-# Build exact BridgeStateDO contract JSON (compact single line).
+# Build exact oc-bridge contract JSON (compact single line).
 if [ "$event" = "worker.pr_opened" ]; then
   if [ "$queued_skip" = "true" ]; then
     report_json=$(jq -cn \
@@ -434,15 +433,6 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ] || [ "${SKIP_GH_POST:-0}" != "1" ]; then
     . "$script_dir/mint-app-token.sh" --no-git-identity
   fi
   post_comment_idempotent "$ISSUE" "$comment_body" "$idempotency_key"
-fi
-
-# Optional future direct HMAC callback to BridgeStateDO POST /internal/report if configured.
-if [ -n "${BRIDGE_REPORT_URL:-}" ] && [ -n "${BRIDGE_INTERNAL_SECRET:-}" ]; then
-  sig_hdr=$(node "$script_dir/worker-handoff.mjs" sign-payload "$outcome_file")
-  curl -fsS --max-time 15 -X POST "$BRIDGE_REPORT_URL" \
-    -H "Content-Type: application/json" \
-    -H "X-Bridge-Signature-256: $sig_hdr" \
-    --data-binary "@$outcome_file" >/dev/null || echo "::warning::report-worker-attempt: optional BRIDGE_REPORT_URL POST failed" >&2
 fi
 
 printf '%s\n' "$report_json"

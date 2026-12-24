@@ -127,7 +127,7 @@ describe('auto-merge-gate: HRN-01 locked paths & TST-12 anti-ratchet', () => {
       '.opencode/opencode.jsonc',
       'guard/scan.sh',
       'spec/harness/auto-merge.test.mjs',
-      'spec/bridge/issue-do.test.mjs',
+      'spec/bridge/cron.test.mjs',
       'spec/ci/guard.test.mjs',
     ];
     for (const filename of lockedSamples) {

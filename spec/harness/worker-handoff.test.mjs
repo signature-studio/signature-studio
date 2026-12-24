@@ -33,7 +33,6 @@ import {
   parseBridgeWorkerDispatch,
   selectFailingActionJobIds,
   shouldGenerateHandoff,
-  signBridgePayload,
 } from '../../tools/harness/worker-handoff.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -308,11 +307,10 @@ test('worker-handoff: extractFailedSummaries & formatAttemptFailureExcerpt extra
   assert.doesNotMatch(previewOut, /evil\.example/);
 });
 
-test('worker-handoff: CI helpers, signatures, HMAC signing, and CLI verbs execute cleanly', () => {
+test('worker-handoff: CI helpers, signatures, and CLI verbs execute cleanly', () => {
   const sig1 = normalizeFailureSignature('judge', 'FAIL at /tmp/abc/test.mjs:12:4 sha=0123456789abcdef');
   const sig2 = normalizeFailureSignature('judge', 'FAIL at /tmp/xyz/test.mjs:99:1 sha=fedcba9876543210');
   assert.equal(sig1, sig2);
-  assert.match(signBridgePayload('{"ok":true}', 'secret'), /^sha256=[0-9a-f]{64}$/);
 
   const runs = [
     {

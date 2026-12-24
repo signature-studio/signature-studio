@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # tools/harness/pm-report.sh
 # Posts the Harness V3 structured report comment (`<!-- harness-v3:report {json} -->`) on the trigger Issue
-# after pm.yml completes decompose mode, so BridgeStateDO transitions cleanly without waiting for lease expiry.
+# after pm.yml completes decompose mode, so stateless oc-bridge transitions cleanly without waiting for cron.
 # Env: GH_REPO ISSUE MODE IDEMPOTENCY_KEY GITHUB_RUN_ID PM_PLAN_RESULT PM_APPLY_RESULT RUNNER_TEMP + App creds
 set -euo pipefail
 : "${GH_REPO:?}" "${ISSUE:?}" "${MODE:?}" "${IDEMPOTENCY_KEY:?}" "${GITHUB_RUN_ID:?}"
 
-# Only decompose targets an open Running issue awaiting a PM verdict in BridgeStateDO.
+# Only decompose targets an open In progress issue awaiting a PM verdict in oc-bridge.
 [ "$MODE" = "decompose" ] || exit 0
 [[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "pm-report: invalid ISSUE" >&2; exit 0; }
 

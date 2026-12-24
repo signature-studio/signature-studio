@@ -3,8 +3,8 @@
 // Harness V3 helper for worker OpenCode config generation (loading full Tier-2 policies from opencode-v3.jsonc),
 // failure signature normalization, V2-faithful tiered judge diagnostic extraction (tier-ordered char budget eviction,
 // benign boot/window/asset filtering, crash/act1-net/regs dedup), section-aware PR review & mirror comment feedback,
-// failed-attempt summary extraction, sanitized CI check/job-log summaries, .handoff.md generation, and HMAC signing.
-import { createHash, createHmac } from 'node:crypto';
+// failed-attempt summary extraction, sanitized CI check/job-log summaries, and .handoff.md generation.
+import { createHash } from 'node:crypto';
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -170,7 +170,7 @@ export function buildWorkerOpenCodeConfig(tier, models = {}) {
   };
 }
 
-/** Deterministic normalized failure signature hash for BridgeStateDO consecutive-identical-failure halting. */
+/** Deterministic normalized failure signature hash for oc-bridge consecutive-identical-failure halting. */
 export function normalizeFailureSignature(stage = 'agent', detail = '') {
   const normalized = String(detail ?? '')
     .toLowerCase()
@@ -187,14 +187,6 @@ export function normalizeFailureSignature(stage = 'agent', detail = '') {
     .trim()
     .toLowerCase()}:${normalized}`;
   return createHash('sha256').update(input).digest('hex').slice(0, 16);
-}
-
-export function signBridgePayload(bodyText, secret) {
-  const key = String(secret ?? '');
-  if (!key) throw new Error('worker-handoff: BRIDGE_INTERNAL_SECRET is required to sign report payload');
-  return `sha256=${createHmac('sha256', key)
-    .update(String(bodyText ?? ''))
-    .digest('hex')}`;
 }
 
 export function sanitizeDiagLine(raw = '', maxLineLen = 300) {
@@ -1064,12 +1056,6 @@ function main(argv) {
     if (out) process.stdout.write(`${out}\n`);
     return 0;
   }
-  if (cmd === 'sign-payload') {
-    const [bodyFile] = rest;
-    const body = bodyFile ? readFileSync(bodyFile, 'utf8') : readFileSync(0, 'utf8');
-    process.stdout.write(`${signBridgePayload(body, process.env.BRIDGE_INTERNAL_SECRET)}\n`);
-    return 0;
-  }
   if (cmd === 'select-failing-jobs') {
     const [checkRunsFile = '', maxJobsRaw = '3'] = rest;
     const checkRuns = readJsonArg(checkRunsFile, []);
@@ -1138,7 +1124,7 @@ function main(argv) {
     return 0;
   }
   process.stderr.write(
-    'usage: worker-handoff.mjs write-worker-config|failure-sig|extract-judge-diag|sign-payload|select-failing-jobs|handoff|format-check-runs|check-clean-merge|check-up-to-date-merge-recovery|check-ci-rerun-eligible|should-handoff ...\n',
+    'usage: worker-handoff.mjs write-worker-config|failure-sig|extract-judge-diag|select-failing-jobs|handoff|format-check-runs|check-clean-merge|check-up-to-date-merge-recovery|check-ci-rerun-eligible|should-handoff ...\n',
   );
   return 2;
 }
