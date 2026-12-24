@@ -1974,6 +1974,201 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
           'subsequent cron tick must NOT re-dispatch codeql-annotations recheck once posted',
         );
         assert.equal(codeqlPosts.length, 1);
+
+        // 7. Step 3 refresh fail-closed for truncated check runs:
+        //    (a) When item.snap.openPr.checkRunsTruncated=true and REST /check-runs refresh is STILL truncated,
+        //        cron fails closed (0 review/worker dispatches) and increments bucketErrors!
+        //    (b) When REST /check-runs refresh succeeds and reveals a failing check beyond page 1,
+        //        cron dispatches fix worker instead of auto-merge review-recheck!
+        let restCheckCalls = 0;
+        let restChecksStillTruncated = true;
+        globalThis.fetch = async (url, init) => {
+          const u = String(url);
+          const method = init?.method ?? 'GET';
+          const body = init?.body ? JSON.parse(String(init.body)) : null;
+          if (u.includes('/access_tokens')) return Response.json({ token: 't', expires_at: '2099-01-01T00:00:00Z' });
+          if (u.includes('/check-runs')) {
+            restCheckCalls++;
+            if (restChecksStillTruncated) {
+              return Response.json({
+                total_count: 1500,
+                check_runs: Array.from({ length: 100 }, (_, i) => ({
+                  id: i + 1,
+                  name: i === 0 ? BRIDGE_CONFIG.requiredTier0CheckName : `ok-${i}`,
+                  status: 'completed',
+                  conclusion: 'success',
+                })),
+              });
+            }
+            return Response.json({
+              total_count: 2,
+              check_runs: [
+                { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+                { id: 2, name: 'Tier-1 E2E (smoke-dpr1)', status: 'completed', conclusion: 'failure' },
+              ],
+            });
+          }
+          if (u.includes('/graphql')) {
+            const q = String(body?.query ?? '');
+            if (q.includes('issue(number: $num)')) {
+              return Response.json({
+                data: {
+                  repository: {
+                    issue: {
+                      id: 'I_985',
+                      number: 985,
+                      state: 'OPEN',
+                      stateReason: null,
+                      body: 'Task',
+                      author: { __typename: 'User', login: 'pycabbage' },
+                      issueType: { name: 'Task' },
+                      labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      projectItems: {
+                        nodes: [
+                          {
+                            id: 'PVTI_985',
+                            project: { id: BRIDGE_CONFIG.projectId },
+                            fieldValueByName: { name: 'In review' },
+                          },
+                        ],
+                      },
+                      comments: { totalCount: 0, nodes: [] },
+                    },
+                    pullRequests: {
+                      nodes: [
+                        {
+                          number: 9850,
+                          isDraft: false,
+                          headRefName: 'agent/issue-985',
+                          headRefOid: SHA,
+                          baseRefName: 'main',
+                          mergeable: 'MERGEABLE',
+                          updatedAt: new Date(T0 - 300_000).toISOString(),
+                          changedFiles: 1,
+                          isCrossRepository: false,
+                          headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+                          author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                          autoMergeRequest: null,
+                          mergeQueueEntry: null,
+                          reviews: {
+                            pageInfo: { hasPreviousPage: false },
+                            nodes: [
+                              {
+                                author: { __typename: 'Bot', login: 'oc-pm-for-signature-studio' },
+                                state: 'APPROVED',
+                                commit: { oid: SHA },
+                                submittedAt: new Date(T0 - 240_000).toISOString(),
+                              },
+                            ],
+                          },
+                          comments: { totalCount: 0, nodes: [] },
+                          commits: {
+                            nodes: [
+                              {
+                                commit: {
+                                  statusCheckRollup: {
+                                    contexts: {
+                                      pageInfo: { hasNextPage: false },
+                                      nodes: [
+                                        {
+                                          databaseId: 1,
+                                          name: BRIDGE_CONFIG.requiredTier0CheckName,
+                                          status: 'COMPLETED',
+                                          conclusion: 'SUCCESS',
+                                          checkSuite: { app: { slug: 'github-actions' } },
+                                          annotations: { totalCount: 0 },
+                                        },
+                                      ],
+                                    },
+                                  },
+                                },
+                              },
+                            ],
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              });
+            }
+            if (q.includes('comments(last: 100)')) {
+              return Response.json({ data: { repository: { issue: { comments: { nodes: [] } } } } });
+            }
+            if (q.includes('updateProjectV2ItemFieldValue')) {
+              return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_985' } } } });
+            }
+            return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
+          }
+          if (method === 'POST' && u.includes('/comments')) return Response.json({ id: 99 });
+          return Response.json({});
+        };
+        const mkTruncCheckBoard = async (_t, b) => {
+          b.used += 1;
+          return {
+            openIssuesTruncated: false,
+            openPrsTruncated: false,
+            closedIssuesTruncated: false,
+            closedNeedsDone: [],
+            orphanAgentPrs: [],
+            dependabotPrs: [],
+            openIssues: [
+              makeIssue({
+                issueNumber: 985,
+                projectItemId: 'PVTI_985',
+                projectStatus: 'In review',
+                openPr: {
+                  prNumber: 9850,
+                  headRef: 'agent/issue-985',
+                  headSha: SHA,
+                  baseRef: 'main',
+                  isDraft: false,
+                  mergeable: 'MERGEABLE',
+                  inMergeQueue: false,
+                  autoMergeEnabled: false,
+                  updatedAtMs: T0 - 300_000,
+                  reviews: [
+                    {
+                      authorLogin: BOT_LOGINS.review,
+                      state: 'APPROVED',
+                      commitOid: SHA,
+                      submittedAtMs: T0 - 240_000,
+                    },
+                  ],
+                  comments: [],
+                  checkRuns: [
+                    { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+                  ],
+                  checkRunsTruncated: true,
+                },
+              }),
+            ],
+          };
+        };
+        const truncBlocked = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+          nowMs: T0,
+          fetchSnapshot: mkTruncCheckBoard,
+        });
+        assert.equal(restCheckCalls > 0, true, 'Step 3 refresh must inspect REST check-runs when checkRunsTruncated');
+        assert.deepEqual(
+          truncBlocked.reconciled.reviewsDispatched,
+          [],
+          'still-truncated checkRuns after refresh must fail closed and never dispatch auto-merge',
+        );
+        assert.deepEqual(truncBlocked.reconciled.workersDispatched, []);
+
+        restChecksStillTruncated = false;
+        const truncRevealedFail = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+          nowMs: T0 + 120_000,
+          fetchSnapshot: mkTruncCheckBoard,
+        });
+        assert.deepEqual(truncRevealedFail.reconciled.reviewsDispatched, []);
+        assert.deepEqual(
+          truncRevealedFail.reconciled.workersDispatched,
+          [985],
+          'full REST check-run refresh revealing failing check must dispatch fix worker instead of auto-merge',
+        );
       } finally {
         globalThis.fetch = prevStep3Fetch;
       }

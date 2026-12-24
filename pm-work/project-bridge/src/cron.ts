@@ -526,8 +526,20 @@ export const handleScheduled = async (
       nowMs,
       probeTruncated: true,
     });
-    if (plan.effects.length > 0) {
-      candidates.push({ snap, plan, priority: actionPriority(plan.effects) });
+    const prNeedsTruncatedRefresh = Boolean(
+      snap.isTask &&
+      snap.authorTrusted &&
+      snap.openPr &&
+      !snap.openPr.isDraft &&
+      !snap.openPr.inMergeQueue &&
+      (snap.openPr.checkRunsTruncated || snap.openPr.reviewsTruncated),
+    );
+    if (plan.effects.length > 0 || prNeedsTruncatedRefresh) {
+      candidates.push({
+        snap,
+        plan,
+        priority: plan.effects.length > 0 ? actionPriority(plan.effects) : 2,
+      });
     }
   }
   candidates.sort((a, b) => a.priority - b.priority || a.snap.issueNumber - b.snap.issueNumber);
@@ -580,19 +592,24 @@ export const handleScheduled = async (
       // OR openPrsTruncated left openPr unknown (prevents flipping status or launching when an open PR exists).
       const needsFullRefresh =
         (isMutating &&
-          (Boolean(item.snap.commentsTruncated) ||
-            Boolean(item.snap.openPr?.commentsTruncated) ||
-            Boolean(item.snap.openPr?.checkRunsTruncated))) ||
+          (Boolean(item.snap.commentsTruncated) || Boolean(item.snap.openPr?.commentsTruncated))) ||
+        Boolean(item.snap.openPr?.checkRunsTruncated) ||
+        Boolean(item.snap.openPr?.reviewsTruncated) ||
         Boolean(item.snap.openPrUnknown) ||
         (board.openPrsTruncated && item.snap.openPr === null);
       try {
         if (needsFullRefresh) {
           if (!hasBudget(4)) break;
-          const fresh = await fetchLiveIssueSnapshot(token, item.snap.issueNumber, { budget });
+          const fresh = await fetchLiveIssueSnapshot(token, item.snap.issueNumber, {
+            budget,
+            inspectRestChecks: Boolean(item.snap.openPr?.checkRunsTruncated),
+          });
           if (
             !fresh ||
             fresh.commentsTruncated ||
             fresh.openPr?.commentsTruncated ||
+            fresh.openPr?.checkRunsTruncated ||
+            fresh.openPr?.reviewsTruncated ||
             fresh.openPrUnknown
           ) {
             bucketErrors++;
