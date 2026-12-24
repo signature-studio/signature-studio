@@ -1499,6 +1499,82 @@ describe('same-origin /_wv2/ trust boundary (ADR-012 Stage 1: WEB-09, DLV-11)', 
   });
 });
 
+describe('same-origin /_wv2/ trial shop', () => {
+  const endpoint = 'https://app.example/_wv2/www.image-line.com/api_proxy.php';
+
+  it('keeps the trial shop bootstrap request on the closed proxy route', async () => {
+    const html = `<script>b.text="window.__CF$cv$params={};var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=123'";</script>`;
+    const path = '/_wv2/www.image-line.com/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=123';
+    expect(rewriteWv2Html(html, 'www.image-line.com')).toContain(`var u='${path}'`);
+    const fetcher = vi.fn(async () => new Response('upstream 404', { status: 404 }));
+    const res = await handleWv2Proxy(new Request(`https://app.example${path}`), fetcher);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toBe('text/javascript; charset=utf-8');
+    expect(await res.text()).toBe('');
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['get_version_info', { result: false }],
+    ['check_login_web&callback=json', { result: false, signedin: false }],
+  ])('closes %s with a parseable negative reply after the upstream 404', async (query, body) => {
+    const fetcher = vi.fn(async () => new Response('upstream 404', { status: 404 }));
+    const res = await handleWv2Proxy(new Request(`${endpoint}?call=${query}`), fetcher);
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toBe('application/json');
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(res.headers.get('Content-Security-Policy')).toContain("frame-ancestors 'self'");
+    expect(await res.json()).toEqual(body);
+  });
+
+  it('answers the generated version JSONP callback without reflecting arbitrary JavaScript', async () => {
+    const fetcher = vi.fn(async () => new Response('upstream 404', { status: 404 }));
+    const url = `${endpoint}?call=get_version_info&callback=`;
+    const res = await handleWv2Proxy(new Request(`${url}jsonp_callback_1798081675187_94&source=wordpress`), fetcher);
+    expect(res.headers.get('Content-Type')).toBe('text/javascript; charset=utf-8');
+    expect(await res.text()).toBe('jsonp_callback_1798081675187_94("{\\"result\\":false}");');
+    const bad = await handleWv2Proxy(new Request(`${url}jsonp_callback_1_2%3Bother`), fetcher);
+    expect(bad.headers.get('Content-Type')).toBe('application/json');
+    expect(await bad.json()).toEqual({ result: false });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('forwards a real upstream answer instead of the negative reply', async () => {
+    const real = { result: true, version: '2026.1' };
+    const fetcher = vi.fn(
+      async () => new Response(JSON.stringify(real), { headers: { 'Content-Type': 'application/json' } }),
+    );
+    const res = await handleWv2Proxy(new Request(`${endpoint}?call=get_version_info`), fetcher);
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual(real);
+  });
+
+  it('keeps HEAD bodyless and refuses cross-site requests', async () => {
+    const fetcher = vi.fn(async () => new Response('upstream 404', { status: 404 }));
+    const url = `${endpoint}?call=check_login_web`;
+    const head = await handleWv2Proxy(new Request(url, { method: 'HEAD' }), fetcher);
+    expect(head.status).toBe(200);
+    expect(head.body).toBeNull();
+    const blocked = await handleWv2Proxy(new Request(url, { headers: { 'Sec-Fetch-Site': 'cross-site' } }), fetcher);
+    expect(blocked.status).toBe(403);
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    `${endpoint}?call=other`,
+    `${endpoint}?call=get_version_info&call=other`,
+    `${endpoint}/other?call=get_version_info`,
+    'https://app.example/_wv2/support.image-line.com/api_proxy.php?call=get_version_info',
+  ])('still forwards %s to upstream', async (url) => {
+    const fetcher = vi.fn(async () => new Response('upstream 404', { status: 404 }));
+    const res = await handleWv2Proxy(new Request(url), fetcher);
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(res.status).toBe(404);
+  });
+});
+
 describe('same-origin /_wv2/ bot-detection helper paths', () => {
   it.each(['/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1', '/cdn-cgi/beacon/performance'])(
     'answers %s with 204 and never calls upstream',

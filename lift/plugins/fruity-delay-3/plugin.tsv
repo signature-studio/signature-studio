@@ -1,3 +1,4 @@
-# Fruity Delay 3 (Effects). hook: the three Delphi hook points (inputs/plugin-hooks.tsv). omit: - (the setjmp entry is found automatically, #1370).
+# Fruity Delay 3 (Effects) and its CreateEngine helper (engine_x64.dll). Only the main DLL has Delphi hook points; its setjmp entry is found automatically (#1370).
 key	guest	role	sha256	size	hook	args	omit
 effects.fruity-delay-3.fruity_delay_3_x64.dll	Plugins\Fruity\Effects\Fruity Delay 3\Fruity Delay 3_x64.dll	本体	3dd5f6e0310a8aff5356abf46a1a6a280525acf9e58b62862bc3fe77c5552fbb	3939328	rva:0x17c10,0x31e70,0x31e90	--pdata	-
+effects.fruity-delay-3.engine_x64.dll	Plugins\Fruity\Effects\Fruity Delay 3\engine_x64.dll	補助	1cefa4b81230c329b3383f9261f72cfd68fd0c262ac2f8a27ac913d1507fd461	1195008	none	--pdata	-

@@ -775,6 +775,10 @@ function findRawCloseTag(
   return null;
 }
 
+/** The trial shop's inline bot-detection bootstrap (its script carries this marker) builds the challenge script URL as this single-quoted literal. */
+const WV2_CF_BOOTSTRAP_MARKER = '__CF$cv$params';
+const WV2_CF_JSD_LITERAL = "'/cdn-cgi/challenge-platform/scripts/jsd/main.js?";
+
 /** Linear O(n) HTML rewriter: rewrites root-relative / allowlisted URLs to `/_wv2/<host>/...` and injects the WebView2 bridge script at the top of `<head>`. */
 export function rewriteWv2Html(html: string, host: string, baseUrl?: URL): string {
   const safeHost = host.toLowerCase();
@@ -852,7 +856,15 @@ export function rewriteWv2Html(html: string, host: string, baseUrl?: URL): strin
       } else if (tag.includes('id="__NEXT_DATA__"') || tag.includes("id='__NEXT_DATA__'")) {
         out += rewriteNextDataScript(rawBody);
       } else {
-        out += rawBody;
+        // This bootstrap runs in a child about:blank document, outside the bridge's URL rewriting.
+        // Keep its request in the proxy so it uses the same closed endpoint as direct resource URLs.
+        out +=
+          safeHost === 'www.image-line.com' && rawBody.includes(WV2_CF_BOOTSTRAP_MARKER)
+            ? rawBody.replaceAll(
+                WV2_CF_JSD_LITERAL,
+                `'/_wv2/${safeHost}/cdn-cgi/challenge-platform/scripts/jsd/main.js?`,
+              )
+            : rawBody;
       }
       out += html.slice(close.start, close.end);
       i = close.end;
@@ -1822,6 +1834,37 @@ async function readRewritableText(upstream: Response): Promise<string | null> {
 /** Bot-detection helper paths (upstream path) that a WebView2 page requests. The upstream answers them with 404, so they are closed with 204 and never sent upstream. */
 const WV2_CLOSED_UPSTREAM_PREFIXES: readonly string[] = ['/cdn-cgi/challenge-platform/', '/cdn-cgi/beacon/'];
 
+/** The trial shop's version and login calls, answered with a negative reply in the shop's JSON (or JSONP) format. Used only after upstream answers 404, so a real answer is forwarded. */
+function closedTrialShopResponse(url: URL, method: string): Response | null {
+  if (
+    url.hostname !== 'www.image-line.com' ||
+    url.pathname !== '/api_proxy.php' ||
+    (method !== 'GET' && method !== 'HEAD')
+  ) {
+    return null;
+  }
+  const calls = url.searchParams.getAll('call');
+  if (calls.length !== 1) return null;
+  const call = calls[0];
+  if (call !== 'get_version_info' && call !== 'check_login_web') return null;
+  const headers = baseRelayHeaders();
+  headers.set('Content-Type', 'application/json');
+  let body = JSON.stringify(call === 'check_login_web' ? { result: false, signedin: false } : { result: false });
+  const callbacks = url.searchParams.getAll('callback');
+  const callback = callbacks[0];
+  if (
+    call === 'get_version_info' &&
+    callbacks.length === 1 &&
+    callback &&
+    /^jsonp_callback_\d{1,16}_\d{1,3}$/.test(callback)
+  ) {
+    headers.set('Content-Type', 'text/javascript; charset=utf-8');
+    // The client passes the callback argument to JSON.parse; pass JSON text rather than an object.
+    body = `${callback}(${JSON.stringify(body)});`;
+  }
+  return new Response(method === 'HEAD' ? null : body, { headers });
+}
+
 /**
  * Handles same-origin WebView2 reverse proxy requests (`/_wv2/<host>/<path>?<query>`). A top-level document is refused, and so is a request from another site (WEB-09).
  * Every response carries WV2_FRAME_CSP, refusals included, because the content is read as a frame (ADR-012 Stage 1).
@@ -1850,6 +1893,16 @@ async function proxyWv2Request(request: Request, fetcher: FetchLike): Promise<Re
 
   const method = request.method.toUpperCase();
   if (!ALLOWED_METHODS.has(method)) return relayError(405, 'method not allowed');
+  if (
+    parsed.url.hostname === 'www.image-line.com' &&
+    parsed.url.pathname === '/cdn-cgi/challenge-platform/scripts/jsd/main.js' &&
+    (method === 'GET' || method === 'HEAD')
+  ) {
+    // The upstream answers 404 here too. The page inserts this URL as a script, and a 204 has no JavaScript MIME type, so Chromium rejects it. An empty script stands in for it.
+    const headers = baseRelayHeaders();
+    headers.set('Content-Type', 'text/javascript; charset=utf-8');
+    return new Response(null, { headers });
+  }
   if (WV2_CLOSED_UPSTREAM_PREFIXES.some((prefix) => parsed.url.pathname.startsWith(prefix))) {
     return new Response(null, { status: 204, headers: baseRelayHeaders() });
   }
@@ -1924,6 +1977,13 @@ async function proxyWv2Request(request: Request, fetcher: FetchLike): Promise<Re
   }
   if (!upstream) {
     return relayError(502, `upstream WebView2 fetch failed: ${String((failure as Error)?.message ?? failure)}`);
+  }
+  if (upstream.status === 404) {
+    const closed = closedTrialShopResponse(parsed.url, method);
+    if (closed) {
+      await upstream.body?.cancel().catch(() => {});
+      return closed;
+    }
   }
 
   const outHeaders = new Headers();
