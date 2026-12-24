@@ -1825,11 +1825,11 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       true,
       'stale-lease (>180m) In progress without open PR must allow trusted operator.sendback relaunch',
     );
-    // L-119 kill-switch preservation on PR path (including intervening killSwitch=true cron ticks!):
-    // (1) killSwitch ON + trusted operator.sendback on open PR -> parks Project Status = Ready (0 dispatches);
-    //     intervening killSwitch ON + cron tick (seeing Ready + open PR) -> STAYS Ready with 0 effects
-    //     (MUST NEVER overwrite Ready back to In review!);
-    //     killSwitch OFF + cron (seeing Ready + open PR) -> moves In progress + dispatches operator-sendback!
+    // L-119 kill-switch preservation on PR path via stateless deferred-pr-fix marker comment
+    // (never overloading bare Project Status = Ready, so an ignored Ready move on an open PR NEVER launches a worker!):
+    // (1) killSwitch ON + trusted operator.sendback on open PR -> parks Ready + posts deferred-pr-fix marker (0 dispatches);
+    //     intervening killSwitch ON + cron tick (with that marker) -> STAYS Ready with 0 effects (no overwrite, no duplicate);
+    //     killSwitch OFF + cron (with that marker) -> moves In progress + dispatches operator-sendback!
     const sendbackKsOn = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: makePr() }), {
       trigger: 'operator.sendback',
       senderTrusted: true,
@@ -1839,32 +1839,69 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     assert.equal(sendbackKsOn.desiredStatus, 'Ready');
     assert.equal(sendbackKsOn.reason, 'operator-sendback-kill-switch');
     assert.deepEqual(
-      sendbackKsOn.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
-      ['set-project-status:Ready'],
+      sendbackKsOn.effects.map((e) => e.kind),
+      ['set-project-status', 'post-comment'],
     );
-    const sendbackKsStillOnCron = reconcileIssue(makeSnap({ projectStatus: 'Ready', openPr: makePr() }), {
-      trigger: 'cron',
-      killSwitch: true,
-      nowMs: T0 + 60_000,
-    });
+    const sendbackMarkerFx = sendbackKsOn.effects.find((e) => e.kind === 'post-comment');
+    assert.equal(sendbackMarkerFx.body.includes(BRIDGE_CONFIG.deferredPrFixMarkerPrefix), true);
+    const deferredSendbackComments = [{ authorLogin: BOT_LOGINS.bridge, body: sendbackMarkerFx.body, createdAtMs: T0 }];
+
+    const sendbackKsStillOnCron = reconcileIssue(
+      makeSnap({ projectStatus: 'Ready', openPr: makePr(), comments: deferredSendbackComments }),
+      {
+        trigger: 'cron',
+        killSwitch: true,
+        nowMs: T0 + 60_000,
+      },
+    );
     assert.equal(
       sendbackKsStillOnCron.desiredStatus,
       'Ready',
-      'killSwitch=true cron tick MUST keep Ready-persisted operator.sendback in Ready (never overwrite to In review!)',
+      'killSwitch=true cron tick MUST keep deferred operator.sendback in Ready (never overwrite to In review!)',
     );
     assert.deepEqual(sendbackKsStillOnCron.effects, []);
-    const sendbackKsResumed = reconcileIssue(makeSnap({ projectStatus: 'Ready', openPr: makePr() }), {
-      trigger: 'cron',
-      killSwitch: false,
-      nowMs: T0 + 120_000,
-    });
+
+    const sendbackKsResumed = reconcileIssue(
+      makeSnap({ projectStatus: 'Ready', openPr: makePr(), comments: deferredSendbackComments }),
+      {
+        trigger: 'cron',
+        killSwitch: false,
+        nowMs: T0 + 120_000,
+      },
+    );
     assert.equal(sendbackKsResumed.desiredStatus, 'In progress');
     assert.equal(
       sendbackKsResumed.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'operator-sendback'),
       true,
-      'cron after kill-switch OFF must resume deferred Ready operator.sendback on open PR',
+      'cron after kill-switch OFF must resume deferred operator.sendback on open PR from bridge marker',
     );
-    // (1b) killSwitch ON + pr.dequeued needing fix (unapproved/failing) also persists Ready across killSwitch!
+
+    // (1a) Bare Ready Project Status on an open PR WITHOUT a deferred-pr-fix marker (e.g. after ignored
+    //      operator Ready move) MUST dispatch 0 workers on cron and snap cleanly back to In review!
+    const bareReadyOpenPrCron = reconcileIssue(
+      makeSnap({
+        projectStatus: 'Ready',
+        openPr: makePr({
+          autoMergeEnabled: true,
+          reviews: [
+            { authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA(1), submittedAtMs: T0 - 30_000 },
+          ],
+          checkRuns: [
+            { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+          ],
+        }),
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 + 120_000 },
+    );
+    assert.equal(bareReadyOpenPrCron.desiredStatus, 'In review');
+    assert.equal(
+      bareReadyOpenPrCron.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+      'bare Ready status on an open PR without deferred-pr-fix marker must NEVER dispatch a worker',
+    );
+
+    // (1b) killSwitch ON + pr.dequeued needing fix (unapproved/failing) persists Ready + deferred-pr-fix marker
+    //      and resumes merge-conflict worker on the first cron tick after kill-switch OFF!
     const deqFixKsOn = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: makePr() }), {
       trigger: 'pr.dequeued',
       killSwitch: true,
@@ -1872,11 +1909,23 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     });
     assert.equal(deqFixKsOn.desiredStatus, 'Ready');
     assert.equal(deqFixKsOn.reason, 'dequeued-fix-kill-switch');
-    assert.deepEqual(
-      deqFixKsOn.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
-      ['set-project-status:Ready'],
+    const deqMarkerFx = deqFixKsOn.effects.find((e) => e.kind === 'post-comment');
+    assert.ok(deqMarkerFx && deqMarkerFx.body.includes('"reason":"merge-conflict"'));
+    const deqFixResumed = reconcileIssue(
+      makeSnap({
+        projectStatus: 'Ready',
+        openPr: makePr(),
+        comments: [{ authorLogin: BOT_LOGINS.bridge, body: deqMarkerFx.body, createdAtMs: T0 }],
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 + 120_000 },
     );
-    // (2) killSwitch ON + matching-attempt worker.failed on open PR -> parks Ready (0 dispatches);
+    assert.equal(deqFixResumed.desiredStatus, 'In progress');
+    assert.equal(
+      deqFixResumed.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'merge-conflict'),
+      true,
+    );
+
+    // (2) killSwitch ON + matching-attempt worker.failed on open PR -> parks Ready + deferred-pr-fix marker;
     //     killSwitch OFF + cron -> moves In progress + dispatches retry!
     const wfOnPrComments = [
       dispatchComment(
@@ -1905,8 +1954,14 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       wfPrKsOn.effects.some((e) => e.kind === 'dispatch-worker'),
       false,
     );
+    const wfMarkerFx = wfPrKsOn.effects.find((e) => e.kind === 'post-comment');
+    assert.ok(wfMarkerFx && wfMarkerFx.body.includes('"reason":"worker-failed"'));
     const wfPrKsResumed = reconcileIssue(
-      makeSnap({ projectStatus: 'Ready', openPr: makePr(), comments: wfOnPrComments }),
+      makeSnap({
+        projectStatus: 'Ready',
+        openPr: makePr(),
+        comments: [...wfOnPrComments, { authorLogin: BOT_LOGINS.bridge, body: wfMarkerFx.body, createdAtMs: T0 }],
+      }),
       { trigger: 'cron', killSwitch: false, nowMs: T0 + 120_000 },
     );
     assert.equal(wfPrKsResumed.desiredStatus, 'In progress');

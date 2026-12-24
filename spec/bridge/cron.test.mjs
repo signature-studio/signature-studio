@@ -1750,6 +1750,70 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
           true,
           'Step 3 time-based rotation must prevent permanently failing candidates from starving healthy #779',
         );
+
+        // 5. Operator Ready move on an open PR followed by a cron tick dispatches strictly 0 workers
+        //    (and snaps Project Status cleanly back to In review because no deferred-pr-fix marker exists!).
+        statusUpdates.length = 0;
+        const openPr970 = {
+          prNumber: 970,
+          headRef: 'agent/issue-970',
+          headSha: SHA,
+          baseRef: 'main',
+          isDraft: false,
+          mergeable: 'MERGEABLE',
+          autoMergeEnabled: true,
+          inMergeQueue: false,
+          updatedAtMs: T0 - 30_000,
+          reviews: [{ authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA, submittedAtMs: T0 - 60_000 }],
+          reviewsTruncated: false,
+          checkRuns: [
+            { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+          ],
+          checkRunsTruncated: false,
+          comments: [],
+          commentsTruncated: false,
+          hasCodeQlAnnotations: false,
+        };
+        const movedToReadySnap = makeIssue({
+          issueNumber: 970,
+          projectItemId: 'PVTI_970',
+          projectStatus: 'Ready',
+          openPr: openPr970,
+        });
+        const movedPlan = reconcileIssue(movedToReadySnap, {
+          trigger: 'project.moved_to_ready',
+          senderTrusted: true,
+          killSwitch: false,
+          nowMs: T0,
+        });
+        assert.equal(movedPlan.reason, 'open-pr-reset-ignored');
+        assert.deepEqual(movedPlan.effects, []);
+
+        const cronAfterReadyMove = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+          nowMs: T0 + 120_000,
+          fetchSnapshot: async (_t, b) => {
+            b.used += 1;
+            return {
+              openIssuesTruncated: false,
+              openPrsTruncated: false,
+              closedIssuesTruncated: false,
+              closedNeedsDone: [],
+              orphanAgentPrs: [],
+              openIssues: [movedToReadySnap],
+              dependabotPrs: [],
+            };
+          },
+        });
+        assert.deepEqual(
+          cronAfterReadyMove.reconciled.workersDispatched,
+          [],
+          'bare Ready move on an open PR followed by a cron tick MUST dispatch 0 workers',
+        );
+        assert.equal(
+          statusUpdates.some((s) => s.item === 'PVTI_970' && s.option === BRIDGE_CONFIG.statusOptions['In review']),
+          true,
+          'cron tick must snap un-marked Ready card on an open PR cleanly back to In review',
+        );
       } finally {
         globalThis.fetch = prevStep3Fetch;
       }

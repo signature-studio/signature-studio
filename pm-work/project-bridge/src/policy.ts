@@ -52,6 +52,29 @@ const normalizeOrKeepHash = (signatureInput: string): string =>
     ? signatureInput.toLowerCase()
     : normalizeFailureSignature(signatureInput);
 
+export type DeferredPrFixReason = "operator-sendback" | "worker-failed" | "merge-conflict";
+
+const DEFERRED_PR_FIX_RE = /^<!--\s*harness-v3:deferred-pr-fix\s+(\{[^\n\r]*\})\s*-->/;
+
+const parseDeferredPrFixMarker = (body: string): DeferredPrFixReason | null => {
+  const m = DEFERRED_PR_FIX_RE.exec(body.trimStart());
+  if (!m?.[1]) return null;
+  try {
+    const raw = JSON.parse(m[1]) as unknown;
+    if (!isRecord(raw) || typeof raw.reason !== "string") return null;
+    if (
+      raw.reason === "operator-sendback" ||
+      raw.reason === "worker-failed" ||
+      raw.reason === "merge-conflict"
+    ) {
+      return raw.reason;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+};
+
 export interface DispatchMarker {
   target: "worker" | "pm" | "review-recheck" | "dependabot-ci";
   issue?: number;
@@ -188,6 +211,7 @@ export interface IssueTimeline {
   codeqlBlockedAt: number | null;
   hasReplenishDispatch: boolean;
   hasHaltComment: boolean;
+  pendingDeferredPrFixReason: DeferredPrFixReason | null;
   lastResetAt: number;
   workerDispatchesByReason: Map<string, number>;
 }
@@ -220,6 +244,7 @@ export const parseIssueTimeline = (
   let codeqlBlockedAt: number | null = null;
   let hasReplenishDispatch = false;
   let hasHaltComment = false;
+  let pendingDeferredPrFixReason: DeferredPrFixReason | null = null;
   let lastResetAt = 0;
   const workerDispatchesByReason = new Map<string, number>();
 
@@ -236,6 +261,7 @@ export const parseIssueTimeline = (
     lastReportWasSubstantiveFailure = false;
     decomposedSinceLastFailure = false;
     hasHaltComment = false;
+    pendingDeferredPrFixReason = null;
     workerDispatchesByReason.clear();
     // Always advance the CR cutoff so prior-cycle CHANGES_REQUESTED reviews do not carry over
     // into a fresh unblock/decompose/reset cycle (while preserveSlowUsed keeps slowUsed=true per L-113).
@@ -265,13 +291,20 @@ export const parseIssueTimeline = (
       }
       if (trimmed.startsWith(BRIDGE_CONFIG.haltMarkerPrefix)) {
         hasHaltComment = true;
+        pendingDeferredPrFixReason = null;
         if (lastWorkerDispatch) lastWorkerDispatch.completed = true;
         if (lastPmDecomposeDispatch) lastPmDecomposeDispatch.completed = true;
+        continue;
+      }
+      const deferredReason = parseDeferredPrFixMarker(trimmed);
+      if (deferredReason) {
+        pendingDeferredPrFixReason = deferredReason;
         continue;
       }
       const d = parseDispatchMarker(trimmed);
       if (!d) continue;
       if (d.target === "worker") {
+        pendingDeferredPrFixReason = null;
         const attempt = d.attempt ?? maxAttempt + 1;
         if (attempt > maxAttempt) maxAttempt = attempt;
         const tier = d.model_tier ?? "primary";
@@ -313,6 +346,7 @@ export const parseIssueTimeline = (
         if (d.mode === "replenish") {
           hasReplenishDispatch = true;
         } else if (d.mode === "decompose") {
+          pendingDeferredPrFixReason = null;
           decomposeRequestCount++;
           decomposedSinceLastFailure = true;
           lastPmDecomposeDispatch = {
@@ -465,6 +499,7 @@ export const parseIssueTimeline = (
     codeqlBlockedAt,
     hasReplenishDispatch,
     hasHaltComment,
+    pendingDeferredPrFixReason,
     lastResetAt,
     workerDispatchesByReason,
   };
@@ -894,28 +929,31 @@ export const reconcileIssue = (
     const isDequeuedNeedsFix =
       trigger === "pr.dequeued" && !isManualDequeue && !eligibleCleanDequeueRecheck;
     const isOperatorSendback = trigger === "operator.sendback" && options.senderTrusted === true;
-    // L-119 stateless kill-switch preservation: operator.sendback or worker.failed arriving while
-    // killSwitch=true persists Project Status = "Ready" (matching base launchWorker); the first cron
-    // tick after killSwitch=false resumes it directly from Project Status = "Ready"!
-    const isDeferredPrFix =
-      trigger === "cron" &&
-      snap.projectStatus === "Ready" &&
-      !timeline.activeRun &&
-      !isManualDequeue;
+    // L-119 stateless kill-switch preservation: trigger-only PR fix requests arriving while
+    // killSwitch=true persist a dedicated `<!-- harness-v3:deferred-pr-fix ... -->` marker comment
+    // (+ Project Status "Ready") in the stateless GitHub ledger. Cron reads ONLY this explicit
+    // marker (NEVER bare Project Status === "Ready") so an ignored operator Ready move on an open
+    // PR dispatches strictly 0 workers on subsequent cron ticks!
+    const deferredPrFix =
+      trigger === "cron" && !timeline.activeRun && !isManualDequeue
+        ? timeline.pendingDeferredPrFixReason
+        : null;
     // Bug B defense-in-depth: a matching-attempt worker.failed while an open PR already exists
     // MUST move back to In progress and run halt / decompose / retry rules instead of idling in In review,
     // while stale worker.failed webhooks from older attempts (after worker.pr_opened) stay ignored!
     const isWorkerFailedOnPr =
-      (trigger === "worker.failed" || isDeferredPrFix) &&
       !timeline.activeRun &&
-      timeline.lastWorkerReportEvent === "failed";
-    const isDeferredSendbackOnPr = isDeferredPrFix && timeline.lastWorkerReportEvent !== "failed";
+      ((trigger === "worker.failed" && timeline.lastWorkerReportEvent === "failed") ||
+        deferredPrFix === "worker-failed");
+    const isDeferredSendbackOnPr = deferredPrFix === "operator-sendback";
+    const isDeferredDequeueFixOnPr = deferredPrFix === "merge-conflict";
 
     const needsWorkerFix =
       isConflicting ||
       isChangesRequested ||
       isCiFailing ||
       isDequeuedNeedsFix ||
+      isDeferredDequeueFixOnPr ||
       isOperatorSendback ||
       isDeferredSendbackOnPr ||
       isWorkerFailedOnPr;
@@ -929,23 +967,34 @@ export const reconcileIssue = (
         };
       }
       if (killSwitch) {
-        // Persist trigger-only requests (operator.sendback / worker.failed / pr.dequeued needing fix,
-        // PLUS already-Ready isDeferredSendbackOnPr on a killSwitch=true cron tick!) as Project Status
-        // "Ready" so they are NEVER overwritten back to "In review" while paused and resume on the
-        // first cron tick after kill-switch OFF (L-119, matching base launchWorker, zero DO/KV!).
-        if (
-          isOperatorSendback ||
-          isDeferredSendbackOnPr ||
-          isWorkerFailedOnPr ||
-          isDequeuedNeedsFix
-        ) {
+        // Persist trigger-only requests (operator.sendback / worker.failed / pr.dequeued needing fix)
+        // via an idempotent bridge marker comment + Project Status "Ready" so they survive any
+        // intervening killSwitch=true checks and resume on the first cron tick after kill-switch OFF.
+        const deferredReason: DeferredPrFixReason | null =
+          isOperatorSendback || isDeferredSendbackOnPr
+            ? "operator-sendback"
+            : isWorkerFailedOnPr
+              ? "worker-failed"
+              : isDequeuedNeedsFix || isDeferredDequeueFixOnPr
+                ? "merge-conflict"
+                : null;
+        if (deferredReason) {
+          const effects: BridgeEffect[] = [...statusFxIfNeeded(snap, "Ready")];
+          if (timeline.pendingDeferredPrFixReason !== deferredReason) {
+            effects.push({
+              kind: "post-comment",
+              issueNumber: snap.issueNumber,
+              body: `${BRIDGE_CONFIG.deferredPrFixMarkerPrefix}${JSON.stringify({ reason: deferredReason })} -->\nDeferred PR fix (\`${deferredReason}\`) while kill-switch is enabled; cron will resume automatically once disabled.`,
+              idempotencyKey: `deferred-pr-fix:${snap.issueNumber}:${deferredReason}:${timeline.maxAttempt}`,
+            });
+          }
           return {
             desiredStatus: "Ready",
-            effects: statusFxIfNeeded(snap, "Ready"),
+            effects,
             reason:
-              isOperatorSendback || isDeferredSendbackOnPr
+              deferredReason === "operator-sendback"
                 ? "operator-sendback-kill-switch"
-                : isWorkerFailedOnPr
+                : deferredReason === "worker-failed"
                   ? "worker-failed-kill-switch"
                   : "dequeued-fix-kill-switch",
           };
@@ -985,7 +1034,7 @@ export const reconcileIssue = (
       }
 
       const conflictOnly =
-        (isConflicting || isDequeuedNeedsFix) &&
+        (isConflicting || isDequeuedNeedsFix || isDeferredDequeueFixOnPr) &&
         !isChangesRequested &&
         !isCiFailing &&
         !isOperatorSendback &&
@@ -1085,7 +1134,7 @@ export const reconcileIssue = (
           ? "operator-sendback"
           : isChangesRequested
             ? `review-sendback:${pr.headSha.toLowerCase()}`
-            : isConflicting || isDequeuedNeedsFix
+            : isConflicting || isDequeuedNeedsFix || isDeferredDequeueFixOnPr
               ? "merge-conflict"
               : codeqlBlocked
                 ? codeqlReasonKey

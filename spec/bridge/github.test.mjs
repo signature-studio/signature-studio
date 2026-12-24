@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { BOT_LOGINS, BRIDGE_CONFIG } from '../../pm-work/project-bridge/src/config.ts';
+import { reconcileIssue } from '../../pm-work/project-bridge/src/policy.ts';
 import { parseDispatch } from '../../tools/harness/dispatch.mjs';
 import {
   executeEffects,
@@ -875,23 +876,31 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_1' } } } });
       },
       async () => {
-        const res = await executeEffects('tok', {}, [
+        // Verify real policy.ts emission order (dispatch-worker strictly BEFORE set-project-status)
+        // and feed those exact effects into executeEffects so any trailing 'In progress' overwrite fails!
+        const launchPlan = reconcileIssue(
           {
-            kind: 'dispatch-worker',
             issueNumber: 101,
-            attempt: 1,
-            modelTier: 'primary',
-            reason: 'opened',
-            idempotencyKey: 'worker:101:1',
-          },
-          {
-            kind: 'set-project-status',
-            issueNumber: 101,
-            status: 'In progress',
             nodeId: 'I_101',
+            state: 'OPEN',
+            stateReason: null,
+            isTask: true,
+            authorTrusted: true,
+            hasNeedsOwnerLabel: false,
+            openBlockedBy: [],
             projectItemId: 'PVTI_1',
+            projectStatus: 'Ready',
+            comments: [],
+            openPr: null,
           },
-        ]);
+          { trigger: 'issue.opened', killSwitch: false, nowMs: 1_765_000_000_000 },
+        );
+        assert.deepEqual(
+          launchPlan.effects.map((e) => e.kind),
+          ['dispatch-worker', 'set-project-status'],
+          'policy.ts must emit dispatch-worker before set-project-status so MQ interception rewrites status',
+        );
+        const res = await executeEffects('tok', {}, launchPlan.effects);
         assert.equal(res.interceptedByMq, true);
         assert.equal(
           calls.some((c) => c.u.includes('/comments')),
@@ -901,8 +910,14 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
           calls.some((c) => String(c.body?.query).includes('addProjectV2ItemById')),
           false,
         );
-        const statusCall = calls.find((c) => String(c.body?.query).includes('updateProjectV2ItemFieldValue'));
-        assert.equal(statusCall.body.variables.option, BRIDGE_CONFIG.statusOptions['In review']);
+        const statusWrites = calls
+          .filter((c) => String(c.body?.query).includes('updateProjectV2ItemFieldValue'))
+          .map((c) => c.body.variables.option);
+        assert.deepEqual(
+          statusWrites,
+          [BRIDGE_CONFIG.statusOptions['In review']],
+          'queued PR interception must write strictly ["In review"] and never emit a trailing "In progress" write',
+        );
       },
     );
 

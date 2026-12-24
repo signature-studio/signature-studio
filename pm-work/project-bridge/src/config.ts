@@ -80,6 +80,7 @@ export const BRIDGE_CONFIG = {
   reportMarkerPrefix: "<!-- harness-v3:report ",
   haltMarkerPrefix: "<!-- harness-v3:halt ",
   resetMarkerPrefix: "<!-- harness-v3:reset ",
+  deferredPrFixMarkerPrefix: "<!-- harness-v3:deferred-pr-fix ",
   orphanPrClosedPrefix: "<!-- harness-v3:orphan-pr-closed ",
   agentBranchPrefix: "agent/issue-",
   dependabotBranchPrefix: "dependabot/",
