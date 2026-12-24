@@ -278,6 +278,8 @@ void ss_imp_OutputDebugStringW(void)
 /* Issue #3114: the recent GetFileAttributesW and GetProcAddress results (ss_vfs.c, ss_modules.c). Weak: a program that links neither file keeps the stop line as before. */
 void ss_vfs_attr_trace_text(char *out, size_t cap) __attribute__((weak));
 void ss_modules_proc_trace_text(char *out, size_t cap) __attribute__((weak));
+/* Issue #3192: the recent GetLastError results (ss_imports.c). Weak, as above. */
+void ss_imports_last_error_trace_text(char *out, size_t cap) __attribute__((weak));
 
 /* ---- Requests to end the process ----
  * Reaching one of these means the program asked to stop. Returning would let it run on after an exit
@@ -294,6 +296,7 @@ void ss_imp_ExitProcess(void)
     snprintf(why, sizeof why, "the program asked to end the process (exit code %u); stopped here, not exited", (unsigned)(uint32_t)R[1]);
     if (ss_vfs_attr_trace_text) ss_vfs_attr_trace_text(why, sizeof why);
     if (ss_modules_proc_trace_text) ss_modules_proc_trace_text(why, sizeof why);
+    if (ss_imports_last_error_trace_text) ss_imports_last_error_trace_text(why, sizeof why);
     ss_stop_process_end("ExitProcess", why);
 }
 
