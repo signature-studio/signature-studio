@@ -458,7 +458,13 @@ export const releaseDeferredAgentPrsAfterDependabot = async (
   budget: SubrequestBudget = { used: 0, limit: 35 },
 ): Promise<number[]> => {
   if (budget.used + 1 > budget.limit) return [];
-  const openPrs = await fetchAllOpenMainPrs(token, budget);
+  let openPrs: DependabotPullSummary[];
+  try {
+    openPrs = await fetchAllOpenMainPrs(token, budget);
+  } catch (err) {
+    console.error("releaseDeferredAgentPrsAfterDependabot list failed:", err);
+    return [];
+  }
   const released: number[] = [];
   const dispatchMode = resolveDispatchMode(env.DISPATCH_MODE);
 
@@ -532,7 +538,13 @@ export const releaseDeferredDependabotAfterAgent = async (
   budget: SubrequestBudget = { used: 0, limit: 35 },
 ): Promise<number[]> => {
   if (budget.used + 1 > budget.limit) return [];
-  const openPrs = await fetchAllOpenMainPrs(token, budget);
+  let openPrs: DependabotPullSummary[];
+  try {
+    openPrs = await fetchAllOpenMainPrs(token, budget);
+  } catch (err) {
+    console.error("releaseDeferredDependabotAfterAgent list failed:", err);
+    return [];
+  }
   const released: number[] = [];
   for (const pr of openPrs) {
     if (released.length >= maxRelease || budget.used + 5 > budget.limit) break;

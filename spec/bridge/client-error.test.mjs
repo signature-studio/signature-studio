@@ -315,7 +315,8 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
         assert.equal(capped.action, 'rate-limited');
         assert.equal(capped.retryable, true);
 
-        // 6. Kill-switch fail-closed, zero writes to KILL_SWITCH_KV
+        // 6. Kill-switch fail-closed, zero writes to KILL_SWITCH_KV (isolated from burst rate-limit)
+        burstTotalCount = 0;
         ksKv.store.set('agent_kill_switch', 'on');
         const blocked = await handleClientErrorReport(basePayload({ message: 'another crash' }), env, { nowMs: T0 });
         assert.equal(blocked.ok, false);

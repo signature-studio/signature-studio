@@ -1093,12 +1093,12 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     );
     const inReviewInfraResume = reconcileIssue(
       makeSnap({ projectStatus: 'Ready', openPr: makePr(), comments: inReviewInfraComments }),
-      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 - 20_000 + FSM_THRESHOLDS.infraRetryBackoffMs },
+      { trigger: 'cron', killSwitch: false, nowMs: T0 - 20_000 + FSM_THRESHOLDS.infraRetryBackoffMs },
     );
     assert.equal(
       inReviewInfraResume.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 3),
       true,
-      'once infra backoff elapses on open PR, next reconcile dispatches retry worker',
+      'once infra backoff elapses on open PR, subsequent cron tick must retry the infra-failed worker',
     );
 
     // Per-step infra_loop boundary (2..7 consecutive identical stage=infra failures MUST stay Ready
@@ -1766,10 +1766,91 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     });
     assert.equal(typedNonTaskActive.desiredStatus, null);
     assert.equal(typedNonTaskActive.reason, 'not-trusted-task');
-    assert.deepEqual(
-      typedNonTaskActive.effects,
-      [],
+    assert.equal(
+      typedNonTaskActive.effects.length,
+      0,
       'issue.typed on a non-Task active issue must never downgrade Project Status',
+    );
+
+    // Reopen-with-blockers cycle reset: reopening a Done Task that still has open blockers MUST
+    // post the reset marker before returning Backlog so when the blocker later closes (blocker.closed),
+    // prior slowUsed / substantiveFailures / CR history is cleared and a fresh primary cycle starts!
+    const priorExhaustedHistory = [
+      ...Array.from({ length: 12 }, (_, idx) => [
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: idx + 1,
+            model_tier: 'primary',
+            idempotency_key: `worker:101:${idx + 1}`,
+          },
+          T0 - (30 - idx) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: idx + 1,
+            stage: 'judge',
+            signature: `sig-${idx + 1}`,
+            idempotency_key: `worker:101:${idx + 1}`,
+          },
+          T0 - (30 - idx) * 60_000 + 5_000,
+        ),
+      ]).flat(),
+      dispatchComment(
+        { target: 'worker', issue: 101, attempt: 13, model_tier: 'slow', idempotency_key: 'worker:101:13' },
+        T0 - 600_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 13,
+          stage: 'judge',
+          signature: 'abcd1234abcd1234',
+          idempotency_key: 'worker:101:13',
+        },
+        T0 - 540_000,
+      ),
+    ];
+    const reopenedBlocked = reconcileIssue(
+      makeSnap({ projectStatus: 'Done', openBlockedBy: [50], comments: priorExhaustedHistory }),
+      { trigger: 'issue.reopened', killSwitch: false, nowMs: T0 - 60_000 },
+    );
+    assert.equal(reopenedBlocked.desiredStatus, 'Backlog');
+    assert.equal(reopenedBlocked.reason, 'reopened-blocked');
+    const resetMarkerPost = reopenedBlocked.effects.find(
+      (e) => e.kind === 'post-comment' && e.body.includes(`${BRIDGE_CONFIG.resetMarkerPrefix}reason="reopened"`),
+    );
+    assert.ok(resetMarkerPost, 'issue.reopened with open blockers must post reset marker before returning Backlog');
+    assert.equal(
+      reopenedBlocked.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+      'reopened Task with open blockers must not dispatch worker yet',
+    );
+    const commentsAfterBlockedReopen = [
+      ...priorExhaustedHistory,
+      { authorLogin: BOT_LOGINS.bridge, body: resetMarkerPost.body, createdAtMs: T0 - 60_000 },
+    ];
+    const tlAfterBlockedReopen = parseIssueTimeline(commentsAfterBlockedReopen, [], T0);
+    assert.equal(tlAfterBlockedReopen.slowUsed, false, 'reopen reset marker must clear prior slowUsed');
+    assert.equal(
+      tlAfterBlockedReopen.substantiveFailures,
+      0,
+      'reopen reset marker must clear prior substantiveFailures',
+    );
+    const unblockedAfterReopen = reconcileIssue(
+      makeSnap({ projectStatus: 'Backlog', openBlockedBy: [], comments: commentsAfterBlockedReopen }),
+      { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(unblockedAfterReopen.desiredStatus, 'In progress');
+    assert.equal(unblockedAfterReopen.haltedReason, undefined);
+    assert.equal(
+      unblockedAfterReopen.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'primary'),
+      true,
+      'unblocking a reopened Task must start a clean primary cycle without carrying over old cap/slow state',
     );
 
     // 10 distinct CHANGES_REQUESTED SHAs -> slow -> cr_pingpong halt

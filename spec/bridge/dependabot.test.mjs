@@ -683,6 +683,11 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
       assert.equal(dupAfterSuccess.dispatch, null);
       assert.equal(dupAfterSuccess.reason, 'already-dispatched');
       assert.equal(commentPosts, 2);
+
+      // List failure in release helpers stays best-effort (logs & returns [], never drops primary dequeue event!)
+      globalThis.fetch = async () => new Response('github list outage', { status: 500 });
+      assert.deepEqual(await releaseDeferredAgentPrsAfterDependabot('tok', {}, T0), []);
+      assert.deepEqual(await releaseDeferredDependabotAfterAgent('tok', {}, T0), []);
     } finally {
       globalThis.fetch = prevFetch;
     }

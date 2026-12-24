@@ -1002,9 +1002,18 @@ export const reconcileIssue = (
     // Bug B defense-in-depth: a matching-attempt worker.failed while an open PR already exists
     // MUST move back to In progress and run halt / decompose / retry rules instead of idling in In review,
     // while stale worker.failed webhooks from older attempts (after worker.pr_opened) stay ignored!
+    // Also retry a trailing stage=infra failure on cron once infraRetryBackoffMs elapses.
+    const isTrailingInfraFailureOnPr =
+      trigger === "cron" &&
+      !timeline.activeRun &&
+      timeline.lastWorkerReportEvent === "failed" &&
+      timeline.lastInfraFailureAt !== null &&
+      (!timeline.lastWorkerDispatch ||
+        timeline.lastInfraFailureAt >= timeline.lastWorkerDispatch.createdAtMs);
     const isWorkerFailedOnPr =
       !timeline.activeRun &&
       ((trigger === "worker.failed" && timeline.lastWorkerReportEvent === "failed") ||
+        isTrailingInfraFailureOnPr ||
         deferredPrFix === "worker-failed");
     const isDeferredSendbackOnPr = deferredPrFix === "operator-sendback";
     const isDeferredDequeueFixOnPr = deferredPrFix === "merge-conflict";
@@ -1255,10 +1264,10 @@ export const reconcileIssue = (
           });
           return { desiredStatus: "In review", effects, reason: "dispatch-auto-merge-codeql" };
         }
-        // Stateless PR-update / kill-switch-resume drain: if a PR was updated/dequeued AFTER the
-        // last auto-merge dispatch (`pr.updatedAtMs > prTimeline.lastAutoMergeAt`), dispatch a single
-        // `updated-recheck` immediately without waiting autoMergeRetryAfterMs or consuming the
-        // real `pr.dequeued` per-SHA `dequeuedRecheckCount` budget (`maxMqRecheckPerSha = 1`).
+        // Cron PR-update recheck: when an approved green PR without auto-merge was updated AFTER
+        // the last auto-merge dispatch (`pr.updatedAtMs > prTimeline.lastAutoMergeAt`), dispatch a
+        // single `updated-recheck` without waiting autoMergeRetryAfterMs or consuming the real
+        // `pr.dequeued` per-SHA `dequeuedRecheckCount` budget (`maxMqRecheckPerSha = 1`).
         if (
           trigger === "cron" &&
           prTimeline.lastAutoMergeAt !== null &&
@@ -1326,11 +1335,23 @@ export const reconcileIssue = (
   }
 
   // 3. Open trusted Task with NO open PR: open blockers -> ALWAYS Backlog (never fake Ready!).
+  // If reopened from Done while blocked, still emit the reset marker so the subsequent unblock
+  // starts a fresh execution cycle (clearing prior slowUsed / substantive / CR history).
   if (snap.openBlockedBy.length > 0) {
+    const effects: BridgeEffect[] = [];
+    if (trigger === "issue.reopened") {
+      effects.push({
+        kind: "post-comment",
+        issueNumber: snap.issueNumber,
+        body: `${BRIDGE_CONFIG.resetMarkerPrefix}reason="reopened" -->\nReset execution cycle on issue reopen.`,
+        idempotencyKey: `reset:${snap.issueNumber}:reopened:${nowMs}`,
+      });
+    }
+    effects.push(...statusFxIfNeeded(snap, "Backlog"));
     return {
       desiredStatus: "Backlog",
-      effects: statusFxIfNeeded(snap, "Backlog"),
-      reason: "blocked",
+      effects,
+      reason: trigger === "issue.reopened" ? "reopened-blocked" : "blocked",
     };
   }
 

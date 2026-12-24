@@ -991,11 +991,12 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
       },
     );
 
-    // Mid-pagination UPDATED_AT DESC drift protection (even when openIssuesTruncated=false and openPrsTruncated=false):
+    // Multi-page board pagination verification (when openIssuesTruncated=false and openPrsTruncated=false):
     // (a) body-only Blocked by #998 absent from rawIssues is batch-verified via GraphQL and kept OPEN;
-    // (b) pullRequests spanning 2 pages (prPagesFetched > 1) marks openPrUnknown=true fail-closed!
+    // (b) pullRequests spanning 2 complete pages uses immutable CREATED_AT DESC order so openPrUnknown=false!
     const midBudget = { used: 0, limit: 20 };
     let batchQueried = false;
+    let sawCreatedAtOrder = false;
     await withMockFetch(
       async (_url, init) => {
         const parsed = JSON.parse(String(init.body));
@@ -1026,6 +1027,7 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
           });
         }
         if (q.includes('pullRequests(states: [OPEN]')) {
+          if (q.includes('field: CREATED_AT')) sawCreatedAtOrder = true;
           const cursor = parsed.variables?.cursor ?? null;
           if (cursor === null) {
             return Response.json({
@@ -1088,6 +1090,7 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         const snap = await fetchBoardSnapshot('tok', midBudget);
         assert.equal(snap.openIssuesTruncated, false);
         assert.equal(snap.openPrsTruncated, false);
+        assert.equal(sawCreatedAtOrder, true, 'pullRequests scan must use immutable CREATED_AT DESC order');
         assert.equal(batchQueried, true, 'must batch-verify unknown body-only blocker #998 absent from rawIssues');
         assert.deepEqual(
           snap.openIssues[0].openBlockedBy,
@@ -1096,8 +1099,8 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         );
         assert.equal(
           snap.openIssues[0].openPrUnknown,
-          true,
-          'multi-page pullRequests scan (prPagesFetched > 1) must fail closed with openPrUnknown=true',
+          false,
+          'complete multi-page pullRequests scan (openPrsTruncated=false) must NOT falsely stall agent-less Tasks',
         );
       },
     );

@@ -1283,13 +1283,11 @@ export const fetchBoardSnapshot = async (
   const rawPrsByNum = new Map<number, GqlPrNode>();
   let prCursor: string | null = null;
   let openPrsTruncated = false;
-  let prPagesFetched = 0;
   for (let p = 0; p < CRON_LIMITS.maxOpenPrPages; p++) {
     if (budget.used + 1 > budget.limit) {
       openPrsTruncated = true;
       break;
     }
-    prPagesFetched++;
     const data: {
       repository?: {
         pullRequests?: {
@@ -1301,7 +1299,7 @@ export const fetchBoardSnapshot = async (
       token,
       `query($owner: String!, $repo: String!, $cursor: String) {
         repository(owner: $owner, name: $repo) {
-          pullRequests(states: [OPEN], first: 50, after: $cursor, orderBy: { field: UPDATED_AT, direction: DESC }) {
+          pullRequests(states: [OPEN], first: 50, after: $cursor, orderBy: { field: CREATED_AT, direction: DESC }) {
             pageInfo { hasNextPage endCursor }
             nodes {
               number
@@ -1652,8 +1650,8 @@ export const fetchBoardSnapshot = async (
         authorLogin === BOT_LOGINS.bridge &&
         typeof node.body === "string" &&
         node.body.includes(BRIDGE_CONFIG.clientErrorTriageMarker),
-      // Multi-page UPDATED_AT DESC cursor pagination can skip a PR updated mid-scan -> fail closed!
-      openPrUnknown: (openPrsTruncated || prPagesFetched > 1) && !agentPrByIssue.has(node.number),
+      // Immutable CREATED_AT DESC cursor pagination is drift-free when complete; fail closed strictly on truncation.
+      openPrUnknown: openPrsTruncated && !agentPrByIssue.has(node.number),
       openPr: agentPrByIssue.get(node.number) ?? null,
     });
   }
