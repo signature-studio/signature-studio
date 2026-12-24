@@ -3,7 +3,7 @@
  * A row of the seed list whose host field is "@lazy:<host index file>" (the guest field is the mount directory with a trailing backslash, the SHA-256 field is that of the index file) makes the harness read the
  * index (format FLVFSIX1 v1: docs/decisions/0314-lazy-install-tree.md, the section 'Format') and put EVERY file and directory of it on the volume as a lazy file: name, size, attributes and times now, the bytes
  * only when the guest reads them. The bytes live in the streams the index names; a stream is the host file "<directory of the index file>/<stream name>" (the page serves it from the chunks), and the one read
- * function the runtime is given (ss_vfs_lazy_read_fn) is open + pread on it. The index is read after the eager rows of the list were put, so a file that has bytes in the list wins (ss_vfs_put_lazy_file answers 7
+ * function the runtime is given (ss_vfs_lazy_read_fn) is open + pread on it, opened once by each guest thread that reads it. The index is read after the eager rows of the list were put, so a file that has bytes in the list wins (ss_vfs_put_lazy_file answers 7
  * for a path that exists, and the file is counted as skipped).
  *
  * Nothing here is reached by the guest. A malformed index (a bound is checked at every read) or a limit stops the harness by name before the guest runs. The limits: 16 streams, 65,536 entries, a chunk of 1..8 MiB,
@@ -12,6 +12,7 @@
 #define SS_HARNESS_VFS_LAZY_H
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <unistd.h>
 
 #define VL_MAX_STREAMS 16u   /* streams one index may have */
@@ -27,13 +28,14 @@
 
 typedef struct {
     char *path;     /* the host file (malloc'd) */
-    int fd;
     char sha[65];   /* #1345: the SHA-256 the seed list gives for a seed file; '' for an index stream (the index file is checked at start) */
     int checked;    /* #1345: set once the bytes of a seed file have been checked against sha (at its first read) */
 } vl_stream;
 
 static vl_stream vl_streams[VL_REG_MAX];
 static unsigned vl_n_streams;
+/* the descriptor of each stream on THIS guest thread (fd + 1; 0: not opened here). A descriptor number is the number of the thread's own HostFiles table, so a descriptor opened on another thread names another file (or none) here. */
+static _Thread_local int vl_fds[VL_REG_MAX];
 
 /* a bounded reader over the index bytes: any read past the end sets `bad` and returns 0 */
 typedef struct {
@@ -76,13 +78,13 @@ static const uint8_t *vl_take(vl_cur *c, uint64_t n)
 }
 
 /* #1345: the bytes of a seed file are checked against its SHA-256 at its first read (the whole file is read and hashed once), so the start-up does not hash the list. A mismatch is reported by name and the read fails. */
-static int vl_check(vl_stream *s)
+static int vl_check(vl_stream *s, int fd)
 {
     struct stat st;
     uint8_t *buf;
     char got[65];
     size_t done = 0;
-    if (fstat(s->fd, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size > VS_MAX_FILE_BYTES) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size > VS_MAX_FILE_BYTES) {
         fprintf(stderr, "vfs seed: %s: cannot be read whole for its SHA-256 check\n", s->path);
         return -1;
     }
@@ -92,7 +94,7 @@ static int vl_check(vl_stream *s)
         return -1;
     }
     while (done < (size_t)st.st_size) {
-        ssize_t k = pread(s->fd, buf + done, (size_t)st.st_size - done, (off_t)done);
+        ssize_t k = pread(fd, buf + done, (size_t)st.st_size - done, (off_t)done);
         if (k <= 0) {
             free(buf);
             fprintf(stderr, "vfs seed: %s: cannot be read whole for its SHA-256 check\n", s->path);
@@ -109,24 +111,45 @@ static int vl_check(vl_stream *s)
     return 0;
 }
 
-/* The read function of the runtime: the bytes [off, off + n) of the stream, by pread on the host file (opened on the first read). */
+/* Each guest thread opens a stream for itself, on its first read of it: the descriptor is a number of that thread's own host file table (vl_fds), so it cannot be shared. The check of a seed file
+ * (its bytes against its SHA-256, once) is made under one lock, so two threads do not hash the file twice; the pread is NOT under the lock: it is where the page fetches a cold chunk, and the other
+ * threads must not wait for that. A read that fails (the page could not fetch the chunk: EIO, or a short file) returns 0; the runtime then fails that one guest read and the run goes on (ss_vfs.c lazy_fetch). */
+static pthread_mutex_t vl_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int vl_fd(unsigned stream)
+{
+    if (!vl_fds[stream]) {
+        int fd = open(vl_streams[stream].path, O_RDONLY);
+        if (fd < 0) return -1;
+        vl_fds[stream] = fd + 1;
+    }
+    return vl_fds[stream] - 1;
+}
+
+static int vl_prepare(vl_stream *s, int fd)
+{
+    int ok = 1;
+    if (!s->sha[0]) return 1;
+    pthread_mutex_lock(&vl_mu);
+    if (!s->checked) {
+        if (!vs_browser_verified() && vl_check(s, fd) != 0) ok = 0;
+        else s->checked = 1;
+    }
+    pthread_mutex_unlock(&vl_mu);
+    return ok;
+}
+
+/* The read function of the runtime: the bytes [off, off + n) of the stream, by pread on the host file (opened on this thread's first read of it). */
 static int vl_read(void *ctx, unsigned stream, uint64_t off, void *dst, size_t n)
 {
     uint8_t *d = dst;
-    vl_stream *s;
+    int fd;
     (void)ctx;
     if (stream >= vl_n_streams) return 0;
-    s = &vl_streams[stream];
-    if (s->fd < 0) {
-        s->fd = open(s->path, O_RDONLY);
-        if (s->fd < 0) return 0;
-    }
-    if (s->sha[0] && !s->checked) {
-        if (!vs_browser_verified() && vl_check(s) != 0) return 0;
-        s->checked = 1;
-    }
+    fd = vl_fd(stream);
+    if (fd < 0 || !vl_prepare(&vl_streams[stream], fd)) return 0;
     while (n) {
-        ssize_t k = pread(s->fd, d, n, (off_t)off);
+        ssize_t k = pread(fd, d, n, (off_t)off);
         if (k <= 0) return 0;
         d += k;
         off += (uint64_t)k;
@@ -226,7 +249,6 @@ static int vl_parse(int dry, const char *list, unsigned line, const char *index_
             memcpy(vs->path, dir, dl);
             memcpy(vs->path + dl, name, (size_t)name_len);
             vs->path[dl + name_len] = 0;
-            vs->fd = -1;
             vs->sha[0] = 0;
             vs->checked = 0;
             id = ss_vfs_lazy_add_stream(logical[s]);

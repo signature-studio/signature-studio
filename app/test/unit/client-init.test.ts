@@ -46,6 +46,7 @@ const assets = {
   dll: { kind: 'memory' as const, bytes: new Uint8Array(0) },
   lazy: [],
   lazyShared: makeLazyShared(0),
+  vfsTree: null,
 };
 const events = { log: () => undefined, exit: () => undefined, error: () => undefined };
 const canvasOf = (transfer: () => unknown = () => ({})) => ({

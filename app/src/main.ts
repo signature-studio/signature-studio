@@ -7,6 +7,7 @@ import { suppressContextMenu } from './input/context-menu.ts';
 import { describeRaw, IN, type RawInput } from './input/events.ts';
 import { createLazyTaskbarButton, TaskbarRestore } from './ui/taskbar.ts';
 import {
+  fetchAsset,
   fetchManifest,
   hashModeOfThisBrowser,
   loadPack,
@@ -1979,18 +1980,24 @@ async function boot(): Promise<void> {
       shared: lazyShared,
       entries: lazyRefs.map((r) => ({ entry: entryName(r as AssetRef), size: r.size })),
     } satisfies LazyByteRequest);
+    // Decision 0314: the lazy install tree's index is verified here (its SHA-256 is in the manifest); the chunks are fetched by the engine's I/O Worker when a file of the tree is read. The index is kept
+    // with the start-up files: the clean-up at the start keeps every name in `keep`, and the index must not be downloaded again on every start
+    const vfsRef = manifest.vfsTree;
+    if (vfsRef) refs.push(['vfs index', vfsRef.index]);
     for (const [label, r] of refs) recorder.expect(label, r, base);
     for (const r of lazyRefs) recorder.expect(r.path, r, base);
     const keep: AssetRef[] = [...refs.map(([, r]) => r), ...lazyRefs];
     const opts = { onProgress, store, onTrace: recorder.trace, hashStored: hashLazyStoredCopy };
-    const [module, seed, dll]: [WebAssembly.Module, LoadedPack, LoadedPack] = await Promise.all([
-      loadWasm(manifest.engine.wasm, 'engine wasm', opts).then((m) => {
-        stamp('compile_done');
-        return m;
-      }),
-      loadPack(manifest.seedPack, 'seed pack', opts),
-      loadPack(manifest.dllPack, 'DLL pack', opts),
-    ]);
+    const [module, seed, dll, vfsIndex]: [WebAssembly.Module, LoadedPack, LoadedPack, Uint8Array | null] =
+      await Promise.all([
+        loadWasm(manifest.engine.wasm, 'engine wasm', opts).then((m) => {
+          stamp('compile_done');
+          return m;
+        }),
+        loadPack(manifest.seedPack, 'seed pack', opts),
+        loadPack(manifest.dllPack, 'DLL pack', opts),
+        vfsRef ? fetchAsset(vfsRef.index, 'vfs index', opts) : Promise.resolve(null),
+      ]);
     stamp('download_done');
     if (startPage.hidden())
       addLog(
@@ -2002,7 +2009,17 @@ async function boot(): Promise<void> {
     setState('loaded', 'starting engine');
     loading.close(); // start workers immediately without an artificial 2-rAF modal stall
     stamp('modal_removed');
-    await client.init(manifest, { module, seed: seed.location, dll: dll.location, lazy: lazyMeta, lazyShared });
+    // the chunk prefix is resolved here, against the page: the I/O Worker fetches `${chunkPrefix}<sha>.chk` as it is given
+    const vfsTree =
+      vfsRef && vfsIndex ? { index: vfsIndex, chunkPrefix: new URL(vfsRef.chunkPrefix, base).href } : null;
+    await client.init(manifest, {
+      module,
+      seed: seed.location,
+      dll: dll.location,
+      lazy: lazyMeta,
+      lazyShared,
+      vfsTree,
+    });
     // Issue #1816: the packs started as bytes; once each one is stored, the engine reads the stored copy and the bytes are let go
     void seed.stored?.then((loc) => {
       if (loc) client.packStored('seed', loc);

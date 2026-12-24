@@ -21,6 +21,8 @@ import {
 } from './hostfiles.ts';
 import type { EngineInput } from './idle-driver.ts';
 import type { LazyFileSource } from './lazy-file.ts';
+import { mountLazyTree, type LazyTreeSync } from './lazy-tree.ts';
+import type { ChunkClient } from './chunk-io.ts';
 import type { DetachedWindowInfo } from './detached-report.ts';
 import type { SavedRecords } from './regstore.ts';
 import type { OpfsUserFiles } from './opfs-stream.ts';
@@ -96,6 +98,8 @@ export interface EngineAssets {
   dll: HostPack;
   /** Issue #1314: the lazy files of the manifest (their bytes may still be on their way; lazy-file.ts). Each is a host file under the root for the whole run. */
   lazy?: LazyFileSource[];
+  /** Decision 0314: the lazy install tree of the bundle (lazy-tree.ts): its index, the channel's shared block, and this thread's client of the channel */
+  vfs?: (LazyTreeSync & { client: ChunkClient }) | null;
   /** Optional WebAssembly.Memory sizing override (primarily for synthetic unit tests). */
   memoryOptions?: WasmMemoryOptions;
 }
@@ -127,6 +131,10 @@ export class SigEngine {
       assets.lazy ?? [],
       () => (this.instance?.exports ?? null) as Record<string, unknown> | null,
       () => this.memory,
+      undefined,
+      [],
+      undefined,
+      assets.vfs ?? null,
     );
     this.runtime = new WasmRuntime({
       args: [...manifest.engine.args],
@@ -534,6 +542,8 @@ export class SigEngine {
         const seed = this.hostFiles.mountPack(root, this.assets.seed, true);
         // Issue #1314: a lazy file is persistent (hostfiles.ts addPersistent), so the release at the first idle does not take it away
         for (const f of this.assets.lazy ?? []) this.hostFiles.addPersistent(`${root}/${f.path}`, f);
+        // Decision 0314: the tree's index is an ordinary host file (read at the start by the C side), its streams are persistent ones read chunk by chunk
+        if (this.assets.vfs) mountLazyTree(this.hostFiles, root, this.assets.vfs.index, this.assets.vfs.client);
         if (this.traceOn) this.windowApiTrace(true); // #1347: the trace asked before the start is on from the first instruction
         this.host.mark('files_ready', {
           how: 'packs-v1',

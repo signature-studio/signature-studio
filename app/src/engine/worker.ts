@@ -8,6 +8,10 @@ import { parseOpenUrl } from './open-url.ts';
 import { parseDwmLatch } from './hz.ts';
 import { webView2Message } from './webview2-log.ts';
 import { LazyByteClient, LazyFileSource } from './lazy-file.ts';
+import { makeChunkIoShared, SabChunkClient } from './chunk-io.ts';
+import type { ChunkIoReply, ChunkIoStart } from './chunk-io-worker.ts';
+import type { LazyTreeSync } from './lazy-tree.ts';
+import { parseIndex } from './vfs-index.ts';
 import { IdleDriver, newDriverStats, type Injected } from './idle-driver.ts';
 import { cancelDeadlineWait, deadlineWait, type DeadlineWait } from './deadline-wait.ts';
 import { IdleTrace } from './idle-trace.ts';
@@ -80,6 +84,8 @@ let restoredRecords: number | null = null;
 /** Issue #3100: the lazy files' client (its shared block keeps the last read of every engine thread, lazy-file.ts) and the lazy files' paths by slot */
 let lazyClient: LazyByteClient | null = null;
 let lazyPaths: string[] = [];
+/** Decision 0314: the lazy install tree's I/O Worker (chunk-io-worker.ts), started with the tree and ended with the engine */
+let vfsIo: Worker | null = null;
 /** Issue #1502: FL's Recent list (the MRU values, newest first) as the journal holds it (recent.ts) */
 let recentList: string[] = [];
 const reports = new ReportThrottle();
@@ -321,7 +327,17 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
         onWait: (path, ms) => mark('lazy_wait', { path, ms: Math.round(ms) }),
       }),
   );
-  fruity = await SigEngine.create(m.manifest, { module: m.assets.module, seed: seedPack, dll: dllPack, lazy }, host);
+  const vfs = m.assets.vfsTree ? startLazyTreeIo(m.assets.vfsTree) : null;
+  try {
+    fruity = await SigEngine.create(
+      m.manifest,
+      { module: m.assets.module, seed: seedPack, dll: dllPack, lazy, vfs },
+      host,
+    );
+  } catch (e) {
+    stopLazyTreeIo();
+    throw e;
+  }
   fruity.runtime.setWebView2Handler((ev: Omit<Extract<FromWorker, { t: 'webview2-op' }>, 't'>) => {
     activeWebView2Ids.add(ev.id);
     post({ t: 'webview2-op', ...ev });
@@ -332,6 +348,31 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
     `engine ${m.manifest.bundle.name} ${m.manifest.bundle.version} ready; stack switching ${fruity.canSuspend ? 'JSPI' : 'unavailable'}`,
   );
   post({ t: 'ready', kind: m.manifest.engine.kind });
+}
+
+/** Decision 0314: the lazy install tree of the bundle. The I/O Worker serves the chunks to the engine's threads (chunk-io.ts); this thread's client and the shared block go to the engine (sig-engine.ts) and to its pthreads (xmod.ts). */
+function startLazyTreeIo(t: { index: Uint8Array; chunkPrefix: string }): LazyTreeSync & { client: SabChunkClient } {
+  const streams = parseIndex(t.index).streams;
+  const shared = makeChunkIoShared(Math.max(1, ...streams.map((s) => s.chunkSize)));
+  // NOTE (decision 0189): keep `new Worker(new URL(…), …)` as ONE expression
+  const io = new Worker(new URL('./chunk-io-worker.ts', import.meta.url), { type: 'module', name: 'ss-chunk-io' });
+  io.onmessage = (e: MessageEvent<ChunkIoReply>) => {
+    if (e.data.type === 'error') log('error', `the lazy install tree's I/O Worker stopped: ${e.data.message}`);
+  };
+  io.onerror = (e) => log('error', `the lazy install tree's I/O Worker raised an error: ${e.message}`);
+  io.postMessage({ type: 'start', shared, streams, chunkPrefix: t.chunkPrefix } satisfies ChunkIoStart);
+  vfsIo = io;
+  return { index: t.index, shared, client: new SabChunkClient(shared, { beforeWait: sendBeforeChunkWait }) };
+}
+
+function stopLazyTreeIo(): void {
+  vfsIo?.terminate();
+  vfsIo = null;
+}
+
+/** Issue #2021: the engine Worker blocks for a chunk it does not hold (no loading UI, L-106). The logs not sent yet go out first: their timer cannot fire while the thread is blocked. No compose here: the block is inside a guest host call (a file read), and the libc's mutexes are not recursive (lift/runtime/ss_thread.c), so a compose could take one that the reading thread holds. */
+function sendBeforeChunkWait(): void {
+  flushLogs();
 }
 
 /** Issue #1816: a pack the engine started from as bytes is in the OPFS now: the engine reads the stored copy from here on (the files mounted from the bytes and the mount at its start), and the bytes are let go.
@@ -937,6 +978,7 @@ async function startFruity(f: SigEngine): Promise<void> {
   mark('engine_start');
   const result = await f.run();
   runEnded = true;
+  stopLazyTreeIo();
   await closeRegState();
   stopAudioReport();
   flushLogs();

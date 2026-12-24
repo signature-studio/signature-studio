@@ -168,7 +168,7 @@ int ss_vfs_put_file(const uint16_t *wpath, uint8_t *data, uint64_t size);
 int ss_vfs_file_state(const uint16_t *wpath, uint64_t *size, unsigned *opens, uint64_t *wt, const uint8_t **data);
 
 /* Decision 0314 (PROVISIONAL): lazy files of the install tree. The volume keeps the size, attributes and times of a file and asks the HOST for its bytes when the guest reads them; the runtime itself touches no host file.
- *   ss_vfs_lazy_set_reader: the one read function (ctx is passed back). It must copy exactly `n` bytes of the logical byte string of `stream`, starting at `off`, into `dst` and return 1, or return 0 (the run stops by name).
+ *   ss_vfs_lazy_set_reader: the one read function (ctx is passed back). It must copy exactly `n` bytes of the logical byte string of `stream`, starting at `off`, into `dst` and return 1, or return 0 (the guest's request for those bytes fails with ERROR_READ_FAULT, or the write or copy that needed them fails; the run goes on).
  *   ss_vfs_lazy_add_stream: registers a stream of `logical` bytes; returns its number (0, 1, ...) or -1 when 512 streams exist (#1345).
  *   ss_vfs_put_lazy_file: the file "C:\dir\name" (missing directories are made) whose bytes are [off, off + size) of `stream`; attrs: ARCHIVE 0x20, READONLY 0x01, HIDDEN 0x02, SYSTEM 0x04 (others are ignored);
  *     filetime: creation = last access = last write (FILETIME ticks). Size 0 makes an ordinary empty file. 0 done; 1 invalid path; 2 the path is a directory; 5 a directory component is a file;

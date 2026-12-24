@@ -103,9 +103,13 @@ static unsigned n_lazy_streams;
 static ss_vfs_lazy_read_fn lazy_read_fn;
 static void *lazy_read_ctx;
 
-static void lazy_fetch(const char *api, const ss_node *n, uint64_t at, void *dst, size_t len)
+/* 1 the bytes are in dst. 0 the host could not give them (a chunk that could not be fetched): the one guest call that asked fails, and the run goes on. */
+static int lazy_fetch(const char *api, const ss_node *n, uint64_t at, void *dst, size_t len)
 {
-    if (!lazy_read_fn || !lazy_read_fn(lazy_read_ctx, n->lazy - 1u, n->lazy_off + at, dst, len)) ss_stop(api, "the host did not give the bytes of a lazy file of the install tree (read function missing or failed)");
+    if (!lazy_read_fn) ss_stop(api, "a lazy file of the install tree has no read function");
+    if (lazy_read_fn(lazy_read_ctx, n->lazy - 1u, n->lazy_off + at, dst, len)) return 1;
+    fprintf(stderr, "lazy-read: %s: %zu bytes at %llu of a lazy file of the install tree could not be read\n", api, len, (unsigned long long)(n->lazy_off + at));
+    return 0;
 }
 
 /* ---- streamed user files (Issue #2250; the contract is in ss_vfs.h) ---- */
@@ -340,20 +344,25 @@ static int node_truncate_open(ss_node *n)
     return 1;
 }
 
-/* Copy-on-write: a lazy file becomes an ordinary one (all its bytes are read from the host once). The 256 MiB limit of the volume holds for it as for every file. */
-static void node_materialize(const char *api, ss_node *n)
+/* Copy-on-write: a lazy file becomes an ordinary one (all its bytes are read from the host once). The 256 MiB limit of the volume holds for it as for every file. 0 when the host could not give the bytes:
+ * the file stays lazy and the caller fails its request. */
+static int node_materialize(const char *api, ss_node *n)
 {
-    if (!n->lazy) return;
+    if (!n->lazy) return 1;
     if (n->size > MAX_RESIDENT_BYTES) ss_stop(api, "a lazy file larger than the 256 MiB virtual limit cannot be made writable");
     if (n->size) {
         uint8_t *d = malloc((size_t)n->size);
         if (!d) ss_stop(api, "out of memory");
-        lazy_fetch(api, n, 0, d, (size_t)n->size);   /* a failure stops the run; the node is still lazy */
+        if (!lazy_fetch(api, n, 0, d, (size_t)n->size)) {
+            free(d);
+            return 0;
+        }
         n->data = d;
         n->cap = n->size;
     }
     n->lazy = 0;
     n->lazy_off = 0;
+    return 1;
 }
 
 static int node_read(const char *api, const ss_node *n, uint64_t off, void *dst, size_t len)
@@ -361,12 +370,12 @@ static int node_read(const char *api, const ss_node *n, uint64_t off, void *dst,
     if (off > n->size || len > n->size - off) return 0;
     if (!len) return 1;
     if (n->host) return host_fetch(n, off, dst, len);
-    if (n->lazy) lazy_fetch(api, n, off, dst, len);
-    else memcpy(dst, n->data + off, len);
+    if (n->lazy) return lazy_fetch(api, n, off, dst, len);
+    memcpy(dst, n->data + off, len);
     return 1;
 }
 
-/* The bytes of a write at `at` (a gap past the end is zero-filled). 0 when the host refused the write of a streamed file; its bytes then stay unknown until they are written again. */
+/* The bytes of a write at `at` (a gap past the end is zero-filled). 0 when the host refused the write of a streamed file (its bytes then stay unknown until they are written again), or could not give the bytes of a lazy file it has to make writable. */
 static int node_write(const char *api, ss_node *n, uint64_t at, const void *src, size_t len)
 {
     if (n->host) {
@@ -378,13 +387,13 @@ static int node_write(const char *api, ss_node *n, uint64_t at, const void *src,
         host_written(n, at, len);
         return 1;
     }
-    node_materialize(api, n);
+    if (!node_materialize(api, n)) return 0;
     node_reserve(api, n, at + len);
     memcpy(n->data + at, src, len);
     return 1;
 }
 
-/* Sets the size of an open file to `size` (zero-filled when it grows). 0 when the host refused the change of a streamed file. */
+/* Sets the size of an open file to `size` (zero-filled when it grows). 0 when the host refused the change of a streamed file, or could not give the bytes of a lazy one. */
 static int file_set_size(const char *api, ss_node *n, uint64_t size)
 {
     if (n->host) {
@@ -396,7 +405,7 @@ static int file_set_size(const char *api, ss_node *n, uint64_t size)
         n->dirty = 1;
         return 1;
     }
-    node_materialize(api, n);
+    if (!node_materialize(api, n)) return 0;
     if (size > n->size) node_reserve(api, n, size);   /* the new area is zero (node_reserve) */
     else if (size < n->size && n->data) memset(n->data + size, 0, n->size - size);   /* a later growth must read zeros, not the cut bytes; n->data is NULL only when n->size is 0 */
     n->size = size;
@@ -515,13 +524,16 @@ static void kept_file(const char *api, ss_node *n)
     size_t len;
     uint16_t *p;
     if (n->is_dir || n->pending || !n->dirty || n->host) return;   /* a streamed user file is kept by its host store (Issue #2250) */
-    n->dirty = 0;
     p = node_path(n, &len);
     if (ss_kept_file_put && ss_kept_file_del && under_profile(p, len)) {
-        node_materialize(api, n);
+        if (!node_materialize(api, n)) {   /* the bytes could not be read: the record is not made, and the file stays dirty for the next close */
+            free(p);
+            return;
+        }
         kept_say("kept", p, len, n->size);
         ss_kept_file_put(p, len, n->data, n->size);
     }
+    n->dirty = 0;
     free(p);
 }
 
@@ -1447,7 +1459,7 @@ int ss_vfs_file_info(const char *api, uint64_t h, const uint8_t **data, uint64_t
 {
     fh_ent *e = file_arg(api, h);
     if (!e) return 0;
-    if (!e->node->host) node_materialize(api, e->node);
+    if (!e->node->host && !node_materialize(api, e->node)) return 0;
     *data = e->node->data;
     *size = e->node->size;
     *can_read = e->rd;
@@ -2409,8 +2421,9 @@ void ss_imp_CopyFileW(void)
             size_t len = (size_t)(sn->size - off > chunk ? chunk : sn->size - off);
             if (sn->host) {
                 if (!host_fetch(sn, off, buf, len)) break;
-            } else if (sn->lazy) lazy_fetch(api, sn, off, buf, len);
-            else memcpy(buf, sn->data + off, len);
+            } else if (sn->lazy) {
+                if (!lazy_fetch(api, sn, off, buf, len)) break;
+            } else memcpy(buf, sn->data + off, len);
             if (dn->host) {
                 attempted = off + len;   /* the host can change some bytes and then return failure */
                 /* the destination was truncated above (node_truncate_open): its first chunk starts the stage empty, the rest continue it */
@@ -3188,8 +3201,7 @@ static void version_volume(const char *api, uint16_t *p, size_t plen, int is_get
         fail(1812u, 0); /* ERROR_RESOURCE_DATA_NOT_FOUND */
         return;
     }
-    node_materialize(api, n);
-    if (!n->data || n->size < 0x40u) {
+    if (!node_materialize(api, n) || !n->data || n->size < 0x40u) {
         fail(1812u, 0);
         return;
     }
@@ -4027,8 +4039,7 @@ int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size
 {
     static const char api[] = "ss_vfs_peek_file";
     ss_node *n = find_file_path(api, wpath);
-    if (!n || n->host) return 0;
-    node_materialize(api, n);
+    if (!n || n->host || !node_materialize(api, n)) return 0;
     *data = n->data;
     *size = n->size;
     return 1;

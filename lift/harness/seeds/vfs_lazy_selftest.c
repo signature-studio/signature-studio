@@ -207,10 +207,25 @@ static int fail_reads;
 
 static int counting_reader(void *ctx, unsigned stream, uint64_t off, void *dst, size_t n)
 {
-    fetched_calls++;
-    fetched_bytes += n;
+    __atomic_fetch_add(&fetched_calls, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&fetched_bytes, n, __ATOMIC_RELAXED);
     if (fail_reads) return 0;
     return vl_read(ctx, stream, off, dst, n);
+}
+
+struct reader_arg {
+    int ok;
+};
+
+/* one guest thread's read of big.dat (10000 bytes of stream 1) through the volume */
+static void *read_big_thread(void *p)
+{
+    struct reader_arg *ra = p;
+    uint8_t *b = malloc(10000);
+    uint64_t sz = 0;
+    ra->ok = b != NULL && ss_vfs_path_read(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\big.dat", 0, b, 10000, &sz) == 1 && sz == 10000 && is_pattern(b, 10000, 0);
+    free(b);
+    return NULL;
 }
 
 static void write_file(const char *dir, const char *name, const uint8_t *data, size_t n)
@@ -388,6 +403,29 @@ int main(int argc, char **argv)
     check(n == 0, "zero.bin has size 0");
     n = read_all(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\Patches\\eager.txt", back, sizeof back);
     check(n == 7 && memcmp(back, "EAGER!!", 7) == 0, "eager.txt: the bytes of the list won over the index");
+    {
+        const uint8_t *pd = NULL;
+        uint64_t psz = 0, rsz = 0;
+        uint8_t small[16];
+        fail_reads = 1;
+        check(ss_vfs_peek_file(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\big.dat", &pd, &psz) == 0, "a lazy file the host cannot give is not peeked: the peek fails and the run goes on");
+        check(ss_vfs_path_read(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\big.dat", 0, small, sizeof small, &rsz) == 0 && rsz == 10000, "a read the host cannot serve fails (the size of the file is still given)");
+        fail_reads = 0;
+        check(ss_vfs_lazy_files(NULL) == 5, "the file whose read failed stayed lazy");
+        check(ss_vfs_path_read(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\big.dat", 0, small, sizeof small, &rsz) == 1 && is_pattern(small, sizeof small, 0), "the next read of that file gets its bytes");
+    }
+    {
+        pthread_t th[2];
+        struct reader_arg ra[2];
+        int made[2], t;
+        for (t = 0; t < 2; t++) {
+            ra[t].ok = 0;
+            made[t] = pthread_create(&th[t], NULL, read_big_thread, &ra[t]) == 0;
+        }
+        for (t = 0; t < 2; t++)
+            if (made[t]) pthread_join(th[t], NULL);
+        check(ra[0].ok && ra[1].ok, "two threads read one lazy stream at the same time, and each gets its bytes");
+    }
     h = open_ro(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\big.dat");
     {
         uint32_t got = 0;

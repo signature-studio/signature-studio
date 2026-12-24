@@ -479,7 +479,6 @@ static int vs_put_lazy_file(const char *list, vs_entry *e, size_t *ndirs)
     vl_streams[vl_n_streams].path = malloc(hl + 1);
     if (!vl_streams[vl_n_streams].path) return vs_fail(list, e->line, "out of memory for %s", e->host);
     memcpy(vl_streams[vl_n_streams].path, e->host, hl + 1);
-    vl_streams[vl_n_streams].fd = -1;
     vl_streams[vl_n_streams].checked = 0;
     memcpy(vl_streams[vl_n_streams].sha, e->sha, sizeof vl_streams[0].sha);
     id = ss_vfs_lazy_add_stream((uint64_t)st.st_size);
