@@ -349,6 +349,7 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     const { rt, attachRefs } = makeRuntime({
       midiPortCount: (dir) => (dir === 0 ? 2 : 1),
       midiPort: (dir, index) => (dir === 0 ? 70 + index : 80 + index),
+      midiPortName: (dir, index) => (dir === 0 && index === 0 ? 'Keyboard' : ''),
       midiSend: (token, bytes) => sent.push([token, [...bytes]]),
       midiTake: () => queue.splice(0),
     });
@@ -358,6 +359,14 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     expect(env.ss_midi_host_count!(0)).toBe(2);
     expect(env.ss_midi_host_count!(1)).toBe(1);
     expect(env.ss_midi_host_port!(0, 1)).toBe(71);
+
+    // the name: UTF-16 units at dst (at most cap of them), and the length of the whole name; a port with no name has length 0
+    expect(env.ss_midi_host_name!(0, 0, 2048, 3)).toBe(8);
+    const nameDv = new DataView(memory.buffer);
+    expect(
+      String.fromCharCode(nameDv.getUint16(2048, true), nameDv.getUint16(2050, true), nameDv.getUint16(2052, true)),
+    ).toBe('Key');
+    expect(env.ss_midi_host_name!(0, 1, 2048, 8)).toBe(0);
 
     // two words per message (the token, then the packed message); the host gave three, the guest takes at most max (two)
     const buf = 1024;

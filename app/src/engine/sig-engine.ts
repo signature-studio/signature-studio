@@ -60,6 +60,8 @@ export interface EngineHost {
   midiPortCount?(dir: number): number;
   /** AUD-01: the token of the port at this index of the list of dir (0 when none); a guest handle keeps it */
   midiPort?(dir: number, index: number): number;
+  /** AUD-01: the name the page gives the port at this index of dir (empty when it has none; the guest then shows "Web MIDI n") */
+  midiPortName?(dir: number, index: number): string;
   /** AUD-01: the bytes of one message that the guest sends to the output port with this token */
   midiSend?(token: number, bytes: Uint8Array): void;
   /** AUD-01: the messages of the inputs the page has received and the engine has not taken yet (at most max): the port token and the packed message */
@@ -174,6 +176,9 @@ export class SigEngine {
       ...(host.clipProbePng ? { clipProbePng: (id: number) => host.clipProbePng?.(id) } : {}),
       ...(host.midiPortCount ? { midiPortCount: (dir: number) => host.midiPortCount?.(dir) ?? 0 } : {}),
       ...(host.midiPort ? { midiPort: (dir: number, index: number) => host.midiPort?.(dir, index) ?? 0 } : {}),
+      ...(host.midiPortName
+        ? { midiPortName: (dir: number, index: number) => host.midiPortName?.(dir, index) ?? '' }
+        : {}),
       ...(host.midiSend ? { midiSend: (token: number, bytes: Uint8Array) => host.midiSend?.(token, bytes) } : {}),
       ...(host.midiTake ? { midiTake: (max: number) => host.midiTake?.(max) ?? [] } : {}),
       ...(host.midiTable ? { midiTable: host.midiTable } : {}),

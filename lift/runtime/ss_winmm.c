@@ -13,8 +13,8 @@
  * The ports of the page (the Web MIDI bridge, app/src/audio/web-midi.ts) are the devices of this environment: ss_midi_host_count gives how many are connected
  * (dir 0 inputs, 1 outputs). A handle keeps the token of its port (ss_midi_host_port, given the index the guest opened), so a port that is plugged in or out
  * while a handle is open does not move the handle to another port. A short message goes to the page through ss_midi_host_send (the status in the low byte
- * of msg, then the data bytes, n of them); a long message is passed byte by byte (ss_midi_host_long_byte) and sent by ss_midi_host_long_send. The names of
- * the ports do not reach the guest yet: a device is named by its number ("Web MIDI 1").
+ * of msg, then the data bytes, n of them); a long message is passed byte by byte (ss_midi_host_long_byte) and sent by ss_midi_host_long_send. The name of a
+ * port is the name of its device (ss_midi_host_name); a port with no name is named by its number ("Web MIDI 1").
  * The messages of the page's inputs come in through ss_js_midi_poll at every scheduler point (ss_winmm_midi_in_poll, as the input ring is read: decision 0280);
  * each is queued for the started input handles of its port and given to the guest as MIM_DATA by ss_winmm_midi_in_deliver, on a thread that waits for it. */
 extern uint32_t ss_midi_host_count(uint32_t dir);
@@ -22,6 +22,8 @@ extern uint32_t ss_midi_host_port(uint32_t dir, uint32_t index);
 extern void ss_midi_host_send(uint32_t token, uint32_t msg, uint32_t n);
 extern void ss_midi_host_long_byte(uint32_t b);
 extern void ss_midi_host_long_send(uint32_t token);
+/* The name of the port at this index of dir, as UTF-16 units: at most cap units are written at dst, and the length of the whole name is returned (0: no name). */
+extern uint32_t ss_midi_host_name(uint32_t dir, uint32_t index, uint16_t *dst, uint32_t cap);
 /* The page's queued input messages: 2 words per message (the port token, the packed message); returns how many were written (at most max). A plain import, as ss_js_wv2_poll is (ss_webview2.c). */
 extern uint32_t ss_js_midi_poll(uint32_t *buf, uint32_t max);
 /* The guest callback mechanism (ss_callback.c) and the event and thread calls of the input thread. A link without one of them has no such delivery (weak, as in ss_asio.c). */
@@ -130,13 +132,23 @@ void ss_imp_joyGetNumDevs(void) { R[0] = 0; }
 /* A FIELD of MIDIINCAPSW or MIDIOUTCAPSW is written only when the caller's cb covers it: the page says "cbmic" or "cbmoc" bytes are copied. */
 #define SS_MIDI_FIELD(off, size, v) do { if ((off) + (size) <= cb) ss_st(p + (off), (size), (v)); } while (0)
 
-/* The name of a device, "Web MIDI n" (n from 1), as UTF-16 in szPname (32 WCHAR at offset 8). */
-static void ss_midi_put_name(uint64_t p, uint32_t cb, uint32_t id)
+/* The name of a device as UTF-16 in szPname (32 WCHAR at offset 8, the last one NUL): the port's name from the page, or "Web MIDI n" (n from 1) when it has none.
+ * A name longer than the 31 units before the NUL is cut to them, and a high surrogate that ends the cut is dropped (it would be a lone surrogate). */
+#define SS_MIDI_NAME_UNITS 31u
+static void ss_midi_put_name(uint64_t p, uint32_t cb, uint32_t id, uint32_t out)
 {
     static const char pre[] = "Web MIDI ";
     char digits[12];
-    uint32_t n = id + 1u, i = 0, nd = 0;
+    uint16_t name[SS_MIDI_NAME_UNITS] = { 0 };
+    uint32_t len = ss_midi_host_name(out ? 1u : 0u, id, name, SS_MIDI_NAME_UNITS), n = id + 1u, i = 0, nd = 0;
 
+    if (len > SS_MIDI_NAME_UNITS) len = SS_MIDI_NAME_UNITS;
+    if (len > 0 && name[len - 1] >= 0xD800u && name[len - 1] <= 0xDBFFu) len--;
+    if (len > 0) {
+        for (i = 0; i < len; i++) SS_MIDI_FIELD(8u + 2u * i, 2, name[i]);
+        SS_MIDI_FIELD(8u + 2u * i, 2, 0);
+        return;
+    }
     do { digits[nd++] = (char)('0' + n % 10u); n /= 10u; } while (n != 0);
     for (; pre[i] != 0; i++) SS_MIDI_FIELD(8u + 2u * i, 2, (uint8_t)pre[i]);
     while (nd > 0) { char c = digits[--nd]; SS_MIDI_FIELD(8u + 2u * i, 2, (uint8_t)c); i++; }
@@ -151,7 +163,7 @@ static void ss_midi_put_caps(uint64_t p, uint32_t cb, uint32_t id, uint32_t out)
     SS_MIDI_FIELD(0, 2, 0);
     SS_MIDI_FIELD(2, 2, 0);
     SS_MIDI_FIELD(4, 4, 0x0100u);
-    ss_midi_put_name(p, cb, id);
+    ss_midi_put_name(p, cb, id, out);
     if (out) {
         SS_MIDI_FIELD(72, 2, 1);
         SS_MIDI_FIELD(74, 2, 0);

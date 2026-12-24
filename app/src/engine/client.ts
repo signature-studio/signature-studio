@@ -17,6 +17,7 @@ import type {
 } from './protocol.ts';
 import { newRingBuffer, RingWriter } from '../input/ring.ts';
 import { newDeskControl } from './desk-link.ts';
+import type { MidiPortName } from './midi-ports.ts';
 
 /** the stack of a browser error, when it has one (the event's `error` is any: only a string `stack` is taken) */
 const stackOf = (e: unknown): string | undefined => {
@@ -126,7 +127,7 @@ export class EngineClient {
   private isIdle = false;
   private readonly events: ClientEvents;
   /** AUD-01: the MIDI ports the page has connected now (ids), for the Worker that is made later */
-  private midi: { inputs: string[]; outputs: string[] } = { inputs: [], outputs: [] };
+  private midi: { inputs: MidiPortName[]; outputs: MidiPortName[] } = { inputs: [], outputs: [] };
   private dumpWaiter: ((m: FromWorker) => void) | null = null;
   private interpWaiters: ((stats: InterpStats | null) => void)[] = [];
   /** Snapshot ss-interp fallback counters (calls, insns, top-16 hot VAs) */
@@ -312,8 +313,8 @@ export class EngineClient {
     this.worker?.postMessage({ cmd: 'clipboard-probe-answer', id, has } satisfies ToWorker);
   }
 
-  /** AUD-01: the MIDI ports the page has connected now (the ids of the inputs and of the outputs); kept, and sent to the engine Worker once it exists */
-  midiPorts(inputs: string[], outputs: string[]): void {
+  /** AUD-01: the MIDI ports the page has connected now (the ids and names of the inputs and of the outputs); kept, and sent to the engine Worker once it exists */
+  midiPorts(inputs: MidiPortName[], outputs: MidiPortName[]): void {
     this.midi = { inputs, outputs };
     this.worker?.postMessage({ cmd: 'midi-ports', inputs, outputs } satisfies ToWorker);
   }

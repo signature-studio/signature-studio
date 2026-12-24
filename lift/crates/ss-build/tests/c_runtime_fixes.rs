@@ -1878,6 +1878,18 @@ static uint32_t js_in[32], js_in_n;
 
 uint32_t ss_midi_host_count(uint32_t dir) { return dir == 0 ? in_ports : out_ports; }
 uint32_t ss_midi_host_port(uint32_t dir, uint32_t index) { return (dir == 0 ? 100u : 200u) + index; }
+/* The page's port names (UTF-16 units per port, set by the tests; a port with length 0 has no name). */
+static uint16_t name_w[2][4][64];
+static uint32_t name_n[2][4];
+uint32_t ss_midi_host_name(uint32_t dir, uint32_t index, uint16_t *dst, uint32_t cap)
+{
+    uint32_t i, n;
+
+    if (dir > 1u || index >= 4u) return 0;
+    n = name_n[dir][index];
+    for (i = 0; i < n && i < cap; i++) dst[i] = name_w[dir][index][i];
+    return n;
+}
 void ss_midi_host_send(uint32_t dev, uint32_t msg, uint32_t n)
 {
     if (sent_calls < 64u) { sent_devs[sent_calls] = dev; sent_msgs[sent_calls] = msg; sent_ns[sent_calls] = n; }
@@ -2328,6 +2340,62 @@ static void run_js_poll_input(void)
     CHECK(R[0] == SS_MMSYSERR_NOERROR);
 }
 
+static void set_name(uint32_t dir, uint32_t index, const char *ascii)
+{
+    uint32_t i, n = (uint32_t)strlen(ascii);
+
+    for (i = 0; i < n; i++) name_w[dir][index][i] = (uint16_t)(uint8_t)ascii[i];
+    name_n[dir][index] = n;
+}
+
+/* The names of the page's ports reach szPname: a name is written as UTF-16, a name longer than the 31 units before the NUL is cut (the NUL is
+ * kept, and wTechnology after szPname is not touched), a high surrogate that ends the cut is dropped, and a port with no name keeps "Web MIDI n". */
+static void run_port_names(void)
+{
+    uint8_t caps[96] = { 0 };
+    uint32_t i;
+
+    in_ports = 2;
+    out_ports = 2;
+    set_name(0, 1, "Keyboard");
+    CHECK(caps_call(ss_imp_midiInGetDevCapsW, caps, 1, 76) == SS_MMSYSERR_NOERROR);
+    CHECK(unit_at(caps, 8) == 'K' && unit_at(caps, 8 + 2 * 7) == 'd' && unit_at(caps, 8 + 2 * 8) == 0);
+
+    memset(caps, 0, sizeof caps);
+    CHECK(caps_call(ss_imp_midiInGetDevCapsW, caps, 0, 76) == SS_MMSYSERR_NOERROR);
+    CHECK(unit_at(caps, 8) == 'W' && unit_at(caps, 8 + 2 * 9) == '1' && unit_at(caps, 8 + 2 * 10) == 0);
+
+    set_name(1, 0, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop");
+    memset(caps, 0, sizeof caps);
+    CHECK(caps_call(ss_imp_midiOutGetDevCapsW, caps, 0, 84) == SS_MMSYSERR_NOERROR);
+    for (i = 0; i < 31; i++) CHECK(unit_at(caps, 8 + 2 * i) == name_w[1][0][i]);
+    CHECK(unit_at(caps, 8 + 2 * 31) == 0);
+    CHECK(unit_at(caps, 72) == 1);
+
+    /* a surrogate pair (2 units) that fits in the 31 units is kept whole */
+    for (i = 0; i < 29; i++) name_w[1][1][i] = 'x';
+    name_w[1][1][29] = 0xD83Cu;
+    name_w[1][1][30] = 0xDFB9u;
+    name_n[1][1] = 31;
+    memset(caps, 0, sizeof caps);
+    CHECK(caps_call(ss_imp_midiOutGetDevCapsW, caps, 1, 84) == SS_MMSYSERR_NOERROR);
+    CHECK(unit_at(caps, 8 + 2 * 29) == 0xD83Cu && unit_at(caps, 8 + 2 * 30) == 0xDFB9u && unit_at(caps, 8 + 2 * 31) == 0);
+
+    /* the same pair cut after unit 30 would leave its high surrogate alone: that unit is dropped and the NUL takes its place */
+    for (i = 0; i < 30; i++) name_w[1][1][i] = 'x';
+    name_w[1][1][30] = 0xD83Cu;
+    name_w[1][1][31] = 0xDFB9u;
+    name_n[1][1] = 32;
+    memset(caps, 0, sizeof caps);
+    CHECK(caps_call(ss_imp_midiOutGetDevCapsW, caps, 1, 84) == SS_MMSYSERR_NOERROR);
+    CHECK(unit_at(caps, 8 + 2 * 29) == 'x' && unit_at(caps, 8 + 2 * 30) == 0);
+
+    /* the name is written from the page's own length, so a short cb covers only the units it reaches */
+    memset(caps, 0, sizeof caps);
+    CHECK(caps_call(ss_imp_midiInGetDevCapsW, caps, 1, 10) == SS_MMSYSERR_NOERROR);
+    CHECK(unit_at(caps, 8) == 'K' && caps[10] == 0 && caps[11] == 0);
+}
+
 int main(void)
 {
     run_devices_without_ports();
@@ -2335,6 +2403,7 @@ int main(void)
     run_long_and_headers();
     run_midi_input_and_callbacks();
     run_js_poll_input();
+    run_port_names();
     return 0;
 }
 "#;

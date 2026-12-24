@@ -1678,8 +1678,8 @@ if (serviceWorker) {
 void WebMidi.open(navigator as unknown as MidiNavigatorLike, {
   onPorts: (ports) =>
     client.midiPorts(
-      ports.inputs.map((p) => p.id),
-      ports.outputs.map((p) => p.id),
+      ports.inputs.map((p) => ({ id: p.id, name: p.name })),
+      ports.outputs.map((p) => ({ id: p.id, name: p.name })),
     ),
   onInput: (portId, bytes) => client.midiIn(portId, bytes), // AUD-01: the input's messages reach the guest's MIM_DATA (ss_winmm.c)
 }).then((midi) => {
