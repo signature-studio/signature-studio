@@ -1,0 +1,6 @@
+guest	理由
+Plugins\Fruity\Generators\FL Slayer\FL Slayer_x64.dll	名前で参照する Slayer_Engine.dll が PE32（32 bit）の DLL で、x86-64 の engine は PE32+ だけを lift する(gen-tables)。組として外す
+Plugins\Fruity\Generators\FL Slayer\Slayer_Engine.dll	PE32（32 bit）の DLL。x86-64 の engine は PE32+ だけを lift する(gen-tables)。組の FL Slayer_x64.dll と共に外す
+Plugins\Fruity\Effects\Edison\Edison_x64.dll	未定義（lift/plugins に行がない。計画の B4 残り・実測オープン Issue #1994）。Future House の demo が読み込むと engine が abort（CI run 51468031174, exit 134）。内蔵の自動発見から外し、読み込みは前の状態へ戻す
+Plugins\Fruity\Generators\Fruity Envelope Controller\Fruity Envelope Controller_x64.dll	未定義（lift/plugins に行がない。計画の旧 #1604 区分・実測オープン Issue #2521）。Future House の demo が読み込むと engine が abort（CI run 51468031174, exit 134）。内蔵の自動発見から外し、読み込みは前の状態へ戻す
+Plugins\Fruity\Generators\DirectWave\editor_x64.dll	補助 DLL。hook の要否は要だが、hook 点 3 点が検証されていない（inputs/plugin-hooks.tsv に無い）。検証するまで内蔵の自動発見から外し、読み込みは前の状態へ戻す

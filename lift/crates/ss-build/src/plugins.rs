@@ -17,6 +17,7 @@ pub const OUT_DIR: &str = "lift/out-app/plugins";
 pub const EXTERNAL_MODULES_DIR: &str = "lift/out-app/external-vst3";
 const HOST_DIR: &str = "lift/out-app/host";
 const HOST_EXTRA_DIR: &str = "lift/out-app/host-extra";
+const BUILTIN_PREFIXES: &str = "ci/plugin-builtin-prefixes.txt";
 const GUEST_ROOT: &str = "C:\\Program Files\\Image-Line\\FL Studio 21\\";
 /// The folder above the VST3 modules of the external installers (Issue #1838): `C:\Program Files\Common Files\VST3\<file>.vst3`. A row whose guest
 /// path starts with EXTERNAL_PREFIX is such a module; its guest path is the part after this folder.
@@ -114,6 +115,17 @@ const FIXED_HYB_ARGS: &str = "lift/harness/hyb/hyb-args.tsv";
 const FIXED_HYBRID_CMD: &str = "lift/harness/hyb/hybrid.cmd";
 const FIXED_PACK_ARGS: &str = "lift/harness/web/pack.args";
 const INSTALLER_LIST: &str = "inputs/installer-files.tsv";
+/// The built-in DLLs (Issue #3048): the installer's Plugins\Fruity DLLs with their roles and hook needs, their hook points, their measured
+/// SizeOfImage, and the DLLs left out (the VFX-deferred ones). See builtin_rows.
+const BUILTIN_CLASSES: &str = "inputs/plugin-classes.tsv";
+const BUILTIN_HOOKS: &str = "inputs/plugin-hooks.tsv";
+const BUILTIN_IMAGE_SIZES: &str = "inputs/plugin-image-sizes.tsv";
+const VFX_DEFERRED: &str = "inputs/vfx-deferred.tsv";
+/// The DLLs that no built-in row takes though they are not deferred (a 32-bit DLL, and the 64-bit DLL that names it: gen-tables lifts PE32+ only).
+const BUILTIN_EXCLUDED: &str = "inputs/builtin-excluded.tsv";
+/// The real modules of the plugins' images (Issue #3048): one `/data/<rebased>` line each, read by the harness (main_two.c) from the argument
+/// `@/data/seed/realmods.list`, so the list is not inline in the engine's arguments (the 16 KiB limit of engine.args).
+const REALMODS_LIST: &str = "realmods.list";
 const COLUMNS: [&str; 8] = ["key", "guest", "role", "sha256", "size", "hook", "args", "omit"];
 const DATA_COLUMNS: [&str; 4] = ["guest", "installer", "sha256", "size"];
 const LAZY_FILE: &str = "@lazy-file:";
@@ -781,8 +793,220 @@ pub fn read_seeds_from(dir: &str) -> Result<Vec<(String, u64)>, String> {
     Ok(out)
 }
 
+/// The plugin rows of the build (Issue #3048): the rows of lift/plugins (the overrides of a folder), then the built-in rows that no folder names
+/// (builtin_rows), sorted by key. A folder's row of a guest path replaces the built-in row of that path.
 pub fn read_plugins() -> Result<Vec<Dll>, String> {
-    read_plugins_from(PLUGINS_DIR)
+    plugin_rows_in(Path::new(""))
+}
+
+/// The plugin rows of the build under `root` (the repository root; the folder's rows and the tables of the built-in rows).
+fn plugin_rows_in(root: &Path) -> Result<Vec<Dll>, String> {
+    let at = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+    let mut dlls = read_plugins_from(&at(PLUGINS_DIR))?;
+    let overridden: BTreeSet<String> = dlls.iter().map(|d| d.guest.to_lowercase()).collect();
+    let extracted = extracted_names(&read_text(&at(FIXED_EXTRACT))?);
+    dlls.extend(builtin_rows(
+        &read_text(&at(BUILTIN_CLASSES))?,
+        &read_text(&at(BUILTIN_HOOKS))?,
+        &read_text(&at(VFX_DEFERRED))?,
+        &read_text(&at(BUILTIN_EXCLUDED))?,
+        &read_text(&at(BUILTIN_IMAGE_SIZES))?,
+        &extracted,
+        &overridden,
+    )?);
+    dlls.sort_by(|a, b| a.key.cmp(&b.key));
+    validate(&dlls)?;
+    Ok(dlls)
+}
+
+/// The installer names (lower case) of the fixed modules in the extraction table: a row whose destination is a lifted module's own host file
+/// (not `plugins/`, the resources' place of a plugin DLL, which a plugin's row may share) is a fixed module, and gets no built-in row.
+fn extracted_names(text: &str) -> BTreeSet<String> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            (f.len() >= 2 && !f[1].starts_with("plugins/")).then(|| f[0].to_lowercase())
+        })
+        .collect()
+}
+
+/// The data rows of a table: its non-empty, non-`#` lines after the header, as their TAB separated fields.
+fn table_body(text: &str) -> Vec<Vec<&str>> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .skip(1)
+        .map(|l| l.split('\t').collect())
+        .collect()
+}
+
+/// The built-in rows (Issue #3048, B3-1): a DLL of inputs/plugin-classes.tsv under Plugins\Fruity\ gets a row of its own, so a folder needs a
+/// plugin.tsv only to override its args, omit, seeds or data. Its key is `<kind>.<folder>.<file>` (the folder in lower case, its spaces as `-`),
+/// its image is the installer's (size and SHA-256 of the classes row), and its SizeOfImage is measured (inputs/plugin-image-sizes.tsv, by SHA-256).
+/// Its hook follows the classes row's `hook の要否`: 不要 has none, 既存 the shared Delphi points, and 要 the three points of
+/// inputs/plugin-hooks.tsv. A 要 DLL with no verified points is an error (fail-closed: it is not lifted without its hook, so it goes in
+/// inputs/builtin-excluded.tsv until its points are verified). Left out as well: the DLLs of
+/// inputs/vfx-deferred.tsv and of inputs/builtin-excluded.tsv (`excluded`), the DLLs of `extracted` (the fixed extraction table has them), the guest
+/// paths of `overridden` (a folder's row), and a DLL below a sub-folder of its plugin folder (a Data file, or a helper in a `module` folder: a
+/// folder's plugin.tsv names those, as before).
+pub fn builtin_rows(
+    classes: &str,
+    hooks: &str,
+    deferred: &str,
+    excluded: &str,
+    sizes: &str,
+    extracted: &BTreeSet<String>,
+    overridden: &BTreeSet<String>,
+) -> Result<Vec<Dll>, String> {
+    let mut hook_of: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for f in table_body(hooks) {
+        if f.len() < 4 {
+            return Err(format!("{BUILTIN_HOOKS}: a row of {} fields, want at least 4", f.len()));
+        }
+        let rvas = f[1..4]
+            .iter()
+            .map(|r| hex(r))
+            .collect::<Result<Vec<u64>, String>>()
+            .map_err(|e| format!("{BUILTIN_HOOKS} {}: {e}", f[0]))?;
+        hook_of.insert(f[0].to_lowercase(), rvas);
+    }
+    let deferred: BTreeSet<String> = table_body(deferred)
+        .iter()
+        .chain(table_body(excluded).iter())
+        .map(|f| f[0].to_lowercase())
+        .collect();
+    let size_of = measured_sizes(sizes)?;
+    let mut out = Vec::new();
+    for (n, f) in table_body(classes).iter().enumerate() {
+        let at = |m: &str| format!("{BUILTIN_CLASSES} row {}: {m}", n + 1);
+        if f.len() < 10 {
+            return Err(at(&format!("{} fields, want 10", f.len())));
+        }
+        let (guest, sha) = (f[0], f[2]);
+        let parts: Vec<&str> = guest.split('\\').collect();
+        let low = guest.to_lowercase();
+        if !low.starts_with("plugins\\fruity\\") {
+            return Err(at(&format!(
+                "{guest}: the guest path is Plugins\\Fruity\\<kind>\\<folder>\\<file>"
+            )));
+        }
+        if parts.len() != 5 {
+            continue;
+        }
+        let file = parts[4];
+        if deferred.contains(&low) || overridden.contains(&low) || extracted.contains(&file.to_lowercase()) {
+            continue;
+        }
+        let hook = match f[7] {
+            "不要" => Hook::None,
+            "既存" => Hook::Existing,
+            "要" => match hook_of.get(&low) {
+                Some(rvas) => Hook::Rva(rvas.clone()),
+                None => {
+                    return Err(at(&format!(
+                        "{guest}: hook の要否は要だが {BUILTIN_HOOKS} に hook 点が無い（検証するまで {BUILTIN_EXCLUDED} に入れる）"
+                    )))
+                }
+            },
+            other => return Err(at(&format!("{guest}: hook の要否 {other}: want 不要, 既存 or 要"))),
+        };
+        let main = match f[4] {
+            "本体" => true,
+            "補助" => false,
+            other => return Err(at(&format!("{guest}: role {other}: want 本体 or 補助"))),
+        };
+        let size = f[1]
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| at(&format!("{guest}: size must be a positive integer")))?;
+        if !size_of.contains_key(sha) {
+            return Err(at(&format!(
+                "{guest}: no SizeOfImage row of {BUILTIN_IMAGE_SIZES} for SHA-256 {sha}"
+            )));
+        }
+        let plugin = parts[3].to_lowercase().replace(' ', "-");
+        if !valid_folder(&plugin) {
+            return Err(at(&format!("{guest}: the folder {} gives no plugin name", parts[3])));
+        }
+        out.push(Dll {
+            plugin: plugin.clone(),
+            key: format!("{}.{plugin}.{}", parts[2].to_lowercase(), builtin_file(file)),
+            guest: guest.to_string(),
+            main,
+            sha256: sha.to_string(),
+            size,
+            hook,
+            args: vec!["--pdata".to_string()],
+            omit: Vec::new(),
+        });
+    }
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    validate(&out)?;
+    Ok(out)
+}
+
+/// The measured SizeOfImage of the installer's files (inputs/plugin-image-sizes.tsv), by SHA-256. generate checks the host file of each image
+/// against it (the bases are assigned from the host file's size, so the table and the host file must agree). One SHA-256 may have two rows (the
+/// same file under two guests), but only with the same SizeOfImage: a different one would be checked against one of them only (fail-closed).
+fn measured_sizes(text: &str) -> Result<BTreeMap<String, u64>, String> {
+    let mut out = BTreeMap::new();
+    for f in table_body(text) {
+        if f.len() < 4 {
+            return Err(format!("{BUILTIN_IMAGE_SIZES}: a row of {} fields, want 4", f.len()));
+        }
+        let soi = f[2]
+            .parse::<u64>()
+            .map_err(|_| format!("{BUILTIN_IMAGE_SIZES} {}: SizeOfImage is not a number", f[3]))?;
+        let measured = out.entry(f[0].to_string()).or_insert(soi);
+        if *measured != soi {
+            return Err(format!(
+                "{BUILTIN_IMAGE_SIZES} {}: SHA-256 {} is measured as {measured} and as {soi}",
+                f[3], f[0]
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// The SizeOfImage of each image's host file (`sizes`, in the order of `leads`) must be the measured one of its SHA-256 (`measured`): the bases are
+/// assigned from the host files' sizes, and a row without a measured size or a size that differs stops the build (fail-closed).
+fn check_host_sizes(
+    dlls: &[Dll],
+    leads: &[usize],
+    sizes: &[u64],
+    measured: &BTreeMap<String, u64>,
+) -> Result<(), String> {
+    for (&i, &size) in leads.iter().zip(sizes) {
+        let d = &dlls[i];
+        let soi = measured.get(&d.sha256).ok_or_else(|| {
+            format!(
+                "plugin {} ({}): no SizeOfImage row of {BUILTIN_IMAGE_SIZES} for SHA-256 {}",
+                d.plugin, d.key, d.sha256
+            )
+        })?;
+        if *soi != size {
+            return Err(format!(
+                "plugin {} ({}): the host file's SizeOfImage is {size}, {BUILTIN_IMAGE_SIZES} measured {soi}",
+                d.plugin, d.key
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The file part of a built-in key: lower case, with the characters a key may not have (a space) as `_`.
+fn builtin_file(file: &str) -> String {
+    file.to_lowercase()
+        .chars()
+        .map(|c| {
+            if matches!(c, 'a'..='z' | '0'..='9' | '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// Whether a plugin row names an external module (Issue #1838): then the extract stage takes the external installers' modules first.
@@ -1671,7 +1895,17 @@ fn plugin_db_rows_in(dlls: &[Dll], host_dir: &str, host_extra_dir: &str) -> Resu
     Ok(rows)
 }
 
-/// pack.args: the value of --args gets the images (`images`: one DLL and its base each) at their bases; the images' lazy files and their separate
+/// The response file of the images (Issue #3048): one `/data/<rebased>` line per image, in the order of `images`. The harness reads it for the
+/// argument `@/data/seed/realmods.list` of pack_args, the same real modules as the inline `:`-list they replace.
+pub fn realmods_list(images: &[(&Dll, u64)]) -> String {
+    images
+        .iter()
+        .map(|(d, base)| format!("/data/{}\n", d.rebased(*base)))
+        .collect()
+}
+
+/// pack.args: the value of --args gets the images (`images`: one DLL and its base each) as the response file `@/data/seed/realmods.list`
+/// (Issue #3048). The seed pack provides the file at start-up. The images' lazy files and their separate
 /// modules are appended, then the seed files of `seeds` (every DLL: an alias has its own seed row, Issue #2243), then the Data files of the plugins
 /// (one --lazy-file each: the host file, and its path under seed/). Each argument of the value is at most `args_max` characters, the longest
 /// engine.args of the manifest (ENGINE_ARGS_LIMIT): the value is split at its spaces into them.
@@ -1688,8 +1922,8 @@ pub fn pack_args(
         .position(|l| l == "--args")
         .ok_or("pack.args has no --args line")?;
     let value = lines.get_mut(at + 1).ok_or("pack.args: --args has no value")?;
-    for (d, base) in images {
-        value.push_str(&format!(":/data/{}", d.rebased(*base)));
+    if !images.is_empty() {
+        value.push_str(&format!(":@/data/seed/{REALMODS_LIST}"));
     }
     if let Some((i, long)) = value
         .split_whitespace()
@@ -1736,10 +1970,13 @@ pub fn seed_table(fixed: &str, dlls: &[Dll], data: &[Data]) -> String {
     seed
 }
 
-/// The arguments of the seed pack (seed.args): the fixed ones, then `--lazy` and the seed file of each DLL (not of an .exe). The file is read
+/// The arguments of the seed pack (seed.args): the fixed ones, the response file, then `--lazy` and the seed file of each DLL (not of an .exe). The file is read
 /// one argument per line (Issue #1841), so a seed file whose folders have a space (`FL Studio Mobile\Installed`) is one argument.
 pub fn seed_args(fixed: &str, dlls: &[Dll]) -> String {
     let mut args = fixed.to_string();
+    if !dlls.is_empty() {
+        args.push_str(&format!("--extra\n{OUT_DIR}/{REALMODS_LIST}\n"));
+    }
     for d in dlls.iter().filter(|d| !d.is_exe()) {
         args.push_str(&format!("--lazy\n{}\n", d.seed_file()));
     }
@@ -1748,6 +1985,63 @@ pub fn seed_args(fixed: &str, dlls: &[Dll]) -> String {
 
 fn write(path: &str, text: &str) -> Result<(), String> {
     fs::write(path, text).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Match run-engine-assets.sh --keys: `host-v2` does not track these paths. The
+/// separate plugin cache extracts the entire prefix (or exact path), regardless
+/// of which DLLs the current plugin inventory selects.
+fn split_installer_dlls(dlls: &[Dll], prefixes: &str) -> (Vec<Dll>, Vec<Dll>) {
+    let prefixes: Vec<_> = prefixes
+        .lines()
+        .filter(|p| !p.is_empty() && !p.starts_with('#'))
+        .map(str::to_lowercase)
+        .collect();
+    dlls.iter().filter(|d| !d.is_external()).cloned().partition(|d| {
+        let guest = d.guest.to_lowercase();
+        prefixes.iter().any(|p| {
+            if p.ends_with('\\') {
+                guest.starts_with(p)
+            } else {
+                guest == *p
+            }
+        })
+    })
+}
+
+/// Place current built-ins (including folder overrides) from the independently
+/// cached installer tree. Do not trust a stale host-cache image or seed copy.
+fn stage_builtin_dlls(dlls: &[Dll], host_dir: &str, source_dir: &str) -> Result<(), String> {
+    if dlls.is_empty() {
+        return Ok(());
+    }
+    let manifest = read_text(&format!("{source_dir}/MANIFEST.tsv"))?;
+    let paths: BTreeMap<_, _> = table_body(&manifest)
+        .into_iter()
+        .map(|row| (row[0].to_lowercase(), row[0]))
+        .collect();
+    for d in dlls {
+        let guest = paths
+            .get(&d.guest.to_lowercase())
+            .ok_or_else(|| format!("{}: missing from {source_dir}/MANIFEST.tsv", d.guest))?;
+        if guest.contains('/') || guest.split('\\').any(|p| matches!(p, "" | "." | "..")) {
+            return Err(format!("{source_dir}: unsafe guest path {guest}"));
+        }
+        let src = format!("{source_dir}/{}", guest.replace('\\', "/"));
+        let size = fs::metadata(&src).map_err(|e| format!("{src}: {e}"))?.len();
+        let sha = crate::sha256_hex(&src)?;
+        if size != d.size || sha != d.sha256 {
+            return Err(format!(
+                "{src}: {size} bytes, SHA-256 {sha}; {} expects {} bytes, SHA-256 {}",
+                d.key, d.size, d.sha256
+            ));
+        }
+        for rel in std::iter::once(d.host_file()).chain((!d.is_exe()).then(|| d.seed_file())) {
+            let dst = Path::new(host_dir).join(rel);
+            fs::create_dir_all(dst.parent().unwrap()).map_err(|e| format!("{}: {e}", dst.display()))?;
+            fs::copy(&src, &dst).map_err(|e| format!("{src} -> {}: {e}", dst.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// The seed file of a DLL is the installer's file, which the extraction puts in the host tree `tree` (HOST_DIR) from the seed rows. A host tree
@@ -1796,9 +2090,9 @@ pub fn generate(with_base: bool) -> Result<(), String> {
     let data = read_data(&dlls)?;
     fs::create_dir_all(OUT_DIR).map_err(|e| format!("{OUT_DIR}: {e}"))?;
     let fixed_seed = read_text(FIXED_SEED)?;
-    // The extraction of the FL Studio installer and its seed table read the installer's files only: the external modules (Issue #1838)
-    // are left out of them. Their files come from the external installers (extract-installer.mjs checks them).
-    let fl: Vec<Dll> = dlls.iter().filter(|d| !d.is_external()).cloned().collect();
+    // Keep the host extraction independent of DLLs supplied by the plugin cache.
+    // External modules likewise have their own installers (Issue #1838).
+    let (builtins, fl) = split_installer_dlls(&dlls, &read_text(BUILTIN_PREFIXES)?);
     let mut extract = read_text(FIXED_EXTRACT)?;
     for d in &fl {
         extract.push_str(&format!("{}\n", extract_row(d)));
@@ -1813,6 +2107,7 @@ pub fn generate(with_base: bool) -> Result<(), String> {
     if !with_base {
         return Ok(());
     }
+    stage_builtin_dlls(&builtins, HOST_DIR, &format!("{HOST_EXTRA_DIR}/plugins"))?;
     let flex = flex_lazy_rows()?;
     for d in &flex {
         stage_lazy_file(d, HOST_DIR, HOST_EXTRA_DIR)?;
@@ -1846,6 +2141,12 @@ pub fn generate(with_base: bool) -> Result<(), String> {
         .iter()
         .map(|&i| size_of_image(&dlls[i].host_file()))
         .collect::<Result<Vec<u64>, String>>()?;
+    check_host_sizes(
+        &dlls,
+        &leads,
+        &sizes,
+        &measured_sizes(&read_text(BUILTIN_IMAGE_SIZES)?)?,
+    )?;
     let table = read_bases()?;
     let named: Vec<(String, u64)> = leads
         .iter()
@@ -1931,6 +2232,7 @@ pub fn generate(with_base: bool) -> Result<(), String> {
     hybrid_cmd.push_str(&format!("--separate-dir\n{XMOD_DIR}\n"));
     write(&format!("{OUT_DIR}/hybrid.cmd"), &hybrid_cmd)?;
     let args_max = limit_of(ENGINE_ARGS_LIMIT.0, ENGINE_ARGS_LIMIT.1)?;
+    write(&format!("{OUT_DIR}/{REALMODS_LIST}"), &realmods_list(&pairs))?;
     let every: Vec<&Dll> = dlls.iter().collect();
     let mut pack = pack_args(&read_text(FIXED_PACK_ARGS)?, &pairs, &every, &served, args_max)?;
     if Path::new(super::OFFLINE_PAGE_SRC).is_file() {
@@ -2034,7 +2336,17 @@ mod tests {
             engine_args_max(),
         )
         .unwrap();
-        assert_eq!(pack.matches("/data/elastique_x64.").count(), 1);
+        assert_eq!(
+            realmods_list(&[(dll, 0x23b40000)]),
+            "/data/elastique_x64.23b40000.dll\n"
+        );
+        assert!(pack
+            .lines()
+            .any(|l| l.ends_with(&format!(":@/data/seed/{REALMODS_LIST}"))));
+        assert!(
+            !pack.contains("/data/elastique_x64."),
+            "the image's path is in the response file"
+        );
         assert!(pack.contains("--lazy-dll\nelastique_x64.23b40000.dll\n"));
         for fixed in [
             include_str!("../../../../ci/extract-dlls.tsv"),
@@ -2340,7 +2652,7 @@ mod tests {
         )
         .unwrap();
         assert!(pack.contains("--lazy-dll\nplugin-manager.pluginmanager.6a00000.dll\n"));
-        assert!(!pack.contains("seed/"));
+        assert!(!pack.contains("=seed/"), "an .exe has no lazy seed copy");
         let wrong = text.replace("PluginManager.exe\t", "PluginManager.txt\t");
         assert!(validate(&parse_plugin("plugin-manager", &wrong).unwrap()).is_err());
         let not_dll_key = text.replace("pluginmanager.dll\t", "pluginmanager.exe\t");
@@ -2858,12 +3170,12 @@ mod tests {
         assert_eq!(limit, 16384);
         let d = balance();
         let base = 0x6a00000;
-        let dll = format!(":/data/{}", d.rebased(base));
+        let suffix = format!(":@/data/seed/{REALMODS_LIST}");
         let fixed = |len: usize| format!("--args\n/data/FLEngine_x64.dll {}\n", "x".repeat(len));
-        let at_limit = limit - dll.len();
+        let at_limit = limit - suffix.len();
         let pack = pack_args(&fixed(at_limit), &[(&d, base)], &[&d], &[], limit).unwrap();
         let value = pack.lines().nth(1).unwrap();
-        assert!(value.ends_with(&dll));
+        assert!(value.ends_with(&suffix));
         assert_eq!(value.split_whitespace().last().unwrap().len(), limit);
         let err = pack_args(&fixed(at_limit + 1), &[(&d, base)], &[&d], &[], limit).unwrap_err();
         assert!(
@@ -2871,6 +3183,310 @@ mod tests {
                 "engine argument 1 is {} characters, over the {limit}",
                 limit + 1
             )),
+            "{err}"
+        );
+    }
+
+    /// Issue #3048: the real modules of the images are the response file `@/data/seed/realmods.list`, one line each, not an inline list of the value. So
+    /// 300 images (their inline list was over 16 KiB) pack, and the value holds only the reference.
+    #[test]
+    fn the_images_are_a_response_file_and_not_an_inline_list() {
+        let limit = engine_args_max();
+        let d = balance();
+        let images: Vec<(&Dll, u64)> = (0..300).map(|i| (&d, 0x6000_0000 + i * ALIGN)).collect();
+        let inline: usize = images
+            .iter()
+            .map(|(d, b)| format!(":/data/{}", d.rebased(*b)).len())
+            .sum();
+        assert!(inline > limit, "the inline list would be over the limit");
+        let pack = pack_args("--args\n/data/FLEngine_x64.dll\n", &images, &[], &[], limit).unwrap();
+        assert!(pack
+            .lines()
+            .nth(1)
+            .unwrap()
+            .ends_with(&format!(":@/data/seed/{REALMODS_LIST}")));
+        let list = realmods_list(&images);
+        assert_eq!(list.lines().count(), 300);
+        assert_eq!(
+            list.lines().next(),
+            Some(format!("/data/{}", d.rebased(0x6000_0000)).as_str())
+        );
+        assert!(list.lines().all(|l| l.starts_with("/data/") && l.ends_with(".dll")));
+        assert!(pack_args("--args\n/data/FLEngine_x64.dll\n", &[], &[], &[], limit)
+            .unwrap()
+            .lines()
+            .all(|l| !l.contains(REALMODS_LIST)));
+    }
+
+    #[test]
+    fn the_warm_host_cache_does_not_need_to_contain_new_builtins_or_their_overrides() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-builtin-cache");
+        let _scratch = Scratch::new(root);
+        let host = format!("{root}/host");
+        let source = format!("{root}/host-extra/plugins");
+        let guest = "Plugins\\Fruity\\Effects\\New Effect\\Engine_x64.dll";
+        let mut d = balance();
+        d.guest = guest.to_lowercase(); // The override need not use the installer's casing.
+        d.key = "custom.new-effect.dll".into();
+        d.sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into();
+        d.size = 3;
+        let mut other = balance();
+        other.guest = "Shared\\other.dll".into();
+        let prefixes = include_str!("../../../../ci/plugin-builtin-prefixes.txt");
+        let (_, before) = split_installer_dlls(&[other.clone()], prefixes);
+        let (cached, after) = split_installer_dlls(&[d.clone(), other], prefixes);
+        assert_eq!(before, after, "a new built-in must not change host extraction");
+        assert_eq!(cached, [d.clone()]);
+
+        let source_file = format!("{source}/{}", guest.replace('\\', "/"));
+        fs::create_dir_all(Path::new(&source_file).parent().unwrap()).unwrap();
+        fs::write(
+            format!("{source}/MANIFEST.tsv"),
+            format!("guest\tbytes\tsha256\n{guest}\t{}\t{}\n", d.size, d.sha256),
+        )
+        .unwrap();
+        let dll = format!("{host}/{}", d.host_file());
+        let seed = format!("{host}/{}", d.seed_file());
+        assert!(stage_builtin_dlls(&cached, &host, &source).is_err(), "missing source");
+        fs::write(&source_file, "bad").unwrap();
+        assert!(stage_builtin_dlls(&cached, &host, &source)
+            .unwrap_err()
+            .contains("SHA-256"));
+        assert!(!Path::new(&dll).exists() && !Path::new(&seed).exists());
+
+        fs::write(&source_file, "abc").unwrap();
+        stage_builtin_dlls(&cached, &host, &source).unwrap();
+        assert_eq!(fs::read_to_string(&dll).unwrap(), "abc");
+        assert_eq!(fs::read_to_string(&seed).unwrap(), "abc");
+        fs::write(&dll, "stale image").unwrap();
+        fs::write(&seed, "stale seed").unwrap();
+        stage_builtin_dlls(&cached, &host, &source).unwrap();
+        assert_eq!(fs::read_to_string(&dll).unwrap(), "abc");
+        assert_eq!(fs::read_to_string(&seed).unwrap(), "abc");
+    }
+
+    /// Issue #3048 (B3-1): the built-in rows of the installer's tables are the classes rows that no folder names, that the fixed extraction does not
+    /// have, and that are not deferred or excluded. Each row has its measured SizeOfImage, and the hook of its row's need (不要 none, 既存 the shared
+    /// points, 要 its three points). The keys are the ones of tests/builtin_keys.txt, which spec/plugin-rows.test.mjs reads too.
+    #[test]
+    fn the_builtin_rows_are_the_classes_that_no_folder_names() {
+        let folders = read_plugins_from(plugins_dir()).unwrap();
+        let overridden: BTreeSet<String> = folders.iter().map(|d| d.guest.to_lowercase()).collect();
+        let extracted =
+            extracted_names(&read_text(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ci/extract-dlls.tsv")).unwrap());
+        let rows = builtin_rows(
+            include_str!("../../../../inputs/plugin-classes.tsv"),
+            include_str!("../../../../inputs/plugin-hooks.tsv"),
+            include_str!("../../../../inputs/vfx-deferred.tsv"),
+            include_str!("../../../../inputs/builtin-excluded.tsv"),
+            include_str!("../../../../inputs/plugin-image-sizes.tsv"),
+            &extracted,
+            &overridden,
+        )
+        .unwrap();
+        let (cached, extracted) =
+            split_installer_dlls(&rows, include_str!("../../../../ci/plugin-builtin-prefixes.txt"));
+        assert_eq!(
+            cached, rows,
+            "every discovered DLL comes from the separate plugin cache"
+        );
+        assert!(extracted.is_empty(), "discovery must not affect host-v2 extraction");
+        let got: Vec<&str> = rows.iter().map(|d| d.key.as_str()).collect();
+        let expected: Vec<&str> = include_str!("../tests/builtin_keys.txt").lines().collect();
+        assert_eq!(
+            got, expected,
+            "the built-in DLLs without a folder (spec/plugin-rows.test.mjs reads the same keys)"
+        );
+        assert!(
+            rows.iter().all(|d| !d.guest.contains("\\Edison\\") && !d.guest.contains("Fruity Envelope Controller")),
+            "Edison and Fruity Envelope Controller are excluded (builtin-excluded.tsv): Future House aborts when it loads them"
+        );
+        assert!(rows.iter().all(|d| !overridden.contains(&d.guest.to_lowercase())));
+        assert!(
+            rows.iter().all(|d| !d.guest.contains("Fruity Delay 2")),
+            "the fixed Fruity Delay 2 is extracted by its own row"
+        );
+        let deferred = include_str!("../../../../inputs/vfx-deferred.tsv");
+        assert!(rows.iter().all(|d| !deferred.contains(&d.guest)));
+        let excluded = include_str!("../../../../inputs/builtin-excluded.tsv");
+        assert!(
+            rows.iter().all(|d| !excluded.contains(&d.guest)),
+            "the FL Slayer pair is excluded: its 64-bit DLL names the PE32 Slayer_Engine.dll"
+        );
+        assert!(
+            rows.iter().all(|d| !d.guest.contains("Distructor")),
+            "Distructor has a folder (lift/plugins), its row overrides"
+        );
+        assert!(
+            rows.iter().any(|d| d.hook == Hook::Existing),
+            "the 既存 rows have the shared points"
+        );
+        assert!(
+            rows.iter().any(|d| matches!(&d.hook, Hook::Rva(v) if v.len() == 3)),
+            "the 要 rows with verified points have their three points"
+        );
+        assert!(rows
+            .iter()
+            .all(|d| d.args == ["--pdata".to_string()] && d.omit.is_empty()));
+        let sized = include_str!("../../../../inputs/plugin-image-sizes.tsv");
+        assert!(
+            rows.iter().all(|d| sized.contains(&d.sha256)),
+            "each row has its measured SizeOfImage"
+        );
+        let keys: BTreeSet<&str> = rows.iter().map(|d| d.key.as_str()).collect();
+        assert_eq!(keys.len(), rows.len(), "the keys are unique");
+        for d in &rows {
+            assert_eq!(d.plugin, d.plugin.to_lowercase());
+            assert!(d.key.ends_with(".dll") && !d.key.contains(' '), "{}", d.key);
+        }
+    }
+
+    /// Issue #3048: a folder's row of a guest path overrides the built-in row of that path (the built-in row is left out), and the rest of the
+    /// built-in rows do not change. A 要 DLL without verified hook points is an error unless the excluded table has it; a 既存 one has the shared
+    /// points, a 不要 one has none.
+    #[test]
+    fn a_folder_row_overrides_the_builtin_row_of_its_guest_and_the_hook_follows_the_need() {
+        let header = "パス\t大きさ\tSHA-256\t種別\t本体か補助か\texport 名\timport した DLL\thook の要否\tVFX\t備考\n";
+        let row = |guest: &str, role: &str, need: &str| {
+            format!(
+                "{guest}\t100\t{}\tEffects\t{role}\tCreatePlugInstance\tkernel32.dll\t{need}\tno\tnote\n",
+                "a".repeat(64)
+            )
+        };
+        let classes = format!(
+            "{header}{}{}{}{}",
+            row("Plugins\\Fruity\\Effects\\Alpha\\Alpha_x64.dll", "本体", "要"),
+            row("Plugins\\Fruity\\Effects\\Beta\\Beta_x64.dll", "本体", "既存"),
+            row("Plugins\\Fruity\\Effects\\Gamma\\Gamma_x64.dll", "補助", "不要"),
+            row("Plugins\\Fruity\\Effects\\Delta\\Delta_x64.dll", "本体", "要"),
+        );
+        let sizes = format!("sha256\tsize\tSizeOfImage\tguest\n{}\t100\t65536\tx\n", "a".repeat(64));
+        let hooks = format!(
+            "パス\thook 1 RVA\thook 2 RVA\thook 3 RVA\n{}\t0x10\t0x20\t0x30\n",
+            "Plugins\\Fruity\\Effects\\Delta\\Delta_x64.dll"
+        );
+        let none = BTreeSet::new();
+        let alpha = "Plugins\\Fruity\\Effects\\Alpha\\Alpha_x64.dll";
+        let excluded = format!("guest\t理由\n{alpha}\t検証待ち\n");
+        let rows = builtin_rows(&classes, &hooks, header, &excluded, &sizes, &none, &none).unwrap();
+        let got: Vec<(&str, Hook, bool)> = rows.iter().map(|d| (d.key.as_str(), d.hook.clone(), d.main)).collect();
+        assert_eq!(
+            got,
+            [
+                ("effects.beta.beta_x64.dll", Hook::Existing, true),
+                ("effects.delta.delta_x64.dll", Hook::Rva(vec![0x10, 0x20, 0x30]), true),
+                ("effects.gamma.gamma_x64.dll", Hook::None, false),
+            ]
+            .to_vec(),
+            "Alpha (要 with no verified points) is excluded"
+        );
+        let unexcluded = builtin_rows(&classes, &hooks, header, header, &sizes, &none, &none).unwrap_err();
+        assert!(
+            unexcluded.contains("hook 点が無い") && unexcluded.contains(alpha),
+            "{unexcluded}"
+        );
+        let overridden: BTreeSet<String> = ["Plugins\\Fruity\\Effects\\Beta\\Beta_x64.dll".to_lowercase()].into();
+        let rows = builtin_rows(&classes, &hooks, header, &excluded, &sizes, &none, &overridden).unwrap();
+        assert!(
+            rows.iter().all(|d| d.key != "effects.beta.beta_x64.dll"),
+            "the folder's row replaces it"
+        );
+        assert_eq!(rows.len(), 2);
+        let extracted: BTreeSet<String> = ["delta_x64.dll".to_string()].into();
+        let rows = builtin_rows(&classes, &hooks, header, &excluded, &sizes, &extracted, &none).unwrap();
+        assert!(
+            rows.iter().all(|d| d.key != "effects.delta.delta_x64.dll"),
+            "the fixed table extracts it"
+        );
+        let no_size = builtin_rows(&classes, &hooks, header, &excluded, header, &none, &none).unwrap_err();
+        assert!(no_size.contains("no SizeOfImage row"), "{no_size}");
+        let bad_need = classes.replace("\t要\tno", "\t必要\tno");
+        assert!(builtin_rows(&bad_need, &hooks, header, &excluded, &sizes, &none, &none)
+            .unwrap_err()
+            .contains("hook の要否"));
+    }
+
+    /// Issue #3048 (B3-1): the built-in images are assigned after the recorded table's end (inputs/plugin-bases.tsv), each at its 64 KiB boundary and
+    /// without overlap, and the recorded images keep their bases. The images are those of read_plugins (the folders and the built-in rows), as
+    /// generate reads them. Their sizes are the measured ones of inputs/plugin-image-sizes.tsv, which generate checks against the host files
+    /// (check_host_sizes), so the sizes here are the ones generate assigns from. The real modules fit the image area (assign_bases) with the
+    /// modules of modules.tsv under 512. The fixed end is the constant of the other assign_bases tests (0xC1CF000): generate computes it from the host
+    /// files (FLEngine_x64.dll and the fixed modules), which a unit test does not have. assign_bases rejects a recorded base below it.
+    #[test]
+    fn the_images_of_the_folders_and_the_builtin_rows_get_their_bases_without_overlap() {
+        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."));
+        let table = parse_bases(include_str!("../../../../inputs/plugin-bases.tsv")).unwrap();
+        let sizes_text = include_str!("../../../../inputs/plugin-image-sizes.tsv");
+        let dlls = plugin_rows_in(root).unwrap();
+        let fixed_modules = fixed_rows(&root.join(FIXED_MODULES).to_string_lossy()).unwrap().len();
+        let groups = images(&dlls);
+        assert!(
+            fixed_modules + groups.len() <= 512,
+            "{} modules, the runtime holds 512",
+            fixed_modules + groups.len()
+        );
+        let named: Vec<(String, u64)> = groups
+            .iter()
+            .map(|g| {
+                let lead = &dlls[g[0]];
+                let line = sizes_text
+                    .lines()
+                    .find(|l| l.split('\t').next() == Some(lead.sha256.as_str()))
+                    .unwrap_or_else(|| panic!("{}: no SizeOfImage row", lead.key));
+                (lead.key.clone(), line.split('\t').nth(2).unwrap().parse().unwrap())
+            })
+            .collect();
+        let bases = assign_bases(0xC1CF000, &table, &named).unwrap();
+        for ((key, _), base) in named.iter().zip(&bases) {
+            if let Some(row) = table.iter().find(|r| &r.content_key == key) {
+                assert_eq!(*base, row.base, "{key} moved");
+            }
+        }
+        let mut placed: Vec<(u64, u64)> = named
+            .iter()
+            .zip(&bases)
+            .map(|((_, size), base)| (*base, align_up(*size, ALIGN)))
+            .collect();
+        placed.sort();
+        assert!(placed.iter().all(|(b, _)| b % ALIGN == 0));
+        assert!(placed.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "no overlap");
+        let added: Vec<&str> = named
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .filter(|k| !table.iter().any(|r| r.content_key == *k))
+            .collect();
+        assert!(!added.is_empty(), "the built-in rows are new images");
+        assert!(added.windows(2).all(|w| w[0] < w[1]), "the new images are in key order");
+    }
+
+    /// Issue #3048: generate reads each image's SizeOfImage from its host file and checks it against inputs/plugin-image-sizes.tsv (the sizes this
+    /// test takes from the table are then the host's). A host file of another size, or an image with no measured row, stops the build.
+    #[test]
+    fn a_host_file_has_the_measured_size_of_its_image() {
+        let d = balance();
+        let sha = d.sha256.clone();
+        let dlls = vec![d];
+        let leads = [0usize];
+        let measured: BTreeMap<String, u64> = [(sha.clone(), 0x20000)].into();
+        assert!(check_host_sizes(&dlls, &leads, &[0x20000], &measured).is_ok());
+        let err = check_host_sizes(&dlls, &leads, &[0x30000], &measured).unwrap_err();
+        assert!(err.contains("measured 131072") && err.contains("is 196608"), "{err}");
+        let none = BTreeMap::new();
+        let err = check_host_sizes(&dlls, &leads, &[0x20000], &none).unwrap_err();
+        assert!(err.contains("no SizeOfImage row") && err.contains(&sha), "{err}");
+    }
+
+    /// Issue #3048: one SHA-256 with two rows (the same file under two guests, as Wasp and Wasp XT) is measured once, when the SizeOfImage agrees.
+    /// A different SizeOfImage for the same SHA-256 stops the build: the host file would be checked against one of the two only.
+    #[test]
+    fn a_sha256_with_two_rows_needs_one_measured_size() {
+        let sha = "a".repeat(64);
+        let same = format!("sha256\tsize\tSizeOfImage\tguest\n{sha}\t1\t65536\tA\n{sha}\t1\t65536\tB\n");
+        assert_eq!(measured_sizes(&same).unwrap().get(&sha), Some(&65536));
+        let differ = format!("sha256\tsize\tSizeOfImage\tguest\n{sha}\t1\t65536\tA\n{sha}\t1\t131072\tB\n");
+        let err = measured_sizes(&differ).unwrap_err();
+        assert!(
+            err.contains(&sha) && err.contains("65536") && err.contains("131072"),
             "{err}"
         );
     }

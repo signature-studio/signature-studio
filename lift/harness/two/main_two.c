@@ -25,6 +25,7 @@
 #include "ss_runtime.h"
 #include "ss_vmap.h" /* decision 0123: ss_vmap_register_image / ss_vmap_register_range (what VirtualQuery describes) */
 #include "vfs_seed.h"
+#include "response_file.h" /* Issue #3048: `@<file>` of the real module list (the response file, read by response_file_add) */
 #ifdef SS_FRUITY
 #include "sigengine.h" /* stage 1 of CreateFruityInstance (docs/investigations/create-fruity-instance-harness.md): only a build with FRUITY=1 compiles it */
 #include "reg_seed.h" /* decision 0116: SS_REG_SEED, registry values written before the guest runs (the same build only) */
@@ -175,7 +176,7 @@ int main(int argc, char **argv) {
 #endif
 
     if (!real) {
-        fprintf(stderr, "usage: %s <FLEngine dll> <real module file>[:<real module file>...] [entry_va_hex]\n", argv[0]);
+        fprintf(stderr, "usage: %s <FLEngine dll> <real module file>[:<real module file>|@<response file>...] [entry_va_hex]\n", argv[0]);
         return 64;
     }
     rcopy = strdup(real);
@@ -184,6 +185,10 @@ int main(int argc, char **argv) {
         return 2;
     }
     for (char *tok = strtok(rcopy, ":"); tok; tok = strtok(NULL, ":")) {
+        if (tok[0] == '@') {
+            if (response_file_add(tok + 1, rpath, &nreal, MAIN_REAL_MAX) != 0) return 64;
+            continue;
+        }
         if (nreal == MAIN_REAL_MAX) {
             fprintf(stderr, "more than %d real module files in %s\n", MAIN_REAL_MAX, real);
             return 64;

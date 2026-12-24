@@ -2042,7 +2042,11 @@ mod tests {
         let seed = "lift/out-idle1/inputs/install/Plugins/Fruity/Generators/FL Studio Mobile/Installed/flm.dll";
         let tail: Vec<&str> = all[all.len() - 2..].iter().map(String::as_str).collect();
         assert_eq!(tail, ["--lazy", seed]);
-        assert_eq!(all.len(), 2 + fixed.lines().count() + 2);
+        assert_eq!(
+            &all[all.len() - 4..all.len() - 2],
+            ["--extra", "lift/out-app/plugins/realmods.list"]
+        );
+        assert_eq!(all.len(), 2 + fixed.lines().count() + 4);
     }
 
     #[test]
