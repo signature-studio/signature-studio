@@ -21646,6 +21646,98 @@ fn exit_process_stop_line_carries_the_last_file_attribute_and_proc_address_resul
     );
 }
 
+/// Issue #3192: the stop line of ExitProcess adds the last GetLastError results, each with the value it returned and the guest return address of the read
+/// (ss_imports.c keeps them and writes them with ss_imports_last_error_trace_text). The harness links ss_imports.c and ss_proc.c only: the last error is the one of ss_imports.c.
+const C_EXIT_LASTERR_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_proc.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+static uint64_t g_stack[4];
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_stop_process_end(const char *api, const char *why)
+{
+    printf("STOP %s: %s\n", api, why);
+    exit(0);
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+/* A call of GetLastError whose guest return address is ra: the return address is the one on the guest stack at R[4]. */
+static uint32_t call_get_last_error(uint64_t ra)
+{
+    g_stack[0] = ra;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    ss_imp_GetLastError();
+    return (uint32_t)R[0];
+}
+
+int main(void)
+{
+    ss_set_last_error(127u);
+    CHECK(call_get_last_error(0x140012345u) == 127u);
+    ss_set_last_error(0u);
+    CHECK(call_get_last_error(0x140012399u) == 0u);
+
+    R[1] = 3;
+    ss_imp_ExitProcess();
+    return 1;
+}
+"#;
+
+#[test]
+fn exit_process_stop_line_carries_the_last_get_last_error_results_with_their_return_addresses() {
+    let run = run_linked_c_harness_output(
+        "exit_lasterr",
+        C_EXIT_LASTERR_HARNESS,
+        &["ss_imports.c", "ss_proc.c"],
+        "-O1",
+        &[],
+        &["-Wl,--unresolved-symbols=ignore-all"],
+        &[],
+    );
+
+    assert!(
+        run.status.success(),
+        "C harness `exit_lasterr` failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim_end(),
+        concat!(
+            r#"STOP ExitProcess: the program asked to end the process (exit code 3); stopped here, not exited; "#,
+            r#"GetLastError() returned 0x7f, return address 0x140012345; "#,
+            r#"GetLastError() returned 0x0, return address 0x140012399"#,
+        ),
+    );
+}
+
 /// Issue #3176: the counts of the Vital.vst3 module are count-only, and a call into it is counted once: at the entry of its guard (ss_plugin_call,
 /// plugin_guard_enter) or at an indirect call under a guard that is not that entry (ss_plugin_boundary, which returns 0 as before). A guard fault is
 /// counted for a guard whose call entered Vital.vst3 (ss_plugin_guard_fault), and the names that GetProcAddress resolves on it in ss_realmod_getproc.

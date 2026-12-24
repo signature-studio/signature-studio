@@ -409,13 +409,43 @@ void ss_imp_FlsSetValue(void)
     R[0] = 1;
 }
 
+/* Issue #3192: the last LASTERR_TRACE_N results of GetLastError (the value returned and the guest return address of the read), for the stop line of ExitProcess (ss_imports_last_error_trace_text). */
+#define LASTERR_TRACE_N 4
+typedef struct {
+    uint32_t ret;
+    uint64_t ra;
+} lasterr_trace_rec;
+static lasterr_trace_rec lasterr_recs[LASTERR_TRACE_N];
+static unsigned lasterr_recs_n, lasterr_recs_next;
+
 /* kernel32!GetLastError: DWORD GetLastError(void). Returns the value last set by
  * the TLS stubs above. Initial value 0 is an assumption. TlsAlloc and LocalAlloc
  * do not set it (existing code, not changed here). */
 void ss_imp_GetLastError(void)
 {
+    lasterr_trace_rec *r;
+
     ss_tls_check_thread();
     R[0] = *last_error_slot();
+    r = &lasterr_recs[lasterr_recs_next];
+    lasterr_recs_next = (lasterr_recs_next + 1) % LASTERR_TRACE_N;
+    if (lasterr_recs_n < LASTERR_TRACE_N) lasterr_recs_n++;
+    r->ret = (uint32_t)R[0];
+    r->ra = R[4] != 0 ? ss_ld(R[4], 8) : 0;
+}
+
+/* Appends the records, oldest first, to the NUL-terminated string out (cap bytes). */
+void ss_imports_last_error_trace_text(char *out, size_t cap)
+{
+    unsigned i;
+
+    for (i = 0; i < lasterr_recs_n; i++) {
+        const lasterr_trace_rec *r = &lasterr_recs[(lasterr_recs_next + LASTERR_TRACE_N - lasterr_recs_n + i) % LASTERR_TRACE_N];
+        size_t len = strlen(out);
+
+        if (len + 1 >= cap) return;
+        snprintf(out + len, cap - len, "; GetLastError() returned 0x%x, return address 0x%llx", (unsigned)r->ret, (unsigned long long)r->ra);
+    }
 }
 
 /* kernel32!VerSetConditionMask: ULONGLONG VerSetConditionMask(ULONGLONG ConditionMask,

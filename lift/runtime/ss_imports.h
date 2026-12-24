@@ -4,6 +4,7 @@
 #ifndef SS_IMPORTS_H
 #define SS_IMPORTS_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /* The thread id the guest sees (docs/decisions/0056-virtual-thread-id.md): one fixed value, the same on every host.
@@ -50,6 +51,8 @@ void ss_imp_LocalFree(void);
 void ss_set_last_error(uint32_t code);
 /* The value that kernel32!GetLastError returns, for the call trace of ss_vfs.c and ss_modules.c. Weak: a program that links no ss_imports.c records 0. */
 uint32_t ss_get_last_error(void) __attribute__((weak));
+/* The last GetLastError results (the value returned and the guest return address of the read), for the stop line of ExitProcess (ss_proc.c). Weak there: a program that links no ss_imports.c keeps the stop line as before. */
+void ss_imports_last_error_trace_text(char *out, size_t cap);
 /* Decision 0126 (wall 75): kernel32!FormatMessageW for FORMAT_MESSAGE_FROM_SYSTEM | IGNORE_INSERTS (the 241 messages of the System Error Codes page 0 to 499). */
 void ss_imp_FormatMessageW(void);
 
