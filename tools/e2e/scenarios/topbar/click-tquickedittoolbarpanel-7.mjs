@@ -6,7 +6,7 @@ export default defineScenario({
   id: 'topbar/click-tquickedittoolbarpanel-7',
   covers: ['topbar/click/tquickedittoolbarpanel-7', 'topbar/part/tquickedittoolbarpanel-7'],
   displays: ['4k-dpr1', '4k-random', '4k-dpr2'],
-  expectFail: 'new', // no effect at DPR 2 in the runs of 2026-11-28 (the picture does not change, or changes with no menu; a candidate for PM triage, the cause is not confirmed: see the Issue #1509 report)
+  expectFail: 'new', // the part is a self-animating CPU meter: its click's picture change is not attributed (moves by itself, fails closed) and no window opens (Issue #2995 runs at DPR 2); PM triage
   async run({ guest }) {
     return partOperation(guest, 'tquickedittoolbarpanel-7', 'click');
   },

@@ -6,7 +6,7 @@ export default defineScenario({
   id: 'topbar/click-tquickedittoolbarpanel-12',
   covers: ['topbar/click/tquickedittoolbarpanel-12', 'topbar/part/tquickedittoolbarpanel-12'],
   displays: ['4k-dpr1', '4k-random', '4k-dpr2'],
-  expectFail: 'new', // no effect at DPR 2 in the runs of 2026-11-28 (the picture does not change, or changes with no menu; a candidate for PM triage, the cause is not confirmed: see the Issue #1509 report)
+  expectFail: 'new', // no effect at DPR 2 (Issue #2995 run: the picture is unchanged, the rect has 10 colours, no window opens; the delivery of the click is not traced in this run); PM triage
   async run({ guest }) {
     return partOperation(guest, 'tquickedittoolbarpanel-12', 'click');
   },
