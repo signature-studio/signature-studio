@@ -2,8 +2,8 @@
 // Issue #1379: the plugin folders of the second wave, as plugin.tsv files, for the layout test of ss-build (plugins.rs). Usage:
 //   node tools/plugin-layout/wave2-plugins.mjs <out dir>
 // Input: inputs/plugin-classes.tsv (the classes of the installer's DLLs). A unit is a plugin folder (Plugins\Fruity\<kind>\<folder>\); the folders
-// with a DLL that inputs/vfx-deferred.tsv lists (the VFX DLLs, and the ones that import d3d11.dll or mscoree.dll, Issue #2243) and the four first-wave
-// folders (Fruity Balance, Fruity Filter, Fruity Delay 2, Sytrus) are left out, as in pm-work/tools/gen-wave-plugins.mjs. A VFX DLL that the list
+// with a DLL that inputs/vfx-deferred.tsv lists (the VFX DLLs, and the ones that import d3d11.dll or mscoree.dll, Issue #2243) and the five first-wave
+// folders (Fruity Balance, Fruity Filter, Fruity Delay 2, Sytrus, Fruity Slicer 2) are left out, as in pm-work/tools/gen-wave-plugins.mjs. A VFX DLL that the list
 // does not have is refused. The DLLs under a folder's Data (samples, such as Edison's Data\Scripts\Examples\testdll_x64.dll) are left out too.
 // The counts are not written here: the test of ss-build (the_second_wave_fits_the_image_area) computes them from the inputs.
 // Output: <out dir>/<folder>/plugin.tsv, one per folder, in the format of lift/plugins/<name>/plugin.tsv. The hook column is "none" and the
@@ -26,7 +26,7 @@ if (out === join(root, 'lift', 'plugins') || out.startsWith(join(root, 'lift', '
 }
 
 const PREFIX = 'Plugins\\Fruity\\';
-const FIRST_WAVE = ['Plugins\\Fruity\\Effects\\Fruity Balance', 'Plugins\\Fruity\\Effects\\Fruity Filter', 'Plugins\\Fruity\\Effects\\Fruity Delay 2', 'Plugins\\Fruity\\Generators\\Sytrus'];
+const FIRST_WAVE = ['Plugins\\Fruity\\Effects\\Fruity Balance', 'Plugins\\Fruity\\Effects\\Fruity Filter', 'Plugins\\Fruity\\Effects\\Fruity Delay 2', 'Plugins\\Fruity\\Generators\\Sytrus', 'Plugins\\Fruity\\Generators\\Fruity Slicer 2'];
 const KINDS = { Effects: 'effects', Generators: 'generators' };
 
 const text = readFileSync(join(root, 'inputs', 'plugin-classes.tsv'), 'utf8');

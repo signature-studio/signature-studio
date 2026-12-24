@@ -1,0 +1,4 @@
+# Fruity Slicer 2（Generators、本体 1・補助 1、Issue #2971）。hook: inputs/plugin-hooks.tsv の本体の 3 点（RVA 0x1b7b0・0x38ae0・0x38b00）。補助の engine_x64.dll は本体が名前で読み込む依存で、hook を持たない（none）。補助の args は空（parse で既定の --pdata になる）。omit: -（setjmp エントリは自動検出、#1370）。
+key	guest	role	sha256	size	hook	args	omit
+generators.fruity-slicer-2.fruity_slicer_2_x64.dll	Plugins\Fruity\Generators\Fruity Slicer 2\Fruity Slicer 2_x64.dll	本体	3a95c0d5a3ee21f1f75b58b0fe604699aa284d33d31d53b188accbd0fa4475e5	5930496	rva:0x1b7b0,0x38ae0,0x38b00	--pdata	-
+generators.fruity-slicer-2.engine_x64.dll	Plugins\Fruity\Generators\Fruity Slicer 2\engine_x64.dll	補助	94521c02fa6fb5a57109739d63559968664d2c6caa1c2bff1a68795c69595fab	2738176	none		-

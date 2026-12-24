@@ -114,3 +114,5 @@ ffmpeg.avformat-58.dll	0x37bc0000	13303808	Shared\ffmpeg\x64\avformat-58.dll
 ffmpeg.avutil-56.dll	0x38870000	3080192	Shared\ffmpeg\x64\avutil-56.dll
 ffmpeg.swresample-3.dll	0x38b60000	851968	Shared\ffmpeg\x64\swresample-3.dll
 ffmpeg.swscale-5.dll	0x38c30000	655360	Shared\ffmpeg\x64\swscale-5.dll
+generators.fruity-slicer-2.engine_x64.dll	0x38cd0000	2818048	Plugins\Fruity\Generators\Fruity Slicer 2\engine_x64.dll
+generators.fruity-slicer-2.fruity_slicer_2_x64.dll	0x38f80000	6422528	Plugins\Fruity\Generators\Fruity Slicer 2\Fruity Slicer 2_x64.dll
