@@ -48,6 +48,8 @@ void ss_imp_LocalFree(void);
 
 /* Sets the value that kernel32!GetLastError returns (runtime-internal, not an import). */
 void ss_set_last_error(uint32_t code);
+/* The value that kernel32!GetLastError returns, for the call trace of ss_vfs.c and ss_modules.c. Weak: a program that links no ss_imports.c records 0. */
+uint32_t ss_get_last_error(void) __attribute__((weak));
 /* Decision 0126 (wall 75): kernel32!FormatMessageW for FORMAT_MESSAGE_FROM_SYSTEM | IGNORE_INSERTS (the 241 messages of the System Error Codes page 0 to 499). */
 void ss_imp_FormatMessageW(void);
 
