@@ -173,10 +173,10 @@ export function registerIndex(name) {
 const landingCache = new WeakMap();
 
 // The jump targets of the script: a Map from each landing entry t to the operands that give it, [{ n, op, operandIndex, value }] in the order of
-// the instructions. Every operand v > 0 of an unclassified opcode is a potential jump target, even outside the extraction's section, except the
-// numbers of NON_BRANCH_UNKNOWN_OPCODES (33: spec/nsis-source-evidence.tsv 用途 3). The operands of a classified opcode are not jumps
-// (EW_SETFILEATTRIBUTES takes a string and attributes, spec/nsis-source-evidence.tsv 用途 2), so they add no landing.
-// v is read as the entry itself. Standard NSIS encodes a jump as the entry + 1 (exec.c line 300); whether this installer does is not verified.
+// the instructions. Every operand v of an unclassified opcode with 0 < v <= the number of entries is a potential jump target, even outside the
+// extraction's section, except the numbers of NON_BRANCH_UNKNOWN_OPCODES (33: spec/nsis-source-evidence.tsv 用途 3). The operands of a classified
+// opcode are not jumps (EW_SETFILEATTRIBUTES takes a string and attributes, spec/nsis-source-evidence.tsv 用途 2), so they add no landing.
+// A jump is encoded as the entry + 1 (NSIS exec.c line 300: resolveaddr(parm0)-1, spec/nsis-source-evidence.tsv 用途 1), so the landing is t = v - 1.
 // operandIndex is the index of the operand in the instruction (0..5), n the entry of the instruction, and value = t.
 function landingSources(script) {
   let sources = landingCache.get(script);
@@ -185,10 +185,11 @@ function landingSources(script) {
     script.words.forEach(([op, ...operands], n) => {
       if (classifyOpcode(op).cls !== 'unknown' || NON_BRANCH_UNKNOWN_OPCODES.includes(op)) return;
       operands.forEach((v, operandIndex) => {
-        if (v > 0 && v < script.words.length) {
-          const list = sources.get(v) ?? [];
-          list.push({ n, op, operandIndex, value: v });
-          sources.set(v, list);
+        if (v > 0 && v <= script.words.length) {
+          const t = v - 1;
+          const list = sources.get(t) ?? [];
+          list.push({ n, op, operandIndex, value: t });
+          sources.set(t, list);
         }
       });
     });
@@ -231,6 +232,10 @@ export function registerAssignment(script, n, sec, raw) {
 }
 
 const ABSOLUTE_TOKEN_RE = /^\$(?:INSTDIR|OUTDIR|_OUTDIR)(?:\\|$)/i;
+// The FL user-data folders: a destination under one of them is not under instdir, but it is a payload of FL itself (installer-files: user-data-fl-payload).
+const USER_DATA_TOKEN_RE = /^\$(?:DOCUMENTS|APPDATA|USERAPPDATA|LOCALAPPDATA)(?:\\|$)/i;
+// The FL subtrees that the installer roots at a register ($0..$9, $R0..$R9, the user-data folder that FL passes in): only these four, nothing else.
+const REGISTER_USER_DATA_RE = /^\$(?:[0-9]|R[0-9])\\(?:DirectWave|FPC|Harmor|Loops)\\/i;
 
 /** [entry number, full path, stream offset, section index] of the EXTRACTFILE entries of every section that the script puts under instdir (decision 0129). The sections run in order, so $OUTDIR and $_OUTDIR carry over from one section to the next: this assumes every earlier section runs. The section flags (sections().flags) are not checked, so a section the user may unselect is not modelled. A destination that is a register ($0..$9, $R0..$R9) takes the value of its registerAssignment, with $INSTDIR, $OUTDIR and $_OUTDIR expanded at that assignment (NSIS expands them when the string is assigned, not when the file is extracted); a relative value then goes under the $OUTDIR of the extraction. An unresolved register is not in the result, whatever its $OUTDIR: its value may be a path under instdir even when $OUTDIR is not. It throws (fail closed) when unresolved is null, and is pushed to unresolved ({ n, section, raw, dir, reason }) otherwise, reason being the stop of assignmentOf. */
 export function installTree(script, instdir = DEFAULT_INSTDIR, unresolved = null) {
@@ -331,14 +336,17 @@ function outdirAt(script, n, instdir) {
   return { dir: dir.split('$INSTDIR').join(instdir), stop: null };
 }
 
-/** The guest (the path under instdir, without it) that the EXTRACTFILE entry n outside every section puts under instdir: { guest, stop }. The
+/** The guest (the path under instdir, without it) that the EXTRACTFILE entry n outside every section puts under instdir: { guest, stop, full }. The
  * destination is a literal name or a register (see registerAssignment), resolved as installTree does, with the $OUTDIR in effect at the SetOutPath
  * before n (a register's value at the SetOutPath before its assignment). Fail closed: guest is null when any opcode between the SetOutPath and n may
  * change $OUTDIR or a register, when a jump lands in that range, when the value refers to $_OUTDIR, $TEMP or $PLUGINSDIR, when the path is not under
  * instdir, or when a segment of it is empty, '.' or '..'. stop then gives why: the stop of assignmentOf or of setOutPathOf, or 'underscore-outdir',
  * 'underscore-outdir-value', 'temp-or-pluginsdir', 'outside-instdir' or 'unsafe-segment'. stop is '' when guest is derived. An unresolved NSIS token left in the
  * guest is not rejected here: the caller checks it with assertSafeGuest, which knows the token boundaries (a literal name such as '$100 Bill.wav').
- * Unlike installTree, a name that begins with $OUTDIR without a register is not expanded here: the absolute-path test then rejects it (fail closed). */
+ * A path outside instdir keeps its derived full path (not under instdir, with the tokens of the SetOutPath left as they are) in full, for the residual table:
+ * stop 'outside-instdir', or 'user-data' when the path is under $DOCUMENTS, $APPDATA, $USERAPPDATA or $LOCALAPPDATA (USER_DATA_TOKEN_RE), or under a register
+ * followed by DirectWave, FPC, Harmor or Loops (REGISTER_USER_DATA_RE). Its segments are checked here, 'unsafe-segment'. full is absent otherwise. A destination
+ * that is a register and resolves to $TEMP or $PLUGINSDIR keeps its resolved value in full, as installTree's residual target does. Unlike installTree, a name that begins with $OUTDIR without a register is not expanded here: the absolute-path test then rejects it (fail closed). */
 export function outsideSectionGuest(script, n, instdir) {
   const raw = script.string(script.words[n][2]);
   const reg = registerIndex(raw);
@@ -358,8 +366,14 @@ export function outsideSectionGuest(script, n, instdir) {
     }
   }
   name = name.split('$INSTDIR').join(instdir);
-  if (/\$(?:PLUGINSDIR|TEMP)/i.test(name)) return { guest: null, stop: 'temp-or-pluginsdir' };
-  const absolute = (name.includes('\\') && name.includes(':')) || ABSOLUTE_TOKEN_RE.test(rhs ?? raw);
+  if (/\$(?:PLUGINSDIR|TEMP)/i.test(name))
+    return rhs === null
+      ? { guest: null, stop: 'temp-or-pluginsdir' }
+      : { guest: null, stop: 'temp-or-pluginsdir', full: name };
+  const absolute =
+    (name.includes('\\') && name.includes(':')) ||
+    ABSOLUTE_TOKEN_RE.test(rhs ?? raw) ||
+    USER_DATA_TOKEN_RE.test(rhs ?? raw);
   let full = name;
   if (!absolute) {
     const at = outdirAt(script, n, instdir);
@@ -367,7 +381,18 @@ export function outsideSectionGuest(script, n, instdir) {
     const rel = rhs === null ? name : name.replace(/^\\+/, '');
     full = `${at.dir.replace(/\\+$/, '')}\\${rel}`;
   }
-  if (!full.toLowerCase().startsWith(instdir.toLowerCase() + '\\')) return { guest: null, stop: 'outside-instdir' };
+  if (!full.toLowerCase().startsWith(instdir.toLowerCase() + '\\')) {
+    if (!USER_DATA_TOKEN_RE.test(full) && !REGISTER_USER_DATA_RE.test(full))
+      return { guest: null, stop: 'outside-instdir', full };
+    if (
+      full
+        .split('\\')
+        .slice(1)
+        .some((s) => s === '' || s === '.' || s === '..')
+    )
+      return { guest: null, stop: 'unsafe-segment', full };
+    return { guest: null, stop: 'user-data', full };
+  }
   const guest = full.slice(instdir.length + 1);
   if (guest.split('\\').some((s) => s === '' || s === '.' || s === '..'))
     return { guest: null, stop: 'unsafe-segment' };

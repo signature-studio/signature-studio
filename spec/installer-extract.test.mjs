@@ -497,7 +497,7 @@ try {
   ok('installTree: 間の未知の番号 99 で代入が打ち切られれば、理由は番号を含む unknown-opcode:99', reasonOf('stop-unknown', [{ dir: '', name: '$0', assignVar: [0, 'a.bin'], betweenOps: [[99, 0, 0, 0, 0, 0, 0]], data: Buffer.from('x') }]), ['unknown-opcode:99']);
   ok('installTree: 部分代入(開始位置あり)の理由は partial-assignment', reasonOf('stop-partial', [{ dir: '', name: '$0', betweenOps: [[27, 0, 0, 5, 0, 0, 0]], data: Buffer.from('x') }]), ['partial-assignment']);
   ok('installTree: 代入と抽出の間の番号 10（属性の設定）は登録変数を変えないので、$0 は解決でき unresolved に積まない', reasonOf('stop-setattr', [{ dir: '', name: '$0', assignVar: [0, 'a.bin'], betweenOps: [[10, 0, 3, 0, 0, 0, 0]], data: Buffer.from('x') }]), []);
-  ok('installTree: 節の外の未知の番号 2 の飛び先が、代入の後の抽出(命令 2)なら、理由は jump-target:2', reasonOf('stop-jump', [{ dir: '', name: '$0', assignVar: [0, 'a.bin'], data: Buffer.from('x') }], { outsideOps: [() => [2, 2, 0, 0, 0, 0, 0]] }), ['jump-target:2']);
+  ok('installTree: 節の外の未知の番号 2 の飛び先が、代入の後の抽出(命令 2)なら、理由は jump-target:2', reasonOf('stop-jump', [{ dir: '', name: '$0', assignVar: [0, 'a.bin'], data: Buffer.from('x') }], { outsideOps: [() => [2, 3, 0, 0, 0, 0, 0]] }), ['jump-target:2']);
   ok('installTree: 解決できた $0 は unresolved に積まない', reasonOf('stop-ok', [{ dir: '', name: '$0', assignVar: [0, 'a.bin'], data: Buffer.from('x') }]), []);
   const thrownStop = (() => {
     const file = path.join(T, 'stop-throw.exe');
@@ -568,7 +568,7 @@ try {
   fs.writeFileSync(jumpInst, nsisInstaller([{ dir: 'Data', name: 'a.dat', data: Buffer.from('section a') }], {
     outsideData: [Buffer.from('jumped'), Buffer.from('placed')],
     outsideOps: [
-      () => [2, 4, 0, 0, 0, 0, 0],
+      () => [2, 5, 0, 0, 0, 0, 0],
       (str) => [11, str('$INSTDIR\\Data\\Func'), 1, 0, 0, 0, 0],
       (str, n, offs) => [20, 1, str('x.wav'), offs[0], 0, 0, 0],
       (str) => [11, str('$INSTDIR\\Data\\Other'), 1, 0, 0, 0, 0],
@@ -587,6 +587,70 @@ try {
     }),
   ], [0, 'source', [['4', 'outside-section', 'jump-target:4', '2:2:0=4'], ['6', 'placed-outside-section', '', '']]]);
   ok('CLI --all: 飛び先で止まった x.wav は書かず、導けた y.wav は書く', [fs.existsSync(path.join(jumpOut, 'Data/Func/x.wav')), fs.readFileSync(path.join(jumpOut, 'Data/Other/y.wav'), 'utf8')], [false, 'placed']);
+
+  // 4c. FL のユーザーデータ領域の下の宛先は展開せず、導出した宛先(target)を残して user-data として残余に書く。..(unsafe-segment)は残余のまま止める
+  const udInst = path.join(T, 'user-data.exe');
+  fs.writeFileSync(udInst, nsisInstaller([{ dir: 'Data', name: 'a.dat', data: Buffer.from('dat') }], {
+    outsideOps: [
+      (str) => [11, str('$DOCUMENTS\\FL\\Presets'), 1, 0, 0, 0, 0],
+      (str, at, offs) => [20, 1, str('x.wav'), offs[0], 0, 0, 0],
+      (str) => [11, str('$APPDATA\\..\\Evil'), 1, 0, 0, 0, 0],
+      (str, at, offs) => [20, 1, str('y.wav'), offs[1], 0, 0, 0],
+    ],
+    outsideData: [Buffer.from('wav'), Buffer.from('wav2')],
+  }));
+  const udOut = path.join(T, 'user-data-out');
+  const udRun = spawnSync(process.execPath, [TOOL, udInst, udOut, '--all'], { encoding: 'utf8' });
+  const udRows = fs.readFileSync(path.join(udOut, 'RESIDUALS.tsv'), 'utf8').replace(/\n$/, '').split('\n').slice(1).map((l) => {
+    const c = l.split('\t');
+    return [c[2], c[3], c[8]];
+  });
+  ok('CLI --all: $DOCUMENTS の下の x.wav は展開せず、reason user-data-outside-section・target に導出した宛先・stop は空。..の y.wav は stop unsafe-segment で残す', [
+    udRun.status,
+    udRows,
+    fs.existsSync(path.join(udOut, 'FL')) || fs.existsSync(path.join(udOut, 'x.wav')),
+  ], [
+    0,
+    [
+      ['user-data-outside-section', 'x.wav -> $DOCUMENTS\\FL\\Presets\\x.wav', ''],
+      ['outside-section', 'y.wav -> $APPDATA\\..\\Evil\\y.wav', 'unsafe-segment'],
+    ],
+    false,
+  ]);
+
+  // 4d. 未配置の残余(unplaced-fl-payload)の診断: 標準エラーに、停止理由・target・バイト数・sha256・先頭 16 バイト、命令 n-6..n を出す。展開の終了コードは変えない
+  const diagInst = path.join(T, 'diag.exe');
+  const diagPayload = Buffer.from('payload-bytes');
+  fs.writeFileSync(diagInst, nsisInstaller([
+    { dir: '', name: '$TEMP\\boot.exe', data: Buffer.from('temp') },
+    { dir: 'Data', name: 'ok.dat', data: Buffer.from('ok') },
+  ], {
+    outsideOps: [
+      (str) => [27, 0, str('y.bin'), 0, 0, 0, 0],
+      (str, at, offs) => [20, 1, str('$0'), offs[0], 0, 0, 0],
+      (str, at) => [2, at, 0, 0, 0, 0, 0],
+    ],
+    outsideData: [diagPayload],
+  }));
+  const diagOut = path.join(T, 'diag-out');
+  const diagRun = spawnSync(process.execPath, [TOOL, diagInst, diagOut, '--all'], { encoding: 'utf8' });
+  const diagHead = /installer-extract: 診断: 未配置の残余 (\d+)\(stop=jump-target:(\d+), target=\$0, bytes=(\d+), sha256=([0-9a-f]{64}), 先頭16バイト=([0-9a-f]+)\)/.exec(diagRun.stderr);
+  const diagN = diagHead === null ? -1 : Number(diagHead[1]);
+  const diagLines = diagRun.stderr.split('\n').filter((l) => l.startsWith('  '));
+  ok('CLI --all: 未配置の残余 $0 の診断は、停止理由 jump-target・バイト数・sha256・先頭 16 バイトを標準エラーに出す(終了コードは 0)', [
+    diagRun.status,
+    diagHead !== null && diagHead[2] === String(diagN) && diagHead[3] === String(diagPayload.length) && diagHead[4] === sha256(diagPayload) && diagHead[5] === diagPayload.toString('hex'),
+    (diagRun.stderr.match(/診断/g) ?? []).length,
+  ], [0, true, 1]);
+  ok('CLI --all: 診断は命令 n-6..n を番号の順に「n: 操作数」で出す(最後の行は残余の抽出命令 n、その前の行は代入)', [
+    diagLines.map((l) => l.slice(0, l.indexOf(':', 2)).trim()),
+    diagLines.at(-1).startsWith(`  ${diagN}: 20,1,`),
+    diagLines.at(-2)?.startsWith(`  ${diagN - 1}: 27,0,`),
+  ], [
+    Array.from({ length: Math.min(diagN, 6) + 1 }, (_, i) => String(diagN - Math.min(diagN, 6) + i)),
+    true,
+    true,
+  ]);
 
   // 4b. 未解決の登録変数(宛先が名前不明)は、要求された範囲に入るときだけ止める。無関係な未解決では全体を止めない
   const scopeInst = path.join(T, 'scope.exe');
