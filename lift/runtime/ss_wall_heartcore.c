@@ -68,22 +68,6 @@ void ss_imp_WaitNamedPipeA(void)
     fail(SS_ERROR_FILE_NOT_FOUND, 0);
 }
 
-/* kernel32!InitializeConditionVariable: VOID f(PCONDITION_VARIABLE rcx). The variable is a pointer-sized word; a zeroed word is the initial state. */
-void ss_imp_InitializeConditionVariable(void)
-{
-    if (R[1] == 0) named_stop("InitializeConditionVariable", "ConditionVariable is NULL (not described by the page)");
-    ss_st(R[1], 8, 0);
-}
-
-/* kernel32!SleepConditionVariableCS: BOOL f(PCONDITION_VARIABLE rcx, PCRITICAL_SECTION rdx, DWORD dwMilliseconds r8d). Every call stops the run, the rule of
- * SleepConditionVariableSRW (ss_sys.c, decision 0092): no other thread can wake the wait; a finite time-out needs a wait that advances the virtual clock, and
- * this wait has no such entry point (decision 0050 C); and the page does not settle the ERROR_TIMEOUT result or whether the section is taken again on a
- * time-out (it states the re-acquire for a wake-up). */
-void ss_imp_SleepConditionVariableCS(void)
-{
-    named_stop("SleepConditionVariableCS", "the wait is not modelled (no thread can wake it; a finite time-out needs a clock-advancing wait; decision 0092, as SleepConditionVariableSRW)");
-}
-
 /* kernel32 activation contexts. No context is created (no manifest is read), so CreateActCtxW gives INVALID_HANDLE_VALUE and the others fail. */
 void ss_imp_CreateActCtxW(void) { fail(SS_ERROR_NOT_SUPPORTED, SS_INVALID_HANDLE); }
 void ss_imp_ActivateActCtx(void) { fail(SS_ERROR_NOT_SUPPORTED, 0); }
@@ -336,9 +320,6 @@ void ss_imp_CreateDirectoryExW(void)
     R[2] = R[8];
     ss_imp_CreateDirectoryW();
 }
-
-/* shell32!SHCreateStdEnumFmtEtc (ordinal 74): the IEnumFORMATETC object it makes is not modelled (no enumerator of that interface exists here), so the run stops by name. */
-void ss_imp_SHCreateStdEnumFmtEtc(void) { named_stop("SHCreateStdEnumFmtEtc", "the IEnumFORMATETC enumerator is not modelled"); }
 
 /* user32!GetDialogBaseUnits: int f(void). The low word is the average width of a character of the system font and the high word its height. The runtime has
  * no system font, so the base units are the fixed values above. */

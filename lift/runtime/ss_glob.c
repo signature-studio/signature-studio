@@ -39,6 +39,7 @@ static void ss_glob_check_thread(const char *api)
 typedef struct {
     uint8_t *mem;       /* NULL for a zero-byte (discarded) object */
     uint64_t size;
+    uint64_t cap;       /* bytes allocated at mem (0 when mem is NULL) */
     uint32_t lock;
     int live;
 } ss_movable;
@@ -128,6 +129,18 @@ static void fx_remove(uint64_t k)
 uint64_t ss_glob_movable_count(void) { return mv_live; }
 uint64_t ss_glob_fixed_count(void) { return fx_live; }
 
+int ss_glob_fixed_size(uint64_t h, uint64_t *bytes)
+{
+    int found = 0;
+    uint64_t sz;
+
+    ss_spin_lock(&ss_glob_lock);
+    sz = fx_size_of(h, &found);
+    ss_spin_unlock(&ss_glob_lock);
+    if (found) *bytes = sz;
+    return found;
+}
+
 /* #1382: LocalAlloc and FormatMessageW (ALLOCATE_BUFFER) blocks are fixed blocks too: on Windows the local and the global fixed blocks are one heap. */
 void ss_glob_fixed_add(void *p)
 {
@@ -186,6 +199,7 @@ uint64_t ss_glob_movable_from(const void *src, uint64_t bytes)
     o = &mv[mv_n++];
     o->mem = p;
     o->size = bytes;
+    o->cap = bytes ? bytes : 1;
     o->lock = 0;
     o->live = 1;
     mv_live++;
@@ -201,6 +215,43 @@ int ss_glob_movable_bytes(uint64_t h, const uint8_t **p, uint64_t *n)
     *p = (const uint8_t *)o->mem;
     *n = o->size;
     return 1;
+}
+
+/* 1 when h is a live movable object, a zero-byte one included (ss_glob_movable_bytes gives no bytes for that one); 0 for any other handle. */
+int ss_glob_movable_live(uint64_t h)
+{
+    return mv_of(h) != NULL;
+}
+
+/* Sets the size of a live movable object to `bytes`: a grown object gets zero bytes at its end, a shrunk one keeps the bytes that are left (the stream of
+ * ss_ole.c has no copy of its bytes, the object is its storage). The block moves only while the object is not locked: the guest holds the pointer that
+ * GlobalLock returned, so a locked block keeps its address and is reused when it is large enough. False for any other handle, for a locked object that
+ * would have to grow, or when the host refuses the memory; the object is then left as it was. */
+int ss_glob_movable_resize(uint64_t h, uint64_t bytes)
+{
+    ss_movable *o;
+    uint64_t need = bytes ? bytes : 1;
+    int ok = 0;
+
+    if (!ss_host_size_fits(bytes)) return 0;
+    ss_spin_lock(&ss_glob_lock);
+    o = mv_of(h);
+    if (!o) goto done;
+    if (need > o->cap) {
+        uint8_t *p;
+
+        if (o->lock) goto done;
+        p = realloc(o->mem, (size_t)need);
+        if (!p) goto done;
+        o->mem = p;
+        o->cap = need;
+    }
+    if (bytes > o->size) memset(o->mem + o->size, 0, (size_t)(bytes - o->size));
+    o->size = bytes;
+    ok = 1;
+done:
+    ss_spin_unlock(&ss_glob_lock);
+    return ok;
 }
 
 /* Frees a movable object that the runtime made (ss_glob_movable_from). A handle that is not live is left alone. */
@@ -264,6 +315,7 @@ void ss_imp_GlobalAlloc(void)
         o = &mv[mv_n++];
         o->mem = p;
         o->size = bytes;
+        o->cap = bytes;
         o->lock = 0;
         o->live = 1;
         mv_live++;

@@ -49,7 +49,8 @@ Issue #2892 の完了条件 1・2・4 は、このブランチのコードと単
 | `CreateDirectoryExW` | 一部実装（テンプレート NULL のとき `CreateDirectoryW` へ委譲） | テンプレートがあるときは属性を写さず停止 |
 | `FoldStringW` | 一部実装（`MAP_LOWERCASE`・`MAP_UPPERCASE` は `LCMapStringW` へ委譲） | ほかの MAP_ フラグは停止 |
 | `GetEnvironmentVariableA` | 実装（名前と値を変換して `GetEnvironmentVariableW` へ） | 名前と値の 0x80 以上の単位・空の名前・NULL の `lpBuffer` は停止 |
-| `SHCreateStdEnumFmtEtc`・`DialogBoxIndirectParamW`・`LoadStringA` | 名前付き停止（無条件） | `#2893` の統合 E2E で実呼び出しが観測されてから実装する |
+| `DialogBoxIndirectParamW`・`LoadStringA` | 名前付き停止（無条件） | `#2893` の統合 E2E で実呼び出しが観測されてから実装する |
+| `SHCreateStdEnumFmtEtc`（`shell32!#74`） | 実装（#2991） | 既存のシード行から `ss_ole.c` の `IEnumFORMATETC` 実装を呼び出す |
 
 ### 失敗を返す API の方針（停止ではない）
 
@@ -68,24 +69,23 @@ Issue #2892 の完了条件 1・2・4 は、このブランチのコードと単
 - `GetDialogBaseUnits` の 8 × 16 は、ページが定めない値の固定である。HeartCore が本当にこの値へ依存するかは確かめていない。依存して寸法が狂う場合は、この取り決めが原因として最初に疑う箇所である。
 - `SetupDiGetClassDevsW` は、空のデバイス情報セットを返す（ハンドル `0x7FFAE0000001`。ゲストの番地ではない）。この実行環境にはデバイスの列挙元がないため、列挙の結果は 0 件とする。`SetupDiEnumDeviceInfo` と `SetupDiEnumDeviceInterfaces` は `ERROR_NO_MORE_ITEMS` を返す。HeartCore がこの列挙結果に依存するかは確かめていない。
 - `CreateWaitableTimerA` は、タイマーを作らないことによる失敗である。
-- `SleepConditionVariableCS` は `SleepConditionVariableSRW`（decision 0092）と同じく停止し、待機や時間切れを模擬しない。`CryptGenRandom`・`BCryptGenRandom` はエントロピー源がないため、長さ 0 以外では停止する（decision 0078）。
+- #2991 で `InitializeConditionVariable` と `SleepConditionVariableCS` を `ss_sys.c` に統合した。`SleepConditionVariableCS` はゲストスレッドが 1 つなら、有限の待機時間だけ仮想時計を進めて `ERROR_TIMEOUT` を返す。別スレッドによる起床は未対応で、無限待機も停止する。
+- `CryptGenRandom`・`BCryptGenRandom` はエントロピー源がないため、長さ 0 以外では停止する（decision 0078）。
 
 ## 名前付き停止の一覧
 
-対象は、HeartCore.core_64・kHs Filter.vst3_64 の import のために `lift/runtime/` に置いた停止の 30 件である。内訳は、`lift/runtime/ss_wall_heartcore.c` の `named_stop` と `ansi_to_wide` の 25 件、`lift/runtime/ss_wall_net.c` の 4 件（`freeaddrinfo` の `ss_stop`、`ss_fatal_stop(__func__)` の `inet_pton`・`inet_ntop`・`__WSAFDIsSet`）、`lift/runtime/ss_user_nowin.c` の `SetRectEmpty` の 1 件である。このうち `freeaddrinfo` の停止は Issue #2915 で先に入ったもので、本 Issue はその行のコメントを整理しただけである。残りの 29 件は本 Issue で追加した。`heartcore_named_stops_are_the_documented_set` が、この 30 件の名前を完全一致で固定する。停止を増減するときは、このテストと本書を同時に直すこと。
+対象は、HeartCore.core_64・kHs Filter.vst3_64 のインポート向けの 27 件である。内訳は、`lift/runtime/ss_wall_heartcore.c` の `named_stop` と `ansi_to_wide` の 22 件、`lift/runtime/ss_wall_net.c` の 4 件（`freeaddrinfo` の `ss_stop`、`ss_fatal_stop(__func__)` の `inet_pton`・`inet_ntop`・`__WSAFDIsSet`）、`lift/runtime/ss_user_nowin.c` の `SetRectEmpty` の 1 件である。`freeaddrinfo` の停止は #2915 で先に追加された。#2991 で共通実装に置き換えた 3 件はこの一覧には含まない。`heartcore_named_stops_are_the_documented_set` が、この 27 件の名前を完全一致で固定する。停止を増減するときは、このテストと本書を同時に直すこと。
 
 本 Issue より前からの既存の停止（例: `SleepConditionVariableSRW`（decision 0092、`lift/runtime/ss_sys.c`）、`GetModuleHandleExW`（decision 0078、`lift/runtime/ss_modules.c`））は、HeartCore の import にあっても、この一覧の対象外である。ほかのランタイムの既存の停止も同様に対象外である。
 
-### 無条件（4 件）
+### 無条件（2 件）
 
 | API | 根拠 |
 |---|---|
-| `SHCreateStdEnumFmtEtc` | Issue 本文 |
 | `DialogBoxIndirectParamW` | Issue 本文 |
 | `LoadStringA` | Issue 本文 |
-| `SleepConditionVariableCS` | Issue 本文（decision 0092 と同じ理由。待ちを起こすスレッドがなく、時間切れを模擬しない） |
 
-### 条件付き（26 件）
+### 条件付き（25 件）
 
 | API | 停止する条件 | 根拠 |
 |---|---|---|
@@ -104,7 +104,6 @@ Issue #2892 の完了条件 1・2・4 は、このブランチのコードと単
 | `FoldStringW` | `dwMapFlags` が `MAP_LOWERCASE`・`MAP_UPPERCASE` 以外のとき | Issue 本文（非大文字小文字フラグ） |
 | `GetCurrencyFormatW` | ロケールが 0x0409（en-US）・0x0400・0x0800 以外のとき。`dwFlags` か `lpFormat` が 0 でないとき。`lpValue` が NULL のとき。数字と 1 つの小数点以外（符号を含む）があるとき。小数が 2 桁を超えるとき。整数部が 24 桁を超えるとき。数字がないとき。`cchCurrency` が負のとき。`lpCurrencyStr` が NULL で `cchCurrency` が 0 でないとき | Issue 本文（非 en-US・カスタム書式）・追加追記（防御的 NULL・不正引数）。符号・小数 3 桁以上・整数部 25 桁以上（24 桁の配列の上限）・数字がないことは、Issue も追加追記も定めない（エージェントの判断） |
 | `GetEnvironmentVariableA` | 名前が NULL・空のとき。名前に 0x80 以上の単位があるとき。名前が `SS_ENV_A_UNITS`（32,768 単位）以上のとき（実装上の上限）。値に 0x80 以上の単位があるとき。`lpBuffer` が NULL で `nSize` に値の入る余裕があるとき | 追加追記（空名・0x80 以上・NULL buffer）・実装上の上限（エージェントの判断） |
-| `InitializeConditionVariable` | 引数が NULL のとき | Issue 本文 |
 | `MapDialogRect` | `lpRect` が NULL のとき | 追加追記（NULL rect） |
 | `MoveFileExW` | `dwFlags` に 0x8 以外のビットがあるとき | Issue 本文（未対応フラグ） |
 | `OpenEventA` | 名前が NULL のとき。名前に 0x80 以上の単位があるとき | 追加追記（NULL 名・非 ASCII） |
@@ -123,12 +122,12 @@ Issue #2892 の完了条件 1・2・4 は、このブランチのコードと単
 
 ### 停止の実行を確かめている範囲
 
-`heartcore_walls_stop_by_name_for_the_arguments_they_do_not_model` は、30 件のうち 17 件（`__WSAFDIsSet`・`CreateEventA`・`CreateSemaphoreA`・`CreateFileMappingA`・`OpenEventA`・`RegGetValueW`・`GetCurrencyFormatW`・`CopyFileExW`・`MoveFileExW`・`CryptAcquireContextW`・`CryptGenRandom`・`BCryptGenRandom`・`CreateDirectoryExW`・`FoldStringW`・`GetEnvironmentVariableA`・`EnumSystemLocalesA`・`SleepConditionVariableCS`）について、引数を与えて実際に停止し、stderr に `fle: <API>` が出ることを確かめる。`__WSAFDIsSet` は NULL の集合と `fd_count` の超過の 2 モードを確かめる。残り 13 件（`CertFindExtension`・`CertFreeCertificateChain`・`CertFreeCertificateChainEngine`・`DialogBoxIndirectParamW`・`InitializeConditionVariable`・`LoadStringA`・`MapDialogRect`・`SHCreateStdEnumFmtEtc`・`SetRectEmpty`・`WaitNamedPipeA`・`freeaddrinfo`・`inet_ntop`・`inet_pton`）は、名前の固定だけで、停止の実行は確かめていない。
+`heartcore_walls_stop_by_name_for_the_arguments_they_do_not_model` は、27 件のうち 16 件（`__WSAFDIsSet`・`CreateEventA`・`CreateSemaphoreA`・`CreateFileMappingA`・`OpenEventA`・`RegGetValueW`・`GetCurrencyFormatW`・`CopyFileExW`・`MoveFileExW`・`CryptAcquireContextW`・`CryptGenRandom`・`BCryptGenRandom`・`CreateDirectoryExW`・`FoldStringW`・`GetEnvironmentVariableA`・`EnumSystemLocalesA`）について、引数を与えて実際に停止し、stderr に `fle: <API>` が出ることを確かめる。`__WSAFDIsSet` は NULL の集合と `fd_count` の超過の 2 モードを確かめる。残り 11 件は、名前の固定だけで、停止の実行は確かめていない。共通実装の `SleepConditionVariableCS` には別のテストがあり、クリティカルセクションを保持していない呼び出しと、起床できない無限待機での停止を確かめる。
 
 ## 検証
 
-- `heartcore_named_stops_are_the_documented_set`: 上の 30 件を完全一致で固定する。`ss_wall_heartcore.c` の名前 25 件、`ss_wall_net.c` の 4 件（`ss_stop` の `freeaddrinfo`、`ss_fatal_stop(__func__)` の関数名 `inet_pton`・`inet_ntop`・`__WSAFDIsSet`）、`ss_user_nowin.c` の `SetRectEmpty` 1 件。`ss_fatal_stop(__func__)` が 6 件であることも確かめる（`__WSAFDIsSet` は NULL の集合と `fd_count` 超過の 2 件）。
-- `heartcore_walls_stop_by_name_for_the_arguments_they_do_not_model`: 上の 17 件の停止を確かめる（前節）。
+- `heartcore_named_stops_are_the_documented_set`: 上の 27 件を完全一致で固定する。`ss_fatal_stop(__func__)` が 6 件であることも確かめる（`__WSAFDIsSet` は NULL の集合と `fd_count` 超過の 2 件）。
+- `heartcore_walls_stop_by_name_for_the_arguments_they_do_not_model`: 上の 16 件の停止を確かめる（前節）。
 - `heartcore_walls_answer_as_their_pages_say`: 委譲先の戻り値と引数を記録用スタブで確かめる（`CreateEventA` の名前の変換、`OpenEventA`、`GetEnvironmentVariableA` の三通り、`FoldStringW` の引数、`RegGetValueW` の呼び出し列、`GetCurrencyFormatW` の整形、`CopyFileExW` の `FAIL_IF_EXISTS`、`MoveFileExW` の `WRITE_THROUGH`、長さ 0 の乱数）。委譲先の W 版と A 版の実際の挙動は、それぞれの既存のテストが確かめている。
 - `heartcore_sys_and_user_answers_match_their_pages`: `SleepEx`・`TryAcquireSRWLockExclusive`・`SetRectEmpty`（正常系）。
 - `heartcore_rows_name_defined_walls_and_wine_ordinals`: `ship6-imports.txt` の Issue #2892 の行が、定義された関数と Wine の序数の名前に対応すること。
@@ -335,7 +334,7 @@ for (const key of COMBOS) {
 
 ## 対象外・後続作業
 
-- 承認済みの名前付き停止の一覧は上の「名前付き停止の一覧」を参照。`SHCreateStdEnumFmtEtc`・`DialogBoxIndirectParamW`・`LoadStringA` は、`#2893` の統合 E2E で実呼び出しが観測されてから実装する。
+- 承認済みの名前付き停止の一覧は上の「名前付き停止の一覧」を参照。`DialogBoxIndirectParamW`・`LoadStringA` は、`#2893` の統合 E2E で実呼び出しが観測されてから実装する。
 - 既存の停止（`SleepConditionVariableSRW`・`GetModuleHandleExW` など）の一覧化。本書の対象外。
 - `MapDialogRect` の `hDlg` の検査。
 - 元の PE（ImageBase `0x180000000`）の lift。`ss-wasmgen` の 4 GiB 検査（`lift/crates/ss-wasmgen/src/lib.rs` の 1280〜1281 行）の解消が要る。これは codegen の番地計算の変更で、`ss-wasmgen` と `ss-build` の両方に及ぶ。PM の分解では独立した作業として切り出すこと。

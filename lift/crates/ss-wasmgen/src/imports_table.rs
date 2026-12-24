@@ -3757,6 +3757,44 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
         "ss_imp_midiOutMessage",
         "jmp_imp:midiOutMessage",
     ),
+    // Issue #2991: the four already wired imports keep their ship6-imports.txt rows.
+    (
+        "kernel32.dll",
+        "FindResourceA",
+        "ss_imp_FindResourceA",
+        "jmp_imp:FindResourceA",
+    ),
+    (
+        "kernel32.dll",
+        "InitializeSRWLock",
+        "ss_imp_InitializeSRWLock",
+        "jmp_imp:InitializeSRWLock",
+    ),
+    (
+        "user32.dll",
+        "GetWindowTextLengthW",
+        "ss_imp_GetWindowTextLengthW",
+        "jmp_imp:GetWindowTextLengthW",
+    ),
+    (
+        "ole32.dll",
+        "GetHGlobalFromStream",
+        "ss_imp_GetHGlobalFromStream",
+        "jmp_imp:GetHGlobalFromStream",
+    ),
+    ("user32.dll", "SetMenuInfo", "ss_imp_SetMenuInfo", "jmp_imp:SetMenuInfo"),
+    (
+        "gdi32.dll",
+        "AddFontResourceExW",
+        "ss_imp_AddFontResourceExW",
+        "jmp_imp:AddFontResourceExW",
+    ),
+    (
+        "gdi32.dll",
+        "RemoveFontResourceExW",
+        "ss_imp_RemoveFontResourceExW",
+        "jmp_imp:RemoveFontResourceExW",
+    ),
 ];
 
 /// First pseudo-VA handed out by GetProcAddress (docs/decisions/0015-virtual-modules.md). Row `k` of

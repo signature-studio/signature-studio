@@ -1,4 +1,4 @@
-/* Decision 0209 (crash1): user32's menu family, from the Learn pages and checked against Wine 10.0 (wine/ of the decision): CreateMenu, CreatePopupMenu, DestroyMenu, InsertMenuW, InsertMenuItemW, SetMenuItemInfoW,
+/* Decision 0209 (crash1): user32's menu family, from the Learn pages and checked against Wine 10.0 (wine/ of the decision): CreateMenu, CreatePopupMenu, DestroyMenu, InsertMenuW, InsertMenuItemW, SetMenuItemInfoW, SetMenuInfo,
  * GetMenuItemInfoW, GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW, GetSubMenu, RemoveMenu, TrackPopupMenu (+ the hooks that CheckMenuItem, EnableMenuItem and DeleteMenu of ss_win.c use for these menus).
  * Learn pages (winuser.h, read 2026-11-04): nf-winuser-createmenu, -createpopupmenu, -destroymenu, -insertmenuw, -insertmenuitemw, -setmenuiteminfow, -getmenuiteminfow, -getmenuitemcount, -getmenuitemid,
  * -getmenustate, -getmenustringw, -getsubmenu, -removemenu, -trackpopupmenu, ns-winuser-menuiteminfow. Where a page is silent (the exact errors, the position rules) the behaviour is Wine 10.0's (win32u/menu.c, user32/menu.c): UNOFFICIAL.
@@ -22,6 +22,8 @@ void ss_imp_InsertMenuW(void);
 void ss_imp_AppendMenuW(void);
 void ss_imp_InsertMenuItemW(void);
 void ss_imp_SetMenuItemInfoW(void);
+/* user32!SetMenuInfo: BOOL SetMenuInfo(HMENU hmenu rcx, LPCMENUINFO lpcmi rdx). */
+void ss_imp_SetMenuInfo(void);
 void ss_imp_GetMenuItemInfoW(void);
 void ss_imp_GetMenuItemCount(void);
 void ss_imp_GetMenuItemID(void);

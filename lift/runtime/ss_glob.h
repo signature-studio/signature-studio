@@ -48,12 +48,16 @@ void ss_imp_lstrlenW(void);
  * movable object without a lock (0 for any other handle); the release of a movable object the runtime made. */
 uint64_t ss_glob_movable_from(const void *src, uint64_t bytes);
 int ss_glob_movable_bytes(uint64_t h, const uint8_t **p, uint64_t *n);
+int ss_glob_movable_live(uint64_t h);
+int ss_glob_movable_resize(uint64_t h, uint64_t bytes);
 void ss_glob_movable_drop(uint64_t h);
 
 /* Number of live GMEM_MOVEABLE objects and of live fixed blocks, and of live string atoms in the local and the
  * global table (for tests and tools). */
 uint64_t ss_glob_movable_count(void);
 uint64_t ss_glob_fixed_count(void);
+/* The size of a live fixed block (GlobalAlloc without GMEM_MOVEABLE, or a LocalAlloc block) into *bytes and 1; 0 for any other value. */
+int ss_glob_fixed_size(uint64_t h, uint64_t *bytes);
 uint64_t ss_glob_atom_count(int global_table);
 
 /* The fixed blocks of LocalAlloc and FormatMessageW (ALLOCATE_BUFFER): registered on the allocation, and released by LocalFree only when live (ss_glob_fixed_release). */

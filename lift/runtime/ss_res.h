@@ -21,6 +21,9 @@
  * rcx = hModule, rdx = lpName, r8 = lpType (note: name before type, unlike FindResourceExW). */
 void ss_imp_FindResourceW(void);
 
+/* kernel32!FindResourceA: HRSRC FindResourceA(HMODULE hModule, LPCSTR lpName, LPCSTR lpType). The names are ANSI, converted by ansi_name_units in lift/crates/ss-rt-rust/src/res.rs. */
+void ss_imp_FindResourceA(void);
+
 /* kernel32!LoadResource: HGLOBAL LoadResource(HMODULE hModule, HRSRC hResInfo). rcx, rdx. */
 void ss_imp_LoadResource(void);
 
