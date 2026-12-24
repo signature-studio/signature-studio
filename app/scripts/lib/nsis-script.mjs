@@ -171,20 +171,33 @@ export function registerIndex(name) {
 
 const landingCache = new WeakMap();
 
-// Every operand v > 0 of an unclassified opcode is a potential jump target, even outside the extraction's section. The operands of a classified
-// opcode are not jumps (EW_SETFILEATTRIBUTES takes a string and attributes, spec/nsis-source-evidence.tsv 用途 2), so they add no landing.
+// The jump targets of the script: a Map from each landing entry t to the operands that give it, [{ n, op, operandIndex, value }] in the order of
+// the instructions. Every operand v > 0 of an unclassified opcode is a potential jump target, even outside the extraction's section. The operands
+// of a classified opcode are not jumps (EW_SETFILEATTRIBUTES takes a string and attributes, spec/nsis-source-evidence.tsv 用途 2), so they add no landing.
 // v is read as the entry itself. Standard NSIS encodes a jump as the entry + 1 (exec.c line 300); whether this installer does is not verified.
-function landingEntries(script) {
-  let list = landingCache.get(script);
-  if (list === undefined) {
-    list = new Set();
-    for (const [op, ...operands] of script.words) {
-      if (classifyOpcode(op).cls !== 'unknown') continue;
-      for (const t of operands) if (t > 0 && t < script.words.length) list.add(t);
-    }
-    landingCache.set(script, list);
+// operandIndex is the index of the operand in the instruction (0..5), n the entry of the instruction, and value = t.
+function landingSources(script) {
+  let sources = landingCache.get(script);
+  if (sources === undefined) {
+    sources = new Map();
+    script.words.forEach(([op, ...operands], n) => {
+      if (classifyOpcode(op).cls !== 'unknown') return;
+      operands.forEach((v, operandIndex) => {
+        if (v > 0 && v < script.words.length) {
+          const list = sources.get(v) ?? [];
+          list.push({ n, op, operandIndex, value: v });
+          sources.set(v, list);
+        }
+      });
+    });
+    landingCache.set(script, sources);
   }
-  return list;
+  return sources;
+}
+
+/** the instructions and operands that make entry t a jump target: [{ n, op, operandIndex, value }], [] when t is not one (landingSources) */
+export function landingSourcesOf(script, t) {
+  return landingSources(script).get(t) ?? [];
 }
 
 // The entry of the OP_ASSIGNVAR that sets register regIdx as seen at entry n: { entry, stop }. The entry is the nearest assignment above n, searched
@@ -199,7 +212,7 @@ export function assignmentOf(script, n, secStart, regIdx) {
     if (w[0] === OP_ASSIGNVAR) {
       if (w[1] !== regIdx) continue;
       if (w[3] !== 0 || w[4] !== 0) return { entry: null, stop: 'partial-assignment' };
-      const targets = landingEntries(script);
+      const targets = landingSources(script);
       for (let t = k + 1; t <= n; t++) if (targets.has(t)) return { entry: null, stop: `jump-target:${t}` };
       return { entry: k, stop: null };
     }
@@ -267,7 +280,7 @@ const OUTDIR_VAR = 22;
 // '<cls>-opcode:<number>' (an opcode that may change $OUTDIR; unknown-opcode:<number> for a number outside the table), 'jump-target:<entry>' (a
 // jump into the range after the SetOutPath, see assignmentOf), or 'no-setoutpath'.
 function setOutPathOf(script, n, floor) {
-  const targets = landingEntries(script);
+  const targets = landingSources(script);
   for (let k = n - 1; k >= floor; k--) {
     const w = script.words[k];
     if (w[0] === EW_CREATEDIR && w[2] === 1) {
