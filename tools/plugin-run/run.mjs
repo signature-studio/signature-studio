@@ -88,6 +88,13 @@ const SCENE_ROOM_W = 1836, SCENE_ROOM_H = 1056;
 // the view before the navigation (as tools/delivery-split/measure.mjs): the Welcome window is placed when it is created
 const SCENE_VIEW_START = { width: 2176, height: 1092 };
 const SCENE_WIZARD = 'TWelcomeWizard';
+const SCENE_MAIN_FORM = 'TFruityLoopsMainForm';
+const SCENE_MISSING_PLUGINS = 'TMissingPluginsForm';
+const PROBLEMS_TITLE_RE = /Problems loading/i;
+const NON_PROJECT_TITLE_RE = /^(?:Problems loading|Song info\b|Welcome\b|Signature Studio\b|FL Studio(?:\s+\d+)?(?:\s*\([^)]*\))?$)/i;
+const PROJECT_LOAD_TIMEOUT_MS = 60000;
+const PROJECT_LOAD_POLL_MS = 500;
+const PROJECT_LOAD_SETTLE_MS = 2000;
 const SCENE_NO_THANKS = { dx: 512, dy: 307 };
 const SCENE_LIST = { dx: 235, dy: 180 };
 const SCENE_DEFAULT_ROW = { dx: 235, dy: 117 };
@@ -838,8 +845,101 @@ export async function openProjectInDialog(
   return 'explorer';
 }
 
+/** whether a window entry is the modal "Problems loading the project" dialog (TMissingPluginsForm) */
+export const isProblemsWindow = (w) =>
+  Boolean(w && (w.cls === SCENE_MISSING_PLUGINS || PROBLEMS_TITLE_RE.test(String(w.title ?? ''))));
+
+/** whether the main window (or page fallback) title shows the opened project has finished loading */
+export function isProjectTitleLoaded({ projectPath, mainTitle = '', pageTitle = '', titleBefore = '' }) {
+  const fileName = projectPath ? path.basename(String(projectPath)).toLowerCase() : '';
+  const main = String(mainTitle ?? '').trim();
+  const page = String(pageTitle ?? '').trim();
+  const prev = String(titleBefore ?? '').trim();
+  if (PROBLEMS_TITLE_RE.test(main) || PROBLEMS_TITLE_RE.test(page)) return false;
+  if (main) {
+    if (NON_PROJECT_TITLE_RE.test(main)) return false;
+    if (fileName && main.toLowerCase().includes(fileName)) return true;
+    return prev !== '' && main !== prev;
+  }
+  if (!page || NON_PROJECT_TITLE_RE.test(page)) return false;
+  return Boolean(fileName) && page.toLowerCase().includes(fileName);
+}
+
+/**
+ * Waits after target plug-in WASM detection for the opened `.flp` project to finish loading before playback:
+ * keeps dismissing modal "Problems loading the project" dialogs (TMissingPluginsForm) until the engine settles
+ * in `engine-idle` with no Problems dialog open and the opened project title visible for `settleMs`.
+ * Returns immediately on engine stop (`error`/`exited`) and stays bounded by `timeoutMs`.
+ */
+export async function waitForProjectLoad(
+  { projectPath, titleBefore = '', readSnapshot, readWindows, readTitle, dismissProblems, steps = [] },
+  { timeoutMs = PROJECT_LOAD_TIMEOUT_MS, pollMs = PROJECT_LOAD_POLL_MS, settleMs = PROJECT_LOAD_SETTLE_MS } = {},
+) {
+  const t0 = Date.now();
+  const stepPollMs = Math.max(1, Number(pollMs) || PROJECT_LOAD_POLL_MS);
+  const quietTargetMs = Math.max(0, Number(settleMs) || 0);
+  const limitMs = Math.max(0, Number(timeoutMs) || 0);
+  let dismissed = 0;
+  let quietSince = null;
+  let lastSnap = null;
+  let lastMainTitle = '';
+  let lastPageTitle = '';
+  let status = 'timeout';
+
+  for (;;) {
+    const snap = await readSnapshot().catch(() => null);
+    lastSnap = snap;
+    if (snap && (snap.state === 'error' || snap.state === 'exited')) {
+      status = 'stopped';
+      break;
+    }
+    const wins = await readWindows().catch(() => []);
+    const pageTitle = String((await readTitle().catch(() => '')) ?? '');
+    const mainTitle = Array.isArray(wins) ? (wins.find((w) => w.cls === SCENE_MAIN_FORM)?.title ?? '') : '';
+    lastMainTitle = mainTitle;
+    lastPageTitle = pageTitle;
+    const problemsOpen = (Array.isArray(wins) && wins.some(isProblemsWindow)) || PROBLEMS_TITLE_RE.test(pageTitle);
+    if (problemsOpen) {
+      quietSince = null;
+      dismissed += await dismissProblems().catch(() => 0);
+      if (Date.now() - t0 >= limitMs) break;
+      await sleep(stepPollMs);
+      continue;
+    }
+    const titleLoaded = isProjectTitleLoaded({ projectPath, mainTitle, pageTitle, titleBefore });
+    if (snap?.state === 'engine-idle' && titleLoaded) {
+      if (quietSince === null) quietSince = Date.now();
+      if (Date.now() - quietSince >= quietTargetMs) {
+        status = 'ready';
+        break;
+      }
+    } else {
+      quietSince = null;
+    }
+    if (Date.now() - t0 >= limitMs) break;
+    await sleep(stepPollMs);
+  }
+
+  const waitedMs = Date.now() - t0;
+  const title = (lastMainTitle || lastPageTitle || '').trim();
+  if (dismissed > 0) steps.push(`the Problems box closed ${dismissed} time(s) during project load`);
+  if (status === 'ready') {
+    steps.push(`project loaded (${JSON.stringify(title)}, ${waitedMs} ms)`);
+  } else if (status === 'timeout') {
+    steps.push(`project load wait timed out after ${waitedMs} ms (title ${JSON.stringify(title)}, state ${lastSnap?.state ?? null})`);
+  }
+  return {
+    ready: status === 'ready',
+    status,
+    dismissed,
+    title,
+    waitedMs,
+    snapshot: lastSnap,
+  };
+}
+
 /** the scene: Welcome closed ("No thanks", then the Default row by a double click), then scene (c) or (d) (Ctrl+O, the project given to the open box),
- *  the plug-in's wasm read awaited, one block of the output */
+ *  the plug-in's wasm read and project load completion awaited, one block of the output */
 async function runScene({ S, ev, scene, wasmRe, requireAudio = false }) {
   const steps = [];
   const out = { steps, error: null, state: null, welcome: null, reads: [], block: null };
@@ -884,11 +984,19 @@ async function runScene({ S, ev, scene, wasmRe, requireAudio = false }) {
     await keyUp(code, k, vk, modifiers);
     await sleep(60);
   };
-  // the engine's "Problems loading the project" box is modal: Enter closes it (its default button)
+  const hasProblems = async () => {
+    const wins = await windows().catch(() => []);
+    if (wins.some(isProblemsWindow)) return true;
+    const title = String((await ev('document.title').catch(() => '')) ?? '');
+    return PROBLEMS_TITLE_RE.test(title);
+  };
+  // the engine's "Problems loading the project" box is modal: Enter closes it (its default button), with Escape fallback if it stays
   const dismissProblems = async () => {
     let n = 0;
-    for (let i = 0; i < 4 && (await windows()).some((w) => /Problems loading/.test(w.title)); i++) {
-      await key('Enter', 'Enter', 0x0d);
+    for (let i = 0; i < 4 && (await hasProblems()); i++) {
+      await ev("document.getElementById('desktop')?.focus({ preventScroll: true }); true").catch(() => {});
+      if (i < 2) await key('Enter', 'Enter', 0x0d);
+      else await key('Escape', 'Escape', 0x1b);
       await sleep(1000);
       n++;
     }
@@ -989,18 +1097,39 @@ async function runScene({ S, ev, scene, wasmRe, requireAudio = false }) {
       await sleep(250);
     }
     if (dismissed) steps.push(`the Problems box closed ${dismissed} time(s) before the scene`);
+    const winsBeforeScene = await windows().catch(() => []);
+    const titleBeforeScene =
+      winsBeforeScene.find((w) => w.cls === SCENE_MAIN_FORM)?.title ||
+      String((await ev('document.title').catch(() => '')) ?? '');
     await openProjectInDialog({ S, ev, projectPath: scene.projectPath, ctrlO, dismissProblems, steps });
     const t1 = Date.now();
     let snap = null;
+    let sceneDismissed = 0;
     for (;;) {
-      await dismissProblems().catch(() => 0);
+      sceneDismissed += await dismissProblems().catch(() => 0);
       snap = await ev(SNAPSHOT).catch(() => null);
       if (snap && snap.imageReads.some((r) => wasmRe.test(r.name))) break;
       if (snap && (snap.state === 'error' || snap.state === 'exited')) break;
       if (Date.now() - t1 >= SCENE_STEP_LIMIT_MS) break;
       await sleep(1000);
     }
-    await sleep(3000);
+    if (sceneDismissed > 0) steps.push(`the Problems box closed ${sceneDismissed} time(s) while waiting for the plug-in`);
+    const wasmSeen = Boolean(snap && snap.imageReads.some((r) => wasmRe.test(r.name)));
+    if (wasmSeen && snap.state !== 'error' && snap.state !== 'exited') {
+      const remainingMs = Math.max(15000, SCENE_STEP_LIMIT_MS - (Date.now() - t1));
+      await waitForProjectLoad(
+        {
+          projectPath: scene.projectPath,
+          titleBefore: titleBeforeScene,
+          readSnapshot: () => ev(SNAPSHOT),
+          readWindows: windows,
+          readTitle: () => ev('document.title'),
+          dismissProblems,
+          steps,
+        },
+        { timeoutMs: Math.min(PROJECT_LOAD_TIMEOUT_MS, remainingMs) },
+      );
+    }
     snap = await ev(SNAPSHOT).catch(() => null);
     out.state = snap?.state ?? null;
     out.reads = (snap?.imageReads ?? []).map((r) => ({ name: r.name, atMs: num(r.atMs), requested: r.requested === true }));
