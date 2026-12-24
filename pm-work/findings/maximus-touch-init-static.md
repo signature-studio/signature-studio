@@ -26,3 +26,15 @@ ImageBase は `0x400000`。VA は RVA + `0x400000` で、AddressOfEntryPoint の
 
 1. 0x723890 と 0x8cf0a0 の参照先を逆アセンブルし、4 名が NULL のとき、どの呼び出しが 0 を返すかを確定する。
 2. 実行時の観測は GitHub Actions で行う（L-009）。Win32 呼び出し点（GetFileAttributesW・GetProcAddress・ExitProcess 経路の lift/runtime 側）に一時的な出力を入れ、観測後に削除する。
+
+## 4. ExitProcess(0) への経路の静的確定（Attempt #11）
+
+VA は RVA + `0x400000`。以下は同じ DLL の逆アセンブルで確かめた事実で、実行時の値は未観測である。
+
+1. **DllMain（VA 0x8525f0）**: `0x411930`（setjmp 型）を jmpbuf `[rbp+0x48]` に対して呼ぶ。戻り値 0 なら本体 `0x41c740` を呼び、正常復帰では `0x411a80`（終了処理）を呼ぶ（VA 0x85264f）。戻り値が 1 以上なら終了処理を飛ばして返す（VA 0x852654）。
+2. **本体 `0x41c740`**: 引数 `reason`（r9d）が 1 のとき `0x41bfc0` を呼ぶ。その後は reason の値によらず `0x411330`（Delphi の `_Start` 相当）を呼び、第 7 引数 `mode` へ `reason` を渡す（VA 0x41c7d4 の `[rsp+0x30]`）。
+3. **`_Start`（`0x411330`）**: `mode` 0/1 では文脈 `0x8c3c80`、`mode` 2 では `0x8c3da8` を `r13` に取る（VA 0x411346・0x411356）。`[文脈+0x0]` へ jmpbuf（rcx）を書く（VA 0x411393）。`[文脈+0x30]` の byte へ `mode+1` を書く（VA 0x4113eb）。DLL_PROCESS_ATTACH（reason 1）では `[0x8c3cb0]` が 2 になる。直線コードで VA 0x411330〜0x411393 に早期 return は無い。
+4. **終了処理 `0x411a80`**: `[0x8c3c80]` と `[0x8c3cb0]`（EXE 側の文脈）と `[0x8c3db0]`（mode 2 側の文脈 +0x8）を見る。`0x8c3cb0` が非 0 なら VA 0x411ba8 で `0x411940` へ飛び、jmpbuf（`0x8c3c80`）へ longjmp して DllMain の setjmp に戻る。
+5. **ExitProcess へ至る唯一の経路**: VA 0x411bbd で `[0x8c3c80] == 0` のとき、VA 0x411bdd で `ExitProcess([0x867000])`（VA 0x406f70 は IAT へのジャンプ）を呼ぶ。return address は VA 0x411be2 = RVA `0x11be2` で、実測ログ（`returnAddress` RVA 0x11be2）と一致する。`0x411c10`（`_Halt0` 相当）は終了コードを `[0x867000]` に書いてから `0x411a80` を呼ぶ。
+6. **帰結**: ExitProcess(0) の観測は、`_Start` の jmpbuf 書き込み（VA 0x411393）が行われなかったか、その後 `[0x8c3c80]` が 0 に戻されたことを意味する。`_Start` 内の直線コードからは後者の書き込みは見当たらない。残る候補は、`_Start` より前の `0x41bfc0`（reason 1 の前処理、中で `0x419680` を呼ぶ）内で Halt（`0x411c10` 経由）が起きることである。**未確認**。
+7. **次の実測（GitHub Actions で 1 回）**: `0x411c10` の入口で ExitCode と `ret` 先、`0x41bfc0` の戻り、`0x411330` の入口（`mode`）を一時的に記録する。`0x41bfc0` が Halt を起こす呼び出しを特定した後で、`lift/runtime/` の該当 Win32 の戻り値（または API 欠落）を直す。`ss_modules.c` の 4 名スタブ（`eb906b41`）の効果は、この観測で確かめるまで未確定。

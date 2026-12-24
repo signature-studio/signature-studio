@@ -1,0 +1,4 @@
+# Maximus（Effects、本体 1・補助 0）。hook: inputs/plugin-hooks.tsv の Maximus 行の 3 つの RVA。args: --pdata --seh-handler 0x10490（VA 0x410490 は 4 引数を退避する Delphi 例外ハンドラの入口、objdump で確認）。omit: -（setjmp の入口は自動検出で除外）。
+# 未解決（#3085 の残件）: この配線だけでは Maximus_x64.dll の読込が ExitProcess(0) で止まる。根本修正（lift/runtime/ 側）が入るまでマージしない。
+key	guest	role	sha256	size	hook	args	omit
+effects.maximus.maximus_x64.dll	Plugins\Fruity\Effects\Maximus\Maximus_x64.dll	本体	4524c1bd81b153b312ed10d44ce4eba9646e585d690860744268fcf04e5edfdb	5904384	rva:0x1b800,0x38a30,0x38a50	--pdata --seh-handler 0x10490	-
