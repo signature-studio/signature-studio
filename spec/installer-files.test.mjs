@@ -2,6 +2,11 @@
 // spec/installer-files.test.mjs : tools/installer-files.mjs(インストーラの全ファイルの表)を確かめる。実物のインストーラは使わない。
 // NSIS は合成する(ヘッダは LZMA1 で圧縮する。テストの中の小さな符号化器で作る。ファイルの中身は無圧縮)。PE はダミーの物を作る。
 // 一時ファイルはリポジトリの .tmp-spec-fi-* に作り、終わったら消す。終了コード 0 = 全部通った。
+// 10 節は、コミット済みの実物の表 inputs/installer-files.tsv・inputs/installer-residuals.tsv を読む(展開ツリーは読まない)。
+// 再生成(lift/out-app/host-extra/resources は restore-engine-worker が読み取り専用で復元する):
+//   node tools/installer-files.mjs --from-dir lift/out-app/host-extra/resources inputs/installer-files.tsv
+//   node tools/installer-files.mjs --classify-residuals lift/out-app/host-extra/resources inputs/installer-residuals.tsv
+// 照合(--classify-residuals が fail-closed で確かめる): 展開 27,401 件(EXTRACTS.tsv の written)+ 残余 173 件 = 全 OP_EXTRACTFILE 27,574 件(OPCODES.tsv の opcode 20)。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1033,6 +1038,58 @@ try {
     ok('RESERVED_TOP_NAMES: EXTRACTS.tsv も予約済み(--from-dir の走査で除く。展開した物と衝突しない)', m.RESERVED_TOP_NAMES.has('extracts.tsv'), true);
   } finally {
     fs.rmSync(P, { recursive: true, force: true });
+  }
+}
+
+// 10. コミット済みの実物の表(タブ区切り。# の行は方針のコメント)。見出し・行を読んで検査する
+function readCommittedTsv(rel) {
+  const lines = fs.readFileSync(path.join(ROOT, rel), 'utf8').split('\n').filter((l) => l !== '' && !l.startsWith('#'));
+  const [head, ...body] = lines.map((l) => l.split('\t'));
+  return { line: head.join('\t'), rows: body.map((cols) => Object.fromEntries(head.map((k, i) => [k, cols[i] ?? '']))) };
+}
+const inv = readCommittedTsv('inputs/installer-files.tsv');
+const res = readCommittedTsv('inputs/installer-residuals.tsv');
+const RESIDUAL_COLUMNS = ['entry', 'location', 'reason', 'target', 'offset', 'bytes', 'sha256', 'class', 'guest', 'evidence', 'window'];
+{
+  ok('inputs/installer-files.tsv: 見出しは guest・bytes・sha256・kind・imports', inv.line, 'guest\tbytes\tsha256\tkind\timports');
+  ok('inputs/installer-residuals.tsv: 見出しは分類の 11 列', res.line, RESIDUAL_COLUMNS.join('\t'));
+  ok('照合: 展開 27,401 件 + 残余 173 件 = 全 OP_EXTRACTFILE 27,574 件(fail-closed)', [inv.rows.length, res.rows.length, inv.rows.length + res.rows.length], [27401, 173, 27574]);
+
+  const classCounts = m.RESIDUAL_CLASSES.map((c) => [c, res.rows.filter((r) => r.class === c).length]);
+  ok('残余: 分類の件数は installer-only 151・in-tree 2・installer-or-os-only 5・placed 0・user-data 15・unplaced 0', classCounts, [
+    ['installer-only', 151],
+    ['in-tree', 2],
+    ['installer-or-os-only', 5],
+    ['placed-fl-payload', 0],
+    ['user-data-fl-payload', 15],
+    ['unplaced-fl-payload', 0],
+  ]);
+  const entriesOf = (cls) => res.rows.filter((r) => r.class === cls).map((r) => Number(r.entry));
+  ok('残余: 未配置(unplaced-fl-payload)は 0 件', entriesOf('unplaced-fl-payload'), []);
+  ok('残余: ユーザーデータは 412・416〜436 の偶数・440・444・448 の 15 件', entriesOf('user-data-fl-payload'), [412, 416, 418, 420, 422, 424, 426, 428, 430, 432, 434, 436, 440, 444, 448]);
+  ok('残余: entry 59493 は $TEMP 宛ての installer-only', res.rows.filter((r) => r.entry === '59493').map((r) => [r.class, r.target]), [['installer-only', '$TEMP\\FLMobileAd.bmp']]);
+  ok('残余: Windows 専用の物(installer-or-os-only)は 24・26・28・30・58 の 5 件', entriesOf('installer-or-os-only'), [24, 26, 28, 30, 58]);
+  ok('残余: entry は重複しない', new Set(res.rows.map((r) => r.entry)).size, res.rows.length);
+
+  const unresolvedGuests = inv.rows.filter((r) => !tokenFree(r.guest)).map((r) => r.guest);
+  ok('展開表: 全行のゲストパスに未解決の NSIS トークン($0・$R0・$v<n>・$SH(...)・$LANG(...))が 0 件', unresolvedGuests, []);
+  const badMeta = inv.rows.filter((r) => !/^(?:0|[1-9][0-9]*)$/.test(r.bytes) || !/^[0-9a-f]{64}$/.test(r.sha256) || r.kind !== m.kindOf(r.guest)).map((r) => r.guest);
+  ok('展開表: 全行で bytes は 10 進数、sha256 は 64 桁の小文字 16 進数、kind は拡張子と一致する', badMeta, []);
+  const noImports = inv.rows.filter((r) => (r.kind === 'dll' || r.kind === 'exe') && r.imports === '').map((r) => r.guest);
+  ok('展開表: dll・exe の行は imports を持つ(例外は import の名前が取れない Shared\\Python\\python3.dll の 1 件だけ)', noImports, ['Shared\\Python\\python3.dll']);
+
+  const reClass = m.classifyResiduals(res.rows.map((r) => ({ entry: r.entry, location: r.location, reason: r.reason, target: r.target, offset: r.offset, bytes: r.bytes, sha256: r.sha256, window: r.window })), inv.rows);
+  ok('残余: 再分類の件数は表の行数と同じ', reClass.length, res.rows.length);
+  const drift = reClass.flatMap((r, i) => (JSON.stringify(RESIDUAL_COLUMNS.map((k) => r[k] ?? '')) === JSON.stringify(RESIDUAL_COLUMNS.map((k) => res.rows[i][k])) ? [] : [res.rows[i].entry]));
+  ok('残余: コミット済みの表は classifyResiduals の再分類と全行一致する(ドリフト 0 件)', drift, []);
+}
+
+function tokenFree(guest) {
+  try {
+    m.assertSafeGuest(guest, 'installer-files');
+    return true;
+  } catch {
+    return false;
   }
 }
 

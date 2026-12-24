@@ -1,95 +1,83 @@
-# #2954: 復元ツリーの残余分類が止まる理由（実測）
+# #2943 / #2954: 残余の分類と展開表の確定（実測）
 
 ## 結論
 
-- `inputs/installer-residuals.tsv` は作らない。残余の分類は未配置 16 件で止まり、`--classify-residuals` は終了コード 1 で表を書かない（fail-closed）。
-- `OS_ONLY_SHA256` へ 5 件（entry 24・26・28・30・58）を注入した。origin/main では空の `new Map()` だった。
-- 未配置 16 件は Windows 専用の証拠が無く、宛先も導けない。sha256 や宛先は推測で埋めていない。OS 用の注入だけでは表は作れない。
-- #2954 は完了していない。表が生成されるまで #2954 と #2943 を完了扱いにしない。
-- 前の版の「opcode 10 が分類表に無い」という原因の記述は誤りだった。HEAD の `app/scripts/lib/nsis.mjs` は番号 10（`EW_SETFILEATTRIBUTES`）を分類している。この版では削除した。
+- 正（single source）は次の 2 つのコマンドの出力である。この文書の数値はその出力を写したもので、手で書き換えない。
+  - `node tools/installer-files.mjs --from-dir lift/out-app/host-extra/resources inputs/installer-files.tsv`
+  - `node tools/installer-files.mjs --classify-residuals lift/out-app/host-extra/resources inputs/installer-residuals.tsv`
+- 展開表 `inputs/installer-files.tsv`: 27,401 件（guest・bytes・sha256・kind・imports）。両コマンドの出力は、コミット済みの表と 1 バイト違わず一致する（`cmp` で確認）。
+- 残余 `inputs/installer-residuals.tsv`: 173 件。installer-only 151・in-tree 2・installer-or-os-only 5・user-data-fl-payload 15・placed-fl-payload 0・unplaced-fl-payload 0（151 + 2 + 5 + 15 + 0 + 0 = 173）。
+- 照合: 展開 27,401 件（EXTRACTS.tsv の written）+ 残余 173 件 = 全 OP_EXTRACTFILE 27,574 件（OPCODES.tsv の opcode 20）。`--classify-residuals` が fail-closed で確かめ、この作業環境で終了コード 0 で通った。
+- 未解決の NSIS トークン: 展開表の guest は 0 件（`assertSafeGuest` の判定）。
 
-## 実測（復元ツリー `lift/out-app/host-extra/resources`）
+## 「配置済み 16 件」について
 
-`lift/out*/` は `.gitignore` の対象で git 管理外。以下は作業者の作業ツリーでの実測。
+旧版の文書には「配置済み 16 件」という記述があったが、これは配置（展開）の件数ではない。実測で配置された（placed-fl-payload の）件数は 0 件である。
 
-実行: `node tools/installer-files.mjs --classify-residuals lift/out-app/host-extra/resources .tmp-residuals/out.tsv`
+旧版の記録で未配置（unplaced）だった 16 件は、現在は次の 2 つの分類に入る。この 2 つの合計が 16 件である。
 
-終了コード 1。`.tmp-residuals/out.tsv` は作られていない。
+- user-data-fl-payload 15 件: 下表の 412・416〜436 の偶数（11 件）・440・444・448。登録変数 `$0` の下の FL の共有 User Data（DirectWave・FPC・Harmor・Loops）で、展開しない。
+- installer-only 1 件: 59493（`$TEMP\FLMobileAd.bmp`）。インストーラ専用。
 
-RESIDUALS.tsv（173 行）の分類（`classifyResiduals`）:
+この分類は、受け入れ条件（unplaced-fl-payload 0 件、user-data-fl-payload 15 件、59493 は installer-only）と一致する。
 
-| class | 件数 |
-| --- | --- |
-| installer-only | 148 |
-| in-tree | 4 |
-| installer-or-os-only | 5 |
-| placed-fl-payload | 0 |
-| unplaced-fl-payload | 16 |
-
-### 未配置の 16 件
-
-全件 location は outside-section、reason は outside-section。stop は RESIDUALS.tsv の値。
-
-| entry | target | バイト数 | stop | 判断 |
+| entry | 宛先（表の target 列） | 件数・バイト数 | 復元ツリーの reason・stop | class |
 | --- | --- | --- | --- | --- |
-| 412 | Mellotron_02.dwp | 19142 | outdir-token | FL の機能データ（プリセット）。OS 用ではない |
-| 416 | SYM_STR_C_2.wav | 329380 | outdir-token | FL の機能データ（サンプル） |
-| 418 | SYM_STR_C_3.wav | 336980 | outdir-token | 同上 |
-| 420 | SYM_STR_C_4.wav | 321764 | outdir-token | 同上 |
-| 422 | SYM_STR_C_5.wav | 317764 | outdir-token | 同上 |
-| 424 | SYM_STR_C_6.wav | 325764 | outdir-token | 同上 |
-| 426 | SYM_STR_C_7.wav | 325364 | outdir-token | 同上 |
-| 428 | SYM_STR_F_2.wav | 330980 | outdir-token | 同上 |
-| 430 | SYM_STR_F_3.wav | 297764 | jump-target:430 | 同上 |
-| 432 | SYM_STR_F_4.wav | 345764 | jump-target:430 | 同上 |
-| 434 | SYM_STR_F_5.wav | 285764 | jump-target:430 | 同上 |
-| 436 | SYM_STR_F_6.wav | 319172 | jump-target:430 | 同上 |
-| 440 | placeholder.txt | 0 | outdir-token | 0 バイト。Windows 専用と判断する根拠は無い |
-| 444 | placeholder.txt | 0 | outdir-token | 同上 |
-| 448 | placeholder.txt | 0 | outdir-token | 同上 |
-| 59493 | `$0`（登録変数） | 185778 | jump-target:59493 | 宛先未解決。推測で補わない |
+| 412 | `$0\DirectWave\Orchestral\Strings\Mellotron_02.dwp` | 1 件・19142 | user-data-outside-section・（空） | user-data-fl-payload |
+| 416〜436（偶数） | `$0\DirectWave\Orchestral\Strings\Mellotron_02\SYM_STR_*.wav` | 11 件・285764〜345764 | user-data-outside-section・（空） | user-data-fl-payload |
+| 440・444・448 | `$0\FPC\placeholder.txt`・`$0\Harmor\placeholder.txt`・`$0\Loops\placeholder.txt` | 3 件・0 | user-data-outside-section・（空） | user-data-fl-payload |
+| 59493 | `$TEMP\FLMobileAd.bmp`（復元ツリーの target は `$0 -> $TEMP\FLMobileAd.bmp`） | 1 件・185778 | outside-section・temp-or-pluginsdir | installer-only |
 
-### 停止理由の意味（`app/scripts/lib/nsis-script.mjs`）
+## 停止理由の語について
 
-- `outdir-token`（11 件）: 抽出の直前の SetOutPath の先が `$OUTDIR` を含む。walker は `$OUTDIR` の値を追わないので、宛先を導けない（`outdirAt`）。
-- `jump-target:430`（4 件）: SetOutPath から抽出までの間に、飛び先 430 がある（`setOutPathOf`）。
-- `jump-target:59493`（1 件）: 登録変数 `$0` の代入（59492）と抽出（59493）の間に飛び先があり、代入の値が全経路で成り立つとは言えない（`assignmentOf`）。
+- 旧版の文書の表にあった停止理由の語のうち、現在のリポジトリ（`app/`・`tools/`・`guard/`・`spec/` と文書）に無い語は引用しない（検索で 0 件）。旧版の表の「停止理由」列も採らない。
+- 現在の `app/scripts/lib/nsis-script.mjs` と `tools/installer-files.mjs` が出す停止理由は、`underscore-outdir`・`underscore-outdir-value`・`temp-or-pluginsdir`・`outside-instdir`・`unsafe-segment`・`user-data`・`unsafe-guest`・`masked-name`・`jump-target:<t>`・`outdir-assigned`・`no-setoutpath`・`no-assignment` などである。
+- 上の表の reason・stop 列は、この作業環境の復元ツリーの `RESIDUALS.tsv` の実測である。その RESIDUALS.tsv を作った walker が現在の HEAD と同じ版かは、この環境では確かめられない。CI の `extract-resources` の結果と照合すること。
 
-これらの語は HEAD の walker と同じ。ただし、この復元ツリーの RESIDUALS.tsv を作った walker が HEAD と同じかは未確認。
+## 旧版からの変化
 
-### OS 用の 5 件（注入）
+| class | 旧版（#2954 の文書の記録） | 現在 |
+| --- | --- | --- |
+| installer-only | 148 | 151 |
+| in-tree | 4 | 2 |
+| installer-or-os-only | 5 | 5 |
+| user-data-fl-payload | — | 15 |
+| unplaced-fl-payload | 16 | 0 |
 
-| entry | 名前 | バイト数 | stop | 判断 |
-| --- | --- | --- | --- | --- |
-| 24 | ILWASAPI2ASIO.dll | 396800 | jump-target:23 | ASIO ドライバ DLL（Windows 専用） |
-| 26 | ILWASAPI2ASIO_x64.dll | 531456 | jump-target:23 | ASIO ドライバ DLL（Windows 専用、64 ビット） |
-| 28 | registerAsioDriver.bat | 124 | jump-target:23 | ASIO の登録用 .bat（Windows 専用） |
-| 30 | unregisterAsioDriver.bat | 134 | jump-target:23 | ASIO の解除用 .bat（Windows 専用） |
-| 58 | uninstall.exe | 949976 | jump-target:58 | Windows 用のアンインストーラ。展開ツリーの同名の uninstall.exe（4128008 バイト）とは別の物 |
+- unplaced 16 件 → user-data 15 件と installer-only 1 件（59493）。この変化は上の分類で説明がつく。
+- 現在の in-tree は 2 件（entry 58923 `FL Studio VSTi (Multi).dll`・58925 `FL Studio VSTi.dll`）。
+- entry 59704・59725（`FLEngine_x64.dll -> $TEMP\FLEngine_x64.dll`）は sha256 が展開ツリーの `FLEngine_x64.dll`（`b2c64da4…`）と一致するが、宛先が `$TEMP` なので、TEMP・PLUGINSDIR を先に判定する規則で installer-only に入る。
+- 表の合計から見ると、旧版でこの 2 件が in-tree だったことになる。ただし旧版は entry 別の一覧を残していないので、確かめられない。
 
-- 5 件とも sha256 は RESIDUALS.tsv の該当 entry と一致する。
-- MANIFEST.tsv に同じ sha256 の行は 0 件。同梱する物は落ちていない。
+## OS 用の 5 件（installer-or-os-only）
+
+| entry | 名前（表の target） | バイト数 | 判断 |
+| --- | --- | --- | --- |
+| 24 | `ILWASAPI2ASIO.dll` | 396800 | ASIO ドライバ DLL（Windows 専用） |
+| 26 | `ILWASAPI2ASIO_x64.dll` | 531456 | ASIO ドライバ DLL（Windows 専用、64 ビット） |
+| 28 | `registerAsioDriver.bat` | 124 | ASIO の登録用 .bat（Windows 専用） |
+| 30 | `unregisterAsioDriver.bat` | 134 | ASIO の解除用 .bat（Windows 専用） |
+| 58 | `$v38\uninstall.exe`（復元ツリーの target は `uninstall.exe -> $v38\uninstall.exe`） | 949976 | Windows 用のアンインストーラ。展開ツリーの同名の uninstall.exe（4128008 バイト）とは別の物 |
+
+- 5 件の sha256 は `tools/installer-files.mjs` の `OS_ONLY_SHA256`（262〜273 行）に固定してある。この集合は導入時のコミット `964989bc`（#2954。コミットのハッシュであり、sha256 ではない）で入った。この集合を読むのは、セクション外の宛先（`placedGuestOf`・`inspectPlacedOutside`）と残余の分類（`collectResidualExtracts`・`classifyResiduals`）の既定値だけで、セクション内の展開は読まない。
+- 5 件の sha256 は、展開表 `inputs/installer-files.tsv` にも `lift/out-app/host-extra/resources/MANIFEST.tsv` にも 0 件である（確認済み）。同梱する物は落ちていない。
 - 5 件の宛先は FL の機能に要る物ではない（プラグイン・データ・言語・テーマ・テンプレートではない）。
 
-注入の効きどころ（レビュー指摘への対応）:
+## 展開表の確定（inputs/installer-files.tsv）
 
-- `OS_ONLY_SHA256` を読むのは、セクション外の宛先（`placedGuestOf`・`inspectPlacedOutside`）と残余の分類（`collectResidualExtracts`・`classifyResiduals`）だけ。セクション内の展開（`inspectInstallTree`）は読まない。
-- 5 件はこの木では全件 outside-section の残余なので、展開されない。
-- HEAD で再抽出したときに、5 件のいずれかの sha256 が展開表（`inputs/installer-files.tsv`）か MANIFEST.tsv に現れれば、同梱されてしまう。再抽出後に、この 5 件の sha256 が表と MANIFEST に無いことを確かめること。
-
-## 作らなかったもの
-
-- `inputs/installer-residuals.tsv`: 未配置 16 件があるため生成されない（fail-closed。表は手で編集しない）。
-- 手順 8 の「コミット済みの表の検査」: 表が無いので追加していない。表を作る後続の作業で、その検査を追加する。
+- 見出しは `guest`・`bytes`・`sha256`・`kind`・`imports`。全 27,401 行で、bytes は 10 進数、sha256 は 64 桁の小文字 16 進数、kind は拡張子と一致する。
+- dll・exe の行は imports を持つ。例外は `Shared\Python\python3.dll` の 1 件だけで、PE として読んでも import の名前が取れない（`peImports` が空）。
+- 未解決の NSIS トークンを含む guest（`$0` など）は `assertSafeGuest` が拒否するため、表を書く前に落ちる。この版の表に、そのような行は無い。
+- 残余の target 列（診断用の実測値。`$0\...`・`$TEMP\...`・`$v38\...`）は残余表に残す。展開表の guest には入れない。
 
 ## 前提と未確認
 
-1. 復元ツリーの RESIDUALS.tsv を作った walker の commit は未確認。HEAD の walker で再抽出した結果と一致するかは未確認。この文書の結論はこの木の実測で、HEAD の再抽出で確かめるまで最終結論ではない。
-2. 配置済み 13 件という期待値は、この木では確かめられない（placed-fl-payload は 0 件）。
-3. PR のコミット件名には `tools/harness/worker/open-pr.sh` が「(Closes #2954)」を付ける。作業者の commit 文言では止められないので、マージすると #2954 が閉じ得る。マージする人が件名から閉じるキーワードを外すか、マージ後に Issue を開き直すこと。
+1. 実物のインストーラ（`flstudio_win64_26.1.7.5653.exe`）はこの作業環境に無い。再抽出はせず、復元ツリーの `MANIFEST.tsv`・`RESIDUALS.tsv`・`EXTRACTS.tsv`・`OPCODES.tsv` を入力にした。復元ツリーが HEAD の walker で作られたかは、ローカルでは確かめられない。CI の `extract-resources` の結果と照合すること。
+2. 配置済みの件数は実測で 0 件である。旧版の「配置済み」の数字は、この版の根拠にしない。
+3. PR の件名は Issue の題名である（`tools/harness/worker/open-pr.sh` の 59 行目で題名を作り、123 行目の `gh pr create --title` に渡す）。作業者の commit 件名に付く `(Closes #N)` は PR の件名ではない（80 行目）。この作業環境では `gh` が未認証のため、Issue の題名を確かめられない。マージ前に、Issue の題名と本文の件数が上の実測（未配置 0 件・user-data-fl-payload 15 件・installer-only 1 件（59493））と合っているかを確かめること。
+4. `tools/e2e/features/generated/resources.tsv` は、この表から `tools/e2e/lib/inventory.mjs` の `resourceRows` と `toTsv` で作り直した（入力は `inputs/installer-files.tsv` だけ。`origin/main` の表から作ると既存のスナップショットとバイト単位で一致することを確かめた）。変わるのは言語 7 行の大きさ（`B` の前）だけである。
 
-## 次の手順
+## 再生成と確認の手順
 
-1. outdir-token（11 件）は、`$OUTDIR` の値を walker で追う変更が要る。jump-target（5 件）は、飛び先の扱いを変えるかどうかの判断が要る。どちらも walker の変更なので、別の Issue にする。
-2. HEAD で CI が再抽出した後、同じコマンドで未配置 0 件・配置済みの件数を確かめる。そのうえで `inputs/installer-residuals.tsv` を `tools/installer-files.mjs --classify-residuals` で生成し、表の検査（未配置 0 件・配置済み件数・target に未解決の NSIS トークン 0 件）を spec に加える。
-3. 表ができるまで #2954 と #2943 は完了扱いにしない。
+1. 復元ツリーを更新したら、上の 2 つのコマンドを同じ復元ツリーに対して実行し、コミット済みの表と `cmp` で一致することを確かめる。表を手で編集しない。
+2. `spec/installer-files.test.mjs` の 10 節は、コミット済みの表を読んで次を確かめる: 未配置 0 件・user-data 15 件・59493 は $TEMP 宛ての installer-only・OS 用 5 件・未解決トークン 0 件・dll・exe の imports（例外は python3.dll の 1 件）・分類のドリフト 0 件・27,401 + 173 = 27,574 件。
