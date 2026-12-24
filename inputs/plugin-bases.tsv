@@ -105,3 +105,5 @@ effects.ott.ott.dll	0x29560000	3342336	VST3\OTT.vst3
 effects.khs-filter.khs_filter.dll	0x29890000	327680	VST3\kHs Filter.vst3
 effects.khs-filter.heartcore.dll	0x298e0000	103153664	ProgramData\Kilohearts\HeartCore.core_64
 generators.vital.vital.dll	0x2fb40000	18350080	VST3\Vital.vst3
+generators.fl-studio-mobile.fl_studio_mobile_x64.dll	0x30cc0000	44630016	Plugins\Fruity\Generators\FL Studio Mobile\FL Studio Mobile_x64.dll
+generators.fl-studio-mobile.flmanagedbridge_x64.dll	0x33750000	131072	Plugins\Fruity\Generators\FL Studio Mobile\Installed\DLL\FLMManagedBridge_x64.dll
