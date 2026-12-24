@@ -37,7 +37,7 @@ topbar/rclick/tquickedittoolbarpanel-9	rclick	TQuickEditToolbarPanel #9	コン�
 topbar/rclick/tquickedittoolbarpanel-10	rclick	TQuickEditToolbarPanel #10	コンテキストメニュー(TQuickPopupMenuWindow)が、クリックした点に出る	scenarios/topbar/rclick-tquickedittoolbarpanel-10.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)
 topbar/rclick/tquickedittoolbarpanel-11	rclick	TQuickEditToolbarPanel #11	コンテキストメニュー(TQuickPopupMenuWindow)が、クリックした点に出る	scenario なし: この版で右クリックしても、メニューは出なかった(右上の Memory の欄と推定。効果の確認は未了)
 topbar/rclick/tquickedittoolbarpanel-12	rclick	TQuickEditToolbarPanel #12	コンテキストメニュー(TQuickPopupMenuWindow)が、クリックした点に出る	scenarios/topbar/rclick-tquickedittoolbarpanel-12.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)
-topbar/wheel/twpcontrol	wheel	TWPControl #	部品の画素が変わる(ホイールの効果)	scenarios/topbar/wheel-twpcontrol.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)
+topbar/wheel/twpcontrol	wheel	TWPControl #	部品の画素が変わる(ホイールの効果)	scenarios/topbar/wheel-twpcontrol.mjs (wheel の中心点: 固定 DPR 1 と 2 のみ); scenarios/topbar/wheel-twpcontrol-grid.mjs (partOperation: wheel は Playlist グリッドの点。ウィンドウ一覧の矩形)
 topbar/wheel/twpcontrol-2	wheel	TWPControl #-2	部品の画素が変わる(ホイールの効果)	scenarios/topbar/wheel-twpcontrol-2.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)
 topbar/wheel/twpcontrol-3	wheel	TWPControl #-3	部品の画素が変わる(ホイールの効果)	scenarios/topbar/wheel-twpcontrol-3.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)
 topbar/wheel/tquickedittoolbar	wheel	TQuickEditToolBar #1	部品の画素が変わる(ホイールの効果)	scenarios/topbar/wheel-tquickedittoolbar.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)
