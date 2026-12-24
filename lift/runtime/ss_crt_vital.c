@@ -2,7 +2,7 @@
  * The rows are the end of harness/seeds/ship6-imports.txt. Arguments are in R[1] (rcx), R[2] (rdx), R[8] (r8), R[9] (r9), the result in R[0].
  * In this runtime a guest pointer is a host pointer (ss_addr is the identity on the native build), so a block that malloc returns is the guest's block too.
  * What the runtime does not model stops the run by name (ss_stop): C++ exception objects, setjmp and longjmp, the SEH filter, the invalid
- * parameter handler, the scanf engine (ss_ucrt_stdio.c) and the end of the process (exit, abort, terminate). */
+ * parameter handler and the end of the process (exit, abort, terminate). */
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
@@ -750,14 +750,39 @@ void ss_imp_longjmp(void)
     ss_stop("longjmp", "longjmp is not modelled: the run stops here");
 }
 
+/* std::exception_ptr (Issue #3123): a __std_exception_data is { char *_What (8 B), bool _DoFree (1 B) }. A _What that the data owns (_DoFree) is copied with
+ * malloc and the copy is owned by the new data; any other _What is shared as it is. The result is the bool of the copy: false when malloc fails. */
 void ss_imp___std_exception_copy(void)
 {
-    ss_stop("__std_exception_copy", "a std::exception_ptr copy is not modelled (a throw stops the run): the run stops here");
+    uint64_t from = R[1], to = R[2], what = ss_ld(from, 8), len = 0;
+    char *copy;
+
+    if (!ss_ld(from + 8, 1)) {
+        ss_st(to, 8, what);
+        ss_st(to + 8, 1, 0);
+        R[0] = 1;
+        return;
+    }
+    while (ss_ld(what + len, 1)) len++;
+    copy = malloc((size_t)len + 1);
+    if (!copy) {
+        R[0] = 0;
+        return;
+    }
+    memcpy(copy, (const void *)ss_addr(what, (unsigned)(len + 1), 0), (size_t)len + 1);
+    ss_st(to, 8, (uint64_t)(uintptr_t)copy);
+    ss_st(to + 8, 1, 1);
+    R[0] = 1;
 }
 
 void ss_imp___std_exception_destroy(void)
 {
-    ss_stop("__std_exception_destroy", "a std::exception_ptr is not modelled (a throw stops the run): the run stops here");
+    uint64_t data = R[1];
+
+    if (!ss_ld(data + 8, 1)) return;
+    free((void *)ss_addr_opt(ss_ld(data, 8), 1, 0));
+    ss_st(data, 8, 0);
+    ss_st(data + 8, 1, 0);
 }
 
 void ss_imp___std_type_info_destroy_list(void)

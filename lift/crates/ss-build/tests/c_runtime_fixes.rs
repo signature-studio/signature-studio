@@ -19441,7 +19441,7 @@ fn crt_vital_heap_pointers_above_4_gib_stop_and_null_passes_through() {
 
 /// Issue #2915 (review of PR #3005): the entries that end the run by name. Each one is called in turn with the stop functions of this harness, which record the
 /// name and return by longjmp: exit, abort, terminate and _invoke_watson end the process (ss_stop_process_end); the rest stop the run (ss_stop). A non-NULL
-/// freeaddrinfo list stops, and the __C_specific_handler family, the C++ exception entries, _setjmp and the scanf engine are not modelled.
+/// freeaddrinfo list stops, and the __C_specific_handler family, the C++ exception objects and _setjmp are not modelled.
 const C_CRT_VITAL_STOP_HARNESS: &str = r#"
 #include <setjmp.h>
 #include <stdint.h>
@@ -19513,9 +19513,6 @@ int main(void)
     expect_stop("__current_exception", ss_imp___current_exception, 0);
     expect_stop("__current_exception_context", ss_imp___current_exception_context, 0);
     expect_stop("_setjmp", ss_imp___intrinsic_setjmp, 0);
-    expect_stop("__std_exception_copy", ss_imp___std_exception_copy, 0);
-    expect_stop("__std_exception_destroy", ss_imp___std_exception_destroy, 0);
-    expect_stop("__stdio_common_vsscanf", ss_imp___stdio_common_vsscanf, 0);
     expect_stop("freeaddrinfo", ss_imp_freeaddrinfo, 1);
 
     /* qsort: a count that size_t cannot hold stops by name (Issue #2915 review); on a 32-bit size_t it was cut to 2 and sorted silently. */
@@ -19541,6 +19538,289 @@ fn crt_vital_entries_that_end_the_run_or_are_not_modelled_stop_by_name() {
         "crt_vital_stop_entries",
         C_CRT_VITAL_STOP_HARNESS,
         &["ss_crt_vital.c", "ss_wall_net.c", "ss_ucrt_stdio.c"],
+        "-O0",
+        &[
+            "-Wno-unused-parameter",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+        ],
+        &["-lm", "-Wl,--unresolved-symbols=ignore-all"],
+        &[],
+    );
+}
+
+/// Issue #3123: __stdio_common_vsscanf in the arguments of x64 (the format in R[9], the locale at the 5th argument, the va_list at the 6th). Each call stores
+/// through the va_list of guest pointers; the results are the stores (the return value), the stored values and the EOF and matching failures.
+const C_UCRT_VSSCANF_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_imports.h"
+#include "ss_ucrt_stdio.h"
+#include "ss_xmm.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define OPT_SECURE 0x4u
+
+uint64_t R[16];
+ss_xmm X[16];
+
+static jmp_buf stop_jmp;
+static char stop_api[64];
+
+void ss_set_last_error(uint32_t code) { (void)code; }
+
+void ss_stop(const char *api, const char *why)
+{
+    (void)why;
+    snprintf(stop_api, sizeof stop_api, "%s", api ? api : "");
+    longjmp(stop_jmp, 1);
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va; (void)rcx; (void)rdx; (void)r8; (void)r9;
+    return 0;
+}
+
+/* The call: the options, the text and its count, the format, the locale (0) and the va_list of the stores (the 8-byte guest values in args). */
+static int scan(unsigned opts, const void *text, uint64_t count, const char *fmt, const uint64_t *args)
+{
+    uint64_t frame[8] = { 0 };
+
+    R[1] = opts;
+    R[2] = (uint64_t)(uintptr_t)text;
+    R[8] = count;
+    R[9] = (uint64_t)(uintptr_t)fmt;
+    frame[6] = (uint64_t)(uintptr_t)args;
+    R[4] = (uint64_t)(uintptr_t)frame;
+    ss_imp___stdio_common_vsscanf();
+    return (int)(int64_t)R[0];
+}
+
+#define SCAN(text, fmt, ...) scan(0, text, (uint64_t)-1, fmt, (const uint64_t[]){ __VA_ARGS__ })
+
+static void expect_stop_scan(const char *text, const char *fmt, const uint64_t *args, unsigned opts)
+{
+    stop_api[0] = 0;
+    if (setjmp(stop_jmp) == 0) {
+        scan(opts, text, (uint64_t)-1, fmt, args);
+        fprintf(stderr, "FAIL __stdio_common_vsscanf returned\n");
+        exit(1);
+    }
+    CHECK(strcmp(stop_api, "__stdio_common_vsscanf") == 0);
+}
+
+int main(void)
+{
+    int i = 0, j = 0, k = 0, rc;
+    long long ll = 0;
+    long l32 = 0;
+    signed char sc = 0;
+    short sh = 0;
+    unsigned int u = 0;
+    unsigned int o = 0, ii = 0, x = 0;
+    double d = 0, d2 = 0;
+    float f = 0;
+    char buf[16], buf2[16], ch[4];
+    uint16_t w[4];
+    void *p = NULL;
+
+    rc = SCAN("  42 abc 3.5 0x1F", "%d %s %lf %x", (uint64_t)(uintptr_t)&i, (uint64_t)(uintptr_t)buf, (uint64_t)(uintptr_t)&d, (uint64_t)(uintptr_t)&u);
+    CHECK(rc == 4 && i == 42 && strcmp(buf, "abc") == 0 && d == 3.5 && u == 31);
+
+    rc = SCAN("12345", "%3d%2d", (uint64_t)(uintptr_t)&i, (uint64_t)(uintptr_t)&j);
+    CHECK(rc == 2 && i == 123 && j == 45);
+
+    rc = SCAN("7 8", "%*d %d", (uint64_t)(uintptr_t)&j);
+    CHECK(rc == 1 && j == 8);
+
+    rc = SCAN("abcxyz,rest", "%[a-c]%[^,]", (uint64_t)(uintptr_t)buf, (uint64_t)(uintptr_t)buf2);
+    CHECK(rc == 2 && strcmp(buf, "abc") == 0 && strcmp(buf2, "xyz") == 0);
+
+    rc = SCAN("]]x", "%[]]", (uint64_t)(uintptr_t)buf);
+    CHECK(rc == 1 && strcmp(buf, "]]") == 0);
+
+    rc = SCAN("ab", "ab%n", (uint64_t)(uintptr_t)&k);
+    CHECK(rc == 0 && k == 2);
+
+    rc = SCAN("", "%d", (uint64_t)(uintptr_t)&i);
+    CHECK(rc == -1);
+    rc = SCAN("   ", "%d", (uint64_t)(uintptr_t)&i);
+    CHECK(rc == -1);
+    rc = SCAN("12", "%d %d", (uint64_t)(uintptr_t)&i, (uint64_t)(uintptr_t)&j);
+    CHECK(rc == 1 && i == 12);
+    rc = SCAN("x", "%d", (uint64_t)(uintptr_t)&i);
+    CHECK(rc == 0);
+
+    rc = scan(0, "123456", 3, "%d", (const uint64_t[]){ (uint64_t)(uintptr_t)&i });
+    CHECK(rc == 1 && i == 123);
+
+    rc = SCAN("-5000000000 -1 300 70000", "%I64d %hhd %hd %ld", (uint64_t)(uintptr_t)&ll, (uint64_t)(uintptr_t)&sc, (uint64_t)(uintptr_t)&sh, (uint64_t)(uintptr_t)&l32);
+    CHECK(rc == 4 && ll == -5000000000LL && sc == -1 && sh == 300 && l32 == 70000);
+
+    rc = SCAN("abc x", "%2c%c", (uint64_t)(uintptr_t)ch, (uint64_t)(uintptr_t)&ch[2]);
+    CHECK(rc == 2 && ch[0] == 'a' && ch[1] == 'b' && ch[2] == 'c');
+
+    rc = SCAN("1.5e2 -2.25 0x1p4", "%f %lf %lg", (uint64_t)(uintptr_t)&f, (uint64_t)(uintptr_t)&d, (uint64_t)(uintptr_t)&d2);
+    CHECK(rc == 3 && f == 150.0f && d == -2.25 && d2 == 16.0);
+
+    rc = SCAN("0x7ff", "%p", (uint64_t)(uintptr_t)&p);
+    CHECK(rc == 1 && p == (void *)(uintptr_t)0x7ff);
+
+    rc = SCAN("-1", "%u", (uint64_t)(uintptr_t)&u);
+    CHECK(rc == 1 && u == 0xFFFFFFFFu);
+
+    rc = SCAN("017 010 0x10", "%o %i %i", (uint64_t)(uintptr_t)&o, (uint64_t)(uintptr_t)&ii, (uint64_t)(uintptr_t)&x);
+    CHECK(rc == 3 && o == 15 && ii == 8 && x == 16);
+
+    rc = SCAN("1,2", "%d , %d", (uint64_t)(uintptr_t)&i, (uint64_t)(uintptr_t)&j);
+    CHECK(rc == 2 && i == 1 && j == 2);
+
+    rc = SCAN("ab", "%ls", (uint64_t)(uintptr_t)w);
+    CHECK(rc == 1 && w[0] == 'a' && w[1] == 'b' && w[2] == 0);
+
+    rc = scan(OPT_SECURE, "abc", (uint64_t)-1, "%s", (const uint64_t[]){ (uint64_t)(uintptr_t)buf, 4 });
+    CHECK(rc == 1 && strcmp(buf, "abc") == 0);
+
+    rc = scan(OPT_SECURE, "x y", (uint64_t)-1, "%*s %s", (const uint64_t[]){ (uint64_t)(uintptr_t)buf, 2 });
+    CHECK(rc == 1 && strcmp(buf, "y") == 0);
+
+    {
+        const uint64_t too_small[2] = { (uint64_t)(uintptr_t)buf, 4 };
+        expect_stop_scan("abcd", "%s", too_small, OPT_SECURE);
+    }
+    {
+        const uint64_t arg[1] = { (uint64_t)(uintptr_t)buf };
+        expect_stop_scan("1", "%q", arg, 0);
+    }
+    return 0;
+}
+"#;
+
+#[test]
+fn ucrt_vsscanf_converts_the_directives_and_counts_the_stores() {
+    run_linked_c_harness_full(
+        "ucrt_vsscanf",
+        C_UCRT_VSSCANF_HARNESS,
+        &["ss_ucrt_stdio.c"],
+        "-O0",
+        &[
+            "-Wno-unused-parameter",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+        ],
+        &["-lm", "-Wl,--unresolved-symbols=ignore-all"],
+        &[],
+    );
+}
+
+/// Issue #3123: __std_exception_copy and __std_exception_destroy own the _What string of a data whose _DoFree is set (malloc and free); a data that does not
+/// own its string shares it, and destroy leaves it alone.
+const C_CRT_VITAL_EXCEPTION_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_imports.h"
+#include "ss_env.h"
+#include "ss_crt_vital.h"
+#include "ss_xmm.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+ss_xmm X[16];
+
+struct exception_data {
+    char *what;
+    unsigned char do_free;
+};
+
+void ss_set_last_error(uint32_t code) { (void)code; }
+void ss_ucrt_set_errno(int e) { (void)e; }
+
+void ss_stop(const char *api, const char *why)
+{
+    (void)api; (void)why;
+    fprintf(stderr, "FAIL unexpected stop\n");
+    exit(1);
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va; (void)rcx; (void)rdx; (void)r8; (void)r9;
+    return 0;
+}
+
+static void copy(struct exception_data *from, struct exception_data *to)
+{
+    R[1] = (uint64_t)(uintptr_t)from;
+    R[2] = (uint64_t)(uintptr_t)to;
+    ss_imp___std_exception_copy();
+}
+
+static void destroy(struct exception_data *data)
+{
+    R[1] = (uint64_t)(uintptr_t)data;
+    ss_imp___std_exception_destroy();
+}
+
+int main(void)
+{
+    static char shared_text[] = "shared";
+    struct exception_data owned = { NULL, 1 }, copied = { NULL, 0 };
+    struct exception_data plain = { shared_text, 0 }, plain_copy = { NULL, 1 };
+
+    owned.what = malloc(5);
+    CHECK(owned.what != NULL);
+    memcpy(owned.what, "boom", 5);
+
+    copy(&owned, &copied);
+    CHECK(R[0] == 1);
+    CHECK(copied.what != owned.what && strcmp(copied.what, "boom") == 0 && copied.do_free == 1);
+
+    copy(&plain, &plain_copy);
+    CHECK(R[0] == 1);
+    CHECK(plain_copy.what == shared_text && plain_copy.do_free == 0);
+
+    destroy(&copied);
+    CHECK(copied.what == NULL && copied.do_free == 0);
+    destroy(&plain_copy);
+    CHECK(plain_copy.what == shared_text && plain_copy.do_free == 0);
+    CHECK(strcmp(shared_text, "shared") == 0 && plain.what == shared_text);
+
+    destroy(&owned);
+    CHECK(owned.what == NULL && owned.do_free == 0);
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn crt_vital_std_exception_copy_and_destroy_own_the_what_string() {
+    run_linked_c_harness_full(
+        "crt_vital_std_exception",
+        C_CRT_VITAL_EXCEPTION_HARNESS,
+        &["ss_crt_vital.c"],
         "-O0",
         &[
             "-Wno-unused-parameter",
