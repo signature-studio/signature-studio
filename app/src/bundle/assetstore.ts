@@ -3,11 +3,18 @@
 // in LRU order, limited per entry (cache size / 8) and absent in private windows. A file named by the SHA-256 that the manifest names needs none of that: it is found by the hash, read as it is, and
 // verified again (WebCrypto) before it is used. A damaged, truncated or tampered file is simply a miss.
 //   OPFS  /ss/cache/assets/<sha256 hex>.<wasm|sspack|js>      one file per asset; written through createWritable, which only shows the file once it is closed (after the page verified the bytes)
+// Lazy assets are stored as compressed blocks in .ssz entries (lazy-cache-format.ts), so fewer bytes are written to OPFS.
 // Web Locks keep a page's files from being removed by another page's clean-up (shared lock 'ss-asset:<sha>' held for the life of the page, clean-up takes the exclusive lock with ifAvailable).
 // Persistent storage is required and gated before boot (engine/persist-check.ts). The state is reported (navigator.storage.persisted / estimate) so that it can be seen.
 
 import type { AssetCache, AssetWriter, StoredFile } from './loader.ts';
 import type { AssetRef } from './manifest.ts';
+import {
+  LazyCacheEncoder,
+  lazyCacheStoredLimit,
+  validLazyCacheSize,
+  type LazyBlockEncoder,
+} from './lazy-cache-format.ts';
 
 export const STORE_PATH: readonly string[] = ['ss', 'cache', 'assets'];
 /** the failure codes of the report: a fixed list, the text of an error never leaves the page */
@@ -80,6 +87,7 @@ export const entryName = (ref: AssetRef): string => {
 };
 const ENTRY_RE = /^([0-9a-f]{64})\.[a-z0-9]{1,8}$/;
 const lockName = (sha: string): string => `ss-asset:${sha}`;
+export const lazyEntryName = (ref: AssetRef): string => `${ref.sha256}.ssz`;
 
 export interface StoreStats {
   usedMiB: number | null;
@@ -96,15 +104,32 @@ export interface CleanResult {
 export class AssetStore implements AssetCache {
   private dir: Promise<StoreDirectory> | null = null;
   private readonly env: StoreEnv;
+  private readonly packed: boolean;
+  private readonly encodeBlock: LazyBlockEncoder | undefined;
   private readonly held = new Set<string>();
-  constructor(env: StoreEnv) {
+  constructor(env: StoreEnv, packed = false, encodeBlock?: LazyBlockEncoder) {
     this.env = env;
+    this.packed = packed;
+    this.encodeBlock = encodeBlock;
   }
 
   /** opens the persistent OPFS asset store; throws when OPFS is unavailable */
   static open(env: StoreEnv | null = browserEnv()): AssetStore {
     if (!env) throw new Error('OPFS persistent storage is required for the asset store.');
     return new AssetStore(env);
+  }
+
+  /** the store of lazy files: each one is written as compressed blocks, encoded by `encodeBlock` (a Worker in the app) */
+  lazyCache(encodeBlock?: LazyBlockEncoder): AssetStore {
+    return new AssetStore(this.env, true, encodeBlock);
+  }
+
+  private name(ref: AssetRef): string {
+    return this.packed ? lazyEntryName(ref) : entryName(ref);
+  }
+
+  private validSize(ref: AssetRef, size: number): boolean {
+    return this.packed ? validLazyCacheSize(ref.size, size) : size === ref.size;
   }
 
   private directory(): Promise<StoreDirectory> {
@@ -124,26 +149,28 @@ export class AssetStore implements AssetCache {
     const d = await this.directory();
     let fh: StoreFile;
     try {
-      fh = await d.getFileHandle(entryName(ref));
+      fh = await d.getFileHandle(this.name(ref));
     } catch (e) {
       if ((e as { name?: string })?.name === 'NotFoundError') return null;
       throw e;
     }
     const f = await fh.getFile();
-    if (f.size !== ref.size) return null;
+    if (!this.validSize(ref, f.size)) return null;
     this.hold(ref.sha256);
     return f;
   }
 
   locate(ref: AssetRef): { dir: readonly string[]; name: string } {
-    return { dir: STORE_PATH, name: entryName(ref) };
+    return { dir: STORE_PATH, name: this.name(ref) };
   }
 
   async begin(ref: AssetRef): Promise<AssetWriter | null> {
     const d = await this.directory();
-    const name = entryName(ref);
+    const name = this.name(ref);
+    // a packed file is not larger than its limit, so the room it needs is checked against that limit (compression is not counted on)
     const est = await this.estimate();
-    if (est.quotaMiB !== null && est.usedMiB !== null && (est.quotaMiB - est.usedMiB) * 1024 * 1024 < ref.size * 1.25)
+    const need = this.packed ? lazyCacheStoredLimit(ref.size) : ref.size;
+    if (est.quotaMiB !== null && est.usedMiB !== null && (est.quotaMiB - est.usedMiB) * 1024 * 1024 < need * 1.25)
       throw Object.assign(new Error('not enough room left in the storage quota'), { name: 'QuotaExceededError' });
     // one writer per hash across tabs (Firefox refuses a second writable on the same file)
     const locks = this.env.locks;
@@ -175,22 +202,27 @@ export class AssetStore implements AssetCache {
       done();
       throw e;
     }
+    const encoder = this.packed ? new LazyCacheEncoder(ref.size, (data) => w.write(data), this.encodeBlock) : null;
     let written = 0;
     return {
       write: async (data) => {
-        await w.write(data);
+        if (encoder) await encoder.write(data);
+        else await w.write(data);
         written += data.length;
       },
       commit: async () => {
         try {
           if (written !== ref.size)
             throw Object.assign(new Error(`wrote ${written} of ${ref.size} bytes`), { name: 'EncodingError' });
+          const storedSize = encoder ? await encoder.finish() : ref.size;
           await w.close();
           // the file as the browser shows it now must be the whole asset (a short file would be a miss next time and a rewrite each time)
           const f = await (await d.getFileHandle(name)).getFile();
-          if (f.size !== ref.size) {
+          if (f.size !== storedSize) {
             await d.removeEntry(name).catch(() => {});
-            throw Object.assign(new Error(`stored file has ${f.size} of ${ref.size} bytes`), { name: 'EncodingError' });
+            throw Object.assign(new Error(`stored file has ${f.size} of ${storedSize} bytes`), {
+              name: 'EncodingError',
+            });
           }
           this.hold(ref.sha256);
         } finally {
@@ -204,8 +236,9 @@ export class AssetStore implements AssetCache {
           /* already closed */
         }
         try {
-          const f = await (await d.getFileHandle(name)).getFile();
-          if (f.size !== ref.size) await d.removeEntry(name);
+          // a packed file that the write did not finish can be of a size the manifest allows, so it is removed whatever its size
+          if (this.packed) await d.removeEntry(name);
+          else if ((await (await d.getFileHandle(name)).getFile()).size !== ref.size) await d.removeEntry(name);
         } catch {
           /* nothing to remove */
         }
@@ -216,7 +249,7 @@ export class AssetStore implements AssetCache {
 
   async discard(ref: AssetRef): Promise<void> {
     try {
-      await (await this.directory()).removeEntry(entryName(ref));
+      await (await this.directory()).removeEntry(this.name(ref));
     } catch {
       /* gone, or in use: a later verified write replaces it */
     }
@@ -261,9 +294,9 @@ export class AssetStore implements AssetCache {
   }
 
   /** removes the files that are not named by `keep` (the older versions), unless another page holds them; entries that are not ours are left alone */
-  async clean(keep: readonly AssetRef[]): Promise<CleanResult> {
+  async clean(keep: readonly AssetRef[], lazy: readonly AssetRef[] = []): Promise<CleanResult> {
     const res: CleanResult = { removed: 0, kept: 0, busy: 0, failed: 0 };
-    const want = new Set(keep.map(entryName));
+    const want = new Set([...keep.map(entryName), ...lazy.map(lazyEntryName)]);
     const d = await this.directory();
     const names: string[] = [];
     for await (const [n, h] of d.entries()) if (h.kind === 'file') names.push(n);

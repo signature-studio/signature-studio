@@ -1,7 +1,7 @@
 // Issue #1815: the byte server of the lazy files, on a Worker of its own (not on the page's main thread). The page starts it once (main.ts) with one message: the shared state and byte block
 // (lazy-file.ts) and the entries of the stored copies. It holds the READY copies open through sync access handles (lazy-byte-store.ts) and answers the engine threads' reads from them, for the life of the page.
 // Issue #2160: a file whose stored copy could not be written (the storage quota is full) is handed over as its verified bytes (`memory`); the server answers from them, and acknowledges
-// the hand-over before the page sets the file READY. `read` returns a file's bytes to the page (the WebView2 document of a file that has no stored copy).
+// the hand-over before the page sets the file READY. `read` returns a file's bytes to the page for WebView2, from either storage path.
 
 import { LazyByteServer, type LazyShared, type LazyStoredFile } from './lazy-file.ts';
 import { lazyStoredOpener, memoryStoredFile, type LazyEntry, type LazyEntryDir } from './lazy-byte-store.ts';

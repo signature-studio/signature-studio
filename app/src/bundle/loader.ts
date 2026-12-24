@@ -60,7 +60,7 @@ export interface StoredFile {
   stream(): ReadableStream<Uint8Array>;
 }
 export interface AssetCache {
-  /** the stored copy of the asset (its size already matches), or null */
+  /** A candidate cache entry, or null. The caller verifies it before use. */
   get(ref: AssetRef): Promise<StoredFile | null>;
   /** where the stored copy of the asset is: its directories under the origin's OPFS root and its file name (the engine Worker opens a stored pack by it) */
   locate(ref: AssetRef): { dir: readonly string[]; name: string };
@@ -111,13 +111,13 @@ export interface LoadOptions {
   /** decision 0220: called per asset with what was measured (also when a stored copy failed verification and the network was used instead); called AGAIN for the same label when the background write of a stored copy ends (store 'stored' / 'failed', storeMs) */
   onTrace?: (t: AssetTrace) => void;
   /** Issue #1910: hashes a stored copy in parts before it is used (null: it could not be read). The app passes a hasher that runs in a Worker, so a start-up hash of a pack never runs on the page thread; without one the copy is hashed on the calling thread. */
-  hashStored?: (file: StoredFile) => Promise<string | null>;
+  hashStored?: (file: StoredFile, ref: AssetRef) => Promise<string | null>;
 }
 
 export interface LazyLoadOptions extends LoadOptions {
   store: AssetCache;
-  /** Hash a stored File in bounded chunks off the page thread. Null means the copy could not be read. */
-  hashStored: (file: StoredFile) => Promise<string | null>;
+  /** Hash the decoded contents of a cached File. Null means the copy could not be read. */
+  hashStored: (file: StoredFile, ref: AssetRef) => Promise<string | null>;
 }
 
 const hasEncoding = (res: Response): boolean => {
@@ -313,7 +313,7 @@ export async function fetchAssetToStore(ref: AssetRef, label: string, opts: Lazy
   };
   const stored = await store.get(ref).catch(() => null);
   if (stored) {
-    if ((await opts.hashStored(stored)) === ref.sha256) return cacheHit();
+    if ((await opts.hashStored(stored, ref)) === ref.sha256) return cacheHit();
     await store.discard(ref).catch(() => {});
   }
   // a failure of the stored copy (begin, write, commit) is the store's: it is told apart from a failure of the transfer (the trace's fail says which)
@@ -339,7 +339,7 @@ export async function fetchAssetToStore(ref: AssetRef, label: string, opts: Lazy
     await new Promise((r) => setTimeout(r, STORE_WAIT_MS));
     const copy = await store.get(ref).catch(() => null);
     if (copy) {
-      if ((await opts.hashStored(copy)) === ref.sha256) return cacheHit();
+      if ((await opts.hashStored(copy, ref)) === ref.sha256) return cacheHit();
       // The other page may still be replacing this copy. Only write once we own the writer lock.
     }
     writer = await beginStored();
@@ -581,7 +581,7 @@ async function fromStoredPack(
   const t1 = now();
   tr.headersMs = t1 - t0;
   const th = now();
-  const hex = await hashCopy(file, opts);
+  const hex = await hashCopy(file, ref, opts);
   tr.hashMs = now() - th;
   tr.hash = 'js-stream';
   if (hex !== ref.sha256) return null;
@@ -591,9 +591,9 @@ async function fromStoredPack(
 }
 
 /** the SHA-256 of a stored copy, or null when the copy cannot be read or the hasher fails: both are a miss (discarded, then the network), never a failed load */
-async function hashCopy(file: StoredFile, opts: LoadOptions): Promise<string | null> {
+async function hashCopy(file: StoredFile, ref: AssetRef, opts: LoadOptions): Promise<string | null> {
   try {
-    return await (opts.hashStored ?? hashStoredBlob)(file);
+    return await (opts.hashStored ?? hashStoredBlob)(file, ref);
   } catch {
     return null;
   }
@@ -616,7 +616,7 @@ async function fromStore(
   // Any other asset has no validator of its own: its SHA-256 must match the manifest before its bytes are read, so a copy of the same size with other bytes is discarded.
   if (!wasm) {
     const th = now();
-    const hex = await hashCopy(file, opts);
+    const hex = await hashCopy(file, ref, opts);
     tr.hashMs = now() - th;
     tr.hash = 'js-stream';
     if (hex !== ref.sha256) return null;

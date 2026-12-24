@@ -2,7 +2,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import http from 'node:http';
 import { Worker } from 'node:worker_threads';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { AssetStore, STORE_PATH, entryName } from '../../src/bundle/assetstore.ts';
+import { AssetStore, STORE_PATH, entryName, lazyEntryName } from '../../src/bundle/assetstore.ts';
+import { hashLazyCacheBlob, LAZY_CACHE_BLOCK, LazyCacheEncoder } from '../../src/bundle/lazy-cache-format.ts';
 import {
   downloadLazy,
   downloadOneLazy,
@@ -10,8 +11,8 @@ import {
   lazyFailOf,
   type LazyResult,
 } from '../../src/bundle/lazy.ts';
-import { type AssetCache, LoadError } from '../../src/bundle/loader.ts';
-import type { LazyRef } from '../../src/bundle/manifest.ts';
+import { type AssetCache, LoadError, type StoredFile } from '../../src/bundle/loader.ts';
+import type { AssetRef, LazyRef } from '../../src/bundle/manifest.ts';
 import { hashStoredBlob } from '../../src/bundle/sha256.ts';
 import { HostFiles, installHostFiles } from '../../src/engine/hostfiles.ts';
 import { lazyStoredOpener } from '../../src/engine/lazy-byte-store.ts';
@@ -296,9 +297,10 @@ describe('downloadLazy: the page side (verified, written to the stored copy, rea
     compression: 'identity',
     ...over,
   });
-  const newStore = (): { store: AssetStore; root: FakeDir } => {
+  const newStore = (packed = false): { store: AssetStore; root: FakeDir } => {
     const root = new FakeDir();
-    return { store: AssetStore.open({ root: async () => root }), root };
+    const plain = AssetStore.open({ root: async () => root });
+    return { store: packed ? plain.lazyCache() : plain, root };
   };
   const openWritables = (d: FakeDir): number => {
     let n = 0;
@@ -311,6 +313,11 @@ describe('downloadLazy: the page side (verified, written to the stored copy, rea
     if (!f) throw new Error(`${r.name} is not stored`);
     return new Uint8Array(await f.arrayBuffer());
   };
+  /** the SHA-256 of a stored copy's decoded contents (a packed copy is read block by block) */
+  const hashFor =
+    (packed: boolean) =>
+    async (file: StoredFile, r: AssetRef): Promise<string | null> =>
+      packed ? hashLazyCacheBlob(new Blob([await file.arrayBuffer()]), r.size) : hashStoredBlob(file);
 
   it('starts a local server', async () => {
     server = http.createServer((req, res) => {
@@ -350,6 +357,29 @@ describe('downloadLazy: the page side (verified, written to the stored copy, rea
       new LazyFileSource(meta('one.dll', 'one.dll', r1.size, 0), new LazyByteClient(shared)).readInto(got, 0),
     ).toBe(body.length);
     expect(Buffer.from(got).equals(body)).toBe(true);
+  });
+
+  it('a file downloaded into the packed store (the production write path) is read back by the byte server', async () => {
+    const r1 = ref('one.dll', '/a/one.dll', body);
+    const shared = makeLazyShared(1);
+    const root = new FakeDir();
+    const store = AssetStore.open({ root: async () => root }).lazyCache();
+    const results = await downloadLazy([{ ref: r1, feed: new LazyFileFeed(shared, 0) }], {
+      baseUrl: base,
+      store,
+      hashStored: hashStoredBlob,
+    });
+    expect(results).toEqual([{ name: 'one.dll', ok: true, message: null }]);
+    const assets = async (): Promise<FakeDir> => {
+      let d = root;
+      for (const name of STORE_PATH) d = await d.getDirectoryHandle(name);
+      return d;
+    };
+    const open = lazyStoredOpener(assets, [{ entry: lazyEntryName(r1), size: r1.size }], new Int32Array(shared.states));
+    const f = await open(0);
+    const out = new Uint8Array(body.length);
+    expect(f?.read(out, 0)).toBe(body.length);
+    expect(Buffer.from(out).equals(body)).toBe(true);
   });
 
   it('a file whose SHA-256 does not match fails: its state says so, nothing is stored, the others still come', async () => {
@@ -424,45 +454,53 @@ describe('downloadLazy: the page side (verified, written to the stored copy, rea
     }
   });
 
-  it('discards a same-size corrupt stored copy and refetches before publishing READY', async () => {
-    const r = ref('one.dll', '/a/one.dll', body);
-    const shared = makeLazyShared(1);
-    const states = new Int32Array(shared.states);
-    const { store, root } = newStore();
-    const writer = (await store.begin(r))!;
-    const corrupt = Buffer.from(body);
-    corrupt[corrupt.length - 1]! ^= 1;
-    await writer.write(corrupt);
-    await writer.commit();
-    const path = [...STORE_PATH, entryName(r)].join('/');
-    const oldFile = root.at(path);
-    let hits = 0;
-    const [res] = await downloadLazy([{ ref: r, feed: new LazyFileFeed(shared, 0) }], {
-      baseUrl: base,
-      store,
-      hashStored: hashStoredBlob,
-      fetchImpl: async (url) => {
-        hits++;
-        expect(Atomics.load(states, 0)).toBe(LAZY_WAITING);
-        expect(root.at(path)).not.toBe(oldFile);
-        return fetch(url);
-      },
-    });
-    expect(hits).toBe(1);
-    expect(res).toMatchObject({ ok: true });
-    expect(Atomics.load(states, 0)).toBe(LAZY_READY);
-    expect(Buffer.from(await storedBytes(store, r)).equals(body)).toBe(true);
-  });
+  it.each([false, true])(
+    'discards a same-size corrupt stored copy and refetches before publishing READY (packed: %s)',
+    async (packed) => {
+      const r = ref('one.dll', '/a/one.dll', body);
+      const shared = makeLazyShared(1);
+      const states = new Int32Array(shared.states);
+      const { store, root } = newStore(packed);
+      const writer = (await store.begin(r))!;
+      const corrupt = Buffer.from(body);
+      corrupt[corrupt.length - 1]! ^= 1;
+      await writer.write(corrupt);
+      await writer.commit();
+      const path = [...STORE_PATH, packed ? lazyEntryName(r) : entryName(r)].join('/');
+      const oldFile = root.at(path);
+      let hits = 0;
+      const [res] = await downloadLazy([{ ref: r, feed: new LazyFileFeed(shared, 0) }], {
+        baseUrl: base,
+        store,
+        hashStored: hashFor(packed),
+        fetchImpl: async (url) => {
+          hits++;
+          expect(Atomics.load(states, 0)).toBe(LAZY_WAITING);
+          expect(root.at(path)).not.toBe(oldFile);
+          return fetch(url);
+        },
+      });
+      expect(hits).toBe(1);
+      expect(res).toMatchObject({ ok: true });
+      expect(Atomics.load(states, 0)).toBe(LAZY_READY);
+      expect(await hashFor(packed)((await store.get(r))!, r)).toBe(r.sha256);
+    },
+  );
 
-  it.each([false, true])('rechecks the copy after waiting for another writer (corrupt: %s)', async (corrupt) => {
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])('rechecks the copy after waiting for another writer (packed: %s, corrupt: %s)', async (packed, corrupt) => {
     const r = ref('two.bin', '/a/two.bin', other);
     const shared = makeLazyShared(1);
-    const { store } = newStore();
+    const { store } = newStore(packed);
     let first = true;
     let hits = 0;
     const [res] = await downloadLazy([{ ref: r, feed: new LazyFileFeed(shared, 0) }], {
       baseUrl: base,
-      hashStored: hashStoredBlob,
+      hashStored: hashFor(packed),
       store: {
         get: (ref) => store.get(ref),
         locate: (ref) => store.locate(ref),
@@ -486,7 +524,7 @@ describe('downloadLazy: the page side (verified, written to the stored copy, rea
     expect(hits).toBe(corrupt ? 1 : 0);
     expect(res).toMatchObject({ ok: true });
     expect(Atomics.load(new Int32Array(shared.states), 0)).toBe(LAZY_READY);
-    expect(Buffer.from(await storedBytes(store, r)).equals(other)).toBe(true);
+    expect(await hashFor(packed)((await store.get(r))!, r)).toBe(r.sha256);
   });
 
   it('deduplicates on-demand downloadOneLazy fetches when downloadLazy runs afterward', async () => {
@@ -576,7 +614,9 @@ describe('downloadLazy: the page side (verified, written to the stored copy, rea
 describe('lazyStoredOpener: the byte server reads a stored copy through a sync access handle (Issue #1815)', () => {
   const putFile = async (dir: FakeDir, name: string, b: Uint8Array): Promise<void> => {
     const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
-    await w.write(b);
+    const encoder = new LazyCacheEncoder(b.length, w.write);
+    await encoder.write(b);
+    await encoder.finish();
     await w.close();
   };
 
@@ -601,13 +641,125 @@ describe('lazyStoredOpener: the byte server reads a stored copy through a sync a
     const out = new Uint8Array(data.length);
     expect(f?.read(out, 0)).toBe(data.length);
     expect(Buffer.from(out).equals(data)).toBe(true);
+    const range = new Uint8Array(201);
+    expect(f?.read(range, LAZY_CACHE_BLOCK - 100)).toBe(range.length);
+    expect(Buffer.from(range).equals(data.subarray(LAZY_CACHE_BLOCK - 100, LAZY_CACHE_BLOCK + 101))).toBe(true);
     expect(f?.read(new Uint8Array(10), data.length)).toBe(0);
     await open(0);
     expect(dir.files.get('one.bin')?.syncOpens).toBe(1);
     expect(await open(1)).toBeNull();
   });
 
-  it("a stored copy whose size is not the manifest's is refused on every read (the handle is opened once)", async () => {
+  it('a block is read from the stored copy once for every read that falls in it (the engine reads in pieces smaller than a block)', async () => {
+    const data = Buffer.alloc(LAZY_CACHE_BLOCK * 2 + 10, 'signature studio ');
+    const dir = new FakeDir();
+    await putFile(dir, 'pattern.bin', data);
+    const shared = makeLazyShared(1);
+    const open = lazyStoredOpener(
+      () => Promise.resolve(dir),
+      [{ entry: 'pattern.bin', size: data.length }],
+      new Int32Array(shared.states),
+    );
+    new LazyFileFeed(shared, 0).ready();
+    const f = await open(0);
+    const file = dir.files.get('pattern.bin')!;
+    const afterOpen = file.syncReads;
+    const piece = new Uint8Array(4096);
+    for (let at = 0; at < LAZY_CACHE_BLOCK; at += piece.length) {
+      expect(f?.read(piece, at)).toBe(piece.length);
+      expect(Buffer.from(piece).equals(data.subarray(at, at + piece.length))).toBe(true);
+    }
+    expect(file.syncReads - afterOpen).toBe(1);
+    expect(f?.read(piece, LAZY_CACHE_BLOCK)).toBe(piece.length);
+    expect(file.syncReads - afterOpen).toBe(2);
+    expect(Buffer.from(piece).equals(data.subarray(LAZY_CACHE_BLOCK, LAZY_CACHE_BLOCK + piece.length))).toBe(true);
+  });
+
+  it('reads three adjacent misses in one sync OPFS call without reading outside the request', async () => {
+    const data = Buffer.alloc(4 * LAZY_CACHE_BLOCK, 'signature studio ');
+    data.fill('middle block ', LAZY_CACHE_BLOCK, 2 * LAZY_CACHE_BLOCK);
+    const dir = new FakeDir();
+    await putFile(dir, 'ranges.bin', data);
+    const shared = makeLazyShared(1);
+    new LazyFileFeed(shared, 0).ready();
+    const open = lazyStoredOpener(
+      () => Promise.resolve(dir),
+      [{ entry: 'ranges.bin', size: data.length }],
+      new Int32Array(shared.states),
+    );
+    const f = (await open(0))!;
+    const file = dir.files.get('ranges.bin')!;
+    const afterOpen = file.syncReads;
+    const dst = new Uint8Array(LAZY_SCRATCH_BYTES);
+    expect(f.read(dst, 1)).toBe(dst.length);
+    expect(Buffer.from(dst).equals(data.subarray(1, 1 + dst.length))).toBe(true);
+    expect(f.read(dst, 1)).toBe(dst.length);
+    expect(file.syncReads - afterOpen).toBe(1);
+    expect(f.read(dst.subarray(0, 1), 3 * LAZY_CACHE_BLOCK)).toBe(1);
+    expect(file.syncReads - afterOpen).toBe(2);
+  });
+
+  it('two lazy files read in turn each keep their block: each block is read from the stored copy once, not once per read', async () => {
+    const a = randomBytes(LAZY_CACHE_BLOCK + 100);
+    const b = Buffer.alloc(LAZY_CACHE_BLOCK + 100, 'signature studio ');
+    const dir = new FakeDir();
+    await putFile(dir, 'a.bin', a);
+    await putFile(dir, 'b.bin', b);
+    const shared = makeLazyShared(2);
+    new LazyFileFeed(shared, 0).ready();
+    new LazyFileFeed(shared, 1).ready();
+    const open = lazyStoredOpener(
+      () => Promise.resolve(dir),
+      [
+        { entry: 'a.bin', size: a.length },
+        { entry: 'b.bin', size: b.length },
+      ],
+      new Int32Array(shared.states),
+    );
+    const fa = await open(0);
+    const fb = await open(1);
+    const readsA = dir.files.get('a.bin')!.syncReads;
+    const readsB = dir.files.get('b.bin')!.syncReads;
+    const piece = new Uint8Array(4096);
+    for (let at = 0; at < LAZY_CACHE_BLOCK; at += piece.length) {
+      expect(fa?.read(piece, at)).toBe(piece.length);
+      expect(Buffer.from(piece).equals(a.subarray(at, at + piece.length))).toBe(true);
+      expect(fb?.read(piece, at)).toBe(piece.length);
+      expect(Buffer.from(piece).equals(b.subarray(at, at + piece.length))).toBe(true);
+    }
+    expect(dir.files.get('a.bin')!.syncReads - readsA).toBe(1);
+    expect(dir.files.get('b.bin')!.syncReads - readsB).toBe(1);
+  });
+
+  it('a block that is no longer among the last few read is read again, and returns the same bytes (the kept blocks are bounded)', async () => {
+    const data = randomBytes(8 * LAZY_CACHE_BLOCK);
+    const dir = new FakeDir();
+    await putFile(dir, 'long.bin', data);
+    const shared = makeLazyShared(1);
+    new LazyFileFeed(shared, 0).ready();
+    const open = lazyStoredOpener(
+      () => Promise.resolve(dir),
+      [{ entry: 'long.bin', size: data.length }],
+      new Int32Array(shared.states),
+    );
+    const f = await open(0);
+    const file = dir.files.get('long.bin')!;
+    const one = new Uint8Array(16);
+    const at = (block: number): number => block * LAZY_CACHE_BLOCK + 5;
+    const readAt = (block: number): void => {
+      expect(f?.read(one, at(block))).toBe(one.length);
+      expect(Buffer.from(one).equals(data.subarray(at(block), at(block) + one.length))).toBe(true);
+    };
+    const afterOpen = file.syncReads;
+    for (let block = 0; block < 8; block++) readAt(block);
+    expect(file.syncReads - afterOpen).toBe(8);
+    readAt(7);
+    expect(file.syncReads - afterOpen).toBe(8);
+    readAt(0);
+    expect(file.syncReads - afterOpen).toBe(9);
+  });
+
+  it('rejects an invalid entry and closes its handle so it can be replaced', async () => {
     const dir = new FakeDir();
     await putFile(dir, 'short.bin', randomBytes(10));
     const shared = makeLazyShared(1);
@@ -617,9 +769,13 @@ describe('lazyStoredOpener: the byte server reads a stored copy through a sync a
       [{ entry: 'short.bin', size: 20 }],
       new Int32Array(shared.states),
     );
-    await expect(open(0)).rejects.toThrow(/has 10 bytes, the manifest has 20/);
-    await expect(open(0)).rejects.toThrow(/has 10 bytes, the manifest has 20/);
-    expect(dir.files.get('short.bin')?.syncOpens).toBe(1);
+    // Changing the decoded size may leave an otherwise valid-looking table. Break its end offset instead.
+    const bad = dir.files.get('short.bin')!;
+    bad.data[bad.data.length - 1] = 255;
+    await expect(open(0)).rejects.toThrow(/invalid lazy cache index/);
+    expect(bad.syncOpen).toBe(0);
+    await putFile(dir, 'short.bin', new Uint8Array(20));
+    expect((await open(0))?.size).toBe(20);
   });
 
   it('two lazy files with the same bytes (one stored copy) are both read, through one handle', async () => {

@@ -1,4 +1,5 @@
 import type { StoredFile } from './loader.ts';
+import type { AssetRef } from './manifest.ts';
 import type { HashReply, HashRequest } from './lazy-cache-hash-worker.ts';
 
 let worker: Worker | null = null;
@@ -28,12 +29,16 @@ function startWorker(): Worker {
   return w;
 }
 
-export async function hashLazyStoredCopy(file: StoredFile): Promise<string | null> {
+export const hashLazyStoredCopy = (file: StoredFile): Promise<string | null> => hashOnWorker(file);
+export const hashPackedLazyStoredCopy = (file: StoredFile, ref: AssetRef): Promise<string | null> =>
+  hashOnWorker(file, ref.size);
+
+async function hashOnWorker(file: StoredFile, decodedSize?: number): Promise<string | null> {
   const w = (worker ??= startWorker());
   const id = nextId++;
   return new Promise((resolve, reject) => {
     // Structured clone sends the disk-backed File, not a materialized ArrayBuffer.
-    w.postMessage({ id, file } satisfies HashRequest);
+    w.postMessage({ id, file, decodedSize } satisfies HashRequest);
     pending.set(id, { resolve, reject });
   });
 }

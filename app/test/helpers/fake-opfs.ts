@@ -46,9 +46,10 @@ class FakeFile implements StoreFile {
         }),
     };
   }
-  /** test hooks: how many sync access handles were opened, and how many are open now */
+  /** test hooks: how many sync access handles were opened, how many are open now, and how many reads they served */
   syncOpens = 0;
   syncOpen = 0;
+  syncReads = 0;
   /** a sync access handle reads the bytes as they are now; like a real one, only one is open at a time, and it is refused while a writable is open */
   async createSyncAccessHandle() {
     if (this.writers > 0 || this.syncOpen > 0) throw new DomErr('NoModificationAllowedError');
@@ -58,6 +59,7 @@ class FakeFile implements StoreFile {
     return {
       getSize: () => this.data.length,
       read: (buf: Uint8Array, o: { at: number }) => {
+        this.syncReads++;
         const n = Math.max(0, Math.min(buf.length, this.data.length - o.at));
         buf.set(this.data.subarray(o.at, o.at + n));
         return n;

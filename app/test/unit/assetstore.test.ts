@@ -1,8 +1,16 @@
 import { createHash, randomBytes } from 'node:crypto';
 import http from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AssetStore, entryName, storeFailCode } from '../../src/bundle/assetstore.ts';
-import { fetchAsset, loadPack, loadWasm, LoadError, type AssetTrace } from '../../src/bundle/loader.ts';
+import { AssetStore, entryName, lazyEntryName, storeFailCode } from '../../src/bundle/assetstore.ts';
+import { encodeLazyBlock, hashLazyCacheBlob, LAZY_CACHE_BLOCK } from '../../src/bundle/lazy-cache-format.ts';
+import {
+  fetchAsset,
+  fetchAssetToStore,
+  loadPack,
+  loadWasm,
+  LoadError,
+  type AssetTrace,
+} from '../../src/bundle/loader.ts';
 import { buildPack } from '../../src/bundle/pack.ts';
 import type { AssetRef } from '../../src/bundle/manifest.ts';
 import { FakeDir, fakeEnv } from '../helpers/fake-opfs.ts';
@@ -329,6 +337,86 @@ describe('packs and the other checks of the new path', () => {
   });
 });
 
+describe('compressed lazy asset cache', () => {
+  it('stores far fewer bytes, revalidates a cache hit, and replaces a damaged index', async () => {
+    const root = new FakeDir();
+    const store = AssetStore.open(fakeEnv(root)).lazyCache();
+    const data = new Uint8Array(2 * LAZY_CACHE_BLOCK + 37).fill(42);
+    const ref: AssetRef = { url: '/asset.dll', size: data.length, sha256: sha(data), compression: 'identity' };
+    let network = 0;
+    const opts = {
+      store,
+      fetchImpl: async () => {
+        network++;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(data.subarray(0, 71));
+              c.enqueue(data.subarray(71, LAZY_CACHE_BLOCK + 15));
+              c.enqueue(data.subarray(LAZY_CACHE_BLOCK + 15));
+              c.close();
+            },
+          }),
+        );
+      },
+      hashStored: async (file: { arrayBuffer(): Promise<ArrayBuffer> }) =>
+        hashLazyCacheBlob(new Blob([await file.arrayBuffer()]), ref.size),
+    };
+    await fetchAssetToStore(ref, 'asset', opts);
+    const file = root.at(PATH + lazyEntryName(ref))!;
+    expect(file.data.length).toBeLessThan(ref.size / 10);
+    expect(file.writeCalls).toBe(2); // one payload batch, one index; not one IPC write per decoded chunk
+    await fetchAssetToStore(ref, 'asset', opts);
+    expect(network).toBe(1);
+    file.data[file.data.length - 1] = 255;
+    await fetchAssetToStore(ref, 'asset', opts);
+    expect(network).toBe(2);
+    expect(await opts.hashStored((await store.get(ref))!)).toBe(ref.sha256);
+  });
+
+  it('encodes each block with the encoder it is given (a Worker in the app), one call per block', async () => {
+    const root = new FakeDir();
+    const sizes: number[] = [];
+    const store = AssetStore.open(fakeEnv(root)).lazyCache(async (raw) => {
+      sizes.push(raw.length);
+      return encodeLazyBlock(raw);
+    });
+    const data = new Uint8Array(LAZY_CACHE_BLOCK + 5).fill(9);
+    const ref: AssetRef = { url: '/asset.dll', size: data.length, sha256: sha(data), compression: 'identity' };
+    const w = (await store.begin(ref))!;
+    await w.write(data);
+    await w.commit();
+    expect(sizes).toEqual([LAZY_CACHE_BLOCK, 5]);
+    const copy = new Blob([await (await store.get(ref))!.arrayBuffer()]);
+    expect(await hashLazyCacheBlob(copy, ref.size)).toBe(ref.sha256);
+  });
+
+  it('checks the quota before a packed write starts, as it does for a plain one', async () => {
+    const data = new Uint8Array(LAZY_CACHE_BLOCK).fill(1);
+    const env = fakeEnv(new FakeDir(), { estimate: async () => ({ usage: 99, quota: 100 }) });
+    const store = AssetStore.open(env)!.lazyCache();
+    await expect(
+      store.begin({ url: '/asset.dll', size: data.length, sha256: sha(data), compression: 'identity' }),
+    ).rejects.toMatchObject({ name: 'QuotaExceededError' });
+  });
+
+  it('an aborted packed write removes the file it left, even when its size is one the manifest allows (the copy of an unfinished write)', async () => {
+    const root = new FakeDir();
+    let d = root;
+    for (const p of ['ss', 'cache', 'assets']) d = (await d.getDirectoryHandle(p, { create: true })) as FakeDir;
+    const data = new Uint8Array(2 * LAZY_CACHE_BLOCK).fill(7);
+    const ref: AssetRef = { url: '/asset.dll', size: data.length, sha256: sha(data), compression: 'identity' };
+    const partial = await (await d.getFileHandle(lazyEntryName(ref), { create: true })).createWritable();
+    await partial.write(new Uint8Array(100));
+    await partial.close();
+    const store = AssetStore.open(fakeEnv(root))!.lazyCache();
+    const w = (await store.begin(ref))!;
+    await w.write(data.subarray(0, LAZY_CACHE_BLOCK));
+    await w.abort();
+    expect(root.at(PATH + lazyEntryName(ref))).toBeUndefined();
+  });
+});
+
 describe('clean-up and locks', () => {
   const mk = async (names: string[], root: FakeDir): Promise<void> => {
     let d = root;
@@ -370,6 +458,23 @@ describe('clean-up and locks', () => {
     const r = await other.clean([]);
     expect(r).toMatchObject({ removed: 0, busy: 1 });
     expect(root.at(`${PATH}${C}.js`)).toBeDefined();
+  });
+  it('keeps the packed entry named by the manifest and removes the former decoded entry', async () => {
+    const root = new FakeDir();
+    const ref: AssetRef = { url: '/asset.dll', size: 3, sha256: A, compression: 'br' };
+    await mk([entryName(ref), lazyEntryName(ref)], root);
+    expect(await AssetStore.open(fakeEnv(root)).clean([], [ref])).toMatchObject({ removed: 1, kept: 1 });
+    expect(root.at(PATH + entryName(ref))).toBeUndefined();
+    expect(root.at(PATH + lazyEntryName(ref))).toBeDefined();
+  });
+  it('a packed file whose stored size the manifest does not allow is a miss on get(): it is not taken into use and is left in place', async () => {
+    const root = new FakeDir();
+    const env = fakeEnv(root);
+    const ref: AssetRef = { url: '/assets/x/d.dll', size: 20, sha256: A, compression: 'br' };
+    await mk([lazyEntryName(ref)], root);
+    expect(await AssetStore.open(env)!.lazyCache().get(ref)).toBeNull();
+    expect(env.locks.held()).not.toContain(`ss-asset:${A}`);
+    expect(root.at(PATH + lazyEntryName(ref))).toBeDefined();
   });
   it('without Web Locks nothing is removed (it cannot be known whether the file is in use)', async () => {
     const root = new FakeDir();
