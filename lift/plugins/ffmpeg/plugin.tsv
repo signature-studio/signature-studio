@@ -1,0 +1,10 @@
+# Issue #2649: the FFmpeg helpers that ILVideo_x64.dll loads (Shared\ffmpeg\x64, 補助). The key is ffmpeg.<file name>, as oggio's is (Issue #2173).
+# Not a row here: ILVideo_x64.dll. Its row puts the realmod path table (ss_load.c step 1) before the synthetic module (step 3) for ilvideo_x64.dll, so #2195 adds it with the synthetic removal in one commit (L-103).
+key	guest	role	sha256	size	hook	args	omit
+ffmpeg.avcodec-58.dll	Shared\ffmpeg\x64\avcodec-58.dll	補助	c38a6078dd21fa1de837d98150388b86b3b39f0edf2a0a5489dee1526de61b14	47050240	none	--pdata	-
+ffmpeg.avformat-58.dll	Shared\ffmpeg\x64\avformat-58.dll	補助	0ce8459a45bc31593168f0e5da56a3c3f438e078f385d102183be5cae3766c1b	12441600	none	--pdata	-
+ffmpeg.avutil-56.dll	Shared\ffmpeg\x64\avutil-56.dll	補助	242e395783096ce5b4fa3dc7fa68fce914218bd7ffa56910d2f438259b7d2b00	862208	none	--pdata	-
+ffmpeg.swresample-3.dll	Shared\ffmpeg\x64\swresample-3.dll	補助	ece14061769c711096ff0389e94c5aa23900f8e1f0b228d0c27355652589bded	602112	none	--pdata	-
+ffmpeg.swscale-5.dll	Shared\ffmpeg\x64\swscale-5.dll	補助	4b8d18ed10641b96108c4f83e63f15ad3dca5d057f450ba2bb7c6885deee29d8	566784	none	--pdata	-
+ffmpeg.avdevice-58.dll	Shared\ffmpeg\x64\avdevice-58.dll	補助	c6cef5f3a00011a989778efc4d6e95bcb507d1dbd8c67e1c3c40a24aa4b51ac5	1879552	none	--pdata	-
+ffmpeg.avfilter-7.dll	Shared\ffmpeg\x64\avfilter-7.dll	補助	64be4e5a0f078a739c2a8e1622fc5547a2bda89b6ce272ab1cb347ebb225a03b	11524608	none	--pdata	-
