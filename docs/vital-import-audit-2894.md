@@ -161,7 +161,7 @@ audit-imports: 1 PE images, 501 distinct imports, 501 resolved, 0 unresolved
 |---|---:|---|
 | api-ms-win-crt-heap | 8 | `runtime/ss_crt_vital.c`（`malloc`・`calloc`・`realloc`・`free`・`_aligned_*`・`_callnewh`） |
 | api-ms-win-crt-runtime | 18 | `runtime/ss_crt_vital.c`（onexit・init・スレッド・終了系）、`_errno` は `runtime/ss_ucrt_stdio.c` |
-| api-ms-win-crt-stdio | 6 | `runtime/ss_ucrt_stdio.c`（`fopen`・`fseek`・`_fseeki64`・`_ftelli64`、scanf 2 件は停止） |
+| api-ms-win-crt-stdio | 6 | `runtime/ss_ucrt_stdio.c`（`fopen`・`fseek`・`_fseeki64`・`_ftelli64`、scanf 2 件は C99 の変換エンジン（`ss_ucrt_stdio.c` の `scanf_to_guest`）で値を返す） |
 | api-ms-win-crt-convert | 2 | `runtime/ss_crt_vital.c`（`mbstowcs`・`wcstombs`、C ロケールの ASCII） |
 | api-ms-win-crt-environment | 1 | `runtime/ss_env.c`（`getenv`、`GetEnvironmentVariableW` と同じブロック） |
 | api-ms-win-crt-locale | 2 | `runtime/ss_crt_vital.c`（`_create_locale`・`localeconv`） |
@@ -180,7 +180,6 @@ Issue #2915 の本文は残存 import の「全件実装」を求めている。
 
 `__std_type_info_destroy_list` は、Vital.vst3 の import 表に `__std_type_info_name` も `type_info::name` の entry も無い（抽出したファイルの文字列検査による）ため、一覧が作られず、解放するものは無い。
 
-- `__stdio_common_vsscanf`・`__stdio_common_vswscanf`: scanf の変換は未モデル化。
 - `_seh_filter_dll`・`_invoke_watson`・`exit`・`abort`・`terminate`: DLL の SEH フィルタ、無効パラメータ処理、プロセス終了は未モデル化（後の 3 件は `ss_stop_process_end`）。
 - `__C_specific_handler`・`__RTDynamicCast`・`__current_exception`・`__current_exception_context`・`__intrinsic_setjmp`・`longjmp`・`__std_exception_copy`・`__std_exception_destroy`: C++ の例外オブジェクト、RTTI、setjmp/longjmp は未モデル化。
 - `wcsftime`: 変換の `Y y m d H M S j %` 以外、および非 ASCII の書式単位は停止する。

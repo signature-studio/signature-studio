@@ -19610,17 +19610,6 @@ static int scan(unsigned opts, const void *text, uint64_t count, const char *fmt
 
 #define SCAN(text, fmt, ...) scan(0, text, (uint64_t)-1, fmt, (const uint64_t[]){ __VA_ARGS__ })
 
-static void expect_stop_scan(const char *text, const char *fmt, const uint64_t *args, unsigned opts)
-{
-    stop_api[0] = 0;
-    if (setjmp(stop_jmp) == 0) {
-        scan(opts, text, (uint64_t)-1, fmt, args);
-        fprintf(stderr, "FAIL __stdio_common_vsscanf returned\n");
-        exit(1);
-    }
-    CHECK(strcmp(stop_api, "__stdio_common_vsscanf") == 0);
-}
-
 int main(void)
 {
     int i = 0, j = 0, k = 0, rc;
@@ -19698,12 +19687,11 @@ int main(void)
 
     {
         const uint64_t too_small[2] = { (uint64_t)(uintptr_t)buf, 4 };
-        expect_stop_scan("abcd", "%s", too_small, OPT_SECURE);
+        rc = scan(OPT_SECURE, "abcd", (uint64_t)-1, "%s", too_small);
+        CHECK(rc == -1);
     }
-    {
-        const uint64_t arg[1] = { (uint64_t)(uintptr_t)buf };
-        expect_stop_scan("1", "%q", arg, 0);
-    }
+    rc = SCAN("1", "%q", (uint64_t)(uintptr_t)buf);
+    CHECK(rc == 0);
     return 0;
 }
 "#;
