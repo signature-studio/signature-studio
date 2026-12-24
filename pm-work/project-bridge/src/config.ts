@@ -82,6 +82,7 @@ export const BRIDGE_CONFIG = {
   resetMarkerPrefix: "<!-- harness-v3:reset ",
   deferredPrFixMarkerPrefix: "<!-- harness-v3:deferred-pr-fix ",
   orphanPrClosedPrefix: "<!-- harness-v3:orphan-pr-closed ",
+  unblockRetryDelayedPrefix: "<!-- harness-v3:unblock-retry-delayed ",
   agentBranchPrefix: "agent/issue-",
   dependabotBranchPrefix: "dependabot/",
   needsOwnerLabel: "needs-owner",

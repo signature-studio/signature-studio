@@ -7,6 +7,7 @@ import {
   fetchBoardSnapshot,
   fetchLiveIssueSnapshot,
   mintInstallationToken,
+  notifyUnblockRetryDelayed,
   SubrequestBudgetError,
   type BoardSnapshot,
   type FetchLiveIssueOptions,
@@ -96,6 +97,7 @@ export const reconcileLiveIssue = async (
     inspectRestChecks: options.inspectRestChecks,
     incomingComment: options.incomingComment,
     incomingReview: options.incomingReview,
+    knownClosedIssueNumber: options.knownClosedIssueNumber,
   });
   if (!snapshot) {
     return {
@@ -167,6 +169,7 @@ export const reconcileClosedIssueWithDependents = async (
   const reconciledDependents: number[] = [];
   const unblockedWorkers: number[] = [];
   let dependentUnblockDeferred = false;
+  let depOutageDetail: string | null = null;
 
   // On cron Step 1, reconcile closedIssueNumber (pm replenish + Done) first so dependent budget
   // exhaustion or permanent dependent errors cannot block Done/replenish.
@@ -205,6 +208,7 @@ export const reconcileClosedIssueWithDependents = async (
             killSwitch,
             nowMs,
             budget,
+            knownClosedIssueNumber: closedIssueNumber,
           });
           reconciledDependents.push(depNum);
           if (
@@ -227,6 +231,7 @@ export const reconcileClosedIssueWithDependents = async (
             throw err;
           }
           dependentUnblockDeferred = true;
+          depOutageDetail ??= err instanceof Error ? err.message : String(err);
           console.error(`reconcile dependent #${depNum} failed after #${closedIssueNumber}:`, err);
         }
       }
@@ -240,7 +245,18 @@ export const reconcileClosedIssueWithDependents = async (
       }
     } else {
       dependentUnblockDeferred = true;
+      depOutageDetail ??= err instanceof Error ? err.message : String(err);
       console.error(`fetchBlockingDependentNumbers(#${closedIssueNumber}) failed:`, err);
+    }
+  }
+
+  if (dependentUnblockDeferred && depOutageDetail && !killSwitch) {
+    try {
+      await notifyUnblockRetryDelayed(token, closedIssueNumber, depOutageDetail, budget);
+    } catch (notifyErr) {
+      if (notifyErr instanceof SubrequestBudgetError && closedTrigger !== "cron") {
+        throw notifyErr;
+      }
     }
   }
 
@@ -724,9 +740,10 @@ export const handleScheduled = async (
 
   // 5. Stateless recovery of pending client-error-drain requests missed during kill-switch ON or transient webhook errors.
   for (const snap of board.openIssues) {
-    if (clientErrorRedrives.length >= 2 || !hasBudget(4)) break;
+    if (clientErrorRedrives.length >= 2) break;
     const drain = findPendingClientErrorDrain(snap);
     if (!drain.pending) continue;
+    if (!hasBudget(4)) break;
     try {
       const outcome = await executeClientErrorRedrive(
         token,

@@ -669,6 +669,107 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         assert.equal(budget.used, 2);
       },
     );
+
+    // 3. Read-after-write lag exclusion (base fetchBlockingDependents #2338/#2520 invariant):
+    //    When blocker #2520 just closed and GraphQL still reports #2520 as OPEN on dependent #2338's
+    //    blockedBy (and body says 'Blocked by #2520'), knownClosedIssueNumber=2520 excludes #2520 from
+    //    openBlockedBy so #2338 unblocks immediately, while any OTHER still-open blocker (#2521) is kept!
+    await withMockFetch(
+      async (_url, init) => {
+        const q = String(JSON.parse(String(init.body)).query ?? '');
+        if (q.includes('i0: issue(number:')) {
+          throw new Error('must not batch-query knownClosedIssueNumber #2520');
+        }
+        return Response.json({
+          data: {
+            repository: {
+              issue: {
+                id: 'I_2338',
+                number: 2338,
+                state: 'OPEN',
+                stateReason: null,
+                body: 'Task\nBlocked by #2520',
+                author: { __typename: 'User', login: 'pycabbage' },
+                issueType: { name: 'Task' },
+                labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                blockedBy: {
+                  pageInfo: { hasNextPage: false },
+                  nodes: [{ number: 2520, state: 'OPEN' }],
+                },
+                projectItems: {
+                  nodes: [
+                    {
+                      id: 'PVTI_2338',
+                      project: { id: BRIDGE_CONFIG.projectId },
+                      fieldValueByName: { name: 'Backlog' },
+                    },
+                  ],
+                },
+                comments: { totalCount: 0, nodes: [] },
+              },
+              pullRequests: { nodes: [] },
+            },
+          },
+        });
+      },
+      async () => {
+        const snap = await fetchLiveIssueSnapshot('tok', 2338, { knownClosedIssueNumber: 2520 });
+        assert.deepEqual(
+          snap.openBlockedBy,
+          [],
+          'triggering closed blocker #2520 must be excluded from openBlockedBy under GraphQL read-after-write lag',
+        );
+        const unblocked = reconcileIssue(snap, {
+          trigger: 'blocker.closed',
+          killSwitch: false,
+          nowMs: 1_765_000_000_000,
+        });
+        assert.equal(unblocked.desiredStatus, 'In progress');
+        assert.equal(
+          unblocked.effects.some((e) => e.kind === 'dispatch-worker'),
+          true,
+          'dependent #2338 must launch immediately once lagging #2520 is excluded',
+        );
+      },
+    );
+
+    await withMockFetch(
+      async () =>
+        Response.json({
+          data: {
+            repository: {
+              issue: {
+                id: 'I_2339',
+                number: 2339,
+                state: 'OPEN',
+                stateReason: null,
+                body: 'Task',
+                author: { __typename: 'User', login: 'pycabbage' },
+                issueType: { name: 'Task' },
+                labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                blockedBy: {
+                  pageInfo: { hasNextPage: false },
+                  nodes: [
+                    { number: 2520, state: 'OPEN' },
+                    { number: 2521, state: 'OPEN' },
+                  ],
+                },
+                projectItems: { nodes: [] },
+                comments: { totalCount: 0, nodes: [] },
+              },
+              pullRequests: { nodes: [] },
+            },
+          },
+        }),
+      async () => {
+        const snap = await fetchLiveIssueSnapshot('tok', 2339, { knownClosedIssueNumber: 2520 });
+        assert.deepEqual(
+          snap.openBlockedBy,
+          [2521],
+          'lag exclusion must exclude only #2520 and preserve remaining open blocker #2521',
+        );
+      },
+    );
   });
 
   it('fetchBoardSnapshot reports truncation fail-closed (suppresses orphanAgentPrs & preserves unverified body blockers)', async () => {

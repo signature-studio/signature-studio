@@ -1445,6 +1445,13 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         });
       }
       if (method === 'GET' && u.includes('/issues/811/comments')) return Response.json(drainComments);
+      if (method === 'GET' && u.includes('/issues/910/comments')) {
+        return Response.json(
+          postedWorkerComments
+            .filter((c) => c.u.endsWith('/issues/910/comments'))
+            .map((c, idx) => ({ id: idx + 1, body: c.body })),
+        );
+      }
       if (method === 'POST' && /\/issues\/(\d+)\/labels$/.test(u) && !u.endsWith('/issues/811/labels')) {
         const num = Number(/\/issues\/(\d+)\/labels$/.exec(u)[1]);
         outageLabelsAdded.set(num, [...(outageLabelsAdded.get(num) ?? []), ...(body?.labels ?? [])]);
@@ -1531,12 +1538,36 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         env,
       );
       assert.equal((await failCloseRes.json()).dependentUnblockDeferred, true);
+      // Repeat outage webhook to verify stateless marker-scan deduplication (at most 1 delayed note!)
+      const failCloseRes2 = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: { 'x-hub-signature-256': sign('wh-safe', closePayload), 'x-github-event': 'issues' },
+          body: closePayload,
+        }),
+        env,
+      );
+      assert.equal((await failCloseRes2.json()).dependentUnblockDeferred, true);
       assert.equal(
         outageLabelsAdded.size,
         0,
         'L-117/L-126: needs-owner MUST NEVER be applied during a dependent-lookup GraphQL outage',
       );
-      assert.equal(postedWorkerComments.length, 0, 'dependent-lookup outage must not post spurious notes/dispatches');
+      const delayedNotes910 = postedWorkerComments.filter(
+        (c) =>
+          c.u.endsWith('/issues/910/comments') &&
+          c.body.includes('<!-- harness-v3:unblock-retry-delayed blocker=#910 -->'),
+      );
+      assert.equal(
+        delayedNotes910.length,
+        1,
+        'prolonged dependent-lookup outage must post strictly ONE deduplicated unblock-retry-delayed diagnostic',
+      );
+      assert.equal(
+        postedWorkerComments.some((c) => c.body.includes('"target":"worker"')),
+        false,
+        'dependent-lookup outage must not dispatch workers before lookup succeeds',
+      );
 
       // 3. Subsequent cron tick recovers BOTH: replays deferred/502-retried drain #811 ONCE (0 duplicates!)
       //    AND unblocks #920 -> In progress + worker!
@@ -3233,7 +3264,7 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
     );
 
     // (b) Dependent reconcile GraphQL outage on blocker #2521 -> defers Done, NEVER applies needs-owner
-    //     or posts spurious diagnostic comments during outage (L-117/L-126), then next cron tick recovers #2523!
+    //     (L-117/L-126) and posts strictly ONE deduplicated unblock-retry-delayed diagnostic, then next cron tick recovers #2523!
     //     Also exercises unstubbed handleScheduled -> fetchBoardSnapshot -> mapGqlPrNode (GraphQL
     //     CheckRun.annotations.totalCount = 2) dispatching codeql-annotations recheck strictly ONCE!
     const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
@@ -3465,6 +3496,13 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
       }
       if (u.includes('/search/issues')) return Response.json({ total_count: 0, items: [] });
+      if (method === 'GET' && u.includes('/issues/2521/comments')) {
+        return Response.json(
+          outageComments
+            .filter((c) => c.u.endsWith('/issues/2521/comments'))
+            .map((c, idx) => ({ id: idx + 1, body: c.body })),
+        );
+      }
       if (method === 'GET' && u.includes('/comments')) return Response.json([]);
       return Response.json({ id: 1 });
     };
@@ -3486,12 +3524,39 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         env,
       );
       assert.equal((await whOutage.json()).dependentUnblockDeferred, true);
+      // Repeated outage delivery while GraphQL is still down must deduplicate the diagnostic note (strictly 1!)
+      const whOutage2 = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: {
+            'x-hub-signature-256': sign('wh-2521', close2521),
+            'x-github-event': 'issues',
+          },
+          body: close2521,
+        }),
+        env,
+      );
+      assert.equal((await whOutage2.json()).dependentUnblockDeferred, true);
       assert.equal(
         addedLabelsByIssue.size,
         0,
         'L-117/L-126: needs-owner MUST NEVER be applied during a dependent-lookup GraphQL outage',
       );
-      assert.equal(outageComments.length, 0, 'dependent-lookup GraphQL outage must not post spurious comments');
+      const delayedNotes = outageComments.filter(
+        (c) =>
+          c.u.endsWith('/issues/2521/comments') &&
+          c.body.includes('<!-- harness-v3:unblock-retry-delayed blocker=#2521 -->'),
+      );
+      assert.equal(
+        delayedNotes.length,
+        1,
+        'prolonged dependent-lookup GraphQL outage must post strictly ONE deduplicated unblock-retry-delayed note',
+      );
+      assert.equal(
+        outageComments.length,
+        1,
+        'no other comments or worker dispatches may be posted during a dependent-lookup outage',
+      );
 
       depGqlDown = false;
       const recovered = await handleScheduled({ cron: '*/2 * * * *' }, env, {

@@ -849,6 +849,8 @@ export interface FetchLiveIssueOptions {
   inspectRestChecks?: boolean;
   incomingComment?: LiveComment | null;
   incomingReview?: LiveReview | null;
+  /** Read-after-write lag exclusion: triggering blocker issue already known to be CLOSED. */
+  knownClosedIssueNumber?: number | null;
 }
 
 /**
@@ -973,6 +975,13 @@ export const fetchLiveIssueSnapshot = async (
   const bbConn = issue.blockedBy;
   let openNative: number[];
   const knownClosed = new Set<number>();
+  const closedTriggerNum =
+    typeof options?.knownClosedIssueNumber === "number" &&
+    Number.isInteger(options.knownClosedIssueNumber) &&
+    options.knownClosedIssueNumber > 0
+      ? options.knownClosedIssueNumber
+      : null;
+  if (closedTriggerNum !== null) knownClosed.add(closedTriggerNum);
   const bbReadable =
     bbConn &&
     Array.isArray(bbConn.nodes) &&
@@ -981,11 +990,16 @@ export const fetchLiveIssueSnapshot = async (
   if (bbReadable) {
     openNative = [];
     for (const b of bbConn.nodes!) {
-      if (b!.state?.toUpperCase() === "CLOSED") knownClosed.add(b!.number!);
-      else openNative.push(b!.number!);
+      if (b!.state?.toUpperCase() === "CLOSED" || b!.number === closedTriggerNum) {
+        knownClosed.add(b!.number!);
+      } else {
+        openNative.push(b!.number!);
+      }
     }
   } else {
-    openNative = await fetchOpenBlockedBy(token, issueNumber, budget);
+    openNative = (await fetchOpenBlockedBy(token, issueNumber, budget)).filter(
+      (n) => n !== closedTriggerNum,
+    );
   }
   const openSet = new Set<number>(openNative);
   const bodyOnly = parseBlockedByFromBody(issue.body).filter(
@@ -1934,6 +1948,43 @@ export const dispatchWorkflow = async (
     false,
     budget,
   );
+};
+
+/**
+ * Stateless deduplicated diagnostic when dependent-unblock lookup fails on a transient GitHub outage:
+ * scans issue comments for `<!-- harness-v3:unblock-retry-delayed blocker=#N -->` and posts at most once
+ * (L-117/L-126: never applies `needs-owner`; cron Step 1 retries automatically).
+ */
+export const notifyUnblockRetryDelayed = async (
+  token: string,
+  blockerIssueNumber: number,
+  detail: string,
+  budget?: SubrequestBudget,
+): Promise<boolean> => {
+  if (budget && budget.used + 3 > budget.limit) return false;
+  const marker = `${BRIDGE_CONFIG.unblockRetryDelayedPrefix}blocker=#${blockerIssueNumber} -->`;
+  try {
+    const comments = await fetchAllIssueComments(token, blockerIssueNumber, 2, budget);
+    if (comments.items.some((c) => typeof c.body === "string" && c.body.includes(marker))) {
+      return false;
+    }
+    const cleanDetail = detail.replace(/\s+/g, " ").slice(0, 200);
+    await ghRest<unknown>(
+      token,
+      "POST",
+      `/repos/${BRIDGE_CONFIG.repoFull}/issues/${blockerIssueNumber}/comments`,
+      {
+        body: `${marker}\nDependent unblock lookup for #${blockerIssueNumber} hit a transient GitHub API error (\`${cleanDetail}\`); \`needs-owner\` was not applied and the \`*/2\` cron reconciler will retry automatically.`,
+      },
+      false,
+      budget,
+    );
+    return true;
+  } catch (err) {
+    if (err instanceof SubrequestBudgetError) throw err;
+    console.error(`notifyUnblockRetryDelayed(#${blockerIssueNumber}) failed:`, err);
+    return false;
+  }
 };
 
 /**
