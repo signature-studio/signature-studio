@@ -1,17 +1,17 @@
-// topbar/rclick-chain-probe (Issue #2886): where the chain of a right click stops, at four top-bar parts on the 4k-dpr1 and 4k-dpr2 displays: the control tquickedittoolbarpanel (#1) and the three parts
-// that show no menu (Issue #2862): tnewmenu, tquickedittoolbarpanel-4 and tquickedittoolbarpanel-10. Each part is probed as topbar/rclick-centre-probe does: its centre is right clicked,
+// topbar/rclick-chain-probe (Issue #2886; the TWPControl parts were added by Issue #3118): where the chain of a right click stops, at seven top-bar parts on the 4k-dpr1 and 4k-dpr2 displays: the control tquickedittoolbarpanel (#1), the three parts
+// that show no menu (Issue #2862): tnewmenu, tquickedittoolbarpanel-4 and tquickedittoolbarpanel-10, and the three TWPControl parts: twpcontrol, twpcontrol-2 and twpcontrol-3. Each part is probed as topbar/rclick-centre-probe does: its centre is right clicked,
 // 1200 ms are waited, and the new windows are closed. The window-API trace is on from before the right click (off again at the end). The engine log's increment from its length before
 // the right click is counted: the input lines (input: WM_CONTEXTMENU, target and child), the wndproc: lines of WM_RBUTTONUP and WM_CONTEXTMENU by phase (in; out, which carries ret),
 // the menu-api lines (TrackPopupMenu, CreatePopupMenu) and the window-api CreateWindow lines. results keep the wndproc: lines (60 at most, 180 characters each), in order.
 // At the log's limit (ENGINE_LOG_LIMIT lines) the increment is read from the last 20000 lines, as traceSince does, so it can then hold lines of the earlier parts too.
-// A probe: it covers no feature. ok needs the four parts found with an area and the engine engine-idle; a menu does not change ok.
+// A probe: it covers no feature. ok needs the seven parts found with an area and the engine engine-idle; a menu does not change ok.
 import { defineScenario } from '../../lib/scenario.mjs';
 import { absoluteRect } from '../../lib/dump.mjs';
 import { closeNew, newWindows, openLids, windowTable } from '../../lib/common.mjs';
 import { sleep } from '../../lib/flow.mjs';
 import { findPart, partOf } from '../../lib/topbar.mjs';
 
-const PARTS = ['tquickedittoolbarpanel', 'tnewmenu', 'tquickedittoolbarpanel-4', 'tquickedittoolbarpanel-10'];
+const PARTS = ['tquickedittoolbarpanel', 'tnewmenu', 'tquickedittoolbarpanel-4', 'tquickedittoolbarpanel-10', 'twpcontrol', 'twpcontrol-2', 'twpcontrol-3'];
 const WAIT_MS = 1200;
 const ENGINE_LOG_LIMIT = 50000;
 const TAIL_LINES = -20000;
