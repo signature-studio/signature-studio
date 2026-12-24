@@ -561,6 +561,24 @@ int ss_sys_cs_owner(uint64_t addr)
     return owner;
 }
 
+/* Issue #3194: the holder of the section at `addr` for the boot-sched diagnosis (ss_thread.c), read only: its guest thread index (-1 when the section is free or unknown), and in
+ * *os_held whether an OS worker holds it. Unlike ss_sys_cs_owner it reports an OS worker's index too; the scheduler keeps using ss_sys_cs_owner. */
+int ss_sys_cs_holder(uint64_t addr, int *os_held)
+{
+    ss_cs_slot *s;
+    int owner = -1;
+
+    *os_held = 0;
+    ss_spin_lock(&ss_cs_lock);
+    s = ss_cs_find(addr);
+    if (s && s->recursion > 0) {
+        owner = (int)s->owner;
+        *os_held = s->owner_os != 0;
+    }
+    ss_spin_unlock(&ss_cs_lock);
+    return owner;
+}
+
 void ss_imp_LeaveCriticalSection(void)
 {
     uint64_t a = ss_cs_arg("LeaveCriticalSection");
