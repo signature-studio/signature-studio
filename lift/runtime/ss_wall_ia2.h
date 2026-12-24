@@ -14,14 +14,14 @@ void ss_imp_GetKeyNameTextW(void);
 /* LoadLibraryW with a relative path that the virtual volume is read as not holding (wall ia2-W21): 1 when the name (n code units) is in the list */
 int ss_ia2_path_absent(const uint16_t *u, size_t n);
 
-/* kernel32!GetPrivateProfileStringW (wall ia2-W17), the parser alone (ss_wall_ia2v.c): data = the file's bytes (ASCII), app / key NULL = list the sections / the keys; writes at most nsize units (nsize >= 3) as the Learn page says
+/* kernel32!GetPrivateProfileStringW (wall ia2-W17), the parser alone (ss_wall_ia2v.c): data = the file's bytes (UTF-8, UTF-16 or CP1252), app / key NULL = list the sections / the keys; writes at most nsize units (nsize >= 3) as the Learn page says
  * and returns the count it gives. */
 size_t ss_ia2_ini_get(const uint8_t *data, size_t n, const uint16_t *app, const uint16_t *key, const uint16_t *def, uint16_t *out, uint32_t nsize);
 void ss_imp_GetPrivateProfileStringW(void);
 /* kernel32!GetPrivateProfileIntA (Issue #1512, the ANSI integer reader of the same file; see ss_wall_ia2v.c) */
 void ss_imp_GetPrivateProfileIntA(void);
-/* kernel32!WritePrivateProfileStringW (wall ia2-W30): the text editing alone (out gets the new file; returns its size) and the API; see ss_wall_ia2v.c */
-size_t ss_ia2_ini_put(const uint8_t *in, size_t n, const uint16_t *app, const uint16_t *key, const uint16_t *str, uint8_t *out, size_t cap);
+/* kernel32!WritePrivateProfileStringW (wall ia2-W30): the text editing alone (returns the new file, malloc'd, its size in *outn) and the API; see ss_wall_ia2v.c */
+uint8_t *ss_ia2_ini_put(const uint8_t *in, size_t n, const uint16_t *app, const uint16_t *key, const uint16_t *str, size_t *outn);
 void ss_imp_WritePrivateProfileStringW(void);
 
 /* user32!MessageBoxW (wall ia2-W28): a modal box, a host window of ss_win.c whose owner is disabled while it is shown (Issue #2566); on an OS worker thread it stops by name; see ss_wall_ia2.c */

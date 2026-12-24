@@ -3757,6 +3757,12 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
         "ss_imp_midiOutMessage",
         "jmp_imp:midiOutMessage",
     ),
+    (
+        "kernel32.dll",
+        "GetFileInformationByHandleEx",
+        "ss_imp_GetFileInformationByHandleEx",
+        "jmp_imp:GetFileInformationByHandleEx",
+    ),
 ];
 
 /// First pseudo-VA handed out by GetProcAddress (docs/decisions/0015-virtual-modules.md). Row `k` of

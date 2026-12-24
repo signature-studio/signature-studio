@@ -115,7 +115,7 @@ typedef struct {
 } ss_realmod_path_entry;
 extern const ss_realmod_path_entry ss_realmod_path_table[];
 extern const uint64_t ss_realmod_path_count;
-/* Index of the real module for the path u[0..n), or -1 (no entry matches, or the path has a non-ASCII unit). */
+/* Index of the real module for the path u[0..n), or -1 (no entry matches, or the path is not a name of the volume: ss_rt_path_parse refuses it). */
 int ss_realmod_find_path(const uint16_t *u, size_t n) SS_REALMOD_REF;
 
 /* Issue #1499 (Phase B): a program of the table is an .exe image (its PE Characteristics have no IMAGE_FILE_DLL) whose path-table suffix ends in ".exe". ShellExecuteW and ShellExecuteExW

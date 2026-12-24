@@ -16,6 +16,7 @@
 #include "ss_dispatch.h"
 #include "ss_modules.h"
 #include "ss_realmod.h"
+#include "ss_realmod_path.h"
 #include "ss_seh.h"
 #include "ss_sse.h"
 #include "ss_x87.h"
@@ -118,34 +119,11 @@ static void table_check(const char *api)
 const ss_realmod_path_entry ss_realmod_path_table[] __attribute__((weak)) = { { NULL, NULL } };
 const uint64_t ss_realmod_path_count __attribute__((weak)) = 0;
 
-/* The path-table entry whose suffix the path u[0..n) ends with (the rule of ss_realmod_find_path), or -1. Runs of '\' (and '/') are one separator
- * (a path written as ProgramData\\Kilohearts\HeartCore.core_64 names the same file as the single-separator form). */
+/* The path-table entry whose suffix the path u[0..n) ends with (the rule of ss_realmod_find_path, ss_realmod_path.h), or -1. Runs of '\' (and '/') are one separator
+ * (the volume's normalizer), so a path written as ProgramData\\Kilohearts\HeartCore.core_64 names the same file as the single-separator form. */
 static int path_entry_of(const uint16_t *u, size_t n)
 {
-    char buf[520];
-    size_t i, k, m = 0;
-    uint64_t e;
-    if (n == 0 || n >= sizeof buf) return -1;
-    for (i = 0; i < n; i++) {
-        uint16_t c = u[i];
-        if (c > 0x7f) return -1;
-        if (c >= 'A' && c <= 'Z') c = (uint16_t)(c - 'A' + 'a');
-        if (c == '/') c = '\\';
-        if (c == '\\' && m > 0 && buf[m - 1] == '\\') continue;
-        buf[m++] = (char)c;
-    }
-    buf[m] = 0;
-    n = m;
-    for (e = 0; e < ss_realmod_path_count; e++) {
-        const char *suf = ss_realmod_path_table[e].suffix;
-        size_t sl = strlen(suf);
-        if (sl > n) continue;
-        k = n - sl;
-        if (strcmp(buf + k, suf) != 0) continue;
-        if (k > 0 && buf[k - 1] != '\\') continue;
-        return (int)e;
-    }
-    return -1;
+    return ss_realmod_path_index(u, n, ss_realmod_path_table, ss_realmod_path_count);
 }
 
 int ss_realmod_find_path(const uint16_t *u, size_t n)
