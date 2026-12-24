@@ -432,6 +432,45 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
       });
       assert.equal(truncComments.dispatch, null);
       assert.equal(truncComments.reason, 'comments-truncated');
+
+      // 8. Truncated prefetchedChecks MUST refetch via REST /check-runs (mirroring comments path) so
+      //    cron/recheck Dependabot PRs with >50 check runs are not permanently stuck checks-truncated-fail-closed!
+      let restChecksFetched = 0;
+      const recheckPosts = [];
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (u.endsWith('/pulls/42')) return Response.json(validPr({ changed_files: 1 }));
+        if (u.includes('/pulls/42/files')) {
+          return Response.json([{ filename: 'app/package-lock.json', status: 'modified' }]);
+        }
+        if (u.includes(`/commits/${SHA1}/check-runs`)) {
+          restChecksFetched++;
+          return Response.json({
+            total_count: 1,
+            check_runs: [
+              { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+            ],
+          });
+        }
+        if (method === 'POST' && u.endsWith('/issues/42/comments')) {
+          recheckPosts.push(JSON.parse(String(init.body)).body);
+          return Response.json({ id: 99 });
+        }
+        return Response.json([]);
+      };
+      const ciPrior = bridgeComment(
+        { target: 'dependabot-ci', pr: 42, head_sha: SHA1, idempotency_key: `dependabot:ci:42:${SHA1}` },
+        T0 - 300_000,
+      );
+      const refetchedRecheck = await processDependabotWebhook('tok', {}, 'recheck', 42, SHA1, T0, {
+        prefetchedComments: [ciPrior],
+        prefetchedCommentsTruncated: false,
+        prefetchedChecks: { runs: [], truncated: true },
+      });
+      assert.equal(restChecksFetched, 1, 'truncated prefetchedChecks must trigger REST /check-runs refetch');
+      assert.equal(refetchedRecheck.dispatch, 'recheck');
+      assert.equal(recheckPosts.length, 1);
     } finally {
       globalThis.fetch = prevFetch;
     }

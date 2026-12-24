@@ -319,7 +319,9 @@ export const processDependabotWebhook = async (
     }
     if (mode === "verify-failure") {
       const runsResp =
-        options?.prefetchedChecks ?? (await fetchCommitCheckRuns(token, headSha, 5, budget));
+        options?.prefetchedChecks && !options.prefetchedChecks.truncated
+          ? options.prefetchedChecks
+          : await fetchCommitCheckRuns(token, headSha, 5, budget);
       const verified = hasFatalCheckRunOnSha(runsResp.runs, runsResp.truncated);
       if (runsResp.truncated) return { dispatch: null, reason: "unverified-check-runs" };
       if (verified.pending) return { dispatch: null, reason: "checks-pending" };
@@ -363,7 +365,7 @@ export const processDependabotWebhook = async (
 
   const [pagedFiles, checksResp] = await Promise.all([
     fetchAllPullFiles(token, prNumber, MAX_PULL_FILE_PAGES, budget),
-    options?.prefetchedChecks
+    options?.prefetchedChecks && !options.prefetchedChecks.truncated
       ? Promise.resolve(options.prefetchedChecks)
       : fetchCommitCheckRuns(token, headSha, 5, budget),
   ]);

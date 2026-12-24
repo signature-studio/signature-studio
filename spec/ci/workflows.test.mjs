@@ -804,6 +804,30 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
       false,
       'first occurrence on page 11 must still be allowed',
     );
+
+    // Timeout / stall fail-open: fetchIssueCommentsForDedup passes an AbortSignal and returns null
+    // when a stalled fetch is aborted so legitimate dispatches are never killed by job timeout!
+    let sawSignal = false;
+    let aborted = false;
+    const hangingFetch = (_url, init) => {
+      sawSignal = Boolean(init?.signal);
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          aborted = true;
+          reject(init.signal.reason ?? new Error('aborted'));
+        });
+      });
+    };
+    const stalledResult = await fetchIssueCommentsForDedup(
+      'signature-studio/signature-studio',
+      42,
+      'tok',
+      hangingFetch,
+      { perRequestTimeoutMs: 25, totalTimeoutMs: 200 },
+    );
+    assert.equal(sawSignal, true, 'fetchIssueCommentsForDedup must pass AbortSignal to fetch');
+    assert.equal(aborted, true, 'stalled fetch must be aborted by per-request timeout');
+    assert.equal(stalledResult, null, 'aborted dedup lookup must fail open (return null)');
   });
 
   it('resolve-review-pr.mjs validates open same-repo non-dependabot PRs and maps modes cleanly', async () => {

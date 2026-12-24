@@ -203,7 +203,10 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
           false,
           'L-103: created body must contain zero legacy harness-v2 markers',
         );
-        assert.equal(parseClientErrorIssueBody(body700).fingerprint, r1.fingerprint);
+        const parsed700 = parseClientErrorIssueBody(body700);
+        assert.equal(parsed700.fingerprint, r1.fingerprint);
+        assert.equal(parsed700.bodyKind, 'engine-trap', 'default engine-trap body must parse bodyKind=engine-trap');
+        assert.equal(parsed700.kind, 'engine-trap', 'default engine-trap body must parse kind=engine-trap');
         assert.equal((comments.get(700) ?? []).length, 1);
 
         // 2. Immediate duplicate -> durably increments Occurrences to 2 in GitHub (ZERO lost counts, ZERO KV!)
@@ -507,8 +510,10 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
           env,
         );
         assert.equal(pageRes.ok, true);
+        assert.equal(pageRes.action, 'created');
         const pageCreated = createdBodies.get(pageRes.issueNumber);
         const parsedPage = parseClientErrorIssueBody(pageCreated.body);
+        assert.equal(parsedPage.bodyKind, 'page-error');
         assert.equal(parsedPage.kind, 'page-error');
         assert.equal(parsedPage.message, 'Script error.');
         const probeValid = validateNotPlannedClientError({
@@ -523,7 +528,11 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
         // 2. Engine trap body MUST fail closed against not_planned even with invalid_probe category.
         const trapRes = await handleClientErrorReport(basePayload(), env);
         assert.equal(trapRes.ok, true);
+        assert.equal(trapRes.action, 'created');
         const trapCreated = createdBodies.get(trapRes.issueNumber);
+        const parsedTrap = parseClientErrorIssueBody(trapCreated.body);
+        assert.equal(parsedTrap.bodyKind, 'engine-trap');
+        assert.equal(parsedTrap.kind, 'engine-trap');
         const trapRejected = validateNotPlannedClientError({
           verdictObj: {
             category: 'invalid_probe',

@@ -291,7 +291,7 @@ export const parseIssueTimeline = (
 
     if (isTrustedOperator(login) && OPERATOR_RESET_RE.test(trimmed)) {
       // Never clear an active non-stale (<= 180m) in-flight run via `@oc-bridge reset`
-      // (matches base state-machine.ts Backlog/Halted-only reset guard; stale >180m runs remain resettable).
+      // (only Backlog/Halted or stale >180m runs remain resettable).
       if (!isRunInFlightAt(c.createdAtMs)) {
         resetCycle(false, c.createdAtMs);
       }
@@ -1417,8 +1417,8 @@ export const reconcileIssue = (
     };
   }
 
-  // Issue reopened from Done -> start a fresh execution cycle on primary (matching base
-  // state-machine.ts: resets prior substantive/identical/CR/decompose/slow counters cleanly).
+  // Issue reopened from Done -> start a fresh execution cycle on primary
+  // (resets prior substantive/identical/CR/decompose/slow counters cleanly).
   if (trigger === "issue.reopened") {
     const reopenPrefix: BridgeEffect[] = [
       {

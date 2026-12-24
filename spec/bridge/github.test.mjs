@@ -1237,6 +1237,106 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
       },
     );
 
+    // fetchBoardSnapshot hydrates truncated PR checkRuns via REST /check-runs within budget
+    let boardRestChecksFetched = 0;
+    await withMockFetch(
+      async (url, init) => {
+        const u = String(url);
+        if (u.includes(`/commits/${SHA}/check-runs`)) {
+          boardRestChecksFetched++;
+          return Response.json({
+            total_count: 2,
+            check_runs: [
+              { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+              { id: 2, name: 'Tier-1 E2E (smoke-dpr1)', status: 'completed', conclusion: 'success' },
+            ],
+          });
+        }
+        const q = String(JSON.parse(String(init.body)).query ?? '');
+        if (q.includes('issues(states: [OPEN]')) {
+          return Response.json({
+            data: {
+              repository: {
+                issues: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      id: 'I_400',
+                      number: 400,
+                      state: 'OPEN',
+                      body: 'Task',
+                      author: { __typename: 'User', login: 'pycabbage' },
+                      issueType: { name: 'Task' },
+                      labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      projectItems: { nodes: [] },
+                      comments: { totalCount: 0, nodes: [] },
+                    },
+                  ],
+                },
+              },
+            },
+          });
+        }
+        if (q.includes('pullRequests(states: [OPEN]')) {
+          return Response.json({
+            data: {
+              repository: {
+                pullRequests: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      number: 9400,
+                      isDraft: false,
+                      headRefName: 'agent/issue-400',
+                      headRefOid: SHA,
+                      baseRefName: 'main',
+                      mergeable: 'MERGEABLE',
+                      updatedAt: new Date().toISOString(),
+                      changedFiles: 1,
+                      isCrossRepository: false,
+                      headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+                      author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                      autoMergeRequest: null,
+                      mergeQueueEntry: null,
+                      reviews: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+                      comments: { totalCount: 0, nodes: [] },
+                      commits: {
+                        nodes: [
+                          {
+                            commit: {
+                              statusCheckRollup: {
+                                contexts: {
+                                  pageInfo: { hasNextPage: true },
+                                  nodes: [],
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          });
+        }
+        if (q.includes('is:closed -status:Done')) {
+          return Response.json({
+            data: { node: { items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+          });
+        }
+        return Response.json({});
+      },
+      async () => {
+        const snap = await fetchBoardSnapshot('tok', { used: 0, limit: 20 });
+        assert.equal(boardRestChecksFetched, 1, 'fetchBoardSnapshot must hydrate truncated PR checkRuns via REST');
+        assert.equal(snap.openIssues[0].openPr.checkRunsTruncated, false);
+        assert.equal(snap.openIssues[0].openPr.checkRuns.length, 2);
+      },
+    );
+
     await withMockFetch(
       async (_url, init) => {
         const q = String(JSON.parse(String(init.body)).query ?? '');

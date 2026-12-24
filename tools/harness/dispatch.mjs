@@ -146,20 +146,37 @@ function parseNextLink(linkHeader) {
   return null;
 }
 
-export async function fetchIssueCommentsForDedup(repo, issueNumber, token, fetchImpl = fetch) {
+const DEFAULT_DEDUP_REQ_TIMEOUT_MS = 15_000;
+const DEFAULT_DEDUP_TOTAL_TIMEOUT_MS = 60_000;
+const DEFAULT_DEDUP_MAX_PAGES = 50;
+
+export async function fetchIssueCommentsForDedup(repo, issueNumber, token, fetchImpl = fetch, options = {}) {
+  const perRequestTimeoutMs = options.perRequestTimeoutMs ?? DEFAULT_DEDUP_REQ_TIMEOUT_MS;
+  const totalTimeoutMs = options.totalTimeoutMs ?? DEFAULT_DEDUP_TOTAL_TIMEOUT_MS;
+  const maxPages = options.maxPages ?? DEFAULT_DEDUP_MAX_PAGES;
+  const deadline = Date.now() + totalTimeoutMs;
   const all = [];
   let url = `https://api.github.com/repos/${repo}/issues/${issueNumber}/comments?per_page=100&page=1`;
   const seenUrls = new Set();
-  while (url) {
+  for (let pageCount = 0; url && pageCount < maxPages; pageCount++) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) return null;
     if (seenUrls.has(url)) return null;
     seenUrls.add(url);
-    const res = await fetchImpl(url, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'application/vnd.github+json',
-        'User-Agent': 'signature-studio-dispatch',
-      },
-    });
+    const reqTimeout = Math.min(perRequestTimeoutMs, remainingMs);
+    let res;
+    try {
+      res = await fetchImpl(url, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'signature-studio-dispatch',
+        },
+        signal: AbortSignal.timeout(reqTimeout),
+      });
+    } catch {
+      return null;
+    }
     if (!res.ok) return null;
     const batch = await res.json();
     if (!Array.isArray(batch)) return null;

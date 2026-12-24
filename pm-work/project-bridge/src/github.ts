@@ -1329,7 +1329,7 @@ export const fetchBoardSnapshot = async (
                 nodes {
                   commit {
                     statusCheckRollup {
-                      contexts(first: 35) {
+                      contexts(first: 50) {
                         pageInfo { hasNextPage }
                         nodes {
                           ... on CheckRun {
@@ -1485,6 +1485,23 @@ export const fetchBoardSnapshot = async (
   );
   const agentPrByIssue = new Map<number, LivePrSnapshot>();
   const dependabotPrs: BoardDependabotPr[] = [];
+  const hydrateTruncatedPrChecks = async (mapped: LivePrSnapshot): Promise<LivePrSnapshot> => {
+    if (!mapped.checkRunsTruncated || budget.used + 4 > budget.limit) return mapped;
+    try {
+      const restRuns = await fetchCommitCheckRuns(token, mapped.headSha, 3, budget);
+      return {
+        ...mapped,
+        checkRuns: restRuns.runs,
+        checkRunsTruncated: restRuns.truncated,
+        hasCodeQlAnnotations: hasCodeQlCheckAnnotations(restRuns.runs),
+      };
+    } catch (err) {
+      if (err instanceof SubrequestBudgetError) return mapped;
+      console.error(`fetchBoardSnapshot REST check-run fallback(#${mapped.prNumber}) failed:`, err);
+      return mapped;
+    }
+  };
+
   for (const prNode of rawPrs) {
     const login = normalizeGraphqlActorLogin(prNode.author);
     if (
@@ -1497,8 +1514,9 @@ export const fetchBoardSnapshot = async (
       typeof prNode.number === "number" &&
       typeof prNode.headRefOid === "string"
     ) {
-      const mapped = mapGqlPrNode(prNode);
-      if (mapped) {
+      const rawMapped = mapGqlPrNode(prNode);
+      if (rawMapped) {
+        const mapped = await hydrateTruncatedPrChecks(rawMapped);
         dependabotPrs.push({
           prNumber: mapped.prNumber,
           authorLogin: login ?? "",
@@ -1520,8 +1538,9 @@ export const fetchBoardSnapshot = async (
     }
     const issueNum = parseAgentIssueNumber(prNode.headRefName);
     if (issueNum && isVerifiedSameRepoAgentPr(prNode, issueNum)) {
-      const mapped = mapGqlPrNode(prNode);
-      if (mapped && !agentPrByIssue.has(issueNum)) {
+      const rawMapped = mapGqlPrNode(prNode);
+      if (rawMapped && !agentPrByIssue.has(issueNum)) {
+        const mapped = await hydrateTruncatedPrChecks(rawMapped);
         agentPrByIssue.set(issueNum, mapped);
       }
     }

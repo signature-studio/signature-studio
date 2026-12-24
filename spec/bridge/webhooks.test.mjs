@@ -3268,18 +3268,58 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       { kind: 'client-error-redrive', issueNumber: 808, rearm: true },
     );
 
-    const infra8Comments = Array.from({ length: 8 }, (_, idx) => [
+    // 7-failure non-halt boundary (failures 1..7 stay Ready with 0 needs-owner; only the 8th halts infra_loop!)
+    const infra7Comments = Array.from({ length: 7 }, (_, idx) => [
       {
         authorLogin: BOT_LOGINS.bridge,
         body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 2399, attempt: idx + 1, model_tier: 'primary', idempotency_key: `worker:2399:${idx + 1}` })} -->`,
-        createdAtMs: T0 - (30 - idx) * 60_000,
+        createdAtMs: T0 - (7 - idx) * 60_000 + 25_000,
       },
       {
         authorLogin: BOT_LOGINS.worker,
         body: `<!-- harness-v3:report ${JSON.stringify({ event: 'worker.failed', issue: 2399, attempt: idx + 1, stage: 'infra', signature: 'aaaa1111bbbb2222', idempotency_key: `worker:2399:${idx + 1}` })} -->`,
-        createdAtMs: T0 - (30 - idx) * 60_000 + 5_000,
+        createdAtMs: T0 - (7 - idx) * 60_000 + 40_000,
       },
     ]).flat();
+    const infra7Res = reconcileIssue(
+      {
+        issueNumber: 2399,
+        nodeId: 'I_2399',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_2399',
+        projectStatus: 'In progress',
+        comments: infra7Comments,
+        openPr: null,
+      },
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(infra7Res.haltedReason, undefined, '7 consecutive identical stage=infra failures MUST NOT halt');
+    assert.equal(infra7Res.desiredStatus, 'Ready');
+    assert.equal(infra7Res.reason, 'infra-backoff');
+    assert.equal(
+      infra7Res.effects.some((e) => e.kind === 'add-label' && e.label === BRIDGE_CONFIG.needsOwnerLabel),
+      false,
+      '7 consecutive identical stage=infra failures MUST NOT add needs-owner',
+    );
+
+    const infra8Comments = [
+      ...infra7Comments,
+      {
+        authorLogin: BOT_LOGINS.bridge,
+        body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 2399, attempt: 8, model_tier: 'primary', idempotency_key: 'worker:2399:8' })} -->`,
+        createdAtMs: T0 - 15_000,
+      },
+      {
+        authorLogin: BOT_LOGINS.worker,
+        body: `<!-- harness-v3:report ${JSON.stringify({ event: 'worker.failed', issue: 2399, attempt: 8, stage: 'infra', signature: 'aaaa1111bbbb2222', idempotency_key: 'worker:2399:8' })} -->`,
+        createdAtMs: T0 - 5_000,
+      },
+    ];
     const infraLoopRes = reconcileIssue(
       {
         issueNumber: 2399,
