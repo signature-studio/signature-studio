@@ -11,16 +11,21 @@ import {
   takeSessionLock,
 } from '../../src/engine/start-state.ts';
 
-/** the Web Locks of one browser: a name is held by one page at a time; a request that asks not to wait gets null when it is held */
+/** the Web Locks of one browser: a name is held by one page at a time; a request for a held name waits in line, and is granted when the holder's callback has settled (the holder lets go) */
 function browserLocks(): LockManager {
-  const held = new Set<string>();
-  const request = (name: string, _options: LockOptions, callback: (lock: Lock | null) => unknown): Promise<unknown> => {
-    if (held.has(name)) return Promise.resolve(callback(null));
-    held.add(name);
-    return Promise.resolve(callback({ name, mode: 'exclusive' } as Lock));
+  const lines = new Map<string, Promise<unknown>>();
+  const request = (name: string, ...args: unknown[]): Promise<unknown> => {
+    const callback = args[args.length - 1] as (lock: Lock) => unknown;
+    const granted = (lines.get(name) ?? Promise.resolve()).then(() => callback({ name, mode: 'exclusive' } as Lock));
+    const done = granted.catch(() => undefined);
+    lines.set(name, done);
+    return granted;
   };
   return { request } as unknown as LockManager;
 }
+
+/** lets the promises that are ready run: a timer fires after them */
+const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe('stateAfterFirstPixel', () => {
   it('the first pixel before the first idle: the page is running', () => {
@@ -37,22 +42,44 @@ describe('stateAfterFirstPixel', () => {
 });
 
 describe('session lock (WEB-06)', () => {
-  it('the first tab takes the session lock by its name, without waiting', async () => {
-    const asked: { name: string; ifAvailable: boolean | undefined }[] = [];
+  it('the session lock is asked for by its name, with no options: the request waits for it', async () => {
+    const requests: unknown[][] = [];
     const locks = {
-      request: (name: string, options: LockOptions, callback: (lock: Lock | null) => unknown) => {
-        asked.push({ name, ifAvailable: options.ifAvailable });
+      request: (...args: unknown[]) => {
+        requests.push(args);
+        const callback = args[args.length - 1] as (lock: Lock) => unknown;
         return Promise.resolve(callback({} as Lock));
       },
     } as unknown as LockManager;
-    await expect(takeSessionLock(locks)).resolves.toBe(true);
-    expect(asked).toEqual([{ name: SESSION_LOCK_NAME, ifAvailable: true }]);
+    await takeSessionLock(locks);
+    expect(requests).toEqual([[SESSION_LOCK_NAME, expect.any(Function)]]);
   });
 
-  it('a second tab is refused at once while the first one holds the lock', async () => {
+  it('the first tab holds the lock once the request is granted', async () => {
     const locks = browserLocks();
-    await expect(takeSessionLock(locks)).resolves.toBe(true);
-    await expect(takeSessionLock(locks)).resolves.toBe(false);
+    await expect(takeSessionLock(locks)).resolves.toBeUndefined();
+  });
+
+  it('a second tab waits while the first one holds the lock, and goes on once the first one lets it go', async () => {
+    const locks = browserLocks();
+    let letGo!: () => void;
+    const firstTab = locks.request(
+      SESSION_LOCK_NAME,
+      () =>
+        new Promise<void>((resolve) => {
+          letGo = resolve;
+        }),
+    );
+    let started = false;
+    const secondTab = takeSessionLock(locks).then(() => {
+      started = true;
+    });
+    await settle();
+    expect(started).toBe(false);
+    letGo();
+    await secondTab;
+    expect(started).toBe(true);
+    await firstTab;
   });
 
   it('a request the browser fails rejects, so that the start stops with its message', async () => {
@@ -61,28 +88,20 @@ describe('session lock (WEB-06)', () => {
   });
 });
 
-describe('boot takes the session lock before the storage and the engine (WEB-06)', () => {
+describe('boot takes the session lock before the storage and the engine, and waits for it (WEB-06)', () => {
   const main = readFileSync(new URL('../../src/main.ts', import.meta.url), 'utf8');
   const boot = main.slice(main.indexOf('async function boot()'), main.indexOf('\nvoid boot();'));
   const lock = boot.indexOf('takeSessionLock(navigator.locks)');
 
-  it('a tab that does not get the lock returns before the storage, the downloads and the engine start', () => {
-    expect(boot).toContain('if (!(await takeSessionLock(navigator.locks)))');
-    const refused = boot.indexOf('return;', lock);
-    expect(refused).toBeGreaterThan(lock);
+  it('a tab waits for the session lock before the storage, the downloads and the engine start', () => {
+    expect(boot).toContain('await takeSessionLock(navigator.locks);');
     const starts = ['checkPersistentStorage()', 'AssetStore.open()', 'fetchManifest(', 'new Worker(', 'client.init('];
-    for (const start of starts) expect(boot.indexOf(start)).toBeGreaterThan(refused);
+    for (const start of starts) expect(boot.indexOf(start)).toBeGreaterThan(lock);
   });
 
-  it('the refusal says how to start once the other tab is closed (no takeover: boot runs once per page)', () => {
-    const refused = boot.indexOf('return;', lock);
-    expect(boot.slice(lock, refused)).toContain('close it and reload this one');
-  });
-
-  it('the refusal is shown in the error note only: it is not reported as a failure, and sends no end beacon (L-129)', () => {
-    const refused = boot.indexOf('return;', lock);
-    expect(boot.slice(lock, refused)).toContain('showStopNote(');
-    expect(boot.slice(lock, refused)).not.toMatch(/showError\(|\.report\(|beacons\.end\(/);
+  it('a tab that waits shows no note of its own and reports nothing: the wait is not a failure (L-106, L-129)', () => {
+    const waiting = boot.slice(lock, boot.indexOf('checkPersistentStorage()'));
+    expect(waiting).not.toMatch(/showStopNote\(|showError\(|\.report\(|beacons\.end\(|setState\(|return;/);
   });
 });
 

@@ -5,21 +5,17 @@ export function stateAfterFirstPixel(current: string): string {
   return current === 'loaded' || current === 'running' ? 'running' : current;
 }
 
-/** WEB-06: the Web Locks name of the page session. The tab that holds it runs the engine on the session's files; another tab finds it taken */
+/** WEB-06: the Web Locks name of the page session. The tab that holds it runs the engine on the session's files; another tab waits for it */
 export const SESSION_LOCK_NAME = 'signature-studio-session';
 
 /**
- * WEB-06: takes the session lock without waiting. Resolves true when this page holds it (it is kept for the life of the page: the browser lets it go when the page is left), false when another tab holds it.
+ * WEB-06: takes the session lock, waiting while another tab holds it. Resolves when this page holds the lock (it is kept for the life of the page: the browser lets it go when the page is left), so a tab opened later starts once the tab before it has closed. Rejects when the browser cannot take the lock.
  */
-export function takeSessionLock(locks: LockManager): Promise<boolean> {
-  return new Promise<boolean>((resolve, reject) => {
+export function takeSessionLock(locks: LockManager): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
     locks
-      .request(SESSION_LOCK_NAME, { ifAvailable: true }, (lock) => {
-        if (lock === null) {
-          resolve(false);
-          return undefined;
-        }
-        resolve(true);
+      .request(SESSION_LOCK_NAME, () => {
+        resolve();
         return new Promise<void>(() => undefined);
       })
       .catch(reject);
