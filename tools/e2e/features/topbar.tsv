@@ -40,7 +40,7 @@ topbar/rclick/tquickedittoolbarpanel-12	rclick	TQuickEditToolbarPanel #12	コン
 topbar/wheel/twpcontrol	wheel	TWPControl #	部品の画素が変わる(ホイールの効果)	scenarios/topbar/wheel-twpcontrol.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)
 topbar/wheel/twpcontrol-2	wheel	TWPControl #-2	部品の画素が変わる(ホイールの効果)	scenarios/topbar/wheel-twpcontrol-2.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)
 topbar/wheel/twpcontrol-3	wheel	TWPControl #-3	部品の画素が変わる(ホイールの効果)	scenarios/topbar/wheel-twpcontrol-3.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)
-topbar/wheel/tquickedittoolbar	wheel	TQuickEditToolBar #1	部品の画素が変わる(ホイールの効果)	scenarios/topbar/wheel-tquickedittoolbar.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)
+topbar/wheel/tquickedittoolbar	wheel	TQuickEditToolBar #1	部品の画素が変わる(ホイールの効果)	scenarios/topbar/wheel-tquickedittoolbar.mjs (wheelByAreas: 部品の中心。区域ごとに、入力なしの区域と比べる)
 topbar/wheel/tquickedittoolbar-2	wheel	TQuickEditToolBar #2	部品の画素が変わる(ホイールの効果)	scenarios/topbar/wheel-tquickedittoolbar-2.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)
 topbar/wheel/tquickedittoolbarpanel	wheel	TQuickEditToolbarPanel #1	部品の画素が変わる(ホイールの効果)	scenarios/topbar/wheel-tquickedittoolbarpanel.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)
 topbar/wheel/tquickedittoolbarpanel-2	wheel	TQuickEditToolbarPanel #2	部品の画素が変わる(ホイールの効果)	scenarios/topbar/wheel-tquickedittoolbarpanel-2.mjs (partOperation: 部品の中心。ウィンドウ一覧の矩形)
