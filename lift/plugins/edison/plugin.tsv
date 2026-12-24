@@ -1,0 +1,3 @@
+# Edison_x64.dll（Issue #2360、#1994 の前提）: 内蔵のエフェクト Edison の本体。hook・args（--pdata）・omit は #1994 の本体行と同じ。基底は inputs/plugin-bases.tsv の末尾の行（0x38cd0000。ffmpeg の閉包 0x33770000〜0x38cd0000 の後ろ。0x33770000 は ffmpeg の行と重なるため使えない）。基底 0x23B40000 のときに起きた間接 call の停止（先 0x24069780 = RVA 0x529780）の原因は特定していないが、基底 0x38cd0000 の plugin-run edison は停止しない（scene (c): instantiated・processed true、engineStop null）。このため seeds.tsv・rva-tables.txt は置かない。
+key	guest	role	sha256	size	hook	args	omit
+effects.edison.edison_x64.dll	Plugins\Fruity\Effects\Edison\Edison_x64.dll	本体	f91030e9aacbb280707f8ec3608af627adddac94621e50afccf1421a89108cb0	6223360	rva:0x1b7b0,0x393b0,0x393d0	--pdata	-
