@@ -1458,7 +1458,7 @@ static void call_slot(unsigned iface, unsigned k)
             /* Issue #1483: the controller draws nothing, so the area it covers takes the desk's colour until the page's face covers it */
             if (ss_win_fill_unpainted) {
                 uint64_t painted = ss_win_fill_unpainted(o->hwnd, o->bounds[0], o->bounds[1], o->bounds[2], o->bounds[3], (SS_DESK_BACKGROUND_R << 16) | (SS_DESK_BACKGROUND_G << 8) | SS_DESK_BACKGROUND_B);
-                wlog(s->name, in, "id=%u painted %llu pixels with the desk colour (no window painted them)", (unsigned)o->id, (unsigned long long)painted);
+                wemit(o->id, s->name, in, "painted %llu pixels with the desk colour (no window painted them)", (unsigned long long)painted);
             }
         }
         break;
@@ -1470,7 +1470,7 @@ static void call_slot(unsigned iface, unsigned k)
         break;
     case K_PUT_HWND:
         o->hwnd = a2;
-        wlog(s->name, in, "id=%u hwnd=%#llx", (unsigned)o->id, (unsigned long long)a2);
+        wemit(o->id, s->name, in, "hwnd=%#llx", (unsigned long long)a2);
         if (o->bounds_set && !o->closed) emit_bounds(o);
         break;
     case K_NOTIFY_POS:

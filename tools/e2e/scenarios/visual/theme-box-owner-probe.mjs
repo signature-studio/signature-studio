@@ -3,7 +3,7 @@
 // the top-level windows over it (drawing order, 1 = bottom), the topmost window at the Dark tile, and the engine log's WebView2 lines (put_Bounds, the painted
 // pixels of K_PUT_RECT, fle: webview2 area). The last note gives the origin of the box, by originOf.
 // Then the Dark tile is pressed (pickTheme, Issue #2852) and, with the Settings window closed, the box is read again with the same notes ('after Dark press'),
-// so that each note of 'no press' pairs with the note of the same text after the press.
+// so that each note of 'no press' pairs with the note of the same text after the press. The Ash sample tile is read in 'no press' as the Dark tile is (Issue #3099).
 import { defineScenario } from '../../lib/scenario.mjs';
 import { absoluteRect, subtree } from '../../lib/dump.mjs';
 import { picture } from '../../lib/common.mjs';
@@ -11,7 +11,7 @@ import { sleep } from '../../lib/flow.mjs';
 import { closeSettings, openSettingsPage, pickTheme, tileOfTheme, tilePoint } from '../../lib/visual.mjs';
 
 const SETTINGS = 'TMIDIForm', GRID = 'TQuickStringGrid', SCROLLER = 'TQuickScrollBoxScroller';
-const PRESSED = 'Dark';
+const PRESSED = 'Dark', SAMPLE = 'Ash';
 const NO_PRESS = 'no press', AFTER_PRESS = `after ${PRESSED} press`;
 const DESK = [5, 7, 10];
 const BOX = { x: 1686, y: 803, w: 468, h: 599 };
@@ -68,7 +68,13 @@ function deskExtent(pic, r) {
  * A controller that is closed (its Close line, uncapped) is dropped from the bounds: it cannot cover the box any more. */
 async function engineLog(guest, mark) {
   const all = (await guest.ev('window.__app.engineLog()')) ?? [];
-  const bounds = new Map(), hwnd = new Map(), painted = [], area = [], closed = [], startupThemes = new Set(), themes = new Set();
+  // the hwnd of each id over the whole log: its put_ParentWindow line may come after the id's painted line
+  const hwnd = new Map();
+  for (const raw of all) {
+    const m = HWND.exec(String(raw));
+    if (m) hwnd.set(m[1], m[2]);
+  }
+  const bounds = new Map(), painted = [], area = [], closed = [], startupThemes = new Set(), themes = new Set();
   let cap = null;
   all.forEach((raw, i) => {
     const l = String(raw);
@@ -84,8 +90,6 @@ async function engineLog(guest, mark) {
       closed.push({ i, line: l, id: m[1] });
     } else if ((m = PAINTED.exec(l))) {
       painted.push({ i, here: i >= mark, line: l, id: m[1], pixels: Number(m[2]), bounds: bounds.get(m[1]) ?? null, hwnd: hwnd.get(m[1]) ?? null });
-    } else if ((m = HWND.exec(l))) {
-      hwnd.set(m[1], m[2]);
     }
     if ((m = AREA.exec(l))) area.push({ i, here: i >= mark, line: l, lid: Number(m[1]) });
     if (cap === null && CAP.test(l)) cap = i;
@@ -101,7 +105,7 @@ function deskRect(b) {
 }
 
 /** Rectangle overlap is not pixel ownership; a positive but partial fill can miss the centre.
- * The only positive evidence of a controller's fill is a painted line (a debug line, capped with the WebView2 debug log) whose pixel count and rectangle are the box's.
+ * The only positive evidence of a controller's fill is a painted line (written outside the WebView2 debug log cap) whose pixel count and rectangle are the box's.
  * Its count is the one at put_Bounds: a later fill of the surface (not logged per controller) makes the count differ, which is then undetermined too.
  * The area line is logged once per process, without a controller id, by the later fills only: its presence or absence does not decide the origin.
  * No window category: the logs have no positive evidence of a window's paint over the box, so a box with no attributed fill is undetermined. */
@@ -117,7 +121,7 @@ function originOf({ centre, search, wins, fills, area, covering, cap, closed }) 
   const putText = put ? `put_Bounds line ${put.i}: ${put.line}` : '箱の中央を覆う put_Bounds の記録なし';
   const last = area.at(-1);
   const areaText = last ? `fle: webview2 area line ${last.i}: ${last.line}` : 'fle: webview2 area line の記録なし（この行はプロセスで 1 回・controller id なしのため、塗りを否定しない）';
-  const capText = `WebView2 debug log cap: ${cap === null ? 'not reached' : `reached at line ${cap} (the painted and hwnd lines after it are not logged)`}`;
+  const capText = `WebView2 debug log cap: ${cap === null ? 'not reached' : `reached at line ${cap} (the other debug lines after it are not logged; the painted and put_ParentWindow hwnd lines are written outside it)`}`;
   return `未確定（箱に帰属できる塗りの記録なし。中央を覆う controller: ${ids}; 最上位の窓: ${top ? `lid ${top.lid} ${top.cls}` : 'なし'}; closed controllers ${closed.length}）: ${putText}; ${areaText}; ${capText}`;
 }
 
@@ -127,6 +131,18 @@ async function logLength(guest) {
 
 /** the theme files the engine names in its log: from the mark on (the engine opens the file of a pressed tile), and before it (the start of the page) */
 const themeNote = (label, what, log) => `${label}: theme (${what}); theme files named in the engine log from line ${log.mark}: ${log.themes.join(', ') || 'none'}; before line ${log.mark}: ${log.startupThemes.join(', ') || 'none'} (not necessarily the active theme)`;
+
+/** a tile's point read in a picture: its colour, whether it is inside the box, and the topmost window there (the Dark and the Ash tile alike) */
+function tileReading(label, name, pt, pic, wins) {
+  if (!pt) return { note: `${label}: ${name} tile: no point in view of the Theme grid`, rec: null };
+  const x = Math.round(pt.x), y = Math.round(pt.y);
+  const c = rgbAt(pic, x, y);
+  const top = topAt(wins, x, y);
+  return {
+    note: `${label}: ${name} tile (tile ${tileOfTheme(name)}) point (${x}, ${y}): ${rgbText(c)}, inside the box: ${inRect(BOX, x, y) ? 'yes' : 'no'}, topmost window ${topText(top, wins)}`,
+    rec: { x, y, rgb: c, inBox: inRect(BOX, x, y), top: top ? { lid: top.lid, cls: top.cls, order: top.order } : null },
+  };
+}
 
 /** the box as the desk shows it now (the picture and the windows, the engine log from its mark): the desk-colour pixels, the centre and the points, the windows over the box, the
  * engine log's lines and the origin. Every note starts with the label, so the readings of 'no press' and 'after Dark press' pair. */
@@ -144,11 +160,11 @@ function boxReading(label, { pic, wins, log }, notes) {
   for (const w of over) {
     notes.push(`${label}: window over the box: lid ${w.lid} ${w.cls} "${w.title}" rect ${rectText(w)}, drawn ${w.order} of ${wins.length} (1 = bottom), covers the centre: ${inRect(w, CENTRE.x, CENTRE.y) ? 'yes' : 'no'}`);
   }
-  notes.push(`${label}: engine log: ${log.lines} lines, this reading from line ${log.mark}; WebView2 debug log cap ${log.cap === null ? 'not seen' : `reached at line ${log.cap}`} (the painted and hwnd lines are debug lines: after the cap they are not logged, while put_Bounds and Close are)`);
+  notes.push(`${label}: engine log: ${log.lines} lines, this reading from line ${log.mark}; WebView2 debug log cap ${log.cap === null ? 'not seen' : `reached at line ${log.cap}`} (the cap applies to the other debug lines; the painted, put_Bounds, Close and put_ParentWindow hwnd lines are written outside it, the CreateCoreWebView2Controller line is not)`);
   notes.push(`${label}: controllers closed in the log (dropped from the bounds): ${log.closed.map((c) => `id ${c.id} at line ${c.i}`).join(', ') || 'none'}`);
   for (const p of log.painted) {
     const d = deskRect(p.bounds);
-    const hwndText = p.hwnd ?? (log.cap === null ? 'unknown' : `unknown (the hwnd line is a debug line, and the cap is at line ${log.cap}, so it may be lost; this is not a missing controller)`);
+    const hwndText = p.hwnd ?? 'unknown (no hwnd line for this id in the log)';
     notes.push(`${label}: painted line ${p.i}${p.here ? ' (this reading)' : ''}: ${p.line}; bounds RECT (left, top, right, bottom) ${p.bounds ? `${p.bounds.l},${p.bounds.t},${p.bounds.r},${p.bounds.b}` : 'unknown'}, client origin ${p.bounds?.origin ? p.bounds.origin.join(',') : 'unknown'}, desk rect ${d ? rectText(d) : 'unknown'}, hwnd ${hwndText}`);
   }
   if (log.painted.length === 0) notes.push(`${label}: painted lines (desk colour): none in the log`);
@@ -192,22 +208,27 @@ async function measure(ctx, notes, results) {
   const settings = wins.find((w) => w.cls === SETTINGS) ?? null;
   const log = await engineLog(guest, mark);
   notes.push(`${NO_PRESS}: settings window: ${settings ? `lid ${settings.lid} ${rectText(settings)}` : 'none'}, open before the scenario: ${results.wasOpen}; grid ${rectText(gridRect)}, scroll bar ${rectText(scrollRect)}`);
-  if (!dark) {
-    notes.push(`${NO_PRESS}: Dark tile: no point in view of the Theme grid`);
-    results.dark = null;
-  } else {
-    const x = Math.round(dark.x), y = Math.round(dark.y);
-    const c = rgbAt(pic, x, y);
-    const top = topAt(wins, x, y);
-    notes.push(`${NO_PRESS}: Dark tile (tile ${tileOfTheme(PRESSED)}) point (${x}, ${y}): ${rgbText(c)}, inside the box: ${inRect(BOX, x, y) ? 'yes' : 'no'}, topmost window ${topText(top, wins)}`);
-    results.dark = { x, y, rgb: c, inBox: inRect(BOX, x, y), top: top ? { lid: top.lid, cls: top.cls, order: top.order } : null };
-  }
+  const darkRead = tileReading(NO_PRESS, PRESSED, dark, pic, wins);
+  notes.push(darkRead.note);
+  results.dark = darkRead.rec;
   notes.push(themeNote(NO_PRESS, 'no tile pressed', log));
   const reading = boxReading(NO_PRESS, { pic, wins, log }, notes);
   results.box = reading.box;
   results.log = reading.log;
   results.origin = reading.origin;
   results.themes = log.themes;
+  // tilePoint scrolls the grid, so the Ash point is read in a picture taken after its own call (the Dark reading above is taken before it).
+  // Guarded: a throw here must not reach run()'s catch, which would write the box origin as not measured after it has been computed.
+  try {
+    const ash = await tilePoint(guest, gridRect, scrollRect, tileOfTheme(SAMPLE));
+    await sleep(1500);
+    const ashRead = tileReading(NO_PRESS, SAMPLE, ash, await picture(guest), await guest.windows());
+    notes.push(ashRead.note);
+    results.ash = ashRead.rec;
+  } catch (err) {
+    notes.push(`${NO_PRESS}: ${SAMPLE} tile: not read: ${String(err?.message ?? err).slice(0, 300)}`);
+    results.ash = null;
+  }
 }
 
 /** the Dark tile is pressed (pickTheme opens the Settings window, presses the tile and closes the window), then the box is read on the main window */
