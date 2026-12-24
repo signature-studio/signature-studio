@@ -3,6 +3,7 @@ import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { describe, it } from 'node:test';
 import { BOT_LOGINS, BRIDGE_CONFIG, CRON_LIMITS, FSM_THRESHOLDS } from '../../pm-work/project-bridge/src/config.ts';
 import { clearTokenCache, ghRest, SubrequestBudgetError } from '../../pm-work/project-bridge/src/github.ts';
+import { reconcileIssue } from '../../pm-work/project-bridge/src/policy.ts';
 import { createMemoryKv, installCloudflareShim } from './_helpers.mjs';
 
 installCloudflareShim();
@@ -1406,11 +1407,12 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
       assert.equal(ksKv.writes.length, 0);
 
       ksKv.store.set('agent_kill_switch', 'off');
-      const priorMaxAutoMerges = Array.from({ length: FSM_THRESHOLDS.maxAutoMergeRechecksPerSha }, (_, idx) => ({
-        authorLogin: BOT_LOGINS.bridge,
-        body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'review-recheck', pr: 960, head_sha: SHA, mode: 'auto-merge', idempotency_key: `review:recheck:960:${SHA}:${idx + 1}` })} -->`,
-        createdAtMs: T0 - 600_000 + idx * 30_000,
-      }));
+      assert.equal(FSM_THRESHOLDS.maxMqRecheckPerSha, 1, 'ADR-006: maxMqRecheckPerSha must stay 1');
+      assert.equal(
+        typeof FSM_THRESHOLDS.maxAutoMergeRechecksPerSha,
+        'number',
+        'ADR-017: maxAutoMergeRechecksPerSha must be defined',
+      );
       const pr960BeforeDrain = {
         prNumber: 960,
         headRef: 'agent/issue-960',
@@ -1425,7 +1427,13 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
         reviewsTruncated: false,
         checkRuns: [{ id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' }],
         checkRunsTruncated: false,
-        comments: priorMaxAutoMerges,
+        comments: [
+          {
+            authorLogin: BOT_LOGINS.bridge,
+            body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'review-recheck', pr: 960, head_sha: SHA, mode: 'auto-merge', idempotency_key: `review:recheck:960:${SHA}` })} -->`,
+            createdAtMs: T0 - 500_000,
+          },
+        ],
         commentsTruncated: false,
         hasCodeQlAnnotations: false,
       };
@@ -1460,7 +1468,7 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
             c.body.includes('"reason":"dequeued-recheck"'),
         ),
         true,
-        'first cron tick after kill-switch OFF must dispatch dequeued-recheck for PR #960',
+        'first cron tick after kill-switch OFF must dispatch single dequeued-recheck for PR #960',
       );
       const pr960AfterDrain = {
         ...pr960BeforeDrain,
@@ -1473,8 +1481,9 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
           },
         ],
       };
+      // Next cron tick (T0 + 120s, dequeuedRecheckCount === maxMqRecheckPerSha === 1): 0 dispatches (no loop!).
       const drainTick2 = await handleScheduled({ cron: '*/2 * * * *' }, env, {
-        nowMs: T0 + 360_000,
+        nowMs: T0 + 120_000,
         fetchSnapshot: async (_t, b) => {
           b.used += 2;
           return {
@@ -1496,6 +1505,29 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
         },
       });
       assert.deepEqual(drainTick2.reconciled.reviewsDispatched, [], 'subsequent tick must not loop dequeued-recheck');
+
+      // Once maxMqRecheckPerSha (1) has been spent on SHA, a 2nd dequeue on the SAME SHA escalates
+      // to merge-conflict worker (ADR-006: never re-sends dequeued-recheck past cap)!
+      const secondDeqPlan = reconcileIssue(
+        makeIssue({
+          issueNumber: 960,
+          projectItemId: 'PVTI_960',
+          projectStatus: 'In review',
+          openPr: pr960AfterDrain,
+        }),
+        { trigger: 'pr.dequeued', killSwitch: false, nowMs: T0 + 360_000 },
+      );
+      assert.equal(secondDeqPlan.desiredStatus, 'In progress');
+      assert.equal(
+        secondDeqPlan.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'merge-conflict'),
+        true,
+        'ADR-006: 2nd dequeue on same SHA at maxMqRecheckPerSha=1 must escalate to merge-conflict worker',
+      );
+      assert.equal(
+        secondDeqPlan.effects.some((e) => e.kind === 'dispatch-review'),
+        false,
+        'ADR-006: must never re-send dequeued-recheck once maxMqRecheckPerSha=1 is reached',
+      );
 
       // 2. >1-tick dependent fan-out convergence AND permanently failing dependent non-starvation:
       //    (a) Closed #830 blocks 10 open dependents (#831..#840) exceeding 1 tick's budget:
@@ -1648,6 +1680,79 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
         false,
         'Step 2 MUST NEVER emit pm replenish ahead of Step 1 dependent unblock',
       );
+
+      // 4. Step 3 tick rotation anti-starvation: 9 permanently failing candidates (#770..#778 always
+      //    throw on dispatch/GraphQL) sit ahead of healthy candidate #779. Even with tight subrequest
+      //    budget that exhausts before reaching #779 on Tick 1, rotating step3StartOffset guarantees
+      //    healthy #779 is dispatched without permanent starvation on a subsequent tick!
+      const prevStep3Fetch = globalThis.fetch;
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (
+          u.includes('/graphql') &&
+          String(body?.query ?? '').includes('comments(last: 100)') &&
+          body?.variables?.issueNum >= 770 &&
+          body?.variables?.issueNum <= 778
+        ) {
+          return Response.json({ errors: [{ message: 'permanent failing candidate' }] });
+        }
+        return prevStep3Fetch(url, init);
+      };
+      try {
+        const step3Issues = Array.from({ length: 10 }, (_, idx) =>
+          makeIssue({
+            issueNumber: 770 + idx,
+            projectItemId: `PVTI_${770 + idx}`,
+            projectStatus: 'Ready',
+            openBlockedBy: [],
+          }),
+        );
+        // Tick with offset=0 hits #770..#774 and runs out of budget (maxSubrequests=16 -> workLimit=12);
+        // Tick with offset=9 starts directly at healthy #779 and launches it cleanly!
+        const baseTick0 = 10 * 120_000 * 100; // Math.floor(nowMs / 120_000) % 10 === 0
+        const starvedTick0 = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+          nowMs: baseTick0,
+          maxSubrequests: 16,
+          fetchSnapshot: async (_t, b) => {
+            b.used += 1;
+            return {
+              openIssuesTruncated: false,
+              openPrsTruncated: false,
+              closedIssuesTruncated: false,
+              closedNeedsDone: [],
+              orphanAgentPrs: [],
+              openIssues: step3Issues,
+              dependabotPrs: [],
+            };
+          },
+        });
+        assert.equal(starvedTick0.reconciled.workersDispatched.includes(779), false);
+
+        const rotatedTick9 = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+          nowMs: baseTick0 + 9 * 120_000,
+          maxSubrequests: 16,
+          fetchSnapshot: async (_t, b) => {
+            b.used += 1;
+            return {
+              openIssuesTruncated: false,
+              openPrsTruncated: false,
+              closedIssuesTruncated: false,
+              closedNeedsDone: [],
+              orphanAgentPrs: [],
+              openIssues: step3Issues,
+              dependabotPrs: [],
+            };
+          },
+        });
+        assert.equal(
+          rotatedTick9.reconciled.workersDispatched.includes(779),
+          true,
+          'Step 3 time-based rotation must prevent permanently failing candidates from starving healthy #779',
+        );
+      } finally {
+        globalThis.fetch = prevStep3Fetch;
+      }
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();

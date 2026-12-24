@@ -1201,6 +1201,7 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
     };
     const T0 = Date.now();
     let failDepLookup = true;
+    let failCommentPost502 = false;
     let failLabelAdd = false;
     const drainComments = [];
     const postedWorkerComments = [];
@@ -1292,6 +1293,7 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         return Response.json([{ name: BRIDGE_CONFIG.needsOwnerLabel }]);
       }
       if (method === 'POST' && u.endsWith('/issues/811/comments')) {
+        if (failCommentPost502) return new Response('bad gateway', { status: 502 });
         drainComments.push({
           id: drainComments.length + 1,
           user: { login: BOT_LOGINS.bridge, type: 'Bot' },
@@ -1327,8 +1329,23 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       assert.equal((await deferRes.json()).deferred, 'cron-on-resume');
       assert.equal(drainComments.length, 0);
 
-      // 2. Dependent lookup fails on issue.closed -> defers Done (dependentUnblockDeferred: true)
+      // 2. Dependent lookup fails on issue.closed -> defers Done (dependentUnblockDeferred: true);
+      //    comment POST 502 on client-error-drain returns 503 retryable with 0 persisted comments!
       ksKv.store.set('agent_kill_switch', 'off');
+      failCommentPost502 = true;
+      const comment502Resp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: { 'x-hub-signature-256': sign('wh-safe', drainPayload), 'x-github-event': 'issue_comment' },
+          body: drainPayload,
+        }),
+        env,
+      );
+      assert.equal(comment502Resp.status, 503);
+      assert.equal((await comment502Resp.json()).retryable, true);
+      assert.equal(drainComments.length, 0, 'failed 502 comment POST must not persist partial comments');
+      failCommentPost502 = false;
+
       const closePayload = JSON.stringify({
         action: 'closed',
         repository: REPO,
@@ -1344,7 +1361,8 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       );
       assert.equal((await failCloseRes.json()).dependentUnblockDeferred, true);
 
-      // 3. Subsequent cron tick recovers BOTH: replays deferred drain #811 ONCE AND unblocks #920 -> In progress + worker!
+      // 3. Subsequent cron tick recovers BOTH: replays deferred/502-retried drain #811 ONCE (0 duplicates!)
+      //    AND unblocks #920 -> In progress + worker!
       failDepLookup = false;
       const tick = await handleScheduled({ cron: '*/2 * * * *' }, env, {
         nowMs: T0 + 120_000,
@@ -1386,7 +1404,23 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       assert.equal(drainComments.length, 1);
       assert.equal(ksKv.writes.length, 0);
 
-      // 4. Exhaustion cap (2 redrives) + label-add failure returns 503 retryable so cron retries cleanly!
+      // 3b. Immediate repeat within 60s cooldown is suppressed with zero duplicate dispatches!
+      drainComments[0].created_at = new Date().toISOString();
+      const coolResp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: { 'x-hub-signature-256': sign('wh-safe', drainPayload), 'x-github-event': 'issue_comment' },
+          body: drainPayload,
+        }),
+        env,
+      );
+      assert.equal(coolResp.status, 200);
+      assert.equal((await coolResp.json()).ignored, 'cooldown');
+      assert.equal(drainComments.length, 1);
+
+      // 4. Exhaustion cap (2 redrives) + >5 consecutive escalation label POST failures (6x 500/502):
+      //    returns 503 retryable every time, NEVER posts exhausted comment before label succeeds,
+      //    and completes cleanly once GitHub recovers!
       drainComments.push({
         id: 2,
         user: { login: BOT_LOGINS.bridge, type: 'Bot' },
@@ -1395,16 +1429,23 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       });
       drainComments[0].created_at = new Date(T0 - 240_000).toISOString();
       failLabelAdd = true;
-      const labelFailResp = await app.fetch(
-        new Request('https://bridge/webhook', {
-          method: 'POST',
-          headers: { 'x-hub-signature-256': sign('wh-safe', drainPayload), 'x-github-event': 'issue_comment' },
-          body: drainPayload,
-        }),
-        env,
-      );
-      assert.equal(labelFailResp.status, 503);
-      assert.equal((await labelFailResp.json()).retryable, true);
+      for (let attempt = 1; attempt <= 6; attempt++) {
+        const labelFailResp = await app.fetch(
+          new Request('https://bridge/webhook', {
+            method: 'POST',
+            headers: { 'x-hub-signature-256': sign('wh-safe', drainPayload), 'x-github-event': 'issue_comment' },
+            body: drainPayload,
+          }),
+          env,
+        );
+        assert.equal(labelFailResp.status, 503, `escalation failure ${attempt}/6 must return 503 retryable`);
+        assert.equal((await labelFailResp.json()).retryable, true);
+        assert.equal(
+          drainComments.some((c) => c.body.includes(BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker)),
+          false,
+          'label failure MUST NEVER post exhausted marker comment ahead of label',
+        );
+      }
 
       failLabelAdd = false;
       const exhResp = await app.fetch(
@@ -1418,8 +1459,8 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       assert.equal(exhResp.status, 200);
       assert.equal((await exhResp.json()).action, 'exhausted');
       assert.equal(
-        drainComments.some((c) => c.body.includes(BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker)),
-        true,
+        drainComments.filter((c) => c.body.includes(BRIDGE_CONFIG.clientErrorRedriveExhaustedMarker)).length,
+        1,
       );
       assert.equal(ksKv.writes.length, 0);
     } finally {

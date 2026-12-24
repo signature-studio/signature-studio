@@ -822,8 +822,8 @@ export const reconcileIssue = (
     }
     if (isOperatorReset) {
       return {
-        desiredStatus: "In review",
-        effects: statusFxIfNeeded(snap, "In review"),
+        desiredStatus: snap.projectStatus,
+        effects: [],
         reason: "open-pr-reset-ignored",
       };
     }
@@ -929,15 +929,25 @@ export const reconcileIssue = (
         };
       }
       if (killSwitch) {
-        // Persist trigger-only requests (operator.sendback / worker.failed) as Project Status "Ready"
-        // so the first cron tick after kill-switch OFF resumes them cleanly (L-119, zero DO/KV!).
-        if (isOperatorSendback || isWorkerFailedOnPr) {
+        // Persist trigger-only requests (operator.sendback / worker.failed / pr.dequeued needing fix,
+        // PLUS already-Ready isDeferredSendbackOnPr on a killSwitch=true cron tick!) as Project Status
+        // "Ready" so they are NEVER overwritten back to "In review" while paused and resume on the
+        // first cron tick after kill-switch OFF (L-119, matching base launchWorker, zero DO/KV!).
+        if (
+          isOperatorSendback ||
+          isDeferredSendbackOnPr ||
+          isWorkerFailedOnPr ||
+          isDequeuedNeedsFix
+        ) {
           return {
             desiredStatus: "Ready",
             effects: statusFxIfNeeded(snap, "Ready"),
-            reason: isOperatorSendback
-              ? "operator-sendback-kill-switch"
-              : "worker-failed-kill-switch",
+            reason:
+              isOperatorSendback || isDeferredSendbackOnPr
+                ? "operator-sendback-kill-switch"
+                : isWorkerFailedOnPr
+                  ? "worker-failed-kill-switch"
+                  : "dequeued-fix-kill-switch",
           };
         }
         return {

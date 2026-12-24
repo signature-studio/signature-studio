@@ -828,7 +828,7 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
     );
 
     // (b) & (c) Closed issue with >100 comments (verdict will_fix_at_other_issues on page 2 targeting open #850)
-    // -> posts merged-target occurrence note on #850 and throttles repeats within 60m.
+    // -> updates live stats on each repeat without shadow KV throttling (ADR-017 lossless Occurrences).
     const target850Comments = [];
     await withMockFetch(
       async (url, init) => {

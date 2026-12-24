@@ -130,8 +130,12 @@ export const reconcileLiveIssue = async (
 /**
  * Shared closed-issue reconciliation used by BOTH `router.ts` (`issue.closed` webhook) AND
  * `cron.ts` Step 1 (`ProjectV2.items` query `"is:closed -status:Done"`).
- * Reconciles all native + body-only dependents BEFORE marking `closedIssueNumber` Done so any
- * transient failure leaves the closed card != Done and guarantees cron Step 1 retries both!
+ * - On webhook (`closedTrigger === "issue.closed"`): reconciles dependents BEFORE marking
+ *   `closedIssueNumber` Done so any transient dependent failure defers Done for cron Step 1 retry.
+ * - On cron (`closedTrigger === "cron"`): executes `closedResult` (`pm replenish` + `Done`) FIRST
+ *   so large dependent fan-outs or permanently failing dependents can NEVER starve Done/replenish,
+ *   then best-effort reconciles dependents with tick-based rotation (Step 3 independently reconciles
+ *   all remaining open unblocked dependents across ticks).
  */
 export const reconcileClosedIssueWithDependents = async (
   token: string,
@@ -145,7 +149,7 @@ export const reconcileClosedIssueWithDependents = async (
     /** Shared set populated BEFORE awaiting reconcileLiveIssue so Step 3 never double-dispatches on exception paths. */
     reconciledSet?: Set<number>;
     /**
-     * Optional 0-subrequest predicate to skip dependents already active/halted/still-blocked/closed
+     * Optional 0-subrequest predicate to skip dependents already active/halted/still-blocked
      * based on the board snapshot so large fan-outs converge within <= 2 ticks.
      */
     shouldSkipDependent?: (depNum: number) => boolean;
@@ -163,74 +167,101 @@ export const reconcileClosedIssueWithDependents = async (
   const reconciledDependents: number[] = [];
   const unblockedWorkers: number[] = [];
   let dependentUnblockDeferred = false;
-  // On cron ticks, leave >= 4 subrequests reserved for closedResult itself so large dependent
-  // fan-outs or permanently failing dependents never starve closed Done + pm replenish
-  // (Step 3 independently reconciles all open unblocked dependents on subsequent ticks!).
-  const depBudgetReserve = closedTrigger === "cron" ? 8 : 4;
+
+  // On cron Step 1, reconcile closedIssueNumber (pm replenish + Done) FIRST so dependent
+  // SubrequestBudgetError or permanent dependent errors can NEVER starve Done/replenish!
+  let closedResult: Awaited<ReturnType<typeof reconcileLiveIssue>> | null = null;
+  if (closedTrigger === "cron") {
+    closedResult = await reconcileLiveIssue(token, env, closedIssueNumber, {
+      trigger: closedTrigger,
+      killSwitch,
+      nowMs,
+      budget,
+    });
+  }
 
   try {
-    const depNums = await fetchBlockingDependentNumbers(token, closedIssueNumber, budget);
-    for (const depNum of depNums) {
-      if (reconciledSet?.has(depNum) || shouldSkipDependent?.(depNum)) continue;
-      if (budget && budget.used + depBudgetReserve > budget.limit) {
-        dependentUnblockDeferred = true;
-        break;
-      }
-      // Record BEFORE awaiting reconcileLiveIssue so even if dispatch-worker succeeds and a later
-      // effect (e.g. set-project-status) throws, Step 3 will NOT double-dispatch in the same tick.
-      reconciledSet?.add(depNum);
-      try {
-        const depRes = await reconcileLiveIssue(token, env, depNum, {
-          trigger: "blocker.closed",
-          killSwitch,
-          nowMs,
-          budget,
-        });
-        reconciledDependents.push(depNum);
-        if (
-          depRes.plan &&
-          (depRes.plan.desiredStatus === "Ready" || depRes.plan.desiredStatus === "In progress")
-        ) {
-          unblocked.push(depNum);
+    if (budget && budget.used + 4 > budget.limit) {
+      dependentUnblockDeferred = true;
+    } else {
+      const depNums = await fetchBlockingDependentNumbers(token, closedIssueNumber, budget);
+      const depStartOffset =
+        closedTrigger === "cron" && depNums.length > 1
+          ? Math.floor(nowMs / 120_000) % depNums.length
+          : 0;
+      for (let i = 0; i < depNums.length; i++) {
+        const depNum = depNums[(depStartOffset + i) % depNums.length]!;
+        if (reconciledSet?.has(depNum) || shouldSkipDependent?.(depNum)) continue;
+        if (budget && budget.used + 4 > budget.limit) {
+          dependentUnblockDeferred = true;
+          break;
         }
-        if (
-          depRes.completedCount > 0 &&
-          !depRes.interceptedByMq &&
-          depRes.plan?.effects.some((e) => e.kind === "dispatch-worker")
-        ) {
-          unblockedWorkers.push(depNum);
+        // Record BEFORE awaiting reconcileLiveIssue so even if dispatch-worker succeeds and a later
+        // effect (e.g. set-project-status) throws, Step 3 will NOT double-dispatch in the same tick.
+        reconciledSet?.add(depNum);
+        try {
+          const depRes = await reconcileLiveIssue(token, env, depNum, {
+            trigger: "blocker.closed",
+            killSwitch,
+            nowMs,
+            budget,
+          });
+          reconciledDependents.push(depNum);
+          if (
+            depRes.plan &&
+            (depRes.plan.desiredStatus === "Ready" || depRes.plan.desiredStatus === "In progress")
+          ) {
+            unblocked.push(depNum);
+          }
+          if (
+            depRes.completedCount > 0 &&
+            !depRes.interceptedByMq &&
+            depRes.plan?.effects.some((e) => e.kind === "dispatch-worker")
+          ) {
+            unblockedWorkers.push(depNum);
+          }
+        } catch (err) {
+          if (err instanceof SubrequestBudgetError) {
+            dependentUnblockDeferred = true;
+            if (closedTrigger === "cron") break;
+            throw err;
+          }
+          dependentUnblockDeferred = true;
+          console.error(`reconcile dependent #${depNum} failed after #${closedIssueNumber}:`, err);
         }
-      } catch (err) {
-        if (err instanceof SubrequestBudgetError) throw err;
-        dependentUnblockDeferred = true;
-        console.error(`reconcile dependent #${depNum} failed after #${closedIssueNumber}:`, err);
       }
     }
   } catch (err) {
-    if (err instanceof SubrequestBudgetError) throw err;
-    dependentUnblockDeferred = true;
-    console.error(`fetchBlockingDependentNumbers(#${closedIssueNumber}) failed:`, err);
+    if (err instanceof SubrequestBudgetError) {
+      if (closedTrigger === "cron") {
+        dependentUnblockDeferred = true;
+      } else {
+        throw err;
+      }
+    } else {
+      dependentUnblockDeferred = true;
+      console.error(`fetchBlockingDependentNumbers(#${closedIssueNumber}) failed:`, err);
+    }
   }
 
-  // On webhook issue.closed, defer Done when dependent lookup/reconcile failed so cron Step 1 retries.
-  // On cron Step 1, Step 3 owns live open-issue convergence across all open unblocked dependents,
-  // so dependent budget exhaustion or a permanently failing dependent NEVER blocks Done + replenish!
-  if (dependentUnblockDeferred && closedTrigger === "issue.closed") {
-    return {
-      dependentUnblockDeferred: true,
-      unblocked,
-      reconciledDependents,
-      unblockedWorkers,
-      closedResult: null,
-    };
+  if (closedTrigger === "issue.closed") {
+    if (dependentUnblockDeferred) {
+      return {
+        dependentUnblockDeferred: true,
+        unblocked,
+        reconciledDependents,
+        unblockedWorkers,
+        closedResult: null,
+      };
+    }
+    closedResult = await reconcileLiveIssue(token, env, closedIssueNumber, {
+      trigger: closedTrigger,
+      killSwitch,
+      nowMs,
+      budget,
+    });
   }
 
-  const closedResult = await reconcileLiveIssue(token, env, closedIssueNumber, {
-    trigger: closedTrigger,
-    killSwitch,
-    nowMs,
-    budget,
-  });
   return {
     dependentUnblockDeferred,
     unblocked,
@@ -501,79 +532,107 @@ export const handleScheduled = async (
   }
   candidates.sort((a, b) => a.priority - b.priority || a.snap.issueNumber - b.snap.issueNumber);
 
-  let deadRecoveries = 0;
-  for (const item of candidates) {
-    if (actionsTaken >= CRON_LIMITS.maxActionsPerTick || !hasBudget(2)) break;
-    let plan = item.plan;
-    const isStaleRecovery = plan.effects.some(
-      (e) =>
-        e.kind === "dispatch-worker" &&
-        (e.reason === "stale-recovery" || e.reason === "stale-lease-slow"),
-    );
-    if (isStaleRecovery && deadRecoveries >= CRON_LIMITS.maxDeadRecoveriesPerTick) {
-      continue;
-    }
-    const isMutating = plan.effects.some(
-      (e) =>
-        e.kind === "dispatch-worker" ||
-        e.kind === "dispatch-pm" ||
-        e.kind === "dispatch-review" ||
-        e.kind === "add-label" ||
-        e.kind === "post-comment",
-    );
-    // Fail-closed refresh whenever comment history was truncated (on any mutating plan) OR
-    // openPrsTruncated left openPr unknown (prevents flipping status or launching when an open PR exists).
-    const needsFullRefresh =
-      (isMutating &&
-        (Boolean(item.snap.commentsTruncated) || Boolean(item.snap.openPr?.commentsTruncated))) ||
-      Boolean(item.snap.openPrUnknown) ||
-      (board.openPrsTruncated && item.snap.openPr === null);
-    try {
-      if (needsFullRefresh) {
-        if (!hasBudget(4)) break;
-        const fresh = await fetchLiveIssueSnapshot(token, item.snap.issueNumber, { budget });
-        if (
-          !fresh ||
-          fresh.commentsTruncated ||
-          fresh.openPr?.commentsTruncated ||
-          fresh.openPrUnknown
-        ) {
-          continue;
-        }
-        plan = reconcileIssue(fresh, { trigger: "cron", killSwitch: false, nowMs });
-        if (plan.effects.length === 0) continue;
-      }
+  // Group by priority so high-priority PR auto-merge/review dispatches always run ahead of Ready
+  // launches, while rotating starting offset WITHIN each priority bucket AND capping per-bucket
+  // failures (2/tick) so permanently failing items can NEVER starve healthy items in the same or
+  // lower priority buckets!
+  const MAX_ERRORS_PER_PRIORITY_BUCKET = 2;
+  const bucketsByPriority = new Map<number, typeof candidates>();
+  for (const c of candidates) {
+    const bucket = bucketsByPriority.get(c.priority);
+    if (bucket) bucket.push(c);
+    else bucketsByPriority.set(c.priority, [c]);
+  }
+  const tickIndex = Math.floor(nowMs / 120_000);
 
-      const exec = await executeEffects(token, env, plan.effects, { budget });
-      if (exec.completedCount === 0) continue;
-      actionsTaken++;
-      if (!exec.interceptedByMq && plan.effects.some((e) => e.kind === "dispatch-worker")) {
-        workersDispatched.push(item.snap.issueNumber);
-        if (
-          plan.effects.some(
-            (e) =>
-              e.kind === "dispatch-worker" &&
-              (e.reason === "stale-recovery" || e.reason === "stale-lease-slow"),
-          )
-        ) {
-          deadRecoveries++;
-        }
-      } else if (plan.effects.some((e) => e.kind === "dispatch-review")) {
-        const prNum = plan.effects.find((e) => e.kind === "dispatch-review")?.prNumber;
-        if (prNum) reviewsDispatched.push(prNum);
-      } else if (plan.effects.some((e) => e.kind === "dispatch-pm")) {
-        pmDispatched.push(item.snap.issueNumber);
-      } else if (plan.haltedReason) {
-        halted.push(item.snap.issueNumber);
-      } else if (plan.effects.some((e) => e.kind === "set-project-status")) {
-        statusSynced.push(item.snap.issueNumber);
-      }
-    } catch (err) {
-      if (err instanceof SubrequestBudgetError) {
-        budgetExhausted = true;
+  let deadRecoveries = 0;
+  for (const bucket of bucketsByPriority.values()) {
+    if (actionsTaken >= CRON_LIMITS.maxActionsPerTick || !hasBudget(2)) break;
+    const bucketOffset = bucket.length > 1 ? tickIndex % bucket.length : 0;
+    let bucketErrors = 0;
+    for (let i = 0; i < bucket.length; i++) {
+      const item = bucket[(bucketOffset + i) % bucket.length]!;
+      if (
+        actionsTaken >= CRON_LIMITS.maxActionsPerTick ||
+        bucketErrors >= MAX_ERRORS_PER_PRIORITY_BUCKET ||
+        !hasBudget(2)
+      ) {
         break;
       }
-      console.error(`cron step 3 reconcile(#${item.snap.issueNumber}) failed:`, err);
+      let plan = item.plan;
+      const isStaleRecovery = plan.effects.some(
+        (e) =>
+          e.kind === "dispatch-worker" &&
+          (e.reason === "stale-recovery" || e.reason === "stale-lease-slow"),
+      );
+      if (isStaleRecovery && deadRecoveries >= CRON_LIMITS.maxDeadRecoveriesPerTick) {
+        continue;
+      }
+      const isMutating = plan.effects.some(
+        (e) =>
+          e.kind === "dispatch-worker" ||
+          e.kind === "dispatch-pm" ||
+          e.kind === "dispatch-review" ||
+          e.kind === "add-label" ||
+          e.kind === "post-comment",
+      );
+      // Fail-closed refresh whenever comment history or checkRuns were truncated (on any mutating plan)
+      // OR openPrsTruncated left openPr unknown (prevents flipping status or launching when an open PR exists).
+      const needsFullRefresh =
+        (isMutating &&
+          (Boolean(item.snap.commentsTruncated) ||
+            Boolean(item.snap.openPr?.commentsTruncated) ||
+            Boolean(item.snap.openPr?.checkRunsTruncated))) ||
+        Boolean(item.snap.openPrUnknown) ||
+        (board.openPrsTruncated && item.snap.openPr === null);
+      try {
+        if (needsFullRefresh) {
+          if (!hasBudget(4)) break;
+          const fresh = await fetchLiveIssueSnapshot(token, item.snap.issueNumber, { budget });
+          if (
+            !fresh ||
+            fresh.commentsTruncated ||
+            fresh.openPr?.commentsTruncated ||
+            fresh.openPrUnknown
+          ) {
+            continue;
+          }
+          plan = reconcileIssue(fresh, { trigger: "cron", killSwitch: false, nowMs });
+          if (plan.effects.length === 0) continue;
+        }
+
+        const exec = await executeEffects(token, env, plan.effects, { budget });
+        if (exec.completedCount === 0) continue;
+        actionsTaken++;
+        if (!exec.interceptedByMq && plan.effects.some((e) => e.kind === "dispatch-worker")) {
+          workersDispatched.push(item.snap.issueNumber);
+          if (
+            plan.effects.some(
+              (e) =>
+                e.kind === "dispatch-worker" &&
+                (e.reason === "stale-recovery" || e.reason === "stale-lease-slow"),
+            )
+          ) {
+            deadRecoveries++;
+          }
+        } else if (plan.effects.some((e) => e.kind === "dispatch-review")) {
+          const prNum = plan.effects.find((e) => e.kind === "dispatch-review")?.prNumber;
+          if (prNum) reviewsDispatched.push(prNum);
+        } else if (plan.effects.some((e) => e.kind === "dispatch-pm")) {
+          pmDispatched.push(item.snap.issueNumber);
+        } else if (plan.haltedReason) {
+          halted.push(item.snap.issueNumber);
+        } else if (plan.effects.some((e) => e.kind === "set-project-status")) {
+          statusSynced.push(item.snap.issueNumber);
+        }
+      } catch (err) {
+        if (err instanceof SubrequestBudgetError) {
+          budgetExhausted = true;
+          break;
+        }
+        bucketErrors++;
+        console.error(`cron step 3 reconcile(#${item.snap.issueNumber}) failed:`, err);
+      }
     }
   }
 

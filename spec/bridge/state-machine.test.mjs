@@ -455,6 +455,11 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     });
     const specRes = reconcileIssue(specSnap, { trigger: 'worker.failed', killSwitch: false, nowMs: T0 });
     assertFullHaltEffects(specRes, 'spec_invalid');
+    assert.equal(
+      parseIssueTimeline(specSnap.comments, [], T0).substantiveFailures,
+      0,
+      'ADR-006: stage=spec failure MUST NOT increment substantiveFailures',
+    );
 
     // L-126 decompose fires at substantive=3 and MUST stop once maxDecomposeRequests=3 is reached
     const mkSubstantiveComments = (count, priorDecomposes = 0) => {
@@ -663,11 +668,54 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       killSwitch: false,
       nowMs: T0,
     });
+    assert.equal(
+      parseIssueTimeline(singleInfra, [], T0).substantiveFailures,
+      0,
+      'ADR-006: stage=infra MUST NOT increment substantiveFailures',
+    );
     assert.equal(infraWait.desiredStatus, 'Ready');
     assert.equal(infraWait.reason, 'infra-backoff');
     assert.equal(
-      infraWait.effects.some((e) => e.kind === 'dispatch-worker'),
+      infraWait.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'dispatch-pm'),
       false,
+    );
+
+    // ADR-006: 3 consecutive stage=infra failures keep substantiveFailures=0 and NEVER trigger pm decompose!
+    const threeInfraComments = [1, 2, 3].flatMap((i) => [
+      dispatchComment(
+        { target: 'worker', issue: 101, attempt: i, model_tier: 'primary', idempotency_key: `worker:101:${i}` },
+        T0 - (20 - i) * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: i,
+          stage: 'infra',
+          signature: `infra-sig-${i}`,
+          idempotency_key: `worker:101:${i}`,
+        },
+        T0 - (20 - i) * 60_000 + 5_000,
+      ),
+    ]);
+    assert.equal(
+      parseIssueTimeline(threeInfraComments, [], T0).substantiveFailures,
+      0,
+      'ADR-006: 3 stage=infra failures must leave substantiveFailures === 0',
+    );
+    const threeInfraRes = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: threeInfraComments }), {
+      trigger: 'worker.failed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      threeInfraRes.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose'),
+      false,
+      'ADR-006: stage=infra failures must NEVER trigger pm decompose at cadence 3',
+    );
+    assert.equal(
+      threeInfraRes.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 4),
+      true,
     );
 
     const infraReady = reconcileIssue(makeSnap({ projectStatus: 'Ready', comments: singleInfra }), {
@@ -706,7 +754,17 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       killSwitch: false,
       nowMs: T0,
     });
+    assert.equal(
+      parseIssueTimeline(mixedInfraComments, [], T0).substantiveFailures,
+      0,
+      'ADR-006: mixed stage=infra timeline must keep substantiveFailures === 0',
+    );
     assert.equal(mixedRes.haltedReason, undefined);
+    assert.equal(
+      mixedRes.effects.some((e) => e.kind === 'dispatch-pm'),
+      false,
+      'ADR-006: mixed stage=infra failures must never trigger pm decompose',
+    );
     assert.equal(
       mixedRes.effects.some((e) => e.kind === 'dispatch-worker'),
       true,
@@ -737,6 +795,11 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       killSwitch: false,
       nowMs: T0,
     });
+    assert.equal(
+      parseIssueTimeline(infraLoopComments, [], T0).substantiveFailures,
+      0,
+      'ADR-006: 8 identical stage=infra failures still keep substantiveFailures === 0',
+    );
     assertFullHaltEffects(infraLoopHalt, 'infra_loop');
 
     // Infra defense-in-depth #1: after infra_loop halt + trusted @oc-bridge reset comment,
@@ -844,7 +907,16 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
         nowMs: T0,
       },
     );
+    assert.equal(
+      parseIssueTimeline(prResetsInfraComments, [], T0).substantiveFailures,
+      0,
+      'ADR-006: infra failures around worker.pr_opened must keep substantiveFailures === 0',
+    );
     assert.equal(prResetInfraRes.haltedReason, undefined, 'worker.pr_opened must reset consecutive infra streak');
+    assert.equal(
+      prResetInfraRes.effects.some((e) => e.kind === 'dispatch-pm'),
+      false,
+    );
     assert.equal(
       prResetInfraRes.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 10),
       true,
@@ -1240,12 +1312,8 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
         killSwitch: false,
         nowMs: T0,
       });
-      assert.equal(noReset.desiredStatus, 'In review');
-      assert.equal(
-        noReset.effects.some((e) => e.kind === 'dispatch-worker'),
-        false,
-        `${trig} must NOT dispatch worker on a non-halted open PR`,
-      );
+      assert.equal(noReset.desiredStatus, activeOpenPrSnap.projectStatus);
+      assert.deepEqual(noReset.effects, [], `${trig} must be a strict no-op on a non-halted open PR`);
     }
 
     // Missing LLM Code Review after 3m grace -> ensure review
@@ -1757,8 +1825,10 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       true,
       'stale-lease (>180m) In progress without open PR must allow trusted operator.sendback relaunch',
     );
-    // L-119 kill-switch preservation on PR path:
+    // L-119 kill-switch preservation on PR path (including intervening killSwitch=true cron ticks!):
     // (1) killSwitch ON + trusted operator.sendback on open PR -> parks Project Status = Ready (0 dispatches);
+    //     intervening killSwitch ON + cron tick (seeing Ready + open PR) -> STAYS Ready with 0 effects
+    //     (MUST NEVER overwrite Ready back to In review!);
     //     killSwitch OFF + cron (seeing Ready + open PR) -> moves In progress + dispatches operator-sendback!
     const sendbackKsOn = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: makePr() }), {
       trigger: 'operator.sendback',
@@ -1772,6 +1842,17 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       sendbackKsOn.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
       ['set-project-status:Ready'],
     );
+    const sendbackKsStillOnCron = reconcileIssue(makeSnap({ projectStatus: 'Ready', openPr: makePr() }), {
+      trigger: 'cron',
+      killSwitch: true,
+      nowMs: T0 + 60_000,
+    });
+    assert.equal(
+      sendbackKsStillOnCron.desiredStatus,
+      'Ready',
+      'killSwitch=true cron tick MUST keep Ready-persisted operator.sendback in Ready (never overwrite to In review!)',
+    );
+    assert.deepEqual(sendbackKsStillOnCron.effects, []);
     const sendbackKsResumed = reconcileIssue(makeSnap({ projectStatus: 'Ready', openPr: makePr() }), {
       trigger: 'cron',
       killSwitch: false,
@@ -1782,6 +1863,18 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       sendbackKsResumed.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'operator-sendback'),
       true,
       'cron after kill-switch OFF must resume deferred Ready operator.sendback on open PR',
+    );
+    // (1b) killSwitch ON + pr.dequeued needing fix (unapproved/failing) also persists Ready across killSwitch!
+    const deqFixKsOn = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: makePr() }), {
+      trigger: 'pr.dequeued',
+      killSwitch: true,
+      nowMs: T0,
+    });
+    assert.equal(deqFixKsOn.desiredStatus, 'Ready');
+    assert.equal(deqFixKsOn.reason, 'dequeued-fix-kill-switch');
+    assert.deepEqual(
+      deqFixKsOn.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
+      ['set-project-status:Ready'],
     );
     // (2) killSwitch ON + matching-attempt worker.failed on open PR -> parks Ready (0 dispatches);
     //     killSwitch OFF + cron -> moves In progress + dispatches retry!

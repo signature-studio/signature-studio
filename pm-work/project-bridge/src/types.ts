@@ -253,7 +253,6 @@ export interface ClientErrorBridgeResult {
     | "deduped-github"
     | "deduped-race"
     | "merged-target-updated"
-    | "merged-target-throttled"
     | "suppressed-not-planned"
     | "suppressed-stale-build";
   fingerprint?: string;
