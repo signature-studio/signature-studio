@@ -205,6 +205,9 @@ export interface SceneApi {
 
 // The backing canvas uses device pixels, independent of its CSS size. The outline replaces the guest bevel.
 const FRAME_PX = 2;
+// Settings and the desktop use similar dark shades in the default theme. Lift the
+// Settings face away from the desktop while keeping black details and white text.
+const SETTINGS_FACE_LIFT = 0.14;
 const VERT = `#version 300 es
 uniform vec4 u_rect;
 uniform vec2 u_screen;
@@ -220,7 +223,7 @@ void main() {
 // mode 0: an ordinary window, opaque (the surface is B, G, R, X: the fourth byte is not an alpha); mode 3: a window with an extended frame (decision 0244): opaque inside the inner box, a premultiplied ARGB over what is below outside it;
 // mode 1: LWA_ALPHA / UpdateLayeredWindow's constant alpha and LWA_COLORKEY; mode 2: UpdateLayeredWindow with a per-pixel alpha
 // (Src = Src * SCA, Dst = Src + (1 - Src.A) * Dst, which is blendFunc(ONE, ONE_MINUS_SRC_ALPHA) on the scaled source)
-// mode 4: opaque surface with a FRAME_PX device px frame on its four sides (a selected Settings window, see the worker)
+// mode 4: contrast treatment for a Settings surface, including its FRAME_PX device px outline (see the worker)
 const FRAG = `#version 300 es
 precision highp float;
 uniform sampler2D u_tex;
@@ -245,6 +248,10 @@ void main() {
   }
   vec4 t = texture(u_tex, fromGl ? vec2(v_uv.x, 1.0 - v_uv.y) : v_uv);
   vec3 c = fromGl ? t.rgb : t.bgr;
+  if (mode == 4) {
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    c = mix(c, vec3(1.0), ${SETTINGS_FACE_LIFT} * smoothstep(0.0, 0.12, luma));
+  }
   if (mode == 0 || mode == 4) { o = vec4(c, 1.0); return; }
   if (mode == 3) {
     if (p.x >= u_inner.x && p.y >= u_inner.y && p.x < u_inner.z && p.y < u_inner.w) { o = vec4(c, 1.0); return; }
