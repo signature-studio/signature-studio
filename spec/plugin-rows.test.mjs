@@ -413,6 +413,9 @@ const baseRows = fs
     return { key, base: parseInt(baseHex, 16), aligned: Number(aligned), guest };
   });
 ok('基底表: 見出しは content_key, base_hex, aligned_size, guest', fs.readFileSync(path.join(ROOT, 'inputs/plugin-bases.tsv'), 'utf8').split('\n')[0], 'content_key\tbase_hex\taligned_size\tguest');
+// 並行する PR が末尾へ同じ位置に 1 行ずつ足しても両方残るよう、基底表と大きさ表は merge=union(.gitattributes)。git は利用者の設定に依らず分離して走らせる(spec/ci/no-pinentry.test.mjs)
+const GIT_ENV = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' };
+ok('基底表・大きさ表: merge 属性は union(末尾の追記を両方残す)', execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', 'check-attr', 'merge', '--', 'inputs/plugin-bases.tsv', 'inputs/plugin-image-sizes.tsv'], { cwd: ROOT, encoding: 'utf8', env: GIT_ENV }), 'inputs/plugin-bases.tsv: merge: union\ninputs/plugin-image-sizes.tsv: merge: union\n');
 ok('基底表: 基底と大きさは 64 KiB の倍数', baseRows.filter((r) => r.base % ALIGN64K !== 0 || r.aligned % ALIGN64K !== 0 || r.aligned <= 0).map((r) => r.key), []);
 ok('基底表: 行は基底の順に、重ならず並ぶ', baseRows.filter((r, i) => i > 0 && r.base < baseRows[i - 1].base + baseRows[i - 1].aligned).map((r) => r.key), []);
 ok('基底表: 同じ content_key は無い', baseRows.length - new Set(baseRows.map((r) => r.key)).size, 0);
