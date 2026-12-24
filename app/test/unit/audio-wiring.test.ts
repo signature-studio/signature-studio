@@ -1,13 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import { onAudioMessage, setAsioStatsReader, stopAudioReport } from '../../src/audio/worker-hook.ts';
-import { AUDIO } from '../../src/audio/install.ts';
+import { AUDIO, installAudio } from '../../src/audio/install.ts';
 import { PageAudio } from '../../src/audio/page-audio.ts';
 import { DATA_OFFSET, IN_W, IN_WORDS, W, WORDS } from '../../src/audio/ring-layout.ts';
 
 // install.ts imports the worklet with ?url, which vitest's node environment resolves like vite does; the module is loaded for AUDIO only.
 describe('audio wiring (decision 0175): the constants and the messages between the page, the Worker and the engine', () => {
-  it("the ring and the rate are constants (decision 0243: no URL parameter): 44,100 Hz (the engine's device rate: any other rate would change the speed) and the engine's own 32,768-frame ring", () => {
-    expect(AUDIO).toEqual({ sampleRate: 44100, capFrames: 32768 });
+  it("the ring is a constant (decision 0243: no URL parameter): the engine's own 32,768-frame ring; the rate is the browser default, not a constant", () => {
+    expect(AUDIO).toEqual({ capFrames: 32768 });
   });
 
   it('the page gives the Worker the ring (the init message carries the SharedArrayBuffer, its capacity and the data offset)', () => {
@@ -21,19 +21,93 @@ describe('audio wiring (decision 0175): the constants and the messages between t
     expect('leadMs' in m).toBe(false); // the lead is the engine's own constant (60 ms), not a message
   });
 
-  it('the init message carries the output rate, and the ring and the input ring are made at that rate; the Worker hook keeps it for the engine', () => {
-    const a = new PageAudio({ sampleRate: 48000, capFrames: 4096, workletUrl: '/w.js' });
-    const m = a.initMessage();
-    expect(m.sampleRate).toBe(48000);
-    expect(new Int32Array(a.sab, 0, WORDS)[W.RATE]).toBe(m.sampleRate);
-    expect(new Int32Array(a.inSab, 0, IN_WORDS)[IN_W.RATE]).toBe(m.sampleRate);
-    const scope: { ssAudioSab?: { sampleRate?: number }; postMessage(m: unknown): void } = { postMessage() {} };
+  it("the context's rate (the browser default, 48 kHz here) is the rate of both rings and of the init message, and the Worker hook keeps it for the engine", () => {
+    vi.stubGlobal(
+      'AudioContext',
+      class {
+        readonly sampleRate = 48000;
+      },
+    );
     try {
+      const a = new PageAudio({ capFrames: 4096, workletUrl: '/w.js' });
+      expect(a.initMessage().sampleRate).toBe(0); // no context yet: the engine takes its own default
+      a.openContext();
+      const m = a.initMessage();
+      expect(m.sampleRate).toBe(48000);
+      expect(a.opts.sampleRate).toBe(48000); // the rate the capture probe reads
+      expect(new Int32Array(a.sab, 0, WORDS)[W.RATE]).toBe(48000);
+      expect(new Int32Array(a.inSab, 0, IN_WORDS)[IN_W.RATE]).toBe(48000);
+      const scope: { ssAudioSab?: { sampleRate?: number }; postMessage(m: unknown): void } = { postMessage() {} };
       expect(onAudioMessage(m, scope as never)).toBe(true);
       expect(scope.ssAudioSab?.sampleRate).toBe(48000);
-      expect(new PageAudio({ workletUrl: '/w.js' }).initMessage().sampleRate).toBe(AUDIO.sampleRate);
     } finally {
       stopAudioReport();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('installAudio makes the context before it posts the init message to the engine Worker, so the engine is given the device rate', () => {
+    vi.stubGlobal(
+      'AudioContext',
+      class {
+        readonly sampleRate = 48000;
+      },
+    );
+    const sent: { cmd?: string; sampleRate?: number }[] = [];
+    class EngineWorker {
+      postMessage(m: unknown): void {
+        sent.push(m as { cmd?: string; sampleRate?: number });
+      }
+      addEventListener(): void {}
+    }
+    const win = {
+      SharedArrayBuffer,
+      AudioContext: globalThis.AudioContext,
+      AudioWorkletNode: class {},
+      Worker: EngineWorker,
+      setTimeout: vi.fn(),
+      addEventListener: vi.fn(),
+    };
+    try {
+      expect(installAudio(win as unknown as Window & typeof globalThis)).not.toBeNull();
+      new (win.Worker as unknown as new (url: string, o: { name: string }) => EngineWorker)('engine.js', {
+        name: 'ss-engine',
+      });
+      expect(sent[0]).toMatchObject({ cmd: 'audio-init', sampleRate: 48000 });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("a context that cannot be made is the error status, and the stand-in consumer still moves RD at the guest's rate (the transport keeps going without an output)", async () => {
+    vi.stubGlobal(
+      'AudioContext',
+      class {
+        constructor() {
+          throw new Error('no audio output device');
+        }
+      },
+    );
+    const a = new PageAudio({ capFrames: 4096, workletUrl: '/w.js' });
+    try {
+      a.openContext();
+      expect(a.ctx).toBeNull();
+      expect(a.statusKind()).toBe('error');
+      await a.start();
+      const internals = a as unknown as { sinkTimer: ReturnType<typeof setInterval> | null };
+      expect(internals.sinkTimer).not.toBeNull();
+      expect(a.statusKind()).toBe('error');
+      expect(a.error).toContain('no audio output device');
+      expect(a.initMessage().sampleRate).toBe(0);
+      // the guest opens at its default rate and writes it with its state (ss_js_state): the stand-in moves RD at that rate
+      Atomics.store(a.header, W.RATE, 44100);
+      Atomics.store(a.header, W.STATE, 2);
+      a.sink.tick(0);
+      a.sink.tick(200);
+      expect(a.sink.frames).toBe(8820);
+    } finally {
+      a.close();
+      vi.unstubAllGlobals();
     }
   });
 
@@ -178,6 +252,7 @@ describe('audio wiring (decision 0175): the constants and the messages between t
     const put = (i: number, v: number): void => {
       Atomics.store(h, i, v);
     };
+    put(W.RATE, 44100); // the rate the guest opened the ring at
     put(W.STATE, 2);
     put(W.Q_TOTAL, 1000);
     put(W.Q_PLAYING, 800);

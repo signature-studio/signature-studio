@@ -33,8 +33,6 @@ import {
 import type { AsioStatsSnapshot } from './worker-hook.ts';
 
 export interface PageAudioOptions {
-  /** the AudioContext's sample rate; the engine's device rate is 44,100 (SetFormat of FLEngine) and the worklet consumes one frame per output frame, so any other rate would change the speed (S-ur-rate) */
-  sampleRate?: number;
   /** ring capacity in frames (power of two); the engine's own ring is 32,768 (S-audio-ring) */
   capFrames?: number;
   /** how often the Worker reports its own counters, ms (0: never) */
@@ -87,7 +85,7 @@ export interface WorkerReport {
   page: number;
 }
 
-/** decision 0211: what the page can say about the state of the audio output (the status line and the beacon carry it); 'idle' = no AudioContext yet (no engine Worker yet) */
+/** decision 0211: what the page can say about the state of the audio output (the status line and the beacon carry it); 'idle' = start() has not run yet (the AudioContext may exist already: openContext makes it with the engine Worker) */
 export type AudioStatusKind =
   | 'idle'
   | 'starting'
@@ -181,7 +179,7 @@ function autoplayPolicyOf(ctx: AudioContext | null): string | null {
 }
 
 export class PageAudio {
-  readonly opts: Required<Omit<PageAudioOptions, 'workletUrl'>> & { workletUrl: string };
+  readonly opts: Required<Omit<PageAudioOptions, 'workletUrl'>> & { workletUrl: string; sampleRate: number };
   readonly sab: SharedArrayBuffer;
   readonly header: Int32Array;
   readonly inSab: SharedArrayBuffer;
@@ -244,20 +242,27 @@ export class PageAudio {
   private samplesN = 0;
   maxSamplesKept = 12000;
 
+  /** the AudioContext's rate as the browser chose it (the device's default); 0 until openContext made the context, and attachContext then writes the rate into both rings */
+  get sampleRate(): number {
+    return this.opts.sampleRate;
+  }
+
   constructor(o: PageAudioOptions) {
     this.opts = {
-      sampleRate: o.sampleRate ?? 44100,
       capFrames: o.capFrames ?? 32768,
       workerReportMs: o.workerReportMs ?? 1000,
       workletUrl: o.workletUrl,
+      // set by attachContext; tools/p3-audio-probe/waveform.mjs sizes its capture from it
+      sampleRate: 0,
     };
-    this.sab = makeRingBuffer(this.opts.capFrames, this.opts.sampleRate);
+    this.sab = makeRingBuffer(this.opts.capFrames, 0);
     this.header = new Int32Array(this.sab, 0, 32);
-    this.inSab = makeInputRingBuffer(IN_DEFAULT_CAP, this.opts.sampleRate);
+    this.inSab = makeInputRingBuffer(IN_DEFAULT_CAP, 0);
     this.inHeader = new Int32Array(this.inSab, 0, IN_WORDS);
+    // the ring's rate word: the guest writes its device rate with its state (ss_js_state), which is the context's rate, or the guest's default when there is no context
     this.sink = new SoftSink(
       this.header,
-      () => this.opts.sampleRate,
+      () => Atomics.load(this.header, W.RATE),
       () => this.ctx?.state === 'running' && this.node !== null,
     );
   }
@@ -282,7 +287,7 @@ export class PageAudio {
   /** decision 0211: what to tell the user */
   statusKind(now: number = performance.now()): AudioStatusKind {
     if (this.state === 'error') return 'error';
-    if (this.state === 'idle') return 'idle'; // not started: the AudioContext is made when the engine Worker is (install.ts); a page without an engine never makes one
+    if (this.state === 'idle') return 'idle'; // start() has not run yet (install.ts calls it after openContext); a page without an engine makes no context
     const ctx = this.ctx;
     if (!ctx) return 'starting';
     if (ctx.state === 'closed') return 'closed';
@@ -292,7 +297,7 @@ export class PageAudio {
     return r && r.result !== 'running' && now - r.at >= RESUME_WAIT_MS ? 'blocked' : 'resuming';
   }
 
-  /** the message that gives the ring to the engine Worker: post it before the engine's init (messages of one Worker are in order) */
+  /** the message that gives the ring and the context's rate (the guest's device rate) to the engine Worker: post it after openContext and before the engine's init (messages of one Worker are in order) */
   initMessage(): {
     cmd: 'audio-init';
     sab: SharedArrayBuffer;
@@ -310,7 +315,7 @@ export class PageAudio {
       sab: this.sab,
       cap: this.opts.capFrames,
       dataOffset: DATA_OFFSET,
-      sampleRate: this.opts.sampleRate,
+      sampleRate: this.sampleRate,
       inSab: this.inSab,
       inCap: IN_DEFAULT_CAP,
       inDataOffset: IN_DATA_OFFSET,
@@ -349,19 +354,22 @@ export class PageAudio {
     });
   }
 
-  /** creates the context and the node; a context made before any gesture is suspended by the browser's autoplay policy, resume() (from the first gesture, see resume) starts it. The software sink keeps the transport going meanwhile. */
+  /** creates the context (unless openContext made it) and the node; a context made before any gesture is suspended by the browser's autoplay policy, resume() (from the first gesture, see resume) starts it. The software sink keeps the transport going meanwhile, and keeps going when there is no context at all (the state is 'error' then). */
   async start(): Promise<void> {
+    // before the state guard: openContext leaves the state 'error' when it cannot make the context, and the engine still needs its consumer
+    if (this.sinkTimer === null) {
+      this.sinkTimer = setInterval(() => {
+        this.sink.tick(performance.now());
+      }, 10);
+      this.telemTimer = setInterval(() => {
+        this.pollInputDriver();
+        this.pollTelemetry(performance.now());
+      }, 250);
+    }
     if (this.state !== 'idle') return;
     this.state = 'starting';
-    this.sinkTimer = setInterval(() => {
-      this.sink.tick(performance.now());
-    }, 10);
-    this.telemTimer = setInterval(() => {
-      this.pollInputDriver();
-      this.pollTelemetry(performance.now());
-    }, 250);
     try {
-      const ctx = new AudioContext({ sampleRate: this.opts.sampleRate, latencyHint: 'interactive' });
+      const ctx = this.ctx ?? new AudioContext({ latencyHint: 'interactive' });
       this.attachContext(ctx);
       ctx.onstatechange = () => {
         if (ctx.state === 'running') {
@@ -446,9 +454,25 @@ export class PageAudio {
     return this.listing;
   }
 
-  /** the context start() made: the selections of the guest that waited for it are let through */
+  /** makes the AudioContext at the browser's default rate (the device's, no sampleRate option) before the engine's audio-init, which carries that rate to the guest; a failure is the output's error state and the engine runs without one */
+  openContext(): void {
+    if (this.ctx) return;
+    try {
+      this.attachContext(new AudioContext({ latencyHint: 'interactive' }));
+    } catch (e) {
+      this.state = 'error';
+      this.error = String((e as Error)?.stack ?? e);
+      this.contextWaiters.splice(0).forEach((wake) => wake());
+      this.changed();
+    }
+  }
+
+  /** the context openContext or start() made: the rings take its rate, and the selections of the guest that waited for it are let through */
   attachContext(ctx: AudioContext): void {
     this.ctx = ctx;
+    this.opts.sampleRate = ctx.sampleRate;
+    Atomics.store(this.header, W.RATE, ctx.sampleRate);
+    Atomics.store(this.inHeader, IN_W.RATE, ctx.sampleRate);
     this.contextWaiters.splice(0).forEach((wake) => wake());
   }
 

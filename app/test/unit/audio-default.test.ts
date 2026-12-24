@@ -15,8 +15,8 @@ const header = (): Int32Array => {
 };
 
 describe('audio on by default (decision 0211)', () => {
-  it('the audio output has no on/off parameter and no URL parameter: the ring and the rate are constants', () => {
-    expect(AUDIO).toEqual({ sampleRate: 44100, capFrames: 32768 });
+  it('the audio output has no on/off parameter and no URL parameter: the ring is a constant and the rate is the browser default (no rate constant)', () => {
+    expect(AUDIO).toEqual({ capFrames: 32768 });
   });
 
   it('the reason there is no audio output: no SharedArrayBuffer (not cross-origin isolated), no AudioContext, no AudioWorklet; null when the browser has all of them', () => {

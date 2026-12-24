@@ -479,6 +479,45 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     }
   });
 
+  it("gives an OS pthread the output rate the page gave the ring, so its devices open at the engine's rate (AUD-03); no audio without a page", async () => {
+    const created: FakeOsWorker[] = [];
+    class FakeOsWorker {
+      init: unknown = null;
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      constructor() {
+        created.push(this);
+      }
+      postMessage(msg: unknown): void {
+        this.init = msg;
+      }
+      terminate(): void {
+        /* the test does not end the worker */
+      }
+    }
+    const g = globalThis as unknown as {
+      ssAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number; sampleRate: number };
+    };
+    const prev = g.ssAudioSab;
+    vi.stubGlobal('Worker', FakeOsWorker);
+    try {
+      const { rt, attachRefs } = makeRuntime();
+      await attachRefs(makeSharedMemModule());
+      const spawn = (tid: number): number =>
+        (
+          rt as unknown as { spawnOsWorker(tid: number, c: number, t: number, p: number, d: number): number }
+        ).spawnOsWorker(tid, 0, 0, 0, 0);
+      g.ssAudioSab = { sab: new SharedArrayBuffer(128 + 64 * 2 * 4 + 64), cap: 64, dataOffset: 128, sampleRate: 48000 };
+      expect(spawn(1)).toBe(1);
+      expect((created[0].init as { audioSab: { sampleRate: number } }).audioSab.sampleRate).toBe(48000);
+      g.ssAudioSab = undefined;
+      expect(spawn(2)).toBe(1);
+      expect((created[1].init as { audioSab: unknown }).audioSab).toBeNull();
+    } finally {
+      g.ssAudioSab = prev;
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('drops and terminates an OS pthread worker when it reports done or fails, so the pool holds only live workers', async () => {
     const created: FakeOsWorker[] = [];
     class FakeOsWorker {

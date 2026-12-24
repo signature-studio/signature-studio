@@ -188,7 +188,8 @@ export const IN_DEFAULT_CAP = 8192;
 
 export const inputRingBytes = (capFrames: number): number => IN_DATA_OFFSET + capFrames * 2 * 4;
 
-export function makeInputRingBuffer(capFrames: number = IN_DEFAULT_CAP, rate = 44100): SharedArrayBuffer {
+/** rate 0 until the page's AudioContext exists: PageAudio.attachContext writes the context's rate then */
+export function makeInputRingBuffer(capFrames: number = IN_DEFAULT_CAP, rate = 0): SharedArrayBuffer {
   if (capFrames < 512 || (capFrames & (capFrames - 1)) !== 0) {
     throw new Error(`the input ring capacity must be a power of two of at least 512 frames (got ${capFrames})`);
   }
