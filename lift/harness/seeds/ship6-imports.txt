@@ -882,3 +882,57 @@ setupapi.dll SetupDiGetDeviceRegistryPropertyW ss_imp_SetupDiGetDeviceRegistryPr
 ws2_32.dll #111 ss_imp_WSAGetLastError
 oleaut32.dll #9 ss_imp_VariantClear
 shell32.dll #74 ss_imp_SHCreateStdEnumFmtEtc
+# Issue #3047 (Type-B B2-5, PROVISIONAL): the rows of gdiplus.dll (runtime/ss_gdiplus.c), d2d1.dll (D2D1CreateFactory; ordinal #1 verified in the Windows x64 export table)
+# and dwrite.dll (DWriteCreateFactory, runtime/ss_d2d.c). Appended LAST (decision 0015: append only, so the rows above keep
+# their pseudo-VAs). The functions that are not modelled answer
+# NotImplemented (GDI+ status 6, E_NOTIMPL) through ss_warn, and the run goes on.
+gdiplus.dll GdiplusStartup ss_imp_GdiplusStartup
+gdiplus.dll GdiplusShutdown ss_imp_GdiplusShutdown
+gdiplus.dll GdipCreateFromHDC ss_imp_GdipCreateFromHDC
+gdiplus.dll GdipDeleteGraphics ss_imp_GdipDeleteGraphics
+gdiplus.dll GdipGraphicsClear ss_imp_GdipGraphicsClear
+gdiplus.dll GdipFillRectangleI ss_imp_GdipFillRectangleI
+gdiplus.dll GdipGetImageGraphics ss_imp_GdipGetImageGraphics
+gdiplus.dll GdipCreateBitmapFromScan0 ss_imp_GdipCreateBitmapFromScan0
+gdiplus.dll GdipDisposeImage ss_imp_GdipDisposeImage
+gdiplus.dll GdipBitmapLockBits ss_imp_GdipBitmapLockBits
+gdiplus.dll GdipBitmapUnlockBits ss_imp_GdipBitmapUnlockBits
+gdiplus.dll GdipCreateSolidFill ss_imp_GdipCreateSolidFill
+gdiplus.dll GdipDeleteBrush ss_imp_GdipDeleteBrush
+gdiplus.dll GdipCreatePen1 ss_imp_GdipCreatePen1
+gdiplus.dll GdipDeletePen ss_imp_GdipDeletePen
+gdiplus.dll GdipDrawLineI ss_imp_GdipDrawLineI
+gdiplus.dll GdipDrawRectangleI ss_imp_GdipDrawRectangleI
+gdiplus.dll GdipDrawLine ss_imp_GdipDrawLine
+gdiplus.dll GdipDrawRectangle ss_imp_GdipDrawRectangle
+gdiplus.dll GdipFillRectangle ss_imp_GdipFillRectangle
+gdiplus.dll GdipDrawEllipse ss_imp_GdipDrawEllipse
+gdiplus.dll GdipFillEllipse ss_imp_GdipFillEllipse
+gdiplus.dll GdipDrawPath ss_imp_GdipDrawPath
+gdiplus.dll GdipFillPath ss_imp_GdipFillPath
+gdiplus.dll GdipCreatePath ss_imp_GdipCreatePath
+gdiplus.dll GdipCreateFontFamilyFromName ss_imp_GdipCreateFontFamilyFromName
+gdiplus.dll GdipCreateFont ss_imp_GdipCreateFont
+gdiplus.dll GdipCreateStringFormat ss_imp_GdipCreateStringFormat
+gdiplus.dll GdipDrawString ss_imp_GdipDrawString
+gdiplus.dll GdipMeasureString ss_imp_GdipMeasureString
+gdiplus.dll GdipDrawImage ss_imp_GdipDrawImage
+gdiplus.dll GdipDrawImageI ss_imp_GdipDrawImageI
+gdiplus.dll GdipCreateBitmapFromHBITMAP ss_imp_GdipCreateBitmapFromHBITMAP
+gdiplus.dll GdipCreateBitmapFromStream ss_imp_GdipCreateBitmapFromStream
+gdiplus.dll GdipSetSmoothingMode ss_imp_GdipSetSmoothingMode
+gdiplus.dll GdipSetClipRect ss_imp_GdipSetClipRect
+gdiplus.dll GdipSetWorldTransform ss_imp_GdipSetWorldTransform
+d2d1.dll D2D1CreateFactory ss_imp_D2D1CreateFactory
+dwrite.dll DWriteCreateFactory ss_imp_DWriteCreateFactory
+gdiplus.dll GdipDeletePath ss_imp_GdipDeletePath
+gdiplus.dll GdipStartPathFigure ss_imp_GdipStartPathFigure
+gdiplus.dll GdipClosePathFigure ss_imp_GdipClosePathFigure
+gdiplus.dll GdipAddPathLineI ss_imp_GdipAddPathLineI
+d2d1.dll #1 ss_imp_D2D1CreateFactory
+gdiplus.dll GdipDeleteFontFamily ss_imp_GdipDeleteFontFamily
+gdiplus.dll GdipDeleteFont ss_imp_GdipDeleteFont
+gdiplus.dll GdipDeleteStringFormat ss_imp_GdipDeleteStringFormat
+gdiplus.dll GdipCreateMatrix ss_imp_GdipCreateMatrix
+gdiplus.dll GdipCreateMatrix2 ss_imp_GdipCreateMatrix2
+gdiplus.dll GdipDeleteMatrix ss_imp_GdipDeleteMatrix

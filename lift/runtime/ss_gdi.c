@@ -1976,6 +1976,58 @@ int ss_gdi_memdc_surface(uint64_t h, ss_rsurf *out)
     return 1;
 }
 
+int ss_gdi_gfx_target(uint64_t h, int hwnd, ss_gfx_target *out)
+{
+    ss_win_dcq q = {0};
+    ss_gdc_info gi = {0};
+    ss_rsurf *s;
+
+    memset(out, 0, sizeof *out);
+    if (!hwnd && ss_gdi_memdc_surface(h, &out->surf)) {
+        out->clip = ss_r_bounds(&out->surf);
+        out->width = out->surf.width;
+        out->height = out->surf.height;
+        return ss_r_direct(&out->surf);
+    }
+    if (!ss_win_dc_query || (!hwnd && !ss_gdc_dc_info(h, &gi))) return 0;
+    if (!hwnd && gi.kind == SS_GDC_K_SCREEN) {
+        ss_win_dc_query(SS_DESKTOP_HANDLE, &q);
+        out->clip = (ss_rrect){0, 0, q.root_cx, q.root_cy};
+        out->width = q.root_cx > 0 ? (uint32_t)q.root_cx : 0;
+        out->height = q.root_cy > 0 ? (uint32_t)q.root_cy : 0;
+    } else {
+        uint64_t window = hwnd ? h : gi.hwnd;
+        if (!(ss_win_dc_query_ex ? ss_win_dc_query_ex(window, gi.from_ex ? gi.flags : 0, &q)
+                                : ss_win_dc_query(window, &q))) return 0;
+        out->lid = q.root_lid;
+        out->x = q.org_x;
+        out->y = q.org_y;
+        out->width = q.cx > 0 ? (uint32_t)q.cx : 0;
+        out->height = q.cy > 0 ? (uint32_t)q.cy : 0;
+        out->clip = gi.kind == SS_GDC_K_WINDOW
+            ? (ss_rrect){out->x, out->y, out->x + q.cx, out->y + q.cy}
+            : (ss_rrect){q.clip_l, q.clip_t, q.clip_r, q.clip_b};
+        if (gi.paint_valid)
+            ss_r_clip(&out->clip, &(ss_rrect){out->x + gi.paint[0], out->y + gi.paint[1],
+                                              out->x + gi.paint[2], out->y + gi.paint[3]});
+        if (!q.visible) out->clip = (ss_rrect){0};
+    }
+    if (q.root_cx <= 0 || q.root_cy <= 0) return 0;
+    s = ss_raster_window_surface(out->lid, (uint32_t)q.root_cx, (uint32_t)q.root_cy);
+    if (!s) return 0;
+    out->surf = *s;
+    ss_r_clip(&out->clip, &(ss_rrect){0, 0, s->width, s->height});
+    out->window = 1;
+    return 1;
+}
+
+void ss_gdi_gfx_wrote(const ss_gfx_target *t, ss_rrect r, const char *api)
+{
+    if (!t->window) return;
+    ss_r_clip(&r, &t->clip);
+    if (r.x0 < r.x1 && r.y0 < r.y1) ss_raster_wrote(ss_raster_surface_peek(t->lid), r, api);
+}
+
 /* Decision 0319 section 14 (alpha1, PROVISIONAL): the pixels of the bitmap `hbm` (a DIB section or a device-dependent bitmap; mt3's design, docs/decisions/0313 section 11.3: ImageList_Add reads its source through this). 1 and the view in *out; 0 when
  * `hbm` is not a live bitmap. A device-dependent bitmap that was never drawn into has its (zero) pixel block made now (S-ddb-lazy). */
 int ss_gdi_bitmap_view(uint64_t hbm, ss_rsurf *out)
@@ -5260,6 +5312,7 @@ typedef struct {
     int64_t ox, oy;                         /* the pen of the glyph (1/256 pixel units, device): the origin, the baseline */
     ss_redge *e;
     uint32_t n, cap;
+    const char *error;
 } tf_draw;
 
 static const tf_mat tf_ident = { 16384, 0, 0, 16384, 0, 0 };
@@ -5323,12 +5376,12 @@ static int64_t tf_run_width(const char *api, const text_font *f, uint64_t s, int
 
 static void td_edge(tf_draw *d, int64_t x0, int64_t y0, int64_t x1, int64_t y1)
 {
-    if (y0 == y1) return;
+    if (y0 == y1 || d->error) return;
     if (d->n == d->cap) {
         uint32_t nc = d->cap ? 2u * d->cap : 256u;
         ss_redge *p = realloc(d->e, (size_t)nc * sizeof *p);
 
-        if (!p) ss_stop(d->api, "out of memory for the outline of a glyph");
+        if (!p) { d->error = "out of memory for the outline of a glyph"; return; }
         d->e = p;
         d->cap = nc;
     }
@@ -5423,7 +5476,7 @@ static void td_simple(tf_draw *d, uint64_t at, uint32_t nc, const tf_mat *m)
     p += 2u * nc;
     p += 2u + tf_u(api, f, p, 2);
     blk = malloc((size_t)np * (4 * sizeof(int64_t) + 1));
-    if (!blk) ss_stop(api, "out of memory for the outline of a glyph");
+    if (!blk) { d->error = "out of memory for the outline of a glyph"; return; }
     xs = blk;
     ys = xs + np;
     X = ys + np;
@@ -5471,7 +5524,8 @@ static void td_simple(tf_draw *d, uint64_t at, uint32_t nc, const tf_mat *m)
 
         if (e < k || e >= np) {
             free(blk);
-            ss_stop(api, "the endPtsOfContours of a glyph are not increasing (the glyph data is damaged)");
+            d->error = "the endPtsOfContours of a glyph are not increasing (the glyph data is damaged)";
+            return;
         }
         td_contour(d, X + k, Y + k, fl + k, e - k + 1);
         k = e + 1;
@@ -5506,8 +5560,8 @@ static void td_composite(tf_draw *d, uint64_t at, const tf_mat *m, int depth)
             a2 = (int8_t)tf_u(api, f, p + 1, 1);
             p += 2;
         }
-        if (!(flags & 2)) ss_stop(api, "a composite glyph is placed by point matching (ARGS_ARE_XY_VALUES clear): not modelled");
-        if (flags & 0x800) ss_stop(api, "a composite glyph scales its component offset (SCALED_COMPONENT_OFFSET): not modelled");
+        if (!(flags & 2)) { d->error = "a composite glyph is placed by point matching (ARGS_ARE_XY_VALUES clear): not modelled"; return; }
+        if (flags & 0x800) { d->error = "a composite glyph scales its component offset (SCALED_COMPONENT_OFFSET): not modelled"; return; }
         c = tf_ident;
         c.dx = a1;
         c.dy = a2;
@@ -5532,7 +5586,7 @@ static void td_composite(tf_draw *d, uint64_t at, const tf_mat *m, int depth)
         r.dx = tf_rdiv(m->a * c.dx + m->c * c.dy, 16384) + m->dx;
         r.dy = tf_rdiv(m->b * c.dx + m->d * c.dy, 16384) + m->dy;
         td_glyph(d, g, &r, depth + 1);
-    } while (flags & 0x20);
+    } while (!d->error && (flags & 0x20));
 }
 
 /* The edges of glyph g (the empty glyph of a space adds none). Depth counts the nesting of composites. */
@@ -5543,7 +5597,8 @@ static void td_glyph(tf_draw *d, uint32_t g, const tf_mat *m, int depth)
     uint64_t at, end;
     int64_t nc;
 
-    if (depth > 8) ss_stop(api, "a composite glyph nests more than 8 components deep (not modelled)");
+    if (d->error) return;
+    if (depth > 8) { d->error = "a composite glyph nests more than 8 components deep (not modelled)"; return; }
     at = f->glyf + tf_loca(api, f, g);
     end = f->glyf + tf_loca(api, f, g + 1);
     if (end <= at) return;
@@ -5561,12 +5616,13 @@ static ss_rrect rect_union(ss_rrect a, ss_rrect b)
 
 /* The coverage of the edges of d (the glyph's pen is d->ox, d->oy) blended into the target with the text colour fg. The mask is the pixel box of the
  * edges; wr grows by the box and n by the pixels written. */
-static void td_paint(const char *api, tf_draw *d, target *t, uint32_t fg, uint64_t *n, ss_rrect *wr)
+static int td_mask(tf_draw *d, ss_rrect *box, uint8_t **out)
 {
     int64_t mnx = INT64_MAX, mny = INT64_MAX, mxx = INT64_MIN, mxy = INT64_MIN, bx0, by0, bw, bh;
     uint8_t *mask;
 
-    if (d->n == 0) return;
+    *out = NULL;
+    if (d->n == 0) return 1;
     for (uint32_t i = 0; i < d->n; i++) {
         const ss_redge *q = &d->e[i];
 
@@ -5583,7 +5639,7 @@ static void td_paint(const char *api, tf_draw *d, target *t, uint32_t fg, uint64
     by0 = tf_fdiv(mny, TF_FP);
     bw = tf_cdiv(mxx, TF_FP) - bx0;
     bh = tf_cdiv(mxy, TF_FP) - by0;
-    if (bw <= 0 || bh <= 0) return;
+    if (bw <= 0 || bh <= 0) return 1;
     for (uint32_t i = 0; i < d->n; i++) {
         d->e[i].x0 -= bx0 * TF_FP;
         d->e[i].x1 -= bx0 * TF_FP;
@@ -5591,14 +5647,142 @@ static void td_paint(const char *api, tf_draw *d, target *t, uint32_t fg, uint64
         d->e[i].y1 -= by0 * TF_FP;
     }
     mask = calloc((size_t)bw * (size_t)bh, 1);
-    if (!mask) ss_stop(api, "out of memory for the coverage of a glyph");
+    if (!mask) return 0;
     if (!ss_r_cover(d->e, d->n, (uint32_t)bw, (uint32_t)bh, mask)) {
         free(mask);
-        ss_stop(api, "out of memory for the coverage of a glyph");
+        return 0;
     }
-    EACH_CLIP(*t, *n += ss_r_text_blend(&t->s, CL_, bx0, by0, (uint32_t)bw, (uint32_t)bh, mask, fg));
-    *wr = rect_union(*wr, (ss_rrect){ bx0, by0, bx0 + bw, by0 + bh });
+    *box = (ss_rrect){bx0, by0, bx0 + bw, by0 + bh};
+    *out = mask;
+    return 1;
+}
+
+static void td_paint(const char *api, tf_draw *d, target *t, uint32_t fg, uint64_t *n, ss_rrect *wr)
+{
+    ss_rrect box;
+    uint8_t *mask;
+
+    if (!td_mask(d, &box, &mask)) ss_stop(api, "out of memory for the coverage of a glyph");
+    if (!mask) return;
+    EACH_CLIP(*t, *n += ss_r_text_blend(&t->s, CL_, box.x0, box.y0, (uint32_t)(box.x1 - box.x0),
+                                      (uint32_t)(box.y1 - box.y0), mask, fg));
+    *wr = rect_union(*wr, box);
     free(mask);
+}
+
+const char *ss_gdi_gfx_font_name(unsigned index)
+{
+    return index < sizeof text_seed_rows / sizeof text_seed_rows[0] ? text_seed_rows[index].face : NULL;
+}
+
+int ss_gdi_gfx_find_font(const uint16_t *name)
+{
+    for (unsigned i = 0; ; i++) {
+        const char *face = ss_gdi_gfx_font_name(i);
+        unsigned j = 0;
+
+        if (!face) break;
+        while (face[j] && ss_w_fold(name[j]) == ss_w_fold((uint8_t)face[j])) j++;
+        if (!face[j] && !name[j]) return (int)i;
+    }
+    return -1;
+}
+
+static int64_t gfx_advance(const text_font *f, uint32_t ch, uint32_t *glyph)
+{
+    const char *api = "GfxText";
+    *glyph = tf_glyph(api, f, ch == '\t' ? ' ' : ch);
+    if (!*glyph) *glyph = tf_glyph(api, f, '?');
+    return (ch == '\t' ? 4 : 1) * tf_adv(api, f, *glyph);
+}
+
+int ss_gdi_gfx_text(unsigned face, unsigned weight, float size, uint64_t text, uint32_t len,
+                    ss_gfx_text_flow flow, ss_gfx_text_metrics *metrics,
+                    int64_t x, int64_t y, ss_gfx_glyph glyph, void *ctx)
+{
+    static const char api[] = "GfxText";
+    text_font f = {0};
+    const text_seed_row *row;
+    const uint8_t *data;
+    uint64_t bytes;
+    int64_t asc, line_height;
+    uint32_t start = 0;
+    ss_gfx_text_metrics m = {0};
+    tf_draw d = {0};
+    int ok = 1;
+
+    if (!ss_gdi_gfx_font_name(face) || !(size >= 1 && size <= 256) || len > 65535 ||
+        !(flow.max_width >= 0 && flow.max_width < 2147483647.0f) || flow.align > 2) return 0;
+    row = &text_seed_rows[face];
+    if (!tf_file(weight >= 600 && row->bold ? row->bold : row->file, &data, &bytes, &f.owned)) return 0;
+    tf_open(api, data, bytes, &f);
+    f.ppem = (int32_t)(size + 0.5f);
+    asc = tf_scale(&f, (int64_t)tf_u(api, &f, f.os2 + 74, 2));
+    line_height = tf_height(api, &f);
+    if (glyph) tf_outlines(api, &f);
+    d.api = api;
+    d.f = &f;
+    for (;;) {
+        uint32_t end = start, next = start, last_break = start;
+        int64_t pen = 0, visible = 0, break_pen = 0, break_visible = 0;
+
+        while (end < len) {
+            uint32_t ch = (uint32_t)ss_ld(text + 2u * end, 2), g;
+            if (ch == '\r' || ch == '\n') {
+                next = end + 1;
+                if (ch == '\r' && next < len && ss_ld(text + 2u * next, 2) == '\n') next++;
+                break;
+            }
+            int64_t advance = gfx_advance(&f, ch, &g);
+            int space = ch == ' ' || ch == '\t';
+            if (flow.wrap && !space && end > start && pen + advance > flow.max_width) {
+                if (last_break > start) {
+                    end = last_break; pen = break_pen; visible = break_visible;
+                }
+                next = end;
+                break;
+            }
+            pen += advance;
+            end++;
+            next = end;
+            if (space) { last_break = end; break_pen = pen; break_visible = visible; }
+            else visible = pen;
+        }
+        float left = flow.align ? (flow.max_width - (float)visible) / (flow.align == 1 ? 1 : 2) : 0;
+        if (!m.lines || left < m.left) m.left = left;
+        if (visible > m.width) m.width = (float)visible;
+        if (pen > m.width_trailing) m.width_trailing = (float)pen;
+        m.lines++;
+
+        if (glyph) {
+            int64_t pos = x + (int64_t)(left < 0 ? left - 0.5 : left + 0.5);
+            for (uint32_t i = start; i < end; i++) {
+                uint32_t ch = (uint32_t)ss_ld(text + 2u * i, 2), g;
+                int64_t advance = gfx_advance(&f, ch, &g);
+                if (ch == ' ' || ch == '\t') { pos += advance; continue; }
+                ss_rrect box;
+                uint8_t *mask;
+
+                d.ox = pos * TF_FP;
+                d.oy = (y + (m.lines - 1) * line_height + asc) * TF_FP;
+                d.n = 0;
+                td_glyph(&d, g, &tf_ident, 0);
+                if (d.error || !td_mask(&d, &box, &mask)) { ok = 0; break; }
+                if (mask) {
+                    glyph(ctx, box.x0, box.y0, (uint32_t)(box.x1 - box.x0), (uint32_t)(box.y1 - box.y0), mask);
+                    free(mask);
+                }
+                pos += advance;
+            }
+        }
+        if (!ok || end == len) break;
+        start = next;
+    }
+    m.height = (float)(m.lines * line_height);
+    if (metrics) *metrics = m;
+    free(d.e);
+    free(f.owned);
+    return ok;
 }
 
 static void clip_target(target *t, ss_rrect r)
@@ -5674,6 +5858,10 @@ static void text_draw(const char *api, uint64_t hdc, int64_t x, int64_t y, uint6
         d.oy = (cell.y0 + asc) * TF_FP;
         d.n = 0;
         td_glyph(&d, g, &id, 0);
+        if (d.error) {
+            free(d.e);
+            ss_stop(api, d.error);
+        }
         td_paint(api, &d, &t, dc->text, &n, &wr);
         pen += tf_adv(api, f, g);
     }

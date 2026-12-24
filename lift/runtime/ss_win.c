@@ -304,6 +304,8 @@ static uint64_t thunk_target(const char *api, uint64_t proc, const ss_sys_region
 int ss_com_try_slot(uint64_t va) __attribute__((weak));
 /* Direct3D 11 and DXGI stand-in objects (ss_d3d.c, SS_D3D_SLOT_BASE; Issue #2635). */
 int ss_d3d_try_slot(uint64_t va) __attribute__((weak));
+/* Direct2D and DirectWrite stand-in objects (ss_d2d.c, SS_D2D_SLOT_BASE; Issue #3047). */
+int ss_d2d_try_slot(uint64_t va) __attribute__((weak));
 /* Virtual ASIO driver (ss_asio.c, SS_ASIO_SLOT_BASE). */
 int ss_asio_try_slot(uint64_t va) __attribute__((weak));
 /* Windows Imaging Component COM objects (ss_wic.c, SS_WIC_SLOT_BASE). */
@@ -328,6 +330,7 @@ int ss_win_try_thunk(uint64_t va)
 
     if (ss_com_try_slot && ss_com_try_slot(va)) return 1;
     if (ss_d3d_try_slot && ss_d3d_try_slot(va)) return 1;
+    if (ss_d2d_try_slot && ss_d2d_try_slot(va)) return 1;
     if (ss_asio_try_slot && ss_asio_try_slot(va)) return 1;
     if (ss_wic_try_slot && ss_wic_try_slot(va)) return 1;
     if (ss_wv2_try_slot && ss_wv2_try_slot(va)) return 1;

@@ -19888,10 +19888,9 @@ fn heartcore_sys_and_user_answers_match_their_pages() {
     );
 }
 
-/// Issue #2892: each row of the HeartCore section of ship6-imports.txt names a function that is defined in one of the files below, and each
-/// ordinal row names the Wine export of its number (the fixture of its DLL: ws2_32, oleaut32 or shell32, tests/fixtures/wine-*-ordinals.txt).
+/// Every row from the HeartCore section onward names a defined handler, and ordinal rows match the export fixture for their DLL.
 #[test]
-fn heartcore_rows_name_defined_walls_and_wine_ordinals() {
+fn appended_walls_match_definitions_and_ordinal_fixtures() {
     let seed = include_str!("../../../harness/seeds/ship6-imports.txt");
     let start = seed
         .find("# Issue #2892")
@@ -19912,6 +19911,8 @@ fn heartcore_rows_name_defined_walls_and_wine_ordinals() {
         runtime.join("ss_user_nowin.c"),
         runtime.join("ss_crypt.c"),
         runtime.join("ss_oleaut.c"),
+        runtime.join("ss_gdiplus.c"),
+        runtime.join("ss_d2d.c"),
         harness_two.join("wrp1_vst3_imp.c"),
     ]
     .iter()
@@ -19920,9 +19921,18 @@ fn heartcore_rows_name_defined_walls_and_wine_ordinals() {
     .join("\n");
 
     let fixtures = [
-        ("ws2_32.dll", include_str!("fixtures/wine-ws2_32-ordinals.txt")),
-        ("oleaut32.dll", include_str!("fixtures/wine-oleaut32-ordinals.txt")),
-        ("shell32.dll", include_str!("fixtures/wine-shell32-ordinals.txt")),
+        ("ws2_32.dll", include_str!("fixtures/wine-ws2_32-ordinals.txt"), true),
+        (
+            "oleaut32.dll",
+            include_str!("fixtures/wine-oleaut32-ordinals.txt"),
+            true,
+        ),
+        ("shell32.dll", include_str!("fixtures/wine-shell32-ordinals.txt"), true),
+        (
+            "d2d1.dll",
+            include_str!("fixtures/windows-x64-d2d1-ordinals.txt"),
+            false,
+        ),
     ];
     for row in &rows {
         let (dll, api, func) = match row.as_slice() {
@@ -19933,12 +19943,11 @@ fn heartcore_rows_name_defined_walls_and_wine_ordinals() {
         let signature = format!("void {func}(void)");
         assert!(defined.contains(&signature), "{dll}!{api}: {signature} is not defined");
         if let Some(number) = api.strip_prefix('#') {
-            let fixture = fixtures
+            let (_, fixture, wine_spec) = fixtures
                 .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(dll))
-                .map(|(_, text)| *text)
-                .unwrap_or_else(|| panic!("{dll}!{api}: no Wine fixture for this DLL"));
-            let wine = fixture
+                .find(|(name, _, _)| name.eq_ignore_ascii_case(dll))
+                .unwrap_or_else(|| panic!("{dll}!{api}: no export fixture for this DLL"));
+            let export = fixture
                 .lines()
                 .filter(|line| !line.starts_with('#'))
                 .find_map(|line| {
@@ -19946,12 +19955,20 @@ fn heartcore_rows_name_defined_walls_and_wine_ordinals() {
                     if f.next()? != number {
                         return None;
                     }
-                    let _convention = f.next()?;
-                    // shell32's spec marks an ordinal-only export with `-ordinal` before the name (`74 stdcall -ordinal Name(...)`).
-                    f.find(|token| !token.starts_with('-'))?.split('(').next()
+                    if *wine_spec {
+                        let _convention = f.next()?;
+                        // shell32 marks ordinal-only exports with `-ordinal` before the name.
+                        f.find(|token| !token.starts_with('-'))?.split('(').next()
+                    } else {
+                        f.next()
+                    }
                 })
-                .unwrap_or_else(|| panic!("{dll}!{api}: not in the Wine fixture"));
-            assert_eq!(func, format!("ss_imp_{wine}"), "{dll}!{api} names the Wine export");
+                .unwrap_or_else(|| panic!("{dll}!{api}: not in the export fixture"));
+            assert_eq!(
+                func,
+                format!("ss_imp_{export}"),
+                "{dll}!{api} names the recorded export"
+            );
         }
     }
 }

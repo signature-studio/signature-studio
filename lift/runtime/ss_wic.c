@@ -810,6 +810,22 @@ static uint8_t *read_com_stream(uint64_t pstream, size_t *out_len)
     return read_com_stream_n(pstream, 0, out_len);
 }
 
+uint8_t *ss_wic_decode_stream(uint64_t stream, uint32_t *w, uint32_t *h)
+{
+    uint32_t fmt;
+    uint8_t *px = NULL, *data;
+    size_t len;
+
+    if (!ss_rt_img_decode) return NULL;
+    data = read_com_stream(stream, &len);
+    if (!data || !len || len > 0x7FFFFFFFu || !ss_rt_img_decode(data, (uint32_t)len, w, h, &fmt, &px)) {
+        free(px);
+        px = NULL;
+    }
+    free(data);
+    return px;
+}
+
 static wic_buf *decode_bytes_to_buf(const uint8_t *data, size_t len)
 {
     uint32_t w = 0, h = 0, fmt = 0;
