@@ -988,3 +988,30 @@ api-ms-win-crt-math-l1-1-0.dll truncf ss_imp_truncf
 api-ms-win-crt-convert-l1-1-0.dll wcstod ss_imp_wcstod
 vcruntime140.dll _setjmp ss_imp__setjmp
 vcruntime140.dll _setjmpex ss_imp__setjmpex
+# Issue #3051 (Type-B B2-6, PROVISIONAL): the WinRT string and activation rows and the fail-soft rows of runtime/ss_winrt_aux.c. The API Set rows name the DLL as the import
+# does (api-ms-win-core-winrt-*), since API_SET_HOSTS of imports_table.rs maps no winrt contract to a host; a row under another DLL would not answer such an import.
+api-ms-win-core-winrt-l1-1-0.dll RoInitialize ss_imp_RoInitialize
+api-ms-win-core-winrt-l1-1-0.dll RoUninitialize ss_imp_RoUninitialize
+api-ms-win-core-winrt-l1-1-0.dll RoGetActivationFactory ss_imp_RoGetActivationFactory
+api-ms-win-core-winrt-string-l1-1-0.dll WindowsCreateString ss_imp_WindowsCreateString
+api-ms-win-core-winrt-string-l1-1-0.dll WindowsCreateStringReference ss_imp_WindowsCreateStringReference
+api-ms-win-core-winrt-string-l1-1-0.dll WindowsDeleteString ss_imp_WindowsDeleteString
+api-ms-win-core-winrt-string-l1-1-0.dll WindowsGetStringRawBuffer ss_imp_WindowsGetStringRawBuffer
+api-ms-win-core-winrt-string-l1-1-0.dll WindowsGetStringLen ss_imp_WindowsGetStringLen
+d3d12.dll D3D12CreateDevice ss_imp_D3D12CreateDevice
+dxcore.dll DXCoreCreateAdapterFactory ss_imp_DXCoreCreateAdapterFactory
+winhttp.dll WinHttpOpen ss_imp_WinHttpOpen
+winhttp.dll WinHttpConnect ss_imp_WinHttpConnect
+winhttp.dll WinHttpOpenRequest ss_imp_WinHttpOpenRequest
+winhttp.dll WinHttpSendRequest ss_imp_WinHttpSendRequest
+winhttp.dll WinHttpCloseHandle ss_imp_WinHttpCloseHandle
+ncrypt.dll NCryptOpenStorageProvider ss_imp_NCryptOpenStorageProvider
+ncrypt.dll NCryptFreeObject ss_imp_NCryptFreeObject
+secur32.dll GetUserNameExW ss_imp_GetUserNameExW
+propsys.dll PSGetPropertyKeyFromName ss_imp_PSGetPropertyKeyFromName
+powrprof.dll PowerGetActiveScheme ss_imp_PowerGetActiveScheme
+powrprof.dll PowerSetActiveScheme ss_imp_PowerSetActiveScheme
+avrt.dll AvSetMmThreadCharacteristicsW ss_imp_AvSetMmThreadCharacteristicsW
+avrt.dll AvRevertMmThreadCharacteristics ss_imp_AvRevertMmThreadCharacteristics
+avrt.dll AvSetMmThreadPriority ss_imp_AvSetMmThreadPriority
+userenv.dll GetUserProfileDirectoryW ss_imp_GetUserProfileDirectoryW

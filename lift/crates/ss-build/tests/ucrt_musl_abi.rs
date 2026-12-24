@@ -72,8 +72,8 @@ fn crt_scanf_text_mode_narrow_names_wcsftime_and_convert_run_natively() {
 }
 
 /// Issue #3041 (Type-B B1-2): a runtime handler answers a guest import only through a row. Every handler that ss_crt_vital.h and ss_ucrt_stdio.h declare has a row
-/// of ship6-imports.txt (the third column) or of TABLE (imports_table.rs), and every row of the Issue #3041 block (its last block, after the marker
-/// "# Issue #3041 (Type-B") names a handler that ss_crt_vital.c or ss_ucrt_stdio.c defines.
+/// of ship6-imports.txt (the third column) or of TABLE (imports_table.rs), and every row of the Issue #3041 block (the lines after the marker
+/// "# Issue #3041 (Type-B" up to the next "# Issue #" header, as ship6-imports.txt is appended to) names a handler that ss_crt_vital.c or ss_ucrt_stdio.c defines.
 #[test]
 fn crt_handlers_are_reachable_from_an_import_row() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -111,6 +111,7 @@ fn crt_handlers_are_reachable_from_an_import_row() {
         .lines()
         .skip_while(|line| !line.starts_with("# Issue #3041 (Type-B"))
         .skip(1)
+        .take_while(|line| !line.starts_with("# Issue #"))
         .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
         .collect();
     assert!(!block.is_empty(), "ship6-imports.txt: the Issue #3041 rows");
