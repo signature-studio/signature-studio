@@ -1609,6 +1609,7 @@ int ss_sys_cs_owner(uint64_t addr)
     (void)addr;
     return -1;
 }
+void ss_sys_cs_cancel_wait(uint64_t addr, unsigned thread) { (void)addr; (void)thread; }
 
 int ss_event_wait_state(uint64_t h, int consume)
 {
@@ -7219,6 +7220,7 @@ const C_THREAD_PLACE_HARNESS: &str = r#"
 #include "ss_thread.c"
 #include <stdio.h>
 #include <string.h>
+#include "ss_sys.h"
 
 uint64_t R[16];
 ss_eflags FL;
@@ -7248,18 +7250,25 @@ void ss_set_last_error(uint32_t code) { g_last_err = code; }
 uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) { (void)va; (void)rcx; (void)rdx; (void)r8; (void)r9; return 0; }
 unsigned ss_callback_depth(void) { return g_cb_depth; }
 void ss_callback_depth_set(unsigned d) { g_cb_depth = d; }
-uint64_t ss_sys_clock_ticks(void) { return g_vclock; }
-void ss_sys_clock_advance_to(uint64_t ticks) { if (ticks > g_vclock) g_vclock = ticks; }
-/* Issue #2970: the one section that the holder scenario contends for. cs_owner is the index of its holder (-1 when free); a waiter takes it when it is free. */
+/* The OS handoff scenario links ss_sys.c; the other scenarios use the fake clock and section. */
+__attribute__((weak)) uint64_t ss_sys_clock_ticks(void) { return g_vclock; }
+__attribute__((weak)) void ss_sys_clock_advance_to(uint64_t ticks) { if (ticks > g_vclock) g_vclock = ticks; }
+/* Issue #2970: the section that the holder scenarios contend for (0x16b6aa8): cs_owner is the index of its holder (-1 when free); a waiter takes a free section. */
 static int cs_owner = -1;
-int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
+__attribute__((weak)) int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
 {
     (void)addr;
     if (cs_owner >= 0) return 0;
     cs_owner = (int)thread;
     return 1;
 }
-int ss_sys_cs_owner(uint64_t addr) { (void)addr; return cs_owner; }
+__attribute__((weak)) int ss_sys_cs_owner(uint64_t addr)
+{
+    (void)addr;
+    return cs_owner;
+}
+__attribute__((weak)) void ss_sys_cs_cancel_wait(uint64_t addr, unsigned thread) { (void)addr; (void)thread; }
+void ss_plugin_guard_fault(const char *api) { ss_stop(api, "unexpected runtime fault"); }
 void ss_vfs_add_close_hook(int (*hook)(uint64_t h)) { (void)hook; }
 int ss_event_wait_state(uint64_t h, int consume) { (void)h; (void)consume; return -1; }
 int ss_event_wait_os(uint64_t h, uint32_t ms) { (void)h; (void)ms; return -1; }
@@ -7942,6 +7951,195 @@ static void scenario_cs_holder_gets_its_share(void)
     CHECK(all_done);
 }
 
+/* Issue #3172: the first thread waits for the section that the holder (thread 1) takes. The holder is not ready: it waits for the end of the worker (thread 2, WaitForSingleObject on its handle),
+ * and the worker needs CSW_WORK_MS of processor time. Threads 3 and 4 spin in ss_loop_slice until the waiter has the section. The end of the holder's wait is a chain that the scheduler names,
+ * so the chain's ready thread (the worker) gets the holder's share of the turns: a waiter that waits for the holder waits about twice the worker's processor time, not three times. */
+#define CSW_WORK_MS   40.0
+#define CSW_MAX_RATIO 2.5
+static uint64_t csw_worker_handle;
+static double csw_worker_ms;
+
+static void csw_worker(uint64_t arg)
+{
+    (void)arg;
+    while (csw_worker_ms < CSW_WORK_MS) {
+        g_wall_ms += FW_SLICE_MS;
+        csw_worker_ms += FW_SLICE_MS;
+        ss_loop_slice();
+    }
+}
+
+static void csw_holder(uint64_t arg)
+{
+    uint64_t h = csw_worker_handle;
+
+    (void)arg;
+    CHECK(ss_sys_cs_try_take(CS_SECTION, cur) == 1);
+    CHECK(ss_thread_wait_objects("WaitForSingleObject", 1, &h, 0, INFINITE_, 0, 0) == 0);
+    cs_owner = -1;
+    ss_thread_wake_cs(CS_SECTION);
+}
+
+static void scenario_cs_holder_waits_for_thread(void)
+{
+    uint64_t hh, hw;
+    double start_ms, waited_ms, ratio;
+    unsigned waits;
+    int all_done = 0;
+
+    g_audio_playing = 1;
+    g_wall_ms = 100.0;
+    hh = ss_thread_spawn(csw_holder, 0);
+    hw = ss_thread_spawn(csw_worker, 0);
+    CHECK(hh != 0 && hw != 0 && handle_index(hh) == 1 && handle_index(hw) == 2);
+    csw_worker_handle = hw;
+    CHECK(ss_thread_spawn(cs_spinner, 3) != 0);
+    CHECK(ss_thread_spawn(cs_spinner, 4) != 0);
+    for (waits = 0; cs_owner != 1 && waits < 100000u; waits++) ss_thread_sleep("the holder takes the section", 1);
+    CHECK(cs_owner == 1);
+    start_ms = g_wall_ms;
+    ss_thread_wait_cs("EnterCriticalSection", CS_SECTION);
+    waited_ms = g_wall_ms - start_ms;
+    CHECK(cs_owner == 0);
+    CHECK(csw_worker_ms >= CSW_WORK_MS);
+    cs_owner = -1;
+    cs_done = 1;
+    ratio = waited_ms / csw_worker_ms;
+    fprintf(stderr, "cs-holder-waits-for-thread: the waiter had the section after %.1f ms of fake wall time; the worker had %.1f ms of processor time (ratio %.2f, limit %.1f)\n",
+            waited_ms, csw_worker_ms, ratio, CSW_MAX_RATIO);
+    CHECK(ratio <= CSW_MAX_RATIO);
+    for (waits = 0; !all_done && waits < 100000u; waits++) {
+        all_done = ss_thread_is_done(1) && ss_thread_is_done(2) && ss_thread_is_done(3) && ss_thread_is_done(4);
+        if (!all_done) ss_thread_sleep("wait for the chain", 1);
+    }
+    CHECK(all_done);
+}
+
+/* Issue #3172: the holder (thread 1) takes the section and sends a message to thread 2, then waits for its reply (SendMessage). Thread 2 takes the message out of its queue and processes it
+ * for CSW_WORK_MS of processor time (with scheduler points in between) before it replies. While it processes the message the message is in no queue, and the holder's wait names thread 2
+ * (the receiver): thread 2 gets the holder's share of the turns. Threads 3 and 4 spin in ss_loop_slice until the waiter has the section. */
+static ss_sent csm_msg;
+static double csm_worker_ms;
+static int csm_processing;
+
+static void csm_holder(uint64_t arg)
+{
+    (void)arg;
+    CHECK(ss_sys_cs_try_take(CS_SECTION, cur) == 1);
+    ss_thread_send(2u, &csm_msg);
+    ss_thread_wait_sent("SendMessage", &csm_msg, 2u);
+    cs_owner = -1;
+    ss_thread_wake_cs(CS_SECTION);
+}
+
+static void csm_worker(uint64_t arg)
+{
+    ss_sent *s;
+
+    (void)arg;
+    while (!(s = ss_thread_dequeue_sent(cur))) ss_thread_sleep("wait for the message", 1);
+    CHECK(s == &csm_msg);
+    csm_processing = 1;
+    while (csm_worker_ms < CSW_WORK_MS) {
+        g_wall_ms += FW_SLICE_MS;
+        csm_worker_ms += FW_SLICE_MS;
+        ss_loop_slice();
+    }
+    ss_thread_sent_done(s);
+}
+
+static void scenario_cs_holder_waits_for_message(void)
+{
+    uint64_t hh, hw;
+    double start_ms, waited_ms, ratio;
+    unsigned waits;
+    int all_done = 0;
+
+    g_audio_playing = 1;
+    g_wall_ms = 100.0;
+    hh = ss_thread_spawn(csm_holder, 0);
+    hw = ss_thread_spawn(csm_worker, 0);
+    CHECK(hh != 0 && hw != 0 && handle_index(hh) == 1 && handle_index(hw) == 2);
+    CHECK(ss_thread_spawn(cs_spinner, 3) != 0);
+    CHECK(ss_thread_spawn(cs_spinner, 4) != 0);
+    for (waits = 0; (cs_owner != 1 || !csm_processing) && waits < 100000u; waits++) ss_thread_sleep("the holder waits for the receiver", 1);
+    CHECK(cs_owner == 1 && csm_processing == 1);
+    start_ms = g_wall_ms;
+    ss_thread_wait_cs("EnterCriticalSection", CS_SECTION);
+    waited_ms = g_wall_ms - start_ms;
+    CHECK(cs_owner == 0);
+    CHECK(csm_worker_ms >= CSW_WORK_MS);
+    cs_owner = -1;
+    cs_done = 1;
+    ratio = waited_ms / csm_worker_ms;
+    fprintf(stderr, "cs-holder-waits-for-message: the waiter had the section after %.1f ms of fake wall time; the receiver had %.1f ms of processor time (ratio %.2f, limit %.1f)\n",
+            waited_ms, csm_worker_ms, ratio, CSW_MAX_RATIO);
+    CHECK(ratio <= CSW_MAX_RATIO);
+    for (waits = 0; !all_done && waits < 100000u; waits++) {
+        all_done = ss_thread_is_done(1) && ss_thread_is_done(2) && ss_thread_is_done(3) && ss_thread_is_done(4);
+        if (!all_done) ss_thread_sleep("wait for the message", 1);
+    }
+    CHECK(all_done);
+}
+
+/* Issue #3172: the holder (thread 1) waits for any of two threads: thread 2 sleeps (its wait names no thread, so no chain leads from it) and thread 3 is the worker of csw_worker, which
+ * ends the wait. The thread handle that comes first in the holder's list is the sleeper, so the holder's chain must reach the worker through the second handle. Threads 4 and 5 spin in
+ * ss_loop_slice until the waiter has the section. */
+#define CWA_SLEEP_MS 5000u
+static uint64_t cwa_handles[2];
+
+static void cwa_holder(uint64_t arg)
+{
+    (void)arg;
+    CHECK(ss_sys_cs_try_take(CS_SECTION, cur) == 1);
+    (void)ss_thread_wait_objects("WaitForMultipleObjects", 2, cwa_handles, 0, INFINITE_, 0, 0);
+    cs_owner = -1;
+    ss_thread_wake_cs(CS_SECTION);
+}
+
+static void cwa_sleeper(uint64_t arg)
+{
+    (void)arg;
+    ss_thread_sleep("the sleeper", CWA_SLEEP_MS);
+}
+
+static void scenario_cs_holder_waits_for_any_thread(void)
+{
+    uint64_t hh, hs, hw;
+    double start_ms, waited_ms, ratio;
+    unsigned waits;
+    int all_done = 0;
+
+    g_audio_playing = 1;
+    g_wall_ms = 100.0;
+    hh = ss_thread_spawn(cwa_holder, 0);
+    hs = ss_thread_spawn(cwa_sleeper, 0);
+    hw = ss_thread_spawn(csw_worker, 0);
+    CHECK(hh != 0 && hs != 0 && hw != 0 && handle_index(hh) == 1 && handle_index(hs) == 2 && handle_index(hw) == 3);
+    cwa_handles[0] = hs;
+    cwa_handles[1] = hw;
+    CHECK(ss_thread_spawn(cs_spinner, 3) != 0);
+    CHECK(ss_thread_spawn(cs_spinner, 4) != 0);
+    for (waits = 0; (cs_owner != 1 || T[2].state != T_WAITING) && waits < 100000u; waits++) ss_thread_sleep("the holder waits for the sleeper or the worker", 1);
+    CHECK(cs_owner == 1 && T[1].state == T_WAITING && T[2].state == T_WAITING);
+    start_ms = g_wall_ms;
+    ss_thread_wait_cs("EnterCriticalSection", CS_SECTION);
+    waited_ms = g_wall_ms - start_ms;
+    CHECK(cs_owner == 0);
+    CHECK(csw_worker_ms >= CSW_WORK_MS);
+    cs_owner = -1;
+    cs_done = 1;
+    ratio = waited_ms / csw_worker_ms;
+    fprintf(stderr, "cs-holder-waits-for-any-thread: the waiter had the section after %.1f ms of fake wall time; the worker had %.1f ms of processor time (ratio %.2f, limit %.1f)\n",
+            waited_ms, csw_worker_ms, ratio, CSW_MAX_RATIO);
+    CHECK(ratio <= CSW_MAX_RATIO);
+    for (waits = 0; !all_done && waits < 100000u; waits++) {
+        all_done = ss_thread_is_done(1) && ss_thread_is_done(2) && ss_thread_is_done(3) && ss_thread_is_done(4) && ss_thread_is_done(5);
+        if (!all_done) ss_thread_sleep("wait for the sleeper", 1);
+    }
+    CHECK(all_done);
+}
+
 /* Issue #2999: the back edge of a spin-wait (ss_spin_tick) at depth 1 keeps the scheduler points of ss_loop_slice: a point that is not yet due (less than 0.8 ms after the last one) is skipped. */
 static void idle_body(uint64_t arg)
 {
@@ -8031,6 +8229,9 @@ int main(int argc, char **argv)
     else if (argc == 2 && strcmp(argv[1], "boot-floor-keeps-higher-priority") == 0) scenario_boot_floor_keeps_higher_priority();
     else if (argc == 2 && strcmp(argv[1], "boot-first-wait-ready-workers") == 0) scenario_boot_first_wait_ready_workers();
     else if (argc == 2 && strcmp(argv[1], "cs-holder-gets-its-share") == 0) scenario_cs_holder_gets_its_share();
+    else if (argc == 2 && strcmp(argv[1], "cs-holder-waits-for-thread") == 0) scenario_cs_holder_waits_for_thread();
+    else if (argc == 2 && strcmp(argv[1], "cs-holder-waits-for-message") == 0) scenario_cs_holder_waits_for_message();
+    else if (argc == 2 && strcmp(argv[1], "cs-holder-waits-for-any-thread") == 0) scenario_cs_holder_waits_for_any_thread();
     else if (argc == 2 && strcmp(argv[1], "boot-accounting") == 0) scenario_boot_accounting();
     else if (argc == 2 && strcmp(argv[1], "boot-accounting-nested-callbacks") == 0) scenario_boot_accounting_nested_callbacks();
     else if (argc == 2 && strcmp(argv[1], "spin-keeps-loop-interval") == 0) scenario_spin_keeps_the_loop_interval();
@@ -8053,6 +8254,118 @@ fn run_native_thread_harness(tag: &str, scenario: &str) {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr),
     );
+}
+
+/// Issue #3172: run the actual scheduler and critical-section table. The fake OS worker releases
+/// and retries between scheduler polls, deterministically, while three loop-only threads run.
+#[test]
+fn os_cs_release_cannot_be_stolen_before_the_scheduler_polls() {
+    let handoff = r#"
+#undef main
+void ss_imp_TryEnterCriticalSection(void);
+static uint64_t handoff_section[5];
+static unsigned handoff_os;
+static unsigned retries;
+static int os_holds_section;
+
+static void cs_call(void (*call)(void))
+{
+    R[1] = (uintptr_t)handoff_section;
+    call();
+}
+
+/* Interleave an OS worker in the gap between scheduler decisions, without depending on pthread
+ * timing. One release plus one acquisition completes before poll_waiters checks the section. */
+void ss_audio_poll(void)
+{
+    unsigned coop = cur;
+    uint64_t r0 = R[0], r1 = R[1];
+
+    if (!os_holds_section || T[0].state != T_WAITING || T[0].w.kind != W_CS ||
+        !cs_spin_iterations[1] || !cs_spin_iterations[2] || !cs_spin_iterations[3] || !T[5].slices) return;
+    CHECK(++retries < 16u); /* fails on the unbounded OS re-acquisition loop */
+    ss_is_os_worker = 1;
+    cur = handoff_os;
+    cs_call(ss_imp_LeaveCriticalSection);
+    cs_call(ss_imp_TryEnterCriticalSection);
+    os_holds_section = R[0] != 0;
+    cur = coop;
+    ss_is_os_worker = 0;
+    R[0] = r0;
+    R[1] = r1;
+}
+
+static void noop(uint64_t arg) { (void)arg; }
+
+static void progressing(uint64_t arg)
+{
+    (void)arg;
+    while (!cs_done) {
+        g_wall_ms += 1.0;
+        ss_progress_slice();
+    }
+}
+
+int main(void)
+{
+    unsigned i;
+
+    g_wall_ms = 100.0;
+    g_audio_playing = 1;
+    for (i = 1; i <= 3; i++) CHECK(handle_index(ss_thread_spawn(cs_spinner, i)) == (int)i);
+    CHECK(handle_index(ss_thread_spawn(noop, 0)) == 4);
+    CHECK(handle_index(ss_thread_spawn(progressing, 0)) == 5);
+    handoff_os = 6;
+    CHECK(handle_index(ss_thread_spawn(noop, 0)) == (int)handoff_os);
+    T[handoff_os].is_os = 1;
+    T[handoff_os].state = T_RUNNING;
+    cs_call(ss_imp_InitializeCriticalSection);
+    cur = handoff_os;
+    ss_is_os_worker = 1;
+    cs_call(ss_imp_EnterCriticalSection);
+    os_holds_section = 1;
+    cur = 0;
+    ss_is_os_worker = 0;
+
+    cs_call(ss_imp_EnterCriticalSection);
+    CHECK(retries == 1 && !os_holds_section);
+    for (i = 1; i <= 3; i++) CHECK(T[i].loop_slices > 0 && T[i].slices == 0);
+    CHECK(T[5].slices > 0);
+    cs_done = 1;
+    cs_call(ss_imp_LeaveCriticalSection);
+    cur = handoff_os;
+    ss_is_os_worker = 1;
+    cs_call(ss_imp_TryEnterCriticalSection);
+    CHECK(R[0] == 1); /* the OS worker can take the next turn */
+    cs_call(ss_imp_LeaveCriticalSection);
+    cs_call(ss_imp_DeleteCriticalSection);
+    return 0;
+}
+"#;
+    let harness = format!(
+        "#define main scheduler_fixture_main\n\
+         #define ss_imp_VirtualAlloc fixture_VirtualAlloc\n\
+         #define ss_imp_VirtualFree fixture_VirtualFree\n\
+         {C_THREAD_PLACE_HARNESS}{handoff}"
+    );
+    let run = run_linked_c_harness_output(
+        "os_cs_handoff",
+        &harness,
+        &["ss_sys.c"],
+        "-O2",
+        &["-Wno-clobbered", "-ffunction-sections", "-fdata-sections"],
+        &[
+            "-no-pie",
+            "-Wl,--gc-sections",
+            "-Wl,--wrap=pthread_mutex_lock",
+            "-Wl,--wrap=pthread_mutex_unlock",
+            "-Wl,--wrap=calloc",
+            "-lpthread",
+            "-lm",
+        ],
+        &[],
+    );
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
 }
 
 /// Compiles and runs the native thread harness and returns its output (the status is not asserted here).
@@ -8176,6 +8489,38 @@ fn boot_first_thread_is_released_after_its_wait_while_ready_threads_loop() {
     );
 }
 
+/// Issue #3172: a thread that waits for a critical section whose holder waits for the end of another thread gets the section within a bounded share of the processor time
+/// of that thread (the ready end of the chain of waits).
+#[test]
+fn critical_section_holder_waiting_for_a_thread_gives_the_processor_to_that_thread() {
+    let run = run_native_thread_harness_output("cs_holder_thread", "cs-holder-waits-for-thread");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the holder that waits for a thread did not hand the processor to it (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        stderr,
+    );
+}
+
+/// Issue #3172: a thread that waits for a critical section whose holder waits for a reply to a message that it sent gets the section within a bounded share of the processor time
+/// of the receiver while it processes the message (the message is in no queue then, the chain of waits names the receiver).
+#[test]
+fn critical_section_holder_waiting_for_a_message_gives_the_processor_to_its_receiver() {
+    let run = run_native_thread_harness_output("cs_holder_message", "cs-holder-waits-for-message");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the holder that waits for a reply did not hand the processor to the receiver (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        stderr,
+    );
+}
+
 /// Issue #3030: in a paced boot window the wall time that the threads were charged adds up to the fake time that the window advanced (exact, the clock is in whole
 /// microseconds), and the boot-sched line ends with the per-thread accounting (acct) and the wait of the first thread (T0 wait).
 #[test]
@@ -8234,6 +8579,25 @@ fn critical_section_holder_keeps_its_share_while_a_thread_waits_for_it() {
         String::from_utf8_lossy(&run.stdout),
     );
     assert!(stderr.contains("cs-holder: the waiter had the section"), "{stderr}");
+}
+
+/// Issue #3172: a thread that waits for a critical section whose holder waits for any one of two threads gets the section within a bounded share of the processor time of the
+/// ready one of them, although the first of them in the holder's list is blocked (the chain of waits does not stop at the first thread handle).
+#[test]
+fn critical_section_holder_waiting_for_any_thread_gives_the_processor_to_the_ready_one() {
+    let run = run_native_thread_harness_output("cs_holder_any", "cs-holder-waits-for-any-thread");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the holder that waits for any thread did not hand the processor to the ready one (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+    );
+    assert!(
+        stderr.contains("cs-holder-waits-for-any-thread: the waiter had the section"),
+        "{stderr}"
+    );
 }
 
 /// Issue #2999: the back edge of a spin-wait keeps the scheduler points of ss_loop_slice at depth 1, and inside a callback it gives the processor only after

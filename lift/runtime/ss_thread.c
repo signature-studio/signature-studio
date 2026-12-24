@@ -102,6 +102,7 @@ static void poll_input_ring_deep(void) {}
 #endif
 /* ss_sys.c */
 int ss_sys_cs_try_take(uint64_t addr, unsigned thread);
+void ss_sys_cs_cancel_wait(uint64_t addr, unsigned thread);
 void ss_sys_clock_advance_to(uint64_t ticks);
 /* Issue #2970: the index of the thread that holds the section at addr, -1 when it is free (ss_sys.c). Strong, like ss_sys_cs_try_take: every link has both. */
 int ss_sys_cs_owner(uint64_t addr);
@@ -145,6 +146,7 @@ typedef struct {
     uint32_t fmin, fmax;
     uint64_t cs_addr;
     ss_sent *sent;
+    unsigned to;           /* Issue #3172: the receiver of the sent message (W_SENT): the thread that processes it and so ends the wait */
     uint32_t result;
     uint64_t seq;
 } twait;
@@ -585,6 +587,10 @@ static int try_wake(thr *t)
         ok = msg_ready(t);
         break;
     case W_CS:
+        if (t->suspend) {
+            ss_sys_cs_cancel_wait(t->w.cs_addr, t->idx);
+            break;
+        }
         ok = ss_sys_cs_try_take(t->w.cs_addr, t->idx) != 0;
         break;
     case W_SENT:
@@ -987,12 +993,44 @@ static int next_deadline(uint64_t *out)
 /* Issue #2970: a thread that waits for a critical section is woken only by the thread that holds it, and the holder has to run to leave it. Root cause, measured on 4k-dpr2 (run 51501668854,
  * artifact 17736987823): T[0] waited 62 s for the section 0x16b6aa8 that T[5] owned, while T[1..3] (depth 1, no progress slice) spun in ss_loop_slice for 45 s of wall time. The rotation of
  * decision 0122 gives the holder one turn in as many as the ready threads that spin, so the waiter waits about that many times the holder's processor time. Fix: while a waiter exists and its
- * holder is ready, the holder takes every other turn of the rotation: it runs in place of the thread that the rotation picked, and cs_passed (that thread) runs right after it (see schedule_ex).
+ * holder (or, Issue #3172, the ready thread at the end of its chain of waits, see ready_in_chain) is ready, that thread takes every other turn of the rotation: it runs in place of the thread
+ * that the rotation picked, and cs_passed (that thread) runs right after it (see schedule_ex).
  * The wait is then about twice the holder's processor time, whatever the number of spinners, and the other ready threads keep their order. A ready thread of a higher priority still runs first. */
 static int cs_donee = -1;   /* the holder that took the turn of the rotation (-1: none) */
 static int cs_passed = -1;  /* the thread that the rotation would have run instead of cs_donee; it runs right after cs_donee */
 
-/* One holder per decision: the holder of the first waiter in table order whose holder is ready. While that holder is ready, a second ready holder (of another section that a waiter
+/* Issue #3172: the first ready thread at the end of the chain of waits that starts at thread x, or -1. x itself when it is ready (not `cur`, not suspended, not an OS worker). A waiting x leads on to
+ * the holder of the section it waits for (W_CS), to the receiver of the message it sent (W_SENT: the receiver processes it whether the message is still queued or already taken out), and to each
+ * thread among its handles that is not done (W_OBJECTS: a wait-any ends with any one of them, a wait-all needs each of them, so a ready end of any of them is worth the turn). A message wait
+ * (msg) also ends by a message from any thread, so its handle ends are followed only as a guess: the handle thread is the one that can end the wait by its own work, and the turn costs the
+ * other ready threads one turn of the rotation (decision 0122), not more. seen marks the threads already visited, so a cycle has no ready thread and the search is linear in the threads.
+ * A wait with no thread to name (an event, a message posted by any thread, a sleep, an OS worker) ends the chain. */
+static int ready_in_chain(int x, uint8_t *seen)
+{
+    const thr *t;
+    uint32_t i;
+
+    if (x < 0 || (unsigned)x >= nthr || seen[x]) return -1;
+    seen[x] = 1;
+    t = &T[x];
+    if (t->is_os) return -1;
+    if (t->state == T_READY) return ((unsigned)x != cur && t->suspend == 0) ? x : -1;
+    if (t->state != T_WAITING) return -1;
+    if (t->w.kind == W_CS) return ready_in_chain(ss_sys_cs_owner(t->w.cs_addr), seen);
+    if (t->w.kind == W_SENT && t->w.sent) return ready_in_chain((int)t->w.to, seen);
+    if (t->w.kind == W_OBJECTS) {
+        for (i = 0; i < t->w.n; i++) {
+            int r;
+
+            if (!ss_thread_owns_handle(t->w.h[i])) continue;
+            r = ready_in_chain(handle_index(t->w.h[i]), seen);
+            if (r >= 0) return r;
+        }
+    }
+    return -1;
+}
+
+/* One holder per decision: the ready thread at the end of the chain of waits of the first waiter in table order. While that holder is ready, a second ready holder (of another section that a waiter
  * awaits) gets no turn from this rule: the scheduler does not rank the sections. The scenario of issue #2970 waits for one section. */
 static int cs_holder_ready(void)
 {
@@ -1001,11 +1039,13 @@ static int cs_holder_ready(void)
     if (wait_cnt_cs == 0) return -1;
     for (i = 0; i < nthr; i++) {
         const thr *w = &T[i];
-        int owner;
+        uint8_t seen[SS_THREAD_MAX];
+        int h;
 
         if (w->is_os || w->state != T_WAITING || w->w.kind != W_CS) continue;
-        owner = ss_sys_cs_owner(w->w.cs_addr);
-        if (owner >= 0 && (unsigned)owner < nthr && (unsigned)owner != cur && !T[owner].is_os && T[owner].state == T_READY && T[owner].suspend == 0) return owner;
+        memset(seen, 0, nthr);
+        h = ready_in_chain(ss_sys_cs_owner(w->w.cs_addr), seen);
+        if (h >= 0) return h;
     }
     return -1;
 }
@@ -1246,7 +1286,24 @@ static void boot_sched_note(double now_ms)
     for (i = 0; i < nthr && a + 80u < sizeof acct; i++)
         a += (size_t)snprintf(acct + a, sizeof acct - a, " %u:%" PRIu64 ":%u:%" PRIu64, i, T[i].wall_us, T[i].depth_max, T[i].loop_slices);
     if (i < nthr) snprintf(acct + a, sizeof acct - a, " +%u more", nthr - i);
-    if (T[0].state == T_WAITING) describe_wait(&T[0], wait0, sizeof wait0);
+    if (T[0].state == T_WAITING) {
+        describe_wait(&T[0], wait0, sizeof wait0);
+        if (T[0].w.kind == W_CS) {
+            int owner = ss_sys_cs_owner(T[0].w.cs_addr);
+            size_t len = strlen(wait0);
+
+            if (owner >= 0 && (unsigned)owner < nthr) {
+                const thr *t = &T[owner];
+                char why[160] = "";
+
+                if (!t->is_os && t->state == T_WAITING) describe_wait(t, why, sizeof why);
+                snprintf(wait0 + len, sizeof wait0 - len, "; cs_owner: %d:%s%s%s", owner,
+                         t->is_os ? "os" : boot_sched_state(t), *why ? " " : "", why);
+            } else {
+                snprintf(wait0 + len, sizeof wait0 - len, "; cs_owner: %d", owner);
+            }
+        }
+    }
     else snprintf(wait0, sizeof wait0, "none (%s)", boot_sched_state(&T[0]));
     fprintf(stderr, "boot-sched: vclock %" PRIu64 " ms, audio %.1f ms, paced %d, running thread %u, waits %" PRIu64 " (%.1f ms real), min_dt skips %" PRIu64 ", low turns %" PRIu64 ", low gate closed %" PRIu64 "; threads index:priority:state:slices%s; acct index:wall_us:depth:loop_slices%s; T0 wait: %s\n",
             now / SS_TICKS_PER_MS, now_ms, paced, cur, boot_sched_waits, (double)boot_sched_wait_us / 1000.0, boot_sched_mindt_skips, boot_sched_lowprio_turns, boot_sched_lowprio_gate_closed, list, acct, wait0);
@@ -2801,6 +2858,10 @@ void ss_thread_terminate_prog(int slot, uint32_t code)
             va_free(T[i].stack_base);
             T[i].stack_base = 0;
         }
+        if (!T[i].is_os && T[i].state == T_WAITING && T[i].w.kind == W_CS) {
+            ss_sys_cs_cancel_wait(T[i].w.cs_addr, i);
+            wait_count_sub(&T[i].w);
+        }
         T[i].w.kind = W_NONE;
         T[i].done_seq = ++done_clock;
         __atomic_store_n(&T[i].state, T_DONE, __ATOMIC_RELEASE);
@@ -3180,7 +3241,6 @@ void ss_thread_wait_message(const char *api, int kind, uint64_t fhwnd, uint32_t 
 
 void ss_thread_wait_sent(const char *api, ss_sent *s, unsigned to)
 {
-    (void)to;
     if (ss_is_os_worker) {
         while (!__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) {
             uint32_t seq = __atomic_load_n(&sent_wake_seq, __ATOMIC_ACQUIRE);
@@ -3193,6 +3253,7 @@ void ss_thread_wait_sent(const char *api, ss_sent *s, unsigned to)
         if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) return;
         begin_wait(W_SENT, api, INFINITE_);
         T[cur].w.sent = s;
+        T[cur].w.to = to;
         park();
         if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) return;
         if (ss_win_process_sent) ss_win_process_sent(api);

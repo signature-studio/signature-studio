@@ -228,6 +228,7 @@ typedef struct {
     uint32_t state;
     uint32_t owner;       /* decision 0122: the index of the guest thread that holds the section (meaningful while recursion > 0) */
     uint32_t owner_os;    /* 1 when owned by a dedicated OS Web Worker thread */
+    uint32_t coop_next;   /* oldest cooperative waiter (index + 1), or 0 */
 } ss_cs_slot;
 
 /* The sections are the guest's objects, and the page names no limit on how many sections a process holds, so the table grows instead of stopping at a count (the stop "more than
@@ -309,6 +310,7 @@ static void ss_cs_init(const char *api)
             ss_cs_table[i].recursion = 0;
             ss_cs_table[i].owner = 0;
             ss_cs_table[i].owner_os = 0;
+            ss_cs_table[i].coop_next = 0;
             ss_cs_table[i].state = SS_CS_LIVE;
             ss_cs_live++;
             ss_spin_unlock(&ss_cs_lock);
@@ -476,7 +478,7 @@ void ss_imp_EnterCriticalSection(void)
             ss_spin_unlock(&ss_cs_lock);
             STOP("EnterCriticalSection recursion overflow\n");
         }
-        if (s->recursion == 0 || s->owner == me) {
+        if (s->recursion == 0 ? s->coop_next == 0 : s->owner == me) {
             s->owner = me;
             s->owner_os = ss_is_os_worker ? 1u : 0u;
             s->recursion++;
@@ -518,7 +520,7 @@ void ss_imp_TryEnterCriticalSection(void)
         ss_spin_unlock(&ss_cs_lock);
         STOP("TryEnterCriticalSection recursion overflow\n");
     }
-    if (s->recursion > 0 && s->owner != me) {
+    if (s->recursion == 0 ? s->coop_next != 0 : s->owner != me) {
         ss_spin_unlock(&ss_cs_lock);
         R[0] = 0;
         return;
@@ -530,7 +532,9 @@ void ss_imp_TryEnterCriticalSection(void)
     R[0] = 1;
 }
 
-/* Decision 0122: called by the scheduler for a thread that waits for the section at `addr`: when the section is free it is taken for `thread` and 1 is returned. */
+/* The scheduler polls in wait order. Remember the first waiter under the same lock as Enter/Leave:
+ * an OS worker can release and reenter between two polls, so waking the scheduler alone does not
+ * guarantee that it ever sees a free section. Recursive entry by the current owner still works. */
 int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
 {
     ss_cs_slot *s;
@@ -538,17 +542,31 @@ int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
 
     ss_spin_lock(&ss_cs_lock);
     s = ss_cs_find(addr);
-    if (s && s->recursion == 0) {
-        s->owner = thread;
-        s->owner_os = 0u;
-        s->recursion = 1;
-        taken = 1;
+    if (s) {
+        if (!s->coop_next) s->coop_next = thread + 1u;
+        if (s->coop_next == thread + 1u && s->recursion == 0) {
+            s->coop_next = 0;
+            s->owner = thread;
+            s->owner_os = 0u;
+            s->recursion = 1;
+            taken = 1;
+        }
     }
     ss_spin_unlock(&ss_cs_lock);
     return taken;
 }
 
-/* Issue #2970: the index of the guest thread that holds the section at `addr`, or -1 when it is free or unknown. The scheduler gives the processor to a ready holder while a thread waits for it (ss_thread.c). */
+void ss_sys_cs_cancel_wait(uint64_t addr, unsigned thread)
+{
+    ss_cs_slot *s;
+
+    ss_spin_lock(&ss_cs_lock);
+    s = ss_cs_find(addr);
+    if (s && s->coop_next == thread + 1u) s->coop_next = 0;
+    ss_spin_unlock(&ss_cs_lock);
+}
+
+/* The thread index of the holder (including OS workers), or -1 when the section is free or unknown. */
 int ss_sys_cs_owner(uint64_t addr)
 {
     ss_cs_slot *s;
@@ -556,7 +574,7 @@ int ss_sys_cs_owner(uint64_t addr)
 
     ss_spin_lock(&ss_cs_lock);
     s = ss_cs_find(addr);
-    if (s && s->recursion > 0 && !s->owner_os) owner = (int)s->owner;
+    if (s && s->recursion > 0) owner = (int)s->owner;
     ss_spin_unlock(&ss_cs_lock);
     return owner;
 }
