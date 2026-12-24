@@ -9,7 +9,7 @@
 //      They are ordered by root (host-extra/resources first, then host/resources), then by the number of other effect plug-ins they name (fewer first, Issue #1537), then by size (the smaller first), and at most 5 are tried, one launch each; the first that asks for the plug-in is kept.
 //      scene (d): a project made from a template (Data/Templates under the roots, plus Data/Demo projects fallback for channel rack generators):
 //      for effects.* the first template with 1 native mixer insert plug-in (else the first match in path order) has its first mixer insert plug-in renamed (keeping EV_NEW_PLUGIN 212 intact and stripping foreign EV_PLUGIN_PARAMS 213);
-//      for generators.* templates (then Data/Demo projects fallback) are sorted by fewest native channel rack generator plug-ins then smallest size, and the first generator plug-in is renamed the same way (tools/plugin-run/flp.mjs);
+//      for generators.* templates (then Data/Demo projects fallback) are sorted by fewest native channel rack generator plug-ins then smallest size, the first generator plug-in is renamed/replaced the same way, and an isolated Pattern Mode pattern with real EV_NOTE_DATA (224) MIDI notes targeting ONLY that channel's EV_NEW_CHAN ID is written (tools/plugin-run/flp.mjs) so synthesizers produce real audio with zero notes sent to other channels;
 //      for external VST3 plug-ins (`VST3\<Name>.vst3`), the corresponding Fruity Wrapper preset (`Installed/{Effects,Generators}/VST3/<Name>.fst` from the bundle's `seedPack`, fail-closed if missing) replaces that slot/channel with EV_PLUGIN_NAME = "Fruity Wrapper", merged EV_NEW_PLUGIN (212), and EV_PLUGIN_PARAMS (213).
 //      The project is written under the run's temporary directory and opened as scene (c) opens one.
 //      --scene c: scene (c) only; --scene d: scene (d) only; --scene auto (the default): scene (c) over the candidates, then scene (d) when no candidate asks for the plug-in (or there is none).
@@ -33,15 +33,19 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Cdp, freePort, launchChrome, shutdown, sleep } from '../boot-check/cdp.mjs';
 import { stageAssets } from '../boot-check/stage-assets.mjs';
 import {
+  EV_CURRENT_PAT,
+  channelIdAt,
   encodeFlp,
   generatorPluginsOf,
   insertPluginsOf,
   parseFlp,
   parseWrapperPreset,
+  patternNotesOf,
   renameGeneratorPlugin,
   renamePlugin,
   replaceGeneratorPluginWithPreset,
   replacePluginWithPreset,
+  withGeneratorPatternNotes,
 } from './flp.mjs';
 import { stopOf } from '../e2e/lib/stop.mjs';
 
@@ -339,7 +343,7 @@ export function readExternalPresetFromBundle(name, { kind = 'effect', bundleDir,
 
 /** the project of scene (d) (Issue #1524):
  *  - kind 'effect' (default): first template under Data/Templates with 1 mixer insert plug-in (else first with >=1), renamed via renamePlugin (or replaced via replacePluginWithPreset when isExternal is true).
- *  - kind 'generator': searches Data/Templates first, then Data/Demo projects fallback for an .flp with a channel rack generator plug-in (preferring fewest generators, then smallest size), renamed via renameGeneratorPlugin (or replaced via replaceGeneratorPluginWithPreset when isExternal is true).
+ *  - kind 'generator': searches Data/Templates first, then Data/Demo projects fallback for an .flp with a channel rack generator plug-in (preferring fewest generators, then smallest size), renamed via renameGeneratorPlugin (or replaced via replaceGeneratorPluginWithPreset when isExternal is true), then given an isolated Pattern Mode pattern (EV_LOOP_ACTIVE=0, EV_CURRENT_PAT, EV_NEW_PAT, EV_NOTE_DATA 224) targeting ONLY the replaced generator's EV_NEW_CHAN ID so synthesizers receive real MIDI notes during playback without triggering other channels.
  *  - For external VST3 plug-ins (`isExternal: true`), loads and validates the Fruity Wrapper preset (`Installed/{Effects,Generators}/VST3/<Name>.fst`) strictly from the bundle's `seedPack`, failing closed with a clear error if missing or invalid.
  *  Written into `dir`; null when no matching template/demo project is found. */
 export function sceneProjectFor(name, roots, dir, { kind = 'effect', isExternal = false, bundleDir = null, brDir = null } = {}) {
@@ -380,11 +384,29 @@ export function sceneProjectFor(name, roots, dir, { kind = 'effect', isExternal 
   }
   if (!pick) return null;
   const project = safeJoinUnder(dir, `${name.toLowerCase().replace(/\s+/g, '-')}.flp`);
-  const rewritten = isExternal
+  let rewritten = isExternal
     ? (isGenerator ? replaceGeneratorPluginWithPreset(pick.parsed, preset) : replacePluginWithPreset(pick.parsed, preset))
     : (isGenerator ? renameGeneratorPlugin(pick.parsed, name) : renamePlugin(pick.parsed, name));
+  let notes = null;
+  if (isGenerator) {
+    const targetAt = generatorPluginsOf(pick.parsed.events)[0];
+    const channelId = channelIdAt(pick.parsed.events, targetAt);
+    if (channelId === null) {
+      throw new Error(`${pick.file}: replaced channel rack generator at event #${targetAt} has no owning EV_NEW_CHAN (64)`);
+    }
+    rewritten = withGeneratorPatternNotes(rewritten, channelId);
+    const curPatEv = rewritten.events.find((e) => e.id === EV_CURRENT_PAT && e.data.length >= 2);
+    const pattern = curPatEv ? curPatEv.data.readUInt16LE(0) : 1;
+    const noteCount = patternNotesOf(rewritten.events).filter((n) => n.pattern === pattern && n.channel === channelId).length;
+    if (noteCount === 0) {
+      throw new Error(`${pick.file}: failed to attach pattern notes for generator channel ${channelId}`);
+    }
+    notes = { channelId, pattern, noteCount };
+  }
   fs.writeFileSync(project, encodeFlp(rewritten));
-  return isExternal ? { template: pick.file, project, kind, isExternal: true, presetSource } : { template: pick.file, project, kind };
+  return isExternal
+    ? { template: pick.file, project, kind, isExternal: true, presetSource, ...(notes ? { notes } : {}) }
+    : { template: pick.file, project, kind, ...(notes ? { notes } : {}) };
 }
 
 /** the reads of the plug-in's separate wasm module (its image-read line is named <stem>.c<base>.wasm, xmod.ts) */
@@ -1188,11 +1210,14 @@ async function measureSceneD(port, t, roots, workDir, tried, audioOpts = {}, pre
     const where = kind === 'generator' ? 'Data/Templates or Data/Demo projects' : 'Data/Templates';
     return { ran: false, row: { ...blankRow(t.name, `no project under host-extra/resources or host/resources (${where}) has a ${slotLabel} to rename to ${t.name}`, kind, audioRequired), sceneKind: null, sceneFile: null, candidatesTried: tried } };
   }
+  const noteSuffix = made.notes
+    ? `; isolated pattern #${made.notes.pattern} (${made.notes.noteCount} notes -> channel ${made.notes.channelId}, Pattern mode)`
+    : '';
   if (isExternal) {
     const presetLabel = made.presetSource && path.isAbsolute(made.presetSource) ? path.relative(repo, made.presetSource) : (made.presetSource ?? '<preset>');
-    process.stderr.write(`scene (d) for ${t.name}: ${path.relative(repo, made.template)}, its first ${slotLabel} replaced with Fruity Wrapper VST3 preset (${presetLabel}, EV_NEW_PLUGIN 212 + EV_PLUGIN_PARAMS 213 preserved)\n`);
+    process.stderr.write(`scene (d) for ${t.name}: ${path.relative(repo, made.template)}, its first ${slotLabel} replaced with Fruity Wrapper VST3 preset (${presetLabel}, EV_NEW_PLUGIN 212 + EV_PLUGIN_PARAMS 213 preserved${noteSuffix})\n`);
   } else {
-    process.stderr.write(`scene (d) for ${t.name}: ${path.relative(repo, made.template)}, its first ${slotLabel} renamed (EV_NEW_PLUGIN 212 preserved, EV_PLUGIN_PARAMS 213 stripped)\n`);
+    process.stderr.write(`scene (d) for ${t.name}: ${path.relative(repo, made.template)}, its first ${slotLabel} renamed (EV_NEW_PLUGIN 212 preserved, EV_PLUGIN_PARAMS 213 stripped${noteSuffix})\n`);
   }
   const r = await measureOnce(port, t, { kind: 'd', projectPath: made.project }, repo, audioOpts);
   return { ran: true, row: { ...r, sceneKind: r.instantiated ? 'd' : null, sceneFile: null, candidatesTried: tried } };
