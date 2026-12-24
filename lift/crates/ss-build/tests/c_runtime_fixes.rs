@@ -1604,6 +1604,11 @@ int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
     (void)thread;
     return 1;
 }
+int ss_sys_cs_owner(uint64_t addr)
+{
+    (void)addr;
+    return -1;
+}
 
 int ss_event_wait_state(uint64_t h, int consume)
 {
@@ -7176,7 +7181,16 @@ unsigned ss_callback_depth(void) { return g_cb_depth; }
 void ss_callback_depth_set(unsigned d) { g_cb_depth = d; }
 uint64_t ss_sys_clock_ticks(void) { return g_vclock; }
 void ss_sys_clock_advance_to(uint64_t ticks) { if (ticks > g_vclock) g_vclock = ticks; }
-int ss_sys_cs_try_take(uint64_t addr, unsigned thread) { (void)addr; (void)thread; return 1; }
+/* Issue #2970: the one section that the holder scenario contends for. cs_owner is the index of its holder (-1 when free); a waiter takes it when it is free. */
+static int cs_owner = -1;
+int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
+{
+    (void)addr;
+    if (cs_owner >= 0) return 0;
+    cs_owner = (int)thread;
+    return 1;
+}
+int ss_sys_cs_owner(uint64_t addr) { (void)addr; return cs_owner; }
 void ss_vfs_add_close_hook(int (*hook)(uint64_t h)) { (void)hook; }
 int ss_event_wait_state(uint64_t h, int consume) { (void)h; (void)consume; return -1; }
 int ss_event_wait_os(uint64_t h, uint32_t ms) { (void)h; (void)ms; return -1; }
@@ -7784,6 +7798,81 @@ static void scenario_boot_accounting_nested_callbacks(void)
     CHECK(T[1].loop_slices == NESTED_SLICES && T[1].wall_us > 0);
 }
 
+/* Issue #2970: the first thread waits for a critical section that the holder (thread 1) takes first. The holder needs CS_HOLDER_WORK_MS of processor time to leave it, while CS_SPINNERS
+ * ready threads (threads 2..4) spin in ss_loop_slice without progress until the waiter has the section. Each slice moves the fake wall clock by FW_SLICE_MS and is charged to the running
+ * thread. The holder is the only thread that can release the section. A round-robin among the four threads gives it a quarter of the processor, so the waiter waits four times the holder's
+ * processor time; the holder's turn at every other scheduler point halves that to two. The spinners keep their round-robin order: each runs the same number of loop iterations while the waiter waits. */
+#define CS_SPINNERS       3u
+#define CS_HOLDER_WORK_MS 40.0
+#define CS_MAX_RATIO      2.5
+#define CS_SECTION        0x16b6aa8u
+static int cs_done;
+static double cs_holder_ms;
+static uint64_t cs_spin_iterations[CS_SPINNERS + 2u];
+
+static void cs_holder(uint64_t arg)
+{
+    (void)arg;
+    CHECK(ss_sys_cs_try_take(CS_SECTION, cur) == 1);
+    while (cs_holder_ms < CS_HOLDER_WORK_MS) {
+        g_wall_ms += FW_SLICE_MS;
+        cs_holder_ms += FW_SLICE_MS;
+        ss_loop_slice();
+    }
+    cs_owner = -1;
+    ss_thread_wake_cs(CS_SECTION);
+}
+
+static void cs_spinner(uint64_t arg)
+{
+    while (!cs_done) {
+        g_wall_ms += FW_SLICE_MS;
+        cs_spin_iterations[arg]++;
+        ss_loop_slice();
+    }
+}
+
+static void scenario_cs_holder_gets_its_share(void)
+{
+    double start_ms, waited_ms, ratio;
+    unsigned i, waits;
+    int all_done = 0;
+    uint64_t before[CS_SPINNERS + 2u], lo = UINT64_MAX, hi = 0;
+
+    g_audio_playing = 1;
+    g_wall_ms = 100.0;
+    CHECK(ss_thread_spawn(cs_holder, 0) != 0);
+    for (i = 0; i < CS_SPINNERS; i++) CHECK(ss_thread_spawn(cs_spinner, i + 2u) != 0);
+    for (waits = 0; cs_owner != 1 && waits < 100000u; waits++) ss_thread_sleep("the holder takes the section", 1);
+    CHECK(cs_owner == 1);
+    for (i = 0; i < CS_SPINNERS + 2u; i++) before[i] = cs_spin_iterations[i];
+    start_ms = g_wall_ms;
+    ss_thread_wait_cs("EnterCriticalSection", CS_SECTION);
+    waited_ms = g_wall_ms - start_ms;
+    CHECK(cs_owner == 0);
+    for (i = 2; i < CS_SPINNERS + 2u; i++) {
+        uint64_t iterations = cs_spin_iterations[i] - before[i];
+
+        if (iterations < lo) lo = iterations;
+        if (iterations > hi) hi = iterations;
+    }
+    CHECK(lo > 0);
+    CHECK(hi - lo <= 1u);
+    cs_owner = -1;
+    cs_done = 1;
+    ratio = waited_ms / cs_holder_ms;
+    fprintf(stderr, "cs-holder: the waiter had the section after %.1f ms of fake wall time; the holder had %.1f ms of processor time (ratio %.2f, limit %.1f); the spinners ran %llu..%llu loop iterations\n",
+            waited_ms, cs_holder_ms, ratio, CS_MAX_RATIO, (unsigned long long)lo, (unsigned long long)hi);
+    CHECK(ratio <= CS_MAX_RATIO);
+    for (waits = 0; !all_done && waits < 100000u; waits++) {
+        all_done = 1;
+        for (i = 1; i <= CS_SPINNERS + 1u; i++)
+            if (!ss_thread_is_done(i)) all_done = 0;
+        if (!all_done) ss_thread_sleep("wait for the spinners", 1);
+    }
+    CHECK(all_done);
+}
+
 /* Issue #2999: the back edge of a spin-wait (ss_spin_tick) at depth 1 keeps the scheduler points of ss_loop_slice: a point that is not yet due (less than 0.8 ms after the last one) is skipped. */
 static void idle_body(uint64_t arg)
 {
@@ -7872,6 +7961,7 @@ int main(int argc, char **argv)
     else if (argc == 2 && strcmp(argv[1], "boot-splash-behind-spinning-first-thread") == 0) scenario_boot_splash_behind_spinning_first_thread(1);
     else if (argc == 2 && strcmp(argv[1], "boot-floor-keeps-higher-priority") == 0) scenario_boot_floor_keeps_higher_priority();
     else if (argc == 2 && strcmp(argv[1], "boot-first-wait-ready-workers") == 0) scenario_boot_first_wait_ready_workers();
+    else if (argc == 2 && strcmp(argv[1], "cs-holder-gets-its-share") == 0) scenario_cs_holder_gets_its_share();
     else if (argc == 2 && strcmp(argv[1], "boot-accounting") == 0) scenario_boot_accounting();
     else if (argc == 2 && strcmp(argv[1], "boot-accounting-nested-callbacks") == 0) scenario_boot_accounting_nested_callbacks();
     else if (argc == 2 && strcmp(argv[1], "spin-keeps-loop-interval") == 0) scenario_spin_keeps_the_loop_interval();
@@ -8060,6 +8150,21 @@ fn boot_accounting_records_the_depth_of_nested_callbacks() {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr),
     );
+}
+
+/// Issue #2970: a thread that waits for a critical section gets it within a bounded share of the holder's processor time, while ready threads spin without progress.
+#[test]
+fn critical_section_holder_keeps_its_share_while_a_thread_waits_for_it() {
+    let run = run_native_thread_harness_output("cs_holder", "cs-holder-gets-its-share");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the holder of a section did not get its share (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+    );
+    assert!(stderr.contains("cs-holder: the waiter had the section"), "{stderr}");
 }
 
 /// Issue #2999: the back edge of a spin-wait keeps the scheduler points of ss_loop_slice at depth 1, and inside a callback it gives the processor only after
