@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -10,6 +10,7 @@ import {
   EXTERNAL_EXTRA_GROUPS,
   buildBudgetNote,
   buildWorkerRoute,
+  detectCommittedExternalGroups,
   detectExternalGroups,
   detectLayer,
   stripNonGoalsSections,
@@ -18,6 +19,34 @@ import {
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const ROOT = resolve(HERE, '../..');
 const ROUTE_CLI = resolve(ROOT, 'tools/harness/worker/route.mjs');
+const NEEDED_GROUPS_SH = resolve(ROOT, '.github/actions/setup-external-extra/needed-groups.sh');
+const MANIFEST_GROUPS_SH = resolve(ROOT, '.github/actions/setup-external-extra/manifest-groups.sh');
+const PLUGIN_TSV_HEADER = 'key\tguest\trole\tsha256\tsize\thook\targs\tomit\n';
+const EXT_PLUGINS_HEADER =
+  '名前\t提供元の zip\t形式\tPE の相対パス\t大きさ\tSizeOfImage\timport の DLL\tAVX 系の mnemonic の数\tlift の見込み\tsha256\n';
+
+function makeSyntheticRepo(
+  baseDir,
+  {
+    extraManifest = readFileSync(join(ROOT, 'ci/external-extra.tsv'), 'utf8'),
+    coreInstallers = readFileSync(join(ROOT, 'ci/external-installers.txt'), 'utf8'),
+    extPlugins = readFileSync(join(ROOT, 'inputs/external-plugins.tsv'), 'utf8'),
+    plugins = {},
+  } = {},
+) {
+  mkdirSync(join(baseDir, 'ci'), { recursive: true });
+  mkdirSync(join(baseDir, 'inputs'), { recursive: true });
+  mkdirSync(join(baseDir, 'lift/plugins'), { recursive: true });
+  if (extraManifest !== null) writeFileSync(join(baseDir, 'ci/external-extra.tsv'), extraManifest);
+  if (coreInstallers !== null) writeFileSync(join(baseDir, 'ci/external-installers.txt'), coreInstallers);
+  if (extPlugins !== null) writeFileSync(join(baseDir, 'inputs/external-plugins.tsv'), extPlugins);
+  for (const [slug, content] of Object.entries(plugins)) {
+    const dir = join(baseDir, 'lift/plugins', slug);
+    mkdirSync(dir, { recursive: true });
+    if (content !== null) writeFileSync(join(dir, 'plugin.tsv'), content);
+  }
+  return baseDir;
+}
 
 test('stripNonGoalsSections strips EN/JA non-goals and invariants while preserving fenced code blocks', () => {
   const body = [
@@ -272,6 +301,7 @@ test('detectExternalGroups identifies each external-extra cache group and ignore
 });
 
 test('buildWorkerRoute validates tier/attempt and derives failedAttempts and budgetNote', () => {
+  const liveCommitted = detectCommittedExternalGroups(ROOT);
   const r1 = buildWorkerRoute({
     issue: { title: 'Fix app/src/boot.ts', body: '' },
     tier: 'primary',
@@ -298,7 +328,10 @@ test('buildWorkerRoute validates tier/attempt and derives failedAttempts and bud
   assert.equal(rSlow.attempt, 4);
   assert.equal(rSlow.failedAttempts, 3);
   assert.equal(rSlow.layer, 'engine');
-  assert.deepEqual(rSlow.externalGroups, ['kilohearts']);
+  assert.deepEqual(
+    rSlow.externalGroups,
+    EXTERNAL_EXTRA_GROUPS.filter((g) => g === 'kilohearts' || liveCommitted.includes(g)),
+  );
   assert.match(rSlow.budgetNote, /OPENCODE_MODEL_SLOW/);
   assert.equal(rSlow.reason, 'retry injected');
 
@@ -316,9 +349,251 @@ test('buildWorkerRoute validates tier/attempt and derives failedAttempts and bud
   assert.throws(() => buildWorkerRoute({ tier: 'primary', attempt: 'abc' }), /invalid attempt/);
 });
 
+test('live repo: detectCommittedExternalGroups matches needed-groups.sh and unions into engine routes only', () => {
+  const manifestGroups = execFileSync('bash', [MANIFEST_GROUPS_SH, join(ROOT, 'ci/external-extra.tsv')], {
+    encoding: 'utf8',
+  })
+    .trim()
+    .split('\n');
+  assert.deepEqual(EXTERNAL_EXTRA_GROUPS, manifestGroups);
+
+  const neededOut = execFileSync(
+    'bash',
+    [
+      NEEDED_GROUPS_SH,
+      join(ROOT, 'ci/external-extra.tsv'),
+      join(ROOT, 'inputs/external-plugins.tsv'),
+      join(ROOT, 'lift/plugins'),
+    ],
+    { encoding: 'utf8' },
+  );
+  const expectedCommitted = manifestGroups.filter((g) => {
+    const key = `need_${g.replace(/-/g, '_')}`;
+    return new RegExp(`^${key}=true$`, 'm').test(neededOut);
+  });
+
+  const committed = detectCommittedExternalGroups(ROOT);
+  assert.deepEqual(committed, expectedCommitted);
+  assert.equal(committed.includes('kilohearts'), true, 'live repo commits khs-filter -> kilohearts');
+
+  // Engine issues with NO mention of Kilohearts (Vital, Maximus, generic lift/runtime/) MUST receive committed groups.
+  for (const issue of [
+    {
+      title: 'Vital VST3 Stage 1 audio verification',
+      body: 'Update `lift/plugins/vital/plugin.tsv` and run `ss-build extract`.',
+      labels: [{ name: 'plugin-external' }],
+    },
+    {
+      title: 'Maximus ExitProcess(0) root-cause fix',
+      body: 'Investigate `lift/runtime/ss_win.c` loader behavior for `lift/plugins/maximus/plugin.tsv`.',
+      labels: [{ name: 'plugin-builtin' }],
+    },
+    {
+      title: 'Fix lift/runtime/ss_audio.c buffer wrap',
+      body: 'No external plugin names mentioned here.',
+    },
+  ]) {
+    const route = buildWorkerRoute({ issue, tier: 'primary', attempt: 1, repoRoot: ROOT });
+    assert.equal(route.layer, 'engine');
+    assert.deepEqual(route.externalGroups, committed);
+    assert.equal(route.externalGroups.includes('kilohearts'), true);
+  }
+
+  // App and harness issues MUST NOT receive external-extra groups even when committed plugins exist on main.
+  for (const [issue, expectedLayer] of [
+    [{ title: 'Fix app/src/ui.ts toolbar alignment', body: 'Also display Kilohearts label in UI.' }, 'app'],
+    [{ title: 'Update docs/HARNESS_V3.md', body: 'Document FabFilter and Kilohearts workflow.' }, 'harness'],
+    [
+      {
+        title: 'E2E probe',
+        body: '## Non-Goals\nDo not modify lift/ or Kilohearts.',
+      },
+      'harness',
+    ],
+  ]) {
+    const route = buildWorkerRoute({ issue, tier: 'primary', attempt: 1, repoRoot: ROOT });
+    assert.equal(route.layer, expectedLayer);
+    assert.deepEqual(route.externalGroups, []);
+  }
+});
+
+test('synthetic fixtures: 0 committed groups, custom 6th group, union+dedup ordering, and fail-closed validation', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'worker-route-synth-'));
+  try {
+    // 1. 0 committed external-extra plugins (only built-in + core OTT/Vital from ci/external-installers.txt) -> []
+    const emptyRepo = makeSyntheticRepo(join(tmp, 'empty-repo'), {
+      plugins: {
+        'fruity-balance':
+          `${PLUGIN_TSV_HEADER}` +
+          `effects.fruity-balance.dll\tPlugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll\t本体\t${'1'.repeat(64)}\t1024\tnone\t\t-\n`,
+        ott:
+          `${PLUGIN_TSV_HEADER}` +
+          'effects.ott.ott.dll\tVST3\\OTT.vst3\t本体\t8965c7114506d7a74361233c418b0988ebbd0f7a59d602b9a469c83e31f6fd5a\t3244032\tnone\t--pdata\t-\n',
+        vital:
+          `${PLUGIN_TSV_HEADER}` +
+          'generators.vital.vital.dll\tVST3\\Vital.vst3\t本体\ta622a2c99b4066cd7945a4ab9bbdd698e7632a30702f6f0a7ccbf26a56b576e1\t15571240\tnone\t--pdata\t-\n',
+      },
+    });
+    assert.deepEqual(detectCommittedExternalGroups(emptyRepo), []);
+    assert.deepEqual(
+      buildWorkerRoute({ issue: { title: 'Fix lift/runtime/ss_win.c' }, repoRoot: emptyRepo }).externalGroups,
+      [],
+    );
+    assert.deepEqual(
+      buildWorkerRoute({ issue: { title: 'Fix lift/runtime/ss_win.c for GClip' }, repoRoot: emptyRepo }).externalGroups,
+      ['small'],
+    );
+
+    // 2. Custom 6th group (synth-pack) committed in lift/plugins/synth-one/plugin.tsv
+    const synthSha = 'b'.repeat(64);
+    const extra6 = `${readFileSync(join(ROOT, 'ci/external-extra.tsv'), 'utf8')}synth-one\tsynth-pack\tinstallers/SynthOne.zip\t1234567\tSynthOne 1.0 (VST3 zip)\n`;
+    const extPlugins6 = `${readFileSync(join(ROOT, 'inputs/external-plugins.tsv'), 'utf8')}SynthOne\tSynthOne.zip\tVST3\tSynthOne.vst3/Contents/x86_64-win/SynthOne.vst3\t987654\t-\tkernel32.dll\t0\t-\t${synthSha}\n`;
+    const customRepo = makeSyntheticRepo(join(tmp, 'custom-repo'), {
+      extraManifest: extra6,
+      extPlugins: extPlugins6,
+      plugins: {
+        'synth-one':
+          `${PLUGIN_TSV_HEADER}` +
+          `generators.synth-one.synth_one.dll\tVST3\\SynthOne.vst3\t本体\t${synthSha}\t987654\tnone\t\t-\n`,
+      },
+    });
+    assert.deepEqual(detectCommittedExternalGroups(customRepo), ['synth-pack']);
+    // Engine issue with no mention -> ['synth-pack']
+    assert.deepEqual(
+      buildWorkerRoute({ issue: { title: 'Fix lift/runtime/ss_dsp.c' }, repoRoot: customRepo }).externalGroups,
+      ['synth-pack'],
+    );
+    // Union + deduplication in manifest declaration order (text-matched small + text-matched synth-pack + committed synth-pack)
+    assert.deepEqual(
+      buildWorkerRoute({
+        issue: {
+          title: 'Fix lift/runtime/ss_dsp.c with Valhalla Room and external-extra/synth-pack',
+          body: 'Also verify external-extra/bundles.',
+        },
+        repoRoot: customRepo,
+      }).externalGroups,
+      ['small', 'bundles', 'synth-pack'],
+    );
+    // App & harness routes stay clean even with custom committed group
+    assert.deepEqual(
+      buildWorkerRoute({ issue: { title: 'Fix app/src/main.ts for external-extra/synth-pack' }, repoRoot: customRepo })
+        .externalGroups,
+      [],
+    );
+    assert.deepEqual(
+      buildWorkerRoute({ issue: { title: 'Update README for external-extra/synth-pack' }, repoRoot: customRepo })
+        .externalGroups,
+      [],
+    );
+
+    // 3. Multi-group union + deduplication when both committed (kilohearts + softube) and text-matched (small + kilohearts)
+    const multiRepo = makeSyntheticRepo(join(tmp, 'multi-repo'), {
+      plugins: {
+        'khs-filter': readFileSync(join(ROOT, 'lift/plugins/khs-filter/plugin.tsv'), 'utf8'),
+        'saturation-knob':
+          `${PLUGIN_TSV_HEADER}` +
+          'effects.saturation-knob.dll\tVST3\\Saturation Knob.vst3\t本体\t683c8a1f16f9901a94ccce45526cbe8f566baae3d9ca616353324ed9d295273e\t11574704\tnone\t\t-\n',
+      },
+    });
+    assert.deepEqual(detectCommittedExternalGroups(multiRepo), ['kilohearts', 'softube']);
+    assert.deepEqual(
+      buildWorkerRoute({
+        issue: { title: 'Fix lift/runtime/ss_vst.c for Kilohearts and GClip' },
+        repoRoot: multiRepo,
+      }).externalGroups,
+      ['small', 'kilohearts', 'softube'],
+    );
+
+    // 4. Fail-closed on missing files
+    assert.throws(() => detectCommittedExternalGroups(join(tmp, 'does-not-exist')), /missing repoRoot/);
+    assert.throws(() => detectCommittedExternalGroups(''), /invalid repoRoot/);
+    const missingExtra = makeSyntheticRepo(join(tmp, 'missing-extra'), { extraManifest: null });
+    assert.throws(() => detectCommittedExternalGroups(missingExtra), /missing external-extra manifest/);
+    const missingCore = makeSyntheticRepo(join(tmp, 'missing-core'), { coreInstallers: null });
+    assert.throws(() => detectCommittedExternalGroups(missingCore), /missing external-installers list/);
+    const missingExtPlugins = makeSyntheticRepo(join(tmp, 'missing-ext-plugins'), { extPlugins: null });
+    assert.throws(() => detectCommittedExternalGroups(missingExtPlugins), /missing external-plugins manifest/);
+    const missingPluginsDir = makeSyntheticRepo(join(tmp, 'missing-plugins-dir'));
+    rmSync(join(missingPluginsDir, 'lift/plugins'), { recursive: true, force: true });
+    assert.throws(() => detectCommittedExternalGroups(missingPluginsDir), /missing plugins directory/);
+
+    // 5. Fail-closed on symlinks (manifest, core list, external-plugins.tsv, plugins dir, plugin dir, plugin.tsv)
+    const symManifest = makeSyntheticRepo(join(tmp, 'sym-manifest'), { extraManifest: null });
+    symlinkSync(join(ROOT, 'ci/external-extra.tsv'), join(symManifest, 'ci/external-extra.tsv'));
+    assert.throws(() => detectCommittedExternalGroups(symManifest), /symlinked external-extra manifest/);
+
+    const symCore = makeSyntheticRepo(join(tmp, 'sym-core'), { coreInstallers: null });
+    symlinkSync(join(ROOT, 'ci/external-installers.txt'), join(symCore, 'ci/external-installers.txt'));
+    assert.throws(() => detectCommittedExternalGroups(symCore), /symlinked external-installers list/);
+
+    const symExt = makeSyntheticRepo(join(tmp, 'sym-ext'), { extPlugins: null });
+    symlinkSync(join(ROOT, 'inputs/external-plugins.tsv'), join(symExt, 'inputs/external-plugins.tsv'));
+    assert.throws(() => detectCommittedExternalGroups(symExt), /symlinked external-plugins manifest/);
+
+    const symPluginTsv = makeSyntheticRepo(join(tmp, 'sym-plugin-tsv'), { plugins: { ott: null } });
+    symlinkSync(join(emptyRepo, 'lift/plugins/ott/plugin.tsv'), join(symPluginTsv, 'lift/plugins/ott/plugin.tsv'));
+    assert.throws(() => detectCommittedExternalGroups(symPluginTsv), /symlinked plugin\.tsv/);
+
+    const symPluginDir = makeSyntheticRepo(join(tmp, 'sym-plugin-dir'));
+    symlinkSync(join(emptyRepo, 'lift/plugins/ott'), join(symPluginDir, 'lift/plugins/ott'));
+    assert.throws(() => detectCommittedExternalGroups(symPluginDir), /symlinked plugin entry/);
+
+    // 6. Fail-closed on malformed manifests, overlap, size mismatch, and unmapped committed installer
+    const badAny = makeSyntheticRepo(join(tmp, 'bad-any'), {
+      extraManifest: 'foo\tany\tinstallers/Foo.zip\t1234\tFoo\n',
+    });
+    assert.throws(() => detectCommittedExternalGroups(badAny), /invalid group name/);
+
+    const badDupBase = makeSyntheticRepo(join(tmp, 'bad-dup-base'), {
+      extraManifest:
+        'foo-a\tsmall\tinstallers/a/Same.zip\t1234\tFoo A\nfoo-b\tbundles\tinstallers/b/Same.zip\t1234\tFoo B\n',
+    });
+    assert.throws(() => detectCommittedExternalGroups(badDupBase), /duplicate installer basename/);
+
+    const badOverlap = makeSyntheticRepo(join(tmp, 'bad-overlap'), {
+      coreInstallers: 'installers/GClipWin64.zip\n',
+    });
+    assert.throws(() => detectCommittedExternalGroups(badOverlap), /appears in both/);
+
+    const badExtHeader = makeSyntheticRepo(join(tmp, 'bad-ext-header'), {
+      extPlugins: 'col1\tcol2\n',
+    });
+    assert.throws(() => detectCommittedExternalGroups(badExtHeader), /malformed header in external-plugins\.tsv/);
+
+    const badSizeMismatch = makeSyntheticRepo(join(tmp, 'bad-size-mismatch'), {
+      plugins: {
+        'khs-filter':
+          `${PLUGIN_TSV_HEADER}` +
+          'effects.khs-filter.khs_filter.dll\tVST3\\kHs Filter.vst3\t本体\t1ff4a9365194e8555b6371b875292be96fa9ebadf9fea119e24e5dec3e526996\t999999\tnone\t\t-\n',
+      },
+    });
+    assert.throws(() => detectCommittedExternalGroups(badSizeMismatch), /external binary size mismatch/);
+
+    const unmappedSha = 'c'.repeat(64);
+    const badUnmapped = makeSyntheticRepo(join(tmp, 'bad-unmapped'), {
+      extPlugins: `${EXT_PLUGINS_HEADER}Rogue\tRogueInstaller.exe\tVST3\tRogue.vst3\t65536\t-\tkernel32.dll\t0\t-\t${unmappedSha}\n`,
+      plugins: {
+        rogue: `${PLUGIN_TSV_HEADER}effects.rogue.dll\tVST3\\Rogue.vst3\t本体\t${unmappedSha}\t65536\tnone\t\t-\n`,
+      },
+    });
+    assert.throws(() => detectCommittedExternalGroups(badUnmapped), /maps to undeclared installer/);
+
+    const badPluginHeader = makeSyntheticRepo(join(tmp, 'bad-plugin-header'), {
+      plugins: { broken: 'not\ta\theader\n' },
+    });
+    assert.throws(() => detectCommittedExternalGroups(badPluginHeader), /malformed plugin\.tsv header/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('route.mjs CLI writes JSON stdout and GITHUB_OUTPUT entries', () => {
   const dir = mkdtempSync(join(tmpdir(), 'worker-route-test-'));
   try {
+    const liveCommitted = detectCommittedExternalGroups(ROOT);
+    const expectedLive = EXTERNAL_EXTRA_GROUPS.filter(
+      (g) => g === 'small' || g === 'bundles' || liveCommitted.includes(g),
+    );
     const issuePath = join(dir, 'issue.json');
     const ghOutPath = join(dir, 'gh.out');
     writeFileSync(
@@ -346,15 +621,31 @@ test('route.mjs CLI writes JSON stdout and GITHUB_OUTPUT entries', () => {
     assert.equal(parsed.attempt, 3);
     assert.equal(parsed.failedAttempts, 2);
     assert.equal(parsed.layer, 'engine');
-    assert.deepEqual(parsed.externalGroups, ['small', 'bundles']);
+    assert.deepEqual(parsed.externalGroups, expectedLive);
+    assert.equal(parsed.externalGroups.includes('kilohearts'), true);
 
     const ghOut = readFileSync(ghOutPath, 'utf8');
     assert.match(ghOut, /^tier=slow$/m);
     assert.match(ghOut, /^attempt=3$/m);
     assert.match(ghOut, /^failed_attempts=2$/m);
     assert.match(ghOut, /^layer=engine$/m);
-    assert.match(ghOut, /^external_groups=small,bundles$/m);
+    assert.match(ghOut, new RegExp(`^external_groups=${expectedLive.join(',')}$`, 'm'));
     assert.match(ghOut, /^budget=LAST-RESORT OPENCODE_MODEL_SLOW/m);
+
+    // --repo-root allows isolated synthetic verification via CLI
+    const emptyRepo = makeSyntheticRepo(join(dir, 'empty-repo'));
+    const synthOut = execFileSync(process.execPath, [ROUTE_CLI, issuePath, '--repo-root', emptyRepo], {
+      encoding: 'utf8',
+      env: { ...process.env, MODEL_TIER: 'primary', ATTEMPT: '1' },
+    });
+    assert.deepEqual(JSON.parse(synthOut).externalGroups, ['small', 'bundles']);
+
+    // Fails closed on malformed/missing manifest via --repo-root
+    const badRepo = spawnSync(process.execPath, [ROUTE_CLI, issuePath, '--repo-root', join(dir, 'missing-repo')], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, MODEL_TIER: 'primary', ATTEMPT: '1' },
+    });
+    assert.notEqual(badRepo.status, 0);
 
     // Fails closed on missing GITHUB_OUTPUT when --github-output is requested
     const bad = spawnSync(process.execPath, [ROUTE_CLI, issuePath, '--github-output'], {
