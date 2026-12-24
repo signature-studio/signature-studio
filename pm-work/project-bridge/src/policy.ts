@@ -273,22 +273,32 @@ export const parseIssueTimeline = (
     }
   };
 
+  const isRunInFlightAt = (ts: number): boolean =>
+    (lastWorkerDispatch !== null &&
+      !lastWorkerDispatch.completed &&
+      ts - lastWorkerDispatch.createdAtMs <= FSM_THRESHOLDS.staleRecoveryMs) ||
+    (lastPmDecomposeDispatch !== null &&
+      !lastPmDecomposeDispatch.completed &&
+      ts - lastPmDecomposeDispatch.createdAtMs < FSM_THRESHOLDS.pmActiveWindowMs);
+
   for (const c of ordered) {
     const login = c.authorLogin;
     const trimmed = c.body.trimStart();
 
     if (isTrustedOperator(login) && OPERATOR_RESET_RE.test(trimmed)) {
-      resetCycle(false, c.createdAtMs);
-      if (lastWorkerDispatch) lastWorkerDispatch.completed = true;
-      if (lastPmDecomposeDispatch) lastPmDecomposeDispatch.completed = true;
+      // Never clear an active non-stale (<= 180m) in-flight run via `@oc-bridge reset`
+      // (matches base state-machine.ts Backlog/Halted-only reset guard; stale >180m runs remain resettable).
+      if (!isRunInFlightAt(c.createdAtMs)) {
+        resetCycle(false, c.createdAtMs);
+      }
       continue;
     }
 
     if (login === BOT_LOGINS.bridge) {
       if (RESET_LINE_RE.test(trimmed)) {
-        resetCycle(false, c.createdAtMs);
-        if (lastWorkerDispatch) lastWorkerDispatch.completed = true;
-        if (lastPmDecomposeDispatch) lastPmDecomposeDispatch.completed = true;
+        if (!isRunInFlightAt(c.createdAtMs)) {
+          resetCycle(false, c.createdAtMs);
+        }
         continue;
       }
       if (trimmed.startsWith(BRIDGE_CONFIG.haltMarkerPrefix)) {
@@ -771,8 +781,10 @@ export const reconcileIssue = (
       };
     }
     // Emit pm replenish BEFORE set-project-status("Done") regardless of trigger whenever a completed
-    // trusted Task has not yet been replenished (and is not yet Done, or on issue.closed). While
-    // killSwitch is ON, defer BOTH replenish and Done so ProjectV2.items picks it up on resume!
+    // trusted Task has not yet been replenished. While killSwitch is ON, defer BOTH replenish and
+    // Done — and if Project Status was already set to "Done" (or unset) before the webhook ran, park
+    // it in "In review" so cron Step 1's `is:closed -status:Done` scan is guaranteed to pick it up
+    // after resume, dispatch `pm replenish`, and immediately restore "Done"!
     const needsReplenish =
       isReplenishableTask && !snap.commentsTruncated && !timeline.hasReplenishDispatch;
     const shouldReplenishNow =
@@ -785,19 +797,26 @@ export const reconcileIssue = (
         idempotencyKey: `pm:replenish:${snap.issueNumber}`,
       });
     }
-    const deferDoneForKillSwitchReplenish =
-      killSwitch && needsReplenish && snap.projectStatus !== "Done";
-    if (!deferDoneForKillSwitchReplenish && (snap.projectItemId !== null || snap.isTask)) {
+    const deferDoneForKillSwitchReplenish = killSwitch && shouldReplenishNow;
+    if (deferDoneForKillSwitchReplenish) {
+      const parkedStatus: ProjectStatus =
+        snap.projectStatus && snap.projectStatus !== "Done" ? snap.projectStatus : "In review";
+      if (snap.projectItemId !== null || snap.isTask) {
+        effects.push(...statusFxIfNeeded(snap, parkedStatus));
+      }
+      return {
+        desiredStatus: parkedStatus,
+        effects,
+        reason: pr ? "closed-orphan-pr" : "closed-replenish-deferred-kill-switch",
+      };
+    }
+    if (snap.projectItemId !== null || snap.isTask) {
       effects.push(...statusFxIfNeeded(snap, "Done"));
     }
     return {
-      desiredStatus: deferDoneForKillSwitchReplenish ? snap.projectStatus : "Done",
+      desiredStatus: "Done",
       effects,
-      reason: pr
-        ? "closed-orphan-pr"
-        : deferDoneForKillSwitchReplenish
-          ? "closed-replenish-deferred-kill-switch"
-          : "closed-done",
+      reason: pr ? "closed-orphan-pr" : "closed-done",
     };
   }
 
@@ -1281,6 +1300,15 @@ export const reconcileIssue = (
 
   // 4. Operator reset (@oc-bridge reset or Project moved to Ready by trusted operator).
   if (isOperatorReset) {
+    // Reject reset while a non-stale (<= 180m) worker or active PM run is still in flight so
+    // attempt N+1 is never launched concurrently onto agent/issue-N (stale >180m stays resettable).
+    if (timeline.activeRun) {
+      return {
+        desiredStatus: snap.projectStatus,
+        effects: [],
+        reason: "operator-reset-active-run-in-flight",
+      };
+    }
     const prefixEffects: BridgeEffect[] = [];
     if (snap.hasNeedsOwnerLabel) {
       prefixEffects.push({

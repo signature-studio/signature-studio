@@ -210,6 +210,61 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       false,
     );
 
+    // Non-stale in-flight worker run (<= 180m): BOTH project.moved_to_ready AND `@oc-bridge reset`
+    // comment MUST be no-ops with 0 dispatch-worker effects (and leave activeRun intact for cron!),
+    // while stale (> 180m) runs remain resettable!
+    const inFlightComments = [
+      dispatchComment(
+        { target: 'worker', issue: 101, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:101:1' },
+        T0 - 15 * 60_000,
+      ),
+    ];
+    for (const [trig, comments] of [
+      ['project.moved_to_ready', inFlightComments],
+      [
+        'operator.reset',
+        [...inFlightComments, { authorLogin: 'pycabbage', body: '@oc-bridge reset', createdAtMs: T0 }],
+      ],
+    ]) {
+      const noConcurrent = reconcileIssue(makeSnap({ projectStatus: 'In progress', openPr: null, comments }), {
+        trigger: trig,
+        senderTrusted: true,
+        killSwitch: false,
+        nowMs: T0,
+      });
+      assert.equal(noConcurrent.reason, 'operator-reset-active-run-in-flight');
+      assert.deepEqual(noConcurrent.effects, [], `${trig} during in-flight run must emit 0 dispatch-worker effects`);
+      // Subsequent cron tick still sees activeRun in flight -> 0 concurrent launches!
+      const cronAfterIgnoredReset = reconcileIssue(makeSnap({ projectStatus: 'In progress', openPr: null, comments }), {
+        trigger: 'cron',
+        killSwitch: false,
+        nowMs: T0 + 120_000,
+      });
+      assert.equal(cronAfterIgnoredReset.reason, 'active-run-in-flight');
+      assert.deepEqual(cronAfterIgnoredReset.effects, []);
+    }
+    const staleResettable = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: null,
+        comments: [
+          dispatchComment(
+            { target: 'worker', issue: 101, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:101:1' },
+            T0 - FSM_THRESHOLDS.staleRecoveryMs - 60_000,
+          ),
+          { authorLogin: 'pycabbage', body: '@oc-bridge reset', createdAtMs: T0 },
+        ],
+      }),
+      { trigger: 'operator.reset', senderTrusted: true, killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      staleResettable.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.attempt === 2 && e.reason === 'operator-reset',
+      ),
+      true,
+      'stale (>180m) run must still be resettable via @oc-bridge reset',
+    );
+
     // HRN-03: not_planned closed Task, untrusted closed Task, or non-Task closed issue MUST NOT dispatch pm replenish
     const notPlannedClose = reconcileIssue(
       makeSnap({ state: 'CLOSED', stateReason: 'not_planned', projectStatus: 'In progress' }),
@@ -2145,13 +2200,42 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     assert.deepEqual(draftHeld.effects, []);
 
     // (o) Closed completed Task under killSwitch=true defers BOTH pm replenish AND Done;
-    // subsequent resume (killSwitch=false) emits dispatch-pm(replenish) BEFORE Done!
-    // Non-issue.closed triggers (e.g. pr.closed_unmerged) also emit replenish before Done,
-    // and commentsTruncated fails closed without marking Done prematurely.
+    // even if Project Status was ALREADY 'Done' (e.g. manual edit / Project automation) before the
+    // webhook ran without a replenish dispatch, it parks back in 'In review' so cron Step 1's
+    // `is:closed -status:Done` scan picks it up on resume and emits dispatch-pm(replenish) BEFORE Done!
+    // Already-replenished Done tasks stay 'Done' with 0 effects.
     const closedSnap = makeSnap({ state: 'CLOSED', stateReason: 'completed', projectStatus: 'In review' });
     const closedKs = reconcileIssue(closedSnap, { trigger: 'issue.closed', killSwitch: true, nowMs: T0 });
     assert.equal(closedKs.reason, 'closed-replenish-deferred-kill-switch');
     assert.deepEqual(closedKs.effects, []);
+
+    const closedAlreadyDoneKs = reconcileIssue(
+      makeSnap({ state: 'CLOSED', stateReason: 'completed', projectStatus: 'Done' }),
+      { trigger: 'issue.closed', killSwitch: true, nowMs: T0 },
+    );
+    assert.equal(closedAlreadyDoneKs.reason, 'closed-replenish-deferred-kill-switch');
+    assert.equal(closedAlreadyDoneKs.desiredStatus, 'In review');
+    assert.deepEqual(
+      closedAlreadyDoneKs.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
+      ['set-project-status:In review'],
+      'issue.closed under killSwitch=true with status=Done must park non-Done so cron picks up replenish after resume',
+    );
+    const closedAlreadyReplenishedKs = reconcileIssue(
+      makeSnap({
+        state: 'CLOSED',
+        stateReason: 'completed',
+        projectStatus: 'Done',
+        comments: [
+          dispatchComment(
+            { target: 'pm', issue: 101, mode: 'replenish', idempotency_key: 'pm:replenish:101' },
+            T0 - 60_000,
+          ),
+        ],
+      }),
+      { trigger: 'issue.closed', killSwitch: true, nowMs: T0 },
+    );
+    assert.equal(closedAlreadyReplenishedKs.desiredStatus, 'Done');
+    assert.deepEqual(closedAlreadyReplenishedKs.effects, []);
 
     const closedResumed = reconcileIssue(closedSnap, {
       trigger: 'cron',

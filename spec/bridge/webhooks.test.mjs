@@ -2686,7 +2686,99 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       '#1443: check_suite with CodeQL annotations after initial auto-merge must dispatch distinct codeql recheck key',
     );
 
-    // (b) Dependent reconcile GraphQL outage on blocker #2521 -> defers Done, then next cron tick recovers #2523!
+    // (a3) Restored Bug 1/2 & Layer B guarded invariants (needs-owner never overwritten/launched,
+    //      and 8 consecutive identical worker.failed(stage='infra') reports halt with infra_loop + needs-owner):
+    const halted2377 = reconcileIssue(
+      {
+        issueNumber: 2377,
+        nodeId: 'I_2377',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: true,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_2377',
+        projectStatus: 'Backlog',
+        comments: [
+          {
+            authorLogin: BOT_LOGINS.bridge,
+            body: `${BRIDGE_CONFIG.haltMarkerPrefix}${JSON.stringify({ reason: 'substantive_cap', attempt: 12 })} -->\nHalted`,
+            createdAtMs: T0 - 60_000,
+          },
+        ],
+        openPr: null,
+      },
+      { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(halted2377.desiredStatus, 'Backlog');
+    assert.deepEqual(halted2377.effects, [], 'Halted #2377 with needs-owner must stay Halted when blocker closes');
+
+    const backlogNeedsOwner2397 = reconcileIssue(
+      {
+        issueNumber: 2397,
+        nodeId: 'I_2397',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: true,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_2397',
+        projectStatus: 'Backlog',
+        comments: [],
+        openPr: null,
+      },
+      { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(backlogNeedsOwner2397.desiredStatus, 'Backlog');
+    assert.deepEqual(
+      backlogNeedsOwner2397.effects,
+      [],
+      'Backlog #2397 with needs-owner must never be auto-launched when body-text blocker closes',
+    );
+
+    const infra8Comments = Array.from({ length: 8 }, (_, idx) => [
+      {
+        authorLogin: BOT_LOGINS.bridge,
+        body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 2399, attempt: idx + 1, model_tier: 'primary', idempotency_key: `worker:2399:${idx + 1}` })} -->`,
+        createdAtMs: T0 - (30 - idx) * 60_000,
+      },
+      {
+        authorLogin: BOT_LOGINS.worker,
+        body: `<!-- harness-v3:report ${JSON.stringify({ event: 'worker.failed', issue: 2399, attempt: idx + 1, stage: 'infra', signature: 'aaaa1111bbbb2222', idempotency_key: `worker:2399:${idx + 1}` })} -->`,
+        createdAtMs: T0 - (30 - idx) * 60_000 + 5_000,
+      },
+    ]).flat();
+    const infraLoopRes = reconcileIssue(
+      {
+        issueNumber: 2399,
+        nodeId: 'I_2399',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_2399',
+        projectStatus: 'In progress',
+        comments: infra8Comments,
+        openPr: null,
+      },
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(infraLoopRes.haltedReason, 'infra_loop');
+    assert.equal(infraLoopRes.desiredStatus, 'Backlog');
+    assert.equal(
+      infraLoopRes.effects.some((e) => e.kind === 'add-label' && e.label === BRIDGE_CONFIG.needsOwnerLabel),
+      true,
+      '8 consecutive identical stage=infra failures must halt with infra_loop + needs-owner',
+    );
+
+    // (b) Dependent reconcile GraphQL outage on blocker #2521 -> defers Done, NEVER applies needs-owner
+    //     or posts spurious diagnostic comments during outage (L-117/L-126), then next cron tick recovers #2523!
+    //     Also exercises unstubbed handleScheduled -> fetchBoardSnapshot -> mapGqlPrNode (GraphQL
+    //     CheckRun.annotations.totalCount = 2) dispatching codeql-annotations recheck strictly ONCE!
     const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
     const env = {
       GITHUB_APP_ID: '123',
@@ -2696,16 +2788,154 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       KILL_SWITCH_KV: ksKv,
     };
     let depGqlDown = true;
+    const addedLabelsByIssue = new Map();
+    const outageComments = [];
+    const cronCodeqlComments = [
+      {
+        author: { __typename: 'Bot', login: 'oc-bridge-for-signature-studio' },
+        body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'review-recheck', pr: 2339, head_sha: codeqlSha, mode: 'auto-merge', idempotency_key: `review:recheck:2339:${codeqlSha}` })} -->`,
+        createdAt: new Date(T0 - 180_000).toISOString(),
+      },
+    ];
+    const cronCodeqlPosts = [];
     const prevFetch = globalThis.fetch;
     clearTokenCache();
     globalThis.fetch = async (url, init) => {
       const u = String(url);
+      const method = init?.method ?? 'GET';
       const body = init?.body ? JSON.parse(String(init.body)) : null;
       if (u.includes('/access_tokens')) {
         return Response.json({ token: 'ghs_2521', expires_at: new Date(T0 + 3600_000).toISOString() });
       }
+      if (method === 'POST' && /\/issues\/(\d+)\/labels$/.test(u)) {
+        const num = Number(/\/issues\/(\d+)\/labels$/.exec(u)[1]);
+        addedLabelsByIssue.set(num, [...(addedLabelsByIssue.get(num) ?? []), ...(body?.labels ?? [])]);
+        return Response.json([]);
+      }
+      if (method === 'POST' && u.endsWith('/issues/2339/comments')) {
+        cronCodeqlPosts.push(body.body);
+        cronCodeqlComments.push({
+          author: { __typename: 'Bot', login: 'oc-bridge-for-signature-studio' },
+          body: body.body,
+          createdAt: new Date(T0).toISOString(),
+        });
+        return Response.json({ id: cronCodeqlComments.length });
+      }
+      if (method === 'POST' && u.includes('/comments') && depGqlDown) {
+        outageComments.push({ u, body: body?.body });
+        return Response.json({ id: outageComments.length });
+      }
       if (u.includes('/graphql')) {
         const q = String(body?.query ?? '');
+        if (q.includes('issues(states: [OPEN]')) {
+          return Response.json({
+            data: {
+              repository: {
+                issues: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      id: 'I_2338',
+                      number: 2338,
+                      state: 'OPEN',
+                      body: 'Task',
+                      author: { __typename: 'User', login: 'pycabbage' },
+                      issueType: { name: 'Task' },
+                      labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      projectItems: {
+                        nodes: [
+                          {
+                            id: 'PVTI_2338',
+                            project: { id: BRIDGE_CONFIG.projectId },
+                            fieldValueByName: { name: 'In review' },
+                          },
+                        ],
+                      },
+                      comments: { totalCount: 0, nodes: [] },
+                    },
+                  ],
+                },
+              },
+            },
+          });
+        }
+        if (q.includes('pullRequests(states: [OPEN]')) {
+          return Response.json({
+            data: {
+              repository: {
+                pullRequests: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      number: 2339,
+                      isDraft: false,
+                      headRefName: 'agent/issue-2338',
+                      headRefOid: codeqlSha,
+                      baseRefName: 'main',
+                      mergeable: 'MERGEABLE',
+                      updatedAt: new Date(T0 - 200_000).toISOString(),
+                      changedFiles: 1,
+                      isCrossRepository: false,
+                      headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+                      author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                      autoMergeRequest: null,
+                      mergeQueueEntry: null,
+                      reviews: {
+                        pageInfo: { hasPreviousPage: false },
+                        nodes: [
+                          {
+                            author: { __typename: 'Bot', login: 'oc-pm-for-signature-studio' },
+                            state: 'APPROVED',
+                            commit: { oid: codeqlSha },
+                            submittedAt: new Date(T0 - 300_000).toISOString(),
+                          },
+                        ],
+                      },
+                      comments: { totalCount: cronCodeqlComments.length, nodes: cronCodeqlComments },
+                      commits: {
+                        nodes: [
+                          {
+                            commit: {
+                              statusCheckRollup: {
+                                contexts: {
+                                  pageInfo: { hasNextPage: false },
+                                  nodes: [
+                                    {
+                                      databaseId: 1,
+                                      name: BRIDGE_CONFIG.requiredTier0CheckName,
+                                      status: 'COMPLETED',
+                                      conclusion: 'SUCCESS',
+                                      checkSuite: { app: { slug: 'github-actions' } },
+                                      annotations: { totalCount: 0 },
+                                    },
+                                    {
+                                      databaseId: 2,
+                                      name: 'CodeQL',
+                                      status: 'COMPLETED',
+                                      conclusion: 'SUCCESS',
+                                      checkSuite: { app: { slug: 'github-code-scanning' } },
+                                      annotations: { totalCount: 2 },
+                                    },
+                                  ],
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          });
+        }
+        if (q.includes('is:closed -status:Done')) {
+          return Response.json({
+            data: { node: { items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+          });
+        }
         if (q.includes('blocking(first: 50')) {
           return Response.json({
             data: {
@@ -2770,7 +3000,7 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
       }
       if (u.includes('/search/issues')) return Response.json({ total_count: 0, items: [] });
-      if ((init?.method ?? 'GET') === 'GET' && u.includes('/comments')) return Response.json([]);
+      if (method === 'GET' && u.includes('/comments')) return Response.json([]);
       return Response.json({ id: 1 });
     };
     try {
@@ -2788,6 +3018,12 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         env,
       );
       assert.equal((await whOutage.json()).dependentUnblockDeferred, true);
+      assert.equal(
+        addedLabelsByIssue.size,
+        0,
+        'L-117/L-126: needs-owner MUST NEVER be applied during a dependent-lookup GraphQL outage',
+      );
+      assert.equal(outageComments.length, 0, 'dependent-lookup GraphQL outage must not post spurious comments');
 
       depGqlDown = false;
       const recovered = await handleScheduled({ cron: '*/2 * * * *' }, env, {
@@ -2807,6 +3043,26 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       });
       assert.deepEqual(recovered.reconciled.workersDispatched, [2523]);
       assert.deepEqual(recovered.reconciled.doneSynced, [2521]);
+
+      // Unstubbed handleScheduled (real fetchBoardSnapshot -> mapGqlPrNode GraphQL CheckRun.annotations.totalCount):
+      // dispatches codeql-annotations review-recheck STRICTLY ONCE on Tick 1 and 0 on Tick 2!
+      const unstubbedTick1 = await handleScheduled({ cron: '*/2 * * * *' }, env, { nowMs: T0 });
+      assert.deepEqual(
+        unstubbedTick1.reconciled.reviewsDispatched,
+        [2339],
+        'unstubbed handleScheduled must map GraphQL annotations.totalCount and dispatch codeql-annotations recheck',
+      );
+      assert.equal(cronCodeqlPosts.length, 1);
+      assert.equal(cronCodeqlPosts[0].includes('"reason":"codeql-annotations"'), true);
+      assert.equal(cronCodeqlPosts[0].includes(`"idempotency_key":"review:recheck:codeql:2339:${codeqlSha}"`), true);
+
+      const unstubbedTick2 = await handleScheduled({ cron: '*/2 * * * *' }, env, { nowMs: T0 + 180_000 });
+      assert.deepEqual(
+        unstubbedTick2.reconciled.reviewsDispatched,
+        [],
+        'subsequent unstubbed cron tick must not re-dispatch codeql-annotations recheck',
+      );
+      assert.equal(cronCodeqlPosts.length, 1);
     } finally {
       globalThis.fetch = prevFetch;
       clearTokenCache();
