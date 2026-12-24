@@ -1255,10 +1255,391 @@ void ss_imp___stdio_common_vsprintf(void) { print_to_guest(1, 0); }
 void ss_imp___stdio_common_vsprintf_s(void) { print_to_guest(1, 1); }
 void ss_imp___stdio_common_vswprintf(void) { print_to_guest(2, 0); }
 
-/* The scanf engine (Issue #2915): the conversions of the input text are not modelled, so a call stops the run by name. */
+/* ---- the scanf engine (__stdio_common_vsscanf, Issue #3123) ----
+ * The input is the narrow text at R[2], of R[8] bytes or up to its NUL (SIZE_MAX), and the format is narrow. A non-NULL locale is EINVAL, as in print_to_guest.
+ * The conversions are %d %i %u %o %x %X %p (the integers), %e %E %f %g %G %a %A (the decimal and hexadecimal floats), %s %c %[ (and %ls %lc %S %C as wide
+ * units), %n and %%. A * suppresses the store, a field width limits the input, and the length modifiers hh h l ll j z t I I32 I64 L give the size (the long
+ * of the x64 Windows ABI is 32 bits). The _s variants (the SECURECRT option) take the buffer size after each string and character pointer; a text that
+ * does not fit its buffer is the invalid parameter handler, which is not modelled, so the run stops by name. */
+#define SCAN_SECURECRT 0x4u /* _CRT_INTERNAL_SCANF_SECURECRT */
+#define SCAN_FLOAT_MAX 256u
+
+enum { SCAN_OK, SCAN_MATCH, SCAN_INPUT };
+
+typedef struct {
+    uint64_t text;  /* the guest input */
+    size_t pos;     /* the bytes read */
+    size_t limit;   /* SIZE_MAX: the input ends at its NUL only */
+    size_t left;    /* the characters the current field can still take */
+} scan_text;
+
+/* A %s field takes the characters that are not spaces (set NULL); a %[ field takes the members of its set, or the others when negate is 1. */
+typedef struct {
+    const unsigned char *set;
+    int negate;
+} scan_class;
+
+static void scan_stop_fit(void)
+{
+    ss_stop("__stdio_common_vsscanf", "a secure conversion whose text does not fit its buffer (the invalid parameter handler) is not modelled: the run stops here");
+}
+
+static int scan_space(int c)
+{
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+/* The byte ahead of the input by ahead bytes, or -1 at the end of the text or of the field. */
+static int scan_peek(const scan_text *t, size_t ahead)
+{
+    unsigned c;
+    if (ahead >= t->left || t->pos + ahead >= t->limit) return -1;
+    c = (unsigned)ss_ld(t->text + t->pos + ahead, 1);
+    return c ? (int)c : -1;
+}
+
+static void scan_take(scan_text *t)
+{
+    t->pos++;
+    t->left--;
+}
+
+static void scan_skip_space(scan_text *t)
+{
+    size_t left = t->left;
+
+    t->left = SIZE_MAX;
+    while (scan_space(scan_peek(t, 0))) scan_take(t);
+    t->left = left;
+}
+
+static int scan_digit(int c, int base)
+{
+    int d = -1;
+
+    if (c >= '0' && c <= '9') d = c - '0';
+    else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+    return d < base ? d : -1;
+}
+
+/* base 0 (%i) takes the base of the prefix: 0x is hexadecimal, 0 is octal. A 0x that is not followed by a hexadecimal digit is the 0 alone. */
+static int scan_integer(scan_text *t, unsigned conv, uint64_t *val)
+{
+    int c = scan_peek(t, 0), neg = 0, base = 10;
+    uint64_t v = 0;
+    size_t digits = 0;
+
+    if (c < 0) return SCAN_INPUT;
+    if (c == '+' || c == '-') {
+        neg = c == '-';
+        scan_take(t);
+        c = scan_peek(t, 0);
+    }
+    if (conv == 'o') base = 8;
+    else if (conv == 'x' || conv == 'X' || conv == 'p') base = 16;
+    else if (conv == 'i') base = 0;
+    if ((base == 16 || base == 0) && c == '0' && (scan_peek(t, 1) == 'x' || scan_peek(t, 1) == 'X') && scan_digit(scan_peek(t, 2), 16) >= 0) {
+        scan_take(t);
+        scan_take(t);
+        base = 16;
+        c = scan_peek(t, 0);
+    }
+    if (base == 0) base = c == '0' ? 8 : 10;
+    while (scan_digit(c, base) >= 0) {
+        v = v * (uint64_t)base + (uint64_t)scan_digit(c, base);
+        digits++;
+        scan_take(t);
+        c = scan_peek(t, 0);
+    }
+    if (!digits) return SCAN_MATCH;
+    *val = neg ? 0 - v : v;
+    return SCAN_OK;
+}
+
+static void scan_put(scan_text *t, char *buf, size_t *n)
+{
+    if (*n + 1 >= SCAN_FLOAT_MAX) ss_stop("__stdio_common_vsscanf", "a floating-point field of 255 characters or more is not modelled: the run stops here");
+    buf[(*n)++] = (char)scan_peek(t, 0);
+    scan_take(t);
+}
+
+/* The longest prefix that is a decimal or hexadecimal floating-point number (sign, digits, point, exponent), copied to buf with its NUL. */
+static int scan_float_text(scan_text *t, char *buf)
+{
+    size_t n = 0, digits = 0, k;
+    int c = scan_peek(t, 0), hex = 0, e = 'e', upper = 'E', sign;
+
+    if (c < 0) return SCAN_INPUT;
+    if (c == '+' || c == '-') {
+        scan_put(t, buf, &n);
+        c = scan_peek(t, 0);
+    }
+    if (c == '0' && (scan_peek(t, 1) == 'x' || scan_peek(t, 1) == 'X') && (scan_digit(scan_peek(t, 2), 16) >= 0 || scan_peek(t, 2) == '.')) {
+        scan_put(t, buf, &n);
+        scan_put(t, buf, &n);
+        hex = 1;
+        e = 'p';
+        upper = 'P';
+        c = scan_peek(t, 0);
+    }
+    while (scan_digit(c, hex ? 16 : 10) >= 0) {
+        scan_put(t, buf, &n);
+        digits++;
+        c = scan_peek(t, 0);
+    }
+    if (c == '.') {
+        scan_put(t, buf, &n);
+        c = scan_peek(t, 0);
+        while (scan_digit(c, hex ? 16 : 10) >= 0) {
+            scan_put(t, buf, &n);
+            digits++;
+            c = scan_peek(t, 0);
+        }
+    }
+    if (!digits) return SCAN_MATCH;
+    if (c == e || c == upper) {
+        sign = scan_peek(t, 1);
+        k = sign == '+' || sign == '-' ? 2 : 1;
+        if (scan_digit(scan_peek(t, k), 10) >= 0) {
+            scan_put(t, buf, &n);
+            if (k == 2) scan_put(t, buf, &n);
+            while (scan_digit(scan_peek(t, 0), 10) >= 0) scan_put(t, buf, &n);
+        }
+    }
+    buf[n] = 0;
+    return SCAN_OK;
+}
+
+static size_t scan_field(const scan_text *t, const scan_class *k)
+{
+    size_t n = 0;
+
+    for (;;) {
+        int c = scan_peek(t, n);
+        int in = c >= 0 && (k->set ? (k->set[c] != 0) != k->negate : !scan_space(c));
+
+        if (!in) return n;
+        n++;
+    }
+}
+
+static int scan_string(scan_text *t, const scan_class *k, int store, uint64_t dst, unsigned unit, int secure, uint64_t bufsize)
+{
+    size_t n = scan_field(t, k), i;
+
+    if (!n) return scan_peek(t, 0) < 0 ? SCAN_INPUT : SCAN_MATCH;
+    if (store && secure && (uint64_t)n + 1 > bufsize) scan_stop_fit();
+    for (i = 0; store && i < n; i++) ss_st(dst + i * unit, unit, (uint64_t)scan_peek(t, i));
+    if (store) ss_st(dst + n * unit, unit, 0);
+    t->pos += n;
+    t->left -= n;
+    return SCAN_OK;
+}
+
+static int scan_chars(scan_text *t, size_t n, int store, uint64_t dst, unsigned unit, int secure, uint64_t bufsize)
+{
+    size_t i;
+
+    if (store && secure && bufsize < n) scan_stop_fit();
+    for (i = 0; i < n; i++) {
+        if (scan_peek(t, i) < 0) return SCAN_INPUT;
+    }
+    for (i = 0; store && i < n; i++) ss_st(dst + i * unit, unit, (uint64_t)scan_peek(t, i));
+    t->pos += n;
+    t->left -= n;
+    return SCAN_OK;
+}
+
+/* The set of a %[ directive, from the format at *fp (after the [): a ] first is a member, a - between two members is a range, and the ] that ends it. */
+static void scan_set(uint64_t *fp, unsigned char set[256], scan_class *k)
+{
+    int prev = -1;
+    unsigned c;
+
+    memset(set, 0, 256);
+    k->set = set;
+    k->negate = 0;
+    if (ss_ld(*fp, 1) == '^') {
+        k->negate = 1;
+        (*fp)++;
+    }
+    if (ss_ld(*fp, 1) == ']') {
+        set[']'] = 1;
+        prev = ']';
+        (*fp)++;
+    }
+    for (;;) {
+        c = (unsigned)ss_ld(*fp, 1);
+        if (!c) return;
+        (*fp)++;
+        if (c == ']') return;
+        if (c == '-' && prev >= 0 && ss_ld(*fp, 1) != ']' && ss_ld(*fp, 1) != 0) {
+            unsigned hi = (unsigned)ss_ld(*fp, 1), lo;
+
+            (*fp)++;
+            for (lo = (unsigned)prev; lo <= hi; lo++) set[lo] = 1;
+            prev = -1;
+            continue;
+        }
+        set[c] = 1;
+        prev = (int)c;
+    }
+}
+
+/* The directives of the format, in order. EOF when the input ends before the first conversion completes, else the count of the stores so far. */
+static int scan_run(scan_text *t, unsigned opts, uint64_t fp, uint64_t args)
+{
+    int assigned = 0, completed = 0;
+
+    for (;;) {
+        unsigned c = (unsigned)ss_ld(fp, 1), conv, size = 4;
+        size_t width = 0, n = 0;
+        int suppress = 0, lflag = 0, wide, secure = (opts & SCAN_SECURECRT) != 0, status;
+        uint64_t dst = 0, bufsize = 0, val = 0;
+        unsigned char set[256];
+        scan_class k = { NULL, 0 };
+
+        t->left = SIZE_MAX;
+        if (!c) return assigned;
+        if (scan_space((int)c)) {
+            scan_skip_space(t);
+            fp++;
+            continue;
+        }
+        if (c != '%') {
+            if (scan_peek(t, 0) < 0) return completed ? assigned : -1;
+            if (scan_peek(t, 0) != (int)c) return assigned;
+            scan_take(t);
+            fp++;
+            continue;
+        }
+        fp++;
+        if (ss_ld(fp, 1) == '%') {
+            scan_skip_space(t);
+            if (scan_peek(t, 0) < 0) return completed ? assigned : -1;
+            if (scan_peek(t, 0) != '%') return assigned;
+            scan_take(t);
+            fp++;
+            continue;
+        }
+        if (ss_ld(fp, 1) == '*') {
+            suppress = 1;
+            fp++;
+        }
+        for (c = (unsigned)ss_ld(fp, 1); c >= '0' && c <= '9'; c = (unsigned)ss_ld(fp, 1)) {
+            width = width > (SIZE_MAX - (c - '0')) / 10 ? SIZE_MAX : width * 10 + (c - '0');
+            fp++;
+        }
+        switch (ss_ld(fp, 1)) {
+        case 'h':
+            fp++;
+            size = 2;
+            if (ss_ld(fp, 1) == 'h') {
+                fp++;
+                size = 1;
+            }
+            break;
+        case 'l':
+            fp++;
+            lflag = 1;
+            if (ss_ld(fp, 1) == 'l') {
+                fp++;
+                lflag = 0;
+                size = 8;
+            }
+            break;
+        case 'L':
+        case 'j':
+        case 'z':
+        case 'Z':
+        case 't':
+            size = 8;
+            fp++;
+            break;
+        case 'I':
+            fp++;
+            size = 8;
+            if (ss_ld(fp, 1) == '3' && ss_ld(fp + 1, 1) == '2') {
+                fp += 2;
+                size = 4;
+            } else if (ss_ld(fp, 1) == '6' && ss_ld(fp + 1, 1) == '4') {
+                fp += 2;
+            }
+            break;
+        default:
+            break;
+        }
+        conv = (unsigned)ss_ld(fp, 1);
+        if (!conv) return assigned;
+        fp++;
+        switch (conv) {
+        case 'n':
+            if (!suppress) ss_st(print_arg(&args), size, (uint64_t)t->pos);
+            completed++;
+            continue;
+        case 'd': case 'i': case 'u': case 'o': case 'x': case 'X': case 'p':
+        case 'e': case 'E': case 'f': case 'g': case 'G': case 'a': case 'A':
+        case 's': case 'S': case 'c': case 'C': case '[':
+            break;
+        default:
+            ss_stop("__stdio_common_vsscanf", "an unknown scanf conversion (the invalid parameter handler) is not modelled: the run stops here");
+        }
+        if (conv == 'p') size = 8;
+        wide = conv == 'S' || conv == 'C' || (lflag && (conv == 's' || conv == 'c' || conv == '['));
+        if (!suppress) dst = print_arg(&args);
+        if (secure && !suppress && (conv == 's' || conv == 'S' || conv == 'c' || conv == 'C' || conv == '[')) bufsize = print_arg(&args);
+        if (conv == '[') scan_set(&fp, set, &k);
+        if (conv == 'c' || conv == 'C') {
+            n = width ? width : 1;
+            t->left = n;
+        } else {
+            if (conv != '[') scan_skip_space(t);
+            t->left = width ? width : SIZE_MAX;
+        }
+        if (conv == 'c' || conv == 'C') status = scan_chars(t, n, !suppress, dst, wide ? 2 : 1, secure, bufsize);
+        else if (conv == 's' || conv == 'S' || conv == '[') status = scan_string(t, &k, !suppress, dst, wide ? 2 : 1, secure, bufsize);
+        else if (conv == 'e' || conv == 'E' || conv == 'f' || conv == 'g' || conv == 'G' || conv == 'a' || conv == 'A') {
+            char buf[SCAN_FLOAT_MAX];
+
+            status = scan_float_text(t, buf);
+            if (status == SCAN_OK && !suppress) {
+                if (lflag || size == 8) {
+                    double d = strtod(buf, NULL);
+                    uint64_t bits;
+
+                    memcpy(&bits, &d, sizeof bits);
+                    ss_st(dst, 8, bits);
+                } else {
+                    float f = strtof(buf, NULL);
+                    uint32_t bits;
+
+                    memcpy(&bits, &f, sizeof bits);
+                    ss_st(dst, 4, bits);
+                }
+            }
+        } else {
+            status = scan_integer(t, conv, &val);
+            if (status == SCAN_OK && !suppress) ss_st(dst, size, val);
+        }
+        if (status == SCAN_INPUT) return completed ? assigned : -1;
+        if (status == SCAN_MATCH) return assigned;
+        completed++;
+        if (!suppress) assigned++;
+    }
+}
+
 void ss_imp___stdio_common_vsscanf(void)
 {
-    ss_stop("__stdio_common_vsscanf", "the scanf engine is not modelled: the run stops here");
+    scan_text t;
+
+    if (ss_arg(5)) { R[0] = minus_one(E_INVAL); return; }
+    if (!R[9] || (!R[2] && R[8])) { R[0] = minus_one(E_INVAL); return; }
+    t.text = R[2];
+    t.pos = 0;
+    t.limit = R[8] < (uint64_t)SIZE_MAX ? (size_t)R[8] : SIZE_MAX;
+    t.left = SIZE_MAX;
+    R[0] = (uint64_t)(int64_t)scan_run(&t, (unsigned)R[1], R[9], ss_arg(6));
 }
 
 void ss_imp___stdio_common_vswscanf(void)
