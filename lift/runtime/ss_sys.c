@@ -548,6 +548,19 @@ int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
     return taken;
 }
 
+/* Issue #2970: the index of the guest thread that holds the section at `addr`, or -1 when it is free or unknown. The scheduler gives the processor to a ready holder while a thread waits for it (ss_thread.c). */
+int ss_sys_cs_owner(uint64_t addr)
+{
+    ss_cs_slot *s;
+    int owner = -1;
+
+    ss_spin_lock(&ss_cs_lock);
+    s = ss_cs_find(addr);
+    if (s && s->recursion > 0 && !s->owner_os) owner = (int)s->owner;
+    ss_spin_unlock(&ss_cs_lock);
+    return owner;
+}
+
 void ss_imp_LeaveCriticalSection(void)
 {
     uint64_t a = ss_cs_arg("LeaveCriticalSection");

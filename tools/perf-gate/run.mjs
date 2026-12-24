@@ -20,7 +20,13 @@ import { snap, space } from '../e2e/lib/audio.mjs';
 import { evaluateDragResponsiveness, evaluateLedFadeCadence, isSoftwareRenderer, meanRgbOfPng, shiftedRegionDiff } from '../e2e/lib/perceptual.mjs';
 import { RACK, RACK_LAYOUT, rackPoint } from '../e2e/lib/windows.mjs';
 import { blankShare, changedIn, geometry, kOf, PIANO_ROLL, picture, startDefault, table, waitRow } from '../e2e/scenarios/regression/common.mjs';
-import { descendants } from '../boot-check/cdp.mjs';
+import {
+  chromiumProcessType,
+  chromiumRootPid,
+  listProcessTree,
+  parseSmapsRollup,
+  summarizeSamples,
+} from '../../app/scripts/lib/chromium-rss.mjs';
 import { BOOT_FINAL_LIMIT_MS, BOOT_STALL_LIMIT_MS, BOOT_START_TRIES, calibrateCpu, classifyBootAttempt, countOsPthreadWorkers, counterDelta, deltaInterpStats, evaluatePerfReport, extractAudioMetrics, extractBootMetrics, extractBuildStatsMetrics, extractDragMetrics, finiteNum, formatBootTimeoutDiagnostic, formatSummaryMarkdown, parseVmRssKiB, READ_TELEMETRY, round2, runBootAttempts, sumRssMb } from './eval.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -98,51 +104,361 @@ async function newPerfPage(browser, { cssWidth, cssHeight, dpr, origin, token, b
   return { context, page, cdp, browserContextId: targetInfo.browserContextId, origin };
 }
 
+const KIB_PER_MIB = 1024;
+const BYTES_PER_MIB = 1024 * 1024;
+const UTILITY_SUBTYPE_ARG = '--utility-sub-type=';
+const SAFE_SUBTYPE_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+function readProcText(filePath) {
+  try {
+    return fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function parseProcKiB(text, fieldName) {
+  const m = new RegExp(`^${fieldName}:\\s+(\\d+)\\s+kB`, 'm').exec(String(text ?? ''));
+  return m ? Number(m[1]) : null;
+}
+
+function kiBToMb(kib) {
+  return typeof kib === 'number' && Number.isFinite(kib) && kib >= 0 ? round2(kib / KIB_PER_MIB) : null;
+}
+
+function sumKiBToMb(kibs) {
+  const known = (kibs ?? []).filter((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+  if (known.length === 0) return null;
+  return round2(known.reduce((a, b) => a + b, 0) / KIB_PER_MIB);
+}
+
+function safeProcessTree(rootPid, procRoot = '/proc') {
+  if (!Number.isInteger(rootPid) || rootPid <= 0) return [];
+  try {
+    return listProcessTree(rootPid, procRoot);
+  } catch {
+    return [];
+  }
+}
+
+function parseUtilitySubType(cmdline) {
+  const arg = String(cmdline ?? '')
+    .split('\0')
+    .find((a) => a.startsWith(UTILITY_SUBTYPE_ARG));
+  if (arg === undefined) return null;
+  const raw = arg.slice(UTILITY_SUBTYPE_ARG.length);
+  if (!SAFE_SUBTYPE_RE.test(raw)) return null;
+  const parts = raw.split('.');
+  return parts[parts.length - 1] || raw;
+}
+
+/**
+ * Issue #3135 / #3142: read-only per-PID Chromium RSS breakdown from /proc/<pid>/{status,cmdline,smaps_rollup}
+ * using app/scripts/lib/chromium-rss.mjs. Strictly diagnostic and fail-safe on non-Linux or missing/exited PIDs;
+ * never modifies processes or alters rssMb gating.
+ */
+export function collectChromiumRssBreakdown({
+  rootPid = null,
+  pids = null,
+  procRoot = '/proc',
+  statusByPid = null,
+  atMs = null,
+  phase = null,
+} = {}) {
+  try {
+    const tree = Array.isArray(pids) ? pids : safeProcessTree(rootPid, procRoot);
+    if (tree.length === 0) return null;
+
+    const rawSamples = [];
+    for (const pid of tree) {
+      if (!Number.isInteger(pid) || pid <= 0) continue;
+      const dir = path.join(procRoot, String(pid));
+      const statusText = statusByPid instanceof Map && statusByPid.has(pid)
+        ? statusByPid.get(pid)
+        : readProcText(path.join(dir, 'status'));
+      const vmRssKiB = parseVmRssKiB(statusText);
+      if (vmRssKiB === null) continue;
+
+      const cmdline = readProcText(path.join(dir, 'cmdline'));
+      const role = cmdline !== null ? chromiumProcessType(cmdline) : 'unknown';
+      const subType = cmdline !== null && role === 'utility' ? parseUtilitySubType(cmdline) : null;
+
+      const smapsText = readProcText(path.join(dir, 'smaps_rollup'));
+      const rollup = parseSmapsRollup(smapsText);
+      const sharedCleanKiB = rollup !== null ? parseProcKiB(smapsText, 'Shared_Clean') : null;
+      const sharedDirtyKiB = rollup !== null ? parseProcKiB(smapsText, 'Shared_Dirty') : null;
+      const privateCleanKiB = rollup !== null ? parseProcKiB(smapsText, 'Private_Clean') : null;
+
+      const rssFileKiB = parseProcKiB(statusText, 'RssFile');
+      const rssShmemKiB = parseProcKiB(statusText, 'RssShmem');
+      const fileKiB =
+        rssFileKiB !== null
+          ? rssFileKiB
+          : rollup !== null && rollup.anonymousKiB !== null
+            ? Math.max(0, rollup.rssKiB - rollup.anonymousKiB - (rssShmemKiB ?? 0))
+            : null;
+
+      rawSamples.push({
+        pid,
+        type: role,
+        subType,
+        rssKiB: vmRssKiB,
+        pssKiB: rollup?.pssKiB ?? null,
+        privateDirtyKiB: rollup?.privateDirtyKiB ?? null,
+        anonymousKiB: rollup?.anonymousKiB ?? null,
+        sharedCleanKiB,
+        sharedDirtyKiB,
+        privateCleanKiB,
+        fileKiB,
+        shmemKiB: rssShmemKiB,
+      });
+    }
+
+    if (rawSamples.length === 0) return null;
+
+    const summary = summarizeSamples(rawSamples);
+    const byType = {};
+    const typeOrder = Object.entries(summary.byType).sort(
+      ([typeA, a], [typeB, b]) => (b.rssMb ?? -1) - (a.rssMb ?? -1) || typeA.localeCompare(typeB),
+    );
+    for (const [role, baseStats] of typeOrder) {
+      const group = rawSamples.filter((s) => s.type === role);
+      byType[role] = {
+        count: baseStats.count,
+        rssMb: baseStats.rssMb,
+        pssMb: baseStats.pssMb,
+        privateDirtyMb: sumKiBToMb(group.map((s) => s.privateDirtyKiB)),
+        anonymousMb: sumKiBToMb(group.map((s) => s.anonymousKiB)),
+        sharedCleanMb: sumKiBToMb(group.map((s) => s.sharedCleanKiB)),
+        fileMb: sumKiBToMb(group.map((s) => s.fileKiB)),
+        shmemMb: sumKiBToMb(group.map((s) => s.shmemKiB)),
+      };
+    }
+
+    const processes = rawSamples
+      .map((s) => ({
+        pid: s.pid,
+        role: s.type,
+        subType: s.subType,
+        vmRssMb: kiBToMb(s.rssKiB),
+        pssMb: kiBToMb(s.pssKiB),
+        privateDirtyMb: kiBToMb(s.privateDirtyKiB),
+        anonymousMb: kiBToMb(s.anonymousKiB),
+        sharedCleanMb: kiBToMb(s.sharedCleanKiB),
+        fileMb: kiBToMb(s.fileKiB),
+        shmemMb: kiBToMb(s.shmemKiB),
+      }))
+      .sort((a, b) => (b.vmRssMb ?? -1) - (a.vmRssMb ?? -1) || a.pid - b.pid);
+
+    const totalRssMb = summary.rssMb;
+    const topContributors = processes.slice(0, 5).map((p) => ({
+      pid: p.pid,
+      role: p.role,
+      subType: p.subType,
+      vmRssMb: p.vmRssMb,
+      pssMb: p.pssMb,
+      privateDirtyMb: p.privateDirtyMb,
+      shareOfRssPct: totalRssMb && p.vmRssMb !== null ? round2((p.vmRssMb / totalRssMb) * 100) : null,
+    }));
+
+    return {
+      rootPid: Number.isInteger(rootPid) ? rootPid : null,
+      atMs: finiteNum(atMs),
+      phase: typeof phase === 'string' && phase ? phase : null,
+      processCount: summary.processCount,
+      rssMb: summary.rssMb,
+      pssMb: summary.pssMb,
+      sharedDoubleCountMb:
+        summary.rssMb !== null && summary.pssMb !== null ? round2(summary.rssMb - summary.pssMb) : null,
+      privateDirtyMb: summary.privateDirtyMb,
+      anonymousMb: summary.anonymousMb,
+      sharedCleanMb: sumKiBToMb(rawSamples.map((s) => s.sharedCleanKiB)),
+      sharedDirtyMb: sumKiBToMb(rawSamples.map((s) => s.sharedDirtyKiB)),
+      privateCleanMb: sumKiBToMb(rawSamples.map((s) => s.privateCleanKiB)),
+      fileMb: sumKiBToMb(rawSamples.map((s) => s.fileKiB)),
+      shmemMb: sumKiBToMb(rawSamples.map((s) => s.shmemKiB)),
+      byType,
+      topContributors,
+      processes,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Attaches engineMemoryBytes comparison and per-phase peak RSS to a collected breakdown for perf-gate.json diagnostics. */
+export function buildRssBreakdownDiagnostics(breakdown, { engineMemoryBytes = null, phasePeakRssMb = null } = {}) {
+  if (!breakdown) return null;
+  const engineBytes = finiteNum(engineMemoryBytes);
+  const engineMemoryMb = engineBytes !== null ? round2(engineBytes / BYTES_PER_MIB) : null;
+  const rendererRssMb = finiteNum(breakdown.byType?.renderer?.rssMb);
+  const engineComparison =
+    engineMemoryMb !== null
+      ? {
+          engineMemoryBytes: engineBytes,
+          engineMemoryMb,
+          rssMinusEngineMb: breakdown.rssMb !== null ? round2(breakdown.rssMb - engineMemoryMb) : null,
+          pssMinusEngineMb: breakdown.pssMb !== null ? round2(breakdown.pssMb - engineMemoryMb) : null,
+          rssToEngineRatio:
+            breakdown.rssMb !== null && engineMemoryMb > 0 ? round2(breakdown.rssMb / engineMemoryMb) : null,
+          rendererRssMb,
+          rendererMinusEngineMb: rendererRssMb !== null ? round2(rendererRssMb - engineMemoryMb) : null,
+        }
+      : null;
+  const phases =
+    phasePeakRssMb && typeof phasePeakRssMb === 'object'
+      ? Object.fromEntries(
+          Object.entries(phasePeakRssMb).filter(([, v]) => typeof v === 'number' && Number.isFinite(v)),
+        )
+      : null;
+  return {
+    ...breakdown,
+    engineComparison,
+    phasePeakRssMb: phases && Object.keys(phases).length > 0 ? phases : null,
+  };
+}
+
+function fmtMb(v, width = 9) {
+  const s = typeof v === 'number' && Number.isFinite(v) ? v.toFixed(2) : 'n/a';
+  return s.padStart(width);
+}
+
+function fmtSignedMb(v) {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 'n/a';
+  return `${v >= 0 ? '+' : ''}${v.toFixed(2)}`;
+}
+
+/** Formats a concise human-readable per-PID Chromium RSS breakdown table for CI Perf Gate logs. */
+export function formatRssBreakdownTable(diag) {
+  if (!diag || !Array.isArray(diag.processes) || diag.processes.length === 0) {
+    return '[perf-gate] Chromium peak RSS breakdown: unavailable (missing /proc or no live Chromium PIDs)';
+  }
+  const meta = [
+    `rootPid=${diag.rootPid ?? 'n/a'}`,
+    diag.phase ? `phase=${diag.phase}` : null,
+    diag.atMs !== null && diag.atMs !== undefined ? `atMs=${Math.round(diag.atMs)}ms` : null,
+    `procs=${diag.processCount}`,
+  ]
+    .filter(Boolean)
+    .join(', ');
+  const lines = [
+    `[perf-gate] Chromium peak RSS breakdown (${meta}):`,
+    `  Totals (MiB): VmRSS=${fmtMb(diag.rssMb, 0)} | Pss=${fmtMb(diag.pssMb, 0)}${diag.sharedDoubleCountMb !== null ? ` (sharedDoubleCount=${diag.sharedDoubleCountMb.toFixed(2)})` : ''} | Private_Dirty=${fmtMb(diag.privateDirtyMb, 0)} | Anonymous=${fmtMb(diag.anonymousMb, 0)} | Shared_Clean=${fmtMb(diag.sharedCleanMb, 0)} | File=${fmtMb(diag.fileMb, 0)} | Shmem=${fmtMb(diag.shmemMb, 0)}`,
+  ];
+
+  if (diag.engineComparison) {
+    const ec = diag.engineComparison;
+    const ratio = ec.rssToEngineRatio !== null ? ` (${ec.rssToEngineRatio.toFixed(2)}x)` : '';
+    const rend =
+      ec.rendererMinusEngineMb !== null ? ` | rendererVmRSS-engine=${fmtSignedMb(ec.rendererMinusEngineMb)} MiB` : '';
+    lines.push(
+      `  Engine WASM:  engineMemory=${ec.engineMemoryMb.toFixed(2)} MiB (${ec.engineMemoryBytes} B) | VmRSS-engine=${fmtSignedMb(ec.rssMinusEngineMb)} MiB${ratio} | Pss-engine=${fmtSignedMb(ec.pssMinusEngineMb)} MiB${rend}`,
+    );
+  }
+
+  if (diag.phasePeakRssMb && Object.keys(diag.phasePeakRssMb).length > 0) {
+    const phaseStr = Object.entries(diag.phasePeakRssMb)
+      .map(([k, v]) => `${k}=${v.toFixed(2)}`)
+      .join(', ');
+    lines.push(`  Phase peaks (MiB): ${phaseStr}`);
+  }
+
+  const byTypeEntries = Object.entries(diag.byType ?? {});
+  if (byTypeEntries.length > 0) {
+    const roleStr = byTypeEntries
+      .map(([role, s]) => `${role}(x${s.count}) VmRSS=${fmtMb(s.rssMb, 0)} Pss=${fmtMb(s.pssMb, 0)}`)
+      .join(' | ');
+    lines.push(`  By role (MiB): ${roleStr}`);
+  }
+
+  if (Array.isArray(diag.topContributors) && diag.topContributors.length > 0) {
+    const topStr = diag.topContributors
+      .slice(0, 3)
+      .map((c, idx) => {
+        const label = c.subType ? `${c.role}(${c.subType})` : c.role;
+        const share = c.shareOfRssPct !== null ? `${c.shareOfRssPct.toFixed(1)}%` : 'n/a';
+        return `#${idx + 1} ${label} pid=${c.pid} VmRSS=${fmtMb(c.vmRssMb, 0)} MiB (${share}, Pss=${fmtMb(c.pssMb, 0)}, PrivDirty=${fmtMb(c.privateDirtyMb, 0)})`;
+      })
+      .join('; ');
+    lines.push(`  Top contributors: ${topStr}`);
+  }
+
+  const roleColWidth = Math.max(
+    12,
+    ...diag.processes.map((p) => (p.subType ? `${p.role} (${p.subType})`.length : p.role.length)),
+  );
+  lines.push(
+    `  ${'Role'.padEnd(roleColWidth)} ${'PID'.padStart(7)} ${'VmRSS'.padStart(9)} ${'Pss'.padStart(9)} ${'PrivDirty'.padStart(10)} ${'Anon'.padStart(9)} ${'ShrClean'.padStart(9)} ${'File'.padStart(9)} ${'Shmem'.padStart(9)}`,
+    `  ${'-'.repeat(roleColWidth)} ${'-'.repeat(7)} ${'-'.repeat(9)} ${'-'.repeat(9)} ${'-'.repeat(10)} ${'-'.repeat(9)} ${'-'.repeat(9)} ${'-'.repeat(9)} ${'-'.repeat(9)}`,
+  );
+  for (const p of diag.processes) {
+    const roleLabel = p.subType ? `${p.role} (${p.subType})` : p.role;
+    lines.push(
+      `  ${roleLabel.padEnd(roleColWidth)} ${String(p.pid).padStart(7)} ${fmtMb(p.vmRssMb, 9)} ${fmtMb(p.pssMb, 9)} ${fmtMb(p.privateDirtyMb, 10)} ${fmtMb(p.anonymousMb, 9)} ${fmtMb(p.sharedCleanMb, 9)} ${fmtMb(p.fileMb, 9)} ${fmtMb(p.shmemMb, 9)}`,
+    );
+  }
+  return lines.join('\n');
+}
+
 /**
  * Issue #1819: the Chromium root process of the Playwright launch: a descendant of this process started with --remote-debugging-pipe
  * (Playwright adds it to the root only; --type= marks the renderer, GPU and utility processes). chromium.launch() returns a Browser without
  * process() (only launchServer's BrowserServer has it), so the root is found in /proc.
  */
-function browserRootPid() {
-  for (const pid of descendants(process.pid)) {
-    try {
-      const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
-      if (cmd.includes('--remote-debugging-pipe') && !cmd.includes('--type=')) return pid;
-    } catch {
-      /* the process has gone */
-    }
-  }
-  return null;
+function browserRootPid(procRoot = '/proc') {
+  return chromiumRootPid(safeProcessTree(process.pid, procRoot), procRoot);
 }
 
 /**
  * Issue #1819: samples the browser's resident memory (the root process and every process under it, VmRSS) and the live OS pthread workers of the
  * active page's browser context every 500 ms, from the browser's launch until stop(). The peaks are the p1 memory metrics (rssMb, osWorkerCount).
  * A spike shorter than the 500 ms interval can be missed: the gate measures sustained resident memory and worker counts, not transients.
- * Each tick scans /proc on the gate's own event loop (descendants() reads every /proc/<pid>/stat). The scan cost grows with the process
- * count and has not been measured for a full Chrome process tree.
+ * When a new rssMb peak is observed, captures a read-only per-PID /proc/<pid>/{cmdline,smaps_rollup} diagnostic breakdown (zero extra cost on
+ * non-peak ticks, fail-safe on non-Linux or missing /proc entries).
  */
-function startMemorySampler(browserCdp) {
-  const rootPid = browserRootPid();
+export function startMemorySampler(
+  browserCdp,
+  { procRoot = '/proc', rootPid: explicitRootPid = undefined, intervalMs = 500 } = {},
+) {
+  const rootPid = explicitRootPid !== undefined ? explicitRootPid : browserRootPid(procRoot);
   if (rootPid === null) log('memory: the Chromium root process (--remote-debugging-pipe) was not found; rssMb is reported as missing');
+  const startedAt = performance.now();
   let peakRssMb = null;
+  let peakBreakdown = null;
+  const phasePeakRssMb = {};
+  let phase = 'init';
   let peakWorkers = null;
   let contextId = null;
   let busy = false;
   let stopped = null;
   const sampleRss = () => {
     if (rootPid === null) return;
-    const mb = sumRssMb(descendants(rootPid).map((pid) => {
-      try {
-        return parseVmRssKiB(fs.readFileSync(`/proc/${pid}/status`, 'utf8'));
-      } catch {
-        return null;
-      }
+    const pids = safeProcessTree(rootPid, procRoot);
+    const statusByPid = new Map();
+    const mb = sumRssMb(pids.map((pid) => {
+      const statusText = readProcText(path.join(procRoot, String(pid), 'status'));
+      if (statusText !== null) statusByPid.set(pid, statusText);
+      return parseVmRssKiB(statusText);
     }));
-    if (mb !== null && (peakRssMb === null || mb > peakRssMb)) peakRssMb = mb;
+    if (mb === null) return;
+    if (phasePeakRssMb[phase] === undefined || mb > phasePeakRssMb[phase]) {
+      phasePeakRssMb[phase] = mb;
+    }
+    if (peakRssMb === null || mb > peakRssMb) {
+      peakRssMb = mb;
+      const snap = collectChromiumRssBreakdown({
+        rootPid,
+        pids,
+        procRoot,
+        statusByPid,
+        atMs: round2(performance.now() - startedAt),
+        phase,
+      });
+      if (snap !== null) peakBreakdown = snap;
+    }
   };
   const sampleWorkers = async () => {
-    if (busy || contextId === null) return;
+    if (busy || contextId === null || !browserCdp) return;
     busy = true;
     try {
       const { targetInfos } = await browserCdp.send('Target.getTargets', {});
@@ -154,20 +470,33 @@ function startMemorySampler(browserCdp) {
       busy = false;
     }
   };
-  const timer = setInterval(() => {
-    sampleRss();
-    sampleWorkers();
-  }, 500);
+  const timer = intervalMs > 0
+    ? setInterval(() => {
+        sampleRss();
+        sampleWorkers();
+      }, intervalMs)
+    : null;
   return {
     setContext: (id) => {
       contextId = id;
     },
+    setPhase: (nextPhase) => {
+      if (typeof nextPhase === 'string' && nextPhase) phase = nextPhase;
+    },
+    sampleNow: () => {
+      sampleRss();
+    },
     stop: async () => {
       if (stopped) return stopped;
-      clearInterval(timer);
+      if (timer !== null) clearInterval(timer);
       for (let i = 0; i < 40 && busy; i++) await sleep(50);
       sampleRss();
-      stopped = { rssMb: peakRssMb, osWorkerCount: peakWorkers };
+      stopped = {
+        rssMb: peakRssMb,
+        osWorkerCount: peakWorkers,
+        rssBreakdown: peakBreakdown,
+        phasePeakRssMb: { ...phasePeakRssMb },
+      };
       return stopped;
     },
   };
@@ -523,15 +852,25 @@ async function main() {
   let p3Out = null;
   const allHot = [];
   let wroteOutputs = false;
+  let finishedMemory = false;
+  let rssBreakdown = null;
 
   const finishMemory = async () => {
-    if (!mem) return null;
+    if (finishedMemory || !mem) return null;
+    finishedMemory = true;
     const peak = await mem.stop();
     if (p1) {
       p1.rssMb = peak.rssMb;
       p1.osWorkerCount = peak.osWorkerCount;
     }
+    rssBreakdown = buildRssBreakdownDiagnostics(peak.rssBreakdown, {
+      engineMemoryBytes: p1?.engineMemoryBytes ?? null,
+      phasePeakRssMb: peak.phasePeakRssMb,
+    });
     log(`memory peaks over the run: rssMb=${peak.rssMb ?? 'null'} osWorkerCount=${peak.osWorkerCount ?? 'null'}`);
+    if (rssBreakdown) {
+      process.stderr.write(`${formatRssBreakdownTable(rssBreakdown)}\n`);
+    }
     return peak;
   };
 
@@ -539,13 +878,18 @@ async function main() {
     if (wroteOutputs) return;
     wroteOutputs = true;
     const msg = String(err?.message ?? err);
+    const errorDiagnostics = err?.diagnostics
+      ? { ...err.diagnostics, rssBreakdown }
+      : rssBreakdown
+        ? { rssBreakdown }
+        : null;
     const partial = {
       timestamp: new Date().toISOString(),
       calibration: calib,
       softwareRenderer: software,
       project: p3Out?.projectName ?? null,
       error: msg,
-      diagnostics: err?.diagnostics ?? null,
+      diagnostics: errorDiagnostics,
       measured: { p1, p2, p3: p3Out?.p3 ?? null, hotInterpTop: allHot },
       report: null,
     };
@@ -578,6 +922,7 @@ async function main() {
     mem = startMemorySampler(browserCdp);
 
     // Suite 1: P1 Boot & Size
+    mem.setPhase('p1-boot');
     const buildStats = readBuildStats();
     const boot = await runBootProbe(browser, browserCdp, delivery, args.runs, mem);
     allHot.push(...(boot.topInterp ?? []));
@@ -596,6 +941,7 @@ async function main() {
     };
 
     // Suite 2: P2 Interactive UI & Drag on a clean 1920x1080 dpr1 page
+    mem.setPhase('p2-ui');
     const pg2 = await newPerfPage(browser, {
       cssWidth: 1920,
       cssHeight: 1080,
@@ -615,7 +961,7 @@ async function main() {
 
       // Playlist drag
       await guest.key('F5', 'F5', 0x74);
-      const plWait = await waitRow(guest, (w) => w.cls === PIANO_ROLL && /^Playlist/.test(w.text) && w.vis, 10000);
+      const plWait = await waitRow(guest, (w) => w.cls === PIANO_ROLL && String(w.text ?? '').startsWith('Playlist') && w.vis, 10000);
       const pl = plWait.row ?? (await table(guest)).find((w) => w.cls === PIANO_ROLL && w.vis);
       if (!pl) throw new Error('Playlist window not found after F5');
       const plDrag = await measureWindowDrag(guest, pg2.page, pl, 110, 70, software, 30);
@@ -625,7 +971,7 @@ async function main() {
       // Piano Roll drag
       await guest.focusDesktop();
       await guest.key('F7', 'F7', 118);
-      const prWait = await waitRow(guest, (w) => w.cls === PIANO_ROLL && /^Piano roll/.test(w.text) && w.vis, 10000);
+      const prWait = await waitRow(guest, (w) => w.cls === PIANO_ROLL && String(w.text ?? '').startsWith('Piano roll') && w.vis, 10000);
       if (!prWait.row) throw new Error('Piano roll window not found after F7');
       const prDrag = await measureWindowDrag(guest, pg2.page, prWait.row, 110, 70, software, 30);
       allHot.push(...prDrag.topInterp);
@@ -685,6 +1031,7 @@ async function main() {
     }
 
     // Suite 3: P3 Song Mode Audio on a fresh clean post-startDefault page (zero P2 focus/menu carryover)
+    mem.setPhase('p3-audio');
     const pg3 = await newPerfPage(browser, {
       cssWidth: 1920,
       cssHeight: 1080,
@@ -714,6 +1061,9 @@ async function main() {
       calibration: calib,
       project: p3Out.projectName,
       measured,
+      diagnostics: {
+        rssBreakdown,
+      },
       report,
     };
     const md = formatSummaryMarkdown(report, { calibMs: calib.calibMs, project: p3Out.projectName });
@@ -741,7 +1091,18 @@ async function main() {
   }
 }
 
-await main().catch((e) => {
-  process.stderr.write(`[perf-gate] FATAL: ${String(e?.stack ?? e)}\n`);
-  process.exit(1);
-});
+const isDirectRun = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+})();
+
+if (isDirectRun) {
+  await main().catch((e) => {
+    process.stderr.write(`[perf-gate] FATAL: ${String(e?.stack ?? e)}\n`);
+    process.exit(1);
+  });
+}

@@ -24,6 +24,12 @@ test('飛び先の候補から外す番号は 33 だけ。分類表には入れ�
   assert.equal(NON_BRANCH_UNKNOWN_OPCODES.includes(30), false);
 });
 
+test('番号 30(標準の EW_INTCMP に当たる物)は分類表に入れず、未分類のまま飛び先の候補に残す(spec/nsis-source-evidence.tsv 用途 3)', () => {
+  assert.equal(classifyOpcode(30).cls, 'unknown');
+  assert.equal(OPCODE_TABLE.some((r) => r.number === 30), false);
+  assert.equal(NON_BRANCH_UNKNOWN_OPCODES.includes(30), false);
+});
+
 test('未確認の番号と標準版の代入番号は unknown として返す', () => {
   const known = new Set([10, 11, 20, 27]);
   for (let n = -1; n <= 100; n++) {
@@ -49,4 +55,9 @@ test('根拠の表は、2 つの原本の sha256 を 64 桁の 16 進数で記�
   const evidence = fs.readFileSync(new URL('./nsis-source-evidence.tsv', import.meta.url), 'utf8');
   assert.match(evidence, /^# sha256: [0-9a-f]{64} {2}Source\/exehead\/exec\.c$/m);
   assert.match(evidence, /^# sha256: [0-9a-f]{64} {2}Source\/script\.cpp$/m);
+});
+
+test('根拠の表は、ジャンプの +1 符号化を示す exec.c の 300 行を本文どおりに記録する（landingSources の t = v - 1 の根拠）', () => {
+  const evidence = fs.readFileSync(new URL('./nsis-source-evidence.tsv', import.meta.url), 'utf8');
+  assert.match(evidence, /^Source\/exehead\/exec\.c\t300\tint v=resolveaddr\(parm0\)-1;  \/\/ address is -1, since we encode it as \+1$/m);
 });

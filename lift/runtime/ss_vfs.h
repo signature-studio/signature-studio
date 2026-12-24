@@ -47,6 +47,8 @@ void ss_imp_FindFirstFileW(void);
 void ss_imp_FindNextFileW(void);
 void ss_imp_FindClose(void);
 void ss_imp_GetFileAttributesW(void);
+/* Issue #3114: appends the last GetFileAttributesW results to the NUL-terminated string out (cap bytes), for the stop line of ExitProcess (ss_proc.c). */
+void ss_vfs_attr_trace_text(char *out, size_t cap);
 void ss_imp_GetFileAttributesExW(void);
 void ss_imp_SetFileAttributesW(void);
 void ss_imp_CreateDirectoryW(void);

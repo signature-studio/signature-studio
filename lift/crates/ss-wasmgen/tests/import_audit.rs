@@ -1,6 +1,8 @@
 use ss_pe::{ImportSymbol, Pe};
 use ss_wasmgen::audit::{audit, check_limit, check_max_unresolved, tally, Entry, Kind, Report};
-use ss_wasmgen::imports_table::{find_row, rows_with_extra};
+use ss_wasmgen::imports_table::{
+    canonical_dll, dispatch_and_resp_tables, find_row, lookup, lookup_call, rows_with_extra,
+};
 use std::collections::BTreeSet;
 
 const SHIP6: &str = include_str!("../../../harness/seeds/ship6-imports.txt");
@@ -415,4 +417,125 @@ fn a_distinct_import_is_counted_once_by_dll_name_case_kind_and_symbol() {
     assert_eq!(report.count(Some(Kind::DelayName)), (1, 0));
     assert_eq!(report.count(Some(Kind::DelayOrdinal)), (0, 0));
     assert_eq!(report.unresolved(), 3);
+}
+
+#[test]
+fn an_api_set_contract_and_a_forwarder_have_the_canonical_dll_of_their_host() {
+    assert_eq!(canonical_dll("api-ms-win-core-synch-l1-1-0.dll"), "kernel32.dll");
+    assert_eq!(canonical_dll("API-MS-WIN-CRT-MULTIBYTE-L1-1-0.DLL"), "ucrtbase.dll");
+    assert_eq!(canonical_dll("api-ms-win-core-com-l1-1-0.dll"), "ole32.dll");
+    assert_eq!(canonical_dll("api-ms-win-ntuser-sysparams-l1-1-0.dll"), "user32.dll");
+    assert_eq!(canonical_dll("api-ms-win-shcore-scaling-l1-1-1.dll"), "shcore.dll");
+    assert_eq!(canonical_dll("kernelbase.dll"), "kernel32.dll");
+    assert_eq!(canonical_dll("msvcrt.dll"), "ucrtbase.dll");
+    assert_eq!(canonical_dll("ucrtbase.dll"), "ucrtbase.dll");
+    assert_eq!(canonical_dll("dwmapi.dll"), "dwmapi.dll");
+    assert_eq!(
+        canonical_dll("api-ms-win-core-ioring-l1-1-0.dll"),
+        "api-ms-win-core-ioring-l1-1-0.dll"
+    );
+}
+
+#[test]
+fn an_api_set_import_is_answered_by_the_row_of_its_host() {
+    let rows = rows_with_extra("").unwrap();
+    let synch = "api-ms-win-core-synch-l1-1-0.dll!WaitForSingleObject";
+    let row = find_row(&rows, synch).unwrap();
+    assert_eq!(
+        (row.dll.as_str(), row.func.as_str()),
+        ("kernel32.dll", "ss_imp_WaitForSingleObject")
+    );
+    assert_eq!(
+        lookup(synch),
+        Some(("ss_imp_WaitForSingleObject", "jmp_imp:WaitForSingleObject"))
+    );
+    assert_eq!(
+        lookup_call(synch),
+        Some(("ss_imp_WaitForSingleObject", "call_imp:WaitForSingleObject"))
+    );
+    assert_eq!(
+        lookup("kernelbase.dll!GetLastError"),
+        Some(("ss_imp_GetLastError", "jmp_imp:GetLastError"))
+    );
+    assert_eq!(
+        lookup_call("KERNELBASE.DLL!GetLastError"),
+        Some(("ss_imp_GetLastError", "call_imp:GetLastError"))
+    );
+    assert!(lookup("api-ms-win-core-synch-l1-1-0.dll!NoSuchApi").is_none());
+}
+
+#[test]
+fn the_crt_api_sets_and_their_forwarders_share_one_canonical_dll() {
+    let rows = rows_with_extra(
+        "api-ms-win-crt-multibyte-l1-1-0.dll _mbslen ss_imp__mbslen\napi-ms-win-crt-heap-l1-1-0.dll malloc ss_imp_malloc\napi-ms-win-crt-string-l1-1-0.dll memcpy ss_imp_memcpy",
+    )
+    .unwrap();
+    let func = |import: &str| find_row(&rows, import).map(|r| r.func.as_str());
+    assert_eq!(func("ucrtbase.dll!_mbslen"), Some("ss_imp__mbslen"));
+    assert_eq!(func("api-ms-win-crt-string-l1-1-0.dll!_mbslen"), Some("ss_imp__mbslen"));
+    assert_eq!(func("ucrtbase.dll!malloc"), Some("ss_imp_malloc"));
+    assert_eq!(func("msvcrt.dll!malloc"), Some("ss_imp_malloc"));
+    assert_eq!(func("api-ms-win-crt-heap-l1-1-0.dll!malloc"), Some("ss_imp_malloc"));
+    assert_eq!(func("msvcrt.dll!memcpy"), Some("ss_imp_memcpy"));
+    assert_eq!(func("kernel32.dll!malloc"), None);
+}
+
+#[test]
+fn an_exact_dll_name_is_answered_before_an_api_set_of_the_same_host() {
+    let rows =
+        rows_with_extra("api-ms-win-crt-heap-l1-1-0.dll malloc ss_imp_heap_malloc\nucrtbase.dll malloc ss_imp_malloc")
+            .unwrap();
+    let func = |import: &str| find_row(&rows, import).map(|r| r.func.as_str());
+    assert_eq!(func("ucrtbase.dll!malloc"), Some("ss_imp_malloc"));
+    assert_eq!(func("msvcrt.dll!malloc"), Some("ss_imp_heap_malloc"));
+}
+
+#[test]
+fn an_ordinal_import_is_answered_only_by_a_row_of_its_exact_dll_name() {
+    let extra = "ucrtbase.dll #1 ss_imp_UcrtOrdinal1\nkernel32.dll #2 ss_imp_KernelOrdinal2";
+    let rows = rows_with_extra(extra).unwrap();
+    let func = |import: &str| find_row(&rows, import).map(|r| r.func.as_str());
+    assert_eq!(func("ucrtbase.dll!#1"), Some("ss_imp_UcrtOrdinal1"));
+    assert_eq!(func("UCRTBASE.DLL!#1"), Some("ss_imp_UcrtOrdinal1"));
+    assert_eq!(func("kernel32.dll!#2"), Some("ss_imp_KernelOrdinal2"));
+    assert_eq!(func("msvcrt.dll!#1"), None);
+    assert_eq!(func("api-ms-win-crt-heap-l1-1-0.dll!#1"), None);
+    assert_eq!(func("kernelbase.dll!#2"), None);
+    assert_eq!(func("api-ms-win-core-synch-l1-1-0.dll!#2"), None);
+
+    let img = image(
+        &[Module {
+            dll: "msvcrt.dll",
+            syms: vec![Sym::Ordinal(1)],
+        }],
+        &[],
+    );
+    assert_eq!(audit_one(&img, extra).unwrap().unresolved(), 1);
+}
+
+#[test]
+fn every_row_keeps_its_table_position_and_its_pseudo_va() {
+    let rows = rows_with_extra("").unwrap();
+    for row in &rows {
+        let import = format!("{}!{}", row.dll, row.api);
+        assert!(std::ptr::eq(find_row(&rows, &import).unwrap(), row), "{import}");
+    }
+    let tables = dispatch_and_resp_tables(&BTreeSet::new());
+    let resp: Vec<&str> = tables
+        .split("ss_resp_table[] = {\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .take_while(|l| !l.starts_with("};"))
+        .collect();
+    assert_eq!(resp.len(), rows.len());
+    for (k, (row, line)) in rows.iter().zip(resp).enumerate() {
+        let va = 0x7FF9_0000_0000u64 + 0x10 * (k as u64 + 1);
+        let entry = format!(
+            "\"{}\", \"{}\", UINT64_C({va:#x})",
+            row.dll.to_ascii_lowercase(),
+            row.api
+        );
+        assert!(line.contains(&entry), "row {k}: {line}");
+    }
 }

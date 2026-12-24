@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -746,7 +745,7 @@ describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', ()
     });
   });
 
-  it('report-worker-attempt.sh emits exact BridgeStateDO contract JSON and optional HMAC callback', async () => {
+  it('report-worker-attempt.sh emits exact oc-bridge contract JSON and enforces artifact trust boundaries', async () => {
     await withTempDirAsync(async (dir) => {
       const artDir = path.join(dir, 'artifacts');
       const prArtDir = path.join(artDir, 'agent-v3-pr-77');
@@ -801,93 +800,70 @@ describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', ()
       assert.equal(forgedJson.event, 'worker.failed');
       assert.equal(forgedJson.stage, 'open-pr');
 
-      let receivedBody = '';
-      let receivedSig = '';
-      const secret = 'test-hmac-secret';
-      const server = http.createServer((req, res) => {
-        const chunks = [];
-        req.on('data', (c) => chunks.push(c));
-        req.on('end', () => {
-          receivedBody = Buffer.concat(chunks).toString('utf8');
-          receivedSig = String(req.headers['x-bridge-signature-256'] ?? '');
-          res.writeHead(200);
-          res.end('ok');
-        });
+      const okRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
+        env: {
+          ...process.env,
+          GITHUB_ACTIONS: '',
+          GH_REPO: 'signature-studio/signature-studio',
+          ISSUE: '77',
+          ATTEMPT: '2',
+          ROUTED_TIER: 'primary',
+          IDEMPOTENCY_KEY: 'worker:77:2',
+          GITHUB_RUN_ID: '987654',
+          WORKER_RES: 'success',
+          PR_RES: 'success',
+          REVIEW_RES: 'success',
+          RUNNER_TEMP: dir,
+          ARTIFACT_DIR: artDir,
+          PR_ARTIFACT_DIR: prArtDir,
+          REVIEW_ARTIFACT_DIR: revArtDir,
+          SKIP_GH_POST: '1',
+        },
       });
-      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-      const { port } = server.address();
-      try {
-        const okRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
-          env: {
-            ...process.env,
-            GITHUB_ACTIONS: '',
-            GH_REPO: 'signature-studio/signature-studio',
-            ISSUE: '77',
-            ATTEMPT: '2',
-            ROUTED_TIER: 'primary',
-            IDEMPOTENCY_KEY: 'worker:77:2',
-            GITHUB_RUN_ID: '987654',
-            WORKER_RES: 'success',
-            PR_RES: 'success',
-            REVIEW_RES: 'success',
-            RUNNER_TEMP: dir,
-            ARTIFACT_DIR: artDir,
-            PR_ARTIFACT_DIR: prArtDir,
-            REVIEW_ARTIFACT_DIR: revArtDir,
-            SKIP_GH_POST: '1',
-            BRIDGE_REPORT_URL: `http://127.0.0.1:${port}/internal/report`,
-            BRIDGE_INTERNAL_SECRET: secret,
-          },
-        });
-        assert.equal(okRes.status, 0, okRes.stderr);
-        const parsed = JSON.parse(okRes.stdout.trim());
-        assert.deepEqual(parsed, {
-          event: 'worker.pr_opened',
-          issue: 77,
-          attempt: 2,
-          idempotency_key: 'worker:77:2',
-          run_id: 987654,
-          pr: 2345,
-        });
-        const expectedSig = `sha256=${crypto.createHmac('sha256', secret).update(receivedBody).digest('hex')}`;
-        assert.equal(receivedSig, expectedSig);
+      assert.equal(okRes.status, 0, okRes.stderr);
+      const parsed = JSON.parse(okRes.stdout.trim());
+      assert.deepEqual(parsed, {
+        event: 'worker.pr_opened',
+        issue: 77,
+        attempt: 2,
+        idempotency_key: 'worker:77:2',
+        run_id: 987654,
+        pr: 2345,
+      });
 
-        // Failure case emits worker.failed + stage + deterministic signature
-        fs.writeFileSync(
-          path.join(artDir, 'meta.json'),
-          JSON.stringify({ issue: 77, stage: 'judge', exportOk: false }),
-        );
-        fs.writeFileSync(path.join(artDir, 'judge.txt'), 'Error: test failed in app/src/a.ts:12\n');
-        const failRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
-          env: {
-            ...process.env,
-            GITHUB_ACTIONS: '',
-            GH_REPO: 'signature-studio/signature-studio',
-            ISSUE: '77',
-            ATTEMPT: '3',
-            IDEMPOTENCY_KEY: 'worker:77:3',
-            GITHUB_RUN_ID: '987655',
-            WORKER_RES: 'failure',
-            RUNNER_TEMP: dir,
-            ARTIFACT_DIR: artDir,
-            SKIP_GH_POST: '1',
-          },
-        });
-        assert.equal(failRes.status, 0, failRes.stderr);
-        const failJson = JSON.parse(failRes.stdout.trim());
-        assert.equal(failJson.event, 'worker.failed');
-        assert.equal(failJson.stage, 'judge');
-        assert.match(failJson.signature, /^[0-9a-f]{16}$/);
+      // Failure case emits worker.failed + stage + deterministic signature
+      fs.writeFileSync(path.join(artDir, 'meta.json'), JSON.stringify({ issue: 77, stage: 'judge', exportOk: false }));
+      fs.writeFileSync(path.join(artDir, 'judge.txt'), 'Error: test failed in app/src/a.ts:12\n');
+      const failRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
+        env: {
+          ...process.env,
+          GITHUB_ACTIONS: '',
+          GH_REPO: 'signature-studio/signature-studio',
+          ISSUE: '77',
+          ATTEMPT: '3',
+          IDEMPOTENCY_KEY: 'worker:77:3',
+          GITHUB_RUN_ID: '987655',
+          WORKER_RES: 'failure',
+          RUNNER_TEMP: dir,
+          ARTIFACT_DIR: artDir,
+          SKIP_GH_POST: '1',
+        },
+      });
+      assert.equal(failRes.status, 0, failRes.stderr);
+      const failJson = JSON.parse(failRes.stdout.trim());
+      assert.equal(failJson.event, 'worker.failed');
+      assert.equal(failJson.stage, 'judge');
+      assert.match(failJson.signature, /^[0-9a-f]{16}$/);
 
-        // Rate-limit-aware retry (HTTP 429) + idempotent ?since= lookup prevents duplicate comment posts on retry
-        const ghBinDir = path.join(dir, 'gh-bin');
-        fs.mkdirSync(ghBinDir, { recursive: true });
-        const postCountFile = path.join(dir, 'post-count.txt');
-        const rlLogFile = path.join(dir, 'rl-calls.log');
-        fs.writeFileSync(postCountFile, '0');
-        fs.writeFileSync(
-          path.join(ghBinDir, 'gh'),
-          `#!/usr/bin/env bash
+      // Rate-limit-aware retry (HTTP 429) + idempotent ?since= lookup prevents duplicate comment posts on retry
+      const ghBinDir = path.join(dir, 'gh-bin');
+      fs.mkdirSync(ghBinDir, { recursive: true });
+      const postCountFile = path.join(dir, 'post-count.txt');
+      const rlLogFile = path.join(dir, 'rl-calls.log');
+      fs.writeFileSync(postCountFile, '0');
+      fs.writeFileSync(
+        path.join(ghBinDir, 'gh'),
+        `#!/usr/bin/env bash
 echo "$*" >> ${JSON.stringify(rlLogFile)}
 if [[ "$*" == *"issues/77/comments?since="* ]]; then
   printf 'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n'
@@ -907,45 +883,45 @@ EOF
 fi
 exit 0
 `,
-          { mode: 0o755 },
-        );
-        const rlRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
-          env: {
-            ...process.env,
-            PATH: `${ghBinDir}:${process.env.PATH}`,
-            GITHUB_ACTIONS: '',
-            GH_REPO: 'signature-studio/signature-studio',
-            ISSUE: '77',
-            ATTEMPT: '4',
-            IDEMPOTENCY_KEY: 'worker:77:4',
-            GITHUB_RUN_ID: '987656',
-            WORKER_RES: 'failure',
-            RUNNER_TEMP: dir,
-            ARTIFACT_DIR: artDir,
-            SKIP_MINT_APP_TOKEN: '1',
-            REPORT_RETRY_DELAYS: '0 0 0',
-            REPORT_MAX_RETRY_DELAY: '0',
-          },
-        });
-        assert.equal(rlRes.status, 0, rlRes.stderr);
-        assert.match(rlRes.stderr, /rate-limited HTTP 429/);
-        assert.equal(
-          fs.readFileSync(postCountFile, 'utf8').trim(),
-          '1',
-          'must NOT double-post when ?since= finds idempotency_key',
-        );
-        assert.match(fs.readFileSync(rlLogFile, 'utf8'), /issues\/77\/comments\?since=/);
+        { mode: 0o755 },
+      );
+      const rlRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
+        env: {
+          ...process.env,
+          PATH: `${ghBinDir}:${process.env.PATH}`,
+          GITHUB_ACTIONS: '',
+          GH_REPO: 'signature-studio/signature-studio',
+          ISSUE: '77',
+          ATTEMPT: '4',
+          IDEMPOTENCY_KEY: 'worker:77:4',
+          GITHUB_RUN_ID: '987656',
+          WORKER_RES: 'failure',
+          RUNNER_TEMP: dir,
+          ARTIFACT_DIR: artDir,
+          SKIP_MINT_APP_TOKEN: '1',
+          REPORT_RETRY_DELAYS: '0 0 0',
+          REPORT_MAX_RETRY_DELAY: '0',
+        },
+      });
+      assert.equal(rlRes.status, 0, rlRes.stderr);
+      assert.match(rlRes.stderr, /rate-limited HTTP 429/);
+      assert.equal(
+        fs.readFileSync(postCountFile, 'utf8').trim(),
+        '1',
+        'must NOT double-post when ?since= finds idempotency_key',
+      );
+      assert.match(fs.readFileSync(rlLogFile, 'utf8'), /issues\/77\/comments\?since=/);
 
-        // Comments lookup transient failure on attempt 2, then empty success on final attempt 3 -> MUST still POST (never silently return 0!)
-        const getCountFile = path.join(dir, 'get-count-a.txt');
-        const postCountA = path.join(dir, 'post-count-a.txt');
-        fs.writeFileSync(getCountFile, '0');
-        fs.writeFileSync(postCountA, '0');
-        const ghBinA = path.join(dir, 'gh-bin-a');
-        fs.mkdirSync(ghBinA, { recursive: true });
-        fs.writeFileSync(
-          path.join(ghBinA, 'gh'),
-          `#!/usr/bin/env bash
+      // Comments lookup transient failure on attempt 2, then empty success on final attempt 3 -> MUST still POST (never silently return 0!)
+      const getCountFile = path.join(dir, 'get-count-a.txt');
+      const postCountA = path.join(dir, 'post-count-a.txt');
+      fs.writeFileSync(getCountFile, '0');
+      fs.writeFileSync(postCountA, '0');
+      const ghBinA = path.join(dir, 'gh-bin-a');
+      fs.mkdirSync(ghBinA, { recursive: true });
+      fs.writeFileSync(
+        path.join(ghBinA, 'gh'),
+        `#!/usr/bin/env bash
 if [[ "$*" == *"issues/77/comments?since="* ]]; then
   c=$(cat ${JSON.stringify(getCountFile)}); c=$((c + 1)); echo "$c" > ${JSON.stringify(getCountFile)}
   if [ "$c" -eq 1 ]; then
@@ -968,40 +944,40 @@ if [[ "$*" == *"-X POST repos/signature-studio/signature-studio/issues/77/commen
 fi
 exit 0
 `,
-          { mode: 0o755 },
-        );
-        const recovRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
-          env: {
-            ...process.env,
-            PATH: `${ghBinA}:${process.env.PATH}`,
-            GITHUB_ACTIONS: '',
-            GH_REPO: 'signature-studio/signature-studio',
-            ISSUE: '77',
-            ATTEMPT: '5',
-            IDEMPOTENCY_KEY: 'worker:77:5',
-            GITHUB_RUN_ID: '987657',
-            WORKER_RES: 'failure',
-            RUNNER_TEMP: dir,
-            ARTIFACT_DIR: artDir,
-            SKIP_MINT_APP_TOKEN: '1',
-            REPORT_RETRY_DELAYS: '0 0',
-            REPORT_MAX_RETRY_DELAY: '0',
-          },
-        });
-        assert.equal(recovRes.status, 0, recovRes.stderr);
-        assert.equal(
-          fs.readFileSync(postCountA, 'utf8').trim(),
-          '2',
-          'final attempt GET success MUST proceed to POST when key is absent',
-        );
+        { mode: 0o755 },
+      );
+      const recovRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
+        env: {
+          ...process.env,
+          PATH: `${ghBinA}:${process.env.PATH}`,
+          GITHUB_ACTIONS: '',
+          GH_REPO: 'signature-studio/signature-studio',
+          ISSUE: '77',
+          ATTEMPT: '5',
+          IDEMPOTENCY_KEY: 'worker:77:5',
+          GITHUB_RUN_ID: '987657',
+          WORKER_RES: 'failure',
+          RUNNER_TEMP: dir,
+          ARTIFACT_DIR: artDir,
+          SKIP_MINT_APP_TOKEN: '1',
+          REPORT_RETRY_DELAYS: '0 0',
+          REPORT_MAX_RETRY_DELAY: '0',
+        },
+      });
+      assert.equal(recovRes.status, 0, recovRes.stderr);
+      assert.equal(
+        fs.readFileSync(postCountA, 'utf8').trim(),
+        '2',
+        'final attempt GET success MUST proceed to POST when key is absent',
+      );
 
-        // Persistent 403 (fail-fast) MUST check GET idempotency before retrying POST and exit non-zero naturally if POST still fails
-        const ffLogFile = path.join(dir, 'ff-calls.log');
-        const ghBinB = path.join(dir, 'gh-bin-b');
-        fs.mkdirSync(ghBinB, { recursive: true });
-        fs.writeFileSync(
-          path.join(ghBinB, 'gh'),
-          `#!/usr/bin/env bash
+      // Persistent 403 (fail-fast) MUST check GET idempotency before retrying POST and exit non-zero naturally if POST still fails
+      const ffLogFile = path.join(dir, 'ff-calls.log');
+      const ghBinB = path.join(dir, 'gh-bin-b');
+      fs.mkdirSync(ghBinB, { recursive: true });
+      fs.writeFileSync(
+        path.join(ghBinB, 'gh'),
+        `#!/usr/bin/env bash
 echo "$*" >> ${JSON.stringify(ffLogFile)}
 if [[ "$*" == *"issues/77/comments?since="* ]]; then
   printf 'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n[]'
@@ -1014,35 +990,32 @@ if [[ "$*" == *"-X POST repos/signature-studio/signature-studio/issues/77/commen
 fi
 exit 0
 `,
-          { mode: 0o755 },
-        );
-        const ffRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
-          env: {
-            ...process.env,
-            PATH: `${ghBinB}:${process.env.PATH}`,
-            GITHUB_ACTIONS: '',
-            GH_REPO: 'signature-studio/signature-studio',
-            ISSUE: '77',
-            ATTEMPT: '6',
-            IDEMPOTENCY_KEY: 'worker:77:6',
-            GITHUB_RUN_ID: '987658',
-            WORKER_RES: 'failure',
-            RUNNER_TEMP: dir,
-            ARTIFACT_DIR: artDir,
-            SKIP_MINT_APP_TOKEN: '1',
-            REPORT_RETRY_DELAYS: '0 0',
-            REPORT_MAX_RETRY_DELAY: '0',
-          },
-        });
-        assert.notEqual(ffRes.status, 0, 'persistent 403 on report POST must fail non-zero naturally');
-        assert.match(
-          fs.readFileSync(ffLogFile, 'utf8'),
-          /issues\/77\/comments\?since=/,
-          'fail-fast path must check GET idempotency before re-attempting POST',
-        );
-      } finally {
-        await new Promise((resolve) => server.close(resolve));
-      }
+        { mode: 0o755 },
+      );
+      const ffRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
+        env: {
+          ...process.env,
+          PATH: `${ghBinB}:${process.env.PATH}`,
+          GITHUB_ACTIONS: '',
+          GH_REPO: 'signature-studio/signature-studio',
+          ISSUE: '77',
+          ATTEMPT: '6',
+          IDEMPOTENCY_KEY: 'worker:77:6',
+          GITHUB_RUN_ID: '987658',
+          WORKER_RES: 'failure',
+          RUNNER_TEMP: dir,
+          ARTIFACT_DIR: artDir,
+          SKIP_MINT_APP_TOKEN: '1',
+          REPORT_RETRY_DELAYS: '0 0',
+          REPORT_MAX_RETRY_DELAY: '0',
+        },
+      });
+      assert.notEqual(ffRes.status, 0, 'persistent 403 on report POST must fail non-zero naturally');
+      assert.match(
+        fs.readFileSync(ffLogFile, 'utf8'),
+        /issues\/77\/comments\?since=/,
+        'fail-fast path must check GET idempotency before re-attempting POST',
+      );
     });
   });
 

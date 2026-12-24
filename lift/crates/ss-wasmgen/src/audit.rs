@@ -2,7 +2,8 @@
 //!
 //! Every import of an image is one of four kinds: a static import by name or by ordinal (data directory 1), or a
 //! delay-loaded import by name or by ordinal (data directory 13). Each one is matched against the wiring table
-//! (`imports_table::rows_with_extra`) the way `gen-tables` matches a name: `dll!name`, the DLL name without case.
+//! (`imports_table::rows_with_extra`) the way `gen-tables` matches a name: `dll!name`, the DLL name without case, and then
+//! the canonical DLL of an API Set or a forwarder (`imports_table::canonical_dll`).
 //! An ordinal import is `dll!#<n>`. A distinct import (the same DLL, kind and symbol, in any number of images) is listed once.
 
 use crate::imports_table::{data_row, find_row, Row};

@@ -541,7 +541,7 @@ int ss_modules_try_proc(uint64_t va)
     }
 }
 
-void ss_imp_GetProcAddress(void)
+static void get_proc_address(void)
 {
     uint64_t h = R[1], np = R[2], idx, i, n;
     char name[SS_PROCNAME_MAX + 1];
@@ -669,4 +669,83 @@ void ss_imp_GetProcAddress(void)
     fprintf(stderr, "missing-proc: GetProcAddress %s \"%s\" %u\n", mod, name, (unsigned)SS_ERROR_PROC_NOT_FOUND);
     ss_set_last_error(SS_ERROR_PROC_NOT_FOUND);
     R[0] = 0;
+}
+
+/* Issue #3114: the last PROC_TRACE_N results of GetProcAddress, for the stop line of ExitProcess (ss_modules_proc_trace_text). */
+#define PROC_TRACE_N 4
+#define PROC_TRACE_MOD 64
+#define PROC_TRACE_NAME 128
+typedef struct {
+    char mod[PROC_TRACE_MOD];
+    char name[PROC_TRACE_NAME];
+    uint64_t ret;
+    uint32_t err;
+} proc_trace_rec;
+static proc_trace_rec proc_recs[PROC_TRACE_N];
+static unsigned proc_recs_n, proc_recs_next;
+
+static void proc_trace_module(uint64_t h, char *out, size_t cap)
+{
+    int rm;
+
+    if (h == 0 || h == SS_EXE_HANDLE) {
+        snprintf(out, cap, "%s", "the process image");
+        return;
+    }
+    if (SS_REALMOD_PRESENT() && (rm = ss_realmod_find_handle(h)) >= 0) {
+        snprintf(out, cap, "%s", ss_realmod_name(rm));
+        return;
+    }
+    if (h >= SS_MODULE_HANDLE_BASE + SS_MODULE_HANDLE_STEP && (h - SS_MODULE_HANDLE_BASE) % SS_MODULE_HANDLE_STEP == 0 &&
+        (h - SS_MODULE_HANDLE_BASE) / SS_MODULE_HANDLE_STEP <= SS_MODULE_N) {
+        snprintf(out, cap, "%s", ss_modules[(h - SS_MODULE_HANDLE_BASE) / SS_MODULE_HANDLE_STEP - 1]);
+        return;
+    }
+    snprintf(out, cap, "handle %#llx", (unsigned long long)h);
+}
+
+static void proc_trace_name(uint64_t np, char *out, size_t cap)
+{
+    size_t k;
+
+    if ((np >> 16) == 0) {
+        snprintf(out, cap, "ordinal %u", (unsigned)np);
+        return;
+    }
+    for (k = 0; k + 1 < cap; k++) {
+        uint8_t c = (uint8_t)ss_ld(np + k, 1);
+        if (c == 0) break;
+        out[k] = c >= 0x20 && c < 0x7f ? (char)c : '?';
+    }
+    out[k] = 0;
+}
+
+void ss_imp_GetProcAddress(void)
+{
+    uint64_t h = R[1], np = R[2];
+    proc_trace_rec *r;
+
+    get_proc_address();
+    r = &proc_recs[proc_recs_next];
+    proc_recs_next = (proc_recs_next + 1) % PROC_TRACE_N;
+    if (proc_recs_n < PROC_TRACE_N) proc_recs_n++;
+    proc_trace_module(h, r->mod, sizeof r->mod);
+    proc_trace_name(np, r->name, sizeof r->name);
+    r->ret = R[0];
+    r->err = ss_get_last_error ? ss_get_last_error() : 0;
+}
+
+/* Appends the records, oldest first, to the NUL-terminated string out (cap bytes). */
+void ss_modules_proc_trace_text(char *out, size_t cap)
+{
+    unsigned i;
+
+    for (i = 0; i < proc_recs_n; i++) {
+        const proc_trace_rec *r = &proc_recs[(proc_recs_next + PROC_TRACE_N - proc_recs_n + i) % PROC_TRACE_N];
+        size_t len = strlen(out);
+
+        if (len + 1 >= cap) return;
+        snprintf(out + len, cap - len, "; GetProcAddress(\"%s\", \"%s\") returned 0x%llx, GetLastError %u", r->mod, r->name,
+                 (unsigned long long)r->ret, (unsigned)r->err);
+    }
 }

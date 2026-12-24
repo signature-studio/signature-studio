@@ -640,7 +640,8 @@ describe('Harness V3 GitHub Actions topology & supply-chain invariants (parsed Y
 
 describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan, merge-gate, quarantine-matrix)', () => {
   it('dispatch.mjs validates all 4 Path B targets and fails closed on untrusted/malformed comments', async () => {
-    const { parseDispatch } = await import('../../tools/harness/dispatch.mjs');
+    const { fetchIssueCommentsForDedup, hasPriorDuplicateDispatchKey, parseDispatch } =
+      await import('../../tools/harness/dispatch.mjs');
     const sha = 'a'.repeat(40);
     const bot = { login: 'oc-bridge-for-signature-studio[bot]', type: 'Bot' };
     const mk = (payload, { num = 42, isPr = false, user = bot, extra = '\nHuman summary' } = {}) => ({
@@ -724,6 +725,109 @@ describe('Harness V3 workflow helper scripts (dispatch, review-resolve, ci-plan,
       false,
     );
     assert.equal(parseDispatch(mk({ target: 'pm', issue: 42, mode: 'evil', idempotency_key: 'k' })).ok, false);
+
+    // Concurrent webhook + cron idempotency dedup: earlier oc-bridge comment with same idempotency_key -> duplicate!
+    const priorComments = [
+      {
+        id: 100,
+        user: { login: 'outsider', type: 'User' },
+        body: '<!-- harness-v3:dispatch {"target":"worker","issue":42,"attempt":1,"model_tier":"primary","idempotency_key":"worker:42:1"} -->',
+      },
+      {
+        id: 101,
+        user: bot,
+        body: '<!-- harness-v3:dispatch {"target":"worker","issue":42,"attempt":1,"model_tier":"primary","idempotency_key":"worker:42:1"} -->',
+      },
+      {
+        id: 102,
+        user: bot,
+        body: '<!-- harness-v3:dispatch {"target":"worker","issue":42,"attempt":1,"model_tier":"primary","idempotency_key":"worker:42:1"} -->',
+      },
+    ];
+    assert.equal(
+      hasPriorDuplicateDispatchKey(priorComments, 101, 'worker:42:1'),
+      false,
+      'untrusted earlier comment ignored',
+    );
+    assert.equal(
+      hasPriorDuplicateDispatchKey(priorComments, 102, 'worker:42:1'),
+      true,
+      'earlier oc-bridge comment skips duplicate',
+    );
+    assert.equal(hasPriorDuplicateDispatchKey(priorComments, 102, 'worker:42:2'), false, 'distinct key allowed');
+
+    // Pagination > 1,000 comments: fetchIssueCommentsForDedup must follow Link rel="next" past page 10
+    // so a duplicate dispatch marker on page 11 (#1049 of 1,050 comments) is detected cleanly!
+    const totalPages = 11;
+    const fetchedPages = [];
+    const mockFetch = async (url) => {
+      const m = /[?&]page=(\d+)/.exec(String(url));
+      const page = m ? Number.parseInt(m[1], 10) : 1;
+      fetchedPages.push(page);
+      const count = page < totalPages ? 100 : 50;
+      const startId = (page - 1) * 100 + 1;
+      const items = Array.from({ length: count }, (_, idx) => {
+        const id = startId + idx;
+        if (id === 1049 || id === 1050) {
+          return {
+            id,
+            user: bot,
+            body: '<!-- harness-v3:dispatch {"target":"worker","issue":42,"attempt":1,"model_tier":"primary","idempotency_key":"worker:42:1"} -->',
+          };
+        }
+        return { id, user: { login: 'pycabbage', type: 'User' }, body: `note #${id}` };
+      });
+      const headers = new Headers();
+      if (page < totalPages) {
+        headers.set(
+          'link',
+          `<https://api.github.com/repos/signature-studio/signature-studio/issues/42/comments?per_page=100&page=${page + 1}>; rel="next", <https://api.github.com/repos/signature-studio/signature-studio/issues/42/comments?per_page=100&page=${totalPages}>; rel="last"`,
+        );
+      } else {
+        headers.set(
+          'link',
+          `<https://api.github.com/repos/signature-studio/signature-studio/issues/42/comments?per_page=100&page=${page - 1}>; rel="prev"`,
+        );
+      }
+      return new Response(JSON.stringify(items), { status: 200, headers });
+    };
+    const pagedComments = await fetchIssueCommentsForDedup('signature-studio/signature-studio', 42, 'tok', mockFetch);
+    assert.equal(fetchedPages.length, 11, 'must follow Link rel="next" past page 10');
+    assert.equal(pagedComments.length, 1050);
+    assert.equal(
+      hasPriorDuplicateDispatchKey(pagedComments, 1050, 'worker:42:1'),
+      true,
+      'duplicate dispatch comment on page 11 (>1,000 comments) must be detected',
+    );
+    assert.equal(
+      hasPriorDuplicateDispatchKey(pagedComments, 1049, 'worker:42:1'),
+      false,
+      'first occurrence on page 11 must still be allowed',
+    );
+
+    // Timeout / stall fail-open: fetchIssueCommentsForDedup passes an AbortSignal and returns null
+    // when a stalled fetch is aborted so legitimate dispatches are never killed by job timeout!
+    let sawSignal = false;
+    let aborted = false;
+    const hangingFetch = (_url, init) => {
+      sawSignal = Boolean(init?.signal);
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          aborted = true;
+          reject(init.signal.reason ?? new Error('aborted'));
+        });
+      });
+    };
+    const stalledResult = await fetchIssueCommentsForDedup(
+      'signature-studio/signature-studio',
+      42,
+      'tok',
+      hangingFetch,
+      { perRequestTimeoutMs: 25, totalTimeoutMs: 200 },
+    );
+    assert.equal(sawSignal, true, 'fetchIssueCommentsForDedup must pass AbortSignal to fetch');
+    assert.equal(aborted, true, 'stalled fetch must be aborted by per-request timeout');
+    assert.equal(stalledResult, null, 'aborted dedup lookup must fail open (return null)');
   });
 
   it('resolve-review-pr.mjs validates open same-repo non-dependabot PRs and maps modes cleanly', async () => {
@@ -1012,7 +1116,11 @@ process.stdout.write(JSON.stringify(hit.body) + '\\n');
           status: 'completed',
           conclusion: 'success',
         },
-        { name: 'Build Engine & Bundle (Zero-emsdk Cached)', status: 'completed', conclusion: 'success' },
+        {
+          name: 'Build Engine & Bundle (Zero-emsdk Cached)',
+          status: 'completed',
+          conclusion: 'success',
+        },
         ...TIER1_E2E_CHECKS.map((name) => ({ name, status: 'completed', conclusion: 'success' })),
         { name: 'Tier-1 Perf Gate (L-105)', status: 'completed', conclusion: 'success' },
         { name: 'Merge Gate (app-ci)', status: 'completed', conclusion: 'success' },
@@ -1026,7 +1134,13 @@ process.stdout.write(JSON.stringify(hit.body) + '\\n');
           [runsEp]: {
             body: {
               workflow_runs: [
-                { id: 9001, event: 'merge_group', head_sha: sha, status: 'completed', conclusion: 'success' },
+                {
+                  id: 9001,
+                  event: 'merge_group',
+                  head_sha: sha,
+                  status: 'completed',
+                  conclusion: 'success',
+                },
               ],
             },
           },
@@ -1041,11 +1155,19 @@ process.stdout.write(JSON.stringify(hit.body) + '\\n');
           [runsEp]: {
             body: {
               workflow_runs: [
-                { id: 9001, event: 'merge_group', head_sha: sha, status: 'completed', conclusion: 'success' },
+                {
+                  id: 9001,
+                  event: 'merge_group',
+                  head_sha: sha,
+                  status: 'completed',
+                  conclusion: 'success',
+                },
               ],
             },
           },
-          [jobsEp]: { body: { total_count: missingOneShardJobs.length, jobs: missingOneShardJobs } },
+          [jobsEp]: {
+            body: { total_count: missingOneShardJobs.length, jobs: missingOneShardJobs },
+          },
         }),
         'verified=false',
       );
@@ -1057,7 +1179,13 @@ process.stdout.write(JSON.stringify(hit.body) + '\\n');
           [runsEp]: {
             body: {
               workflow_runs: [
-                { id: 9001, event: 'merge_group', head_sha: sha, status: 'completed', conclusion: 'failure' },
+                {
+                  id: 9001,
+                  event: 'merge_group',
+                  head_sha: sha,
+                  status: 'completed',
+                  conclusion: 'failure',
+                },
               ],
             },
           },
@@ -1072,7 +1200,13 @@ process.stdout.write(JSON.stringify(hit.body) + '\\n');
             [runsEp]: {
               body: {
                 workflow_runs: [
-                  { id: 9001, event: 'merge_group', head_sha: sha, status: 'completed', conclusion: 'success' },
+                  {
+                    id: 9001,
+                    event: 'merge_group',
+                    head_sha: sha,
+                    status: 'completed',
+                    conclusion: 'success',
+                  },
                 ],
               },
             },
@@ -1088,7 +1222,13 @@ process.stdout.write(JSON.stringify(hit.body) + '\\n');
             [runsEp]: {
               body: {
                 workflow_runs: [
-                  { id: 9001, event: 'merge_group', head_sha: sha, status: 'completed', conclusion: 'success' },
+                  {
+                    id: 9001,
+                    event: 'merge_group',
+                    head_sha: sha,
+                    status: 'completed',
+                    conclusion: 'success',
+                  },
                 ],
               },
             },
@@ -1104,7 +1244,13 @@ process.stdout.write(JSON.stringify(hit.body) + '\\n');
           [runsEp]: {
             body: {
               workflow_runs: [
-                { id: 9001, event: 'merge_group', head_sha: sha, status: 'completed', conclusion: 'success' },
+                {
+                  id: 9001,
+                  event: 'merge_group',
+                  head_sha: sha,
+                  status: 'completed',
+                  conclusion: 'success',
+                },
               ],
             },
           },

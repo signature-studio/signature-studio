@@ -2,6 +2,11 @@
 // spec/installer-files.test.mjs : tools/installer-files.mjs(インストーラの全ファイルの表)を確かめる。実物のインストーラは使わない。
 // NSIS は合成する(ヘッダは LZMA1 で圧縮する。テストの中の小さな符号化器で作る。ファイルの中身は無圧縮)。PE はダミーの物を作る。
 // 一時ファイルはリポジトリの .tmp-spec-fi-* に作り、終わったら消す。終了コード 0 = 全部通った。
+// 10 節は、コミット済みの実物の表 inputs/installer-files.tsv・inputs/installer-residuals.tsv を読む(展開ツリーは読まない)。
+// 再生成(lift/out-app/host-extra/resources は restore-engine-worker が読み取り専用で復元する):
+//   node tools/installer-files.mjs --from-dir lift/out-app/host-extra/resources inputs/installer-files.tsv
+//   node tools/installer-files.mjs --classify-residuals lift/out-app/host-extra/resources inputs/installer-residuals.tsv
+// 照合(--classify-residuals が fail-closed で確かめる): 展開 27,401 件(EXTRACTS.tsv の written)+ 残余 173 件 = 全 OP_EXTRACTFILE 27,574 件(OPCODES.tsv の opcode 20)。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -399,8 +404,8 @@ try {
   ok('collectResidualExtracts: 間の部分代入(開始位置あり)の理由は partial-assignment', stopOf([{ dir: '', name: '$0', betweenOps: [(str) => [27, 0, str('a.bin'), 5, 0, 0, 0]], data: Buffer.from('a') }]), ['partial-assignment']);
   ok('collectResidualExtracts: 間の未知の番号 99 の理由は unknown-opcode:99', stopOf([{ dir: '', name: '$0', assignVar: [0, 'a.bin'], betweenOps: [[99, 0, 0, 0, 0, 0, 0]], data: Buffer.from('a') }]), ['unknown-opcode:99']);
   // 節の外の未知の命令(命令 3)が、代入(命令 1)の後の抽出(命令 2)へ飛ぶ。対照として、飛び先が代入(命令 1)だけなら解決する
-  ok('collectResidualExtracts: 節の外の分岐が代入の後の抽出(命令 2)へ飛べば、理由は jump-target:2', stopOf([{ dir: '', name: '$0', assignVar: [0, 'a.bin'], data: Buffer.from('a') }], { outsideOps: [() => [2, 2, 0, 0, 0, 0, 0]] }), ['jump-target:2']);
-  ok('collectResidualExtracts: 対照: 節の外の分岐が代入(命令 1)へ飛ぶだけなら、解決して stop は空', stopOf([{ dir: '', name: '$0', assignVar: [0, 'a.bin'], data: Buffer.from('a') }], { outsideOps: [() => [2, 1, 0, 0, 0, 0, 0]] }), ['']);
+  ok('collectResidualExtracts: 節の外の分岐が代入の後の抽出(命令 2)へ飛べば、理由は jump-target:2', stopOf([{ dir: '', name: '$0', assignVar: [0, 'a.bin'], data: Buffer.from('a') }], { outsideOps: [() => [2, 3, 0, 0, 0, 0, 0]] }), ['jump-target:2']);
+  ok('collectResidualExtracts: 対照: 節の外の分岐が代入(命令 1)へ飛ぶだけなら、解決して stop は空', stopOf([{ dir: '', name: '$0', assignVar: [0, 'a.bin'], data: Buffer.from('a') }], { outsideOps: [() => [2, 2, 0, 0, 0, 0, 0]] }), ['']);
   ok('collectResidualExtracts: 節の外の $0 で代入が無い理由は no-assignment(節の中の解決済みの行は空)', stopOf([{ dir: 'Data', name: 'a.dat', data: Buffer.from('a') }], { outsideOps: [(str) => [20, 1, str('$0'), 0, 0, 0, 0]] }), ['', 'no-assignment']);
 
   const cli = spawnSync(process.execPath, [TOOL], { encoding: 'utf8' });
@@ -461,7 +466,7 @@ try {
       ok(`(c) 未確認の番号 ${opcode} は飛び先候補が区間外でも、登録変数を書き得るので未解決で落ちる`, unverified, { failed: true, guests: null });
     }
 
-    const branchInside = readGuests([{ dir: 'Data\\Inside', name: '$0', assignVar: [0, 'in.bin'], betweenOps: [(str, at) => [2, at + 1, 0, 0, 0, 0, 0]], data: Buffer.from('in') }]);
+    const branchInside = readGuests([{ dir: 'Data\\Inside', name: '$0', assignVar: [0, 'in.bin'], betweenOps: [(str, at) => [2, at + 2, 0, 0, 0, 0, 0]], data: Buffer.from('in') }]);
     ok('(c) 代入と抽出の間の未知命令(2)の飛び先候補が抽出の位置なら、未解決で落ちる', branchInside, { failed: true, guests: null });
 
     // 代入より前の分岐が、代入の後から抽出までの位置へ飛ぶ(直線の列では見えない)。飛ばない対照の場合は解決する
@@ -476,7 +481,7 @@ try {
           betweenOps: [
             unrelated,
             (str, at) => {
-              if (landOn) pre[slot] = at + 1;
+              if (landOn) pre[slot] = at + 2;
               return unrelated(str);
             },
           ],
@@ -512,7 +517,7 @@ try {
             data: Buffer.from('out'),
           },
         ],
-        { outsideOps: [() => [2, landOn ? extractAt : 0, 0, 0, 0, 0, 0]] },
+        { outsideOps: [() => [2, landOn ? extractAt + 1 : 0, 0, 0, 0, 0, 0]] },
       );
     };
     ok('(c) 区間の外の分岐が抽出の位置へ飛べば、未解決で落ちる', branchFromOutside(true), { failed: true, guests: null });
@@ -743,11 +748,11 @@ try {
     ok('(i) stop: 番号 10 の文字列の操作数が抽出の位置(2)と一致しても、飛び先にならず stop は空', stops([setOut('$INSTDIR\\Data\\Func'), (str) => [10, 2, 32, 0, 0, 0, 0], extract('x.wav')]), ['']);
     ok('(i) stop: 番号 10 の属性値の操作数が抽出の位置(2)と一致しても、飛び先にならず stop は空', stops([setOut('$INSTDIR\\Data\\Func'), (str) => [10, str('x.wav'), 2, 0, 0, 0, 0], extract('x.wav')]), ['']);
     ok('(i) stop: SetOutPath と抽出の間の $OUTDIR への代入は outdir-assigned', stops([setOut('$INSTDIR\\Data\\Func'), assign(22, 'z.bin'), extract('x.wav')]), ['outdir-assigned']);
-    ok('(i) stop: SetOutPath と抽出の間へ飛ぶ分岐は jump-target:2', stops([(str, at) => [2, at + 2, 0, 0, 0, 0, 0], setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]), ['jump-target:2']);
+    ok('(i) stop: SetOutPath と抽出の間へ飛ぶ分岐は jump-target:2', stops([(str, at) => [2, at + 3, 0, 0, 0, 0, 0], setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]), ['jump-target:2']);
     ok('(i) stop: 先行の SetOutPath が無い $OUTDIR は no-setoutpath', stops([setOut('$OUTDIR\\Sub'), extract('x.wav')]), ['no-setoutpath']);
     ok('(i) stop: SetOutPath の先が $_OUTDIR で、先行の代入が無ければ no-assignment', stops([setOut('$_OUTDIR\\Sub'), extract('x.wav')]), ['no-assignment']);
-    ok('(i) stop: $OUTDIR の SetOutPath と抽出の間へ飛ぶ分岐は jump-target:2', stops([(str, at) => [2, at + 2, 0, 0, 0, 0, 0], setOut('$OUTDIR\\Sub'), extract('x.wav')]), ['jump-target:2']);
-    ok('(i) stop: $OUTDIR の先の SetOutPath の範囲へ飛ぶ分岐は、再帰の先で jump-target:2', stops([(str, at) => [2, at + 2, 0, 0, 0, 0, 0], setOut('$INSTDIR\\Data'), setOut('$OUTDIR\\Sub'), extract('x.wav')]), ['jump-target:2']);
+    ok('(i) stop: $OUTDIR の SetOutPath と抽出の間へ飛ぶ分岐は jump-target:2', stops([(str, at) => [2, at + 3, 0, 0, 0, 0, 0], setOut('$OUTDIR\\Sub'), extract('x.wav')]), ['jump-target:2']);
+    ok('(i) stop: $OUTDIR の先の SetOutPath の範囲へ飛ぶ分岐は、再帰の先で jump-target:2', stops([(str, at) => [2, at + 3, 0, 0, 0, 0, 0], setOut('$INSTDIR\\Data'), setOut('$OUTDIR\\Sub'), extract('x.wav')]), ['jump-target:2']);
     ok('(i) stop: SetOutPath の先が $INSTDIR の外なら outside-instdir', stops([setOut('D:\\Elsewhere'), extract('x.wav')]), ['outside-instdir']);
     ok('(i) stop: SetOutPath の段が .. なら unsafe-segment', stops([setOut('$INSTDIR\\..\\Evil'), extract('x.wav')]), ['unsafe-segment']);
     ok('(i) stop: 代入の値が $_OUTDIR を指せば underscore-outdir', stops([setOut('$INSTDIR\\Data\\Func'), assign(0, '$_OUTDIR\\x.dll'), extract('$0')]), ['underscore-outdir']);
@@ -760,13 +765,13 @@ try {
     ok('(i) stop: 導いた宛先が伏せ字の対象の名前(Image-Line)を含めば masked-name', stops([setOut('$INSTDIR\\Image-Line\\Data'), extract('x.wav')]), ['masked-name']);
     // 飛び先の出所(source 列): stop が jump-target:<t> の行だけ、飛び先を作った命令・操作数・値を持つ。他の stop の行は空
     const sources = (ops) => outsideRows(ops).map((r) => [r.stop, r.source]);
-    ok('(i) source: 飛び先 2 の残余は、飛び先を作った未知の命令(番号 2・操作数 0・値 2)を持つ', sources([(str, at) => [2, at + 2, 0, 0, 0, 0, 0], setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]), [['jump-target:2', '0:2:0=2']]);
+    ok('(i) source: 飛び先 2 の残余は、飛び先を作った未知の命令(番号 2・操作数 0・値 2)を持つ', sources([(str, at) => [2, at + 3, 0, 0, 0, 0, 0], setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]), [['jump-target:2', '0:2:0=2']]);
     ok('(i) source: 飛び先でない stop(unknown-opcode:99)の残余は、source が空', sources([setOut('$INSTDIR\\Data\\Func'), unknown, extract('x.wav')]), [['unknown-opcode:99', '']]);
     ok('(i) source: 導けた宛先の行は、source が空', sources([setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]), [['', '']]);
     // landingSourcesOf: 飛び先 t を作った未分類の命令と操作数を、命令の順に返す。分類済みの命令(11)の操作数は飛び先を作らない
     const landingFile = path.join(O, `landing-${seqOut++}.exe`);
     fs.writeFileSync(landingFile, nsisInstaller([], {
-      outsideOps: [() => [2, 2, 0, 0, 0, 0, 0], () => [2, 0, 2, 0, 0, 0, 0], () => [99, 0, 0, 0, 0, 0, 0], () => [11, 2, 1, 0, 0, 0, 0]],
+      outsideOps: [() => [2, 3, 0, 0, 0, 0, 0], () => [2, 0, 3, 0, 0, 0, 0], () => [99, 0, 0, 0, 0, 0, 0], () => [11, 2, 1, 0, 0, 0, 0]],
     }));
     const landingInst = new Installer(landingFile);
     let landing;
@@ -784,7 +789,7 @@ try {
     // 番号 33 は飛び先の候補にしない(標準の PUSHPOP と見なす。NON_BRANCH_UNKNOWN_OPCODES)。番号 30 の操作数 2 は、INTCMP と見なして飛び先のまま
     const landing33File = path.join(O, `landing-33-${seqOut++}.exe`);
     fs.writeFileSync(landing33File, nsisInstaller([], {
-      outsideOps: [() => [33, 2, 2, 2, 0, 0, 0], () => [30, 0, 0, 2, 0, 0, 0], () => [99, 0, 0, 0, 0, 0, 0]],
+      outsideOps: [() => [33, 3, 3, 3, 0, 0, 0], () => [30, 0, 0, 3, 0, 0, 0], () => [99, 0, 0, 0, 0, 0, 0]],
     }));
     const landing33Inst = new Installer(landing33File);
     let landing33;
@@ -831,17 +836,17 @@ try {
       ['placed-outside-section', 'x.wav -> Data\\Sub\\x.wav'],
     ]);
     ok('(k) $_OUTDIR の代入と SetOutPath の間に、分類しない番号(99)があれば、理由は unknown-opcode:99', stops([setOut('$INSTDIR\\Data'), assign(31, '$OUTDIR'), unknown, setOut('$_OUTDIR\\Sub'), extract('x.wav')]), ['unknown-opcode:99']);
-    ok('(k) 代入と SetOutPath の間へ飛ぶ分岐があれば、$_OUTDIR の追跡は jump-target:3 で止まる', stops([(str, at) => [2, at + 3, 0, 0, 0, 0, 0], setOut('$INSTDIR\\Data'), assign(31, '$OUTDIR'), setOut('$_OUTDIR\\Sub'), extract('x.wav')]), ['jump-target:3']);
+    ok('(k) 代入と SetOutPath の間へ飛ぶ分岐があれば、$_OUTDIR の追跡は jump-target:3 で止まる', stops([(str, at) => [2, at + 4, 0, 0, 0, 0, 0], setOut('$INSTDIR\\Data'), assign(31, '$OUTDIR'), setOut('$_OUTDIR\\Sub'), extract('x.wav')]), ['jump-target:3']);
     ok('(k) 代入の値が $OUTDIR でなければ(ここでは $INSTDIR\\Data)、理由は underscore-outdir-value', stops([setOut('$INSTDIR\\Data\\Func'), assign(31, '$INSTDIR\\Data'), setOut('$_OUTDIR\\Sub'), extract('x.wav')]), ['underscore-outdir-value']);
     ok('(k) $_OUTDIR の連鎖が $INSTDIR の外(D:\\Elsewhere)を指せば outside-instdir', stops([setOut('D:\\Elsewhere'), assign(31, '$OUTDIR'), setOut('$_OUTDIR\\Sub'), extract('x.wav')]), ['outside-instdir']);
     ok('(k) $_OUTDIR の連鎖が $TEMP を指せば、$INSTDIR の外として落ちる(表には出さない)', stops([setOut('$TEMP'), assign(31, '$OUTDIR'), setOut('$_OUTDIR\\Sub'), extract('x.wav')]), ['outside-instdir']);
     ok('(k) $_OUTDIR の連鎖が .. で $INSTDIR の外へ出れば unsafe-segment', stops([setOut('$INSTDIR\\Data'), assign(31, '$OUTDIR'), setOut('$_OUTDIR\\..\\Evil'), extract('x.wav')]), ['unsafe-segment']);
-    ok('(g) SetOutPath の先が $INSTDIR の外なら導けない', outside([setOut('D:\\Elsewhere'), extract('x.wav')]), [['outside-section', 'x.wav']]);
+    ok('(g) SetOutPath の先が $INSTDIR の外なら導けない。導出した宛先(full)は残余の target に残す', outside([setOut('D:\\Elsewhere'), extract('x.wav')]), [['outside-section', 'x.wav -> D:\\Elsewhere\\x.wav']]);
     ok('(g) SetOutPath が .. で $INSTDIR の外へ出れば導けない(パストラバーサル)', outside([setOut('$INSTDIR\\..\\Evil'), extract('x.wav')]), [['outside-section', 'x.wav']]);
     ok('(g) SetOutPath の段が . なら導けない', outside([setOut('$INSTDIR\\.\\Data'), extract('x.wav')]), [['outside-section', 'x.wav']]);
     ok('(g) 代入の相対名が .. で $INSTDIR の外へ出れば導けない', outside([setOut('$INSTDIR\\Data'), assign(0, '..\\..\\x.bin'), extract('$0')]), [['outside-section', '$0']]);
-    ok('(g) 代入の値が $PLUGINSDIR 宛てなら導けない(インストーラ専用)', outside([setOut('$INSTDIR\\Data\\Func'), assign(0, '$PLUGINSDIR\\t.dll'), extract('$0')]), [
-      ['outside-section', '$0'],
+    ok('(g) 代入の値が $PLUGINSDIR 宛てなら導けない(インストーラ専用)。導いた値を target に残す(installTree の残余と同じ)', outside([setOut('$INSTDIR\\Data\\Func'), assign(0, '$PLUGINSDIR\\t.dll'), extract('$0')]), [
+      ['outside-section', '$0 -> $PLUGINSDIR\\t.dll'],
     ]);
     ok('(g) セクション外: 文字どおりの $100 で始まる名前は未解決の変数ではなく、導ける(assertSafeGuest の字句境界と同じ)', outside([setOut('$INSTDIR\\Data\\Func'), extract('$100 Bill.wav')]), [
       ['placed-outside-section', '$100 Bill.wav -> Data\\Func\\$100 Bill.wav'],
@@ -852,10 +857,82 @@ try {
     ok('(g) セクション外: リテラルの $INSTDIR 宛ては、SetOutPath の先に関係なく $INSTDIR 配下の相対パスになる(二重の接頭辞を作らない)', outside([setOut('$INSTDIR\\Plugins'), extract('$INSTDIR\\Plugins\\x.dll')]), [
       ['placed-outside-section', '$INSTDIR\\Plugins\\x.dll -> Plugins\\x.dll'],
     ]);
-    const jumpInto = (str, at) => [2, at + 2, 0, 0, 0, 0, 0];
+    // (u) FL のユーザーデータ領域($DOCUMENTS・$APPDATA・$USERAPPDATA・$LOCALAPPDATA)の下の宛先は、導出した宛先を残して user-data(展開しない)。安全性検査は fail-closed のまま
+    const userRows = (dir) => outsideRows([setOut(dir), extract('x.wav')]);
+    ok('(u) user-data: $DOCUMENTS の下の宛先は user-data-outside-section。target は導出した宛先、stop は空', userRows('$DOCUMENTS\\FL\\Presets').map((r) => [r.reason, r.target, r.stop]), [
+      ['user-data-outside-section', 'x.wav -> $DOCUMENTS\\FL\\Presets\\x.wav', ''],
+    ]);
+    ok('(u) user-data: $APPDATA・$USERAPPDATA・$LOCALAPPDATA の下も user-data-outside-section', ['$APPDATA\\FL', '$USERAPPDATA\\FL', '$LOCALAPPDATA\\FL'].map((d) => userRows(d)[0].reason), [
+      'user-data-outside-section',
+      'user-data-outside-section',
+      'user-data-outside-section',
+    ]);
+    ok('(u) user-data: トークンの後に名前の字が続く $DOCUMENTSX は user-data ではない(outside-instdir)', stops([setOut('$DOCUMENTSX\\FL'), extract('x.wav')]), ['outside-instdir']);
+    ok('(u) user-data: 段が .. なら unsafe-segment(fail-closed)', stops([setOut('$DOCUMENTS\\..\\Evil'), extract('x.wav')]), ['unsafe-segment']);
+    ok('(u) user-data: 段が . なら unsafe-segment', stops([setOut('$APPDATA\\.\\FL'), extract('x.wav')]), ['unsafe-segment']);
+    ok('(u) user-data: 段が空なら unsafe-segment', stops([setOut('$APPDATA\\\\FL'), extract('x.wav')]), ['unsafe-segment']);
+    ok('(u) user-data: 導いた宛先に ":" が入れば unsafe-guest(assertSafeGuest。ユーザーデータの段)', stops([setOut('$DOCUMENTS\\Data:Evil'), extract('x.wav')]), ['unsafe-guest']);
+    ok('(u) user-data: 導いた宛先に未解決の登録変数($R0)が残れば unsafe-guest', stops([setOut('$DOCUMENTS\\$R0'), extract('x.wav')]), ['unsafe-guest']);
+    ok('(u) user-data: $TEMP・$PLUGINSDIR・$WINDIR は対象外で、outside-instdir のまま(導出した宛先は残す)', [
+      outsideRows([setOut('$WINDIR\\Fonts'), extract('x.wav')]).map((r) => [r.reason, r.stop, r.target]),
+      outsideRows([setOut('$PLUGINSDIR\\Fonts'), extract('x.wav')]).map((r) => [r.reason, r.stop, r.target]),
+    ], [
+      [['outside-section', 'outside-instdir', 'x.wav -> $WINDIR\\Fonts\\x.wav']],
+      [['outside-section', 'outside-instdir', 'x.wav -> $PLUGINSDIR\\Fonts\\x.wav']],
+    ]);
+    ok('(u) 分類: user-data-outside-section は user-data-fl-payload(guest は空。展開しない)', m.classifyResiduals(userRows('$DOCUMENTS\\FL\\Presets'), []).map((r) => [r.class, r.guest, r.target]), [
+      ['user-data-fl-payload', '', '$DOCUMENTS\\FL\\Presets\\x.wav'],
+    ]);
+    ok('(u) 分類: $WINDIR 宛ての outside-instdir は導けないので unplaced-fl-payload のまま(黙って捨てない)', m.classifyResiduals(outsideRows([setOut('$WINDIR\\Fonts'), extract('x.wav')]), []).map((r) => r.class), ['unplaced-fl-payload']);
+    ok('(u) 分類: $PLUGINSDIR 宛ては、導出した宛先の $PLUGINSDIR から installer-only', m.classifyResiduals(outsideRows([setOut('$PLUGINSDIR\\Fonts'), extract('x.wav')]), []).map((r) => r.class), ['installer-only']);
+    const userOs = userRows('$DOCUMENTS\\FL\\Presets').map((r) => ({ ...r, sha256: 'a'.repeat(64) }));
+    ok('(u) 分類: OS 用の sha256 は user-data でも installer-or-os-only(表にも入らない)', m.classifyResiduals(userOs, [], new Map([['a'.repeat(64), 'synthetic-os-only']])).map((r) => r.class), ['installer-or-os-only']);
+    const jumpInto = (str, at) => [2, at + 3, 0, 0, 0, 0, 0];
     ok('(g) SetOutPath と抽出の間へ飛ぶ分岐(番号 2 の飛び先が抽出の位置)があれば導けない', outside([jumpInto, setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]), [
       ['outside-section', 'x.wav'],
     ]);
+    // (a) 1-based のジャンプ(spec/nsis-source-evidence.tsv 用途 1): 操作数 v の飛び先は命令 v - 1。実インストーラの 59490(操作数 59493)は 59491 を飛び越えて代入 59492 に着地する
+    const scriptOf = (ops) => {
+      const file = path.join(O, `s-${seqOut++}.exe`);
+      fs.writeFileSync(file, nsisInstaller([], { outsideOps: ops }));
+      const inst = new Installer(file);
+      try {
+        return new Script(inst);
+      } finally {
+        inst.close();
+      }
+    };
+    const onePass = [() => [30, 0, 0, 3, 0, 0, 0], () => [3, 0, 0, 0, 0, 0, 0], assign(0, '$TEMP\\FLMobileAd.bmp'), extract('$0')];
+    const onePassSc = scriptOf(onePass);
+    ok('(a) 1-based: 操作数 3 の分岐は命令 2(代入)へ着地する。命令 3(抽出)へは着地しない', [landingSourcesOf(onePassSc, 2), landingSourcesOf(onePassSc, 3)], [
+      [{ n: 0, op: 30, operandIndex: 2, value: 2 }],
+      [],
+    ]);
+    ok('(a) 1-based: 代入(命令 2)へ着地する分岐を越えた抽出(命令 3)は、$TEMP 宛てとして stop が temp-or-pluginsdir、分類は installer-only', [
+      outsideRows(onePass).map((r) => [r.reason, r.stop, r.target]),
+      m.classifyResiduals(outsideRows(onePass), []).map((r) => r.class),
+    ], [[['outside-section', 'temp-or-pluginsdir', '$0 -> $TEMP\\FLMobileAd.bmp']], ['installer-only']]);
+    ok('(a) 1-based: 操作数 4 の分岐は命令 3(抽出そのもの)へ着地し、代入と抽出の間なので jump-target:3 で止まる(fail-closed)', outsideRows([() => [30, 0, 0, 4, 0, 0, 0], ...onePass.slice(1)]).map((r) => [r.stop, r.source]), [
+      ['jump-target:3', '0:30:2=3'],
+    ]);
+    // (b) 登録変数で指す FL の共有 User Data(DirectWave・FPC・Harmor・Loops)は user-data-fl-payload。許可リストの外と、危険な段は残余のまま止める
+    const regRows = (dir) => outsideRows([setOut(dir), extract('x.dat')]);
+    ok('(b) 登録変数($0・$1・$R0・$9)の下の DirectWave・FPC・Harmor・Loops は user-data-outside-section。target は導出した宛先、stop は空', [
+      regRows('$0\\DirectWave\\Orchestral\\Strings').map((r) => [r.reason, r.target, r.stop]),
+      ['$0\\FPC', '$1\\Harmor', '$R0\\Loops', '$9\\DirectWave'].map((d) => regRows(d)[0].reason),
+    ], [
+      [['user-data-outside-section', 'x.dat -> $0\\DirectWave\\Orchestral\\Strings\\x.dat', '']],
+      ['user-data-outside-section', 'user-data-outside-section', 'user-data-outside-section', 'user-data-outside-section'],
+    ]);
+    ok('(b) 分類: 登録変数の下の FL 共有 User Data は user-data-fl-payload(guest は空。展開しない)', m.classifyResiduals(regRows('$0\\FPC'), []).map((r) => [r.class, r.guest]), [['user-data-fl-payload', '']]);
+    ok('(b) 許可リストの外(Unknown・DirectWavex)の登録変数の下は outside-instdir のまま、分類は unplaced-fl-payload', ['$0\\Unknown', '$0\\DirectWavex'].map((d) => {
+      const [r] = regRows(d);
+      return [r.reason, r.stop, m.classifyResiduals([r], [])[0].class];
+    }), [
+      ['outside-section', 'outside-instdir', 'unplaced-fl-payload'],
+      ['outside-section', 'outside-instdir', 'unplaced-fl-payload'],
+    ]);
+    ok('(b) 登録変数の下の段が .. なら unsafe-segment、未解決の $R1 が残れば unsafe-guest(いずれも user-data にしない)', [regRows('$0\\DirectWave\\..\\evil')[0].stop, regRows('$0\\DirectWave\\$R1\\foo')[0].stop], ['unsafe-segment', 'unsafe-guest']);
     ok('(h) 導いた宛先が伏せ字の対象の名前(Image-Line)を含めば導けない(残余表と表の guest を一致させるため)', outside([setOut('$INSTDIR\\Image-Line\\Data'), extract('x.wav')]), [
       ['outside-section', 'x.wav'],
     ]);
@@ -961,6 +1038,58 @@ try {
     ok('RESERVED_TOP_NAMES: EXTRACTS.tsv も予約済み(--from-dir の走査で除く。展開した物と衝突しない)', m.RESERVED_TOP_NAMES.has('extracts.tsv'), true);
   } finally {
     fs.rmSync(P, { recursive: true, force: true });
+  }
+}
+
+// 10. コミット済みの実物の表(タブ区切り。# の行は方針のコメント)。見出し・行を読んで検査する
+function readCommittedTsv(rel) {
+  const lines = fs.readFileSync(path.join(ROOT, rel), 'utf8').split('\n').filter((l) => l !== '' && !l.startsWith('#'));
+  const [head, ...body] = lines.map((l) => l.split('\t'));
+  return { line: head.join('\t'), rows: body.map((cols) => Object.fromEntries(head.map((k, i) => [k, cols[i] ?? '']))) };
+}
+const inv = readCommittedTsv('inputs/installer-files.tsv');
+const res = readCommittedTsv('inputs/installer-residuals.tsv');
+const RESIDUAL_COLUMNS = ['entry', 'location', 'reason', 'target', 'offset', 'bytes', 'sha256', 'class', 'guest', 'evidence', 'window'];
+{
+  ok('inputs/installer-files.tsv: 見出しは guest・bytes・sha256・kind・imports', inv.line, 'guest\tbytes\tsha256\tkind\timports');
+  ok('inputs/installer-residuals.tsv: 見出しは分類の 11 列', res.line, RESIDUAL_COLUMNS.join('\t'));
+  ok('照合: 展開 27,401 件 + 残余 173 件 = 全 OP_EXTRACTFILE 27,574 件(fail-closed)', [inv.rows.length, res.rows.length, inv.rows.length + res.rows.length], [27401, 173, 27574]);
+
+  const classCounts = m.RESIDUAL_CLASSES.map((c) => [c, res.rows.filter((r) => r.class === c).length]);
+  ok('残余: 分類の件数は installer-only 151・in-tree 2・installer-or-os-only 5・placed 0・user-data 15・unplaced 0', classCounts, [
+    ['installer-only', 151],
+    ['in-tree', 2],
+    ['installer-or-os-only', 5],
+    ['placed-fl-payload', 0],
+    ['user-data-fl-payload', 15],
+    ['unplaced-fl-payload', 0],
+  ]);
+  const entriesOf = (cls) => res.rows.filter((r) => r.class === cls).map((r) => Number(r.entry));
+  ok('残余: 未配置(unplaced-fl-payload)は 0 件', entriesOf('unplaced-fl-payload'), []);
+  ok('残余: ユーザーデータは 412・416〜436 の偶数・440・444・448 の 15 件', entriesOf('user-data-fl-payload'), [412, 416, 418, 420, 422, 424, 426, 428, 430, 432, 434, 436, 440, 444, 448]);
+  ok('残余: entry 59493 は $TEMP 宛ての installer-only', res.rows.filter((r) => r.entry === '59493').map((r) => [r.class, r.target]), [['installer-only', '$TEMP\\FLMobileAd.bmp']]);
+  ok('残余: Windows 専用の物(installer-or-os-only)は 24・26・28・30・58 の 5 件', entriesOf('installer-or-os-only'), [24, 26, 28, 30, 58]);
+  ok('残余: entry は重複しない', new Set(res.rows.map((r) => r.entry)).size, res.rows.length);
+
+  const unresolvedGuests = inv.rows.filter((r) => !tokenFree(r.guest)).map((r) => r.guest);
+  ok('展開表: 全行のゲストパスに未解決の NSIS トークン($0・$R0・$v<n>・$SH(...)・$LANG(...))が 0 件', unresolvedGuests, []);
+  const badMeta = inv.rows.filter((r) => !/^(?:0|[1-9][0-9]*)$/.test(r.bytes) || !/^[0-9a-f]{64}$/.test(r.sha256) || r.kind !== m.kindOf(r.guest)).map((r) => r.guest);
+  ok('展開表: 全行で bytes は 10 進数、sha256 は 64 桁の小文字 16 進数、kind は拡張子と一致する', badMeta, []);
+  const noImports = inv.rows.filter((r) => (r.kind === 'dll' || r.kind === 'exe') && r.imports === '').map((r) => r.guest);
+  ok('展開表: dll・exe の行は imports を持つ(例外は import の名前が取れない Shared\\Python\\python3.dll の 1 件だけ)', noImports, ['Shared\\Python\\python3.dll']);
+
+  const reClass = m.classifyResiduals(res.rows.map((r) => ({ entry: r.entry, location: r.location, reason: r.reason, target: r.target, offset: r.offset, bytes: r.bytes, sha256: r.sha256, window: r.window })), inv.rows);
+  ok('残余: 再分類の件数は表の行数と同じ', reClass.length, res.rows.length);
+  const drift = reClass.flatMap((r, i) => (JSON.stringify(RESIDUAL_COLUMNS.map((k) => r[k] ?? '')) === JSON.stringify(RESIDUAL_COLUMNS.map((k) => res.rows[i][k])) ? [] : [res.rows[i].entry]));
+  ok('残余: コミット済みの表は classifyResiduals の再分類と全行一致する(ドリフト 0 件)', drift, []);
+}
+
+function tokenFree(guest) {
+  try {
+    m.assertSafeGuest(guest, 'installer-files');
+    return true;
+  } catch {
+    return false;
   }
 }
 

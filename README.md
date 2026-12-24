@@ -64,7 +64,7 @@ node --test tools/e2e/test/*.test.mjs spec/ab-*.test.mjs spec/perf-gate.test.mjs
 
 ## Harness V3 の構成
 
-タスクは GitHub Issues（Type: `Task`）で、状態は `oc-bridge`（`pm-work/project-bridge/`、SQLite Durable Object `BridgeStateDO`）が状態機械で管理し、GitHub Project `#3` の `Status` に反映します。`oc-bridge` は `dispatch.yml` だけが受け取る構造化コメントで作業者・PM・再確認を起動します。モデルの指定は `OPENCODE_MODEL` と `OPENCODE_MODEL_SLOW` の 2 変数だけです。書き込み系の GitHub 操作は、すべて `tools/harness/` で発行する GitHub App トークンで行います。
+タスクは GitHub Issues（Type: `Task`）で、状態は GitHub のライブ状態（Issue・`blockedBy`・PR・チェック・レビュー・コメント）を唯一の真実源とし、完全ステートレスな `oc-bridge`（`pm-work/project-bridge/`、`KILL_SWITCH_KV` 読取専用のみ・Durable Object ゼロ、`L-140` / `ADR-017`）が GitHub Project `#3` の `Status` へ反映します。`oc-bridge` は `dispatch.yml` だけが受け取る構造化コメントで作業者・PM・再確認を起動します。モデルの指定は `OPENCODE_MODEL` と `OPENCODE_MODEL_SLOW` の 2 変数だけです。書き込み系の GitHub 操作は、すべて `tools/harness/` で発行する GitHub App トークンで行います。
 
 | ワークフロー | 役割 |
 |---|---|

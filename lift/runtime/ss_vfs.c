@@ -2022,7 +2022,7 @@ int ss_vfs_path_exists(const char *api, uint64_t guest_path)
  * The empty name "" (decision 0123 item 1, provisional): INVALID_FILE_ATTRIBUTES with last error 3 (ERROR_PATH_NOT_FOUND). A CHOICE WITHOUT A
  * SOURCE: neither GetFileAttributesW nor Naming Files, Paths, and Namespaces says what an empty name gives (the PM remembers 3; UNVERIFIED).
  * Withdrawn when a measurement on a real Windows gives another answer. Only this API answers it: the other path APIs keep stopping on "". */
-void ss_imp_GetFileAttributesW(void)
+static void get_file_attributes_w(void)
 {
     static const char api[] = "GetFileAttributesW";
     vpath v;
@@ -2047,6 +2047,55 @@ void ss_imp_GetFileAttributesW(void)
         return;
     }
     R[0] = node_attrs(n);
+}
+
+/* Issue #3114: the last ATTR_TRACE_N results of GetFileAttributesW, for the stop line of ExitProcess (ss_vfs_attr_trace_text). */
+#define ATTR_TRACE_N 4
+#define ATTR_TRACE_PATH 260
+typedef struct {
+    char path[ATTR_TRACE_PATH];
+    uint32_t ret;
+    uint32_t err;
+} attr_trace_rec;
+static attr_trace_rec attr_recs[ATTR_TRACE_N];
+static unsigned attr_recs_n, attr_recs_next;
+
+void ss_imp_GetFileAttributesW(void)
+{
+    attr_trace_rec *r;
+    uint64_t guest = R[1];
+    size_t k;
+
+    get_file_attributes_w();
+    r = &attr_recs[attr_recs_next];
+    attr_recs_next = (attr_recs_next + 1) % ATTR_TRACE_N;
+    if (attr_recs_n < ATTR_TRACE_N) attr_recs_n++;
+    if (guest == 0) {
+        snprintf(r->path, sizeof r->path, "(NULL)");
+    } else {
+        for (k = 0; k + 1 < sizeof r->path; k++) {
+            uint16_t c = (uint16_t)ss_ld(guest + 2 * k, 2);
+            if (c == 0) break;
+            r->path[k] = c >= 0x20 && c < 0x7f ? (char)c : '?';
+        }
+        r->path[k] = 0;
+    }
+    r->ret = (uint32_t)R[0];
+    r->err = ss_get_last_error ? ss_get_last_error() : 0;
+}
+
+/* Appends the records, oldest first, to the NUL-terminated string out (cap bytes). */
+void ss_vfs_attr_trace_text(char *out, size_t cap)
+{
+    unsigned i;
+
+    for (i = 0; i < attr_recs_n; i++) {
+        const attr_trace_rec *r = &attr_recs[(attr_recs_next + ATTR_TRACE_N - attr_recs_n + i) % ATTR_TRACE_N];
+        size_t len = strlen(out);
+
+        if (len + 1 >= cap) return;
+        snprintf(out + len, cap - len, "; GetFileAttributesW(\"%s\") returned 0x%x, GetLastError %u", r->path, (unsigned)r->ret, (unsigned)r->err);
+    }
 }
 
 /* Decision 0183 (wrp1, PROVISIONAL): see ss_vfs.h. */

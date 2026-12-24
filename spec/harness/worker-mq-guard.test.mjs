@@ -9,7 +9,8 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { lookupQueuedPr, parseQueuedPrResponse } from '../../tools/harness/worker/mq-guard.mjs';
-import { createInitialIssueRecord, transition } from '../../pm-work/project-bridge/src/state-machine.ts';
+import { BOT_LOGINS } from '../../pm-work/project-bridge/src/config.ts';
+import { reconcileIssue } from '../../pm-work/project-bridge/src/policy.ts';
 import { installCloudflareShim } from '../bridge/_helpers.mjs';
 
 installCloudflareShim();
@@ -447,8 +448,8 @@ exit 0
   });
 });
 
-describe('worker/report.sh trusted live Merge Queue handoff to BridgeStateDO', () => {
-  it('emits Bridge-compatible worker.pr_opened with live pr and head_sha, transitioning Running -> InReview cleanly', () => {
+describe('worker/report.sh trusted live Merge Queue handoff to stateless oc-bridge', () => {
+  it('emits Bridge-compatible worker.pr_opened with live pr and head_sha, transitioning to In review cleanly', () => {
     withTempDir((dir) => {
       const binDir = path.join(dir, 'bin');
       const dlDir = path.join(dir, 'dl');
@@ -512,30 +513,59 @@ exit 0
         head_sha: SAMPLE_SHA,
       });
 
-      // Verify exact BridgeStateDO parser + FSM transition: Running -> InReview, zero retries!
-      const parsed = parseStructuredReport(emitted, 2252, false);
+      // Verify exact stateless oc-bridge parser + live-GitHub reconciliation: In review, zero retries!
+      const parsed = parseStructuredReport(emitted, 2252);
       assert.ok(parsed, 'Bridge parseStructuredReport must accept emitted payload');
       assert.equal(parsed.event.type, 'worker.pr_opened');
 
       const now = 1_700_000_000_000;
-      const running = {
-        ...createInitialIssueRecord(2252, { isTask: true, authorTrusted: true }, now - 60_000),
-        state: 'Running',
-        attemptCount: 17,
-        leaseExpiresAt: now + 3_600_000,
+      const snap = {
+        issueNumber: 2252,
+        nodeId: 'I_2252',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_2252',
+        projectStatus: 'In progress',
+        comments: [
+          {
+            authorLogin: BOT_LOGINS.bridge,
+            body: '<!-- harness-v3:dispatch {"target":"worker","issue":2252,"attempt":17,"model_tier":"primary","idempotency_key":"worker:2252:17"} -->',
+            createdAtMs: now - 60_000,
+          },
+          {
+            authorLogin: BOT_LOGINS.worker,
+            body: `<!-- harness-v3:report ${JSON.stringify(emitted)} -->`,
+            createdAtMs: now - 1000,
+          },
+        ],
+        openPr: {
+          prNumber: 2297,
+          headRef: 'agent/issue-2252',
+          headSha: SAMPLE_SHA,
+          baseRef: 'main',
+          isDraft: false,
+          mergeable: 'MERGEABLE',
+          autoMergeEnabled: true,
+          inMergeQueue: true,
+          updatedAtMs: now - 5000,
+          reviews: [],
+          checkRuns: [],
+          comments: [],
+        },
       };
-      const next = transition(running, 2252, parsed.event, now);
-      assert.equal(next.next.state, 'InReview');
-      assert.equal(next.next.activePrNumber, 2297);
-      assert.equal(next.next.activePrSha, SAMPLE_SHA);
-      assert.equal(next.next.leaseExpiresAt, null);
+      const plan = reconcileIssue(snap, { trigger: 'worker.pr_opened', killSwitch: false, nowMs: now });
+      assert.equal(plan.desiredStatus, 'In review');
       assert.equal(
-        next.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'dispatch-pm'),
+        plan.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'dispatch-pm'),
         false,
-        'returning queued PR to InReview must emit zero follow-up worker/pm dispatches',
+        'returning queued PR to In review must emit zero follow-up worker/pm dispatches',
       );
       assert.equal(
-        next.effects.some((e) => e.kind === 'set-project-status' && e.status === 'In review'),
+        plan.effects.some((e) => e.kind === 'set-project-status' && e.status === 'In review'),
         true,
       );
     });

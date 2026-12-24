@@ -481,3 +481,9 @@ void ss_set_last_error(uint32_t code)
     ss_tls_check_thread();
     *last_error_slot() = code;
 }
+
+/* Reads the value that GetLastError returns (a read: no thread check). For the call trace of ss_vfs.c and ss_modules.c. */
+uint32_t ss_get_last_error(void)
+{
+    return *last_error_slot();
+}

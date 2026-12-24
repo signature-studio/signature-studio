@@ -1604,6 +1604,11 @@ int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
     (void)thread;
     return 1;
 }
+int ss_sys_cs_owner(uint64_t addr)
+{
+    (void)addr;
+    return -1;
+}
 
 int ss_event_wait_state(uint64_t h, int consume)
 {
@@ -7176,7 +7181,16 @@ unsigned ss_callback_depth(void) { return g_cb_depth; }
 void ss_callback_depth_set(unsigned d) { g_cb_depth = d; }
 uint64_t ss_sys_clock_ticks(void) { return g_vclock; }
 void ss_sys_clock_advance_to(uint64_t ticks) { if (ticks > g_vclock) g_vclock = ticks; }
-int ss_sys_cs_try_take(uint64_t addr, unsigned thread) { (void)addr; (void)thread; return 1; }
+/* Issue #2970: the one section that the holder scenario contends for. cs_owner is the index of its holder (-1 when free); a waiter takes it when it is free. */
+static int cs_owner = -1;
+int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
+{
+    (void)addr;
+    if (cs_owner >= 0) return 0;
+    cs_owner = (int)thread;
+    return 1;
+}
+int ss_sys_cs_owner(uint64_t addr) { (void)addr; return cs_owner; }
 void ss_vfs_add_close_hook(int (*hook)(uint64_t h)) { (void)hook; }
 int ss_event_wait_state(uint64_t h, int consume) { (void)h; (void)consume; return -1; }
 int ss_event_wait_os(uint64_t h, uint32_t ms) { (void)h; (void)ms; return -1; }
@@ -7784,6 +7798,81 @@ static void scenario_boot_accounting_nested_callbacks(void)
     CHECK(T[1].loop_slices == NESTED_SLICES && T[1].wall_us > 0);
 }
 
+/* Issue #2970: the first thread waits for a critical section that the holder (thread 1) takes first. The holder needs CS_HOLDER_WORK_MS of processor time to leave it, while CS_SPINNERS
+ * ready threads (threads 2..4) spin in ss_loop_slice without progress until the waiter has the section. Each slice moves the fake wall clock by FW_SLICE_MS and is charged to the running
+ * thread. The holder is the only thread that can release the section. A round-robin among the four threads gives it a quarter of the processor, so the waiter waits four times the holder's
+ * processor time; the holder's turn at every other scheduler point halves that to two. The spinners keep their round-robin order: each runs the same number of loop iterations while the waiter waits. */
+#define CS_SPINNERS       3u
+#define CS_HOLDER_WORK_MS 40.0
+#define CS_MAX_RATIO      2.5
+#define CS_SECTION        0x16b6aa8u
+static int cs_done;
+static double cs_holder_ms;
+static uint64_t cs_spin_iterations[CS_SPINNERS + 2u];
+
+static void cs_holder(uint64_t arg)
+{
+    (void)arg;
+    CHECK(ss_sys_cs_try_take(CS_SECTION, cur) == 1);
+    while (cs_holder_ms < CS_HOLDER_WORK_MS) {
+        g_wall_ms += FW_SLICE_MS;
+        cs_holder_ms += FW_SLICE_MS;
+        ss_loop_slice();
+    }
+    cs_owner = -1;
+    ss_thread_wake_cs(CS_SECTION);
+}
+
+static void cs_spinner(uint64_t arg)
+{
+    while (!cs_done) {
+        g_wall_ms += FW_SLICE_MS;
+        cs_spin_iterations[arg]++;
+        ss_loop_slice();
+    }
+}
+
+static void scenario_cs_holder_gets_its_share(void)
+{
+    double start_ms, waited_ms, ratio;
+    unsigned i, waits;
+    int all_done = 0;
+    uint64_t before[CS_SPINNERS + 2u], lo = UINT64_MAX, hi = 0;
+
+    g_audio_playing = 1;
+    g_wall_ms = 100.0;
+    CHECK(ss_thread_spawn(cs_holder, 0) != 0);
+    for (i = 0; i < CS_SPINNERS; i++) CHECK(ss_thread_spawn(cs_spinner, i + 2u) != 0);
+    for (waits = 0; cs_owner != 1 && waits < 100000u; waits++) ss_thread_sleep("the holder takes the section", 1);
+    CHECK(cs_owner == 1);
+    for (i = 0; i < CS_SPINNERS + 2u; i++) before[i] = cs_spin_iterations[i];
+    start_ms = g_wall_ms;
+    ss_thread_wait_cs("EnterCriticalSection", CS_SECTION);
+    waited_ms = g_wall_ms - start_ms;
+    CHECK(cs_owner == 0);
+    for (i = 2; i < CS_SPINNERS + 2u; i++) {
+        uint64_t iterations = cs_spin_iterations[i] - before[i];
+
+        if (iterations < lo) lo = iterations;
+        if (iterations > hi) hi = iterations;
+    }
+    CHECK(lo > 0);
+    CHECK(hi - lo <= 1u);
+    cs_owner = -1;
+    cs_done = 1;
+    ratio = waited_ms / cs_holder_ms;
+    fprintf(stderr, "cs-holder: the waiter had the section after %.1f ms of fake wall time; the holder had %.1f ms of processor time (ratio %.2f, limit %.1f); the spinners ran %llu..%llu loop iterations\n",
+            waited_ms, cs_holder_ms, ratio, CS_MAX_RATIO, (unsigned long long)lo, (unsigned long long)hi);
+    CHECK(ratio <= CS_MAX_RATIO);
+    for (waits = 0; !all_done && waits < 100000u; waits++) {
+        all_done = 1;
+        for (i = 1; i <= CS_SPINNERS + 1u; i++)
+            if (!ss_thread_is_done(i)) all_done = 0;
+        if (!all_done) ss_thread_sleep("wait for the spinners", 1);
+    }
+    CHECK(all_done);
+}
+
 /* Issue #2999: the back edge of a spin-wait (ss_spin_tick) at depth 1 keeps the scheduler points of ss_loop_slice: a point that is not yet due (less than 0.8 ms after the last one) is skipped. */
 static void idle_body(uint64_t arg)
 {
@@ -7872,6 +7961,7 @@ int main(int argc, char **argv)
     else if (argc == 2 && strcmp(argv[1], "boot-splash-behind-spinning-first-thread") == 0) scenario_boot_splash_behind_spinning_first_thread(1);
     else if (argc == 2 && strcmp(argv[1], "boot-floor-keeps-higher-priority") == 0) scenario_boot_floor_keeps_higher_priority();
     else if (argc == 2 && strcmp(argv[1], "boot-first-wait-ready-workers") == 0) scenario_boot_first_wait_ready_workers();
+    else if (argc == 2 && strcmp(argv[1], "cs-holder-gets-its-share") == 0) scenario_cs_holder_gets_its_share();
     else if (argc == 2 && strcmp(argv[1], "boot-accounting") == 0) scenario_boot_accounting();
     else if (argc == 2 && strcmp(argv[1], "boot-accounting-nested-callbacks") == 0) scenario_boot_accounting_nested_callbacks();
     else if (argc == 2 && strcmp(argv[1], "spin-keeps-loop-interval") == 0) scenario_spin_keeps_the_loop_interval();
@@ -8060,6 +8150,21 @@ fn boot_accounting_records_the_depth_of_nested_callbacks() {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr),
     );
+}
+
+/// Issue #2970: a thread that waits for a critical section gets it within a bounded share of the holder's processor time, while ready threads spin without progress.
+#[test]
+fn critical_section_holder_keeps_its_share_while_a_thread_waits_for_it() {
+    let run = run_native_thread_harness_output("cs_holder", "cs-holder-gets-its-share");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the holder of a section did not get its share (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+    );
+    assert!(stderr.contains("cs-holder: the waiter had the section"), "{stderr}");
 }
 
 /// Issue #2999: the back edge of a spin-wait keeps the scheduler points of ss_loop_slice at depth 1, and inside a callback it gives the processor only after
@@ -9513,6 +9618,7 @@ const C_MSGBOX_HARNESS: &str = r#"
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -9680,13 +9786,21 @@ ss_tmsg ss_thread_queue_remove(ss_tqueue *q, int pos)
     return m;
 }
 
-/* the message another thread sent to a window of this thread (the sent queue of ss_thread.c): one, handed out by the next retrieval of ss_win_process_sent */
+/* the message another thread sent to a window of this thread (the sent queue of ss_thread.c): one, handed out by the next retrieval of ss_win_process_sent.
+ * The box an OS worker sends to thread 0 (ss_thread_send in suite_osbox) is handed out first, once. */
 static ss_sent g_sent;
 static int g_sent_pending;
 
+/* the request an OS worker sends to thread 0 (ss_thread_send, C_MSGBOX_SCHED_STUBS): handed out once */
+ss_sent *g_fwd;
+
 ss_sent *ss_thread_dequeue_sent(unsigned idx)
 {
+    ss_sent *f;
+
     (void)idx;
+    f = __atomic_exchange_n(&g_fwd, (ss_sent *)0, __ATOMIC_ACQ_REL);
+    if (f) return f;
     if (!g_sent_pending) return NULL;
     g_sent_pending = 0;
     return &g_sent;
@@ -10430,21 +10544,91 @@ static void suite_storagenotice(void)
     CHECK(ss_msgbox_storage_notice_take() == 0);
 }
 
-/* a guest's MessageBox on an OS worker thread stops by name (the child process ends with 0 at the stop, see ss_stop) */
-static void suite_osstop(void)
-{
-    int st = 0;
-    pid_t pid = fork();
+/* Issue #3127: a guest's MessageBoxW and MessageBoxA on an OS worker thread are sent to thread 0. The worker's calls wait; the owner's retrieval (ss_win_process_sent, called
+ * here as the owner's loop does) shows each box and takes the Enter of the script, and the worker's calls return IDOK with the box drawn in the owner. Nothing stops. */
+static uint16_t g_wt[64], g_wc[64];
+static char g_at[8] = "t", g_ac[8] = "c";
+static uint64_t g_worker_w, g_worker_a, g_wtype;
 
-    CHECK(pid >= 0);
-    if (pid == 0) {
-        g_expect_stop = 1;
-        ss_is_os_worker = 1;
-        (void)call_box(0, 0, "t", "c");
-        _exit(3);
+static void *os_thread_box(void *arg)
+{
+    (void)arg;
+    ss_is_os_worker = 1;
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)g_wt;
+    R[8] = (uint64_t)(uintptr_t)g_wc;
+    R[9] = g_wtype;
+    ss_imp_MessageBoxW();
+    g_worker_w = R[0];
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)g_at;
+    R[8] = (uint64_t)(uintptr_t)g_ac;
+    R[9] = g_wtype;
+    ss_imp_MessageBoxA();
+    g_worker_a = R[0];
+    ss_is_os_worker = 0;
+    return NULL;
+}
+
+static void suite_osbox(void)
+{
+    static const step enter[2] = { { OP_KEY, 0, 0x0D, 0 }, { OP_KEY, 0, 0x0D, 0 } };
+    pthread_t t;
+    unsigned round, spins;
+    int k;
+
+    wstr(g_wt, "t");
+    wstr(g_wc, "c");
+    set_script(enter, 2);
+    R[4] = (uint64_t)(uintptr_t)&gstack[256];
+    CHECK(pthread_create(&t, NULL, os_thread_box, NULL) == 0);
+    for (round = 0; round < 2; round++) {
+        for (spins = 0; __atomic_load_n(&g_fwd, __ATOMIC_ACQUIRE) == NULL; spins++) {
+            CHECK(spins < 10000000u);
+            sched_yield();
+        }
+        g_outer = 0;
+        ss_win_process_sent("test");
+        k = last_snap(g_outer);
+        CHECK(k >= 0);
+        CHECK(snaps[k].n == 3u);
+        CHECK(strcmp(snaps[k].texts[0], "c") == 0 && strcmp(snaps[k].texts[1], "t") == 0 && strcmp(snaps[k].texts[2], "OK") == 0);
     }
-    CHECK(waitpid(pid, &st, 0) == pid);
-    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(g_worker_w == 1u);
+    CHECK(g_worker_a == 1u);
+    CHECK(cur == 2);
+}
+
+/* Issue #3127: no thread scheduler is linked, so the box cannot be sent: the call answers 0 (the failure of the page) and writes one line to stderr. Nothing is shown. */
+static void suite_osnosched(void)
+{
+    pthread_t t;
+
+    wstr(g_wt, "t");
+    wstr(g_wc, "c");
+    R[4] = (uint64_t)(uintptr_t)&gstack[256];
+    CHECK(pthread_create(&t, NULL, os_thread_box, NULL) == 0);
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(g_worker_w == 0u);
+    CHECK(g_worker_a == 0u);
+    CHECK(ss_win_count() == 0);
+}
+
+/* Issue #3127: a button set the page does not list is refused on the worker (0 and one stderr line per call); the owner thread is not asked, so the run is not stopped. */
+static void suite_osbadtype(void)
+{
+    pthread_t t;
+
+    wstr(g_wt, "t");
+    wstr(g_wc, "c");
+    g_wtype = 7;
+    R[4] = (uint64_t)(uintptr_t)&gstack[256];
+    CHECK(pthread_create(&t, NULL, os_thread_box, NULL) == 0);
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(g_worker_w == 0u);
+    CHECK(g_worker_a == 0u);
+    CHECK(ss_win_count() == 0);
 }
 
 int main(int argc, char **argv)
@@ -10466,7 +10650,9 @@ int main(int argc, char **argv)
     else if (strcmp(suite, "sendmsg") == 0) suite_sendmsg();
     else if (strcmp(suite, "sentmsg") == 0) suite_sentmsg();
     else if (strcmp(suite, "osnotice") == 0) suite_osnotice();
-    else if (strcmp(suite, "osstop") == 0) suite_osstop();
+    else if (strcmp(suite, "osbox") == 0) suite_osbox();
+    else if (strcmp(suite, "osnosched") == 0) suite_osnosched();
+    else if (strcmp(suite, "osbadtype") == 0) suite_osbadtype();
     else if (strcmp(suite, "storagenotice") == 0) suite_storagenotice();
     else if (strcmp(suite, "title") == 0) suite_title();
     else {
@@ -10477,14 +10663,56 @@ int main(int argc, char **argv)
 }
 "#;
 
+/// The scheduler of ss_thread.c as the box of an OS worker needs it (ss_thread_send, ss_thread_wait_sent, ss_thread_sent_done): the request goes to thread 0,
+/// the worker waits until the owner's retrieval sets its done flag. Linked only by the runs with a scheduler (run_msgbox_suite_with); without them ss_wall_ia2.c
+/// finds no scheduler and answers 0 with a stderr line.
+const C_MSGBOX_SCHED_STUBS: &str = r#"
+#include <sched.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#include "ss_thread.h"
+
+extern ss_sent *g_fwd;
+
+void ss_thread_send(unsigned to, ss_sent *s)
+{
+    if (to != 0u) abort();
+    __atomic_store_n(&g_fwd, s, __ATOMIC_RELEASE);
+}
+
+void ss_thread_wait_sent(const char *api, ss_sent *s, unsigned to)
+{
+    (void)api;
+    (void)to;
+    while (!__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) sched_yield();
+}
+
+void ss_thread_sent_done(ss_sent *s)
+{
+    __atomic_store_n(&s->done, 1, __ATOMIC_RELEASE);
+}
+"#;
+
 fn run_msgbox_suite(suite: &str) {
+    run_msgbox_suite_with(suite, true);
+}
+
+/// Builds the message box harness (with C_MSGBOX_SCHED_STUBS when `scheduler`) and runs `suite`; returns the run's stderr.
+fn run_msgbox_suite_with(suite: &str, scheduler: bool) -> String {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
     let base = env::temp_dir().join(format!("ss_msgbox_{}_{suite}", std::process::id()));
     let c_path = base.with_extension("c");
+    let sched_path = base.with_extension("sched.c");
     let bin_path = base.with_extension("bin");
-    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+    let _cleanup = TempFiles(vec![c_path.clone(), sched_path.clone(), bin_path.clone()]);
 
     fs::write(&c_path, C_MSGBOX_HARNESS).expect("write C message box harness");
+    let mut sources = vec![c_path.clone()];
+    if scheduler {
+        fs::write(&sched_path, C_MSGBOX_SCHED_STUBS).expect("write C scheduler stubs");
+        sources.push(sched_path.clone());
+    }
     let compile = Command::new("cc")
         .args([
             "-std=gnu11",
@@ -10497,7 +10725,7 @@ fn run_msgbox_suite(suite: &str) {
             "-pthread",
         ])
         .arg(format!("-I{}", runtime_dir.display()))
-        .arg(&c_path)
+        .args(&sources)
         .arg(runtime_dir.join("ss_win.c"))
         .arg(runtime_dir.join("ss_class.c"))
         .arg(runtime_dir.join("ss_input.c"))
@@ -10528,6 +10756,7 @@ fn run_msgbox_suite(suite: &str) {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr),
     );
+    String::from_utf8_lossy(&run.stderr).into_owned()
 }
 
 #[test]
@@ -10605,9 +10834,46 @@ fn msgbox_modal_notice_from_an_os_worker_thread_is_not_stopped_and_leaves_the_ow
     run_msgbox_suite("osnotice");
 }
 
+/// Issue #3127: a guest's MessageBoxW and MessageBoxA on an OS worker thread are shown by the owner thread, and the worker gets the answer (IDOK).
 #[test]
-fn msgbox_modal_box_from_an_os_worker_thread_stops_by_name() {
-    run_msgbox_suite("osstop");
+fn msgbox_modal_box_from_an_os_worker_thread_is_shown_by_the_owner_thread_and_answered() {
+    run_msgbox_suite("osbox");
+}
+
+/// Issue #3127: with no thread scheduler the box cannot be sent to the owner thread: the call answers 0 and writes one line per call to stderr; nothing stops.
+#[test]
+fn msgbox_modal_box_from_an_os_worker_thread_without_a_scheduler_answers_zero_and_logs_a_line() {
+    let stderr = run_msgbox_suite_with("osnosched", false);
+    assert_eq!(
+        stderr.matches("fle: MessageBoxW not shown (").count(),
+        1,
+        "stderr:\n{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("fle: MessageBoxA not shown (").count(),
+        1,
+        "stderr:\n{stderr}"
+    );
+}
+
+/// Issue #3127: a button set the page does not list is refused on an OS worker thread as well: the call answers 0 and writes one line per call to stderr, and nothing stops.
+#[test]
+fn msgbox_modal_box_from_an_os_worker_thread_with_an_unlisted_button_set_answers_zero_and_logs_a_line() {
+    let stderr = run_msgbox_suite_with("osbadtype", false);
+    assert_eq!(
+        stderr
+            .matches("fle: MessageBoxW not shown (uType holds a button set")
+            .count(),
+        1,
+        "stderr:\n{stderr}"
+    );
+    assert_eq!(
+        stderr
+            .matches("fle: MessageBoxA not shown (uType holds a button set")
+            .count(),
+        1,
+        "stderr:\n{stderr}"
+    );
 }
 
 /// Issue #2786 (WEB-07): a storage notice the page asked for is shown at the owner thread's next GetMessageW, and only once.
@@ -19613,17 +19879,6 @@ static int scan(unsigned opts, const void *text, uint64_t count, const char *fmt
 
 #define SCAN(text, fmt, ...) scan(0, text, (uint64_t)-1, fmt, (const uint64_t[]){ __VA_ARGS__ })
 
-static void expect_stop_scan(const char *text, const char *fmt, const uint64_t *args, unsigned opts)
-{
-    stop_api[0] = 0;
-    if (setjmp(stop_jmp) == 0) {
-        scan(opts, text, (uint64_t)-1, fmt, args);
-        fprintf(stderr, "FAIL __stdio_common_vsscanf returned\n");
-        exit(1);
-    }
-    CHECK(strcmp(stop_api, "__stdio_common_vsscanf") == 0);
-}
-
 int main(void)
 {
     int i = 0, j = 0, k = 0, rc;
@@ -19701,12 +19956,11 @@ int main(void)
 
     {
         const uint64_t too_small[2] = { (uint64_t)(uintptr_t)buf, 4 };
-        expect_stop_scan("abcd", "%s", too_small, OPT_SECURE);
+        rc = scan(OPT_SECURE, "abcd", (uint64_t)-1, "%s", too_small);
+        CHECK(rc == -1);
     }
-    {
-        const uint64_t arg[1] = { (uint64_t)(uintptr_t)buf };
-        expect_stop_scan("1", "%q", arg, 0);
-    }
+    rc = SCAN("1", "%q", (uint64_t)(uintptr_t)buf);
+    CHECK(rc == 0);
     return 0;
 }
 "#;
@@ -20932,5 +21186,261 @@ fn heartcore_named_stops_are_the_documented_set() {
     assert_eq!(
         names, expected,
         "named stops of the HeartCore walls (ss_wall_heartcore.c, ss_wall_net.c, ss_user_nowin.c)"
+    );
+}
+
+/// Issue #3114: the stop line of ExitProcess keeps its text and adds the last GetFileAttributesW and GetProcAddress results, each with its
+/// return value and GetLastError. ss_vfs.c, ss_modules.c and ss_proc.c are linked with ss_load.c; the rest of the runtime stays unresolved.
+const C_EXIT_TRACE_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_modules.h"
+#include "ss_load.h"
+#include "ss_proc.h"
+#include "ss_vfs.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+static uint32_t g_last_err;
+static uint16_t g_wbuf[256];
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_stop_process_end(const char *api, const char *why)
+{
+    printf("STOP %s: %s\n", api, why);
+    exit(0);
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_err = code;
+}
+
+uint32_t ss_get_last_error(void)
+{
+    return g_last_err;
+}
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = ss_w_len(s);
+    uint16_t *out;
+
+    if (n > maxlen) ss_stop(api, "too long");
+    out = (uint16_t *)malloc((n + 1u) * sizeof(uint16_t));
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof(uint16_t));
+    if (len) *len = n;
+    return out;
+}
+
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+int ss_w_icmp(const uint16_t *a, size_t an, const uint16_t *b, size_t bn)
+{
+    size_t i, n = an < bn ? an : bn;
+    for (i = 0; i < n; i++) {
+        uint16_t x = ss_w_fold(a[i]), y = ss_w_fold(b[i]);
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return an < bn ? -1 : (an > bn ? 1 : 0);
+}
+
+int ss_win_api_trace_on(void)
+{
+    return 0;
+}
+
+typedef struct {
+    const uint16_t *ptr;
+    size_t len;
+} ss_rt_wslice;
+
+static int is_sep16(uint16_t c)
+{
+    return c == '\\' || c == '/';
+}
+
+int32_t ss_rt_is_windows_device(const uint16_t *c, size_t cl)
+{
+    static const char *const names[] = { "CON", "PRN", "AUX", "NUL" };
+    size_t k, i;
+    for (k = 0; k < sizeof names / sizeof names[0]; k++) {
+        size_t nl = strlen(names[k]);
+        if (cl != nl) continue;
+        for (i = 0; i < nl && ss_w_fold(c[i]) == ss_w_fold((uint16_t)(unsigned char)names[k][i]); i++) {
+        }
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+
+int32_t ss_rt_path_parse(const uint16_t *s, size_t len, int32_t wild, const ss_rt_wslice *cwd, size_t cwd_n,
+                         ss_rt_wslice *out, size_t out_cap, size_t *out_n, int32_t *out_trail, int32_t *out_wild)
+{
+    size_t n = 0, i = 0, k;
+    *out_n = 0;
+    *out_trail = 0;
+    *out_wild = 0;
+    if (len == 0) return 1;
+    if (len >= 2 && s[1] == ':') {
+        if (len < 3 || ss_w_fold(s[0]) != 'c' || !is_sep16(s[2])) return 1;
+        i = 2;
+    } else if (is_sep16(s[0])) {
+        if (len >= 2 && is_sep16(s[1])) return 1;
+    } else {
+        for (k = 0; k < cwd_n; k++) {
+            if (n >= out_cap) return -1;
+            out[n++] = cwd[k];
+        }
+    }
+    while (i < len) {
+        size_t j = i, cl;
+        while (j < len && !is_sep16(s[j])) j++;
+        cl = j - i;
+        if (cl == 1 && s[i] == '.') {
+        } else if (cl == 2 && s[i] == '.' && s[i + 1] == '.') {
+            if (n > 0) n--;
+        } else if (cl > 0) {
+            size_t c;
+            if (cl > 255u) return 1;
+            for (c = 0; c < cl; c++) {
+                uint16_t ch = s[i + c];
+                if (ch < 32 || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == ':') return 1;
+                if (ch == '*' || ch == '?') {
+                    if (!wild || j != len) return 1;
+                    *out_wild = 1;
+                }
+            }
+            if (ss_rt_is_windows_device(s + i, cl)) return 1;
+            if (n >= out_cap) return -1;
+            out[n].ptr = s + i;
+            out[n].len = cl;
+            n++;
+        }
+        i = j + 1;
+    }
+    *out_n = n;
+    *out_trail = is_sep16(s[len - 1]) ? 1 : 0;
+    return 0;
+}
+
+static int wild_match16(const uint16_t *p, size_t pl, const uint16_t *s, size_t sl)
+{
+    while (pl > 0) {
+        if (p[0] == '*') {
+            size_t k;
+            for (k = 0; k <= sl; k++)
+                if (wild_match16(p + 1, pl - 1, s + k, sl - k)) return 1;
+            return 0;
+        }
+        if (sl == 0) return 0;
+        if (p[0] != '?' && ss_w_fold(p[0]) != ss_w_fold(s[0])) return 0;
+        p++;
+        pl--;
+        s++;
+        sl--;
+    }
+    return sl == 0;
+}
+
+int32_t ss_rt_wild_match(const uint16_t *pat, size_t plen, const uint16_t *name, size_t nlen)
+{
+    return wild_match16(pat, plen, name, nlen);
+}
+
+static uint64_t wstr(const char *s)
+{
+    size_t n = strlen(s), i;
+
+    for (i = 0; i <= n; i++) g_wbuf[i] = (uint16_t)s[i];
+    return (uint64_t)(uintptr_t)g_wbuf;
+}
+
+int main(void)
+{
+    uint64_t h;
+
+    R[1] = wstr("C:\\Missing\\absent.dll");
+    ss_imp_GetFileAttributesW();
+    CHECK((uint32_t)R[0] == 0xFFFFFFFFu);
+
+    R[1] = wstr("user32.dll");
+    ss_imp_LoadLibraryW();
+    h = R[0];
+    CHECK(h != 0u);
+
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)"IsTouchWindow";
+    ss_imp_GetProcAddress();
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 127u);
+
+    R[1] = 3;
+    ss_imp_ExitProcess();
+    return 1;
+}
+"#;
+
+#[test]
+fn exit_process_stop_line_carries_the_last_file_attribute_and_proc_address_results() {
+    let run = run_linked_c_harness_output(
+        "exit_trace",
+        C_EXIT_TRACE_HARNESS,
+        &["ss_load.c", "ss_modules.c", "ss_vfs.c", "ss_proc.c"],
+        "-O1",
+        &[],
+        &["-Wl,--unresolved-symbols=ignore-all"],
+        &[],
+    );
+
+    assert!(
+        run.status.success(),
+        "C harness `exit_trace` failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim_end(),
+        concat!(
+            r#"STOP ExitProcess: the program asked to end the process (exit code 3); stopped here, not exited; "#,
+            r#"GetFileAttributesW("C:\Missing\absent.dll") returned 0xffffffff, GetLastError 3; "#,
+            r#"GetProcAddress("user32.dll", "IsTouchWindow") returned 0x0, GetLastError 127"#,
+        ),
     );
 }

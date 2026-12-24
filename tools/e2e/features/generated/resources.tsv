@@ -1,11 +1,11 @@
 id	kind	name	source	how	nameSource
-settings/language/de	language	de	inputs/installer-files.tsv System\Languages\de.moe	System\Languages,  B	memory
-settings/language/es	language	es	inputs/installer-files.tsv System\Languages\es.moe	System\Languages,  B	memory
-settings/language/fr	language	fr	inputs/installer-files.tsv System\Languages\fr.moe	System\Languages,  B	memory
-settings/language/ja	language	ja	inputs/installer-files.tsv System\Languages\ja.moe	System\Languages,  B	memory
-settings/language/ko	language	ko	inputs/installer-files.tsv System\Languages\ko.moe	System\Languages,  B	memory
-settings/language/vi	language	vi	inputs/installer-files.tsv System\Languages\vi.moe	System\Languages,  B	memory
-settings/language/zh	language	zh	inputs/installer-files.tsv System\Languages\zh.moe	System\Languages,  B	memory
+settings/language/de	language	de	inputs/installer-files.tsv System\Languages\de.moe	System\Languages, 901087 B	memory
+settings/language/es	language	es	inputs/installer-files.tsv System\Languages\es.moe	System\Languages, 924258 B	memory
+settings/language/fr	language	fr	inputs/installer-files.tsv System\Languages\fr.moe	System\Languages, 766743 B	memory
+settings/language/ja	language	ja	inputs/installer-files.tsv System\Languages\ja.moe	System\Languages, 941838 B	memory
+settings/language/ko	language	ko	inputs/installer-files.tsv System\Languages\ko.moe	System\Languages, 918413 B	memory
+settings/language/vi	language	vi	inputs/installer-files.tsv System\Languages\vi.moe	System\Languages, 981698 B	memory
+settings/language/zh	language	zh	inputs/installer-files.tsv System\Languages\zh.moe	System\Languages, 848087 B	memory
 settings/theme/ash	theme	Ash	inputs/installer-files.tsv Artwork\Themes\Ash.flstheme	the .flstheme file of the theme (its name is the file name)	memory
 settings/theme/dedzii	theme	DEDZII	inputs/installer-files.tsv Artwork\Themes\DEDZII.flstheme	the .flstheme file of the theme (its name is the file name)	memory
 settings/theme/dedzii-light	theme	DEDZII Light	inputs/installer-files.tsv Artwork\Themes\DEDZII Light.flstheme	the .flstheme file of the theme (its name is the file name)	memory

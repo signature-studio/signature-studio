@@ -1,1818 +1,3593 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { FSM_THRESHOLDS } from '../../pm-work/project-bridge/src/config.ts';
+import { BOT_LOGINS, BRIDGE_CONFIG, FSM_THRESHOLDS } from '../../pm-work/project-bridge/src/config.ts';
 import {
-  createInitialIssueRecord,
   normalizeFailureSignature,
-  transition,
-} from '../../pm-work/project-bridge/src/state-machine.ts';
+  parseIssueTimeline,
+  parsePrTimeline,
+  reconcileIssue,
+} from '../../pm-work/project-bridge/src/policy.ts';
 
 const T0 = 1_765_000_000_000;
 const SHA = (i) => String(i).padStart(40, 'a');
 
-describe('FSM state-machine.ts', () => {
-  it('issue.opened launches trusted unblocked Task, parks blocked or untrusted issues', () => {
-    const ok = transition(
-      null,
-      101,
-      {
-        type: 'issue.opened',
-        isTask: true,
-        authorTrusted: true,
-        blockedBy: [],
-        nodeId: 'I_101',
-        killSwitch: false,
-      },
-      T0,
+const makeSnap = (overrides = {}) => ({
+  issueNumber: 101,
+  nodeId: 'I_101',
+  state: 'OPEN',
+  stateReason: null,
+  isTask: true,
+  authorTrusted: true,
+  hasNeedsOwnerLabel: false,
+  openBlockedBy: [],
+  projectItemId: 'PVTI_101',
+  projectStatus: 'Backlog',
+  comments: [],
+  commentsTruncated: false,
+  openPr: null,
+  ...overrides,
+});
+
+const makePr = (overrides = {}) => ({
+  prNumber: 501,
+  headRef: 'agent/issue-101',
+  headSha: SHA(1),
+  baseRef: 'main',
+  isDraft: false,
+  mergeable: 'MERGEABLE',
+  autoMergeEnabled: false,
+  inMergeQueue: false,
+  updatedAtMs: T0 - 60_000,
+  reviews: [],
+  reviewsTruncated: false,
+  checkRuns: [],
+  checkRunsTruncated: false,
+  comments: [],
+  commentsTruncated: false,
+  hasCodeQlAnnotations: false,
+  ...overrides,
+});
+
+const dispatchComment = (payload, createdAtMs) => ({
+  authorLogin: BOT_LOGINS.bridge,
+  body: `<!-- harness-v3:dispatch ${JSON.stringify(payload)} -->\nBridge V3 dispatch`,
+  createdAtMs,
+});
+
+const reportComment = (payload, createdAtMs) => ({
+  authorLogin: BOT_LOGINS.worker,
+  body: `<!-- harness-v3:report ${JSON.stringify(payload)} -->\nReport`,
+  createdAtMs,
+});
+
+const assertFullHaltEffects = (res, expectedReason) => {
+  assert.equal(res.haltedReason, expectedReason);
+  assert.equal(res.desiredStatus, 'Backlog');
+  assert.equal(
+    res.effects.some((e) => e.kind === 'add-label' && e.label === BRIDGE_CONFIG.needsOwnerLabel),
+    true,
+    `${expectedReason} halt must emit add-label needs-owner`,
+  );
+  assert.equal(
+    res.effects.some((e) => e.kind === 'set-project-status' && e.status === 'Backlog'),
+    true,
+    `${expectedReason} halt must emit set-project-status Backlog`,
+  );
+  assert.equal(
+    res.effects.some((e) => e.kind === 'post-comment' && e.body.includes(BRIDGE_CONFIG.haltMarkerPrefix)),
+    true,
+    `${expectedReason} halt must emit halt post-comment with haltMarkerPrefix`,
+  );
+  assert.equal(
+    res.effects.some((e) => e.kind === 'dispatch-worker'),
+    false,
+    `${expectedReason} halt must never dispatch worker`,
+  );
+};
+
+describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
+  it('enforces the 4-line owner invariant: closed->Done, blocked->Backlog, unblocked->Ready/In progress+worker, open PR->In review', () => {
+    const opened = reconcileIssue(makeSnap({ projectStatus: 'Ready' }), {
+      trigger: 'issue.opened',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(opened.desiredStatus, 'In progress');
+    assert.equal(opened.effects[0].kind, 'dispatch-worker');
+    assert.equal(opened.effects[0].attempt, 1);
+    assert.equal(opened.effects[0].modelTier, 'primary');
+    assert.equal(opened.effects[1].kind, 'set-project-status');
+    assert.equal(opened.effects[1].status, 'In progress');
+
+    const paused = reconcileIssue(makeSnap({ projectStatus: 'Backlog' }), {
+      trigger: 'issue.opened',
+      killSwitch: true,
+      nowMs: T0,
+    });
+    assert.equal(paused.desiredStatus, 'Ready');
+    assert.deepEqual(
+      paused.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
+      ['set-project-status:Ready'],
     );
-    assert.equal(ok.next.state, 'Running');
-    assert.equal(ok.next.attemptCount, 1);
-    assert.equal(ok.next.leaseExpiresAt, T0 + FSM_THRESHOLDS.leaseMs);
-    assert.equal(
-      ok.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'primary'),
-      true,
+
+    // Fake Ready with open blocker -> Backlog (never Ready!)
+    const fakeReady = reconcileIssue(makeSnap({ projectStatus: 'Ready', openBlockedBy: [50] }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(fakeReady.desiredStatus, 'Backlog');
+    assert.deepEqual(
+      fakeReady.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
+      ['set-project-status:Backlog'],
     );
+
+    const inReview = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: makePr({
+          checkRuns: [
+            {
+              id: 1,
+              name: BRIDGE_CONFIG.llmReviewCheckName,
+              status: 'in_progress',
+              conclusion: null,
+            },
+          ],
+        }),
+      }),
+      { trigger: 'pr.opened', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(inReview.desiredStatus, 'In review');
+    assert.deepEqual(
+      inReview.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
+      ['set-project-status:In review'],
+    );
+
+    // Closed completed trusted Task -> Done + pm replenish; closed with orphan PR -> close-orphan-pr
+    const closed = reconcileIssue(makeSnap({ state: 'CLOSED', stateReason: 'completed', projectStatus: 'In review' }), {
+      trigger: 'issue.closed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(closed.desiredStatus, 'Done');
     assert.equal(
-      ok.effects.some((e) => e.kind === 'set-project-status' && e.status === 'In progress'),
+      closed.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'replenish'),
       true,
     );
 
-    const paused = transition(
-      null,
-      102,
-      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: true },
-      T0,
-    );
-    assert.equal(paused.next.state, 'Ready');
+    const orphan = reconcileIssue(makeSnap({ state: 'CLOSED', projectStatus: 'Done', openPr: makePr() }), {
+      trigger: 'pr.opened',
+      killSwitch: false,
+      nowMs: T0,
+    });
     assert.equal(
-      paused.effects.some((e) => e.kind === 'dispatch-worker'),
+      orphan.effects.some((e) => e.kind === 'close-orphan-pr' && e.prNumber === 501),
+      true,
+    );
+  });
+
+  it('enforces trust-boundary negatives (L-111 / HRN-03): rejects untrusted reset, non-Task, untrusted author, blocked reset, and not_planned/untrusted replenish', () => {
+    // Untrusted sender cannot reset needs-owner task; trusted operator reset removes needs-owner and launches worker
+    const untrustedReset = reconcileIssue(makeSnap({ hasNeedsOwnerLabel: true, projectStatus: 'Backlog' }), {
+      trigger: 'operator.reset',
+      senderTrusted: false,
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      untrustedReset.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'remove-label'),
       false,
     );
 
-    const blocked = transition(
-      null,
-      103,
-      {
-        type: 'issue.opened',
-        isTask: true,
-        authorTrusted: true,
-        blockedBy: [50],
-        killSwitch: false,
-      },
-      T0,
-    );
-    assert.equal(blocked.next.state, 'Backlog');
-    assert.deepEqual(blocked.next.blockedBy, [50]);
+    const trustedReset = reconcileIssue(makeSnap({ hasNeedsOwnerLabel: true, projectStatus: 'Backlog' }), {
+      trigger: 'operator.reset',
+      senderTrusted: true,
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(trustedReset.desiredStatus, 'In progress');
     assert.equal(
-      blocked.effects.some((e) => e.kind === 'dispatch-worker'),
-      false,
-    );
-
-    const untrusted = transition(
-      null,
-      104,
-      {
-        type: 'issue.opened',
-        isTask: true,
-        authorTrusted: false,
-        blockedBy: [],
-        killSwitch: false,
-      },
-      T0,
-    );
-    assert.equal(untrusted.next.state, 'Backlog');
-    assert.equal(untrusted.effects.length, 0);
-
-    const nonTask = transition(
-      null,
-      105,
-      {
-        type: 'issue.opened',
-        isTask: false,
-        authorTrusted: true,
-        blockedBy: [],
-        killSwitch: false,
-      },
-      T0,
-    );
-    assert.equal(nonTask.next.state, 'Backlog');
-    assert.equal(nonTask.effects.length, 0);
-  });
-
-  it('worker.failed infra does NOT increment substantiveFailures and schedules retry alarm', () => {
-    const running = transition(
-      null,
-      200,
-      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
-      T0,
-    ).next;
-    const res = transition(
-      running,
-      200,
-      { type: 'worker.failed', stage: 'infra', summary: 'runner lost', killSwitch: false },
-      T0 + 5_000,
-    );
-    assert.equal(res.next.state, 'Ready');
-    assert.equal(res.next.substantiveFailures, 0);
-    assert.equal(res.next.consecutiveIdenticalFailures, 0);
-    assert.equal(res.next.modelTier, 'primary');
-    assert.equal(
-      res.effects.some(
-        (e) => e.kind === 'schedule-retry-alarm' && e.runAt === T0 + 5_000 + FSM_THRESHOLDS.infraRetryBackoffMs,
-      ),
+      trustedReset.effects.some((e) => e.kind === 'remove-label' && e.label === 'needs-owner'),
       true,
     );
-  });
+    assert.equal(
+      trustedReset.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'operator-reset'),
+      true,
+    );
 
-  it('identical-failure cap at 4 escalates ONCE to slow (L-113), then halts cleanly on 5th', () => {
-    let rec = transition(
-      null,
-      201,
-      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
-      T0,
-    ).next;
-
-    // Normalize equivalent signatures across timestamps/SHAs/line numbers
-    const s1 = normalizeFailureSignature('error at 2026-12-17T10:00:00Z sha deadbeef123 src/a.rs:42:5 123ms');
-    const s2 = normalizeFailureSignature('error at 2026-12-17T11:22:33Z sha cafebabe456 src/a.rs:99:1 888ms');
-    assert.equal(s1, s2);
-
-    // Failures 1..3: #3 triggers decompose
-    for (let i = 1; i <= 3; i++) {
-      const step = transition(
-        rec,
-        201,
-        {
-          type: 'worker.failed',
-          stage: 'judge',
-          summary: `compile err sha ${SHA(i)}`,
+    // Untrusted author or non-Task never launches even with trusted operator reset or project.moved_to_ready (L-111)
+    for (const bad of [makeSnap({ authorTrusted: false }), makeSnap({ isTask: false })]) {
+      for (const trig of ['operator.reset', 'project.moved_to_ready']) {
+        const r = reconcileIssue(bad, {
+          trigger: trig,
+          senderTrusted: true,
           killSwitch: false,
-        },
-        T0 + i * 1000,
-      );
-      rec = step.next;
-      assert.equal(rec.consecutiveIdenticalFailures, i);
-      if (i === 3) {
-        assert.equal(
-          step.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose'),
-          true,
-        );
-        assert.equal(rec.decomposeRequestCount, 1);
+          nowMs: T0,
+        });
+        assert.equal(r.effects.length, 0, `${trig} must reject non-Task / untrusted author`);
       }
     }
 
-    // Failure 4: escalates ONCE to slow (L-113)
-    const f4 = transition(
-      rec,
-      201,
-      {
-        type: 'worker.failed',
-        stage: 'judge',
-        summary: `compile err sha ${SHA(4)}`,
-        killSwitch: false,
-      },
-      T0 + 4000,
-    );
-    assert.equal(f4.next.state, 'Running');
-    assert.equal(f4.next.modelTier, 'slow_used');
+    // Blocked task rejects project.moved_to_ready and snaps to Backlog
+    const blockedMove = reconcileIssue(makeSnap({ openBlockedBy: [88], projectStatus: 'Ready' }), {
+      trigger: 'project.moved_to_ready',
+      senderTrusted: true,
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(blockedMove.desiredStatus, 'Backlog');
     assert.equal(
-      f4.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
-      true,
+      blockedMove.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
     );
 
-    // Failure 5: slow already used -> transitions cleanly to Halted
-    const f5 = transition(
-      f4.next,
-      201,
-      {
-        type: 'worker.failed',
-        stage: 'judge',
-        summary: `compile err sha ${SHA(5)}`,
-        killSwitch: false,
-      },
-      T0 + 5000,
-    );
-    assert.equal(f5.next.state, 'Halted');
-    assert.equal(f5.next.haltedReason, 'identical_failure');
-    assert.equal(
-      f5.effects.some((e) => e.kind === 'set-project-status' && e.status === 'Backlog'),
-      true,
-    );
-    assert.equal(
-      f5.effects.some((e) => e.kind === 'add-label' && e.label === 'needs-owner'),
-      true,
-    );
-    assert.equal(
-      f5.effects.some((e) => e.kind === 'post-comment'),
-      true,
-    );
-  });
-
-  it('substantive cap at 12 (distinct errors) escalates slow once, then halts; decompose capped at 3', () => {
-    let rec = transition(
-      null,
-      202,
-      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
-      T0,
-    ).next;
-
-    for (let i = 1; i <= 11; i++) {
-      const step = transition(
-        rec,
-        202,
+    // Non-stale in-flight worker run (<= 180m): BOTH project.moved_to_ready AND `@oc-bridge reset`
+    // comment MUST be no-ops with 0 dispatch-worker effects (and leave activeRun intact for cron!),
+    // while stale (> 180m) runs remain resettable!
+    const inFlightComments = [
+      dispatchComment(
         {
-          type: 'worker.failed',
-          stage: 'agent',
-          summary: `distinct-error-kind-${String.fromCharCode(64 + i)}`,
-          killSwitch: false,
+          target: 'worker',
+          issue: 101,
+          attempt: 1,
+          model_tier: 'primary',
+          idempotency_key: 'worker:101:1',
         },
-        T0 + i * 1000,
-      );
-      rec = step.next;
-      assert.equal(rec.state, 'Running');
-    }
-    assert.equal(rec.decomposeRequestCount, 3);
-    assert.equal(rec.substantiveFailures, 11);
-
-    // 12th substantive failure -> single-shot slow escalation
-    const f12 = transition(
-      rec,
-      202,
-      {
-        type: 'worker.failed',
-        stage: 'open-pr',
-        summary: 'distinct-error-kind-L',
-        killSwitch: false,
-      },
-      T0 + 12_000,
-    );
-    assert.equal(f12.next.state, 'Running');
-    assert.equal(f12.next.modelTier, 'slow_used');
-    assert.equal(
-      f12.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
-      true,
-    );
-
-    // 13th substantive failure -> Halted (substantive_cap)
-    const f13 = transition(
-      f12.next,
-      202,
-      {
-        type: 'worker.failed',
-        stage: 'diff-review',
-        summary: 'distinct-error-kind-M',
-        killSwitch: false,
-      },
-      T0 + 13_000,
-    );
-    assert.equal(f13.next.state, 'Halted');
-    assert.equal(f13.next.haltedReason, 'substantive_cap');
-  });
-
-  it('review.changes_requested deduplicates SHAs and halts on CR ping-pong cap (10 distinct SHAs)', () => {
-    let rec = transition(
-      null,
-      203,
-      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
-      T0,
-    ).next;
-
-    for (let i = 1; i <= 9; i++) {
-      rec = transition(rec, 203, { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(i) }, T0 + i * 100).next;
-      assert.equal(rec.state, 'InReview');
-      const cr = transition(
-        rec,
-        203,
-        { type: 'review.changes_requested', headSha: SHA(i), killSwitch: false },
-        T0 + i * 100 + 10,
-      );
-      assert.equal(cr.next.state, 'Running');
-      assert.equal(cr.next.changesRequestedShas.length, i);
-      rec = cr.next;
-    }
-
-    // Stale attempt-less pull_request webhook for already-CR'd SHA(9) while Running is ignored,
-    // as is a stale-attempt report; a matching current-attempt report reaches InReview cleanly.
-    const stalePrWhileRunning = transition(
-      rec,
-      203,
-      { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(9) },
-      T0 + 2000,
-    );
-    assert.equal(stalePrWhileRunning.next.state, 'Running');
-    assert.equal(stalePrWhileRunning.effects.length, 0);
-
-    const staleAttemptReport = transition(
-      rec,
-      203,
-      { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(9), attempt: rec.attemptCount - 1 },
-      T0 + 2005,
-    );
-    assert.equal(staleAttemptReport.next.state, 'Running');
-    assert.equal(staleAttemptReport.effects.length, 0);
-
-    // Duplicate SHA is ignored; stale SHA (different from activePrSha) is also ignored
-    rec = transition(
-      rec,
-      203,
-      { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(9), attempt: rec.attemptCount },
-      T0 + 2008,
-    ).next;
-    assert.equal(rec.state, 'InReview');
-    const dup = transition(
-      rec,
-      203,
-      { type: 'review.changes_requested', headSha: SHA(9), killSwitch: false },
-      T0 + 2010,
-    );
-    assert.equal(dup.effects.length, 0);
-    assert.equal(dup.next.state, 'InReview');
-
-    const staleCr = transition(
-      rec,
-      203,
-      { type: 'review.changes_requested', headSha: SHA(99), killSwitch: false },
-      T0 + 2020,
-    );
-    assert.equal(staleCr.effects.length, 0);
-    assert.equal(staleCr.next.state, 'InReview');
-    assert.equal(staleCr.next.changesRequestedShas.includes(SHA(99)), false);
-
-    // 10th distinct SHA escalates once to slow
-    rec = transition(rec, 203, { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(10) }, T0 + 3000).next;
-    const cr10 = transition(
-      rec,
-      203,
-      { type: 'review.changes_requested', headSha: SHA(10), killSwitch: false },
-      T0 + 3010,
-    );
-    assert.equal(cr10.next.state, 'Running');
-    assert.equal(cr10.next.modelTier, 'slow_used');
-    assert.equal(
-      cr10.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
-      true,
-    );
-
-    // 11th distinct SHA halts cleanly and clears activePrNumber so trusted operator reset works!
-    rec = transition(cr10.next, 203, { type: 'worker.pr_opened', prNumber: 500, headSha: SHA(11) }, T0 + 4000).next;
-    const cr11 = transition(
-      rec,
-      203,
-      { type: 'review.changes_requested', headSha: SHA(11), killSwitch: false },
-      T0 + 4010,
-    );
-    assert.equal(cr11.next.state, 'Halted');
-    assert.equal(cr11.next.haltedReason, 'cr_pingpong');
-    assert.equal(cr11.next.activePrNumber, null);
-    assert.equal(cr11.next.activePrSha, null);
-
-    // Operator reset and project.moved_to_ready both succeed on InReview-halted issue
-    const resetAfterCrHalt = transition(
-      cr11.next,
-      203,
-      { type: 'operator.reset', senderTrusted: true, killSwitch: false },
-      T0 + 4020,
-    );
-    assert.equal(resetAfterCrHalt.next.state, 'Running');
-    assert.equal(
-      resetAfterCrHalt.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'operator-reset'),
-      true,
-    );
-    const movedReadyAfterCrHalt = transition(
-      cr11.next,
-      203,
-      { type: 'project.moved_to_ready', senderTrusted: true, killSwitch: false },
-      T0 + 4030,
-    );
-    assert.equal(movedReadyAfterCrHalt.next.state, 'Running');
-  });
-
-  it('cron.lease_expired recovers >180m ghost runs, increments substantiveFailures, never wakes Halted', () => {
-    const running = transition(
-      null,
-      204,
-      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
-      T0,
-    ).next;
-
-    // Still within 180m window -> no-op
-    const early = transition(
-      running,
-      204,
-      { type: 'cron.lease_expired', killSwitch: false },
-      T0 + FSM_THRESHOLDS.staleRecoveryMs,
-    );
-    assert.equal(early.effects.length, 0);
-
-    // Past >180m -> recovers and increments substantiveFailures
-    const stale = transition(
-      running,
-      204,
-      { type: 'cron.lease_expired', killSwitch: false },
-      T0 + FSM_THRESHOLDS.staleRecoveryMs + 1,
-    );
-    assert.equal(stale.next.state, 'Running');
-    assert.equal(stale.next.substantiveFailures, 1);
-    assert.equal(
-      stale.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'stale-lease-recovery'),
-      true,
-    );
-
-    // Halted issue is never restarted by cron
-    const halted = {
-      ...running,
-      state: 'Halted',
-      haltedReason: 'identical_failure',
-      leaseExpiresAt: T0,
-    };
-    const cronHalted = transition(halted, 204, { type: 'cron.lease_expired', killSwitch: false }, T0 + 999_999_999);
-    assert.equal(cronHalted.next.state, 'Halted');
-    assert.equal(cronHalted.effects.length, 0);
-  });
-
-  it('trusted operator reset and blocker unblock resume halted/blocked tasks; untrusted ignored', () => {
-    const halted = {
-      ...createInitialIssueRecord(205, { isTask: true, authorTrusted: true }, T0),
-      state: 'Halted',
-      substantiveFailures: 12,
-      consecutiveIdenticalFailures: 4,
-      changesRequestedShas: [SHA(1)],
-      decomposeRequestCount: 3,
-      modelTier: 'slow_used',
-      haltedReason: 'identical_failure',
-    };
-
-    const untrusted = transition(
-      halted,
-      205,
-      { type: 'operator.reset', senderTrusted: false, killSwitch: false },
-      T0 + 100,
-    );
-    assert.equal(untrusted.next.state, 'Halted');
-    assert.equal(untrusted.effects.length, 0);
-
-    const reset = transition(halted, 205, { type: 'operator.reset', senderTrusted: true, killSwitch: false }, T0 + 200);
-    assert.equal(reset.next.state, 'Running');
-    assert.equal(reset.next.substantiveFailures, 0);
-    assert.equal(reset.next.consecutiveIdenticalFailures, 0);
-    assert.equal(reset.next.changesRequestedShas.length, 0);
-    assert.equal(reset.next.modelTier, 'primary');
-    assert.equal(reset.next.haltedReason, null);
-
-    // L-111: project.moved_to_ready and operator.reset reject untrusted author, non-Task, or open active PR
-    for (const badRec of [
-      createInitialIssueRecord(207, { isTask: true, authorTrusted: false }, T0),
-      createInitialIssueRecord(208, { isTask: false, authorTrusted: true }, T0),
-      { ...createInitialIssueRecord(209, { isTask: true, authorTrusted: true }, T0), activePrNumber: 999 },
-    ]) {
-      const m = transition(
-        badRec,
-        badRec.issueNumber,
-        { type: 'project.moved_to_ready', senderTrusted: true, killSwitch: false },
-        T0 + 10,
-      );
-      assert.equal(m.effects.length, 0);
-      const r = transition(
-        badRec,
-        badRec.issueNumber,
-        { type: 'operator.reset', senderTrusted: true, killSwitch: false },
-        T0 + 10,
-      );
-      assert.equal(r.effects.length, 0);
-    }
-
-    // Blocker unblock (fail-closed unless live needs-owner absence is verified)
-    const blocked = createInitialIssueRecord(206, { isTask: true, authorTrusted: true, blockedBy: [10, 20] }, T0);
-    const b1 = transition(
-      blocked,
-      206,
-      {
-        type: 'blocker.closed',
-        blockerNumber: 10,
-        fromNativeBlocking: false,
-        hasNeedsOwnerLabel: false,
-        killSwitch: false,
-      },
-      T0 + 10,
-    );
-    assert.equal(b1.next.state, 'Backlog');
-    assert.deepEqual(b1.next.blockedBy, [20]);
-    // Without live label verification (hasNeedsOwnerLabel omitted) or with needs-owner=true, Backlog stays held fail-closed
-    const b2Unverified = transition(
-      b1.next,
-      206,
-      { type: 'blocker.closed', blockerNumber: 20, fromNativeBlocking: false, killSwitch: false },
-      T0 + 15,
-    );
-    assert.equal(b2Unverified.next.state, 'Backlog');
-    assert.equal(b2Unverified.effects.length, 0);
-    const b2NeedsOwner = transition(
-      b1.next,
-      206,
-      {
-        type: 'blocker.closed',
-        blockerNumber: 20,
-        fromNativeBlocking: false,
-        hasNeedsOwnerLabel: true,
-        killSwitch: false,
-      },
-      T0 + 16,
-    );
-    assert.equal(b2NeedsOwner.next.state, 'Backlog');
-    assert.equal(b2NeedsOwner.effects.length, 0);
-    const b2 = transition(
-      b1.next,
-      206,
-      {
-        type: 'blocker.closed',
-        blockerNumber: 20,
-        fromNativeBlocking: false,
-        hasNeedsOwnerLabel: false,
-        killSwitch: false,
-      },
-      T0 + 20,
-    );
-    assert.equal(b2.next.state, 'Running');
-    assert.deepEqual(b2.next.blockedBy, []);
-  });
-
-  it('issue.closed enforces HRN-03: replenish ONLY on completed + Task + trusted author', () => {
-    const trustedTask = createInitialIssueRecord(300, { isTask: true, authorTrusted: true }, T0);
-    const completed = transition(
-      trustedTask,
-      300,
-      { type: 'issue.closed', stateReason: 'completed', killSwitch: false },
-      T0 + 10,
-    );
-    assert.equal(completed.next.state, 'Done');
-    assert.equal(
-      completed.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'replenish'),
-      true,
-    );
-    assert.equal(
-      completed.effects.some((e) => e.kind === 'unblock-dependents' && e.closedIssue === 300),
-      true,
-    );
-
-    // not_planned -> NO replenish
-    const notPlanned = transition(
-      trustedTask,
-      300,
-      { type: 'issue.closed', stateReason: 'not_planned', killSwitch: false },
-      T0 + 10,
-    );
-    assert.equal(notPlanned.next.state, 'Done');
-    assert.equal(
-      notPlanned.effects.some((e) => e.kind === 'dispatch-pm'),
-      false,
-    );
-
-    // untrusted author -> NO replenish
-    const untrusted = createInitialIssueRecord(301, { isTask: true, authorTrusted: false }, T0);
-    const closedUntrusted = transition(
-      untrusted,
-      301,
-      { type: 'issue.closed', stateReason: 'completed', killSwitch: false },
-      T0 + 10,
-    );
-    assert.equal(
-      closedUntrusted.effects.some((e) => e.kind === 'dispatch-pm'),
-      false,
-    );
-
-    // non-Task -> NO replenish
-    const nonTask = createInitialIssueRecord(302, { isTask: false, authorTrusted: true }, T0);
-    const closedNonTask = transition(
-      nonTask,
-      302,
-      { type: 'issue.closed', stateReason: 'completed', killSwitch: false },
-      T0 + 10,
-    );
-    assert.equal(
-      closedNonTask.effects.some((e) => e.kind === 'dispatch-pm'),
-      false,
-    );
-  });
-
-  it('ci.failed, pr.dequeued, review.approved, pr.closed_unmerged, and pm.decomposed obey guards', () => {
-    const inReview = {
-      ...createInitialIssueRecord(400, { isTask: true, authorTrusted: true }, T0),
-      state: 'InReview',
-      activePrNumber: 900,
-      activePrSha: SHA(1),
-    };
-
-    // Non-blocking Auto-Merge Gate failure ignored
-    const ignCi = transition(
-      inReview,
-      400,
-      { type: 'ci.failed', headSha: SHA(1), checkName: 'Auto-Merge Gate', killSwitch: false },
-      T0,
-    );
-    assert.equal(ignCi.effects.length, 0);
-
-    // Real CI failure launches worker
-    const realCi = transition(
-      inReview,
-      400,
-      { type: 'ci.failed', headSha: SHA(1), checkName: 'Merge Gate (app-ci)', killSwitch: false },
-      T0,
-    );
-    assert.equal(realCi.next.state, 'Running');
-    assert.equal(realCi.next.substantiveFailures, 1);
-
-    // Manual dequeue ignored; 1st clean+green+approved dequeue emits auto-merge-recheck (MAX_MQ_RECHECK_PER_SHA=1);
-    // 2nd dequeue on same SHA or dirty conflict escalates to merge-conflict worker launch
-    const manualDq = transition(inReview, 400, { type: 'pr.dequeued', reason: 'MANUAL', killSwitch: false }, T0);
-    assert.equal(manualDq.effects.length, 0);
-    const firstCleanDq = transition(
-      inReview,
-      400,
-      {
-        type: 'pr.dequeued',
-        reason: 'MERGE_CONFLICT',
-        headSha: SHA(1),
-        dirty: false,
-        allRequiredGreen: true,
-        pmApproved: true,
-        priorMqRecheckCount: 0,
-        killSwitch: false,
-      },
-      T0,
-    );
-    assert.equal(firstCleanDq.next.state, 'InReview');
-    assert.equal(
-      firstCleanDq.effects.some((e) => e.kind === 'dispatch-review' && e.mode === 'auto-merge-recheck'),
-      true,
-    );
-    const secondDq = transition(
-      inReview,
-      400,
-      {
-        type: 'pr.dequeued',
-        reason: 'MERGE_CONFLICT',
-        headSha: SHA(1),
-        dirty: false,
-        allRequiredGreen: true,
-        pmApproved: true,
-        priorMqRecheckCount: 1,
-        killSwitch: false,
-      },
-      T0,
-    );
-    assert.equal(secondDq.next.state, 'Running');
-    assert.equal(
-      secondDq.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'merge-conflict'),
-      true,
-    );
-    const dirtyDq = transition(
-      inReview,
-      400,
-      { type: 'pr.dequeued', reason: 'MERGE_CONFLICT', headSha: SHA(1), dirty: true, killSwitch: false },
-      T0,
-    );
-    assert.equal(dirtyDq.next.state, 'Running');
-
-    // review.approved emits auto-merge-recheck
-    const approved = transition(
-      inReview,
-      400,
-      { type: 'review.approved', headSha: SHA(1), allRequiredGreen: true, killSwitch: false },
-      T0,
-    );
-    assert.equal(
-      approved.effects.some((e) => e.kind === 'dispatch-review' && e.mode === 'auto-merge-recheck'),
-      true,
-    );
-
-    // pr.closed_unmerged clears PR and re-launches
-    const closedPr = transition(inReview, 400, { type: 'pr.closed_unmerged', issueOpen: true, killSwitch: false }, T0);
-    assert.equal(closedPr.next.activePrNumber, null);
-    assert.equal(closedPr.next.state, 'Running');
-
-    // pm.decomposed moves to Backlog with prereqs and clears stale activePrNumber/activePrSha so blocker.closed & operator.reset work
-    const dec = transition(inReview, 400, { type: 'pm.decomposed', prereqNumbers: [401, 402], killSwitch: false }, T0);
-    assert.equal(dec.next.state, 'Backlog');
-    assert.deepEqual(dec.next.blockedBy, [401, 402]);
-    assert.equal(dec.next.pmDecomposedCount, 1);
-    assert.equal(dec.next.activePrNumber, null);
-    assert.equal(dec.next.activePrSha, null);
-
-    // #2649/#2450/#2516 regression: pm.done(prereqs) clears activePrNumber so closing the sole prereq launches a worker
-    const decDone = transition(
-      { ...inReview, state: 'Running', lastInfraSignature: 'runner', consecutiveInfraFailures: 2 },
-      400,
-      { type: 'pm.done', prereqNumbers: [405], killSwitch: false },
-      T0 + 5,
-    );
-    assert.equal(decDone.next.state, 'Backlog');
-    assert.equal(decDone.next.activePrNumber, null);
-    assert.equal(decDone.next.activePrSha, null);
-    assert.equal(decDone.next.lastInfraSignature, null);
-    assert.equal(decDone.next.consecutiveInfraFailures, 0);
-    const unblockedAfterDecompose = transition(
-      decDone.next,
-      400,
-      {
-        type: 'blocker.closed',
-        blockerNumber: 405,
-        liveOpenBlockedBy: [],
-        fromNativeBlocking: true,
-        hasNeedsOwnerLabel: false,
-        killSwitch: false,
-      },
-      T0 + 8,
-    );
-    assert.equal(unblockedAfterDecompose.next.state, 'Running');
-    assert.equal(
-      unblockedAfterDecompose.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'unblocked'),
-      true,
-    );
-
-    const runningForPm = {
-      ...createInitialIssueRecord(401, { isTask: true, authorTrusted: true }, T0),
-      state: 'Running',
-    };
-    const decPaused = transition(
-      runningForPm,
-      401,
-      { type: 'pm.decomposed', prereqNumbers: [], killSwitch: true },
-      T0 + 10,
-    );
-    assert.equal(decPaused.next.state, 'Ready');
-    assert.equal(
-      decPaused.effects.some((e) => e.kind === 'dispatch-worker'),
-      false,
-    );
-  });
-
-  it('issue.typed never relaunches Done/Halted or downgrades active issues; issue.reopened restarts Done cleanly', () => {
-    const doneRec = {
-      ...createInitialIssueRecord(601, { isTask: true, authorTrusted: true }, T0),
-      state: 'Done',
-      substantiveFailures: 5,
-    };
-    const typedDone = transition(
-      doneRec,
-      601,
-      { type: 'issue.typed', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
-      T0 + 100,
-    );
-    assert.equal(typedDone.next.state, 'Done');
-    assert.equal(typedDone.effects.length, 0);
-
-    const haltedRec = {
-      ...createInitialIssueRecord(602, { isTask: true, authorTrusted: true }, T0),
-      state: 'Halted',
-      haltedReason: 'needs_owner',
-    };
-    const typedHalted = transition(
-      haltedRec,
-      602,
-      { type: 'issue.typed', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
-      T0 + 100,
-    );
-    assert.equal(typedHalted.next.state, 'Halted');
-    assert.equal(typedHalted.effects.length, 0);
-
-    const runningRec = {
-      ...createInitialIssueRecord(603, { isTask: true, authorTrusted: true }, T0),
-      state: 'Running',
-    };
-    const nonTaskTypedRunning = transition(
-      runningRec,
-      603,
-      { type: 'issue.typed', isTask: false, authorTrusted: false, blockedBy: [], killSwitch: false },
-      T0 + 100,
-    );
-    assert.equal(nonTaskTypedRunning.next.state, 'Running');
-    assert.equal(nonTaskTypedRunning.effects.length, 0);
-
-    // Reopening a Done issue resets cycle counters and relaunches when trusted & unblocked
-    const reopenedDone = transition(
-      doneRec,
-      601,
-      { type: 'issue.reopened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
-      T0 + 200,
-    );
-    assert.equal(reopenedDone.next.state, 'Running');
-    assert.equal(reopenedDone.next.substantiveFailures, 0);
-    assert.equal(
-      reopenedDone.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'reopened'),
-      true,
-    );
-  });
-
-  it('operator.sendback strictly obeys HARNESS_V3 §2/§3 (InReview/Running only; never wakes Backlog or Halted)', () => {
-    const blockedBacklog = createInitialIssueRecord(501, { isTask: true, authorTrusted: true, blockedBy: [10] }, T0);
-    const rBlocked = transition(
-      blockedBacklog,
-      501,
-      { type: 'operator.sendback', senderTrusted: true, killSwitch: false },
-      T0,
-    );
-    assert.equal(rBlocked.next.state, 'Backlog');
-    assert.equal(rBlocked.effects.length, 0);
-
-    const haltedNeedsOwner = {
-      ...createInitialIssueRecord(502, { isTask: true, authorTrusted: true }, T0),
-      state: 'Halted',
-      haltedReason: 'needs_owner',
-    };
-    const rHalted = transition(
-      haltedNeedsOwner,
-      502,
-      { type: 'operator.sendback', senderTrusted: true, killSwitch: false },
-      T0,
-    );
-    assert.equal(rHalted.next.state, 'Halted');
-    assert.equal(rHalted.next.haltedReason, 'needs_owner');
-    assert.equal(rHalted.effects.length, 0);
-
-    const readyUnblocked = {
-      ...createInitialIssueRecord(503, { isTask: true, authorTrusted: true }, T0),
-      state: 'Ready',
-    };
-    const rReady = transition(
-      readyUnblocked,
-      503,
-      { type: 'operator.sendback', senderTrusted: true, killSwitch: false },
-      T0,
-    );
-    assert.equal(rReady.next.state, 'Ready');
-    assert.equal(rReady.effects.length, 0);
-
-    const inReview = {
-      ...createInitialIssueRecord(504, { isTask: true, authorTrusted: true }, T0),
-      state: 'InReview',
-      activePrNumber: 905,
-      activePrSha: SHA(2),
-    };
-    const rInReview = transition(
-      inReview,
-      504,
-      { type: 'operator.sendback', senderTrusted: true, killSwitch: false },
-      T0,
-    );
-    assert.equal(rInReview.next.state, 'Running');
-    assert.equal(
-      rInReview.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'operator-sendback'),
-      true,
-    );
-
-    // Running with active unexpired lease -> rejected (no duplicate concurrent worker launch!)
-    const runningInFlight = {
-      ...createInitialIssueRecord(505, { isTask: true, authorTrusted: true }, T0),
-      state: 'Running',
-      leaseExpiresAt: T0 + FSM_THRESHOLDS.leaseMs,
-    };
-    const rInFlight = transition(
-      runningInFlight,
-      505,
-      { type: 'operator.sendback', senderTrusted: true, killSwitch: false },
-      T0 + 10_000,
-    );
-    assert.equal(rInFlight.next.state, 'Running');
-    assert.equal(rInFlight.effects.length, 0);
-
-    // Running after lease expires -> allowed to relaunch via operator.sendback
-    const rExpiredLease = transition(
-      runningInFlight,
-      505,
-      { type: 'operator.sendback', senderTrusted: true, killSwitch: false },
-      T0 + FSM_THRESHOLDS.leaseMs + 1,
-    );
-    assert.equal(rExpiredLease.next.state, 'Running');
-    assert.equal(
-      rExpiredLease.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'operator-sendback'),
-      true,
-    );
-
-    // Untrusted sender rejected even in InReview
-    const rUntrusted = transition(
-      inReview,
-      504,
-      { type: 'operator.sendback', senderTrusted: false, killSwitch: false },
-      T0,
-    );
-    assert.equal(rUntrusted.next.state, 'InReview');
-    assert.equal(rUntrusted.effects.length, 0);
-  });
-
-  it('pr.dequeued with killSwitch:true keeps clean InReview PR in InReview; worker.pr_opened rejects Halted/Backlog/Ready/Done', () => {
-    const inReview = {
-      ...createInitialIssueRecord(701, { isTask: true, authorTrusted: true }, T0),
-      state: 'InReview',
-      activePrNumber: 910,
-      activePrSha: SHA(3),
-    };
-
-    const cleanKsDq = transition(
-      inReview,
-      701,
-      {
-        type: 'pr.dequeued',
-        reason: 'MERGE_CONFLICT',
-        headSha: SHA(3),
-        dirty: false,
-        allRequiredGreen: true,
-        pmApproved: true,
-        priorMqRecheckCount: 0,
-        killSwitch: true,
-      },
-      T0 + 50,
-    );
-    assert.equal(cleanKsDq.next.state, 'InReview');
-    assert.equal(
-      cleanKsDq.effects.some((e) => e.kind === 'defer-review-recheck' && e.prNumber === 910 && e.headSha === SHA(3)),
-      true,
-    );
-    assert.equal(
-      cleanKsDq.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'dispatch-review'),
-      false,
-    );
-
-    // L-119: review.approved and check_suite.succeeded under killSwitch also emit defer-review-recheck
-    const ksApproved = transition(
-      inReview,
-      701,
-      { type: 'review.approved', headSha: SHA(3), allRequiredGreen: true, killSwitch: true },
-      T0 + 55,
-    );
-    assert.equal(ksApproved.next.state, 'InReview');
-    assert.equal(
-      ksApproved.effects.some((e) => e.kind === 'defer-review-recheck' && e.prNumber === 910),
-      true,
-    );
-    const ksCheck = transition(
-      inReview,
-      701,
-      { type: 'check_suite.succeeded', headSha: SHA(3), allRequiredGreen: true, pmApproved: true, killSwitch: true },
-      T0 + 56,
-    );
-    assert.equal(ksCheck.next.state, 'InReview');
-    assert.equal(
-      ksCheck.effects.some((e) => e.kind === 'defer-review-recheck' && e.prNumber === 910),
-      true,
-    );
-
-    // Cooldown-suppressed clean pr.dequeued and review.approved defer via defer-review-recheck instead of dropping!
-    const cooldownCleanDq = transition(
-      inReview,
-      701,
-      {
-        type: 'pr.dequeued',
-        reason: 'MERGE_CONFLICT',
-        headSha: SHA(3),
-        dirty: false,
-        allRequiredGreen: true,
-        pmApproved: true,
-        priorMqRecheckCount: 0,
-        suppressDispatch: true,
-        killSwitch: false,
-      },
-      T0 + 57,
-    );
-    assert.equal(cooldownCleanDq.next.state, 'InReview');
-    assert.equal(
-      cooldownCleanDq.effects.some(
-        (e) =>
-          e.kind === 'defer-review-recheck' &&
-          e.prNumber === 910 &&
-          e.notBefore === T0 + 57 + FSM_THRESHOLDS.autoMergeRecheckCooldownMs,
+        T0 - 15 * 60_000,
       ),
-      true,
-    );
-    const cooldownApproved = transition(
-      inReview,
-      701,
-      { type: 'review.approved', headSha: SHA(3), allRequiredGreen: true, suppressDispatch: true, killSwitch: false },
-      T0 + 57,
-    );
-    assert.equal(cooldownApproved.next.state, 'InReview');
-    assert.equal(
-      cooldownApproved.effects.some(
-        (e) => e.kind === 'defer-review-recheck' && e.notBefore === T0 + 57 + FSM_THRESHOLDS.autoMergeRecheckCooldownMs,
-      ),
-      true,
-    );
-
-    // Dirty pr.dequeued with suppressDispatch=true parks in Ready instead of dropping transition
-    const dirtyCooldownDq = transition(
-      inReview,
-      701,
-      {
-        type: 'pr.dequeued',
-        reason: 'MERGE_CONFLICT',
-        headSha: SHA(3),
-        dirty: true,
-        suppressDispatch: true,
-        killSwitch: false,
-      },
-      T0 + 58,
-    );
-    assert.equal(dirtyCooldownDq.next.state, 'Ready');
-    assert.equal(
-      dirtyCooldownDq.effects.some((e) => e.kind === 'dispatch-worker'),
-      false,
-    );
-
-    const dirtyKsDq = transition(
-      inReview,
-      701,
-      {
-        type: 'pr.dequeued',
-        reason: 'MERGE_CONFLICT',
-        headSha: SHA(3),
-        dirty: true,
-        killSwitch: true,
-      },
-      T0 + 60,
-    );
-    assert.equal(dirtyKsDq.next.state, 'Ready');
-
-    for (const [label, rec] of [
+    ];
+    for (const [trig, comments] of [
+      ['project.moved_to_ready', inFlightComments],
       [
-        'Halted',
+        'operator.reset',
+        [...inFlightComments, { authorLogin: 'pycabbage', body: '@oc-bridge reset', createdAtMs: T0 }],
+      ],
+    ]) {
+      const noConcurrent = reconcileIssue(makeSnap({ projectStatus: 'In progress', openPr: null, comments }), {
+        trigger: trig,
+        senderTrusted: true,
+        killSwitch: false,
+        nowMs: T0,
+      });
+      assert.equal(noConcurrent.reason, 'operator-reset-active-run-in-flight');
+      assert.deepEqual(noConcurrent.effects, [], `${trig} during in-flight run must emit 0 dispatch-worker effects`);
+      // Subsequent cron tick still sees activeRun in flight -> 0 concurrent launches!
+      const cronAfterIgnoredReset = reconcileIssue(makeSnap({ projectStatus: 'In progress', openPr: null, comments }), {
+        trigger: 'cron',
+        killSwitch: false,
+        nowMs: T0 + 120_000,
+      });
+      assert.equal(cronAfterIgnoredReset.reason, 'active-run-in-flight');
+      assert.deepEqual(cronAfterIgnoredReset.effects, []);
+    }
+    const staleResettable = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: null,
+        comments: [
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 1,
+              model_tier: 'primary',
+              idempotency_key: 'worker:101:1',
+            },
+            T0 - FSM_THRESHOLDS.staleRecoveryMs - 60_000,
+          ),
+          { authorLogin: 'pycabbage', body: '@oc-bridge reset', createdAtMs: T0 },
+        ],
+      }),
+      { trigger: 'operator.reset', senderTrusted: true, killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      staleResettable.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.attempt === 2 && e.reason === 'operator-reset',
+      ),
+      true,
+      'stale (>180m) run must still be resettable via @oc-bridge reset',
+    );
+
+    // HRN-03: not_planned closed Task, untrusted closed Task, or non-Task closed issue MUST NOT dispatch pm replenish
+    const notPlannedClose = reconcileIssue(
+      makeSnap({ state: 'CLOSED', stateReason: 'not_planned', projectStatus: 'In progress' }),
+      { trigger: 'issue.closed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      notPlannedClose.effects.some((e) => e.kind === 'dispatch-pm'),
+      false,
+    );
+
+    const untrustedClose = reconcileIssue(
+      makeSnap({
+        state: 'CLOSED',
+        stateReason: 'completed',
+        authorTrusted: false,
+        projectStatus: 'In progress',
+      }),
+      { trigger: 'issue.closed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      untrustedClose.effects.some((e) => e.kind === 'dispatch-pm'),
+      false,
+    );
+
+    const nonTaskClose = reconcileIssue(
+      makeSnap({
+        state: 'CLOSED',
+        stateReason: 'completed',
+        isTask: false,
+        projectStatus: 'In progress',
+      }),
+      { trigger: 'issue.closed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      nonTaskClose.effects.some((e) => e.kind === 'dispatch-pm'),
+      false,
+    );
+  });
+
+  it('enforces ADR-002 strict >180m stale boundary, Bug B (#2381/#2387) stale attempt protection, and truncated-comments fail-closed', () => {
+    // Exact 180m -> STILL active (0 effects); 180m + 1ms -> recovers
+    const exact180 = makeSnap({
+      projectStatus: 'In progress',
+      comments: [
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: 1,
+            model_tier: 'primary',
+            reason: 'opened',
+            idempotency_key: 'worker:101:1',
+          },
+          T0 - FSM_THRESHOLDS.staleRecoveryMs,
+        ),
+      ],
+    });
+    assert.equal(reconcileIssue(exact180, { trigger: 'cron', killSwitch: false, nowMs: T0 }).effects.length, 0);
+
+    const past180 = makeSnap({
+      projectStatus: 'In progress',
+      comments: [
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: 1,
+            model_tier: 'primary',
+            reason: 'opened',
+            idempotency_key: 'worker:101:1',
+          },
+          T0 - FSM_THRESHOLDS.staleRecoveryMs - 1,
+        ),
+      ],
+    });
+    assert.equal(
+      reconcileIssue(past180, { trigger: 'cron', killSwitch: false, nowMs: T0 }).effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.attempt === 2,
+      ),
+      true,
+    );
+
+    // ADR-002 / L-130: repeated >180m ghost recoveries count toward substantiveFailures (12 -> slow -> 13 -> substantive_cap halt!)
+    const ghostComments12 = Array.from({ length: FSM_THRESHOLDS.maxSubstantiveFailures }, (_, idx) =>
+      dispatchComment(
         {
-          ...createInitialIssueRecord(702, { isTask: true, authorTrusted: true }, T0),
-          state: 'Halted',
-          haltedReason: 'cr_pingpong',
-          activePrNumber: 911,
+          target: 'worker',
+          issue: 101,
+          attempt: idx + 1,
+          model_tier: 'primary',
+          reason: idx === 0 ? 'opened' : 'stale-recovery',
+          idempotency_key: `worker:101:${idx + 1}`,
+        },
+        T0 - (FSM_THRESHOLDS.maxSubstantiveFailures - idx) * (FSM_THRESHOLDS.staleRecoveryMs + 60_000),
+      ),
+    );
+    assert.equal(
+      parseIssueTimeline(ghostComments12, [], T0).substantiveFailures,
+      FSM_THRESHOLDS.maxSubstantiveFailures - 1,
+      'each superseded ghost run must increment substantiveFailures',
+    );
+    const ghost12Slow = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: ghostComments12 }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      ghost12Slow.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow' && e.reason === 'stale-lease-slow',
+      ),
+      true,
+    );
+    const ghost13Comments = [
+      ...ghostComments12,
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 13,
+          model_tier: 'slow',
+          reason: 'stale-lease-slow',
+          idempotency_key: 'worker:101:13',
+        },
+        T0 - FSM_THRESHOLDS.staleRecoveryMs - 1,
+      ),
+    ];
+    const ghost13Halt = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: ghost13Comments }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assertFullHaltEffects(ghost13Halt, 'substantive_cap');
+
+    // Bug B (#2381/#2387): late report from attempt 1 MUST NOT complete/rewind active attempt 2 or trigger spec halt
+    const staleReportSnap = makeSnap({
+      projectStatus: 'In progress',
+      comments: [
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: 1,
+            model_tier: 'primary',
+            idempotency_key: 'worker:101:1',
+          },
+          T0 - 200 * 60_000,
+        ),
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: 2,
+            model_tier: 'primary',
+            idempotency_key: 'worker:101:2',
+          },
+          T0 - 5 * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: 1,
+            stage: 'spec',
+            signature: 'deadbeef00001111',
+            idempotency_key: 'worker:101:1',
+          },
+          T0 - 10_000,
+        ),
+      ],
+    });
+    const staleReportRes = reconcileIssue(staleReportSnap, {
+      trigger: 'worker.failed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(staleReportRes.reason, 'active-run-in-flight');
+    assert.equal(staleReportRes.effects.length, 0);
+
+    // Bug B (#2381/#2387) live PR variant: un-reported new attempt 2 is in-flight while older open PR
+    // remains on GitHub -> across pr.opened / worker.pr_opened / cron / operator.sendback, MUST stay
+    // 'In progress' with 0 effects (NEVER rewind to 'In review'!).
+    const livePrInFlightSnap = makeSnap({
+      projectStatus: 'In progress',
+      openPr: makePr({ headSha: SHA(2) }),
+      comments: [
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: 1,
+            model_tier: 'primary',
+            idempotency_key: 'worker:101:1',
+          },
+          T0 - 20 * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.pr_opened',
+            issue: 101,
+            attempt: 1,
+            pr: 501,
+            head_sha: SHA(2),
+            idempotency_key: 'worker:101:1',
+          },
+          T0 - 15 * 60_000,
+        ),
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: 2,
+            model_tier: 'primary',
+            reason: 'ci-failure',
+            idempotency_key: 'worker:101:2',
+          },
+          T0 - 5 * 60_000,
+        ),
+      ],
+    });
+    for (const trig of ['pr.opened', 'worker.pr_opened', 'cron', 'operator.sendback']) {
+      const r = reconcileIssue(livePrInFlightSnap, {
+        trigger: trig,
+        senderTrusted: true,
+        killSwitch: false,
+        nowMs: T0,
+      });
+      assert.equal(
+        r.desiredStatus,
+        'In progress',
+        `Bug B live PR: ${trig} must NOT rewind in-flight attempt to In review`,
+      );
+      assert.equal(r.reason, 'active-run-in-flight');
+      assert.deepEqual(r.effects, []);
+    }
+
+    // Truncated comments or unknown open PR state MUST fail closed (zero mutating effects)
+    const truncRes = reconcileIssue(makeSnap({ projectStatus: 'Ready', commentsTruncated: true }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(truncRes.reason, 'comments-truncated-fail-closed');
+    assert.equal(truncRes.effects.length, 0);
+
+    const unknownPrRes = reconcileIssue(makeSnap({ projectStatus: 'Ready', openPrUnknown: true }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(unknownPrRes.reason, 'open-pr-unknown-fail-closed');
+    assert.equal(unknownPrRes.effects.length, 0);
+  });
+
+  it('enforces L-113 single slow escalation, L-134 substantive_cap (12) / identical_failure (4) / cr_pingpong (10), L-126 decompose cap (3), stage=spec, and infra_loop (8)', () => {
+    // stage=spec -> immediate halt, 0 retries
+    const specSnap = makeSnap({
+      projectStatus: 'In progress',
+      comments: [
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: 1,
+            model_tier: 'primary',
+            idempotency_key: 'worker:101:1',
+          },
+          T0 - 20_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: 1,
+            stage: 'spec',
+            signature: 'deadbeef01234567',
+            idempotency_key: 'worker:101:1',
+          },
+          T0 - 10_000,
+        ),
+      ],
+    });
+    const specRes = reconcileIssue(specSnap, {
+      trigger: 'worker.failed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assertFullHaltEffects(specRes, 'spec_invalid');
+    assert.equal(
+      parseIssueTimeline(specSnap.comments, [], T0).substantiveFailures,
+      0,
+      'ADR-006: stage=spec failure MUST NOT increment substantiveFailures',
+    );
+
+    // L-126 decompose fires at substantive=3 and MUST stop once maxDecomposeRequests=3 is reached
+    const mkSubstantiveComments = (count, priorDecomposes = 0) => {
+      const list = [];
+      for (let i = 1; i <= count; i++) {
+        list.push(
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: i,
+              model_tier: 'primary',
+              idempotency_key: `worker:101:${i}`,
+            },
+            T0 - (100 - i) * 60_000,
+          ),
+          reportComment(
+            {
+              event: 'worker.failed',
+              issue: 101,
+              attempt: i,
+              stage: 'judge',
+              signature: String(i).padStart(16, '0'),
+              idempotency_key: `worker:101:${i}`,
+            },
+            T0 - (100 - i) * 60_000 + 5_000,
+          ),
+        );
+        if (i % 3 === 0 && i / 3 <= priorDecomposes) {
+          list.push(
+            dispatchComment(
+              {
+                target: 'pm',
+                issue: 101,
+                mode: 'decompose',
+                idempotency_key: `pm:decompose:101:${i}:${i / 3}`,
+              },
+              T0 - (100 - i) * 60_000 + 10_000,
+            ),
+            reportComment(
+              {
+                event: 'pm.done',
+                issue: 101,
+                prereqs: [],
+                idempotency_key: `pm:decompose:101:${i}:${i / 3}`,
+              },
+              T0 - (100 - i) * 60_000 + 15_000,
+            ),
+          );
+        }
+      }
+      return list;
+    };
+    const decAt3 = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: mkSubstantiveComments(3, 0) }), {
+      trigger: 'worker.failed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    const decFx1 = decAt3.effects.find((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose');
+    assert.ok(decFx1);
+    assert.equal(decFx1.idempotencyKey, 'pm:decompose:101:3:1');
+
+    // Bug A regression: repeated pm decompose across an operator reset cycle MUST emit a distinct
+    // monotonic idempotencyKey (`pm:decompose:<issue>:<attempt>:<count>`)
+    const afterResetComments = [
+      ...mkSubstantiveComments(3, 1),
+      { authorLogin: 'pycabbage', body: '@oc-bridge reset', createdAtMs: T0 - 50 * 60_000 },
+      ...[4, 5, 6].flatMap((i) => [
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: i,
+            model_tier: 'primary',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (40 - i) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: i,
+            stage: 'judge',
+            signature: String(i + 50).padStart(16, '0'),
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (40 - i) * 60_000 + 5_000,
+        ),
+      ]),
+    ];
+    const decAfterReset = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: afterResetComments }), {
+      trigger: 'worker.failed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    const decFx2 = decAfterReset.effects.find((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose');
+    assert.ok(decFx2);
+    assert.equal(decFx2.idempotencyKey, 'pm:decompose:101:6:1');
+    assert.notEqual(decFx2.idempotencyKey, decFx1.idempotencyKey);
+
+    // At 9 substantive failures with 3 prior decomposes already used -> NO 4th decompose! Launches worker instead.
+    const decCapped = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        comments: mkSubstantiveComments(9, FSM_THRESHOLDS.maxDecomposeRequests),
+      }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      decCapped.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose'),
+      false,
+    );
+    assert.equal(
+      decCapped.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 10),
+      true,
+    );
+
+    // L-134 substantive_cap (12): first hit escalates to slow (L-113); next failure after slow halts with substantive_cap!
+    const sub12 = mkSubstantiveComments(FSM_THRESHOLDS.maxSubstantiveFailures, 3);
+    const subSlow = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: sub12 }), {
+      trigger: 'worker.failed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      subSlow.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
+      true,
+    );
+
+    const subAfterSlow = [
+      ...sub12,
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 13,
+          model_tier: 'slow',
+          idempotency_key: 'worker:101:13',
+        },
+        T0 - 30_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 13,
+          stage: 'judge',
+          signature: '0000000000000099',
+          idempotency_key: 'worker:101:13',
+        },
+        T0 - 10_000,
+      ),
+    ];
+    const subHalt = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: subAfterSlow }), {
+      trigger: 'worker.failed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assertFullHaltEffects(subHalt, 'substantive_cap');
+
+    // 4 identical failures -> slow -> identical_failure halt
+    const identicalComments = [];
+    for (let i = 1; i <= FSM_THRESHOLDS.maxIdenticalFailures; i++) {
+      identicalComments.push(
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: i,
+            model_tier: 'primary',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (20 - i) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: i,
+            stage: 'agent',
+            signature: 'abcd1234abcd1234',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (20 - i) * 60_000 + 5_000,
+        ),
+      );
+    }
+    assert.equal(
+      reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: identicalComments }), {
+        trigger: 'worker.failed',
+        killSwitch: false,
+        nowMs: T0,
+      }).effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
+      true,
+    );
+    const idHalt = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        comments: [
+          ...identicalComments,
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 5,
+              model_tier: 'slow',
+              idempotency_key: 'worker:101:5',
+            },
+            T0 - 30_000,
+          ),
+          reportComment(
+            {
+              event: 'worker.failed',
+              issue: 101,
+              attempt: 5,
+              stage: 'agent',
+              signature: 'abcd1234abcd1234',
+              idempotency_key: 'worker:101:5',
+            },
+            T0 - 10_000,
+          ),
+        ],
+      }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assertFullHaltEffects(idHalt, 'identical_failure');
+
+    // Infra backoff (<60s -> Ready with 0 dispatches; >=60s -> dispatches; distinct sig resets streak; 8x identical -> infra_loop)
+    const singleInfra = [
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 1,
+          model_tier: 'primary',
+          idempotency_key: 'worker:101:1',
+        },
+        T0 - 40_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 1,
+          stage: 'infra',
+          signature: '9999888877776666',
+          idempotency_key: 'worker:101:1',
+        },
+        T0 - 20_000,
+      ),
+    ];
+    const infraWait = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: singleInfra }), {
+      trigger: 'worker.failed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      parseIssueTimeline(singleInfra, [], T0).substantiveFailures,
+      0,
+      'ADR-006: stage=infra MUST NOT increment substantiveFailures',
+    );
+    assert.equal(infraWait.desiredStatus, 'Ready');
+    assert.equal(infraWait.reason, 'infra-backoff');
+    assert.equal(
+      infraWait.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'dispatch-pm'),
+      false,
+    );
+
+    // ADR-006: 3 consecutive stage=infra failures keep substantiveFailures=0 and NEVER trigger pm decompose!
+    const threeInfraComments = [1, 2, 3].flatMap((i) => [
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: i,
+          model_tier: 'primary',
+          idempotency_key: `worker:101:${i}`,
+        },
+        T0 - (20 - i) * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: i,
+          stage: 'infra',
+          signature: `infra-sig-${i}`,
+          idempotency_key: `worker:101:${i}`,
+        },
+        T0 - (20 - i) * 60_000 + 5_000,
+      ),
+    ]);
+    assert.equal(
+      parseIssueTimeline(threeInfraComments, [], T0).substantiveFailures,
+      0,
+      'ADR-006: 3 stage=infra failures must leave substantiveFailures === 0',
+    );
+    const threeInfraRes = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: threeInfraComments }), {
+      trigger: 'worker.failed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      threeInfraRes.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose'),
+      false,
+      'ADR-006: stage=infra failures must NEVER trigger pm decompose at cadence 3',
+    );
+    assert.equal(
+      threeInfraRes.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 4),
+      true,
+    );
+
+    const infraReady = reconcileIssue(makeSnap({ projectStatus: 'Ready', comments: singleInfra }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0 - 20_000 + FSM_THRESHOLDS.infraRetryBackoffMs,
+    });
+    assert.equal(
+      infraReady.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 2),
+      true,
+    );
+
+    // Distinct infra signature resets consecutive infra streak (7x sig A + 1x sig B does NOT halt!)
+    const mixedInfraComments = [];
+    for (let i = 1; i <= FSM_THRESHOLDS.maxIdenticalInfraFailures; i++) {
+      mixedInfraComments.push(
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: i,
+            model_tier: 'primary',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (30 - i) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: i,
+            stage: 'infra',
+            signature: i < FSM_THRESHOLDS.maxIdenticalInfraFailures ? '9999888877776666' : '1111222233334444',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (30 - i) * 60_000 + 5_000,
+        ),
+      );
+    }
+    const mixedRes = reconcileIssue(makeSnap({ comments: mixedInfraComments }), {
+      trigger: 'worker.failed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      parseIssueTimeline(mixedInfraComments, [], T0).substantiveFailures,
+      0,
+      'ADR-006: mixed stage=infra timeline must keep substantiveFailures === 0',
+    );
+    assert.equal(mixedRes.haltedReason, undefined);
+    assert.equal(
+      mixedRes.effects.some((e) => e.kind === 'dispatch-pm'),
+      false,
+      'ADR-006: mixed stage=infra failures must never trigger pm decompose',
+    );
+    assert.equal(
+      mixedRes.effects.some((e) => e.kind === 'dispatch-worker'),
+      true,
+    );
+
+    // Stale >180m lease expiry resets consecutive infra failure streak:
+    // 7x identical infra -> attempt 8 stale >180m (lease expiry) -> attempt 9 infra x1 (same sig) MUST NOT halt!
+    const infra7PlusStale = [];
+    for (let i = 1; i <= 7; i++) {
+      infra7PlusStale.push(
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: i,
+            model_tier: 'primary',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (300 - i * 5) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: i,
+            stage: 'infra',
+            signature: '9999888877776666',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (300 - i * 5) * 60_000 + 5_000,
+        ),
+      );
+    }
+    infra7PlusStale.push(
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 8,
+          model_tier: 'primary',
+          idempotency_key: 'worker:101:8',
+        },
+        T0 - FSM_THRESHOLDS.staleRecoveryMs - 1_000,
+      ),
+    );
+    const tlAtStale = parseIssueTimeline(infra7PlusStale, [], T0);
+    assert.equal(tlAtStale.staleWorkerDispatch, true);
+    assert.equal(tlAtStale.consecutiveInfraFailures, 0, 'lease expiry must reset consecutiveInfraFailures to 0');
+    assert.equal(tlAtStale.lastInfraSignature, null, 'lease expiry must reset lastInfraSignature to null');
+    const staleLaunchRes = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: infra7PlusStale }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(staleLaunchRes.haltedReason, undefined);
+    assert.equal(
+      staleLaunchRes.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.attempt === 9 && e.reason === 'stale-recovery',
+      ),
+      true,
+    );
+    const afterStaleInfra1 = [
+      ...infra7PlusStale,
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 9,
+          model_tier: 'primary',
+          reason: 'stale-recovery',
+          idempotency_key: 'worker:101:9',
+        },
+        T0,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 9,
+          stage: 'infra',
+          signature: '9999888877776666',
+          idempotency_key: 'worker:101:9',
+        },
+        T0 + 10_000,
+      ),
+    ];
+    const tlAfterStaleInfra1 = parseIssueTimeline(afterStaleInfra1, [], T0 + 30_000);
+    assert.equal(
+      tlAfterStaleInfra1.consecutiveInfraFailures,
+      1,
+      '7x infra + lease expiry + 1x infra must count as streak 1 (not 8)',
+    );
+    assert.equal(tlAfterStaleInfra1.lastInfraSignature, '9999888877776666');
+    const afterStaleRes = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: afterStaleInfra1 }), {
+      trigger: 'worker.failed',
+      killSwitch: false,
+      nowMs: T0 + 30_000,
+    });
+    assert.equal(afterStaleRes.haltedReason, undefined, '7x infra + lease expiry + 1x infra MUST NOT halt infra_loop');
+    assert.equal(afterStaleRes.desiredStatus, 'Ready');
+    assert.equal(afterStaleRes.reason, 'infra-backoff');
+
+    // Matching-attempt stage=infra failure while PR is already In review moves to Ready with infra-backoff
+    // (<60s -> Ready + 0 dispatches; >=60s -> cron retries cleanly).
+    const inReviewInfraComments = [
+      dispatchComment(
+        { target: 'worker', issue: 101, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:101:1' },
+        T0 - 600_000,
+      ),
+      reportComment(
+        { event: 'worker.pr_opened', issue: 101, attempt: 1, pr: 501, idempotency_key: 'worker:101:1' },
+        T0 - 540_000,
+      ),
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 2,
+          model_tier: 'primary',
+          reason: 'retry',
+          idempotency_key: 'worker:101:2',
+        },
+        T0 - 40_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 2,
+          stage: 'infra',
+          signature: '7777666655554444',
+          idempotency_key: 'worker:101:2',
+        },
+        T0 - 20_000,
+      ),
+    ];
+    const inReviewInfraWait = reconcileIssue(
+      makeSnap({ projectStatus: 'In review', openPr: makePr(), comments: inReviewInfraComments }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(inReviewInfraWait.desiredStatus, 'Ready');
+    assert.equal(inReviewInfraWait.reason, 'infra-backoff');
+    assert.deepEqual(
+      inReviewInfraWait.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
+      ['set-project-status:Ready'],
+      'matching-attempt stage=infra on an open PR in In review must move to Ready with 0 worker dispatches during backoff',
+    );
+    const inReviewInfraResume = reconcileIssue(
+      makeSnap({ projectStatus: 'Ready', openPr: makePr(), comments: inReviewInfraComments }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 - 20_000 + FSM_THRESHOLDS.infraRetryBackoffMs },
+    );
+    assert.equal(
+      inReviewInfraResume.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 3),
+      true,
+      'once infra backoff elapses on open PR, subsequent cron tick must retry the infra-failed worker',
+    );
+
+    // Per-step infra_loop boundary (2..7 consecutive identical stage=infra failures MUST stay Ready
+    // with infra-backoff, substantiveFailures=0, and ZERO needs-owner; only the 8th halts infra_loop!).
+    for (let count = 2; count < FSM_THRESHOLDS.maxIdenticalInfraFailures; count++) {
+      const stepComments = [];
+      for (let i = 1; i <= count; i++) {
+        stepComments.push(
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: i,
+              model_tier: 'primary',
+              idempotency_key: `worker:101:${i}`,
+            },
+            T0 - (count - i) * 60_000 - 35_000,
+          ),
+          reportComment(
+            {
+              event: 'worker.failed',
+              issue: 101,
+              attempt: i,
+              stage: 'infra',
+              signature: '9999888877776666',
+              idempotency_key: `worker:101:${i}`,
+            },
+            T0 - (count - i) * 60_000 - 20_000,
+          ),
+        );
+      }
+      const stepTl = parseIssueTimeline(stepComments, [], T0);
+      assert.equal(stepTl.consecutiveInfraFailures, count, `expected consecutiveInfraFailures === ${count}`);
+      assert.equal(stepTl.substantiveFailures, 0, `stage=infra x${count} must keep substantiveFailures === 0`);
+      const stepRes = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: stepComments }), {
+        trigger: 'worker.failed',
+        killSwitch: false,
+        nowMs: T0,
+      });
+      assert.equal(stepRes.haltedReason, undefined, `stage=infra x${count} MUST NOT halt early`);
+      assert.equal(stepRes.desiredStatus, 'Ready');
+      assert.equal(stepRes.reason, 'infra-backoff');
+      assert.equal(
+        stepRes.effects.some((e) => e.kind === 'add-label' && e.label === BRIDGE_CONFIG.needsOwnerLabel),
+        false,
+        `stage=infra x${count} MUST NOT add needs-owner`,
+      );
+    }
+
+    const infraLoopComments = [];
+    for (let i = 1; i <= FSM_THRESHOLDS.maxIdenticalInfraFailures; i++) {
+      infraLoopComments.push(
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: i,
+            model_tier: 'primary',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (30 - i) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: i,
+            stage: 'infra',
+            signature: '9999888877776666',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (30 - i) * 60_000 + 5_000,
+        ),
+      );
+    }
+    const infraLoopHalt = reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: infraLoopComments }), {
+      trigger: 'worker.failed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      parseIssueTimeline(infraLoopComments, [], T0).substantiveFailures,
+      0,
+      'ADR-006: 8 identical stage=infra failures still keep substantiveFailures === 0',
+    );
+    assertFullHaltEffects(infraLoopHalt, 'infra_loop');
+
+    // Infra defense-in-depth #1: after infra_loop halt + trusted @oc-bridge reset comment,
+    // the next stage='infra' failure does NOT re-halt (enters infra-backoff and retries after 60s!).
+    const postResetInfraComments = [
+      ...infraLoopComments,
+      {
+        authorLogin: BOT_LOGINS.bridge,
+        body: `${BRIDGE_CONFIG.haltMarkerPrefix}${JSON.stringify({ reason: 'infra_loop', attempt: 8 })} -->\nHalted`,
+        createdAtMs: T0 - 15 * 60_000,
+      },
+      { authorLogin: 'pycabbage', body: '@oc-bridge reset', createdAtMs: T0 - 10 * 60_000 },
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 9,
+          model_tier: 'primary',
+          reason: 'operator-reset',
+          idempotency_key: 'worker:101:9',
+        },
+        T0 - 5 * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 9,
+          stage: 'infra',
+          signature: '9999888877776666',
+          idempotency_key: 'worker:101:9',
+        },
+        T0 - 20_000,
+      ),
+    ];
+    const postResetInfraWait = reconcileIssue(
+      makeSnap({ projectStatus: 'In progress', comments: postResetInfraComments }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(postResetInfraWait.haltedReason, undefined, 'post-reset infra failure must NOT re-halt infra_loop');
+    assert.equal(postResetInfraWait.desiredStatus, 'Ready');
+    assert.equal(postResetInfraWait.reason, 'infra-backoff');
+    const postResetInfraRetry = reconcileIssue(makeSnap({ projectStatus: 'Ready', comments: postResetInfraComments }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0 - 20_000 + FSM_THRESHOLDS.infraRetryBackoffMs,
+    });
+    assert.equal(
+      postResetInfraRetry.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 10),
+      true,
+    );
+
+    // Infra defense-in-depth #2: opening a PR (worker.pr_opened) resets the consecutive infra streak!
+    // 7x identical infra + worker.pr_opened + 1x same infra MUST NOT halt infra_loop.
+    const prResetsInfraComments = [];
+    for (let i = 1; i <= FSM_THRESHOLDS.maxIdenticalInfraFailures - 1; i++) {
+      prResetsInfraComments.push(
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: i,
+            model_tier: 'primary',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (30 - i) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: i,
+            stage: 'infra',
+            signature: '9999888877776666',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (30 - i) * 60_000 + 5_000,
+        ),
+      );
+    }
+    prResetsInfraComments.push(
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 8,
+          model_tier: 'primary',
+          idempotency_key: 'worker:101:8',
+        },
+        T0 - 15 * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.pr_opened',
+          issue: 101,
+          attempt: 8,
+          pr: 501,
+          idempotency_key: 'worker:101:8',
+        },
+        T0 - 14 * 60_000,
+      ),
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 9,
+          model_tier: 'primary',
+          idempotency_key: 'worker:101:9',
+        },
+        T0 - 10 * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 9,
+          stage: 'infra',
+          signature: '9999888877776666',
+          idempotency_key: 'worker:101:9',
+        },
+        T0 - 9 * 60_000,
+      ),
+    );
+    const prResetInfraRes = reconcileIssue(
+      makeSnap({ projectStatus: 'In progress', comments: prResetsInfraComments }),
+      {
+        trigger: 'worker.failed',
+        killSwitch: false,
+        nowMs: T0,
+      },
+    );
+    assert.equal(
+      parseIssueTimeline(prResetsInfraComments, [], T0).substantiveFailures,
+      0,
+      'ADR-006: infra failures around worker.pr_opened must keep substantiveFailures === 0',
+    );
+    assert.equal(prResetInfraRes.haltedReason, undefined, 'worker.pr_opened must reset consecutive infra streak');
+    assert.equal(
+      prResetInfraRes.effects.some((e) => e.kind === 'dispatch-pm'),
+      false,
+    );
+    assert.equal(
+      prResetInfraRes.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 10),
+      true,
+    );
+
+    // Bug B defense-in-depth #3: matching-attempt worker.failed (3rd substantive failure) while PR #501
+    // is already open moves back to In progress and dispatches pm (mode='decompose'), while a STALE
+    // worker.failed from an older attempt after worker.pr_opened stays cleanly in In review with 0 dispatches!
+    const failedOnOpenPrComments = [1, 2, 3].flatMap((a) => [
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: a,
+          model_tier: 'primary',
+          idempotency_key: `worker:101:${a}`,
+        },
+        T0 - (20 - a) * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: a,
+          stage: 'judge',
+          signature: `open-pr-fail-${a}`,
+          idempotency_key: `worker:101:${a}`,
+        },
+        T0 - (20 - a) * 60_000 + 5_000,
+      ),
+    ]);
+    const decomposeOnOpenPr = reconcileIssue(
+      makeSnap({ projectStatus: 'In review', openPr: makePr(), comments: failedOnOpenPrComments }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(decomposeOnOpenPr.desiredStatus, 'In progress');
+    assert.equal(decomposeOnOpenPr.reason, 'dispatch-pm-decompose');
+    assert.equal(
+      decomposeOnOpenPr.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose'),
+      true,
+      '3rd matching-attempt worker.failed with open PR must dispatch pm decompose',
+    );
+
+    const staleFailedAfterPrOpened = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({
+          checkRuns: [
+            {
+              id: 1,
+              name: BRIDGE_CONFIG.llmReviewCheckName,
+              status: 'in_progress',
+              conclusion: null,
+            },
+          ],
+        }),
+        comments: [
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 1,
+              model_tier: 'primary',
+              idempotency_key: 'worker:101:1',
+            },
+            T0 - 20 * 60_000,
+          ),
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 2,
+              model_tier: 'primary',
+              idempotency_key: 'worker:101:2',
+            },
+            T0 - 10 * 60_000,
+          ),
+          reportComment(
+            {
+              event: 'worker.pr_opened',
+              issue: 101,
+              attempt: 2,
+              pr: 501,
+              idempotency_key: 'worker:101:2',
+            },
+            T0 - 5 * 60_000,
+          ),
+          reportComment(
+            {
+              event: 'worker.failed',
+              issue: 101,
+              attempt: 1,
+              stage: 'judge',
+              signature: 'stale-attempt-1',
+              idempotency_key: 'worker:101:1',
+            },
+            T0 - 1_000,
+          ),
+        ],
+      }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(staleFailedAfterPrOpened.desiredStatus, 'In review');
+    assert.deepEqual(
+      staleFailedAfterPrOpened.effects,
+      [],
+      'stale older-attempt worker.failed after worker.pr_opened must not dispatch a bogus retry',
+    );
+  });
+
+  it('enforces L-119 kill-switch PR deferral, MQ dequeue cap (maxMqRecheckPerSha=1 -> merge-conflict), MQ protection, CR pingpong (10), and review ensure', () => {
+    const greenPr = makePr({
+      reviews: [
+        {
+          authorLogin: BOT_LOGINS.review,
+          state: 'APPROVED',
+          commitOid: SHA(1),
+          submittedAtMs: T0 - 30_000,
         },
       ],
-      ['Backlog', createInitialIssueRecord(703, { isTask: true, authorTrusted: true }, T0)],
-      ['Ready', { ...createInitialIssueRecord(704, { isTask: true, authorTrusted: true }, T0), state: 'Ready' }],
-      ['Done', { ...createInitialIssueRecord(705, { isTask: true, authorTrusted: true }, T0), state: 'Done' }],
-      ['InReview-different-PR', { ...inReview, activePrNumber: 910 }],
+      checkRuns: [
+        {
+          id: 1,
+          name: BRIDGE_CONFIG.requiredTier0CheckName,
+          status: 'completed',
+          conclusion: 'success',
+        },
+      ],
+    });
+
+    // L-119: killSwitch ON suppresses dispatch across review.approved, check_suite, and pr.dequeued;
+    // once killSwitch flips OFF, stateless cron/reconcile immediately dispatches auto-merge!
+    for (const trig of ['review.approved', 'check_suite', 'pr.dequeued']) {
+      const paused = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: greenPr }), {
+        trigger: trig,
+        killSwitch: true,
+        nowMs: T0,
+      });
+      assert.equal(paused.desiredStatus, 'In review');
+      assert.equal(
+        paused.effects.some((e) => e.kind === 'dispatch-review' || e.kind === 'dispatch-worker'),
+        false,
+      );
+    }
+    const resumed = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: greenPr }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0 + 120_000,
+    });
+    assert.equal(
+      resumed.effects.some((e) => e.kind === 'dispatch-review' && e.mode === 'auto-merge'),
+      true,
+    );
+
+    // L-119 stateless kill-switch / PR-update drain: even if PR already had 4 prior auto-merge
+    // dispatches (at maxAutoMergeRechecksPerSha) before MQ entry, an update/dequeue advancing
+    // pr.updatedAtMs > lastAutoMergeAt triggers a single `updated-recheck` on the first cron tick
+    // (never looping, and strictly NOT consuming the real `pr.dequeued` per-SHA `dequeuedRecheckCount`!).
+    const prior4AutoMerges = Array.from({ length: FSM_THRESHOLDS.maxAutoMergeRechecksPerSha }, (_, i) =>
+      dispatchComment(
+        {
+          target: 'review-recheck',
+          pr: 501,
+          head_sha: SHA(1),
+          mode: 'auto-merge',
+          idempotency_key: `review:recheck:501:${SHA(1)}:${i + 1}`,
+        },
+        T0 - 600_000 + i * 60_000,
+      ),
+    );
+    const dequeuedDuringKsPr = makePr({
+      ...greenPr,
+      updatedAtMs: T0 - 60_000, // updated AFTER last auto-merge dispatch (T0 - 420_000)!
+      comments: prior4AutoMerges,
+    });
+    const ksDeqHeld = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: dequeuedDuringKsPr }), {
+      trigger: 'pr.dequeued',
+      killSwitch: true,
+      nowMs: T0 - 60_000,
+    });
+    assert.equal(ksDeqHeld.desiredStatus, 'In review');
+    assert.deepEqual(ksDeqHeld.effects, []);
+
+    const ksDeqDrained = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: dequeuedDuringKsPr }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(ksDeqDrained.reason, 'dispatch-auto-merge-updated');
+    assert.equal(
+      ksDeqDrained.effects.some(
+        (e) =>
+          e.kind === 'dispatch-review' &&
+          e.mode === 'auto-merge' &&
+          e.reason === 'updated-recheck' &&
+          e.idempotencyKey === `review:recheck:upd:501:${SHA(1)}`,
+      ),
+      true,
+      'L-119: first cron tick after kill-switch OFF must immediately drain with updated-recheck',
+    );
+    // Next tick after updated-recheck comment posted -> 0 dispatches (no loop!)
+    const afterDrainPr = makePr({
+      ...dequeuedDuringKsPr,
+      comments: [
+        ...prior4AutoMerges,
+        dispatchComment(
+          {
+            target: 'review-recheck',
+            pr: 501,
+            head_sha: SHA(1),
+            mode: 'auto-merge',
+            reason: 'updated-recheck',
+            idempotency_key: `review:recheck:upd:501:${SHA(1)}`,
+          },
+          T0,
+        ),
+      ],
+    });
+    assert.deepEqual(
+      reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: afterDrainPr }), {
+        trigger: 'cron',
+        killSwitch: false,
+        nowMs: T0 + 360_000,
+      }).effects,
+      [],
+    );
+    // Real pr.dequeued AFTER a cron updated-recheck drain on the SAME SHA must STILL have its
+    // full maxMqRecheckPerSha=1 budget intact (dispatches dequeued-recheck, NOT bogus merge-conflict)!
+    const realDeqAfterDrain = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: afterDrainPr }), {
+      trigger: 'pr.dequeued',
+      killSwitch: false,
+      nowMs: T0 + 360_000,
+    });
+    assert.equal(realDeqAfterDrain.reason, 'dispatch-auto-merge-dequeued');
+    assert.equal(realDeqAfterDrain.desiredStatus, 'In review');
+    assert.equal(
+      realDeqAfterDrain.effects.some(
+        (e) => e.kind === 'dispatch-review' && e.mode === 'auto-merge' && e.reason === 'dequeued-recheck',
+      ),
+      true,
+      'cron updated-recheck drain MUST NOT consume the real pr.dequeued per-SHA recheck budget',
+    );
+    assert.equal(
+      realDeqAfterDrain.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+
+    // L-126 MQ dequeue recheck cap: 1st clean dequeue dispatches review-recheck (auto-merge);
+    // 2nd dequeue on SAME SHA escalates to merge-conflict worker!
+    const deq1 = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: greenPr }), {
+      trigger: 'pr.dequeued',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      deq1.effects.some((e) => e.kind === 'dispatch-review' && e.mode === 'auto-merge'),
+      true,
+    );
+
+    const deq2Pr = makePr({
+      ...greenPr,
+      comments: [
+        dispatchComment(
+          {
+            target: 'review-recheck',
+            pr: 501,
+            head_sha: SHA(1),
+            mode: 'auto-merge',
+            reason: 'dequeued-recheck',
+            idempotency_key: `review:recheck:deq:501:${SHA(1)}:1`,
+          },
+          T0 - FSM_THRESHOLDS.autoMergeRecheckCooldownMs - 5_000,
+        ),
+      ],
+    });
+    const deq2 = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: deq2Pr }), {
+      trigger: 'pr.dequeued',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(deq2.desiredStatus, 'In progress');
+    assert.equal(
+      deq2.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'merge-conflict'),
+      true,
+    );
+
+    // Non-MQ CONFLICTING open agent PR & failing required check each move to In progress and dispatch fix worker!
+    const conflictRes = reconcileIssue(
+      makeSnap({ projectStatus: 'In review', openPr: makePr({ mergeable: 'CONFLICTING' }) }),
+      { trigger: 'pr.conflict', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(conflictRes.desiredStatus, 'In progress');
+    assert.equal(
+      conflictRes.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'merge-conflict'),
+      true,
+    );
+
+    const failingCheckRes = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({
+          checkRuns: [
+            {
+              id: 1,
+              name: BRIDGE_CONFIG.requiredTier0CheckName,
+              status: 'completed',
+              conclusion: 'failure',
+            },
+          ],
+        }),
+      }),
+      { trigger: 'check_suite', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(failingCheckRes.desiredStatus, 'In progress');
+    assert.equal(
+      failingCheckRes.effects.some((e) => e.kind === 'dispatch-worker' && e.reason.startsWith('ci-failure:')),
+      true,
+    );
+
+    // Non-oc-pm CHANGES_REQUESTED reviews MUST be ignored (neither slow escalation, cr_pingpong, nor fix dispatch)
+    const nonOcPmCrPr = makePr({
+      headSha: SHA(10),
+      checkRuns: [{ id: 1, name: BRIDGE_CONFIG.llmReviewCheckName, status: 'in_progress', conclusion: null }],
+      reviews: Array.from({ length: 10 }, (_, idx) => ({
+        authorLogin: 'random-reviewer',
+        state: 'CHANGES_REQUESTED',
+        commitOid: SHA(idx + 1),
+        submittedAtMs: T0 - (10 - idx) * 60_000,
+      })),
+    });
+    const nonOcPmRes = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: nonOcPmCrPr }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(nonOcPmRes.desiredStatus, 'In review');
+    assert.equal(nonOcPmRes.haltedReason, undefined);
+    assert.equal(
+      nonOcPmRes.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+
+    // PR in Merge Queue -> ALWAYS In review, zero worker dispatches
+    const mqRes = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: makePr({ inMergeQueue: true, mergeable: 'CONFLICTING' }),
+      }),
+      { trigger: 'pr.conflict', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(mqRes.desiredStatus, 'In review');
+    assert.equal(
+      mqRes.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+
+    // ADR-006: pr.dequeued with dirty=true (mergeable='CONFLICTING') MUST relaunch a merge-conflict worker
+    // immediately (even when oc-pm APPROVED + checks green + 0 prior dequeued rechecks!).
+    const dirtyDeqPr = makePr({
+      headSha: SHA(11),
+      mergeable: 'CONFLICTING',
+      reviews: [{ authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA(11), submittedAtMs: T0 - 120_000 }],
+      checkRuns: [{ id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' }],
+    });
+    const dirtyDeqRes = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: dirtyDeqPr }), {
+      trigger: 'pr.dequeued',
+      dequeueReason: 'MERGE_CONFLICT',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(dirtyDeqRes.desiredStatus, 'In progress');
+    const dirtyDeqWorker = dirtyDeqRes.effects.find((e) => e.kind === 'dispatch-worker');
+    assert.ok(dirtyDeqWorker, 'pr.dequeued with CONFLICTING PR must dispatch merge-conflict worker');
+    assert.equal(dirtyDeqWorker.reason, 'merge-conflict');
+    assert.equal(
+      dirtyDeqRes.effects.some((e) => e.kind === 'dispatch-review'),
+      false,
+      'CONFLICTING pr.dequeued must not emit dequeued-recheck review dispatch',
+    );
+
+    // pr.enqueued guard set: In progress -> In review, idempotent in In review, Done/Halted/no-PR/untrusted/non-Task no-ops,
+    // plus issue.typed on a non-Task active issue MUST NOT downgrade In progress!
+    const enqFromRunning = reconcileIssue(
+      makeSnap({ projectStatus: 'In progress', openPr: makePr({ inMergeQueue: true }) }),
+      { trigger: 'pr.enqueued', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(enqFromRunning.desiredStatus, 'In review');
+    assert.deepEqual(
+      enqFromRunning.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
+      ['set-project-status:In review'],
+    );
+    const enqIdempotent = reconcileIssue(
+      makeSnap({ projectStatus: 'In review', openPr: makePr({ inMergeQueue: true }) }),
+      { trigger: 'pr.enqueued', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(enqIdempotent.desiredStatus, 'In review');
+    assert.deepEqual(enqIdempotent.effects, [], 'pr.enqueued when already In review must be idempotent (0 effects)');
+
+    for (const [label, snapOverrides] of [
+      [
+        'Done',
+        {
+          state: 'CLOSED',
+          stateReason: 'completed',
+          projectStatus: 'Done',
+          openPr: null,
+          comments: [
+            dispatchComment(
+              { target: 'pm', issue: 101, mode: 'replenish', idempotency_key: 'pm:replenish:101' },
+              T0 - 60_000,
+            ),
+          ],
+        },
+      ],
+      ['Halted (no PR)', { projectStatus: 'Backlog', hasNeedsOwnerLabel: true, openPr: null }],
+      [
+        'Halted (with queued PR)',
+        { projectStatus: 'Backlog', hasNeedsOwnerLabel: true, openPr: makePr({ inMergeQueue: true }) },
+      ],
+      ['unseeded / no live PR', { projectStatus: 'Ready', openPr: null }],
+      [
+        'untrusted author',
+        { authorTrusted: false, projectStatus: 'In progress', openPr: makePr({ inMergeQueue: true }) },
+      ],
+      ['non-Task issue', { isTask: false, projectStatus: 'In progress', openPr: makePr({ inMergeQueue: true }) }],
     ]) {
-      const res = transition(rec, rec.issueNumber, { type: 'worker.pr_opened', prNumber: 999, headSha: SHA(4) }, T0);
-      assert.equal(res.next.state, rec.state, `${label} must stay ${rec.state}`);
-      assert.equal(res.effects.length, 0, `${label} must emit 0 effects`);
+      const guarded = reconcileIssue(makeSnap(snapOverrides), {
+        trigger: 'pr.enqueued',
+        killSwitch: false,
+        nowMs: T0,
+      });
+      assert.deepEqual(guarded.effects, [], `pr.enqueued on ${label} must be a strict no-op (0 effects)`);
     }
 
-    const samePrRefresh = transition(
-      inReview,
-      701,
-      { type: 'worker.pr_opened', prNumber: 910, headSha: SHA(5) },
-      T0 + 100,
-    );
-    assert.equal(samePrRefresh.next.state, 'InReview');
-    assert.equal(samePrRefresh.next.activePrSha, SHA(5));
-  });
-
-  it('Bug A: @oc-bridge reset followed by second pm:decompose uses monotonic attemptCount in idempotencyKey', () => {
-    let rec = transition(
-      null,
-      2233,
-      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
-      T0,
-    ).next;
-
-    // Cycle 1: 3 distinct substantive failures -> first decompose at attemptCount=3
-    let firstDecomposeFx = null;
-    for (let i = 1; i <= 3; i++) {
-      const step = transition(
-        rec,
-        2233,
-        {
-          type: 'worker.failed',
-          stage: 'judge',
-          summary: `cycle1-err-${i}`,
-          attempt: rec.attemptCount,
-          killSwitch: false,
-        },
-        T0 + i * 1000,
-      );
-      rec = step.next;
-      if (i === 3) firstDecomposeFx = step.effects.find((e) => e.kind === 'dispatch-pm');
-    }
-    assert.equal(firstDecomposeFx?.mode, 'decompose');
-    assert.equal(firstDecomposeFx?.idempotencyKey, 'pm:decompose:2233:3:1');
-
-    // PM completes with no prereqs -> relaunches attempt 4, then halt and @oc-bridge reset
-    rec = transition(rec, 2233, { type: 'pm.done', prereqNumbers: [], killSwitch: false }, T0 + 4000).next;
-    assert.equal(rec.attemptCount, 4);
-    const halted = { ...rec, state: 'Halted', haltedReason: 'identical_failure', activePrNumber: null };
-    rec = transition(halted, 2233, { type: 'operator.reset', senderTrusted: true, killSwitch: false }, T0 + 5000).next;
-    assert.equal(rec.attemptCount, 5);
-    assert.equal(rec.decomposeRequestCount, 0);
-
-    // Cycle 2: 3 distinct substantive failures -> second decompose MUST have a distinct monotonic idempotencyKey!
-    let secondDecomposeFx = null;
-    for (let i = 1; i <= 3; i++) {
-      const step = transition(
-        rec,
-        2233,
-        {
-          type: 'worker.failed',
-          stage: 'judge',
-          summary: `cycle2-err-${i}`,
-          attempt: rec.attemptCount,
-          killSwitch: false,
-        },
-        T0 + 5000 + i * 1000,
-      );
-      rec = step.next;
-      if (i === 3) secondDecomposeFx = step.effects.find((e) => e.kind === 'dispatch-pm');
-    }
-    assert.equal(secondDecomposeFx?.mode, 'decompose');
-    assert.equal(secondDecomposeFx?.idempotencyKey, 'pm:decompose:2233:7:1');
-    assert.notEqual(secondDecomposeFx?.idempotencyKey, firstDecomposeFx?.idempotencyKey);
-  });
-
-  it('Bug B: rejects stale worker.pr_opened / pull_request during Running and processes current-attempt worker.failed in InReview', () => {
-    // Exact #2381/#2387 race: attempt 2 opens PR -> oc-pm requests changes -> attempt 3 Running -> late attempt 2 worker.pr_opened arrives
-    let rec = transition(
-      null,
-      2381,
-      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
-      T0,
-    ).next;
-    rec = transition(
-      rec,
-      2381,
-      { type: 'worker.failed', stage: 'judge', summary: '27cbfc59796f87fc', attempt: 1, killSwitch: false },
-      T0 + 1000,
-    ).next;
-    assert.equal(rec.attemptCount, 2);
-
-    rec = transition(rec, 2381, { type: 'worker.pr_opened', prNumber: 2399, headSha: SHA(2) }, T0 + 2000).next;
-    assert.equal(rec.state, 'InReview');
-
-    rec = transition(
-      rec,
-      2381,
-      { type: 'review.changes_requested', headSha: SHA(2), killSwitch: false },
-      T0 + 3000,
-    ).next;
-    assert.equal(rec.state, 'Running');
-    assert.equal(rec.attemptCount, 3);
-    assert.ok(rec.leaseExpiresAt !== null);
-
-    // Late worker.pr_opened report from attempt 2 MUST be ignored (never clobbers attempt 3 back to InReview!)
-    const lateReport = transition(
-      rec,
-      2381,
-      { type: 'worker.pr_opened', prNumber: 2399, headSha: null, attempt: 2 },
-      T0 + 3100,
-    );
-    assert.equal(lateReport.next.state, 'Running');
-    assert.equal(lateReport.next.leaseExpiresAt, rec.leaseExpiresAt);
-    assert.equal(lateReport.effects.length, 0);
-
-    // Late pull_request webhook on already-active SHA(2) while Running MUST also be ignored
-    const stalePrWebhook = transition(
-      rec,
-      2381,
-      { type: 'worker.pr_opened', prNumber: 2399, headSha: SHA(2) },
-      T0 + 3200,
-    );
-    assert.equal(stalePrWebhook.next.state, 'Running');
-    assert.equal(stalePrWebhook.effects.length, 0);
-
-    // Attempt 3 fails at judge -> retries cleanly to attempt 4
-    const attempt3Fail = transition(
-      rec,
-      2381,
-      { type: 'worker.failed', stage: 'judge', summary: '27cbfc59796f87fc', attempt: 3, killSwitch: false },
-      T0 + 4000,
-    );
-    assert.equal(attempt3Fail.next.state, 'Running');
-    assert.equal(attempt3Fail.next.attemptCount, 4);
+    const typedNonTaskActive = reconcileIssue(makeSnap({ isTask: false, projectStatus: 'In progress', openPr: null }), {
+      trigger: 'issue.typed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(typedNonTaskActive.desiredStatus, null);
+    assert.equal(typedNonTaskActive.reason, 'not-trusted-task');
     assert.equal(
-      attempt3Fail.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 4),
+      typedNonTaskActive.effects.length,
+      0,
+      'issue.typed on a non-Task active issue must never downgrade Project Status',
+    );
+
+    // Reopen-with-blockers cycle reset: reopening a Done Task that still has open blockers MUST
+    // post the reset marker before returning Backlog so when the blocker later closes (blocker.closed),
+    // prior slowUsed / substantiveFailures / CR history is cleared and a fresh primary cycle starts!
+    const priorExhaustedHistory = [
+      ...Array.from({ length: 12 }, (_, idx) => [
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: idx + 1,
+            model_tier: 'primary',
+            idempotency_key: `worker:101:${idx + 1}`,
+          },
+          T0 - (30 - idx) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: idx + 1,
+            stage: 'judge',
+            signature: `sig-${idx + 1}`,
+            idempotency_key: `worker:101:${idx + 1}`,
+          },
+          T0 - (30 - idx) * 60_000 + 5_000,
+        ),
+      ]).flat(),
+      dispatchComment(
+        { target: 'worker', issue: 101, attempt: 13, model_tier: 'slow', idempotency_key: 'worker:101:13' },
+        T0 - 600_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 13,
+          stage: 'judge',
+          signature: 'abcd1234abcd1234',
+          idempotency_key: 'worker:101:13',
+        },
+        T0 - 540_000,
+      ),
+    ];
+    const reopenedBlocked = reconcileIssue(
+      makeSnap({ projectStatus: 'Done', openBlockedBy: [50], comments: priorExhaustedHistory }),
+      { trigger: 'issue.reopened', killSwitch: false, nowMs: T0 - 60_000 },
+    );
+    assert.equal(reopenedBlocked.desiredStatus, 'Backlog');
+    assert.equal(reopenedBlocked.reason, 'reopened-blocked');
+    const resetMarkerPost = reopenedBlocked.effects.find(
+      (e) => e.kind === 'post-comment' && e.body.includes(`${BRIDGE_CONFIG.resetMarkerPrefix}reason="reopened"`),
+    );
+    assert.ok(resetMarkerPost, 'issue.reopened with open blockers must post reset marker before returning Backlog');
+    assert.equal(
+      reopenedBlocked.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+      'reopened Task with open blockers must not dispatch worker yet',
+    );
+    const commentsAfterBlockedReopen = [
+      ...priorExhaustedHistory,
+      { authorLogin: BOT_LOGINS.bridge, body: resetMarkerPost.body, createdAtMs: T0 - 60_000 },
+    ];
+    const tlAfterBlockedReopen = parseIssueTimeline(commentsAfterBlockedReopen, [], T0);
+    assert.equal(tlAfterBlockedReopen.slowUsed, false, 'reopen reset marker must clear prior slowUsed');
+    assert.equal(
+      tlAfterBlockedReopen.substantiveFailures,
+      0,
+      'reopen reset marker must clear prior substantiveFailures',
+    );
+    const unblockedAfterReopen = reconcileIssue(
+      makeSnap({ projectStatus: 'Backlog', openBlockedBy: [], comments: commentsAfterBlockedReopen }),
+      { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(unblockedAfterReopen.desiredStatus, 'In progress');
+    assert.equal(unblockedAfterReopen.haltedReason, undefined);
+    assert.equal(
+      unblockedAfterReopen.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'primary'),
+      true,
+      'unblocking a reopened Task must start a clean primary cycle without carrying over old cap/slow state',
+    );
+
+    // PR-backed decomposition completion: when worker.failed on an open agent PR dispatches pm:decompose,
+    // pm.done (no prereqs) MUST relaunch with reason 'pm-noop-retry' and pm.failed MUST relaunch with
+    // 'pm-failed-retry' (both on webhook and on cron resume), while pm.done with prereqs does NOT relaunch!
+    const prDecomposeBaseComments = [
+      dispatchComment(
+        { target: 'worker', issue: 101, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:101:1' },
+        T0 - 600_000,
+      ),
+      reportComment(
+        { event: 'worker.pr_opened', issue: 101, attempt: 1, pr: 501, idempotency_key: 'worker:101:1' },
+        T0 - 540_000,
+      ),
+      dispatchComment(
+        { target: 'pm', issue: 101, mode: 'decompose', idempotency_key: 'pm:decompose:101:3:1' },
+        T0 - 300_000,
+      ),
+    ];
+    const prDecomposeNoopComments = [
+      ...prDecomposeBaseComments,
+      reportComment(
+        { event: 'pm.done', issue: 101, prereqs: [], idempotency_key: 'pm:decompose:101:3:1', run_id: 701 },
+        T0 - 10_000,
+      ),
+    ];
+    for (const trig of ['pm.done', 'cron']) {
+      const prPmNoop = reconcileIssue(
+        makeSnap({ projectStatus: 'In progress', openPr: makePr(), comments: prDecomposeNoopComments }),
+        { trigger: trig, killSwitch: false, nowMs: T0 },
+      );
+      assert.equal(prPmNoop.desiredStatus, 'In progress');
+      const retryFx = prPmNoop.effects.find((e) => e.kind === 'dispatch-worker');
+      assert.ok(retryFx, `PR-backed pm.done (no prereqs) via ${trig} must relaunch worker`);
+      assert.equal(retryFx.reason, 'pm-noop-retry');
+    }
+
+    const prDecomposeFailComments = [
+      ...prDecomposeBaseComments,
+      reportComment(
+        {
+          event: 'pm.failed',
+          issue: 101,
+          signature: 'pm-timeout',
+          idempotency_key: 'pm:decompose:101:3:1',
+          run_id: 702,
+        },
+        T0 - 10_000,
+      ),
+    ];
+    const prPmFail = reconcileIssue(
+      makeSnap({ projectStatus: 'In progress', openPr: makePr(), comments: prDecomposeFailComments }),
+      { trigger: 'pm.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(prPmFail.desiredStatus, 'In progress');
+    const pmFailRetryFx = prPmFail.effects.find((e) => e.kind === 'dispatch-worker');
+    assert.ok(pmFailRetryFx, 'PR-backed pm.failed must relaunch worker');
+    assert.equal(pmFailRetryFx.reason, 'pm-failed-retry');
+
+    // Once retry worker launches and reports pr_opened, cron emits 0 duplicate launches;
+    // and pm.done WITH prereqs clears lastPmDecomposeReportEvent (never relaunches worker!).
+    const prPmWithPrereqsComments = [
+      ...prDecomposeBaseComments,
+      reportComment(
+        { event: 'pm.done', issue: 101, prereqs: [200], idempotency_key: 'pm:decompose:101:3:1', run_id: 703 },
+        T0 - 10_000,
+      ),
+    ];
+    const prPmWithPrereqs = reconcileIssue(
+      makeSnap({ projectStatus: 'In progress', openPr: makePr(), comments: prPmWithPrereqsComments }),
+      { trigger: 'pm.done', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      prPmWithPrereqs.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+      'PR-backed pm.done with prereqs must NOT relaunch worker immediately',
+    );
+
+    // 10 distinct CHANGES_REQUESTED SHAs -> slow -> cr_pingpong halt
+    const crPr = makePr({
+      headSha: SHA(10),
+      reviews: Array.from({ length: 10 }, (_, idx) => ({
+        authorLogin: BOT_LOGINS.review,
+        state: 'CHANGES_REQUESTED',
+        commitOid: SHA(idx + 1),
+        submittedAtMs: T0 - (10 - idx) * 60_000,
+      })),
+    });
+    assert.equal(
+      reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: crPr }), {
+        trigger: 'review.changes_requested',
+        killSwitch: false,
+        nowMs: T0,
+      }).effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
+      true,
+    );
+    const crHalt = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: crPr,
+        comments: [
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 1,
+              model_tier: 'slow',
+              idempotency_key: 'worker:101:1',
+            },
+            T0 - 90_000,
+          ),
+          reportComment(
+            {
+              event: 'worker.pr_opened',
+              issue: 101,
+              attempt: 1,
+              pr: 501,
+              idempotency_key: 'worker:101:1',
+            },
+            T0 - 70_000,
+          ),
+        ],
+      }),
+      { trigger: 'review.changes_requested', killSwitch: false, nowMs: T0 },
+    );
+    assertFullHaltEffects(crHalt, 'cr_pingpong');
+
+    // Per base state-machine.ts (activePrNumber !== null) & docs/HARNESS_V3.md §2 (`no PR` guard):
+    // operator.reset & project.moved_to_ready ALWAYS no-op while an open PR exists (both halted and
+    // non-halted open PRs); once the PR is closed (openPr: null), BOTH clear needs-owner and launch primary!
+    const crHaltedWithOpenPrSnap = makeSnap({
+      projectStatus: 'Backlog',
+      hasNeedsOwnerLabel: true,
+      openPr: crPr,
+      comments: [
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: 1,
+            model_tier: 'slow',
+            idempotency_key: 'worker:101:1',
+          },
+          T0 - 90_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.pr_opened',
+            issue: 101,
+            attempt: 1,
+            pr: 501,
+            idempotency_key: 'worker:101:1',
+          },
+          T0 - 70_000,
+        ),
+        {
+          authorLogin: BOT_LOGINS.bridge,
+          body: `${BRIDGE_CONFIG.haltMarkerPrefix}${JSON.stringify({ reason: 'cr_pingpong', attempt: 1 })} -->\nHalted`,
+          createdAtMs: T0 - 50_000,
+        },
+      ],
+    });
+    for (const trig of ['operator.reset', 'project.moved_to_ready']) {
+      const blockedByOpenPr = reconcileIssue(crHaltedWithOpenPrSnap, {
+        trigger: trig,
+        senderTrusted: true,
+        killSwitch: false,
+        nowMs: T0,
+      });
+      assert.equal(blockedByOpenPr.desiredStatus, 'Backlog');
+      assert.equal(
+        blockedByOpenPr.effects.some((e) => e.kind === 'dispatch-worker'),
+        false,
+        `${trig} must obey no-PR guard when halted issue still has an open PR`,
+      );
+    }
+
+    const crHaltedClosedPrSnap = { ...crHaltedWithOpenPrSnap, openPr: null };
+    for (const [trig, expectedReason] of [
+      ['operator.reset', 'operator-reset'],
+      ['project.moved_to_ready', 'moved-to-ready'],
+    ]) {
+      const resReset = reconcileIssue(crHaltedClosedPrSnap, {
+        trigger: trig,
+        senderTrusted: true,
+        killSwitch: false,
+        nowMs: T0,
+      });
+      assert.equal(resReset.desiredStatus, 'In progress');
+      assert.equal(
+        resReset.effects.some((e) => e.kind === 'remove-label' && e.label === BRIDGE_CONFIG.needsOwnerLabel),
+        true,
+      );
+      assert.equal(
+        resReset.effects.some(
+          (e) => e.kind === 'dispatch-worker' && e.modelTier === 'primary' && e.reason === expectedReason,
+        ),
+        true,
+        `${trig} must recover cr_pingpong-halted issue cleanly once open PR is closed`,
+      );
+    }
+
+    // Non-halted open PRs also reject operator.reset & project.moved_to_ready (use operator.sendback).
+    const activeOpenPrSnap = makeSnap({
+      projectStatus: 'In review',
+      hasNeedsOwnerLabel: false,
+      openPr: makePr({
+        prNumber: 999,
+        checkRuns: [
+          {
+            id: 1,
+            name: BRIDGE_CONFIG.llmReviewCheckName,
+            status: 'in_progress',
+            conclusion: null,
+          },
+        ],
+      }),
+    });
+    for (const trig of ['operator.reset', 'project.moved_to_ready']) {
+      const noReset = reconcileIssue(activeOpenPrSnap, {
+        trigger: trig,
+        senderTrusted: true,
+        killSwitch: false,
+        nowMs: T0,
+      });
+      assert.equal(noReset.desiredStatus, activeOpenPrSnap.projectStatus);
+      assert.deepEqual(noReset.effects, [], `${trig} must be a strict no-op on a non-halted open PR`);
+    }
+
+    // Missing LLM Code Review after 3m grace -> ensure review
+    const ensureRes = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({
+          updatedAtMs: T0 - FSM_THRESHOLDS.reviewEnsureGraceMs - 10_000,
+          checkRuns: [
+            {
+              id: 1,
+              name: BRIDGE_CONFIG.requiredTier0CheckName,
+              status: 'completed',
+              conclusion: 'success',
+            },
+          ],
+        }),
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      ensureRes.effects.some((e) => e.kind === 'dispatch-review' && e.mode === 'review'),
+      true,
+    );
+  });
+
+  it('normalizes failure signatures and parses timelines deterministically', () => {
+    assert.equal(
+      normalizeFailureSignature('FAIL 2026-12-20T01:02:03Z abcdef1234 at file.ts:42:10 (150ms)'),
+      'fail <ts> <sha> at file.ts:<loc> (<num>)',
+    );
+    // Equivalence across timestamp, commit SHA, line number, and duration (raw failures dedupe identically!)
+    assert.equal(
+      normalizeFailureSignature('error at 2026-12-17T10:00:00Z sha deadbeef123 src/a.rs:42:5 123ms'),
+      normalizeFailureSignature('error at 2026-12-17T11:22:33Z sha cafebabe456 src/a.rs:99:1 888ms'),
+      'raw failures differing only in timestamp, SHA, line number, or duration must normalize identically',
+    );
+    const rawIdenticalComments = [
+      'error at 2026-12-17T10:00:00Z sha deadbeef123 src/a.rs:42:5 123ms',
+      'error at 2026-12-17T10:10:00Z sha cafebabe456 src/a.rs:99:1 888ms',
+      'error at 2026-12-17T10:20:00Z sha 1234567890a src/a.rs:12:9 45ms',
+      'error at 2026-12-17T10:30:00Z sha fedcba98765 src/a.rs:7:2 999ms',
+    ].flatMap((sig, idx) => [
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: idx + 1,
+          model_tier: 'primary',
+          idempotency_key: `worker:101:${idx + 1}`,
+        },
+        T0 - (20 - idx) * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: idx + 1,
+          stage: 'agent',
+          signature: sig,
+          idempotency_key: `worker:101:${idx + 1}`,
+        },
+        T0 - (20 - idx) * 60_000 + 5_000,
+      ),
+    ]);
+    assert.equal(
+      parseIssueTimeline(rawIdenticalComments, [], T0).consecutiveIdenticalFailures,
+      4,
+      '4 raw failures differing only in ts/sha/loc/ms must accumulate consecutiveIdenticalFailures === 4',
+    );
+    assert.equal(
+      reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: rawIdenticalComments }), {
+        trigger: 'worker.failed',
+        killSwitch: false,
+        nowMs: T0,
+      }).effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
       true,
     );
 
-    // Defense-in-depth: if attempt 4 ALREADY moved to InReview (e.g. open-pr pushed SHA(4) and then diff-review failed),
-    // worker.failed with matching attempt=4 MUST transition cleanly instead of stranding as an InReview orphan!
-    const inReviewAttempt4 = transition(
-      attempt3Fail.next,
-      2381,
-      { type: 'worker.pr_opened', prNumber: 2399, headSha: SHA(4) },
-      T0 + 5000,
-    ).next;
-    assert.equal(inReviewAttempt4.state, 'InReview');
-    assert.equal(inReviewAttempt4.attemptCount, 4);
+    // Concurrent webhook + cron duplicate worker dispatch marker with identical idempotency_key:
+    // MUST yield 1 attempt, 0 substantiveFailures increments, and 1 reason count (never ghost-counted!).
+    const dupDispatchComments = [
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 1,
+          model_tier: 'primary',
+          reason: `ci-failure:${SHA(1).slice(0, 12)}`,
+          idempotency_key: 'worker:101:1',
+        },
+        T0 - 60_000,
+      ),
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 1,
+          model_tier: 'primary',
+          reason: `ci-failure:${SHA(1).slice(0, 12)}`,
+          idempotency_key: 'worker:101:1',
+        },
+        T0 - 59_000,
+      ),
+    ];
+    const dupTl = parseIssueTimeline(dupDispatchComments, [], T0);
+    assert.equal(dupTl.maxAttempt, 1);
+    assert.equal(dupTl.substantiveFailures, 0, 'duplicate worker idempotency_key must never count as ghost failure');
+    assert.equal(dupTl.workerDispatchesByReason.get(`ci-failure:${SHA(1).slice(0, 12)}`), 1);
 
-    // Stale attempt 3 failure in InReview is ignored; omitted attempt in InReview is also ignored
-    const staleFailInReview = transition(
-      inReviewAttempt4,
-      2381,
-      { type: 'worker.failed', stage: 'judge', summary: 'stale', attempt: 3, killSwitch: false },
-      T0 + 5100,
+    const prTl = parsePrTimeline(
+      [
+        dispatchComment(
+          {
+            target: 'review-recheck',
+            pr: 501,
+            head_sha: SHA(1),
+            mode: 'auto-merge',
+            reason: 'dequeued-recheck',
+            idempotency_key: 'review:recheck:deq:501:1',
+          },
+          T0 - 10_000,
+        ),
+      ],
+      SHA(1),
     );
-    assert.equal(staleFailInReview.next.state, 'InReview');
-    assert.equal(staleFailInReview.effects.length, 0);
+    assert.equal(prTl.dequeuedRecheckCount, 1);
+    assert.equal(parseIssueTimeline([], [], T0).maxAttempt, 0);
+  });
 
-    const noAttemptFailInReview = transition(
-      inReviewAttempt4,
-      2381,
-      { type: 'worker.failed', stage: 'diff-review', summary: 'no-attempt', killSwitch: false },
-      T0 + 5200,
-    );
-    assert.equal(noAttemptFailInReview.next.state, 'InReview');
-    assert.equal(noAttemptFailInReview.effects.length, 0);
-
-    // Matching attempt 4 infra failure in InReview moves to Ready (with Ready status + retry alarm, zero substantive count)
-    const matchingInfraInReview = transition(
-      inReviewAttempt4,
-      2381,
-      { type: 'worker.failed', stage: 'infra', summary: 'runner-lost', attempt: 4, killSwitch: false },
-      T0 + 5250,
-    );
-    assert.equal(matchingInfraInReview.next.state, 'Ready');
-    assert.equal(matchingInfraInReview.next.substantiveFailures, inReviewAttempt4.substantiveFailures);
+  it('preserves full regression coverage: Backlog->unblocked (#1453), CR SHA dedup/stale/PR-replacement, MANUAL dequeue, pr.closed_unmerged/reopened, issue.typed guards, operator.sendback, worker.pr_opened guards, non-blocking Auto-Merge Gate, and L-119 cooldown', () => {
+    // (a) Backlog task whose last blocker closes -> In progress + dispatch-worker(reason='unblocked'),
+    // and with killSwitch=true -> Ready with 0 dispatches (Bug 1 #1453 / #2649 unblock path)
+    const unblockedRun = reconcileIssue(makeSnap({ projectStatus: 'Backlog', openBlockedBy: [] }), {
+      trigger: 'blocker.closed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(unblockedRun.desiredStatus, 'In progress');
     assert.equal(
-      matchingInfraInReview.effects.some((e) => e.kind === 'set-project-status' && e.status === 'Ready'),
+      unblockedRun.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'unblocked'),
+      true,
+    );
+    const unblockedPaused = reconcileIssue(makeSnap({ projectStatus: 'Backlog', openBlockedBy: [] }), {
+      trigger: 'blocker.closed',
+      killSwitch: true,
+      nowMs: T0,
+    });
+    assert.equal(unblockedPaused.desiredStatus, 'Ready');
+    assert.deepEqual(
+      unblockedPaused.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
+      ['set-project-status:Ready'],
+    );
+
+    // Multi-blocker & mixed native + body-text blocker preservation:
+    // (1) Backlog task initially blocked by [2200, 2201]: after 2200 closes, openBlockedBy still holds [2201]
+    //     -> MUST stay Backlog with 0 worker dispatches until the final blocker closes!
+    const multiBlockerRemaining = reconcileIssue(makeSnap({ projectStatus: 'Backlog', openBlockedBy: [2201] }), {
+      trigger: 'blocker.closed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(multiBlockerRemaining.desiredStatus, 'Backlog');
+    assert.deepEqual(
+      multiBlockerRemaining.effects,
+      [],
+      'closing 1 of 2 blockers ([2200, 2201] -> [2201]) must keep Backlog with 0 dispatches',
+    );
+    // (2) Mixed native (#200) + body-text (#100) task (#2340): closing native #200 keeps body-text #100 open
+    //     (verified in openBlockedBy: [100]) -> MUST stay Backlog with 0 dispatches!
+    const mixedNativeBodyRemaining = reconcileIssue(
+      makeSnap({ issueNumber: 2340, projectStatus: 'Backlog', openBlockedBy: [100] }),
+      { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(mixedNativeBodyRemaining.desiredStatus, 'Backlog');
+    assert.deepEqual(
+      mixedNativeBodyRemaining.effects,
+      [],
+      '#2340: closing native #200 while body-text blocker #100 remains open must keep Backlog with 0 dispatches',
+    );
+
+    // #1453 / L-113 slow_used carryover: a former-Halted task whose slow tier was ALREADY spent
+    // auto-resumes via blocker.closed on primary, carries slowUsed=true into the fresh cycle, and
+    // on 4 consecutive identical failures halts immediately with identical_failure (NEVER re-escalating to slow)!
+    const priorSlowHaltedComments = [
+      ...[1, 2, 3, 4].flatMap((i) => [
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: i,
+            model_tier: 'primary',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (50 - i) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: i,
+            stage: 'judge',
+            signature: 'aaaa000011112222',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (50 - i) * 60_000 + 5_000,
+        ),
+      ]),
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 5,
+          model_tier: 'slow',
+          idempotency_key: 'worker:101:5',
+        },
+        T0 - 40 * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 5,
+          stage: 'judge',
+          signature: 'aaaa000011112222',
+          idempotency_key: 'worker:101:5',
+        },
+        T0 - 39 * 60_000,
+      ),
+      {
+        authorLogin: BOT_LOGINS.bridge,
+        body: `${BRIDGE_CONFIG.haltMarkerPrefix}${JSON.stringify({ reason: 'identical_failure', attempt: 5 })} -->\nHalted`,
+        createdAtMs: T0 - 38 * 60_000,
+      },
+    ];
+    const autoResumedPrimary = reconcileIssue(
+      makeSnap({
+        projectStatus: 'Backlog',
+        hasNeedsOwnerLabel: false,
+        comments: priorSlowHaltedComments,
+      }),
+      { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 - 30 * 60_000 },
+    );
+    assert.equal(autoResumedPrimary.desiredStatus, 'In progress');
+    assert.equal(
+      autoResumedPrimary.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.attempt === 6 && e.modelTier === 'primary' && e.reason === 'unblocked',
+      ),
+      true,
+    );
+    const postUnblockComments = [
+      ...priorSlowHaltedComments,
+      ...[6, 7, 8, 9].flatMap((i) => [
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: i,
+            model_tier: 'primary',
+            reason: i === 6 ? 'unblocked' : 'retry',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (25 - i) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: i,
+            stage: 'agent',
+            signature: 'bbbb333344445555',
+            idempotency_key: `worker:101:${i}`,
+          },
+          T0 - (25 - i) * 60_000 + 5_000,
+        ),
+      ]),
+    ];
+    assert.equal(parseIssueTimeline(postUnblockComments, [], T0).slowUsed, true, '#1453: slowUsed must carry over');
+    const postUnblock4thFail = reconcileIssue(
+      makeSnap({ projectStatus: 'In progress', comments: postUnblockComments }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assertFullHaltEffects(postUnblock4thFail, 'identical_failure');
+    assert.equal(
+      postUnblock4thFail.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
+      false,
+      '#1453 / L-113: attempt after slow_used must NEVER re-escalate to slow',
+    );
+
+    // #1453 unblocked CR reset: prior-cycle 10 CHANGES_REQUESTED reviews before unblock MUST NOT
+    // carry over to cause immediate cr_pingpong on the 1st CR of the resumed cycle (while preserving slowUsed=true)!
+    const priorCrReviews = Array.from({ length: 10 }, (_, idx) => ({
+      authorLogin: BOT_LOGINS.review,
+      state: 'CHANGES_REQUESTED',
+      commitOid: SHA(idx + 1),
+      submittedAtMs: T0 - (60 - idx) * 60_000,
+    }));
+    const unblockedCrComments = [
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 1,
+          model_tier: 'slow',
+          idempotency_key: 'worker:101:1',
+        },
+        T0 - 45 * 60_000,
+      ),
+      {
+        authorLogin: BOT_LOGINS.bridge,
+        body: `${BRIDGE_CONFIG.haltMarkerPrefix}${JSON.stringify({ reason: 'cr_pingpong', attempt: 1 })} -->\nHalted`,
+        createdAtMs: T0 - 40 * 60_000,
+      },
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 2,
+          model_tier: 'primary',
+          reason: 'unblocked',
+          idempotency_key: 'worker:101:2',
+        },
+        T0 - 30 * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.pr_opened',
+          issue: 101,
+          attempt: 2,
+          pr: 505,
+          head_sha: SHA(20),
+          idempotency_key: 'worker:101:2',
+        },
+        T0 - 20 * 60_000,
+      ),
+    ];
+    const firstCrAfterUnblock = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        historicalPrReviews: priorCrReviews,
+        comments: unblockedCrComments,
+        openPr: makePr({
+          prNumber: 505,
+          headSha: SHA(20),
+          reviews: [
+            {
+              authorLogin: BOT_LOGINS.review,
+              state: 'CHANGES_REQUESTED',
+              commitOid: SHA(20),
+              submittedAtMs: T0 - 5_000,
+            },
+          ],
+        }),
+      }),
+      { trigger: 'review.changes_requested', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(firstCrAfterUnblock.haltedReason, undefined, 'unblocked resume must clear prior-cycle CR count');
+    assert.equal(
+      firstCrAfterUnblock.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'primary'),
       true,
     );
     assert.equal(
-      matchingInfraInReview.effects.some(
-        (e) => e.kind === 'schedule-retry-alarm' && e.runAt === T0 + 5250 + FSM_THRESHOLDS.infraRetryBackoffMs,
+      parseIssueTimeline(unblockedCrComments, priorCrReviews, T0).slowUsed,
+      true,
+      'unblocked resume must still preserve slowUsed=true',
+    );
+
+    // (b) review.changes_requested SHA de-duplication (same SHA twice counts as 1) and stale-SHA ignore (CR on SHA1 when head is SHA2)
+    const dupCrTl = parseIssueTimeline(
+      [],
+      [
+        {
+          authorLogin: BOT_LOGINS.review,
+          state: 'CHANGES_REQUESTED',
+          commitOid: SHA(1),
+          submittedAtMs: T0 - 20_000,
+        },
+        {
+          authorLogin: BOT_LOGINS.review,
+          state: 'CHANGES_REQUESTED',
+          commitOid: SHA(1),
+          submittedAtMs: T0 - 10_000,
+        },
+      ],
+      T0,
+    );
+    assert.equal(dupCrTl.changesRequestedShas.length, 1);
+
+    const staleCrRes = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({
+          headSha: SHA(2),
+          checkRuns: [
+            {
+              id: 1,
+              name: BRIDGE_CONFIG.llmReviewCheckName,
+              status: 'in_progress',
+              conclusion: null,
+            },
+          ],
+          reviews: [
+            {
+              authorLogin: BOT_LOGINS.review,
+              state: 'CHANGES_REQUESTED',
+              commitOid: SHA(1),
+              submittedAtMs: T0 - 5_000,
+            },
+          ],
+        }),
+      }),
+      { trigger: 'review.changes_requested', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(staleCrRes.desiredStatus, 'In review');
+    assert.equal(
+      staleCrRes.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+
+    // Per-issue cr_pingpong persists across PR replacement (9 SHAs on closed PR #501 + 10th on new PR #502)
+    const closedPrReviews = Array.from({ length: 9 }, (_, idx) => ({
+      authorLogin: BOT_LOGINS.review,
+      state: 'CHANGES_REQUESTED',
+      commitOid: SHA(idx + 1),
+      submittedAtMs: T0 - (20 - idx) * 60_000,
+    }));
+    const replacedPrSlow = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        historicalPrReviews: closedPrReviews,
+        openPr: makePr({
+          prNumber: 502,
+          headSha: SHA(10),
+          reviews: [
+            {
+              authorLogin: BOT_LOGINS.review,
+              state: 'CHANGES_REQUESTED',
+              commitOid: SHA(10),
+              submittedAtMs: T0 - 5_000,
+            },
+          ],
+        }),
+      }),
+      { trigger: 'review.changes_requested', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      replacedPrSlow.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
+      true,
+    );
+    // And via Bridge review-sendback:<sha12> markers alone (cron path without closedPrs) after slowUsed -> cr_pingpong halt!
+    const markerComments = Array.from({ length: 9 }, (_, idx) => [
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: idx + 1,
+          model_tier: idx === 8 ? 'slow' : 'primary',
+          reason: `review-sendback:${SHA(idx + 1)}`,
+          idempotency_key: `worker:101:${idx + 1}`,
+        },
+        T0 - (20 - idx) * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.pr_opened',
+          issue: 101,
+          attempt: idx + 1,
+          pr: 501,
+          idempotency_key: `worker:101:${idx + 1}`,
+        },
+        T0 - (20 - idx) * 60_000 + 5_000,
+      ),
+    ]).flat();
+    const replacedPrHalt = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        comments: markerComments,
+        openPr: makePr({
+          prNumber: 502,
+          headSha: SHA(10),
+          reviews: [
+            {
+              authorLogin: BOT_LOGINS.review,
+              state: 'CHANGES_REQUESTED',
+              commitOid: SHA(10),
+              submittedAtMs: T0 - 5_000,
+            },
+          ],
+        }),
+      }),
+      { trigger: 'review.changes_requested', killSwitch: false, nowMs: T0 },
+    );
+    assertFullHaltEffects(replacedPrHalt, 'cr_pingpong');
+
+    // (c) pr.dequeued with reason MANUAL is ignored (stays In review, 0 dispatches)
+    const manualDeq = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({
+          reviews: [
+            {
+              authorLogin: BOT_LOGINS.review,
+              state: 'APPROVED',
+              commitOid: SHA(1),
+              submittedAtMs: T0 - 30_000,
+            },
+          ],
+          checkRuns: [
+            {
+              id: 1,
+              name: BRIDGE_CONFIG.requiredTier0CheckName,
+              status: 'completed',
+              conclusion: 'success',
+            },
+          ],
+        }),
+      }),
+      { trigger: 'pr.dequeued', dequeueReason: 'MANUAL', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(manualDeq.reason, 'manual-dequeue');
+    assert.deepEqual(manualDeq.effects, []);
+
+    // (d) pr.closed_unmerged relaunch & issue.reopened relaunch
+    const closedUnmerged = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: null }), {
+      trigger: 'pr.closed_unmerged',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      closedUnmerged.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'pr-closed-unmerged'),
+      true,
+    );
+    const reopened = reconcileIssue(makeSnap({ projectStatus: 'Done', openPr: null }), {
+      trigger: 'issue.reopened',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      reopened.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.reason === 'reopened' && e.modelTier === 'primary',
       ),
       true,
     );
 
-    // Matching attempt 4 failure in InReview triggers decompose (3rd substantive failure) AND moves status to In progress!
-    const matchingFailInReview = transition(
-      inReviewAttempt4,
-      2381,
-      { type: 'worker.failed', stage: 'diff-review', summary: 'diff-review-fail', attempt: 4, killSwitch: false },
-      T0 + 5300,
-    );
-    assert.equal(matchingFailInReview.next.state, 'Running');
-    assert.equal(
-      matchingFailInReview.effects.some((e) => e.kind === 'set-project-status' && e.status === 'In progress'),
-      true,
-    );
-    assert.equal(
-      matchingFailInReview.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose'),
-      true,
-    );
-  });
-
-  it('Bug 1 (#1453): live blocker.closed auto-resets former-Halted tasks without needs-owner while keeping needs-owner halted and preserving monotonic attemptCount & slow_used (L-113)', () => {
-    const haltedSlowUsed = {
-      ...createInitialIssueRecord(2338, { isTask: true, authorTrusted: true, blockedBy: [] }, T0),
-      state: 'Halted',
-      attemptCount: 10,
-      substantiveFailures: 8,
-      lastFailureSignature: '3fd915b0b3e754d1',
-      consecutiveIdenticalFailures: 4,
-      changesRequestedShas: [SHA(1), SHA(2)],
-      decomposeRequestCount: 2,
-      modelTier: 'slow_used',
-      haltedReason: 'identical_failure',
-    };
-
-    // 1. Halted WITH needs-owner label stays strictly Halted (even when haltedReason !== needs_owner and 0 blockers remain)
-    const stillNeedsOwner = transition(
-      haltedSlowUsed,
-      2338,
-      {
-        type: 'blocker.closed',
-        blockerNumber: 2520,
-        liveOpenBlockedBy: [],
-        fromNativeBlocking: true,
-        hasNeedsOwnerLabel: true,
-        isTask: true,
-        authorTrusted: true,
-        nodeId: 'I_2338',
-        killSwitch: false,
-      },
-      T0 + 1000,
-    );
-    assert.equal(stillNeedsOwner.next.state, 'Halted');
-    assert.equal(stillNeedsOwner.next.haltedReason, 'identical_failure');
-    assert.equal(stillNeedsOwner.next.attemptCount, 10);
-    assert.equal(stillNeedsOwner.effects.length, 0);
-
-    // 1b. Fail-closed: Halted (identical_failure) with NO live label verification (hasNeedsOwnerLabel omitted,
-    //     e.g., GraphQL outage or body-only blocker) MUST stay strictly Halted!
-    const unverifiedHalted = transition(
-      { ...haltedSlowUsed, blockedBy: [2520] },
-      2338,
-      { type: 'blocker.closed', blockerNumber: 2520, fromNativeBlocking: false, killSwitch: false },
-      T0 + 1500,
-    );
-    assert.equal(unverifiedHalted.next.state, 'Halted');
-    assert.equal(unverifiedHalted.next.haltedReason, 'identical_failure');
-    assert.deepEqual(unverifiedHalted.next.blockedBy, []);
-    assert.equal(unverifiedHalted.effects.length, 0);
-
-    // 2. Halted WITHOUT needs-owner but with another open blocker remains Halted and syncs blockedBy
-    const stillBlocked = transition(
-      haltedSlowUsed,
-      2338,
-      {
-        type: 'blocker.closed',
-        blockerNumber: 2520,
-        liveOpenBlockedBy: [2519],
-        fromNativeBlocking: true,
-        hasNeedsOwnerLabel: false,
-        isTask: true,
-        authorTrusted: true,
-        nodeId: 'I_2338',
-        killSwitch: false,
-      },
-      T0 + 2000,
-    );
-    assert.equal(stillBlocked.next.state, 'Halted');
-    assert.deepEqual(stillBlocked.next.blockedBy, [2519]);
-    assert.equal(stillBlocked.effects.length, 0);
-
-    // 3. Last blocker closes on former-Halted task WITHOUT needs-owner (even with stale blockedBy=[] in DO):
-    //    resets cycle counters, keeps monotonic attemptCount (10 -> 11) and slow_used (L-113), dispatches primary worker!
-    const unblocked = transition(
-      haltedSlowUsed,
-      2338,
-      {
-        type: 'blocker.closed',
-        blockerNumber: 2520,
-        liveOpenBlockedBy: [],
-        fromNativeBlocking: true,
-        hasNeedsOwnerLabel: false,
-        isTask: true,
-        authorTrusted: true,
-        nodeId: 'I_2338',
-        killSwitch: false,
-      },
-      T0 + 3000,
-    );
-    assert.equal(unblocked.next.state, 'Running');
-    assert.equal(unblocked.next.attemptCount, 11);
-    assert.equal(unblocked.next.substantiveFailures, 0);
-    assert.equal(unblocked.next.consecutiveIdenticalFailures, 0);
-    assert.equal(unblocked.next.lastFailureSignature, null);
-    assert.deepEqual(unblocked.next.changesRequestedShas, []);
-    assert.equal(unblocked.next.decomposeRequestCount, 0);
-    assert.equal(unblocked.next.haltedReason, null);
-    assert.deepEqual(unblocked.next.blockedBy, []);
-    assert.equal(unblocked.next.modelTier, 'slow_used');
-    const dispatchFx = unblocked.effects.find((e) => e.kind === 'dispatch-worker');
-    assert.ok(dispatchFx);
-    assert.equal(dispatchFx.attempt, 11);
-    assert.equal(dispatchFx.modelTier, 'primary');
-    assert.equal(dispatchFx.reason, 'unblocked-retry');
-
-    // Subsequent 4 identical failures halt directly without burning a 2nd slow escalation (L-113)
-    let cur = unblocked.next;
-    for (let i = 1; i <= 4; i++) {
-      const step = transition(
-        cur,
-        2338,
+    // Reopening from Done after prior substantive/identical/slow/decompose history starts a clean fresh cycle
+    // (launches primary with reset marker, and subsequent 1st failure retries cleanly on primary without halting/slow!)
+    const priorClosedHistory = Array.from({ length: 11 }, (_, idx) => [
+      dispatchComment(
         {
-          type: 'worker.failed',
-          stage: 'judge',
-          summary: 'same-err-after-unblock',
-          attempt: cur.attemptCount,
-          killSwitch: false,
+          target: 'worker',
+          issue: 101,
+          attempt: idx + 1,
+          model_tier: idx === 10 ? 'slow' : 'primary',
+          idempotency_key: `worker:101:${idx + 1}`,
         },
-        T0 + 3000 + i * 1000,
-      );
-      cur = step.next;
+        T0 - (120 - idx) * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: idx + 1,
+          stage: 'judge',
+          signature: 'prior-closed-identical',
+          idempotency_key: `worker:101:${idx + 1}`,
+        },
+        T0 - (120 - idx) * 60_000 + 5_000,
+      ),
+    ]).flat();
+    const reopenedDirty = reconcileIssue(
+      makeSnap({ projectStatus: 'Done', openPr: null, comments: priorClosedHistory }),
+      { trigger: 'issue.reopened', killSwitch: false, nowMs: T0 - 20 * 60_000 },
+    );
+    assert.equal(reopenedDirty.haltedReason, undefined);
+    assert.equal(
+      reopenedDirty.effects.some((e) => e.kind === 'post-comment' && e.body.includes(BRIDGE_CONFIG.resetMarkerPrefix)),
+      true,
+    );
+    assert.equal(
+      reopenedDirty.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.attempt === 12 && e.modelTier === 'primary' && e.reason === 'reopened',
+      ),
+      true,
+    );
+    const failAfterReopen = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        comments: [
+          ...priorClosedHistory,
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 12,
+              model_tier: 'primary',
+              reason: 'reopened',
+              idempotency_key: 'worker:101:12',
+            },
+            T0 - 20 * 60_000,
+          ),
+          reportComment(
+            {
+              event: 'worker.failed',
+              issue: 101,
+              attempt: 12,
+              stage: 'judge',
+              signature: 'prior-closed-identical',
+              idempotency_key: 'worker:101:12',
+            },
+            T0 - 10 * 60_000,
+          ),
+        ],
+      }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(failAfterReopen.haltedReason, undefined, 'reopened cycle must not inherit prior failure counters');
+    assert.equal(
+      failAfterReopen.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.attempt === 13 && e.modelTier === 'primary',
+      ),
+      true,
+    );
+
+    // (e) issue.typed never relaunches Closed/Done or Halted (needs-owner)
+    const typedClosed = reconcileIssue(makeSnap({ state: 'CLOSED', projectStatus: 'Done' }), {
+      trigger: 'issue.typed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      typedClosed.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+    const typedHalted = reconcileIssue(makeSnap({ hasNeedsOwnerLabel: true, projectStatus: 'Backlog' }), {
+      trigger: 'issue.typed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      typedHalted.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+
+    // (f) operator.sendback eligibility: trusted sends open PR OR stale-lease (>180m) In progress (no PR)
+    // to In progress + worker (docs/HARNESS_V3.md §2); untrusted ignored!
+    const sendbackOk = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: makePr() }), {
+      trigger: 'operator.sendback',
+      senderTrusted: true,
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(sendbackOk.desiredStatus, 'In progress');
+    assert.equal(
+      sendbackOk.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'operator-sendback'),
+      true,
+    );
+    const sendbackStaleNoPr = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: null,
+        comments: [
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 1,
+              model_tier: 'primary',
+              idempotency_key: 'worker:101:1',
+            },
+            T0 - FSM_THRESHOLDS.staleRecoveryMs - 60_000,
+          ),
+        ],
+      }),
+      { trigger: 'operator.sendback', senderTrusted: true, killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(sendbackStaleNoPr.desiredStatus, 'In progress');
+    assert.equal(
+      sendbackStaleNoPr.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.attempt === 2 && e.reason === 'operator-sendback',
+      ),
+      true,
+      'stale-lease (>180m) In progress without open PR must allow trusted operator.sendback relaunch',
+    );
+    // L-119 kill-switch preservation on PR path via stateless deferred-pr-fix marker comment
+    // (never overloading bare Project Status = Ready, so an ignored Ready move on an open PR NEVER launches a worker!):
+    // (1) killSwitch ON + trusted operator.sendback on open PR -> parks Ready + posts deferred-pr-fix marker (0 dispatches);
+    //     intervening killSwitch ON + cron tick (with that marker) -> STAYS Ready with 0 effects (no overwrite, no duplicate);
+    //     killSwitch OFF + cron (with that marker) -> moves In progress + dispatches operator-sendback!
+    const sendbackKsOn = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: makePr() }), {
+      trigger: 'operator.sendback',
+      senderTrusted: true,
+      killSwitch: true,
+      nowMs: T0,
+    });
+    assert.equal(sendbackKsOn.desiredStatus, 'Ready');
+    assert.equal(sendbackKsOn.reason, 'operator-sendback-kill-switch');
+    assert.deepEqual(
+      sendbackKsOn.effects.map((e) => e.kind),
+      ['set-project-status', 'post-comment'],
+    );
+    const sendbackMarkerFx = sendbackKsOn.effects.find((e) => e.kind === 'post-comment');
+    assert.equal(sendbackMarkerFx.body.includes(BRIDGE_CONFIG.deferredPrFixMarkerPrefix), true);
+    const deferredSendbackComments = [{ authorLogin: BOT_LOGINS.bridge, body: sendbackMarkerFx.body, createdAtMs: T0 }];
+
+    const sendbackKsStillOnCron = reconcileIssue(
+      makeSnap({ projectStatus: 'Ready', openPr: makePr(), comments: deferredSendbackComments }),
+      {
+        trigger: 'cron',
+        killSwitch: true,
+        nowMs: T0 + 60_000,
+      },
+    );
+    assert.equal(
+      sendbackKsStillOnCron.desiredStatus,
+      'Ready',
+      'killSwitch=true cron tick MUST keep deferred operator.sendback in Ready (never overwrite to In review!)',
+    );
+    assert.deepEqual(sendbackKsStillOnCron.effects, []);
+
+    const sendbackKsResumed = reconcileIssue(
+      makeSnap({ projectStatus: 'Ready', openPr: makePr(), comments: deferredSendbackComments }),
+      {
+        trigger: 'cron',
+        killSwitch: false,
+        nowMs: T0 + 120_000,
+      },
+    );
+    assert.equal(sendbackKsResumed.desiredStatus, 'In progress');
+    assert.equal(
+      sendbackKsResumed.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'operator-sendback'),
+      true,
+      'cron after kill-switch OFF must resume deferred operator.sendback on open PR from bridge marker',
+    );
+
+    // (1a) Bare Ready Project Status on an open PR WITHOUT a deferred-pr-fix marker (e.g. after ignored
+    //      operator Ready move) MUST dispatch 0 workers on cron and snap cleanly back to In review!
+    const bareReadyOpenPrCron = reconcileIssue(
+      makeSnap({
+        projectStatus: 'Ready',
+        openPr: makePr({
+          autoMergeEnabled: true,
+          reviews: [
+            {
+              authorLogin: BOT_LOGINS.review,
+              state: 'APPROVED',
+              commitOid: SHA(1),
+              submittedAtMs: T0 - 30_000,
+            },
+          ],
+          checkRuns: [
+            {
+              id: 1,
+              name: BRIDGE_CONFIG.requiredTier0CheckName,
+              status: 'completed',
+              conclusion: 'success',
+            },
+          ],
+        }),
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 + 120_000 },
+    );
+    assert.equal(bareReadyOpenPrCron.desiredStatus, 'In review');
+    assert.equal(
+      bareReadyOpenPrCron.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+      'bare Ready status on an open PR without deferred-pr-fix marker must NEVER dispatch a worker',
+    );
+
+    // (1b) killSwitch ON + pr.dequeued needing fix (unapproved/failing) persists Ready + deferred-pr-fix marker
+    //      and resumes merge-conflict worker on the first cron tick after kill-switch OFF!
+    const deqFixKsOn = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: makePr() }), {
+      trigger: 'pr.dequeued',
+      killSwitch: true,
+      nowMs: T0,
+    });
+    assert.equal(deqFixKsOn.desiredStatus, 'Ready');
+    assert.equal(deqFixKsOn.reason, 'dequeued-fix-kill-switch');
+    const deqMarkerFx = deqFixKsOn.effects.find((e) => e.kind === 'post-comment');
+    assert.ok(deqMarkerFx && deqMarkerFx.body.includes('"reason":"merge-conflict"'));
+    const deqFixResumed = reconcileIssue(
+      makeSnap({
+        projectStatus: 'Ready',
+        openPr: makePr(),
+        comments: [{ authorLogin: BOT_LOGINS.bridge, body: deqMarkerFx.body, createdAtMs: T0 }],
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 + 120_000 },
+    );
+    assert.equal(deqFixResumed.desiredStatus, 'In progress');
+    assert.equal(
+      deqFixResumed.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'merge-conflict'),
+      true,
+    );
+
+    // (2) killSwitch ON + matching-attempt worker.failed on open PR -> parks Ready + deferred-pr-fix marker;
+    //     killSwitch OFF + cron -> moves In progress + dispatches retry!
+    const wfOnPrComments = [
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 1,
+          model_tier: 'primary',
+          idempotency_key: 'worker:101:1',
+        },
+        T0 - 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 1,
+          stage: 'judge',
+          signature: 'ks-pr-fail',
+          idempotency_key: 'worker:101:1',
+        },
+        T0 - 5_000,
+      ),
+    ];
+    const wfPrKsOn = reconcileIssue(
+      makeSnap({ projectStatus: 'In review', openPr: makePr(), comments: wfOnPrComments }),
+      { trigger: 'worker.failed', killSwitch: true, nowMs: T0 },
+    );
+    assert.equal(wfPrKsOn.desiredStatus, 'Ready');
+    assert.equal(wfPrKsOn.reason, 'worker-failed-kill-switch');
+    assert.equal(
+      wfPrKsOn.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+    const wfMarkerFx = wfPrKsOn.effects.find((e) => e.kind === 'post-comment');
+    assert.ok(wfMarkerFx && wfMarkerFx.body.includes('"reason":"worker-failed"'));
+    const wfPrKsResumed = reconcileIssue(
+      makeSnap({
+        projectStatus: 'Ready',
+        openPr: makePr(),
+        comments: [...wfOnPrComments, { authorLogin: BOT_LOGINS.bridge, body: wfMarkerFx.body, createdAtMs: T0 }],
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 + 120_000 },
+    );
+    assert.equal(wfPrKsResumed.desiredStatus, 'In progress');
+    assert.equal(
+      wfPrKsResumed.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 2 && e.reason === 'retry'),
+      true,
+      'cron after kill-switch OFF must resume deferred Ready worker.failed on open PR',
+    );
+    const sendbackUntrusted = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({
+          checkRuns: [
+            {
+              id: 1,
+              name: BRIDGE_CONFIG.llmReviewCheckName,
+              status: 'in_progress',
+              conclusion: null,
+            },
+          ],
+        }),
+      }),
+      { trigger: 'operator.sendback', senderTrusted: false, killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      sendbackUntrusted.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+
+    // (g) worker.pr_opened rejected / no-op without live PR for Halted, Backlog, Ready, and Done
+    for (const snap of [
+      makeSnap({ hasNeedsOwnerLabel: true, projectStatus: 'Backlog' }),
+      makeSnap({ openBlockedBy: [99], projectStatus: 'Backlog' }),
+      makeSnap({ projectStatus: 'Ready' }),
+      makeSnap({ state: 'CLOSED', projectStatus: 'Done' }),
+    ]) {
+      const r = reconcileIssue(snap, { trigger: 'worker.pr_opened', killSwitch: false, nowMs: T0 });
       assert.equal(
-        step.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
+        r.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'dispatch-review'),
         false,
-        `attempt ${i} must never re-escalate to slow after slow_used`,
+      );
+      assert.notEqual(r.desiredStatus, 'In review');
+    }
+
+    // (h) Non-blocking 'Auto-Merge Gate (review)' failure is ignored (stays In review & still eligible for auto-merge!)
+    const autoMergeGateFail = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({
+          reviews: [
+            {
+              authorLogin: BOT_LOGINS.review,
+              state: 'APPROVED',
+              commitOid: SHA(1),
+              submittedAtMs: T0 - 30_000,
+            },
+          ],
+          checkRuns: [
+            {
+              id: 1,
+              name: BRIDGE_CONFIG.requiredTier0CheckName,
+              status: 'completed',
+              conclusion: 'success',
+            },
+            { id: 2, name: 'Auto-Merge Gate (review)', status: 'completed', conclusion: 'failure' },
+          ],
+        }),
+      }),
+      { trigger: 'check_suite', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(autoMergeGateFail.desiredStatus, 'In review');
+    assert.equal(
+      autoMergeGateFail.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+    assert.equal(
+      autoMergeGateFail.effects.some((e) => e.kind === 'dispatch-review' && e.mode === 'auto-merge'),
+      true,
+    );
+
+    // (i) L-119 stateless deferral + 120s autoMergeRecheckCooldownMs enforcement on resumed cron ticks (ADR-017)
+    const recentlyDispatchedPr = makePr({
+      reviews: [
+        {
+          authorLogin: BOT_LOGINS.review,
+          state: 'APPROVED',
+          commitOid: SHA(1),
+          submittedAtMs: T0 - 30_000,
+        },
+      ],
+      checkRuns: [
+        {
+          id: 1,
+          name: BRIDGE_CONFIG.requiredTier0CheckName,
+          status: 'completed',
+          conclusion: 'success',
+        },
+      ],
+      comments: [
+        dispatchComment(
+          {
+            target: 'review-recheck',
+            pr: 501,
+            head_sha: SHA(1),
+            mode: 'auto-merge',
+            idempotency_key: `review:recheck:501:${SHA(1)}`,
+          },
+          T0 - 30_000,
+        ),
+      ],
+    });
+    const inCool = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: recentlyDispatchedPr }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(
+      inCool.effects.some((e) => e.kind === 'dispatch-review'),
+      false,
+    );
+
+    // (j) issue.opened with authorTrusted=false or isTask=false parks with 0 effects
+    for (const badOpen of [makeSnap({ authorTrusted: false }), makeSnap({ isTask: false })]) {
+      const r = reconcileIssue(badOpen, { trigger: 'issue.opened', killSwitch: false, nowMs: T0 });
+      assert.equal(r.desiredStatus, null);
+      assert.deepEqual(r.effects, []);
+    }
+
+    // (k) cron NEVER wakes a needs-owner / Halted issue; blocker.closed while needs-owner stays halted
+    const cronHalted = reconcileIssue(makeSnap({ hasNeedsOwnerLabel: true, projectStatus: 'Backlog' }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(cronHalted.desiredStatus, 'Backlog');
+    assert.deepEqual(cronHalted.effects, []);
+    const blockerStillNeedsOwner = reconcileIssue(makeSnap({ hasNeedsOwnerLabel: true, projectStatus: 'Backlog' }), {
+      trigger: 'blocker.closed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(blockerStillNeedsOwner.desiredStatus, 'Backlog');
+    assert.deepEqual(blockerStillNeedsOwner.effects, []);
+
+    // (l) operator.sendback no-ops for blocked Backlog, needs-owner Halted, Ready (no PR), and Running in-flight!
+    for (const noSendbackSnap of [
+      makeSnap({ openBlockedBy: [88], projectStatus: 'Backlog' }),
+      makeSnap({ hasNeedsOwnerLabel: true, projectStatus: 'Backlog' }),
+      makeSnap({ projectStatus: 'Ready', openPr: null }),
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: makePr(),
+        comments: [
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 1,
+              model_tier: 'primary',
+              idempotency_key: 'worker:101:1',
+            },
+            T0 - 60_000,
+          ),
+        ],
+      }),
+    ]) {
+      const r = reconcileIssue(noSendbackSnap, {
+        trigger: 'operator.sendback',
+        senderTrusted: true,
+        killSwitch: false,
+        nowMs: T0,
+      });
+      assert.equal(
+        r.effects.some((e) => e.kind === 'dispatch-worker'),
+        false,
       );
     }
-    assert.equal(cur.state, 'Halted');
-    assert.equal(cur.haltedReason, 'identical_failure');
 
-    // 4. Former haltedReason='needs_owner' with needs-owner label cleared by operator also auto-resets & parks Ready under killSwitch
-    const formerNeedsOwner = { ...haltedSlowUsed, haltedReason: 'needs_owner' };
-    const ksReady = transition(
-      formerNeedsOwner,
-      2338,
-      {
-        type: 'blocker.closed',
-        blockerNumber: 2520,
-        liveOpenBlockedBy: [],
-        fromNativeBlocking: true,
-        hasNeedsOwnerLabel: false,
-        isTask: true,
-        authorTrusted: true,
-        killSwitch: true,
-      },
-      T0 + 9000,
+    // (m) worker.failed(stage='open-pr') with a live queued PR (GH006) parks In review with 0 worker/decompose
+    // dispatches AND strictly leaves substantive/identical failure counters at 0 (both while queued with an
+    // opaque signature and after dequeue/close for GH006 signatures)!
+    const queuedOpenPrComments = [
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 1,
+          model_tier: 'primary',
+          idempotency_key: 'worker:101:1',
+        },
+        T0 - 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 1,
+          stage: 'open-pr',
+          signature: 'GH006: queued for merging cannot be updated',
+          idempotency_key: 'worker:101:1',
+        },
+        T0 - 5_000,
+      ),
+    ];
+    const openPrQueued = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: makePr({ inMergeQueue: true }),
+        comments: queuedOpenPrComments,
+      }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
     );
-    assert.equal(ksReady.next.state, 'Ready');
-    assert.equal(ksReady.next.haltedReason, null);
-    assert.equal(ksReady.next.modelTier, 'slow_used');
-    assert.equal(ksReady.next.attemptCount, 10);
-    assert.equal(
-      ksReady.effects.some((e) => e.kind === 'set-project-status' && e.status === 'Ready'),
-      true,
-    );
-    assert.equal(
-      ksReady.effects.some((e) => e.kind === 'dispatch-worker'),
-      false,
-    );
-
-    // 5. Mixed body-text + native blockers: closing native blocker #200 MUST preserve SQL body-text blocker #100
-    //    unless GitHub/DO confirms #100 is closed in liveClosedBlockedBy!
-    const mixedBlocked = createInitialIssueRecord(2340, { isTask: true, authorTrusted: true, blockedBy: [100] }, T0);
-    const keepBodyBlocker = transition(
-      mixedBlocked,
-      2340,
-      {
-        type: 'blocker.closed',
-        blockerNumber: 200,
-        liveOpenBlockedBy: [],
-        liveClosedBlockedBy: [200],
-        fromNativeBlocking: true,
-        hasNeedsOwnerLabel: false,
-        isTask: true,
-        authorTrusted: true,
-        killSwitch: false,
-      },
-      T0 + 9500,
-    );
-    assert.equal(keepBodyBlocker.next.state, 'Backlog');
-    assert.deepEqual(keepBodyBlocker.next.blockedBy, [100]);
-    assert.equal(keepBodyBlocker.effects.length, 0);
-
-    const dropConfirmedClosed = transition(
-      mixedBlocked,
-      2340,
-      {
-        type: 'blocker.closed',
-        blockerNumber: 200,
-        liveOpenBlockedBy: [],
-        liveClosedBlockedBy: [100, 200],
-        fromNativeBlocking: true,
-        hasNeedsOwnerLabel: false,
-        isTask: true,
-        authorTrusted: true,
-        killSwitch: false,
-      },
-      T0 + 9600,
-    );
-    assert.equal(dropConfirmedClosed.next.state, 'Running');
-    assert.deepEqual(dropConfirmedClosed.next.blockedBy, []);
-  });
-
-  it('pr.enqueued and blocker.closed/open-pr live MQ guards park in InReview without launching workers', () => {
-    const sha = 'b'.repeat(40);
-    const queuedPr = { prNumber: 2297, headSha: sha };
-
-    // 1. pr.enqueued moves Backlog/Ready/Running -> InReview, clears lease/infra streak, stays idempotent in InReview
-    const running = {
-      ...transition(
-        null,
-        2252,
-        { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
-        T0,
-      ).next,
-      lastInfraSignature: 'runner-lost',
-      consecutiveInfraFailures: 3,
-    };
-    const enq1 = transition(running, 2252, { type: 'pr.enqueued', prNumber: 2297, headSha: sha }, T0 + 1000);
-    assert.equal(enq1.next.state, 'InReview');
-    assert.equal(enq1.next.activePrNumber, 2297);
-    assert.equal(enq1.next.activePrSha, sha);
-    assert.equal(enq1.next.leaseExpiresAt, null);
-    assert.equal(enq1.next.lastInfraSignature, null);
-    assert.equal(enq1.next.consecutiveInfraFailures, 0);
-    assert.equal(
-      enq1.effects.some((e) => e.kind === 'set-project-status' && e.status === 'In review'),
-      true,
-    );
-    const enq2 = transition(enq1.next, 2252, { type: 'pr.enqueued', prNumber: 2297, headSha: sha }, T0 + 2000);
-    assert.equal(enq2.next.state, 'InReview');
-    assert.equal(enq2.effects.length, 0);
-
-    // Done, Halted, unknown (unseeded -> authorTrusted=false), untrusted, and non-Task ignore pr.enqueued (L-111)
-    const doneRec = { ...enq1.next, state: 'Done' };
-    assert.equal(
-      transition(doneRec, 2252, { type: 'pr.enqueued', prNumber: 2297, headSha: sha }, T0 + 2500).next.state,
-      'Done',
-    );
-    const haltedRec = { ...running, state: 'Halted', haltedReason: 'needs_owner', activePrNumber: null };
-    assert.equal(
-      transition(haltedRec, 2252, { type: 'pr.enqueued', prNumber: 2297, headSha: sha }, T0 + 2600).next.state,
-      'Halted',
-    );
-    const unknownEnq = transition(null, 2299, { type: 'pr.enqueued', prNumber: 2297, headSha: sha }, T0 + 2700);
-    assert.equal(unknownEnq.next.state, 'Backlog');
-    assert.equal(unknownEnq.next.authorTrusted, false);
-    assert.equal(unknownEnq.effects.length, 0);
-    const untrustedRec = createInitialIssueRecord(2298, { isTask: true, authorTrusted: false }, T0);
-    const untrustedEnq = transition(
-      untrustedRec,
-      2298,
-      { type: 'pr.enqueued', prNumber: 2297, headSha: sha },
-      T0 + 2800,
-    );
-    assert.equal(untrustedEnq.next.state, 'Backlog');
-    assert.equal(untrustedEnq.effects.length, 0);
-    const nonTaskRec = createInitialIssueRecord(2297, { isTask: false, authorTrusted: true }, T0);
-    const nonTaskEnq = transition(nonTaskRec, 2297, { type: 'pr.enqueued', prNumber: 2297, headSha: sha }, T0 + 2900);
-    assert.equal(nonTaskEnq.next.state, 'Backlog');
-    assert.equal(nonTaskEnq.effects.length, 0);
-
-    // Still-blocked Backlog dependent with queuedPr stays Backlog until all blockers close
-    const multiBlocked = createInitialIssueRecord(
-      2252,
-      { isTask: true, authorTrusted: true, blockedBy: [2200, 2201] },
-      T0,
-    );
-    const stillBlockedQueued = transition(
-      multiBlocked,
-      2252,
-      {
-        type: 'blocker.closed',
-        blockerNumber: 2200,
-        liveOpenBlockedBy: [2201],
-        fromNativeBlocking: true,
-        hasNeedsOwnerLabel: false,
-        isTask: true,
-        authorTrusted: true,
-        queuedPr,
-        killSwitch: false,
-      },
-      T0 + 2950,
-    );
-    assert.equal(stillBlockedQueued.next.state, 'Backlog');
-    assert.deepEqual(stillBlockedQueued.next.blockedBy, [2201]);
-    assert.equal(stillBlockedQueued.effects.length, 0);
-
-    // 2. blocker.closed with live queuedPr parks Backlog or unblocked Halted (without needs-owner) in InReview
-    const blockedBacklog = createInitialIssueRecord(2252, { isTask: true, authorTrusted: true, blockedBy: [2200] }, T0);
-    const unblockedQueued = transition(
-      blockedBacklog,
-      2252,
-      {
-        type: 'blocker.closed',
-        blockerNumber: 2200,
-        liveOpenBlockedBy: [],
-        fromNativeBlocking: true,
-        hasNeedsOwnerLabel: false,
-        isTask: true,
-        authorTrusted: true,
-        queuedPr,
-        killSwitch: false,
-      },
-      T0 + 3000,
-    );
-    assert.equal(unblockedQueued.next.state, 'InReview');
-    assert.equal(unblockedQueued.next.activePrNumber, 2297);
-    assert.equal(unblockedQueued.next.activePrSha, sha);
-    assert.equal(
-      unblockedQueued.effects.some((e) => e.kind === 'dispatch-worker'),
-      false,
-    );
-    assert.equal(
-      unblockedQueued.effects.some((e) => e.kind === 'set-project-status' && e.status === 'In review'),
-      true,
-    );
-
-    // Halted WITH needs-owner stays Halted even when queuedPr is present; WITHOUT needs-owner parks InReview (no worker)
-    const blockedHalted = {
-      ...blockedBacklog,
-      state: 'Halted',
-      haltedReason: 'identical_failure',
-      substantiveFailures: 4,
-    };
-    const haltedStillNeedsOwner = transition(
-      blockedHalted,
-      2252,
-      {
-        type: 'blocker.closed',
-        blockerNumber: 2200,
-        liveOpenBlockedBy: [],
-        fromNativeBlocking: true,
-        hasNeedsOwnerLabel: true,
-        queuedPr,
-        killSwitch: false,
-      },
-      T0 + 3500,
-    );
-    assert.equal(haltedStillNeedsOwner.next.state, 'Halted');
-    assert.equal(haltedStillNeedsOwner.effects.length, 0);
-
-    const haltedClearedQueued = transition(
-      blockedHalted,
-      2252,
-      {
-        type: 'blocker.closed',
-        blockerNumber: 2200,
-        liveOpenBlockedBy: [],
-        fromNativeBlocking: true,
-        hasNeedsOwnerLabel: false,
-        queuedPr,
-        killSwitch: false,
-      },
-      T0 + 3600,
-    );
-    assert.equal(haltedClearedQueued.next.state, 'InReview');
-    assert.equal(haltedClearedQueued.next.haltedReason, null);
-    assert.equal(haltedClearedQueued.next.activePrNumber, 2297);
-    assert.equal(
-      haltedClearedQueued.effects.some((e) => e.kind === 'dispatch-worker'),
-      false,
-    );
-
-    // 3. worker.failed(open-pr) with live queuedPr parks InReview with zero substantive count / zero decompose / zero retry
-    const openPrQueued = transition(
-      running,
-      2252,
-      {
-        type: 'worker.failed',
-        stage: 'open-pr',
-        summary: 'GH006: queued for merging cannot be updated',
-        attempt: running.attemptCount,
-        queuedPr,
-        killSwitch: false,
-      },
-      T0 + 4000,
-    );
-    assert.equal(openPrQueued.next.state, 'InReview');
-    assert.equal(openPrQueued.next.activePrNumber, 2297);
-    assert.equal(openPrQueued.next.substantiveFailures, 0);
+    assert.equal(openPrQueued.desiredStatus, 'In review');
+    assert.equal(openPrQueued.reason, 'pr-in-merge-queue');
     assert.equal(
       openPrQueued.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'dispatch-pm'),
       false,
     );
-  });
-
-  it('worker.failed stage=infra halts cleanly at 8x consecutive identical (infra_loop) and resets on distinct sig / PR / reset', () => {
-    // stage=infra retries 7x identical without counting substantive failures, resets on distinct sig or PR open, halts on 8th identical
-    let rec = transition(
-      null,
-      2663,
-      { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
+    const queuedTl = parseIssueTimeline(queuedOpenPrComments, [], T0, { queuedPrNumber: 501 });
+    assert.equal(queuedTl.substantiveFailures, 0, 'queued open-pr failure must not increment substantiveFailures');
+    assert.equal(queuedTl.consecutiveIdenticalFailures, 0);
+    assert.equal(queuedTl.lastFailureSignature, null);
+    assert.equal(queuedTl.lastReportWasSubstantiveFailure, false);
+    const opaqueQueuedTl = parseIssueTimeline(
+      [
+        queuedOpenPrComments[0],
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: 1,
+            stage: 'open-pr',
+            signature: 'a1b2c3d4e5f60708',
+            idempotency_key: 'worker:101:1',
+          },
+          T0 - 5_000,
+        ),
+      ],
+      [],
       T0,
-    ).next;
-    for (let i = 1; i <= 4; i++) {
-      const f = transition(
-        rec,
-        2663,
-        { type: 'worker.failed', stage: 'infra', summary: 'deadbeef01234567', killSwitch: false },
-        T0 + i * 10_000,
-      );
-      assert.equal(f.next.state, 'Ready');
-      assert.equal(f.next.consecutiveInfraFailures, i);
-      assert.equal(f.next.substantiveFailures, 0);
-      rec = transition(f.next, 2663, { type: 'dispatch.launch', killSwitch: false }, T0 + i * 10_000 + 1000).next;
-    }
-    // Distinct infra signature resets consecutiveInfraFailures to 1
-    const diffInfra = transition(
-      rec,
-      2663,
-      { type: 'worker.failed', stage: 'infra', summary: '1111222233334444', killSwitch: false },
-      T0 + 60_000,
+      { queuedPrNumber: 501 },
     );
-    assert.equal(diffInfra.next.state, 'Ready');
-    assert.equal(diffInfra.next.consecutiveInfraFailures, 1);
-    assert.equal(diffInfra.next.lastInfraSignature, '1111222233334444');
-    rec = transition(diffInfra.next, 2663, { type: 'dispatch.launch', killSwitch: false }, T0 + 61_000).next;
+    assert.equal(
+      opaqueQueuedTl.substantiveFailures,
+      0,
+      'hashed open-pr failure while PR is live in Merge Queue must leave substantiveFailures unchanged',
+    );
+    // Even after dequeue (queuedPrNumber: null), GH006 open-pr failure does not inflate substantiveFailures
+    // or trip decomposeCadence (3) prematurely after 2 real failures!
+    const afterDeqComments = [
+      ...queuedOpenPrComments,
+      ...[2, 3].flatMap((a) => [
+        dispatchComment(
+          { target: 'worker', issue: 101, attempt: a, model_tier: 'primary', idempotency_key: `worker:101:${a}` },
+          T0 + a * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: a,
+            stage: 'judge',
+            signature: `real-fail-${a}`,
+            idempotency_key: `worker:101:${a}`,
+          },
+          T0 + a * 60_000 + 5_000,
+        ),
+      ]),
+    ];
+    const afterDeqTl = parseIssueTimeline(afterDeqComments, [], T0 + 300_000);
+    assert.equal(afterDeqTl.substantiveFailures, 2, 'prior GH006 queued open-pr failure must not count post-dequeue');
+    const afterDeqRes = reconcileIssue(
+      makeSnap({ projectStatus: 'In progress', openPr: null, comments: afterDeqComments }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 + 300_000 },
+    );
+    assert.equal(
+      afterDeqRes.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'decompose'),
+      false,
+      '2 real failures + 1 prior GH006 queued open-pr failure must not trip decomposeCadence=3 early',
+    );
 
-    // 6 more identical hits (total 7) still stay Ready + schedule retry alarm
-    for (let i = 2; i <= FSM_THRESHOLDS.maxIdenticalInfraFailures - 1; i++) {
-      const f = transition(
-        rec,
-        2663,
-        { type: 'worker.failed', stage: 'infra', summary: '1111222233334444', killSwitch: false },
-        T0 + 60_000 + i * 10_000,
+    // (n) Draft agent PR is held in place (never falls through to launch a duplicate worker!)
+    const draftHeld = reconcileIssue(makeSnap({ projectStatus: 'In progress', openPr: makePr({ isDraft: true }) }), {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(draftHeld.reason, 'draft-pr-held');
+    assert.deepEqual(draftHeld.effects, []);
+
+    // (o) Closed completed Task under killSwitch=true defers BOTH pm replenish AND Done;
+    // even if Project Status was ALREADY 'Done' (e.g. manual edit / Project automation) before the
+    // webhook ran without a replenish dispatch, it parks back in 'In review' so cron Step 1's
+    // `is:closed -status:Done` scan picks it up on resume and emits dispatch-pm(replenish) BEFORE Done!
+    // Already-replenished Done tasks stay 'Done' with 0 effects.
+    const closedSnap = makeSnap({
+      state: 'CLOSED',
+      stateReason: 'completed',
+      projectStatus: 'In review',
+    });
+    const closedKs = reconcileIssue(closedSnap, {
+      trigger: 'issue.closed',
+      killSwitch: true,
+      nowMs: T0,
+    });
+    assert.equal(closedKs.reason, 'closed-replenish-deferred-kill-switch');
+    assert.deepEqual(closedKs.effects, []);
+
+    const closedAlreadyDoneKs = reconcileIssue(
+      makeSnap({ state: 'CLOSED', stateReason: 'completed', projectStatus: 'Done' }),
+      { trigger: 'issue.closed', killSwitch: true, nowMs: T0 },
+    );
+    assert.equal(closedAlreadyDoneKs.reason, 'closed-replenish-deferred-kill-switch');
+    assert.equal(closedAlreadyDoneKs.desiredStatus, 'In review');
+    assert.deepEqual(
+      closedAlreadyDoneKs.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
+      ['set-project-status:In review'],
+      'issue.closed under killSwitch=true with status=Done must park non-Done so cron picks up replenish after resume',
+    );
+    const closedAlreadyReplenishedKs = reconcileIssue(
+      makeSnap({
+        state: 'CLOSED',
+        stateReason: 'completed',
+        projectStatus: 'Done',
+        comments: [
+          dispatchComment(
+            { target: 'pm', issue: 101, mode: 'replenish', idempotency_key: 'pm:replenish:101' },
+            T0 - 60_000,
+          ),
+        ],
+      }),
+      { trigger: 'issue.closed', killSwitch: true, nowMs: T0 },
+    );
+    assert.equal(closedAlreadyReplenishedKs.desiredStatus, 'Done');
+    assert.deepEqual(closedAlreadyReplenishedKs.effects, []);
+
+    // Even when Project Status is ALREADY 'Done' (dropped webhook / failed dispatch-pm / Project automation)
+    // OR when commentsTruncated is true on a long-lived >1000-comment Task, BOTH issue.closed AND cron
+    // with killSwitch=false emit dispatch-pm(replenish) with deterministic idempotency_key `pm:replenish:<issue>`
+    // (deduped by executeEffects's backward-paginated lookup and dispatch.yml's full-history dedup) so replenish
+    // is never permanently suppressed!
+    for (const trig of ['issue.closed', 'cron']) {
+      const doneNeedsReplenish = reconcileIssue(
+        makeSnap({ state: 'CLOSED', stateReason: 'completed', projectStatus: 'Done' }),
+        { trigger: trig, killSwitch: false, nowMs: T0 },
       );
-      assert.equal(f.next.state, 'Ready');
-      assert.equal(f.next.consecutiveInfraFailures, i);
-      assert.equal(f.next.substantiveFailures, 0);
       assert.equal(
-        f.effects.some((e) => e.kind === 'schedule-retry-alarm'),
+        doneNeedsReplenish.effects.some(
+          (e) => e.kind === 'dispatch-pm' && e.mode === 'replenish' && e.idempotencyKey === 'pm:replenish:101',
+        ),
         true,
+        `${trig} on already-Done closed Task without replenish marker must dispatch pm replenish`,
       );
-      rec = transition(
-        f.next,
-        2663,
-        { type: 'dispatch.launch', killSwitch: false },
-        T0 + 60_000 + i * 10_000 + 1000,
-      ).next;
     }
+    const doneTruncated = reconcileIssue(
+      makeSnap({
+        state: 'CLOSED',
+        stateReason: 'completed',
+        projectStatus: 'Done',
+        commentsTruncated: true,
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(doneTruncated.desiredStatus, 'Done');
+    assert.deepEqual(
+      doneTruncated.effects.map((e) => `${e.kind}:${e.mode ?? ''}:${e.idempotencyKey ?? ''}`),
+      ['dispatch-pm:replenish:pm:replenish:101'],
+      'already-Done closed Task with truncated comments must still emit deterministic pm:replenish:<issue>',
+    );
 
-    // 8th consecutive identical infra failure halts cleanly with infra_loop + needs-owner (no retry alarm)
-    const infraHalt = transition(
-      rec,
-      2663,
-      { type: 'worker.failed', stage: 'infra', summary: '1111222233334444', killSwitch: false },
-      T0 + 200_000,
+    const closedResumed = reconcileIssue(closedSnap, {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: T0 + 120_000,
+    });
+    assert.equal(closedResumed.desiredStatus, 'Done');
+    assert.deepEqual(
+      closedResumed.effects.map((e) => e.kind),
+      ['dispatch-pm', 'set-project-status'],
     );
-    assert.equal(infraHalt.next.state, 'Halted');
-    assert.equal(infraHalt.next.haltedReason, 'infra_loop');
-    assert.equal(infraHalt.next.consecutiveInfraFailures, FSM_THRESHOLDS.maxIdenticalInfraFailures);
-    assert.equal(infraHalt.next.substantiveFailures, 0);
-    assert.equal(
-      infraHalt.effects.some((e) => e.kind === 'add-label' && e.label === 'needs-owner'),
-      true,
+    assert.equal(closedResumed.effects[0].mode, 'replenish');
+    assert.equal(closedResumed.effects[1].status, 'Done');
+
+    const closedByOtherTrigger = reconcileIssue(closedSnap, {
+      trigger: 'pr.closed_unmerged',
+      killSwitch: false,
+      nowMs: T0 + 10_000,
+    });
+    assert.deepEqual(
+      closedByOtherTrigger.effects.map((e) => e.kind),
+      ['dispatch-pm', 'set-project-status'],
     );
-    assert.equal(
-      infraHalt.effects.some((e) => e.kind === 'post-comment' && e.body.includes('infra=8')),
-      true,
+    assert.equal(closedByOtherTrigger.effects[0].mode, 'replenish');
+
+    const closedTruncated = reconcileIssue(
+      makeSnap({
+        state: 'CLOSED',
+        stateReason: 'completed',
+        projectStatus: 'In review',
+        commentsTruncated: true,
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
     );
+    assert.equal(closedTruncated.desiredStatus, 'Done');
+    assert.deepEqual(
+      closedTruncated.effects.map((e) => `${e.kind}:${e.mode ?? e.status ?? ''}`),
+      ['dispatch-pm:replenish', 'set-project-status:Done'],
+      'closed Task in In review with truncated comments must emit deterministic pm replenish before Done',
+    );
+    assert.equal(closedTruncated.effects[0].idempotencyKey, 'pm:replenish:101');
+
+    const closedTruncatedKs = reconcileIssue(
+      makeSnap({
+        state: 'CLOSED',
+        stateReason: 'completed',
+        projectStatus: 'Done',
+        commentsTruncated: true,
+      }),
+      { trigger: 'issue.closed', killSwitch: true, nowMs: T0 },
+    );
+    assert.equal(closedTruncatedKs.reason, 'closed-replenish-deferred-kill-switch');
+    assert.equal(closedTruncatedKs.desiredStatus, 'In review');
+    assert.deepEqual(
+      closedTruncatedKs.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
+      ['set-project-status:In review'],
+      'closed Task with truncated comments under killSwitch=true must park non-Done so cron replenishes after resume',
+    );
+
+    const closedKsOrphan = reconcileIssue(
+      makeSnap({
+        state: 'CLOSED',
+        stateReason: 'completed',
+        projectStatus: 'In review',
+        openPr: makePr(),
+      }),
+      { trigger: 'issue.closed', killSwitch: true, nowMs: T0 },
+    );
+    const orphanFx = closedKsOrphan.effects.find((e) => e.kind === 'close-orphan-pr');
+    assert.ok(orphanFx);
+    assert.equal(orphanFx.suppressComment, true);
     assert.equal(
-      infraHalt.effects.some((e) => e.kind === 'schedule-retry-alarm' || e.kind === 'dispatch-worker'),
+      closedKsOrphan.effects.some((e) => e.kind === 'set-project-status' && e.status === 'Done'),
       false,
     );
 
-    // Operator reset clears infra streak and relaunches cleanly
-    const reset = transition(
-      infraHalt.next,
-      2663,
-      { type: 'operator.reset', senderTrusted: true, killSwitch: false },
-      T0 + 210_000,
+    // (p) ADR-002 / L-130: PR-backed runs that expire without posting a report MUST recover even
+    // when CI, CHANGES_REQUESTED, and mergeable signals are completely clean!
+    const prStaleAtBoundary = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: makePr({ mergeable: 'MERGEABLE', reviews: [], checkRuns: [] }),
+        comments: [
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 2,
+              model_tier: 'primary',
+              reason: 'operator-sendback',
+              idempotency_key: 'worker:101:2',
+            },
+            T0 - FSM_THRESHOLDS.staleRecoveryMs,
+          ),
+        ],
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
     );
-    assert.equal(reset.next.state, 'Running');
-    assert.equal(reset.next.haltedReason, null);
-    assert.equal(reset.next.lastInfraSignature, null);
-    assert.equal(reset.next.consecutiveInfraFailures, 0);
+    assert.equal(prStaleAtBoundary.reason, 'active-run-in-flight');
+    assert.deepEqual(prStaleAtBoundary.effects, []);
 
-    // Opening a PR also clears infra streak
-    const withStreak = { ...reset.next, lastInfraSignature: '1111222233334444', consecutiveInfraFailures: 5 };
-    const opened = transition(
-      withStreak,
-      2663,
-      { type: 'worker.pr_opened', prNumber: 2700, headSha: 'd'.repeat(40), attempt: withStreak.attemptCount },
-      T0 + 220_000,
+    const prStaleRecovered = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({ mergeable: 'MERGEABLE', reviews: [], checkRuns: [] }),
+        comments: [
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 2,
+              model_tier: 'primary',
+              reason: 'operator-sendback',
+              idempotency_key: 'worker:101:2',
+            },
+            T0 - FSM_THRESHOLDS.staleRecoveryMs - 1,
+          ),
+        ],
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
     );
-    assert.equal(opened.next.state, 'InReview');
-    assert.equal(opened.next.lastInfraSignature, null);
-    assert.equal(opened.next.consecutiveInfraFailures, 0);
-
-    // cron.lease_expired increments substantiveFailures and resets infra streak (infra x7 -> lease expiry -> infra x1 must NOT halt)
-    const nearCapRunning = {
-      ...reset.next,
-      state: 'Running',
-      lastInfraSignature: '1111222233334444',
-      consecutiveInfraFailures: FSM_THRESHOLDS.maxIdenticalInfraFailures - 1,
-      leaseExpiresAt: T0 + 230_000,
-    };
-    const expired = transition(
-      nearCapRunning,
-      2663,
-      { type: 'cron.lease_expired', killSwitch: false },
-      T0 + 230_000 + FSM_THRESHOLDS.staleRecoveryMs + 1,
-    );
-    assert.equal(expired.next.state, 'Running');
-    assert.equal(expired.next.substantiveFailures, 1);
-    assert.equal(expired.next.lastInfraSignature, null);
-    assert.equal(expired.next.consecutiveInfraFailures, 0);
-    const afterExpiryInfra = transition(
-      expired.next,
-      2663,
-      { type: 'worker.failed', stage: 'infra', summary: '1111222233334444', killSwitch: false },
-      T0 + 230_000 + FSM_THRESHOLDS.staleRecoveryMs + 5_000,
-    );
-    assert.equal(afterExpiryInfra.next.state, 'Ready');
-    assert.equal(afterExpiryInfra.next.haltedReason, null);
-    assert.equal(afterExpiryInfra.next.consecutiveInfraFailures, 1);
-  });
-
-  it('worker.failed stage=spec halts immediately with spec_invalid (zero retries, zero slow escalation)', () => {
-    const running = {
-      ...transition(
-        null,
-        2662,
-        { type: 'issue.opened', isTask: true, authorTrusted: true, blockedBy: [], killSwitch: false },
-        T0,
-      ).next,
-      lastInfraSignature: 'runner-lost',
-      consecutiveInfraFailures: 3,
-    };
-    const halted = transition(
-      running,
-      2662,
-      {
-        type: 'worker.failed',
-        stage: 'spec',
-        summary: 'a1b2c3d4e5f60718',
-        attempt: 1,
-        runId: 50606073032,
-        killSwitch: false,
-      },
-      T0 + 1000,
-    );
-    assert.equal(halted.next.state, 'Halted');
-    assert.equal(halted.next.haltedReason, 'spec_invalid');
-    assert.equal(halted.next.modelTier, 'primary');
-    assert.equal(halted.next.substantiveFailures, 0);
-    assert.equal(halted.next.lastInfraSignature, null);
-    assert.equal(halted.next.consecutiveInfraFailures, 0);
-    assert.equal(halted.next.activePrNumber, null);
+    assert.equal(prStaleRecovered.desiredStatus, 'In progress');
     assert.equal(
-      halted.effects.some((e) => e.kind === 'add-label' && e.label === 'needs-owner'),
+      prStaleRecovered.effects.some(
+        (e) =>
+          e.kind === 'dispatch-worker' && e.attempt === 3 && e.modelTier === 'primary' && e.reason === 'stale-recovery',
+      ),
       true,
+      'PR-backed stale worker run (>180m) with clean CI/CR/conflict must recover cleanly',
+    );
+
+    // PR-backed stale worker run honors effectiveSubstantive (+1) -> slow escalation then substantive_cap halt
+    const mkPrPriorSubstantive = (slowUsed) =>
+      Array.from({ length: FSM_THRESHOLDS.maxSubstantiveFailures - 1 }, (_, idx) => [
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: idx + 1,
+            model_tier: slowUsed && idx === 10 ? 'slow' : 'primary',
+            idempotency_key: `worker:101:${idx + 1}`,
+          },
+          T0 - (400 - idx * 10) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: idx + 1,
+            stage: 'judge',
+            signature: `pr-stale-sig-${idx}`,
+            idempotency_key: `worker:101:${idx + 1}`,
+          },
+          T0 - (400 - idx * 10) * 60_000 + 60_000,
+        ),
+      ]).flat();
+
+    const prStaleSlow = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: makePr({ mergeable: 'MERGEABLE', reviews: [], checkRuns: [] }),
+        comments: [
+          ...mkPrPriorSubstantive(false),
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 12,
+              model_tier: 'primary',
+              reason: 'operator-sendback',
+              idempotency_key: 'worker:101:12',
+            },
+            T0 - FSM_THRESHOLDS.staleRecoveryMs - 1,
+          ),
+        ],
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
     );
     assert.equal(
-      halted.effects.some((e) => e.kind === 'set-project-status' && e.status === 'Backlog'),
+      prStaleSlow.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow' && e.reason === 'stale-lease-slow',
+      ),
       true,
+      'PR-backed stale run reaching substantive cap with !slowUsed must escalate to slow',
     );
+
+    const prStaleHalt = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: makePr({ mergeable: 'MERGEABLE', reviews: [], checkRuns: [] }),
+        comments: [
+          ...mkPrPriorSubstantive(true),
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 12,
+              model_tier: 'primary',
+              reason: 'operator-sendback',
+              idempotency_key: 'worker:101:12',
+            },
+            T0 - FSM_THRESHOLDS.staleRecoveryMs - 1,
+          ),
+        ],
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
+    );
+    assertFullHaltEffects(prStaleHalt, 'substantive_cap');
+
+    // Expired uncompleted PR-backed pm:decompose dispatch (>= pmActiveWindowMs) also recovers and clears once worker runs!
+    const prDecomposeComments = [
+      dispatchComment(
+        { target: 'worker', issue: 101, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:101:1' },
+        T0 - 60 * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 1,
+          stage: 'judge',
+          signature: 'sig-1',
+          idempotency_key: 'worker:101:1',
+        },
+        T0 - 50 * 60_000,
+      ),
+      dispatchComment(
+        { target: 'pm', issue: 101, mode: 'decompose', idempotency_key: 'pm:decompose:101:1:1' },
+        T0 - FSM_THRESHOLDS.pmActiveWindowMs,
+      ),
+    ];
+    const prPmActive = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: makePr({ mergeable: 'MERGEABLE', reviews: [], checkRuns: [] }),
+        comments: prDecomposeComments,
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 - 1 },
+    );
+    assert.equal(prPmActive.reason, 'active-run-in-flight');
+    assert.deepEqual(prPmActive.effects, []);
+
+    const prPmStaleRecovered = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({ mergeable: 'MERGEABLE', reviews: [], checkRuns: [] }),
+        comments: prDecomposeComments,
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(prPmStaleRecovered.desiredStatus, 'In progress');
     assert.equal(
-      halted.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'schedule-retry-alarm'),
-      false,
+      prPmStaleRecovered.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.attempt === 2 && e.reason === 'pm-stale-retry',
+      ),
+      true,
+      'expired uncompleted PR-backed pm:decompose must relaunch worker even when CI/CR/conflict are clean',
     );
+
+    const prPmClearedAfterWorker = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({
+          mergeable: 'MERGEABLE',
+          reviews: [],
+          checkRuns: [{ id: 1, name: BRIDGE_CONFIG.llmReviewCheckName, status: 'in_progress', conclusion: null }],
+        }),
+        comments: [
+          ...prDecomposeComments,
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 2,
+              model_tier: 'primary',
+              reason: 'pm-stale-retry',
+              idempotency_key: 'worker:101:2',
+            },
+            T0,
+          ),
+          reportComment(
+            { event: 'worker.pr_opened', issue: 101, attempt: 2, pr: 501, idempotency_key: 'worker:101:2' },
+            T0 + 60_000,
+          ),
+        ],
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 + 120_000 },
+    );
+    assert.equal(prPmClearedAfterWorker.desiredStatus, 'In review');
+    assert.deepEqual(
+      prPmClearedAfterWorker.effects,
+      [],
+      'subsequent worker launch + pr_opened must clear stalePmDecomposeDispatch without looping',
+    );
+
+    // No-PR pr.dequeued is a strict no-op (never falls through to launch a redundant worker)
+    const noPrDeq = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: null }), {
+      trigger: 'pr.dequeued',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(noPrDeq.reason, 'pr-dequeued-without-live-pr');
+    assert.deepEqual(noPrDeq.effects, []);
   });
 });

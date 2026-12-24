@@ -103,6 +103,8 @@ static void poll_input_ring_deep(void) {}
 /* ss_sys.c */
 int ss_sys_cs_try_take(uint64_t addr, unsigned thread);
 void ss_sys_clock_advance_to(uint64_t ticks);
+/* Issue #2970: the index of the thread that holds the section at addr, -1 when it is free (ss_sys.c). Strong, like ss_sys_cs_try_take: every link has both. */
+int ss_sys_cs_owner(uint64_t addr);
 
 #define MEM_COMMIT_RESERVE 0x3000u
 #define MEM_RELEASE_       0x8000u
@@ -982,6 +984,32 @@ static int next_deadline(uint64_t *out)
     return found;
 }
 
+/* Issue #2970: a thread that waits for a critical section is woken only by the thread that holds it, and the holder has to run to leave it. Root cause, measured on 4k-dpr2 (run 51501668854,
+ * artifact 17736987823): T[0] waited 62 s for the section 0x16b6aa8 that T[5] owned, while T[1..3] (depth 1, no progress slice) spun in ss_loop_slice for 45 s of wall time. The rotation of
+ * decision 0122 gives the holder one turn in as many as the ready threads that spin, so the waiter waits about that many times the holder's processor time. Fix: while a waiter exists and its
+ * holder is ready, the holder takes every other turn of the rotation: it runs in place of the thread that the rotation picked, and cs_passed (that thread) runs right after it (see schedule_ex).
+ * The wait is then about twice the holder's processor time, whatever the number of spinners, and the other ready threads keep their order. A ready thread of a higher priority still runs first. */
+static int cs_donee = -1;   /* the holder that took the turn of the rotation (-1: none) */
+static int cs_passed = -1;  /* the thread that the rotation would have run instead of cs_donee; it runs right after cs_donee */
+
+/* One holder per decision: the holder of the first waiter in table order whose holder is ready. While that holder is ready, a second ready holder (of another section that a waiter
+ * awaits) gets no turn from this rule: the scheduler does not rank the sections. The scenario of issue #2970 waits for one section. */
+static int cs_holder_ready(void)
+{
+    unsigned i;
+
+    if (wait_cnt_cs == 0) return -1;
+    for (i = 0; i < nthr; i++) {
+        const thr *w = &T[i];
+        int owner;
+
+        if (w->is_os || w->state != T_WAITING || w->w.kind != W_CS) continue;
+        owner = ss_sys_cs_owner(w->w.cs_addr);
+        if (owner >= 0 && (unsigned)owner < nthr && (unsigned)owner != cur && !T[owner].is_os && T[owner].state == T_READY && T[owner].suspend == 0) return owner;
+    }
+    return -1;
+}
+
 /* The caller made `cur` WAITING, DONE or (a yield, or the end of a slice) READY. Returns when `cur` runs again: 1 when another thread ran in between, 0 when not.
  * Decision 0234 (mt3): with `slice` set the caller is a thread that is still running whose time slice has ended (ss_progress_slice): Learn "Scheduling Priorities" lets it go on unless a thread of the same or a higher priority is ready.
  * A thread that gives the processor up itself (Sleep(0), SwitchToThread: Learn Sleep "relinquish the remainder of its time slice to any other thread that is ready to run") or that waits goes to the ready thread of the highest priority. */
@@ -1231,6 +1259,7 @@ static int schedule_ex(int slice)
         uint64_t dl;
         double now_ms, headroom;
         uint32_t cseq = __atomic_load_n(&coop_wake_seq, __ATOMIC_SEQ_CST);
+        int cs_pick = -1, cs_rest = -1;   /* Issue #2970: the holder that this decision gives the turn to, and the thread the rotation picked instead */
 
         /* A thread that is ending makes no libc call here: reap frees the place of an OS worker, and that free may wait for a lock held by a parked thread. The next thread reaps in free_pending. */
         if (!is_finishing(&T[cur])) reap_os_threads();
@@ -1311,6 +1340,20 @@ static int schedule_ex(int slice)
             int uo = pick_other_ui();
             if (uo >= 0) o = uo;
         }
+        if (cs_passed >= 0 && cs_donee == (int)cur) {
+            int p = cs_passed;
+
+            cs_donee = cs_passed = -1;
+            if (!T[p].is_os && T[p].state == T_READY && T[p].suspend == 0 && (o < 0 || prio_of((unsigned)p) >= prio_of((unsigned)o))) o = p;
+        } else {
+            int ho = cs_holder_ready();
+
+            if (ho >= 0 && (o < 0 || prio_of((unsigned)ho) >= prio_of((unsigned)o))) {
+                cs_pick = ho;
+                cs_rest = o != ho ? o : -1;
+                o = ho;
+            }
+        }
         /* Windows BalanceSetManager anti-starvation floor: rotate a 2 ms quantum every 50 ms across
          * threads that prio_of() leaves below normal, including overlays that have started drawing during boot.
          * Before the first idle, a normal best candidate also makes the floor due: normal threads that never block
@@ -1335,6 +1378,10 @@ static int schedule_ex(int slice)
         if (o >= 0 && !(slice && prio_of((unsigned)o) < prio_of(cur))) {
             ablk_running = (o != 0 && !T[(unsigned)o].is_dwm && prio_of((unsigned)o) > 0);
             ablk_last_ms = now_ms;
+            if (o == cs_pick && cs_rest >= 0) {
+                cs_donee = o;
+                cs_passed = cs_rest;
+            }
             switch_to((unsigned)o);
             return 1;
         }
