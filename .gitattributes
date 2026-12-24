@@ -4,3 +4,7 @@ tools/e2e/README.md merge=union
 lift/harness/seeds/ship6-imports.txt merge=union
 # 追記専用の擬似 VA 表（TABLE の追加行は TABLE.len() + j の VA）。並列の import 追加 PR が同じ末尾へ行を足すため、両方の行を残してマージする
 lift/crates/ss-wasmgen/src/imports_table.rs merge=union
+# 基底表は、プラグインを 1 件足すたびに末尾へ 1 行追記するため、両方の行を残してマージする。基底が重なれば、spec/plugin-rows.test.mjs と ss-build の parse_bases が止める
+inputs/plugin-bases.tsv merge=union
+# 大きさ表は、基底表と同じく末尾へ 1 行ずつ追記するため、両方の行を残してマージする
+inputs/plugin-image-sizes.tsv merge=union
