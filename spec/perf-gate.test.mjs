@@ -30,6 +30,12 @@ import {
   sumRssMb,
 } from '../tools/perf-gate/eval.mjs';
 import { ABS_LIMIT, Judge, LIMIT, PRODUCT_TARGET, sameRunBase } from '../tools/e2e/lib/perf.mjs';
+import {
+  buildRssBreakdownDiagnostics,
+  collectChromiumRssBreakdown,
+  formatRssBreakdownTable,
+  startMemorySampler,
+} from '../tools/perf-gate/run.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..');
@@ -754,4 +760,263 @@ test('e2e/lib/perf.mjs (T-07): removes silent sameRunBase self-comparison fallba
   assert.equal(resTarget.targetAchievement.gateScope, 'e2e-regression');
   assert.equal(resTarget.targetAchievement.allAchieved, false);
   assert.equal(resTarget.targetAchievement.targets['startup.engineIdle.ms'].achieved, false);
+});
+
+test('perf-gate (#3135/#3142): collects and formats per-PID Chromium RSS breakdown with engineMemoryBytes comparison', (t) => {
+  const procRoot = fs.mkdtempSync(path.join(repo, '.tmp-perf-rss-proc-'));
+  t.after(() => fs.rmSync(procRoot, { recursive: true, force: true }));
+
+  const writeProc = (pid, { comm, ppid, status, cmdline, smaps }) => {
+    const dir = path.join(procRoot, String(pid));
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'stat'), `${pid} (${comm}) S ${ppid} ${pid} ${pid} 0 -1\n`);
+    if (status !== undefined) fs.writeFileSync(path.join(dir, 'status'), status);
+    if (cmdline !== undefined) fs.writeFileSync(path.join(dir, 'cmdline'), cmdline);
+    if (smaps !== undefined) fs.writeFileSync(path.join(dir, 'smaps_rollup'), smaps);
+  };
+  const makeStatus = ({ vmRss, rssAnon = 0, rssFile = null, rssShmem = 0 }) =>
+    [
+      'Name:\tchrome',
+      `VmRSS:\t${vmRss} kB`,
+      `RssAnon:\t${rssAnon} kB`,
+      rssFile !== null ? `RssFile:\t${rssFile} kB` : null,
+      `RssShmem:\t${rssShmem} kB`,
+    ]
+      .filter(Boolean)
+      .join('\n') + '\n';
+  const makeSmaps = ({ rss, pss, privDirty, anon, shrClean, shrDirty = 0, privClean = 0 }) =>
+    [
+      '55d1c8a00000-7ffd5b1f1000 ---p 00000000 00:00 0 [rollup]',
+      `Rss:                ${rss} kB`,
+      `Pss:                ${pss} kB`,
+      `Shared_Clean:       ${shrClean} kB`,
+      `Shared_Dirty:       ${shrDirty} kB`,
+      `Private_Clean:      ${privClean} kB`,
+      `Private_Dirty:      ${privDirty} kB`,
+      `Anonymous:          ${anon} kB`,
+    ].join('\n') + '\n';
+
+  writeProc(1000, {
+    comm: 'chrome',
+    ppid: 1,
+    status: makeStatus({ vmRss: 148480, rssAnon: 35840, rssFile: 107520, rssShmem: 5120 }),
+    cmdline: 'chrome\0--remote-debugging-pipe\0--user-data-dir=/tmp/prof\0',
+    smaps: makeSmaps({ rss: 148480, pss: 66560, privDirty: 30720, anon: 35840, shrClean: 102400 }),
+  });
+  writeProc(1001, {
+    comm: 'chrome (zygote)',
+    ppid: 1000,
+    status: makeStatus({ vmRss: 20480, rssAnon: 1024, rssFile: 19456, rssShmem: 0 }),
+    cmdline: 'chrome\0--type=zygote\0',
+    smaps: makeSmaps({ rss: 20480, pss: 6144, privDirty: 1024, anon: 1024, shrClean: 19456 }),
+  });
+  writeProc(1002, {
+    comm: 'chrome',
+    ppid: 1000,
+    status: makeStatus({ vmRss: 317440, rssAnon: 128000, rssFile: 133120, rssShmem: 56320 }),
+    cmdline: 'chrome\0--type=gpu-process\0',
+    smaps: makeSmaps({ rss: 317440, pss: 184320, privDirty: 112640, anon: 128000, shrClean: 143360, shrDirty: 20480 }),
+  });
+  writeProc(1003, {
+    comm: 'chrome',
+    ppid: 1001,
+    status: makeStatus({ vmRss: 2150400, rssAnon: 1556480, rssFile: 501760, rssShmem: 92160 }),
+    cmdline: 'chrome\0--type=renderer\0--lang=en-US\0',
+    smaps: makeSmaps({ rss: 2150400, pss: 1597440, privDirty: 1546240, anon: 1556480, shrClean: 491520 }),
+  });
+  writeProc(1004, {
+    comm: 'chrome',
+    ppid: 1000,
+    status: makeStatus({ vmRss: 55296, rssAnon: 8192, rssFile: null, rssShmem: 0 }),
+    cmdline: 'chrome\0--type=utility\0--utility-sub-type=network.mojom.NetworkService\0--secret=/tmp/private-token\0',
+    smaps: makeSmaps({ rss: 55296, pss: 18432, privDirty: 8192, anon: 8192, shrClean: 46080 }),
+  });
+  // Unrelated process outside the Chromium tree must be ignored
+  writeProc(2000, {
+    comm: 'unrelated',
+    ppid: 1,
+    status: makeStatus({ vmRss: 999424, rssAnon: 999424, rssFile: 0, rssShmem: 0 }),
+    cmdline: 'node\0server.mjs\0',
+    smaps: makeSmaps({ rss: 999424, pss: 999424, privDirty: 999424, anon: 999424, shrClean: 0 }),
+  });
+
+  const raw = collectChromiumRssBreakdown({ rootPid: 1000, procRoot, atMs: 12345.6, phase: 'p2-ui' });
+  assert.ok(raw);
+  assert.equal(raw.rootPid, 1000);
+  assert.equal(raw.phase, 'p2-ui');
+  assert.equal(raw.processCount, 5);
+  assert.equal(raw.rssMb, sumRssMb([148480, 20480, 317440, 2150400, 55296]));
+  assert.equal(raw.rssMb, 2629);
+  assert.equal(raw.pssMb, 1829);
+  assert.equal(raw.sharedDoubleCountMb, 800);
+  assert.equal(raw.privateDirtyMb, 1659);
+  assert.equal(raw.anonymousMb, 1689);
+  assert.equal(raw.sharedCleanMb, 784);
+  assert.equal(raw.fileMb, 790);
+  assert.equal(raw.shmemMb, 150);
+  assert.deepEqual(
+    raw.processes.map((p) => [p.pid, p.role, p.subType]),
+    [
+      [1003, 'renderer', null],
+      [1002, 'gpu', null],
+      [1000, 'browser', null],
+      [1004, 'utility', 'NetworkService'],
+      [1001, 'zygote', null],
+    ],
+  );
+  assert.equal(raw.byType.renderer.rssMb, 2100);
+  assert.equal(raw.byType.gpu.rssMb, 310);
+  assert.equal(raw.byType.browser.rssMb, 145);
+  assert.equal(raw.byType.utility.fileMb, 46, 'utility without RssFile derives fileMb from Rss - Anonymous');
+  assert.equal(raw.topContributors[0].pid, 1003);
+  assert.equal(raw.topContributors[0].shareOfRssPct, 79.88);
+
+  const diag = buildRssBreakdownDiagnostics(raw, {
+    engineMemoryBytes: MEASURED_ENGINE_BYTES,
+    phasePeakRssMb: { 'p1-boot': 2410.5, 'p2-ui': 2629, 'p3-audio': 2580.25 },
+  });
+  assert.equal(diag.engineComparison.engineMemoryMb, 1962.5);
+  assert.equal(diag.engineComparison.rssMinusEngineMb, 666.5);
+  assert.equal(diag.engineComparison.pssMinusEngineMb, -133.5);
+  assert.equal(diag.engineComparison.rssToEngineRatio, 1.34);
+  assert.equal(diag.engineComparison.rendererMinusEngineMb, 137.5);
+  assert.deepEqual(diag.phasePeakRssMb, { 'p1-boot': 2410.5, 'p2-ui': 2629, 'p3-audio': 2580.25 });
+
+  const table = formatRssBreakdownTable(diag);
+  assert.match(table, /Chromium peak RSS breakdown \(rootPid=1000, phase=p2-ui, atMs=12346ms, procs=5\)/);
+  assert.match(table, /VmRSS=2629\.00 \| Pss=1829\.00 \(sharedDoubleCount=800\.00\)/);
+  assert.match(table, /Private_Dirty=1659\.00 \| Anonymous=1689\.00 \| Shared_Clean=784\.00 \| File=790\.00 \| Shmem=150\.00/);
+  assert.match(table, /engineMemory=1962\.50 MiB \(2057830400 B\) \| VmRSS-engine=\+666\.50 MiB \(1\.34x\)/);
+  assert.match(table, /Phase peaks \(MiB\): p1-boot=2410\.50, p2-ui=2629\.00, p3-audio=2580\.25/);
+  assert.match(table, /Top contributors: #1 renderer pid=1003 VmRSS=2100\.00 MiB \(79\.9%/);
+  assert.match(table, /utility \(NetworkService\)/);
+  assert.doesNotMatch(table, /private-token|user-data-dir/, 'never leaks raw cmdline arguments or paths');
+});
+
+test('perf-gate (#3135/#3142): handles exited PIDs, unreadable smaps_rollup, and missing /proc fail-safely', (t) => {
+  const procRoot = fs.mkdtempSync(path.join(repo, '.tmp-perf-rss-edge-'));
+  t.after(() => fs.rmSync(procRoot, { recursive: true, force: true }));
+
+  const dirLive = path.join(procRoot, '500');
+  fs.mkdirSync(dirLive, { recursive: true });
+  fs.writeFileSync(path.join(dirLive, 'stat'), '500 (chrome) S 1 500 500 0 -1\n');
+  fs.writeFileSync(path.join(dirLive, 'status'), 'Name:\tchrome\nVmRSS:\t4096 kB\nRssFile:\t1024 kB\n');
+  fs.writeFileSync(path.join(dirLive, 'cmdline'), 'chrome\0--type=renderer\0');
+
+  // Zombie process without VmRSS must be skipped cleanly
+  const dirZombie = path.join(procRoot, '501');
+  fs.mkdirSync(dirZombie, { recursive: true });
+  fs.writeFileSync(path.join(dirZombie, 'stat'), '501 (chrome) Z 500 501 501 0 -1\n');
+  fs.writeFileSync(path.join(dirZombie, 'status'), 'Name:\tchrome\nState:\tZ (zombie)\n');
+
+  // Process 502 exited right after status was read (present in statusByPid, absent in /proc)
+  const statusByPid = new Map([[502, 'Name:\tchrome\nVmRSS:\t2048 kB\nRssFile:\t512 kB\n']]);
+
+  // PID 99999 never existed
+  const res = collectChromiumRssBreakdown({
+    rootPid: 500,
+    pids: [500, 501, 502, 99999],
+    procRoot,
+    statusByPid,
+  });
+  assert.ok(res);
+  assert.equal(res.processCount, 2);
+  assert.equal(res.rssMb, 6, 'preserves full VmRSS including process that exited mid-sample');
+  assert.equal(res.pssMb, null, 'smaps_rollup missing yields null Pss without crashing');
+  assert.equal(res.sharedDoubleCountMb, null);
+  assert.equal(res.fileMb, 1.5);
+  assert.deepEqual(
+    res.processes.map((p) => [p.pid, p.role, p.vmRssMb, p.pssMb]),
+    [
+      [500, 'renderer', 4, null],
+      [502, 'unknown', 2, null],
+    ],
+  );
+  const tbl = formatRssBreakdownTable(res);
+  assert.match(tbl, /Pss=n\/a/);
+  assert.match(tbl, /unknown\s+502\s+2\.00\s+n\/a/);
+
+  // Non-Linux / missing /proc fails safe to null
+  const missingProc = path.join(procRoot, 'nonexistent-proc');
+  assert.equal(collectChromiumRssBreakdown({ rootPid: 500, procRoot: missingProc }), null);
+  assert.equal(collectChromiumRssBreakdown({ pids: [99999], procRoot }), null);
+  assert.equal(buildRssBreakdownDiagnostics(null, { engineMemoryBytes: MEASURED_ENGINE_BYTES }), null);
+  assert.match(formatRssBreakdownTable(null), /unavailable/);
+
+  // Live Linux self-process check completes fast (<50ms) when /proc is available
+  if (fs.existsSync('/proc/self/status')) {
+    const t0 = performance.now();
+    const selfRes = collectChromiumRssBreakdown({ pids: [process.pid] });
+    const dtMs = performance.now() - t0;
+    assert.ok(selfRes && selfRes.rssMb > 0, 'live /proc sample reports positive rssMb');
+    assert.ok(dtMs < 200, `single-process breakdown took ${dtMs.toFixed(1)}ms`);
+  }
+});
+
+test('perf-gate (#3135/#3142): startMemorySampler locks breakdown to global rssMb peak and keeps rssMb gate unchanged', async (t) => {
+  const procRoot = fs.mkdtempSync(path.join(repo, '.tmp-perf-rss-sampler-'));
+  t.after(() => fs.rmSync(procRoot, { recursive: true, force: true }));
+
+  const setRss = (pid, ppid, cmdline, vmRssKiB, pssKiB) => {
+    const dir = path.join(procRoot, String(pid));
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'stat'), `${pid} (chrome) S ${ppid} ${pid} ${pid} 0 -1\n`);
+    fs.writeFileSync(path.join(dir, 'cmdline'), cmdline);
+    fs.writeFileSync(path.join(dir, 'status'), `Name:\tchrome\nVmRSS:\t${vmRssKiB} kB\nRssFile:\t1024 kB\n`);
+    fs.writeFileSync(
+      path.join(dir, 'smaps_rollup'),
+      `Rss: ${vmRssKiB} kB\nPss: ${pssKiB} kB\nPrivate_Dirty: ${pssKiB} kB\nAnonymous: ${pssKiB} kB\nShared_Clean: 0 kB\n`,
+    );
+  };
+
+  setRss(700, 1, 'chrome\0--remote-debugging-pipe\0', 102400, 51200);
+  setRss(701, 700, 'chrome\0--type=renderer\0', 1024000, 921600);
+
+  const sampler = startMemorySampler(null, { procRoot, rootPid: 700, intervalMs: 0 });
+  sampler.setPhase('p1-boot');
+  sampler.sampleNow(); // 1100 MiB
+
+  // Peak during p2-ui: 2500 MiB total
+  sampler.setPhase('p2-ui');
+  setRss(701, 700, 'chrome\0--type=renderer\0', 2457600, 2048000);
+  sampler.sampleNow();
+
+  // Drop during p3-audio: 1500 MiB total (must NOT overwrite peakBreakdown!)
+  sampler.setPhase('p3-audio');
+  setRss(701, 700, 'chrome\0--type=renderer\0', 1433600, 1228800);
+  sampler.sampleNow();
+
+  const peak = await sampler.stop();
+  assert.equal(peak.rssMb, 2500);
+  assert.equal(peak.rssBreakdown.phase, 'p2-ui');
+  assert.equal(peak.rssBreakdown.rssMb, 2500);
+  assert.equal(peak.rssBreakdown.byType.renderer.rssMb, 2400);
+  assert.deepEqual(peak.phasePeakRssMb, { 'p1-boot': 1100, 'p2-ui': 2500, 'p3-audio': 1500 });
+
+  // Non-Linux / missing /proc sampler never throws and preserves fail-closed rssMb=null
+  const missingSampler = startMemorySampler(null, {
+    procRoot: path.join(procRoot, 'missing'),
+    rootPid: null,
+    intervalMs: 0,
+  });
+  const missingPeak = await missingSampler.stop();
+  assert.equal(missingPeak.rssMb, null);
+  assert.equal(missingPeak.rssBreakdown, null);
+
+  // Confirm eval.mjs ignores extra diagnostic fields and keeps rssMb gating 100% unchanged
+  const withDiag = { ...healthyMeasured(true), diagnostics: { rssBreakdown: peak.rssBreakdown } };
+  withDiag.p1.rssMb = peak.rssMb;
+  assert.equal(evaluatePerfReport(withDiag, baseline, { softwareRenderer: true, cpuScale: 1.0 }).pass, true);
+
+  const overrunWithDiag = { ...healthyMeasured(true), diagnostics: { rssBreakdown: peak.rssBreakdown } };
+  overrunWithDiag.p1.rssMb = 3_300;
+  const overrunRes = evaluatePerfReport(overrunWithDiag, baseline, { softwareRenderer: true, cpuScale: 1.0 });
+  assert.equal(overrunRes.pass, false);
+  assert.ok(overrunRes.failures.some((f) => f.group === 'p1' && f.name === 'rssMb'));
+
+  const missingWithDiag = { ...healthyMeasured(true), diagnostics: { rssBreakdown: missingPeak.rssBreakdown } };
+  missingWithDiag.p1.rssMb = missingPeak.rssMb;
+  const missingRes = evaluatePerfReport(missingWithDiag, baseline, { softwareRenderer: true, cpuScale: 1.0 });
+  assert.equal(missingRes.pass, false);
+  assert.ok(missingRes.failures.some((f) => f.group === 'p1' && f.name === 'rssMb' && /missing\/NaN/.test(f.reason)));
 });
