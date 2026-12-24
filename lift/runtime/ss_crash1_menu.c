@@ -40,9 +40,19 @@
 #define MENU_TEXT_MAX 4096u
 #define MII_SIZE 80u       /* MENUITEMINFOW on x64 */
 #define MII_SIZE_OLD 72u   /* without hbmpItem */
+#define MI_SIZE 40u        /* MENUINFO on x64 */
+#define MIM_MAXHEIGHT 0x1u
+#define MIM_BACKGROUND 0x2u
+#define MIM_HELPID 0x4u
+#define MIM_MENUDATA 0x8u
+#define MIM_STYLE 0x10u
+#define MIM_APPLYTOSUBMENUS 0x80000000u
+#define SS_ERROR_INVALID_PARAMETER 87u
 
 typedef struct { uint32_t type, state, id; uint64_t sub, chk, unchk, data, bmp; uint16_t *text; } ss_mitem;
-typedef struct { int live; uint32_t flags; ss_mitem *items; uint32_t n; } ss_menu;
+/* MENUINFO of a menu: the values SetMenuInfo gave (nothing displays a menu, so they are kept and not shown) */
+typedef struct { uint32_t style, max_height, help_id; uint64_t back, data; } ss_minfo;
+typedef struct { int live; uint32_t flags; ss_mitem *items; uint32_t n; ss_minfo info; } ss_menu;
 /* MENUITEMINFOW in local form */
 typedef struct { uint32_t cbSize, mask, type, state, id; uint64_t sub, chk, unchk, data, typedata; uint32_t cch; uint64_t bmp; } ss_mii;
 
@@ -404,6 +414,56 @@ void ss_imp_SetMenuItemInfoW(void)
         return;
     }
     R[0] = set_item_info("SetMenuItemInfoW", &m->items[pos], &mii) ? 1u : 0u;
+}
+
+/* win32u/menu.c NtUserSetMenuInfo (UNOFFICIAL, Wine 10.0; the page names no error): the fields that fMask names are stored in the menu, and
+ * MIM_APPLYTOSUBMENUS stores them in its submenus too, down to MENU_DEPTH_MAX levels. A cbSize that is not MENUINFO (40 on x64) or a NULL pointer
+ * gives FALSE and ERROR_INVALID_PARAMETER. */
+static void store_menu_info(ss_menu *m, uint32_t mask, const ss_minfo *in, uint32_t depth)
+{
+    uint32_t i;
+
+    if (mask & MIM_STYLE) m->info.style = in->style;
+    if (mask & MIM_MAXHEIGHT) m->info.max_height = in->max_height;
+    if (mask & MIM_HELPID) m->info.help_id = in->help_id;
+    if (mask & MIM_BACKGROUND) m->info.back = in->back;
+    if (mask & MIM_MENUDATA) m->info.data = in->data;
+    if (!(mask & MIM_APPLYTOSUBMENUS) || depth >= MENU_DEPTH_MAX) return;
+    for (i = 0; i < m->n; i++) {
+        ss_menu *sub;
+
+        if (!(m->items[i].type & MF_POPUP)) continue;
+        sub = get_menu(m->items[i].sub, 0);
+        if (sub) store_menu_info(sub, mask, in, depth + 1);
+    }
+}
+
+void ss_imp_SetMenuInfo(void)
+{
+    uint64_t h = R[1], p = R[2];
+    ss_menu *m;
+    ss_minfo in;
+    uint32_t cb, mask;
+
+    m = get_menu(h, 1);
+    if (!m) {
+        R[0] = 0;
+        return;
+    }
+    cb = p == 0 ? 0u : (uint32_t)ss_ld(p, 4);
+    if (cb != MI_SIZE) {
+        ss_set_last_error(SS_ERROR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    mask = (uint32_t)ss_ld(p + 4, 4);
+    in.style = (uint32_t)ss_ld(p + 8, 4);
+    in.max_height = (uint32_t)ss_ld(p + 12, 4);
+    in.back = ss_ld(p + 16, 8);
+    in.help_id = (uint32_t)ss_ld(p + 24, 4);
+    in.data = ss_ld(p + 32, 8);
+    store_menu_info(m, mask, &in, 0);
+    R[0] = 1;
 }
 
 /* win32u/menu.c get_menu_item_info for the unicode form; `io` is read and filled, strings go to the guest address io->typedata */

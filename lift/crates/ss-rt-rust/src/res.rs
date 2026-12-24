@@ -97,6 +97,35 @@ pub fn parse_res_key(raw: u64, units: Option<Vec<u16>>) -> Result<ResKey, &'stat
     Ok(ResKey::Name(name))
 }
 
+/// The UTF-16 units of an ANSI resource name (FindResourceA). Only ASCII is converted: the code page of an ANSI name is not
+/// modelled, so a byte of 0x80 or more is an error and the run stops.
+pub fn ansi_name_units(bytes: &[u8]) -> Result<Vec<u16>, &'static str> {
+    if bytes.iter().any(|&b| b >= 0x80) {
+        return Err("ANSI resource name with a byte of 0x80 or more (the code page of the name is not modelled)");
+    }
+    Ok(bytes.iter().map(|&b| b as u16).collect())
+}
+
+/// The key of an ANSI resource type or name (FindResourceA): `raw` is MAKEINTRESOURCE or the address of a NUL-terminated ANSI string, whose bytes
+/// `byte_at` reads (the guest memory in the runtime, a buffer in the tests). The string is read up to its NUL, and at most RES_NAME_MAX bytes.
+pub fn ansi_res_key(raw: u64, byte_at: impl Fn(u64) -> u8) -> Result<ResKey, &'static str> {
+    if (raw >> 16) == 0 {
+        return parse_res_key(raw, None);
+    }
+    let mut bytes = Vec::new();
+    loop {
+        let b = byte_at(raw.wrapping_add(bytes.len() as u64));
+        if b == 0 {
+            break;
+        }
+        if bytes.len() >= RES_NAME_MAX {
+            return Err("ANSI string longer than the supported limit");
+        }
+        bytes.push(b);
+    }
+    parse_res_key(raw, Some(ansi_name_units(&bytes)?))
+}
+
 /// Pure-Rust Delphi DFM binary stream patcher (`Issue #1521`: injects `ManageFilesMenu` after `RevAutoSaveMenu`).
 pub fn patch_main_dfm(src: &[u8]) -> Result<Vec<u8>, &'static str> {
     fn find_bytes(s: &[u8], from: usize, pat: &[u8]) -> Option<usize> {
@@ -902,6 +931,28 @@ mod ffi {
         }
     }
 
+    fn key_from_guest_a(api: &str, v: u64) -> ResKey {
+        match ansi_res_key(v, ld_u8) {
+            Ok(k) => k,
+            Err(why) => stop_str(api, why),
+        }
+    }
+
+    /// kernel32!FindResourceW and FindResourceA: the leaf of (type, name) in the module `h`, with the names read by `key`.
+    fn find_resource(api: &str, h: u64, pname: u64, ptype: u64, key: fn(&str, u64) -> ResKey) -> u64 {
+        let base = check_module(api, h, true);
+        let im = unwrap_res(api, ResImg::open(&GuestReader, base));
+        let kt = key(api, ptype);
+        let kn = key(api, pname);
+        match unwrap_res(api, im.find_leaf(&GuestReader, &kt, &kn)) {
+            Ok(entry) => im.dir.wrapping_add(entry as u64),
+            Err(err) => {
+                set_last_error(err);
+                0
+            }
+        }
+    }
+
     fn dfm_main_data(api: &str, va: u64, size: &mut u32, base: u64) -> u64 {
         if va != base.wrapping_add(DFM_MAIN_RVA) || *size != DFM_MAIN_SIZE {
             return va;
@@ -925,21 +976,14 @@ mod ffi {
 
     #[no_mangle]
     pub extern "C" fn ss_imp_FindResourceW() {
-        let api = "FindResourceW";
-        let h = reg_get(1);
-        let pname = reg_get(2);
-        let ptype = reg_get(8);
-        let base = check_module(api, h, true);
-        let im = unwrap_res(api, ResImg::open(&GuestReader, base));
-        let kt = key_from_guest(api, ptype);
-        let kn = key_from_guest(api, pname);
-        match unwrap_res(api, im.find_leaf(&GuestReader, &kt, &kn)) {
-            Ok(entry) => reg_set(0, im.dir.wrapping_add(entry as u64)),
-            Err(err) => {
-                set_last_error(err);
-                reg_set(0, 0);
-            }
-        }
+        let r = find_resource("FindResourceW", reg_get(1), reg_get(2), reg_get(8), key_from_guest);
+        reg_set(0, r);
+    }
+
+    #[no_mangle]
+    pub extern "C" fn ss_imp_FindResourceA() {
+        let r = find_resource("FindResourceA", reg_get(1), reg_get(2), reg_get(8), key_from_guest_a);
+        reg_set(0, r);
     }
 
     #[no_mangle]
@@ -1618,6 +1662,55 @@ mod tests {
             parse_res_key(0x10000, Some("TMAIN".encode_utf16().collect())),
             Ok(ResKey::Name("TMAIN".encode_utf16().collect()))
         );
+    }
+
+    #[test]
+    fn ansi_resource_name_units_are_ascii_and_other_bytes_stop() {
+        assert_eq!(ansi_name_units(b"TMAIN"), Ok("TMAIN".encode_utf16().collect()));
+        assert_eq!(ansi_name_units(b"#101"), Ok("#101".encode_utf16().collect()));
+        assert!(ansi_name_units(&[b'A', 0xE9]).is_err());
+        assert_eq!(parse_res_key(0x10000, ansi_name_units(b"#7").ok()), Ok(ResKey::Id(7)));
+    }
+
+    #[test]
+    fn find_resource_a_name_is_read_from_memory_and_looked_up_in_the_image() {
+        let mut pe = make_minimal_pe(0x1000, 0xa0);
+        let d = 0x1000usize;
+        let put = |mem: &mut Vec<u8>, o: usize, bytes: &[u8]| mem[o..o + bytes.len()].copy_from_slice(bytes);
+        // type RT_RCDATA (10) -> name "TMAIN" -> language 1033 -> data entry at 0x90
+        put(&mut pe.mem, d + 14, &1u16.to_le_bytes());
+        put(&mut pe.mem, d + 16, &10u32.to_le_bytes());
+        put(&mut pe.mem, d + 20, &(0x8000_0000u32 | 0x20).to_le_bytes());
+        put(&mut pe.mem, d + 0x20 + 12, &1u16.to_le_bytes());
+        put(&mut pe.mem, d + 0x30, &(0x8000_0000u32 | 0x40).to_le_bytes());
+        put(&mut pe.mem, d + 0x34, &(0x8000_0000u32 | 0x60).to_le_bytes());
+        put(&mut pe.mem, d + 0x40, &5u16.to_le_bytes());
+        for (i, u) in "TMAIN".encode_utf16().enumerate() {
+            put(&mut pe.mem, d + 0x42 + 2 * i, &u.to_le_bytes());
+        }
+        put(&mut pe.mem, d + 0x60 + 14, &1u16.to_le_bytes());
+        put(&mut pe.mem, d + 0x70, &1033u32.to_le_bytes());
+        put(&mut pe.mem, d + 0x74, &0x90u32.to_le_bytes());
+        put(&mut pe.mem, d + 0x90, &0x2000u32.to_le_bytes());
+        put(&mut pe.mem, d + 0x94, &0x20u32.to_le_bytes());
+        // ANSI strings in the image: "tmain" (another case), "TMAIX" (absent), and one byte of 0xE9 (stops)
+        put(&mut pe.mem, 0x3000, b"tmain\0");
+        put(&mut pe.mem, 0x3010, b"TMAIX\0");
+        put(&mut pe.mem, 0x3020, &[b'T', 0xe9, 0]);
+
+        let im = ResImg::open(&pe, pe.base).unwrap();
+        let key_at = |addr: u64| ansi_res_key(addr, |a| pe.r8(a));
+        let ty = ResKey::Id(10);
+        assert_eq!(key_at(10), Ok(ResKey::Id(10)));
+        assert_eq!(
+            im.find_leaf(&pe, &ty, &key_at(pe.base + 0x3000).unwrap()).unwrap(),
+            Ok(0x90)
+        );
+        assert_eq!(
+            im.find_leaf(&pe, &ty, &key_at(pe.base + 0x3010).unwrap()).unwrap(),
+            Err(SS_ERROR_RESOURCE_NAME_NOT_FOUND)
+        );
+        assert!(key_at(pe.base + 0x3020).is_err());
     }
 
     #[test]

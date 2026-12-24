@@ -20337,12 +20337,6 @@ static int stop_case(const char *mode)
         call(ss_imp_CopyFileExW, addr_of("a"), addr_of("b"), 0, 0);
     } else if (strcmp(mode, "movefileexw") == 0) {
         call(ss_imp_MoveFileExW, addr_of("a"), addr_of("b"), 1, 0);
-    } else if (strcmp(mode, "sleepcs_infinite") == 0) {
-        uint64_t cv = 0, cs = 0;
-        call(ss_imp_SleepConditionVariableCS, addr_of(&cv), addr_of(&cs), 0xFFFFFFFFu, 0);
-    } else if (strcmp(mode, "sleepcs_finite") == 0) {
-        uint64_t cv = 0, cs = 0;
-        call(ss_imp_SleepConditionVariableCS, addr_of(&cv), addr_of(&cs), 5, 0);
     }
     return 0;
 }
@@ -20425,11 +20419,6 @@ int main(int argc, char **argv)
         fds[1] = 7;
         CHECK(call(ss_imp___WSAFDIsSet, 7, addr_of(set), 0, 0) == 1);
         CHECK(call(ss_imp___WSAFDIsSet, 6, addr_of(set), 0, 0) == 0);
-    }
-    {
-        uint64_t cv = 7;
-        call(ss_imp_InitializeConditionVariable, addr_of(&cv), 0, 0, 0);
-        CHECK(cv == 0);
     }
     CHECK(call(ss_imp_CreateActCtxW, 0, 0, 0, 0) == UINT64_MAX);
     CHECK(call(ss_imp_ActivateActCtx, 0, 0, 0, 0) == 0);
@@ -20668,8 +20657,6 @@ fn heartcore_walls_stop_by_name_for_the_arguments_they_do_not_model() {
         ("foldstringw", "FoldStringW"),
         ("getenvironmentvariablea", "GetEnvironmentVariableA"),
         ("enumsystemlocalesa", "EnumSystemLocalesA"),
-        ("sleepcs_infinite", "SleepConditionVariableCS"),
-        ("sleepcs_finite", "SleepConditionVariableCS"),
     ];
     for (mode, api) in cases {
         let tag = format!("heartcore_stop_{mode}");
@@ -20696,6 +20683,7 @@ fn heartcore_walls_stop_by_name_for_the_arguments_they_do_not_model() {
 const C_HEARTCORE_SYS_HARNESS: &str = r#"
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "ss_runtime.h"
@@ -20712,6 +20700,7 @@ const C_HEARTCORE_SYS_HARNESS: &str = r#"
 uint64_t R[16];
 
 void ss_set_last_error(uint32_t code) { (void)code; }
+void ss_plugin_guard_fault(const char *api) { (void)api; exit(99); }
 
 static uint64_t call1(void (*f)(void), uint64_t a1)
 {
@@ -20722,10 +20711,24 @@ static uint64_t call1(void (*f)(void), uint64_t a1)
 
 typedef struct { int32_t left, top, right, bottom; } rect_t;
 
-int main(void)
+int main(int argc, char **argv)
 {
     uint64_t lock = 0, shared_lock = 0;
     rect_t rc = { 1, 2, 3, 4 };
+
+    if (argc > 1) {
+        uint64_t cv = 0, cs[8] = { 0 };
+        if (strcmp(argv[1], "infinite") == 0) {
+            call1(ss_imp_InitializeCriticalSection, (uintptr_t)cs);
+            call1(ss_imp_EnterCriticalSection, (uintptr_t)cs);
+            R[8] = UINT32_MAX;
+        } else {
+            R[8] = 5;
+        }
+        R[2] = (uintptr_t)cs;
+        call1(ss_imp_SleepConditionVariableCS, (uintptr_t)&cv);
+        return 0;
+    }
 
     CHECK(call1(ss_imp_SleepEx, 0) == 0);
     CHECK(call1(ss_imp_TryAcquireSRWLockExclusive, (uint64_t)(uintptr_t)&lock) == 1);
@@ -20754,6 +20757,30 @@ fn heartcore_sys_and_user_answers_match_their_pages() {
     );
 }
 
+#[test]
+fn sleep_condition_variable_cs_stops_for_an_unheld_section_or_unwakeupable_wait() {
+    for (mode, reason) in [
+        ("unheld", "not held by the caller"),
+        ("infinite", "it would never return"),
+    ] {
+        let run = run_linked_c_harness_output(
+            &format!("sleepcs_{mode}"),
+            C_HEARTCORE_SYS_HARNESS,
+            &["ss_sys.c", "ss_user_nowin.c"],
+            "-O1",
+            &[],
+            &["-Wl,--unresolved-symbols=ignore-all"],
+            &[mode],
+        );
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(99), "{mode}: {stderr}");
+        assert!(
+            stderr.contains("fle: SleepConditionVariableCS(") && stderr.contains(reason),
+            "{mode}: {stderr}"
+        );
+    }
+}
+
 /// Issue #2892: each row of the HeartCore section of ship6-imports.txt names a function that is defined in one of the files below, and each
 /// ordinal row names the Wine export of its number (the fixture of its DLL: ws2_32, oleaut32 or shell32, tests/fixtures/wine-*-ordinals.txt).
 #[test]
@@ -20778,6 +20805,7 @@ fn heartcore_rows_name_defined_walls_and_wine_ordinals() {
         runtime.join("ss_user_nowin.c"),
         runtime.join("ss_crypt.c"),
         runtime.join("ss_oleaut.c"),
+        runtime.join("ss_ole.c"),
         harness_two.join("wrp1_vst3_imp.c"),
     ]
     .iter()
@@ -20884,14 +20912,11 @@ fn heartcore_named_stops_are_the_documented_set() {
         "FoldStringW",
         "GetCurrencyFormatW",
         "GetEnvironmentVariableA",
-        "InitializeConditionVariable",
         "LoadStringA",
         "MapDialogRect",
         "MoveFileExW",
         "OpenEventA",
         "RegGetValueW",
-        "SHCreateStdEnumFmtEtc",
-        "SleepConditionVariableCS",
         "WaitNamedPipeA",
         "SetRectEmpty",
         "__WSAFDIsSet",

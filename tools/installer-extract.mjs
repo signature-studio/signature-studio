@@ -16,6 +16,7 @@ import {
   RESERVED_TOP_NAMES,
   assertExtractPartition,
   assertSafeGuest,
+  classifyResiduals,
   collectResidualExtracts,
   extractsTsv,
   formatOpcodeHistogram,
@@ -23,6 +24,7 @@ import {
   inspectPlacedOutside,
   opcodesTsv,
   residualsTsv,
+  unplacedDiagnosis,
 } from './installer-files.mjs';
 
 const ROOT = 'install';
@@ -147,16 +149,23 @@ function main(argv) {
       return 1;
     }
     const manifest = ['guest\tbytes\tsha256\n'];
+    const inventory = [];
     for (const { guest, off } of rows) {
       const data = streamFile(inst, script.info.dataStart, off);
+      const digest = sha256(data);
       place(path.join(outDir, ...guest.split('\\')), data);
-      manifest.push(`${guest}\t${data.length}\t${sha256(data)}\n`);
+      manifest.push(`${guest}\t${data.length}\t${digest}\n`);
+      inventory.push({ guest, sha256: digest });
     }
     fs.writeFileSync(path.join(outDir, 'MANIFEST.tsv'), manifest.join(''));
     if (residuals !== null) {
       fs.writeFileSync(path.join(outDir, 'RESIDUALS.tsv'), residualsTsv(residuals));
       fs.writeFileSync(path.join(outDir, 'OPCODES.tsv'), opcodesTsv(script));
       fs.writeFileSync(path.join(outDir, 'EXTRACTS.tsv'), extractsTsv(writtenCount));
+      const classes = classifyResiduals(residuals, inventory);
+      residuals.forEach((r, i) => {
+        if (classes[i].class === 'unplaced-fl-payload') console.error(unplacedDiagnosis(script, r, read(Number(r.offset))));
+      });
     }
     if (allMode) {
       const resBytes = residuals.reduce((sum, r) => sum + Number(r.bytes), 0);

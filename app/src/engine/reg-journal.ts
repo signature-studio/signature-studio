@@ -83,8 +83,20 @@ export function opfsPartsToGuestPath(parts: readonly string[]): string {
   return parts.length === 0 ? 'C:\\' : `C:\\${parts.join('\\')}`;
 }
 
-/** the record at `at`, or null when the bytes there are not a whole record */
-export function parseRecord(b: Uint8Array, at = 0): RegRecord | null {
+/** where the fields of one record are in the bytes (offsets and lengths; nothing is copied): the record is whole only when every length fits */
+interface RecordSpan {
+  op: number;
+  keyAt: number;
+  keyLen: number;
+  nameAt: number;
+  nameLen: number;
+  type: number;
+  dataAt: number;
+  dataLen: number;
+  end: number;
+}
+
+function recordSpan(b: Uint8Array, at: number): RecordSpan | null {
   let p = at;
   const u32 = (): number | null => {
     if (p + 4 > b.length) return null;
@@ -97,19 +109,47 @@ export function parseRecord(b: Uint8Array, at = 0): RegRecord | null {
   p++;
   const kl = u32();
   if (kl === null || kl % 2 !== 0 || p + kl > b.length) return null;
-  const key = utf16.decode(b.slice(p, p + kl));
+  const keyAt = p;
   p += kl;
   const nl = u32();
   if (nl === null || nl % 2 !== 0 || p + nl > b.length) return null;
-  const name = utf16.decode(b.slice(p, p + nl));
+  const nameAt = p;
   p += nl;
   const type = u32();
   if (type === null) return null;
   const dl = u32();
   if (dl === null || p + dl > b.length || (dl > 0 && op !== REG_OP.value && op !== REG_OP.filePut)) return null;
-  const data = dl > 0 ? b.slice(p, p + dl) : new Uint8Array(0);
+  const dataAt = p;
   p += dl;
-  return { op, key, name, type, data, bytes: b.slice(at, p), end: p };
+  return { op, keyAt, keyLen: kl, nameAt, nameLen: nl, type, dataAt, dataLen: dl, end: p };
+}
+
+/** the record at `at`, or null when the bytes there are not a whole record */
+export function parseRecord(b: Uint8Array, at = 0): RegRecord | null {
+  const s = recordSpan(b, at);
+  if (s === null) return null;
+  return {
+    op: s.op,
+    key: utf16.decode(b.slice(s.keyAt, s.keyAt + s.keyLen)),
+    name: utf16.decode(b.slice(s.nameAt, s.nameAt + s.nameLen)),
+    type: s.type,
+    data: s.dataLen > 0 ? b.slice(s.dataAt, s.dataAt + s.dataLen) : new Uint8Array(0),
+    bytes: b.slice(at, s.end),
+    end: s.end,
+  };
+}
+
+/** the number of whole records in `buf` (a journal image: its records one after another; a record cut short at the end is not counted). It walks the lengths only: the start-up restore counts the whole saved registry with it (worker.ts). */
+export function countRecords(buf: Uint8Array): number {
+  let at = 0,
+    n = 0;
+  let s = recordSpan(buf, at);
+  while (s !== null) {
+    n++;
+    at = s.end;
+    s = recordSpan(buf, at);
+  }
+  return n;
 }
 
 const fold = (s: string): string => s.replace(/[A-Z]/g, (c) => c.toLowerCase());

@@ -805,7 +805,7 @@ ws2_32.dll #151 ss_imp___WSAFDIsSet
 # answers, or a named stop for what is not modelled), runtime/ss_wall_net.c (ws2_32 by ordinal and name), and the existing definitions of runtime/ss_crypt.c (the five CryptoAPI
 # hash rows) and harness/two/wrp1_vst3_imp.c (AreFileApisANSI: TRUE, the ANSI default; FreeLibraryAndExitThread). The last three rows (after the setupapi rows) are
 # ws2_32!#111 WSAGetLastError (runtime/ss_wall_net.c, a wrapper of kernel32!GetLastError), oleaut32!#9 VariantClear (runtime/ss_oleaut.c) and shell32!#74 SHCreateStdEnumFmtEtc
-# (runtime/ss_wall_heartcore.c: a named stop, the IEnumFORMATETC object is not modelled).
+# (runtime/ss_ole.c: IEnumFORMATETC). Issue #2991 keeps these response rows, including InitializeConditionVariable and SleepConditionVariableCS (runtime/ss_sys.c).
 # ws2_32 ordinals 5, 14, 15, 111, 112 are the names of Wine's ws2_32.spec (tests/fixtures/wine-ws2_32-ordinals.txt); oleaut32 #9 and shell32 #74 are in their own fixtures. Ordinals 7, 10 and 151 have their rows in the Issue #2915 block above.
 ws2_32.dll #5 ss_imp_getpeername
 ws2_32.dll #14 ss_imp_ntohl

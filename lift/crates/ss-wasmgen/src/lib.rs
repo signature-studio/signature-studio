@@ -24,7 +24,7 @@ use fx::*;
 use ir::Fun;
 use lower::{Ctx, LowerStats, Opts, Sig};
 use ss_decode::Text;
-use ss_pe::Pe;
+use ss_pe::{Pe, UnwindOp};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use wasm::{Body, Code, FuncType, Module, Ty};
 
@@ -834,6 +834,7 @@ fn raw_call_targets_into(
 
 /// GPR bitmask of non-volatile registers saved on the guest stack according to each PE `.pdata` RUNTIME_FUNCTION's
 /// UNWIND_CODEs (`UWOP_PUSH_NONVOL`, `UWOP_SAVE_NONVOL`, `UWOP_SAVE_NONVOL_FAR`), following `UNW_FLAG_CHAININFO` chains.
+/// An UNWIND_INFO whose codes do not decode contributes no registers, and the chain is still followed.
 /// Keeping these saves materialized ensures `ss_seh.c` (`unwind_one`) always reads valid register values on SEH unwind.
 fn pdata_saved_gprs(pe: &Pe<'_>) -> HashMap<u64, u16> {
     let mut map: HashMap<u64, u16> = HashMap::new();
@@ -843,31 +844,13 @@ fn pdata_saved_gprs(pe: &Pe<'_>) -> HashMap<u64, u16> {
         let mut cur_rva = entry.function.unwind_rva;
         for _ in 0..64 {
             let Ok(ui) = pe.unwind_info(cur_rva) else { break };
-            let count = ui.count_of_codes as usize;
-            if let Ok(codes) = pe.slice_at_rva(cur_rva.saturating_add(4), 2 * count) {
-                let mut i = 0usize;
-                while i < count {
-                    let op_info = codes[2 * i + 1];
-                    let op = op_info & 0x0f;
-                    let info = (op_info >> 4) & 0x0f;
-                    match op {
-                        0 => {
-                            mask |= 1u16 << info;
-                            i += 1;
-                        }
-                        1 => i += if info == 0 { 2 } else { 3 },
-                        2 | 3 | 6 | 10 => i += 1,
-                        4 => {
-                            mask |= 1u16 << info;
-                            i += 2;
-                        }
-                        5 => {
-                            mask |= 1u16 << info;
-                            i += 3;
-                        }
-                        7 | 9 => i += 3,
-                        8 => i += 2,
-                        _ => i += 1,
+            if let Ok(codes) = pe.unwind_codes(cur_rva) {
+                for c in codes {
+                    match c.op {
+                        UnwindOp::PushNonvol { reg }
+                        | UnwindOp::SaveNonvol { reg, .. }
+                        | UnwindOp::SaveNonvolFar { reg, .. } => mask |= 1u16 << reg,
+                        _ => {}
                     }
                 }
             }
@@ -3892,5 +3875,112 @@ mod tests {
             "strict liveness must demand Win64 arg regs + rax"
         );
         assert_eq!(calls, vec![(0x2000, 1 << RAX)]);
+    }
+
+    const IMAGE_BASE: u64 = 0x40_0000;
+
+    fn w16(b: &mut [u8], o: usize, v: u16) {
+        b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w32(b: &mut [u8], o: usize, v: u32) {
+        b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn w64(b: &mut [u8], o: usize, v: u64) {
+        b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// A PE32+ whose `.pdata` (RVA 0x2000) has four RUNTIME_FUNCTIONs and their UNWIND_INFOs (RVA 0x2100 to 0x2194).
+    /// The entry at 0x1020 is chained to the one at 0x1000 (UNW_FLAG_CHAININFO at 0x2140). The entry at 0x1060 is
+    /// chained to the one at 0x1040 through an UNWIND_INFO whose only code (UWOP 7) does not decode.
+    fn saved_gprs_pe() -> Vec<u8> {
+        let mut b = vec![0u8; 0xc00];
+        let (lf, opt) = (0x80usize, 0x80 + 24);
+        let sec = opt + 240;
+        w16(&mut b, 0, 0x5a4d);
+        w32(&mut b, 0x3c, lf as u32);
+        w32(&mut b, lf, 0x4550);
+        let f = lf + 4;
+        w16(&mut b, f, 0x8664);
+        w16(&mut b, f + 2, 2);
+        w16(&mut b, f + 16, 240);
+        w16(&mut b, f + 18, 0x2022);
+        w16(&mut b, opt, 0x20b);
+        w32(&mut b, opt + 16, 0x1000);
+        w64(&mut b, opt + 24, IMAGE_BASE);
+        w32(&mut b, opt + 32, 0x1000);
+        w32(&mut b, opt + 36, 0x200);
+        w32(&mut b, opt + 56, 0x3000);
+        w32(&mut b, opt + 60, 0x400);
+        w16(&mut b, opt + 68, 3);
+        w32(&mut b, opt + 108, 16);
+        w32(&mut b, opt + 112 + 3 * 8, 0x2000);
+        w32(&mut b, opt + 112 + 3 * 8 + 4, 48);
+        let mut section = |i: usize, name: &[u8], vs: u32, rva: u32, rs: u32, rp: u32, ch: u32| {
+            let s = sec + 40 * i;
+            b[s..s + name.len()].copy_from_slice(name);
+            w32(&mut b, s + 8, vs);
+            w32(&mut b, s + 12, rva);
+            w32(&mut b, s + 16, rs);
+            w32(&mut b, s + 20, rp);
+            w32(&mut b, s + 36, ch);
+        };
+        section(0, b".text", 0x400, 0x1000, 0x400, 0x400, 0x60000020);
+        section(1, b".pdata", 0x200, 0x2000, 0x400, 0x800, 0x40000040);
+        let entries: [[u32; 3]; 4] = [
+            [0x1000, 0x1010, 0x2100],
+            [0x1020, 0x1030, 0x2140],
+            [0x1040, 0x1060, 0x2160],
+            [0x1060, 0x1070, 0x2180],
+        ];
+        for (i, rf) in entries.iter().enumerate() {
+            for (k, v) in rf.iter().enumerate() {
+                w32(&mut b, 0x800 + 12 * i + 4 * k, *v);
+            }
+        }
+        // UNWIND_INFO of 0x1000: PUSH rbp, SAVE_NONVOL rbx, SAVE_NONVOL_FAR r12, SAVE_XMM128 xmm6
+        b[0x900..0x914].copy_from_slice(&[
+            1, 0x12, 8, 0, //
+            0x12, 0x68, 0x02, 0x00, //
+            0x0e, 0xc5, 0x00, 0x01, 0x00, 0x00, //
+            0x08, 0x34, 0x04, 0x00, //
+            0x02, 0x50,
+        ]);
+        // UNWIND_INFO of 0x1020 (chained): PUSH r14, then the RUNTIME_FUNCTION of 0x1000
+        b[0x940..0x948].copy_from_slice(&[0x21, 0, 1, 0, 0x04, 0xe0, 0, 0]);
+        w32(&mut b, 0x948, 0x1000);
+        w32(&mut b, 0x94c, 0x1010);
+        w32(&mut b, 0x950, 0x2100);
+        // UNWIND_INFO of 0x1040: SAVE_XMM128_FAR xmm7, SAVE_NONVOL r15, PUSH rsi, ALLOC_LARGE 0x100
+        b[0x960..0x974].copy_from_slice(&[
+            1, 0x0c, 8, 0, //
+            0x0c, 0x01, 0x20, 0x00, //
+            0x06, 0x79, 0x00, 0x02, 0x00, 0x00, //
+            0x03, 0xf4, 0x02, 0x00, //
+            0x01, 0x60,
+        ]);
+        // UNWIND_INFO of 0x1060 (chained): UWOP 7 (does not decode), then the RUNTIME_FUNCTION of 0x1040
+        b[0x980..0x988].copy_from_slice(&[0x21, 0, 1, 0, 0x02, 0x07, 0, 0]);
+        w32(&mut b, 0x988, 0x1040);
+        w32(&mut b, 0x98c, 0x1060);
+        w32(&mut b, 0x990, 0x2160);
+        b
+    }
+
+    #[test]
+    fn pdata_saved_gprs_collects_push_and_save_codes_along_the_chains() {
+        let data = saved_gprs_pe();
+        let pe = Pe::parse(&data).unwrap();
+        let want: HashMap<u64, u16> = [
+            // rbp, rbx, r12 (PUSH, SAVE_NONVOL, SAVE_NONVOL_FAR) and r14 (in the chained part); xmm6 is not a GPR
+            (IMAGE_BASE + 0x1000, 0x5028),
+            (IMAGE_BASE + 0x1020, 0x5028),
+            // rsi (PUSH) and r15 (SAVE_NONVOL); xmm7 and ALLOC_LARGE are not saved GPRs
+            (IMAGE_BASE + 0x1040, 0x8040),
+            // the chained entry's own code does not decode, so only the chain's mask remains
+            (IMAGE_BASE + 0x1060, 0x8040),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(pdata_saved_gprs(&pe), want);
     }
 }

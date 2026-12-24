@@ -5080,6 +5080,17 @@ void ss_imp_GetWindowTextW(void)
     R[0] = (uint32_t)n;
 }
 
+/* user32!GetWindowTextLengthW: int f(HWND rcx). Learn: the length of the text without the terminating NUL; zero for an invalid handle or a window with no text.
+ * The length is that of the text GetWindowTextW reads (the same choice as there: the text kept by DefWindowProcW, not a WM_GETTEXTLENGTH message). */
+void ss_imp_GetWindowTextLengthW(void)
+{
+    int64_t i;
+
+    ss_win_check_thread("GetWindowTextLengthW");
+    i = live_index(R[1]);
+    R[0] = i < 0 ? 0 : tab[i].text_len;
+}
+
 /* ---- input state: focus, active window, foreground window, capture (Learn: per thread / per input queue) ----
  * Learn GetFocus: "the window with the keyboard focus for the current thread's message queue"; GetActiveWindow: "the active window attached to the calling thread's message queue"; GetCapture: "the capture window associated with the
  * current thread"; GetForegroundWindow: the window the user is working with (one in the system). Each guest thread has its own focus, active and capture (ss_thread.c gives every thread a queue; the three values are kept

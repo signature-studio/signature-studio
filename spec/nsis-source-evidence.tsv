@@ -4,9 +4,11 @@
 # sha256: 87aa623d72f0dcad6676a2e9c4b549f575744df57c648809094558be798ef2d4  Source/script.cpp
 # 検証: 各行の text は、上の sha256 の原本の line 行の本文（前後の空白を除く）と一致する（2026-12-22 に取得した原本で 16 行すべてを照合した）。
 #   再現: curl -sSL <上の取得経路> | sha256sum で sha256 の一致を確かめ、原本の line 行を取り出して text と比べる。repo には原本を置かない。
-# 用途 1（ジャンプの符号化、nsis-script.mjs の landingEntries）: 標準 NSIS のジャンプは飛び先の命令番号 + 1 で符号化する（exec.c 94 行の rv-- と 300 行の「we encode it as +1」）。0 は飛ばない、負は変数経由。
-#   このインストーラの番号は標準と一致しない（nsis.mjs の 27 は標準の 25 と違う）ので、このインストーラの符号化は確かめていない。landingEntries は操作数を飛び先の命令番号として直接読み、+1 の読みは取らない。
-#   標準の +1 符号化なら、抽出の命令そのものへの分岐は取り逃がし得る（fail-open の恐れ）。entry 59493 の jump-target も、+1 なら飛び先は代入（59492）自身になり得る。どちらも実インストーラでしか確かめられず、#2954 の残余再実行で扱う。
+# 用途 1（ジャンプの符号化、nsis-script.mjs の landingSources）: 標準 NSIS のジャンプは飛び先の命令番号 + 1 で符号化する。exec.c 300 行の「int v=resolveaddr(parm0)-1;」と「address is -1, since we encode it as +1」、94 行の rv--。0 は飛ばない、負は変数経由。
+#   landingSources は操作数 v（0 < v <= 命令の数）の飛び先を命令 t = v - 1 とする（exec.c 300 行の -1）。
+#   根拠（実インストーラ）: PR #3134 の CI 実インストーラ抽出（run 51543614331、job 159298758504）の実測。命令 59490: op=30(EW_INTCMP) o2=59493、59491: op=3(EW_RET)、59492: op=27(OP_ASSIGNVAR) $0 = "$TEMP\\FLMobileAd.bmp"、59493: op=20(EXTRACTFILE) $0。
+#   v = 59493 は t = 59492（代入）に着地し、59491（EW_RET）を飛び越える。59493 の宛先は $TEMP（インストーラ専用）と分かる。飛び先が 59493 自身（v = 59494）なら、代入と抽出の間へ飛ぶので jump-target:59493 で fail-closed になる。合成の試験は spec/installer-files.test.mjs の (a) で確かめる。
+#   未確認: 番号 30 の操作数 2 が飛び先であること（用途 3）と、このインストーラの番号の意味（標準の 25 と違う 27 の代入など）。#2954 の残余再実行で確かめる。
 # 用途 2（番号 10 = EW_SETFILEATTRIBUTES、nsis.mjs で cls a に分類）: 標準の EW_SETFILEATTRIBUTES（fileform.h の 63 行の番号 10）。
 #   飛ばず、登録変数も $OUTDIR も変えない: exec.c の 357–363 行は、文字列（操作数 1）に属性（操作数 2）を当てるだけ。
 #   操作数の形 [10, 文字列, 属性値, 0...]: script.cpp の 3834・3836 行（ユーザーの SetFileAttributes 命令）、5467・5469・5470 行（属性付き File の直後）、5505・5509 行（属性付きのディレクトリ作成の直後）が、いずれもこの形で出す。
