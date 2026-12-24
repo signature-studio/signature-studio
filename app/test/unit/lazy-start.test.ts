@@ -178,6 +178,49 @@ describe("startEngineWithLazy: the downloads begin at the engine's start, before
     }
   });
 
+  it('keeps all three forms of an FFmpeg helper out of the startup burst and queues them last after idle', async () => {
+    const { idle, signal } = firstIdleSignal();
+    // Even an asset small enough for the immediate burst must wait.
+    const ffmpeg = [
+      item('ffmpeg.swscale-5.38c30000.dll', 100_000),
+      item('seed/lift/out-idle1/inputs/install/Shared/ffmpeg/ffmpeg.swscale-5.dll', 100_000),
+      item('ffmpeg.swscale-5.38c30000.wasm', 100_000),
+    ];
+    const preview = item('oggio.oggio_x64.24010000.dll', 2_000_000);
+    const regular = item('regular.dll', 100_000);
+    const begun: string[] = [];
+    const downloads = startEngineWithLazy(
+      () => {},
+      idle,
+      [...ffmpeg, preview, regular],
+      async (items, waitForTurn) => {
+        for (const it of items) {
+          const turn = waitForTurn(it);
+          if (turn) await turn;
+          begun.push(it.name);
+        }
+      },
+    );
+    expect(begun).toEqual([regular.name]);
+    signal();
+    await downloads;
+    expect(begun).toEqual([regular.name, preview.name, ...names(ffmpeg)]);
+
+    // With only FFmpeg assets, the boot still cannot admit the first one.
+    const only = firstIdleSignal();
+    let turn: Promise<void> | undefined;
+    await startEngineWithLazy(
+      () => {},
+      only.idle,
+      ffmpeg,
+      async (items, waitForTurn) => {
+        turn = waitForTurn(items[0]!);
+      },
+    );
+    expect(turn).toBe(only.idle);
+    only.signal();
+  });
+
   it('when no file fits the burst, the first one waits for the first idle (its share is past the window)', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'performance'] });
     try {

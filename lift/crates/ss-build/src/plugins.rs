@@ -2776,6 +2776,88 @@ mod tests {
         }
     }
 
+    /// Issue #2649: the seven FFmpeg helpers of Shared\ffmpeg\x64\ (lift/plugins/ffmpeg, 補助, key ffmpeg.<file name>) are the installer's rows, with its
+    /// SHA-256 and size. Each has its row of the bases table, at the 64 KiB aligned SizeOfImage. ILVideo_x64.dll is no row here (Issue #2195 adds it).
+    #[test]
+    fn the_ffmpeg_helpers_are_the_closure_rows_of_the_installer() {
+        let dlls = parse_plugin("ffmpeg", include_str!("../../../plugins/ffmpeg/plugin.tsv")).unwrap();
+        let list = installer();
+        let closure: BTreeSet<String> = list
+            .keys()
+            .filter(|g| g.starts_with("Shared\\ffmpeg\\x64\\") && !g.ends_with("ILVideo_x64.dll"))
+            .cloned()
+            .collect();
+        assert_eq!(closure.len(), 7);
+        assert_eq!(dlls.iter().map(|d| d.guest.clone()).collect::<BTreeSet<_>>(), closure);
+        let table = parse_bases(include_str!("../../../../inputs/plugin-bases.tsv")).unwrap();
+        let sizes_text = include_str!("../../../../inputs/plugin-image-sizes.tsv");
+        let mut images = Vec::new();
+        for d in &dlls {
+            let (size, sha) = &list[&d.guest];
+            let name = d.guest.strip_prefix("Shared\\ffmpeg\\x64\\").unwrap();
+            assert_eq!(
+                d.key,
+                format!("ffmpeg.{name}"),
+                "{}: the key is ffmpeg.<file name>",
+                d.guest
+            );
+            assert_eq!(
+                (d.size, &d.sha256),
+                (*size, sha),
+                "{}: the row is the installer's",
+                d.key
+            );
+            assert!(
+                !d.main && d.hook == Hook::None && d.args == ["--pdata"] && d.omit.is_empty(),
+                "{}",
+                d.key
+            );
+            let line = sizes_text
+                .lines()
+                .find(|l| l.split('\t').next() == Some(d.sha256.as_str()))
+                .unwrap_or_else(|| panic!("{}: no SizeOfImage row", d.key));
+            let image: u64 = line.split('\t').nth(2).unwrap().parse().unwrap();
+            let row = table
+                .iter()
+                .find(|r| r.content_key == d.key)
+                .unwrap_or_else(|| panic!("{}: no row in {BASES_TABLE}", d.key));
+            assert_eq!(
+                (row.aligned_size, row.guest.as_str()),
+                (align_up(image, ALIGN), d.guest.as_str()),
+                "{}",
+                d.key
+            );
+            images.push((d, row.base));
+        }
+        let first = table
+            .iter()
+            .position(|row| row.content_key.starts_with("ffmpeg."))
+            .unwrap();
+        assert!(first > 0, "the FFmpeg block follows the existing bases");
+        for pair in table[first - 1..first + dlls.len()].windows(2) {
+            assert!(pair[1].content_key.starts_with("ffmpeg."));
+            assert_eq!(pair[1].base, pair[0].base + pair[0].aligned_size);
+        }
+
+        // lazy-start.ts schedules these three generated paths after the first idle.
+        let pack = pack_args(
+            include_str!("../../../harness/web/pack.args"),
+            &images,
+            &dlls.iter().collect::<Vec<_>>(),
+            &[],
+            engine_args_max(),
+        )
+        .unwrap();
+        for (d, base) in images {
+            let stem = d.key.strip_suffix(".dll").unwrap();
+            let wasm = format!("{stem}.{base:x}.wasm");
+            let seed = format!("lift/out-idle1/inputs/install/Shared/ffmpeg/{}", d.key);
+            assert!(pack.contains(&format!("\n--lazy-dll\n{stem}.{base:x}.dll\n")));
+            assert!(pack.contains(&format!("\n--lazy-file\n{HOST_DIR}/{seed}=seed/{seed}\n")));
+            assert!(pack.contains(&format!("\n--lazy-file\n{XMOD_DIR}/{wasm}={wasm}\n")));
+        }
+    }
+
     #[test]
     fn bad_rows_stop_the_plugins() {
         let good = "key\tguest\trole\tsha256\tsize\thook\targs\tomit\n";
@@ -3232,7 +3314,8 @@ mod tests {
     }
 
     /// Issue #2649: the seven FFmpeg DLLs of Shared\ffmpeg\x64\ are the first wave's, and ILVideo_x64.dll is not (Issue #2195). A copy of lift/plugins
-    /// with a folder `ffmpeg` of the seven rows, each with the installer's SHA-256 and size, passes the second wave's check and adds the seven DLLs.
+    /// with a folder `ffmpeg` of the seven rows, each with the installer's SHA-256 and size, passes the second wave's check and adds the seven DLLs. The copy
+    /// is taken without lift/plugins's own folder `ffmpeg` (Issue #2649), so the count without it is the one before the rows.
     #[test]
     fn the_ffmpeg_dlls_are_the_first_waves() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-wave2-ffmpeg");
@@ -3260,6 +3343,7 @@ mod tests {
         assert!(!first_wave_folder(r"Shared\ffmpeg\x64\ILVideo_x64.dll"));
         let state = format!("{root}/state");
         copy_dir(Path::new(plugins_dir()), Path::new(&state));
+        fs::remove_dir_all(format!("{state}/ffmpeg")).unwrap();
         write_wave_folders(&table, &state);
         let without = second_wave_dlls(&state, &wave).unwrap();
         let mut tsv = PLUGIN_HEADER.to_string();
