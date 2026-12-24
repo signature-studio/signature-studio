@@ -2,7 +2,8 @@
 // visual/window-tpluglistform-2-edge) under the default theme, read the way that judgement reads it (edgeReadings, with the picture taken before the window opens).
 // The notes give (a) the compositor's line of its lid (class, layered, premultiplied, alpha, key, glass, region), (b) whether the frame applies to it and why not,
 // (c) the 12 luminances of the top side from the outside (index 0 = y of the top edge - 6) to the inside (index 11), and the rows sideReading counts as frame,
-// (d) the top-level windows that cross the 6 device px above the top edge, in drawing order (1 = bottom), and (e) the contrast, frame and band of each side, and the sides outside the standard.
+// (d) the top-level windows that cross the 6 device px above the top edge, in drawing order (1 = bottom), (e) the contrast, frame and band of each side, and the sides outside the standard,
+// and (f) the 6 device px inside each side (the luminances from the edge inward), which are in the picture even where the outside is not.
 import { defineScenario } from '../../lib/scenario.mjs';
 import { closeNew, picture } from '../../lib/common.mjs';
 import { sleep } from '../../lib/flow.mjs';
@@ -16,8 +17,8 @@ const UNCHANGED_DELTA = 1;
 const SIDES = ['left', 'right', 'top', 'bottom'];
 // one line of the compositor's description (ss_desk.c build_desc): the flags sit between the style and ` alpha <value>` key <hex> class
 const LINE = /^lid (\d+) at \((-?\d+), (-?\d+)\) (\d+)x(\d+) style 0x[0-9a-f]+(.*) alpha (\d+) key ([0-9a-f]{6}) class "([^"]*)" title "([^"]*)"$/;
-// the lids whose frame is drawn (worker.ts updateContrastFrames: the class TMIDIForm only)
-const FRAME_LIDS = /^lid (\d+) [^"\n]* class "TMIDIForm" title /gm;
+// the lids whose frame is drawn (worker.ts updateContrastFrames: the classes TMIDIForm and TPlugListForm)
+const FRAME_LIDS = /^lid (\d+) [^"\n]* class "(?:TMIDIForm|TPlugListForm)" title /gm;
 const median = (a) => { const s = [...a].sort((p, q) => p - q); return s[Math.floor(s.length / 2)]; };
 const yesNo = (v) => (v ? 'yes' : 'no');
 
@@ -46,13 +47,12 @@ function rowOf(text, lid) {
   };
 }
 
-/** the reasons the frame of desk-gl.ts (framed) does not apply: the class is not a frame target, or the window is layered, glass, or has a region */
+/** the reasons the frame of desk-gl.ts (framed) does not apply: the class is not a frame target, or the window is layered or has a region */
 function frameReasons(row, lid, text) {
   const targets = new Set(Array.from(text.matchAll(FRAME_LIDS), (m) => Number(m[1])));
   const why = [];
-  if (!targets.has(lid)) why.push(`class ${row.cls} is not a frame target (worker.ts: class TMIDIForm only)`);
+  if (!targets.has(lid)) why.push(`class ${row.cls} is not a frame target (worker.ts: classes TMIDIForm and TPlugListForm)`);
   if (row.layered) why.push('layered');
-  if (row.glass) why.push('glass');
   if (row.region) why.push('region (the window region is missing a part)');
   return why;
 }
@@ -76,6 +76,23 @@ function bandCrossers(wins, lid, r) {
     .map((x, i) => ({ ...x, order: i + 1 }))
     .filter((x) => x.lid !== lid && x.x < b.x + b.w && x.x + x.w > b.x && x.y < b.y + b.h && x.y + x.h > b.y)
     .map((x) => ({ ...x, samples: x.x <= mx && mx < x.x + x.w }));
+}
+
+/** the 6 device px inside one side, from the edge inward (the indices 6 to 11 of sideProfile, read here where the outside lies beyond the picture); null when a pixel is outside the picture */
+function insideOf(pic, rect, side) {
+  const vert = side === 'left' || side === 'right';
+  const mx = Math.round(rect.x + rect.w / 2), my = Math.round(rect.y + rect.h / 2);
+  const E = { left: rect.x, right: rect.x + rect.w, top: rect.y, bottom: rect.y + rect.h }[side];
+  const forward = side === 'left' || side === 'top';
+  const pts = Array.from({ length: 6 }, (_, i) => {
+    const d = forward ? E + i : E - 1 - i;
+    return vert ? [d, my] : [mx, d];
+  });
+  if (pts.some(([x, y]) => x < 0 || y < 0 || x >= pic.w || y >= pic.h)) return null;
+  return pts.map(([x, y]) => {
+    const k = y * pic.stride + 4 * x;
+    return Math.round(0.299 * pic.bytes[k] + 0.587 * pic.bytes[k + 1] + 0.114 * pic.bytes[k + 2]);
+  });
 }
 
 /** one side as the judgement reads it: the profile, sideReading with the before profile, the raw contrast, and the rules it fails (sideReading's sharp) */
@@ -110,8 +127,9 @@ async function measure(ctx) {
     const pic = await picture(guest);
     const judged = edgeReadings(pic, w.rect, before).sharp;
     const sides = Object.fromEntries(SIDES.map((s) => [s, sideOf(pic, before, w.rect, s)]));
+    const inside = Object.fromEntries(SIDES.map((s) => [s, insideOf(pic, w.rect, s)]));
     return {
-      did, lid, row, reasons, dpr: await currentDpr(guest), rect: w.rect, windows: wins.length, judged, sides,
+      did, lid, row, reasons, dpr: await currentDpr(guest), rect: w.rect, windows: wins.length, judged, sides, inside,
       y0: w.rect.y - BAND_PX, crossers: bandCrossers(wins, lid, w.rect), mx: Math.round(w.rect.x + w.rect.w / 2),
     };
   } finally {
@@ -126,7 +144,7 @@ const sideLine = (s, r) => {
 };
 
 function notesOf(m) {
-  const { row, rect, sides, judged } = m;
+  const { row, rect, sides, judged, inside } = m;
   const top = sides.top;
   const band = `(d) top outer band (y ${m.y0} to ${m.y0 + BAND_PX - 1})`;
   const offPicture = m.y0 < 0 ? ' (the band lies beyond the picture: the top edge is at the picture top)' : '';
@@ -147,6 +165,7 @@ function notesOf(m) {
     top.measured
       ? `(c) sideReading: frame ${top.frame}, contrast ${top.contrast}, band ${top.band}; rows counted as frame: ${top.rows.map((i) => `index ${i} (y ${m.y0 + i})`).join(', ') || '-'} (${top.rowsAgree ? 'agrees with frame' : 'DIFFERS from frame'})`
       : '(c) sideReading: not measured',
+    `(f) inside 6 device px of each side, luminance from the edge inward (the middle column or row): ${SIDES.map((s) => `${s} [${inside[s] ? inside[s].join(', ') : 'beyond the picture'}]`).join('; ')}`,
     ...crossing,
     `(e) judgement (window-tpluglistform-2-edge reads the same way): sharp ${yesNo(judged)}${judgedNote}; sides outside the standard (contrast ${EDGE_MIN_CONTRAST} or more, frame 2 or less, band 2 or less): ${measured.length < 2 ? 'not decided' : outside.join(', ') || 'none'}`,
     ...SIDES.map((s) => sideLine(s, sides[s])),
@@ -163,7 +182,7 @@ async function run(ctx) {
   }
   const results = {
     lid: m.lid, row: m.row, reasons: m.reasons, rect: m.rect, dpr: m.dpr, judged: m.judged,
-    sides: Object.fromEntries(SIDES.map((s) => [s, m.sides[s]])),
+    sides: Object.fromEntries(SIDES.map((s) => [s, m.sides[s]])), inside: m.inside,
     crossers: m.crossers.map((x) => ({ lid: x.lid, cls: x.cls, order: x.order, x: x.x, y: x.y, w: x.w, h: x.h, samples: x.samples })),
   };
   return { ok: true, engineState: (await ctx.guest.state().catch(() => null))?.state ?? null, notes: notesOf(m), results };

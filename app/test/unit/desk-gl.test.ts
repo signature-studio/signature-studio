@@ -780,6 +780,33 @@ describe('GlDeskPresenter', () => {
     expect(names(t.calls)).toContain('clear');
     expect(names(t.calls)).not.toContain('texSubImage2D');
   });
+  it('a framed glass window (the plugin list) is drawn opaque with its frame, and a glass window without one keeps mode 3', () => {
+    const t = setup();
+    t.calls.length = 0;
+    const glass: W = { lid: 1, x: 0, y: 0, w: 80, h: 80, bits: 0x8000, stride: 320, fresh: true, layer: SCENE_GLASS };
+    t.set({ flags: SCENE_FLAG_CHANGED, wins: [glass], upds: [] });
+    t.p.upload(undefined, new Set([glass.lid]));
+    t.p.commit();
+    let mode: unknown;
+    const drawn: unknown[] = [];
+    for (const [name, loc, value] of t.calls) {
+      if (name === 'uniform1i' && (loc as { name: string }).name === 'u_mode') mode = value;
+      if (name === 'drawArrays') drawn.push(mode);
+    }
+    expect(drawn).toEqual([4]);
+    expect(names(t.calls)).not.toContain('enable');
+
+    t.calls.length = 0;
+    t.set({ flags: SCENE_FLAG_CHANGED, wins: [{ ...glass, fresh: false }], upds: [] });
+    t.p.upload(undefined, new Set());
+    t.p.commit();
+    expect(names(t.calls)).toContain('enable');
+    expect(
+      t.calls.filter(
+        ([name, loc, value]) => name === 'uniform1i' && (loc as { name: string }).name === 'u_mode' && value === 3,
+      ),
+    ).toHaveLength(1);
+  });
   it('a canvas of another size than the screen is resized and the runtime is asked for everything again', () => {
     const t = setup();
     t.set({ flags: SCENE_FLAG_CHANGED | SCENE_FLAG_WHOLE, w: 1600, h: 900, wins: [], upds: [] });

@@ -220,7 +220,7 @@ void main() {
 // mode 0: an ordinary window, opaque (the surface is B, G, R, X: the fourth byte is not an alpha); mode 3: a window with an extended frame (decision 0244): opaque inside the inner box, a premultiplied ARGB over what is below outside it;
 // mode 1: LWA_ALPHA / UpdateLayeredWindow's constant alpha and LWA_COLORKEY; mode 2: UpdateLayeredWindow with a per-pixel alpha
 // (Src = Src * SCA, Dst = Src + (1 - Src.A) * Dst, which is blendFunc(ONE, ONE_MINUS_SRC_ALPHA) on the scaled source)
-// mode 4: opaque surface with a FRAME_PX device px frame on its four sides (a selected Settings window, see the worker)
+// mode 4: opaque surface with a FRAME_PX device px frame on its four sides (a Settings window or the plugin list, see the worker; a glass one is drawn opaque with it)
 const FRAG = `#version 300 es
 precision highp float;
 uniform sampler2D u_tex;
@@ -959,8 +959,8 @@ export class GlDeskPresenter {
         premul = layered && (w.layer & SCENE_PREMUL) !== 0;
       const alpha = (w.layer & SCENE_ALPHA) !== 0 ? w.alpha & 255 : 255;
       const opaque = !layered || (alpha === 255 && !keyed && !premul);
-      const framed = w.contrastFrame && !layered && !glass && w.cl === 0 && w.ct === 0 && w.cr === w.w && w.cb === w.h;
-      const wantBlend = glass || !opaque;
+      const framed = w.contrastFrame && !layered && w.cl === 0 && w.ct === 0 && w.cr === w.w && w.cb === w.h;
+      const wantBlend = (glass && !framed) || !opaque;
       if (wantBlend !== this.blendOn) {
         if (wantBlend) gl.enable(gl.BLEND);
         else gl.disable(gl.BLEND);
