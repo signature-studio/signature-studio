@@ -2,10 +2,17 @@
  * SS_UCRT_STREAMS entries: fd 0, 1 and 2 are the standard streams, and __acrt_iob_func(0 to 2) gives their FILE. A FILE token is
  * SS_UCRT_FILE_BASE + 8 * (index + 1); the guest does not read a FILE (the UCRT keeps its fields private), so no memory is mapped there.
  * A file stream reads and writes the virtual volume through ss_vfs_crt_* (ss_vfs.h); the host file system is not touched. stdout and stderr
- * are written to the engine's stderr. stdin is at its end (ungetc can push one byte back onto it). A byte pushed back by ungetc is read first by _read, fread, getc and
- * fgets; a successful seek or a write drops it. The writes are not buffered (setvbuf answers 0 and keeps no buffer).
- * Out of scope: the text mode (CRLF translation: _open or _wopen without _O_BINARY, an fopen mode without b, _setmode to _O_TEXT), _O_TEMPORARY, the wide text modes,
- * and a narrow name with a byte of 0x80 or over (no code page). These stop the engine with a named message, not an errno.
+ * are written to the engine's stderr. stdin is at its end (ungetc can push back onto it). The bytes pushed back by ungetc (up to the 4 bytes of pb) are read first by
+ * _read, fread, getc and fgets; a successful seek or a write drops them. The writes are not buffered (setvbuf answers 0 and keeps no buffer).
+ * A text stream (no _O_BINARY, an fopen mode without b, or _setmode to _O_TEXT) reads CR LF as LF and writes LF as CR LF. A narrow name is code page 1252
+ * (cp1252_unit). The scanf functions read the buffer in place (ss_ucrt_stdio.c, the scanf engine). The fopen letters N, R, S and T are
+ * access hints and change nothing. _O_TEMPORARY and the fopen letter D remove the file at its last close (ss_vfs_crt_open, temp).
+ * The wide text modes (_O_WTEXT and _O_U16TEXT: UTF-16 units, the CR LF pair of units reads as LF and LF as the pair of units CR LF; _O_U8TEXT: the text of the
+ * bytes, as _O_TEXT) and the fopen encoding (ccs=UNICODE or UTF-16LE, ccs=UTF-8) are set by _open, _wopen, _wfopen, fopen and _setmode. A file opened with ccs= gets
+ * a byte order mark when it is empty at the open, and a file that starts with one is read after it (bom_apply). The narrow byte functions (fputs, fwrite, fgets, fread,
+ * getc, _read, _write) convert the text of such a stream: a narrow byte (code page 1252) is written as a UTF-16 unit or as its UTF-8 sequence, and a read maps a unit
+ * or a UTF-8 sequence back to code page 1252, where a character that the code page lacks (and a malformed UTF-8 sequence) reads as '?'. A mode that is not one of
+ * these is an errno (EINVAL), not a stop. A name past the limit is an errno (EINVAL), not a stop; a NULL pointer is a broken pointer and stops the run.
  * A closed slot is reused by the next open (the lowest free fd, as in the CRT), so an fd or a FILE used after its close may name another stream; C leaves that undefined.
  * Each import handler sets the result in R[0] and leaves the guest return address on the stack, as in ss_imports.h. */
 #pragma once

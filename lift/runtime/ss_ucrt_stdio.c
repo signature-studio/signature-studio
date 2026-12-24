@@ -9,6 +9,7 @@
 #include "ss_env.h"
 #include "ss_vfs.h"
 #include "ss_ucrt_stdio.h"
+#include "ss_bestfit_1252.inc"
 
 #define E_NOENT 2
 #define E_IO 5
@@ -41,6 +42,9 @@
 #define O_BINARY_ 0x8000
 #define O_TEXT_ 0x4000
 #define O_TEMPORARY_ 0x0040
+#define O_WTEXT_ 0x10000
+#define O_U16TEXT_ 0x20000
+#define O_U8TEXT_ 0x40000
 #define O_WIDE_TEXT_ 0x70000
 
 #define PATH_MAX_UNITS 32767u
@@ -50,10 +54,11 @@ enum { S_NONE, S_STDIN, S_STDOUT, S_STDERR, S_FILE };
 typedef struct {
     int kind;
     uint64_t h;      /* S_FILE: the handle of ss_vfs.c */
-    int mode;        /* _O_TEXT or _O_BINARY, as _open and _setmode set it */
+    int mode;        /* _O_TEXT, _O_BINARY or a wide text mode (_O_WTEXT, _O_U16TEXT, _O_U8TEXT), as _open, _setmode and fopen set it */
     int eof;
     int err;
-    unsigned pushback; /* zero if empty; otherwise one unsigned byte plus one */
+    unsigned pbn;    /* the bytes pushed back, pb[0] first; a read returns them before the file's bytes */
+    uint8_t pb[4];
 } ucrt_stream;
 
 /* The standard streams start binary: their bytes go to the engine's stderr as they are (no CRLF translation). */
@@ -136,8 +141,36 @@ static int errno_of(uint32_t werr)
     }
 }
 
-/* Opens a file of the volume into a new stream and returns its index, or -1 with the errno set. */
-static int open_file(const uint16_t *w, size_t n, unsigned rd, unsigned wr, unsigned app, unsigned disp, int mode)
+/* The byte order mark of a Unicode file (fopen with ccs=UNICODE, UTF-16LE or UTF-8; mode is O_U16TEXT_ or O_U8TEXT_). A file that is empty when it is opened
+ * gets the mark as its first bytes, and a file that starts with the mark is read after it. Other files are left as they are. 0 with *err set on a failed write. */
+static int bom_apply(uint64_t h, int mode, unsigned rd, unsigned wr, unsigned app, uint32_t *err)
+{
+    static const uint8_t bom16[2] = { 0xFF, 0xFE }, bom8[3] = { 0xEF, 0xBB, 0xBF };
+    const uint8_t *bom = mode == O_U16TEXT_ ? bom16 : bom8;
+    size_t len = mode == O_U16TEXT_ ? 2u : 3u, got;
+    uint8_t head[3];
+    int64_t size = ss_vfs_crt_seek(h, 0, 2);
+
+    if (size < 0) return 0;
+    if (size == 0) {
+        if (!wr) return 1;
+        if (ss_vfs_crt_write(h, bom, len, err) != len) {
+            if (!*err) *err = 29;
+            return 0;
+        }
+        return 1;
+    }
+    if (rd) {
+        ss_vfs_crt_seek(h, 0, 0);
+        got = ss_vfs_crt_read(h, head, len, err);
+        if (got != len || memcmp(head, bom, len) != 0) ss_vfs_crt_seek(h, 0, 0);
+    }
+    if (app) ss_vfs_crt_seek(h, 0, 2);
+    return 1;
+}
+
+/* Opens a file of the volume into a new stream and returns its index, or -1 with the errno set. bom is 1 for a fopen ccs= encoding (bom_apply). */
+static int open_file(const uint16_t *w, size_t n, unsigned rd, unsigned wr, unsigned app, unsigned disp, unsigned temp, int mode, int bom)
 {
     uint32_t err = 0;
     uint64_t h;
@@ -147,8 +180,13 @@ static int open_file(const uint16_t *w, size_t n, unsigned rd, unsigned wr, unsi
         last_errno = E_MFILE;
         return -1;
     }
-    h = ss_vfs_crt_open(w, n, rd, wr, app, disp, &err);
+    h = ss_vfs_crt_open(w, n, rd, wr, app, disp, temp, &err);
     if (h == 0) {
+        last_errno = errno_of(err);
+        return -1;
+    }
+    if (bom && !bom_apply(h, mode, rd, wr, app, &err)) {
+        ss_vfs_crt_close(h);
         last_errno = errno_of(err);
         return -1;
     }
@@ -157,14 +195,15 @@ static int open_file(const uint16_t *w, size_t n, unsigned rd, unsigned wr, unsi
 }
 
 /* The access of an _open flag word (_O_RDONLY, _O_WRONLY, _O_RDWR, _O_APPEND, _O_CREAT, _O_TRUNC, _O_EXCL) as open_file takes it. 0 for an invalid combination.
- * _O_TEMPORARY (the file is deleted on close), the wide text modes and the text mode (no _O_BINARY: the CRT would turn LF into CRLF) are not implemented:
- * ignoring them would keep the file or change its bytes, so they stop the engine. */
-static int oflag_access(const char *api, int oflag, unsigned *rd, unsigned *wr, unsigned *app, unsigned *disp)
+ * _O_TEMPORARY sets *temp (the file is removed at its last close). A wide text mode is one of _O_WTEXT, _O_U16TEXT and _O_U8TEXT, and it is not combined with
+ * _O_TEXT or _O_BINARY: 0 otherwise. The mode of the stream is oflag_mode. */
+static int oflag_access(int oflag, unsigned *rd, unsigned *wr, unsigned *app, unsigned *disp, unsigned *temp)
 {
-    unsigned acc = (unsigned)oflag & 3u;
+    unsigned acc = (unsigned)oflag & 3u, wide = (unsigned)oflag & O_WIDE_TEXT_;
 
-    if (oflag & (O_TEMPORARY_ | O_WIDE_TEXT_)) ss_stop(api, "_O_TEMPORARY and the wide text modes are not implemented");
-    if (!(oflag & O_BINARY_)) ss_stop(api, "the text mode (no _O_BINARY) is not implemented: the CRLF translation");
+    if (wide & (wide - 1)) return 0;
+    if (wide && (oflag & (O_TEXT_ | O_BINARY_))) return 0;
+    *temp = (oflag & O_TEMPORARY_) != 0;
     if (acc == 3u) return 0;
     *rd = acc != O_WRONLY_;
     *wr = acc != 0;
@@ -175,35 +214,79 @@ static int oflag_access(const char *api, int oflag, unsigned *rd, unsigned *wr, 
     return 1;
 }
 
-/* The mode of fopen ("r", "w", "a", with "+" and the binary letter "b"). 0 for a mode that begins with another letter. Any other letter (t, x, c, n, ccs=, ...)
- * is not implemented and stops the engine: ignoring "x" would truncate an existing file, and a text mode ("r" without "b") would change the bytes. */
-static int fopen_access(const uint16_t *m, unsigned *rd, unsigned *wr, unsigned *app, unsigned *disp)
+/* Whether the n units of s spell the ASCII word lit, ignoring the case of its letters. It stops at the first difference, so it never reads past a NUL. */
+static int w_is_ci(const uint16_t *s, size_t n, const char *lit)
 {
-    unsigned plus = 0, bin = 0;
-    size_t i;
+    size_t k;
 
+    if (n != strlen(lit)) return 0;
+    for (k = 0; k < n; k++) {
+        unsigned c = s[k];
+
+        if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+        if (c != (unsigned char)lit[k]) return 0;
+    }
+    return 1;
+}
+
+/* The mode of fopen ("r", "w", "a", with "+", the text letter "t", the binary letter "b", and the commit letters "c" and "n", which change nothing here: the writes
+ * reach the volume at once; the access hints "N", "R", "S" and "T" change nothing either). "x" after "w" creates the file and fails when it exists. "D" sets *temp
+ * (the file is removed at its last close). After a comma, "ccs=" names the encoding of the file: UNICODE or UTF-16LE (*mode is O_U16TEXT_), or UTF-8 (O_U8TEXT_), and
+ * the file has a byte order mark (*bom is 1, see bom_apply). Another encoding name is an error. *mode is O_BINARY_ with "b", and O_TEXT_ otherwise (the CRT's default).
+ * 0 (EINVAL) for a mode that begins with another letter, another letter, "b" with "t" or with ccs=, "x" in another mode, and an unknown encoding name. */
+static int fopen_access(const uint16_t *m, unsigned *rd, unsigned *wr, unsigned *app, unsigned *disp, int *mode, unsigned *temp, int *bom)
+{
+    unsigned plus = 0, bin = 0, text = 0;
+    size_t i, k, e;
+
+    *temp = 0;
+    *bom = 0;
     if (m[0] == 'r') *disp = 3u;
     else if (m[0] == 'w') *disp = 2u;
     else if (m[0] == 'a') *disp = 4u;
     else return 0;
-    for (i = 1; m[i]; i++) {
+    for (i = 1; m[i] && m[i] != ','; i++) {
         if (m[i] == '+') plus = 1u;
         else if (m[i] == 'b') bin = 1u;
-        else ss_stop("_wfopen", "a fopen mode letter that is not implemented (t, x, c, n, ccs=, ...)");
+        else if (m[i] == 't') text = 1u;
+        else if (m[i] == 'c' || m[i] == 'n' || m[i] == 'N' || m[i] == 'R' || m[i] == 'S' || m[i] == 'T') continue;
+        else if (m[i] == 'D') *temp = 1u;
+        else if (m[i] == 'x' && m[0] == 'w') *disp = 1u;
+        else return 0;
     }
-    if (!bin) ss_stop("_wfopen", "the text mode (no b in the mode) is not implemented: the CRLF translation");
+    if (bin && text) return 0;
+    *mode = bin ? O_BINARY_ : O_TEXT_;
+    if (m[i] == ',') {
+        for (k = i + 1; m[k] == ' '; k++) ;
+        if (!w_is_ci(m + k, 3, "CCS") || m[k + 3] != '=' || bin) return 0;
+        k += 4;
+        for (e = k; m[e]; e++) ;
+        while (e > k && m[e - 1] == ' ') e--;
+        if (w_is_ci(m + k, e - k, "UNICODE") || w_is_ci(m + k, e - k, "UTF-16LE")) *mode = O_U16TEXT_;
+        else if (w_is_ci(m + k, e - k, "UTF-8")) *mode = O_U8TEXT_;
+        else return 0;
+        *bom = 1;
+    }
     *rd = m[0] == 'r' || plus;
     *wr = m[0] != 'r' || plus;
     *app = m[0] == 'a';
     return 1;
 }
 
+/* A wide string of the guest (NUL-terminated) as a malloc'd copy, or NULL for a string longer than PATH_MAX_UNITS units: the caller reports it as an errno (EINVAL),
+ * as guest_narrow does. The length is found first, so the copy never stops by the limit (ss_w_read_alloc would). */
 static uint16_t *guest_wide(const char *api, uint64_t g, size_t *n)
 {
+    size_t len = 0;
+
+    if (g == 0) ss_stop(api, "NULL string pointer");
+    while (len <= PATH_MAX_UNITS && ss_ld(g + 2u * len, 2) != 0) len++;
+    if (len > PATH_MAX_UNITS) return NULL;
     return ss_w_read_alloc(api, g, PATH_MAX_UNITS, n);
 }
 
-/* A narrow string of the guest (NUL-terminated), at most maxlen bytes (the engine stops past it, as guest_wide does). The copy is malloc'd; the bytes are read one at a time, so a string that ends at the edge of a mapping is read to its NUL only. */
+/* A narrow string of the guest (NUL-terminated) as a malloc'd copy, or NULL for a string longer than maxlen bytes: the caller reports it as an errno (EINVAL), as the CRT
+ * does for a name it cannot hold. The bytes are read one at a time, so a string that ends at the edge of a mapping is read to its NUL only. */
 static char *guest_narrow(const char *api, uint64_t g, size_t maxlen, size_t *len)
 {
     size_t n = 0;
@@ -211,7 +294,7 @@ static char *guest_narrow(const char *api, uint64_t g, size_t maxlen, size_t *le
 
     while (*(const uint8_t *)ss_addr(g + n, 1, 0)) {
         n++;
-        if (n > maxlen) ss_stop(api, "string longer than the supported limit");
+        if (n > maxlen) return NULL;
     }
     out = malloc(n + 1u);
     if (!out) ss_stop(api, "out of memory");
@@ -219,6 +302,72 @@ static char *guest_narrow(const char *api, uint64_t g, size_t maxlen, size_t *le
     out[n] = 0;
     *len = n;
     return out;
+}
+
+/* Code page 1252 for 0x80 to 0x9F (the five bytes that the code page leaves undefined map to the C1 control of the same value, as MultiByteToWideChar does).
+ * The bytes 0x00 to 0x7F and 0xA0 to 0xFF are the units of the same value. */
+static const uint16_t cp1252_high[32] = {
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+};
+
+static uint16_t cp1252_unit(uint8_t b)
+{
+    return (b >= 0x80 && b < 0xA0) ? cp1252_high[b - 0x80] : b;
+}
+
+/* The code page 1252 byte of a UTF-16 unit, or -1 when the code page has none. A unit the code page has is its byte; a unit of the best-fit table
+ * (ss_bestfit_1252.inc, WideCharToMultiByte) is the byte that the table names. */
+static int cp1252_byte_of(unsigned w)
+{
+    size_t lo = 0, hi = sizeof ss_bestfit_1252 / sizeof ss_bestfit_1252[0], k;
+
+    if (w < 0x80 || (w >= 0xA0 && w <= 0xFF)) return (int)w;
+    for (k = 0; k < 32; k++) {
+        if (cp1252_high[k] == w) return (int)(0x80u + (unsigned)k);
+    }
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+
+        if (ss_bestfit_1252[mid][0] == w) return ss_bestfit_1252[mid][1];
+        if (ss_bestfit_1252[mid][0] < w) lo = mid + 1;
+        else hi = mid;
+    }
+    return -1;
+}
+
+/* The code page 1252 byte of a UTF-16 unit, for a narrow string that a wide unit fills: '?' when the code page has no byte for it. */
+static unsigned cp1252_of_unit(unsigned w)
+{
+    int b = cp1252_byte_of(w);
+
+    return b < 0 ? '?' : (unsigned)b;
+}
+
+/* The bytes of one narrow byte (code page 1252, cp1252_unit) in the text of a wide mode: its UTF-8 sequence for O_U8TEXT_, and otherwise a UTF-16 unit, low byte
+ * first. out takes up to 3 bytes, and the length is returned. */
+static unsigned encode_narrow(int mode, uint8_t b, uint8_t *out)
+{
+    uint16_t w = cp1252_unit(b);
+
+    if (mode & O_U8TEXT_) {
+        if (w < 0x80) {
+            out[0] = (uint8_t)w;
+            return 1;
+        }
+        if (w < 0x800) {
+            out[0] = (uint8_t)(0xC0 | (w >> 6));
+            out[1] = (uint8_t)(0x80 | (w & 0x3F));
+            return 2;
+        }
+        out[0] = (uint8_t)(0xE0 | (w >> 12));
+        out[1] = (uint8_t)(0x80 | ((w >> 6) & 0x3F));
+        out[2] = (uint8_t)(0x80 | (w & 0x3F));
+        return 3;
+    }
+    out[0] = (uint8_t)w;
+    out[1] = (uint8_t)(w >> 8);
+    return 2;
 }
 
 /* The bytes of a stream, or (size_t)-1 for a stream that cannot be read (stdout, stderr, a handle that cannot read). stdin is at its end: 0. */
@@ -236,14 +385,15 @@ static size_t get_bytes(ucrt_stream *s, void *p, size_t n)
     return got;
 }
 
-/* Report a partial failure separately from a short read at EOF. */
-static size_t get_file_bytes(ucrt_stream *s, void *p, size_t n, int *partial_error)
+/* Report a partial failure separately from a short read at EOF. The bytes are read as they are (no text translation). */
+static size_t get_raw_bytes(ucrt_stream *s, void *p, size_t n, int *partial_error)
 {
     size_t got = 0, pushed = 0;
-    if (n && s->pushback) {
-        *(uint8_t *)p = (uint8_t)(s->pushback - 1);
-        s->pushback = 0;
-        pushed = 1;
+    if (s->pbn) {
+        pushed = n < s->pbn ? n : s->pbn;
+        memcpy(p, s->pb, pushed);
+        memmove(s->pb, s->pb + pushed, s->pbn - pushed);
+        s->pbn -= (unsigned)pushed;
     }
     if (pushed < n) got = get_bytes(s, (uint8_t *)p + pushed, n - pushed);
     if (got == (size_t)-1 && pushed) {
@@ -254,8 +404,200 @@ static size_t get_file_bytes(ucrt_stream *s, void *p, size_t n, int *partial_err
     return got == (size_t)-1 ? got : pushed + got;
 }
 
+/* Pushes n bytes back in front of the pushed-back bytes, so that the next reads return them first. The caller has read them, so at most 2 are pushed back at a time. */
+static void unread_bytes(ucrt_stream *s, const uint8_t *p, unsigned n)
+{
+    memmove(s->pb + n, s->pb, s->pbn);
+    memcpy(s->pb, p, n);
+    s->pbn += n;
+}
+
+/* The width of a text unit: 2 for the UTF-16 modes (_O_WTEXT, _O_U16TEXT), and 1 for the others (_O_TEXT, _O_U8TEXT, whose bytes are the text). */
+static unsigned unit_width(int mode)
+{
+    return (mode & (O_WTEXT_ | O_U16TEXT_)) ? 2u : 1u;
+}
+
+/* A text-mode read of a narrow stream (no _O_BINARY, an fopen mode without b): a CR LF pair reads as LF. The bytes come in chunks through get_raw_bytes. A CR at
+ * the end of a chunk waits for the byte after it: an LF takes the CR's place, and any other byte is pushed back for the next read. */
+static size_t get_text8_bytes(ucrt_stream *s, uint8_t *p, size_t n, int *partial_error)
+{
+    uint8_t raw[256];
+    size_t got = 0;
+
+    while (got < n) {
+        size_t want = n - got < sizeof raw ? n - got : sizeof raw, r, k;
+        int pe = 0;
+
+        r = get_raw_bytes(s, raw, want, &pe);
+        if (r == (size_t)-1) {
+            if (got == 0) return (size_t)-1;
+            s->err = 1;
+            if (partial_error) *partial_error = 1;
+            return got;
+        }
+        if (r == 0) break;
+        for (k = 0; k < r; k++) {
+            if (raw[k] != '\r') {
+                p[got++] = raw[k];
+            } else if (k + 1 < r) {
+                if (raw[k + 1] != '\n') p[got++] = '\r';
+            } else {
+                uint8_t d;
+                size_t e = get_raw_bytes(s, &d, 1, NULL);
+
+                if (e == 1 && d == '\n') {
+                    p[got++] = '\n';
+                } else {
+                    p[got++] = '\r';
+                    if (e == 1) unread_bytes(s, &d, 1);
+                }
+            }
+        }
+        if (pe) {
+            if (partial_error) *partial_error = 1;
+            return got;
+        }
+    }
+    return got;
+}
+
+/* A text-mode read of a UTF-16 stream (_O_WTEXT, _O_U16TEXT): a unit of CR (0D 00) followed by a unit of LF (0A 00) reads as LF (0A 00). The units are read two
+ * bytes at a time; the unit after a CR is read to decide, and is pushed back when it is not an LF. A single byte left at the end of the request is read as it is. */
+static size_t get_text16_bytes(ucrt_stream *s, uint8_t *p, size_t n, int *partial_error)
+{
+    size_t got = 0;
+
+    while (got + 2 <= n) {
+        uint8_t u[2], v[2];
+        size_t r = get_raw_bytes(s, u, 2, partial_error), e;
+
+        if (r == (size_t)-1) {
+            if (got == 0) return (size_t)-1;
+            s->err = 1;
+            if (partial_error) *partial_error = 1;
+            return got;
+        }
+        if (r < 2) {
+            if (r == 1) p[got++] = u[0];
+            return got;
+        }
+        if (u[0] != '\r' || u[1] != 0) {
+            p[got++] = u[0];
+            p[got++] = u[1];
+            continue;
+        }
+        e = get_raw_bytes(s, v, 2, NULL);
+        if (e == 2 && v[0] == '\n' && v[1] == 0) {
+            p[got++] = '\n';
+            p[got++] = 0;
+            continue;
+        }
+        p[got++] = u[0];
+        p[got++] = u[1];
+        if (e != (size_t)-1 && e > 0) unread_bytes(s, v, (unsigned)e);
+    }
+    if (got < n) {
+        size_t r = get_raw_bytes(s, p + got, n - got, partial_error);
+
+        if (r == (size_t)-1) {
+            if (got == 0) return (size_t)-1;
+            s->err = 1;
+            if (partial_error) *partial_error = 1;
+            return got;
+        }
+        got += r;
+    }
+    return got;
+}
+
+/* One narrow byte of a stream of a wide mode, read from its text: the UTF-16 unit or the UTF-8 sequence is mapped to code page 1252 (cp1252_of_unit). A character that
+ * the code page lacks is '?', and so is a malformed UTF-8 sequence (its byte that is not a continuation is pushed back). Returns 1 for a byte, 0 at the end of the
+ * stream, or -1 for an error. */
+static int read_char(ucrt_stream *s, uint8_t *ch, int *partial_error)
+{
+    uint8_t u[2], lead;
+    unsigned extra = 0, k;
+    uint32_t cp = 0;
+    size_t r;
+    int bad = 0;
+
+    if (unit_width(s->mode) == 2) {
+        r = get_text16_bytes(s, u, 2, partial_error);
+        if (r == (size_t)-1) return -1;
+        if (r < 2) {
+            /* A lone byte is not a whole unit: it is pushed back, so the stream keeps it and the position counts from the unit before it. */
+            if (r == 1) unread_bytes(s, u, 1);
+            return 0;
+        }
+        *ch = (uint8_t)cp1252_of_unit(u[0] | ((unsigned)u[1] << 8));
+        return 1;
+    }
+    r = get_text8_bytes(s, &lead, 1, partial_error);
+    if (r == (size_t)-1) return -1;
+    if (r == 0) return 0;
+    if (lead < 0x80) {
+        *ch = lead;
+        return 1;
+    }
+    if (lead >= 0xC2 && lead <= 0xDF) {
+        extra = 1;
+        cp = lead & 0x1F;
+    } else if (lead >= 0xE0 && lead <= 0xEF) {
+        extra = 2;
+        cp = lead & 0x0F;
+    } else if (lead >= 0xF0 && lead <= 0xF4) {
+        extra = 3;
+        cp = lead & 0x07;
+    } else {
+        bad = 1;
+    }
+    for (k = 0; !bad && k < extra; k++) {
+        uint8_t c;
+
+        r = get_text8_bytes(s, &c, 1, partial_error);
+        if (r == (size_t)-1) return -1;
+        if (r == 0 || (c & 0xC0) != 0x80) {
+            if (r == 1) unread_bytes(s, &c, 1);
+            bad = 1;
+        } else {
+            cp = (cp << 6) | (c & 0x3F);
+        }
+    }
+    *ch = (bad || cp > 0xFFFF) ? '?' : (uint8_t)cp1252_of_unit(cp);
+    return 1;
+}
+
+/* A narrow read of a stream of a wide mode: n narrow bytes (read_char), or fewer at the end of the stream. */
+static size_t get_wide_bytes(ucrt_stream *s, uint8_t *p, size_t n, int *partial_error)
+{
+    size_t got = 0;
+
+    while (got < n) {
+        int r = read_char(s, &p[got], partial_error);
+
+        if (r < 0) {
+            if (got == 0) return (size_t)-1;
+            s->err = 1;
+            if (partial_error) *partial_error = 1;
+            return got;
+        }
+        if (r == 0) break;
+        got++;
+    }
+    return got;
+}
+
+/* The bytes of a read: as they are for O_BINARY_, decoded to narrow bytes for a wide mode, and CR LF as LF for a text mode (get_text8_bytes). */
+static size_t get_file_bytes(ucrt_stream *s, void *p, size_t n, int *partial_error)
+{
+    if (s->mode & O_BINARY_) return get_raw_bytes(s, p, n, partial_error);
+    if (s->mode & O_WIDE_TEXT_) return get_wide_bytes(s, p, n, partial_error);
+    return get_text8_bytes(s, p, n, partial_error);
+}
+
 /* stdout and stderr go to the engine's stderr (the run's log), not into the void. stdin cannot be written. */
-static size_t put_bytes(ucrt_stream *s, const void *p, size_t n)
+static size_t put_raw_bytes(ucrt_stream *s, const void *p, size_t n)
 {
     uint32_t err;
     size_t put;
@@ -268,11 +610,93 @@ static size_t put_bytes(ucrt_stream *s, const void *p, size_t n)
         last_errno = E_BADF;
         return (size_t)-1;
     }
-    s->pushback = 0; /* the write moves the file pointer: a byte that ungetc pushed back is no longer before it */
+    s->pbn = 0; /* the write moves the file pointer: the bytes that ungetc pushed back are no longer before it */
     if (s->mode & O_APPEND_) ss_vfs_crt_seek(s->h, 0, 2);
     put = ss_vfs_crt_write(s->h, p, n, &err);
     if (err) last_errno = errno_of(err);
     return put;
+}
+
+/* A text-mode write: each LF unit is written as a CR LF pair of units (CR LF in narrow text, 0D 00 0A 00 in UTF-16). The bytes go in chunks; the count is the number
+ * of bytes of p written, so a CR LF pair that is cut between its CR and its LF counts as not written. In UTF-16 a trailing byte that is not a whole unit is
+ * written as it is. */
+static size_t put_text_bytes(ucrt_stream *s, const uint8_t *p, size_t n)
+{
+    static const uint8_t crlf8[2] = { '\r', '\n' }, crlf16[4] = { '\r', 0, '\n', 0 };
+    unsigned w = unit_width(s->mode);
+    const uint8_t *crlf = w == 2 ? crlf16 : crlf8;
+    uint8_t out[512];
+    size_t done = 0;
+
+    while (done < n) {
+        size_t lim = 0, k = 0, src = 0, t = 0, put;
+
+        while (done + lim < n && lim < 256) {
+            size_t ul = n - done - lim < w ? n - done - lim : w;
+            const uint8_t *u = p + done + lim;
+
+            if (ul == w && u[0] == '\n' && (w == 1 || u[1] == 0)) {
+                memcpy(out + k, crlf, 2u * w);
+                k += 2u * w;
+            } else {
+                memcpy(out + k, u, ul);
+                k += ul;
+            }
+            lim += ul;
+        }
+        put = put_raw_bytes(s, out, k);
+        if (put == (size_t)-1) return done ? done : (size_t)-1;
+        while (src < lim) {
+            size_t ul = lim - src < w ? lim - src : w, cost;
+            int is_lf = ul == w && p[done + src] == '\n' && (w == 1 || p[done + src + 1] == 0);
+
+            cost = is_lf ? 2u * w : ul;
+            if (t + cost > put) {
+                /* The CR of this LF is written and the LF is not: the LF goes out now, so the pair counts as written whole. If that LF write is short too, the CR stays written and a retry from the LF writes the CR again. */
+                if (is_lf && t + w == put && put_raw_bytes(s, crlf + w, w) == w) src += ul;
+                break;
+            }
+            t += cost;
+            src += ul;
+        }
+        done += src;
+        if (src < lim) break;
+    }
+    return done;
+}
+
+/* A narrow write to a stream of a wide mode: each narrow byte is encoded (encode_narrow) and the text goes through put_text_bytes, so an LF is written as the CR LF of
+ * the mode. The count is of narrow bytes: a byte whose encoding is not wholly written counts as not written. */
+static size_t put_wide_bytes(ucrt_stream *s, const uint8_t *p, size_t n)
+{
+    uint8_t out[3 * 128];
+    size_t done = 0;
+
+    while (done < n) {
+        size_t lim = n - done < 128 ? n - done : 128, k = 0, at = 0, c = 0, put, j;
+
+        for (j = 0; j < lim; j++) k += encode_narrow(s->mode, p[done + j], out + k);
+        put = put_text_bytes(s, out, k);
+        if (put == (size_t)-1) return done ? done : (size_t)-1;
+        for (j = 0; j < lim; j++) {
+            uint8_t enc[3];
+            size_t e = encode_narrow(s->mode, p[done + j], enc);
+
+            if (at + e > put) break;
+            at += e;
+            c++;
+        }
+        done += c;
+        if (c < lim) break;
+    }
+    return done;
+}
+
+static size_t put_bytes(ucrt_stream *s, const void *p, size_t n)
+{
+    if (s->mode & O_BINARY_) return put_raw_bytes(s, p, n);
+    if (s->mode & O_WIDE_TEXT_) return put_wide_bytes(s, p, n);
+    return put_text_bytes(s, p, n);
 }
 
 static int write_all(int i, const void *p, size_t n)
@@ -317,44 +741,49 @@ void ss_imp__fileno(void)
 void ss_imp__wfopen(void)
 {
     static const char api[] = "_wfopen";
-    size_t n, m;
+    size_t n = 0, m = 0;
     uint16_t *name = guest_wide(api, R[1], &n);
-    uint16_t *mode = guest_wide(api, R[2], &m);
-    unsigned rd, wr, app, disp;
-    int i = -1;
+    uint16_t *spec = guest_wide(api, R[2], &m);
+    unsigned rd, wr, app, disp, temp;
+    int i = -1, mode = O_TEXT_, bom = 0;
 
-    if (!fopen_access(mode, &rd, &wr, &app, &disp)) last_errno = E_INVAL;
-    else i = open_file(name, n, rd, wr, app, disp, O_BINARY_);
+    if (!name || !spec) last_errno = E_INVAL;
+    else if (!fopen_access(spec, &rd, &wr, &app, &disp, &mode, &temp, &bom)) last_errno = E_INVAL;
+    else i = open_file(name, n, rd, wr, app, disp, temp, mode, bom);
     free(name);
-    free(mode);
+    free(spec);
     R[0] = i < 0 ? 0 : file_token(i);
 }
 
-static void open_oflag(const char *api, const uint16_t *w, size_t n, int oflag)
+/* The stream of an _open flag word is a wide text mode when the word has one (oflag_access), binary with _O_BINARY, and text (the CRLF translation) without
+ * either. */
+static void open_oflag(const uint16_t *w, size_t n, int oflag)
 {
-    unsigned rd, wr, app, disp;
-    int i = -1;
+    unsigned rd, wr, app, disp, temp;
+    int i = -1, mode = (oflag & O_WIDE_TEXT_) ? (oflag & O_WIDE_TEXT_) : (oflag & O_BINARY_) ? O_BINARY_ : O_TEXT_;
 
-    if (!oflag_access(api, oflag, &rd, &wr, &app, &disp)) last_errno = E_INVAL;
-    else i = open_file(w, n, rd, wr, app, disp, O_BINARY_);
+    if (!oflag_access(oflag, &rd, &wr, &app, &disp, &temp)) last_errno = E_INVAL;
+    else i = open_file(w, n, rd, wr, app, disp, temp, mode, 0);
     R[0] = i < 0 ? (uint64_t)-1 : (uint64_t)i;
 }
 
-/* _open takes a narrow name: an ASCII name maps one unit to a byte. Any other byte stops the engine (the code page is not implemented), as the other unimplemented
- * forms do. The pmode argument has no effect (no attributes are set). */
+/* _open takes a narrow name: each byte is one unit of code page 1252 (cp1252_unit). The pmode argument has no effect (no attributes are set). */
 void ss_imp__open(void)
 {
     size_t n, k;
     char *s = guest_narrow("_open", R[1], PATH_MAX_UNITS, &n);
-    uint16_t *w = malloc((n + 1u) * sizeof *w);
+    uint16_t *w;
 
-    if (!w) ss_stop("_open", "out of memory");
-    for (k = 0; k < n; k++) {
-        if ((uint8_t)s[k] >= 0x80) ss_stop("_open", "a narrow name with a byte of 0x80 or over: the code page is not implemented");
-        w[k] = (uint8_t)s[k];
+    if (!s) {
+        last_errno = E_INVAL;
+        R[0] = (uint64_t)-1;
+        return;
     }
+    w = malloc((n + 1u) * sizeof *w);
+    if (!w) ss_stop("_open", "out of memory");
+    for (k = 0; k < n; k++) w[k] = cp1252_unit((uint8_t)s[k]);
     free(s);
-    open_oflag("_open", w, n, (int32_t)R[2]);
+    open_oflag(w, n, (int32_t)R[2]);
     free(w);
 }
 
@@ -362,10 +791,15 @@ void ss_imp__open(void)
 void ss_imp__wopen(void)
 {
     static const char api[] = "_wopen";
-    size_t n;
+    size_t n = 0;
     uint16_t *w = guest_wide(api, R[1], &n);
 
-    open_oflag(api, w, n, (int32_t)R[2]);
+    if (!w) {
+        last_errno = E_INVAL;
+        R[0] = (uint64_t)-1;
+        return;
+    }
+    open_oflag(w, n, (int32_t)R[2]);
     free(w);
 }
 
@@ -523,14 +957,14 @@ static int64_t seek_index(int i, int64_t off, int32_t whence)
         last_errno = E_INVAL;
         return -1;
     }
-    /* A byte that ungetc pushed back is before the file pointer, so a relative seek counts from one byte back (as ftell does); a successful seek drops the byte. */
-    if (whence == 1 && streams[i].pushback && off != INT64_MIN) off--;
+    /* The bytes that ungetc pushed back are before the file pointer, so a relative seek counts from them (as ftell does); a successful seek drops them. */
+    if (whence == 1 && streams[i].pbn && off >= INT64_MIN + 4) off -= (int64_t)streams[i].pbn;
     p = ss_vfs_crt_seek(streams[i].h, off, whence);
     if (p < 0) {
         last_errno = E_INVAL;
         return -1;
     }
-    streams[i].pushback = 0;
+    streams[i].pbn = 0;
     return p;
 }
 
@@ -605,11 +1039,16 @@ static uint64_t time_of(uint64_t ft)
 void ss_imp__wstat64i32(void)
 {
     static const char api[] = "_wstat64i32";
-    size_t n;
+    size_t n = 0;
     uint16_t *w = guest_wide(api, R[1], &n);
     uint32_t attrs = 0, err;
     uint64_t ct = 0, at = 0, wt = 0, size = 0, buf = R[2], mode;
 
+    if (!w) {
+        last_errno = E_INVAL;
+        R[0] = (uint64_t)-1;
+        return;
+    }
     err = ss_vfs_path_stat(api, w, n, &attrs, &ct, &at, &wt, &size);
     free(w);
     if (err) {
@@ -645,14 +1084,13 @@ void ss_imp__setmode(void)
         R[0] = (uint64_t)-1;
         return;
     }
-    if (mode != O_TEXT_ && mode != O_BINARY_) {
+    if (mode != O_TEXT_ && mode != O_BINARY_ && mode != O_WTEXT_ && mode != O_U16TEXT_ && mode != O_U8TEXT_) {
         last_errno = E_INVAL;
         R[0] = (uint64_t)-1;
         return;
     }
-    if (mode == O_TEXT_) ss_stop("_setmode", "the text mode is not implemented: the CRLF translation (the standard streams and the files are binary)");
-    old = streams[i].mode & (O_TEXT_ | O_BINARY_);
-    streams[i].mode = (streams[i].mode & ~(O_TEXT_ | O_BINARY_)) | mode;
+    old = streams[i].mode & (O_TEXT_ | O_BINARY_ | O_WIDE_TEXT_);
+    streams[i].mode = (streams[i].mode & ~(O_TEXT_ | O_BINARY_ | O_WIDE_TEXT_)) | mode;
     R[0] = (uint64_t)old;
 }
 
@@ -857,14 +1295,20 @@ void ss_imp_getc(void)
     R[0] = c;
 }
 
+/* The byte pushed back is the stream's bytes of the narrow byte (encode_narrow for a wide mode). The pushed-back bytes are read first, so up to the capacity of pb
+ * can be pushed back, and the last pushed byte is the first read. */
 void ss_imp_ungetc(void)
 {
     int i = index_of_file(R[2]);
     int32_t c = (int32_t)R[1];
+    uint8_t enc[3] = { (uint8_t)c };
+    unsigned len = 1;
 
     R[0] = (uint64_t)-1;
     if (i < 0) { last_errno = E_BADF; return; }
-    if (c == -1 || streams[i].pushback) return;
+    if (c == -1) return;
+    if (streams[i].mode & O_WIDE_TEXT_) len = encode_narrow(streams[i].mode, (uint8_t)c, enc);
+    if (streams[i].pbn + len > sizeof streams[i].pb) return;
     if (streams[i].kind != S_STDIN) {
         uint32_t err;
         if (streams[i].kind != S_FILE || ss_vfs_crt_read(streams[i].h, NULL, 0, &err) == (size_t)-1) {
@@ -872,7 +1316,7 @@ void ss_imp_ungetc(void)
             return;
         }
     }
-    streams[i].pushback = (unsigned char)c + 1u;
+    unread_bytes(&streams[i], enc, len);
     streams[i].eof = 0;
     R[0] = (unsigned char)c;
 }
@@ -886,7 +1330,7 @@ void ss_imp_rewind(void)
         return;
     }
     if (streams[i].kind == S_FILE) ss_vfs_crt_seek(streams[i].h, 0, 0);
-    streams[i].pushback = 0;
+    streams[i].pbn = 0;
     streams[i].eof = 0;
     streams[i].err = 0;
 }
@@ -907,7 +1351,7 @@ void ss_imp_ftell(void)
         return;
     }
     p = ss_vfs_crt_seek(streams[i].h, 0, 1);
-    if (p > 0 && streams[i].pushback) p--;
+    if (p >= (int64_t)streams[i].pbn) p -= (int64_t)streams[i].pbn;
     R[0] = (uint64_t)p;
 }
 
@@ -953,17 +1397,14 @@ void ss_imp__ftelli64(void)
     ss_imp_ftell();
 }
 
-/* A narrow name or mode as a wide string (the ASCII units only): a byte of 0x80 or over has no code page here, so it stops the run (see the header). */
+/* A narrow name or mode as a wide string: each byte is one unit of code page 1252 (cp1252_unit). */
 static uint16_t *narrow_to_wide(const char *api, const char *s, size_t n)
 {
     uint16_t *w = malloc((n + 1u) * sizeof *w);
     size_t i;
 
     if (!w) ss_stop(api, "out of memory");
-    for (i = 0; i < n; i++) {
-        if ((uint8_t)s[i] >= 0x80) ss_stop(api, "a narrow name or mode with a byte of 0x80 or over is not modelled (no code page)");
-        w[i] = (uint16_t)(uint8_t)s[i];
-    }
+    for (i = 0; i < n; i++) w[i] = cp1252_unit((uint8_t)s[i]);
     w[n] = 0;
     return w;
 }
@@ -972,18 +1413,26 @@ static uint16_t *narrow_to_wide(const char *api, const char *s, size_t n)
 void ss_imp_fopen(void)
 {
     static const char api[] = "fopen";
-    size_t nl, ml;
+    size_t nl = 0, ml = 0;
     char *name = guest_narrow(api, R[1], PATH_MAX_UNITS, &nl);
-    char *mode = guest_narrow(api, R[2], 16u, &ml);
-    uint16_t *wn = narrow_to_wide(api, name, nl);
-    uint16_t *wm = narrow_to_wide(api, mode, ml);
-    unsigned rd, wr, app, disp;
-    int i = -1;
+    char *spec = name ? guest_narrow(api, R[2], PATH_MAX_UNITS, &ml) : NULL;
+    uint16_t *wn, *wm;
+    unsigned rd, wr, app, disp, temp;
+    int i = -1, mode = O_TEXT_, bom = 0;
 
-    if (!fopen_access(wm, &rd, &wr, &app, &disp)) last_errno = E_INVAL;
-    else i = open_file(wn, nl, rd, wr, app, disp, O_BINARY_);
+    if (!name || !spec) {
+        free(name);
+        free(spec);
+        last_errno = E_INVAL;
+        R[0] = 0;
+        return;
+    }
+    wn = narrow_to_wide(api, name, nl);
+    wm = narrow_to_wide(api, spec, ml);
+    if (!fopen_access(wm, &rd, &wr, &app, &disp, &mode, &temp, &bom)) last_errno = E_INVAL;
+    else i = open_file(wn, nl, rd, wr, app, disp, temp, mode, bom);
     free(name);
-    free(mode);
+    free(spec);
     free(wn);
     free(wm);
     R[0] = i < 0 ? 0 : file_token(i);
@@ -1339,9 +1788,17 @@ static int scan_digit(unsigned c, unsigned base)
     return d < base ? (int)d : -1;
 }
 
+/* 1 when the input unit c is stored at the width dest: the same width, an ASCII unit, or a wide unit of a narrow store that code page 1252 (or its best fit)
+ * has a byte for. A narrow unit of 0x80 or over has no wide unit in the default C locale. */
 static int scan_fits(unsigned c, unsigned unit, unsigned dest)
 {
-    return unit == dest || c < 0x80;
+    return unit == dest || c < 0x80 || (unit == 2 && cp1252_byte_of(c) >= 0);
+}
+
+/* The unit that the input unit c stores as at the width dest (the code page 1252 byte of a wide unit in a narrow store, else c itself). */
+static unsigned scan_store(unsigned c, unsigned unit, unsigned dest)
+{
+    return unit == 2 && dest == 1 ? (unsigned)cp1252_byte_of(c) : c;
 }
 
 /* The width of the units that %c, %s and %[ store (conv is the conversion character). %S and %C are the other width of the function (the MSVC forms): wide in a
@@ -1616,7 +2073,7 @@ static int scan_directive(scan_state *s)
         }
         for (n = 0; left > 0 && scan_look(in, left, 0, &u) && scan_fits(u, unit, dest); n++) {
             u = scan_next(in, &left);
-            if (!suppress) ss_st(dst + n * dest, dest, u);
+            if (!suppress) ss_st(dst + n * dest, dest, scan_store(u, unit, dest));
         }
         if (left) return scan_fail(in);
         return scan_done(s, suppress);
@@ -1631,7 +2088,7 @@ static int scan_directive(scan_state *s)
         for (n = 0; left > 0 && scan_look(in, left, 0, &u) && !scan_is_space(u) && scan_fits(u, unit, dest); n++) {
             if (n == cap) return scan_bad_size(s);
             u = scan_next(in, &left);
-            if (!suppress) ss_st(dst + n * dest, dest, u);
+            if (!suppress) ss_st(dst + n * dest, dest, scan_store(u, unit, dest));
         }
         if (!n) return scan_fail(in);
         if (!suppress) ss_st(dst + n * dest, dest, 0);
@@ -1659,7 +2116,7 @@ static int scan_directive(scan_state *s)
         for (n = 0; left > 0 && scan_look(in, left, 0, &u) && scan_fits(u, unit, dest) && (scan_set_has(s->fmt, unit, from, to, u) != negate); n++) {
             if (n == cap) return scan_bad_size(s);
             u = scan_next(in, &left);
-            if (!suppress) ss_st(dst + n * dest, dest, u);
+            if (!suppress) ss_st(dst + n * dest, dest, scan_store(u, unit, dest));
         }
         if (!n) return scan_fail(in);
         if (!suppress) ss_st(dst + n * dest, dest, 0);
