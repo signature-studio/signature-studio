@@ -207,6 +207,7 @@ export interface IssueTimeline {
   staleWorkerDispatch: boolean;
   lastConflictDispatchAt: number | null;
   restackConflictAfterLastDispatch: boolean;
+  codeqlBlockedPrNumber: number | null;
   codeqlBlockedSha: string | null;
   codeqlBlockedAt: number | null;
   hasReplenishDispatch: boolean;
@@ -240,6 +241,7 @@ export const parseIssueTimeline = (
   let lastPmDecomposeDispatch: IssueTimeline["lastPmDecomposeDispatch"] = null;
   let lastConflictDispatchAt: number | null = null;
   let restackConflictAt: number | null = null;
+  let codeqlBlockedPrNumber: number | null = null;
   let codeqlBlockedSha: string | null = null;
   let codeqlBlockedAt: number | null = null;
   let hasReplenishDispatch = false;
@@ -393,7 +395,9 @@ export const parseIssueTimeline = (
         continue;
       }
       const cq = CODEQL_BLOCKED_RE.exec(trimmed);
-      if (cq?.[2]) {
+      if (cq?.[1] && cq[2]) {
+        const prNum = Number.parseInt(cq[1], 10);
+        codeqlBlockedPrNumber = Number.isInteger(prNum) && prNum > 0 ? prNum : null;
         codeqlBlockedSha = cq[2].toLowerCase();
         codeqlBlockedAt = c.createdAtMs;
         continue;
@@ -528,6 +532,7 @@ export const parseIssueTimeline = (
     staleWorkerDispatch,
     lastConflictDispatchAt,
     restackConflictAfterLastDispatch,
+    codeqlBlockedPrNumber,
     codeqlBlockedSha,
     codeqlBlockedAt,
     hasReplenishDispatch,
@@ -728,6 +733,9 @@ export interface ReconcileOptions {
   nowMs: number;
   senderTrusted?: boolean;
   dequeueReason?: string | null;
+  /** Optional PR number / head SHA carried by PR-scoped webhook triggers (e.g. codeql.blocked). */
+  prNumber?: number | null;
+  headSha?: string | null;
   /** Optional GitHub X-GitHub-Delivery ID for stateless webhook redelivery dedup (ZERO DO). */
   deliveryId?: string | null;
   /**
@@ -937,14 +945,28 @@ export const reconcileIssue = (
       checks.failedCheckName === BRIDGE_CONFIG.llmReviewCheckName;
     const codeqlReasonKey = `codeql-blocked:${pr.headSha.slice(0, 12)}`;
     const codeqlAlreadyDispatchedForSha = timeline.workerDispatchesByReason.has(codeqlReasonKey);
-    // CodeQL is a required blocking security signal, never suppressed as a non-blocking check.
+    // CodeQL is a required blocking security signal, never suppressed as a non-blocking check,
+    // and strictly gated to the live PR number + live headSha so stale comments never bounce a newer head.
+    const liveShaLower = pr.headSha.toLowerCase();
+    const codeqlTriggerMatchesLivePr =
+      trigger === "codeql.blocked" &&
+      options.prNumber === pr.prNumber &&
+      typeof options.headSha === "string" &&
+      options.headSha.toLowerCase() === liveShaLower;
+    const codeqlTimelineMatchesLivePr =
+      timeline.codeqlBlockedSha === liveShaLower &&
+      (timeline.codeqlBlockedPrNumber === null || timeline.codeqlBlockedPrNumber === pr.prNumber) &&
+      timeline.codeqlBlockedAt !== null &&
+      (!timeline.lastWorkerDispatch ||
+        timeline.codeqlBlockedAt > timeline.lastWorkerDispatch.createdAtMs);
     const codeqlBlocked =
       !codeqlAlreadyDispatchedForSha &&
-      (trigger === "codeql.blocked" ||
-        (timeline.codeqlBlockedSha === pr.headSha.toLowerCase() &&
-          timeline.codeqlBlockedAt !== null &&
-          (!timeline.lastWorkerDispatch ||
-            timeline.codeqlBlockedAt > timeline.lastWorkerDispatch.createdAtMs)));
+      (codeqlTriggerMatchesLivePr ||
+        (trigger !== "codeql.blocked" && codeqlTimelineMatchesLivePr) ||
+        (trigger === "codeql.blocked" &&
+          options.prNumber == null &&
+          options.headSha == null &&
+          codeqlTimelineMatchesLivePr));
     const isCiFailing = (checks.state === "failing" && !isReviewInfraFailure) || codeqlBlocked;
     const isConflicting =
       pr.mergeable === "CONFLICTING" ||

@@ -636,6 +636,48 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       false,
       'per-SHA codeql-blocked must not re-dispatch on the same SHA',
     );
+    // Stale-SHA or wrong-PR codeql.blocked MUST be ignored (never bounce a newer head!)
+    const staleSha = 'b'.repeat(40);
+    for (const [label, opts, commentBody] of [
+      [
+        'stale SHA in webhook options',
+        { trigger: 'codeql.blocked', prNumber: 91, headSha: staleSha, killSwitch: false, nowMs: T0 },
+        `<!-- harness-v3:codeql-blocked pr=#91 sha=${staleSha} -->`,
+      ],
+      [
+        'wrong PR number in webhook options',
+        { trigger: 'codeql.blocked', prNumber: 999, headSha: SHA40, killSwitch: false, nowMs: T0 },
+        `<!-- harness-v3:codeql-blocked pr=#999 sha=${SHA40} -->`,
+      ],
+      [
+        'stale SHA in comment timeline without options',
+        { trigger: 'codeql.blocked', killSwitch: false, nowMs: T0 },
+        `<!-- harness-v3:codeql-blocked pr=#91 sha=${staleSha} -->`,
+      ],
+    ]) {
+      const cqStale = reconcileIssue(
+        {
+          issueNumber: 77,
+          nodeId: 'I_77',
+          state: 'OPEN',
+          stateReason: null,
+          isTask: true,
+          authorTrusted: true,
+          hasNeedsOwnerLabel: false,
+          openBlockedBy: [],
+          projectItemId: 'PVTI_77',
+          projectStatus: 'In review',
+          comments: [{ authorLogin: BOT_LOGINS.worker, body: commentBody, createdAtMs: T0 - 5_000 }],
+          openPr: codeqlPr,
+        },
+        opts,
+      );
+      assert.equal(
+        cqStale.effects.some((e) => e.kind === 'dispatch-worker'),
+        false,
+        `codeql.blocked with ${label} must NOT dispatch a fix worker onto the live head`,
+      );
+    }
 
     // stage=spec immediate halt (0 retries + needs-owner label)
     const specHalt = reconcileIssue(

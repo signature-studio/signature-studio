@@ -2,9 +2,48 @@
 // pm-work/project-bridge MUST have ZERO Durable Objects and ZERO Cloudflare bindings except KILL_SWITCH_KV.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+
+// Stub bare "cf/config" imports so this guard executes in clean checkouts without pm-work/project-bridge/node_modules.
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === 'cf/config') {
+      return { url: 'cf-shim://cf-config', shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url === 'cf-shim://cf-config') {
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: `
+          export const defineConfig = (cfg) => cfg;
+          export const bindings = new Proxy({}, {
+            get(_target, prop) {
+              return (opts = {}) => ({ type: String(prop), ...opts });
+            },
+          });
+          export const exports = new Proxy({}, {
+            get(_target, prop) {
+              return (opts = {}) => ({
+                type: prop === 'durableObject' ? 'durable-object' : String(prop),
+                ...opts,
+              });
+            },
+          });
+          export const triggers = {
+            scheduled: (opts = {}) => ({ type: 'scheduled', ...opts }),
+          };
+        `,
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');

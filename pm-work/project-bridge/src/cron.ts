@@ -83,6 +83,8 @@ export const reconcileLiveIssue = async (
     senderTrusted?: boolean;
     dequeueReason?: string | null;
     deliveryId?: string | null;
+    prNumber?: number | null;
+    headSha?: string | null;
   },
 ): Promise<{
   snapshot: LiveIssueSnapshot | null;
@@ -115,6 +117,8 @@ export const reconcileLiveIssue = async (
     senderTrusted: options.senderTrusted,
     dequeueReason: options.dequeueReason,
     deliveryId: options.deliveryId,
+    prNumber: options.prNumber,
+    headSha: options.headSha,
   });
   if (plan.effects.length === 0) {
     return { snapshot, plan, completedCount: 0, interceptedByMq: false, closedOrphanPrs: [] };

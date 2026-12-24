@@ -202,6 +202,8 @@ app.post("/webhook", async (c) => {
       senderTrusted: normalized.senderTrusted,
       dequeueReason: normalized.dequeueReason,
       deliveryId: normalized.deliveryId,
+      prNumber: normalized.prNumber,
+      headSha: normalized.headSha,
       inspectRestChecks: normalized.inspectRestChecks,
       incomingComment: normalized.incomingComment,
       incomingReview: normalized.incomingReview,
