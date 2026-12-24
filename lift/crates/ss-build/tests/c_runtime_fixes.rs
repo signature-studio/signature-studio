@@ -17181,6 +17181,8 @@ void ss_imp_PeekMessageW(void) { calls[6]++; R[0] = 1; }
 void ss_imp_SetWindowsHookExW(void) { calls[7]++; R[0] = 0x55; }
 void ss_imp_LoadCursorW(void) { calls[8]++; R[0] = 0x66; }
 void ss_imp_SystemParametersInfoW(void) { calls[9]++; R[0] = 1; }
+static const char *folder_a_api;
+void ss_env_folder_path_a(const char *api) { folder_a_api = api; R[0] = 0x5A5Au; }
 
 static uint64_t frame[8];
 
@@ -17214,7 +17216,7 @@ int main(void)
     call_with(ss_imp_SetThreadAffinityMask, 0, 1, 0, 0); CHECK(R[0] == 0 && last_error == 120);
     call_with(ss_imp_IsAccelerator, 0, 0, 0, 0); CHECK(R[0] == 0);
     call_with(ss_imp_OleDraw, 0, 0, 0, 0); CHECK(R[0] == 0x80004001u);
-    call_with(ss_imp_SHGetFolderPathA, 0, 0, 0, 0); CHECK(R[0] == 0x80004005u);
+    call_with(ss_imp_SHGetFolderPathA, 0, 0, 0, 0); CHECK(R[0] == 0x5A5Au && strcmp(folder_a_api, "SHGetFolderPathA") == 0);
     call_with(ss_imp_SHFileOperationW, 0, 0, 0, 0); CHECK(R[0] == 120);
     call_with(ss_imp_RegQueryValueExA, 0, 0, 0, 0); CHECK(R[0] == 120);
     call_with(ss_imp_DialogBoxIndirectParamA, 0, 0, 0, 0); CHECK(R[0] == UINT64_MAX && last_error == 120);

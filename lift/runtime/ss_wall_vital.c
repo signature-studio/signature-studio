@@ -56,6 +56,7 @@ void ss_imp_SysFreeString(void);
 #define VW_PFD_COLOR_BITS 32u
 #define VW_PFD_DEPTH_BITS 24u
 #define VW_SHGFP_TYPE_CURRENT 0u
+#define VW_CSIDL_FLAG_CREATE 0x8000u
 
 static void *vw_guest(uint64_t a, unsigned n, int store)
 {
@@ -509,13 +510,15 @@ void ss_imp_SHCreateShellItem(void)
 }
 
 /* shell32!SHGetSpecialFolderPathW: BOOL f(HWND hwnd rcx, LPWSTR pszPath rdx, int csidl r8d, BOOL fCreate r9d). The folder is the one SHGetFolderPathW answers for the same csidl
- * (ss_env.c, the virtual folders), called with that function's arguments: hToken NULL, SHGFP_TYPE_CURRENT, and pszPath as its fifth argument. fCreate is not used, because the
- * virtual folders exist without being created. TRUE when that answer is S_OK; a csidl that SHGetFolderPathW does not answer stops the run there, by the name SHGetSpecialFolderPathW. */
+ * (ss_filedlg.c, the csidl column of the known-folder table), called with that function's arguments: hToken NULL, SHGFP_TYPE_CURRENT, and pszPath as its fifth argument. A TRUE fCreate passes
+ * CSIDL_FLAG_CREATE with the csidl, so the folder is made on the virtual volume when it is missing (as SHGetFolderPathW does with that flag). TRUE when that answer is S_OK; a csidl that SHGetFolderPathW
+ * does not answer gives FALSE (E_INVALIDARG, Issue #3044). */
 void ss_imp_SHGetSpecialFolderPathW(void)
 {
     uint64_t stk[8], path = R[2], save = R[4];
     uint32_t csidl = (uint32_t)R[8];
 
+    if ((uint32_t)R[9] != 0) csidl |= VW_CSIDL_FLAG_CREATE;
     memset(stk, 0, sizeof stk);
     stk[5] = path;
     R[2] = csidl;

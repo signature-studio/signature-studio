@@ -19,7 +19,7 @@
 /* ---- A: the command line (ss_env.c asks these; weak there) ---- */
 /* The text of SS_CMDLINE as UTF-16 (made once, never freed), NULL when SS_CMDLINE is unset or empty. */
 const uint16_t *ss_appfile_cmdline_w(void);
-/* The same as the 8-bit process code page text (every character must be ASCII: a character above 0x7F stops the run by name at GetCommandLineA), NULL when SS_CMDLINE is unset or empty. */
+/* The 8-bit text (a character above 0x7F is '?', S-appfile-acp), NULL when SS_CMDLINE is unset or empty. */
 const char *ss_appfile_cmdline_a(void);
 
 /* ---- B: WM_COPYDATA ---- */
