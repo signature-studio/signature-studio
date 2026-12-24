@@ -1,0 +1,5 @@
+# Kepler Exo（Generators、本体 1・補助 1、Issue #2549）。本体の hook: inputs/plugin-hooks.tsv の 3 点（RVA 0x192d0・0x33950・0x33970、Delphi 系）。補助 engine_x64.dll は hook を持たない（none）。omit: -（setjmp エントリは自動検出で除外）。
+# args: --pdata --seh-handler 0xe0e0（Kepler Exo_x64.dll の Delphi _DelphiExceptionHandler の RVA。Delphi の try/except の捕捉に要る）。算出は lift/plugins/control-creator/plugin.tsv と同じで、.pdata の unwind entry のうち UNW_FLAG_EHANDLER か UNW_FLAG_UHANDLER を持つ 2017 件の handler RVA の最多を採った。その 2017 件はすべて 0xe0e0 を指し、handler の先頭 8 バイトは 55 53 48 81 ec 28 01 00。同じ算出を ControlCreator.exe（0x10b20、2887 件）と PluginManager.exe（0x10530、3523 件）に当てると既存の値を再現する。
+key	guest	role	sha256	size	hook	args	omit
+generators.kepler-exo.kepler_exo_x64.dll	Plugins\Fruity\Generators\Kepler Exo\Kepler Exo_x64.dll	本体	3f9cd22e94efb6ba5c911c0777dd03f98154cc7e5a803f0d39e958c905625921	4418048	rva:0x192d0,0x33950,0x33970	--pdata --seh-handler 0xe0e0	-
+generators.kepler-exo.engine_x64.dll	Plugins\Fruity\Generators\Kepler Exo\engine_x64.dll	補助	edd1d6b1fd4a80d9b1e94610ee3306ac79e31c47af6273e4b70c08f10cf583c4	2717696	none	--pdata	-
