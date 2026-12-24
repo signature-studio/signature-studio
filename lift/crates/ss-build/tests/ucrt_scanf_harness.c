@@ -84,9 +84,9 @@ static void volume_not_linked(const char *api)
     abort();
 }
 
-uint64_t ss_vfs_crt_open(const uint16_t *w, size_t n, unsigned rd, unsigned wr, unsigned app, unsigned disp, uint32_t *err)
+uint64_t ss_vfs_crt_open(const uint16_t *w, size_t n, unsigned rd, unsigned wr, unsigned app, unsigned disp, unsigned temp, uint32_t *err)
 {
-    (void)w; (void)n; (void)rd; (void)wr; (void)app; (void)disp; (void)err;
+    (void)w; (void)n; (void)rd; (void)wr; (void)app; (void)disp; (void)temp; (void)err;
     volume_not_linked("ss_vfs_crt_open");
     return 0;
 }

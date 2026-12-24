@@ -29,6 +29,7 @@
 #define O_CREAT_ 0x0100
 #define O_TRUNC_ 0x0200
 #define O_EXCL_ 0x0400
+#define O_TEMPORARY_ 0x0040
 #define O_BINARY_ 0x8000
 #define SEEK_SET_ 0
 #define SEEK_CUR_ 1
@@ -236,7 +237,7 @@ static int64_t fopen_guest(const char *path, const char *mode)
     return (int64_t)call4(ss_imp__wfopen, W(path), W(mode), 0, 0);
 }
 
-/* Every open of this harness is binary: the text mode stops the engine (ss_ucrt_stdio.c). */
+/* Every open of this harness is binary, so the bytes on the volume are the bytes written (the text mode is checked by ucrt_musl_abi_harness.c). */
 static int64_t wopen(const char *path, int oflag)
 {
     return (int64_t)call4(ss_imp__wopen, W(path), (uint64_t)(oflag | O_BINARY_), 0, 0x180);
@@ -580,7 +581,7 @@ static void check_descriptor_interop(void)
     CHECK(call4(ss_imp__close, other, 0, 0, 0) == 0 && !ss_vfs_crt_handle(borrowed));
     CHECK(call4(ss_imp__close, dup, 0, 0, 0) == 0);
 
-    borrowed = ss_vfs_crt_open((const uint16_t *)(uintptr_t)W(path), strlen(path), 1, 0, 0, 3, &err);
+    borrowed = ss_vfs_crt_open((const uint16_t *)(uintptr_t)W(path), strlen(path), 1, 0, 0, 3, 0, &err);
     CHECK(borrowed && err == 0);
     adopted = call4(ss_imp__open_osfhandle, borrowed, O_BINARY_, 0, 0);
     CHECK((int64_t)adopted >= 3);
@@ -704,7 +705,7 @@ static void check_pushback_through_fd(void)
     CHECK(call4(ss_imp__read, 0, A(got), 4, 0) == 0);
 }
 
-/* _open takes a narrow name (an ASCII name maps one unit to a byte; a byte of 0x80 or more is EINVAL); setvbuf answers 0 for a stream and -1 for a token
+/* _open takes a narrow name (each byte is a unit of code page 1252: an ASCII byte is its own unit); setvbuf answers 0 for a stream and -1 for a token
  * that is not one; clearerr clears the end-of-file flag that a short fread set. */
 static void check_narrow_open_and_stream_calls(void)
 {
@@ -735,6 +736,38 @@ static void check_narrow_open_and_stream_calls(void)
     CHECK(call4(ss_imp_feof, f, 0, 0, 0) == 1);
     (void)call4(ss_imp_clearerr, f, 0, 0, 0);
     CHECK(call4(ss_imp_feof, f, 0, 0, 0) == 0);
+    CHECK(call4(ss_imp_fclose, f, 0, 0, 0) == 0);
+}
+
+/* _O_TEMPORARY and the fopen letter D remove the file at its last close (the name is missing after it: errno 2); the letter T is an access hint, and the file stays. */
+static void check_temporary_removed_at_close(void)
+{
+    int64_t fd;
+    uint64_t f;
+    char got[8] = { 0 };
+
+    fd = (int64_t)call4(ss_imp__open, A("C:\\temp.txt"), O_WRONLY_ | O_CREAT_ | O_TRUNC_ | O_BINARY_ | O_TEMPORARY_, 0x180, 0);
+    CHECK(fd >= 3);
+    CHECK(call4(ss_imp__write, (uint64_t)fd, A("tmp"), 3, 0) == 3);
+    CHECK(call4(ss_imp__close, (uint64_t)fd, 0, 0, 0) == 0);
+    CHECK(call4(ss_imp__open, A("C:\\temp.txt"), O_RDONLY_ | O_BINARY_, 0, 0) == (uint64_t)-1);
+    CHECK(ss_ucrt_errno() == 2);
+
+    f = call4(ss_imp__wfopen, W("C:\\del.txt"), W("wbD"), 0, 0);
+    CHECK(f != 0);
+    CHECK(call4(ss_imp_fputs, A("del"), f, 0, 0) == 0);
+    CHECK(call4(ss_imp_fclose, f, 0, 0, 0) == 0);
+    CHECK(call4(ss_imp__wfopen, W("C:\\del.txt"), W("rb"), 0, 0) == 0);
+    CHECK(ss_ucrt_errno() == 2);
+
+    f = call4(ss_imp__wfopen, W("C:\\hint.txt"), W("wTb"), 0, 0);
+    CHECK(f != 0);
+    CHECK(call4(ss_imp_fputs, A("kept"), f, 0, 0) == 0);
+    CHECK(call4(ss_imp_fclose, f, 0, 0, 0) == 0);
+    f = call4(ss_imp__wfopen, W("C:\\hint.txt"), W("rb"), 0, 0);
+    CHECK(f != 0);
+    CHECK(call4(ss_imp_fread, (uint64_t)(uintptr_t)got, 1, 8, f) == 4);
+    CHECK(memcmp(got, "kept", 4) == 0);
     CHECK(call4(ss_imp_fclose, f, 0, 0, 0) == 0);
 }
 
@@ -785,7 +818,7 @@ static void check_seek_and_narrow_fopen(void)
 static uint64_t open_handle(const char *path, unsigned rd, unsigned wr, unsigned disp)
 {
     uint32_t err = 0;
-    uint64_t h = ss_vfs_crt_open((const uint16_t *)(uintptr_t)W(path), strlen(path), rd, wr, 0, disp, &err);
+    uint64_t h = ss_vfs_crt_open((const uint16_t *)(uintptr_t)W(path), strlen(path), rd, wr, 0, disp, 0, &err);
     CHECK(h != 0 && err == 0);
     return h;
 }
@@ -908,6 +941,7 @@ int main(void)
     check_lazy_file();
     check_read_only_file();
     check_narrow_open_and_stream_calls();
+    check_temporary_removed_at_close();
     check_seek_and_narrow_fopen();
     check_umask_and_stat();
     check_profile_journal();

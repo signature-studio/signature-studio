@@ -235,4 +235,14 @@ void ss_imp_GetComputerNameExA(void);
 void ss_imp_GetComputerNameW(void);
 void ss_imp_GetUserNameW(void);
 
+/* The host address of the guest C string at s, for a C library call: the bytes up to its NUL, at most count of them, with the NUL when it is within count.
+ * Every byte is checked by ss_addr, so a walk that runs past the mapped memory stops the run by name, as memcmp's does. */
+static inline uintptr_t ss_guest_cstr(uint64_t s, size_t count)
+{
+    size_t len = 0;
+
+    while (len < count && *(const uint8_t *)ss_addr(s + len, 1, 0) != 0) len++;
+    return ss_addr(s, (unsigned)(len < count ? len + 1 : len), 0);
+}
+
 #endif

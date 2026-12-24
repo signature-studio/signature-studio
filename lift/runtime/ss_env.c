@@ -480,16 +480,6 @@ void ss_imp_memchr(void)
     R[0] = p ? s + ((uintptr_t)p - hp) : 0;
 }
 
-/* The host address of the guest C string at s, for a C library call: the bytes up to its NUL, at most count of them, with the NUL when it is within count.
- * Every byte is checked by ss_addr, so a walk that runs past the mapped memory stops the run by name, as memcmp's does. */
-static uintptr_t ss_guest_cstr(uint64_t s, size_t count)
-{
-    size_t len = 0;
-
-    while (len < count && *(const uint8_t *)ss_addr(s + len, 1, 0) != 0) len++;
-    return ss_addr(s, (unsigned)(len < count ? len + 1 : len), 0);
-}
-
 /* vcruntime140!strchr (the C standard): char *f(const char *s rcx, int c rdx). The first byte equal to (char)c, the terminating NUL included, or NULL. */
 void ss_imp_strchr(void)
 {

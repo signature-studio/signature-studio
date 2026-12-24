@@ -1,13 +1,18 @@
-/* Issue #2915 (Vital.vst3, IMP-01): the api-ms-win-crt-{convert,heap,locale,runtime,time,utility} and vcruntime140 imports that no earlier row answered.
- * The rows are the end of harness/seeds/ship6-imports.txt. Arguments are in R[1] (rcx), R[2] (rdx), R[8] (r8), R[9] (r9), the result in R[0].
+/* Issue #3041 (Type-B B1-2, the CRT layer over the C library), with the Issue #2915 rows (Vital.vst3, IMP-01) that no earlier row answered: the
+ * api-ms-win-crt-{convert,heap,locale,math,runtime,string,time,utility} and vcruntime140 imports. The rows are the end of harness/seeds/ship6-imports.txt.
+ * Arguments are in R[1] (rcx), R[2] (rdx), R[8] (r8), R[9] (r9), the fifth and sixth on the guest stack (R[4] + 0x28 and + 0x30), a float in the low
+ * lane of xmm0 (the second in xmm1), the result in R[0] (or xmm0 for a float result).
  * In this runtime a guest pointer is a host pointer (ss_addr is the identity on the native build), so a block that malloc returns is the guest's block too.
  * What the runtime does not model stops the run by name (ss_stop): C++ exception objects, the SEH filter, the invalid
  * parameter handler and the end of the process (exit, abort, terminate). */
 #define _GNU_SOURCE
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <time.h>
 
 #include "ss_runtime.h"
 #include "ss_host.h"
@@ -385,6 +390,131 @@ void ss_imp_wcstombs(void)
     R[0] = i;
 }
 
+/* _strtoi64 and _strtoui64 are strtoll and strtoull (the base in r8, the end pointer in rdx); strtof is strtod with a float result in xmm0. The wide
+ * forms (_wtoi, _wtol, _wtoi64, wcstod) read the run of ASCII units at the start of the string: in the C locale no other unit is part of a number. The
+ * copy is a new narrow string, and the end pointer of wcstod is counted in units (2 bytes each) from the start. */
+static void crt_strto_i64(int uns)
+{
+    uintptr_t hp = ss_guest_cstr(R[1], SIZE_MAX);
+    int base = (int)(int32_t)(uint32_t)R[8];
+    char *end = NULL;
+
+    R[0] = uns ? (uint64_t)strtoull((const char *)hp, &end, base) : (uint64_t)strtoll((const char *)hp, &end, base);
+    if (R[2]) ss_st(R[2], 8, R[1] + ((uintptr_t)end - hp));
+}
+
+void ss_imp__strtoi64(void) { crt_strto_i64(0); }
+void ss_imp__strtoui64(void) { crt_strto_i64(1); }
+
+void ss_imp_strtof(void)
+{
+    uintptr_t hp = ss_guest_cstr(R[1], SIZE_MAX);
+    char *end = NULL;
+
+    X[0].f32[0] = strtof((const char *)hp, &end);
+    if (R[2]) ss_st(R[2], 8, R[1] + ((uintptr_t)end - hp));
+}
+
+static char *wide_ascii_run(uint64_t src)
+{
+    size_t k = 0, j;
+    char *s;
+
+    for (;;) {
+        uint64_t c = ss_ld(src + 2u * k, 2);
+
+        if (c == 0 || c >= 0x80) break;
+        k++;
+    }
+    s = malloc(k + 1);
+    if (!s) ss_stop("wide_ascii_run", "out of memory");
+    for (j = 0; j < k; j++) s[j] = (char)ss_ld(src + 2u * j, 2);
+    s[k] = 0;
+    return s;
+}
+
+void ss_imp__wtoi(void)
+{
+    char *s = wide_ascii_run(R[1]);
+
+    R[0] = (uint32_t)(int32_t)strtoll(s, NULL, 10);
+    free(s);
+}
+
+/* _wtol is a 32-bit long: the value is clamped to its range, as strtol clamps an overflow. */
+void ss_imp__wtol(void)
+{
+    char *s = wide_ascii_run(R[1]);
+    long long v = strtoll(s, NULL, 10);
+
+    free(s);
+    if (v > INT32_MAX) v = INT32_MAX;
+    if (v < INT32_MIN) v = INT32_MIN;
+    R[0] = (uint32_t)(int32_t)v;
+}
+
+void ss_imp__wtoi64(void)
+{
+    char *s = wide_ascii_run(R[1]);
+
+    R[0] = (uint64_t)strtoll(s, NULL, 10);
+    free(s);
+}
+
+void ss_imp_wcstod(void)
+{
+    char *s = wide_ascii_run(R[1]);
+    char *end = NULL;
+
+    X[0].f64[0] = strtod(s, &end);
+    if (R[2]) ss_st(R[2], 8, R[1] + 2u * (uint64_t)(end - s));
+    free(s);
+}
+
+/* ---- string (api-ms-win-crt-string): the _mbs functions in the C locale, which is one byte per character here. A result that points into the string is
+ * a guest address: the offset of the host pointer from the string's start is added to the guest address. */
+void ss_imp__mbslen(void) { R[0] = strlen((const char *)ss_guest_cstr(R[1], SIZE_MAX)); }
+
+void ss_imp__mbscmp(void)
+{
+    int c = strcmp((const char *)ss_guest_cstr(R[1], SIZE_MAX), (const char *)ss_guest_cstr(R[2], SIZE_MAX));
+
+    R[0] = (uint32_t)(int32_t)c;
+}
+
+void ss_imp__mbsicmp(void)
+{
+    int c = strcasecmp((const char *)ss_guest_cstr(R[1], SIZE_MAX), (const char *)ss_guest_cstr(R[2], SIZE_MAX));
+
+    R[0] = (uint32_t)(int32_t)c;
+}
+
+static void crt_mbs_result(uintptr_t hp, const char *found)
+{
+    R[0] = found ? R[1] + (uint64_t)((uintptr_t)found - hp) : 0;
+}
+
+void ss_imp__mbschr(void)
+{
+    uintptr_t hp = ss_guest_cstr(R[1], SIZE_MAX);
+
+    crt_mbs_result(hp, strchr((const char *)hp, (int)(R[2] & 0xFFu)));
+}
+
+void ss_imp__mbsrchr(void)
+{
+    uintptr_t hp = ss_guest_cstr(R[1], SIZE_MAX);
+
+    crt_mbs_result(hp, strrchr((const char *)hp, (int)(R[2] & 0xFFu)));
+}
+
+void ss_imp__mbsstr(void)
+{
+    uintptr_t hp = ss_guest_cstr(R[1], SIZE_MAX);
+
+    crt_mbs_result(hp, strstr((const char *)hp, (const char *)ss_guest_cstr(R[2], SIZE_MAX)));
+}
+
 /* ---- locale (api-ms-win-crt-locale) ---- */
 
 /* _create_locale(category, locale): only the C locale ("C") exists in this environment; any other name is not installed, and the page's answer for that is
@@ -451,11 +581,212 @@ void ss_imp_qsort(void)
 
     if (num < 2 || size == 0) return;
     if (fn == 0) ss_stop("qsort", "the comparison function is NULL");
+    /* qsort returns void, so there is no errno to report: a range past 32 bits is not a guest range (ss_addr takes a 32-bit length), a broken pointer. */
     if (num > UINT32_MAX / size) ss_stop("qsort", "the array is longer than the supported limit");
     crt_qsort_cmp_fn = fn;
     qsort((void *)ss_addr(base, (unsigned)(num * size), 1), (size_t)num, (size_t)size, crt_qsort_cmp);
     crt_qsort_cmp_fn = saved;
 }
+
+/* qsort_s and bsearch_s (the secure forms): the comparator takes the context first, cmp(context, a, b), and the context is the fifth argument (bsearch_s:
+ * the fifth is the comparator and the sixth the context). A NULL array or comparator, or a size that overflows, is EINVAL with no sort; zero elements
+ * or a zero size return 0 without a call. */
+static uint64_t crt_s_fn, crt_s_ctx;
+
+static int crt_s_cmp(const void *a, const void *b)
+{
+    return (int)(int32_t)(uint32_t)ss_call_guest(crt_s_fn, crt_s_ctx, (uint64_t)(uintptr_t)a, (uint64_t)(uintptr_t)b, 0);
+}
+
+void ss_imp_qsort_s(void)
+{
+    uint64_t base = R[1], num = R[2], size = R[8], fn = R[9], ctx = ss_arg(5);
+    uint64_t saved_fn = crt_s_fn, saved_ctx = crt_s_ctx;
+
+    if (num < 2 || size == 0) {
+        R[0] = 0;
+        return;
+    }
+    if (base == 0 || fn == 0 || num > UINT32_MAX / size) {
+        ss_ucrt_set_errno(CRT_EINVAL);
+        R[0] = CRT_EINVAL;
+        return;
+    }
+    crt_s_fn = fn;
+    crt_s_ctx = ctx;
+    qsort((void *)ss_addr(base, (unsigned)(num * size), 1), (size_t)num, (size_t)size, crt_s_cmp);
+    crt_s_fn = saved_fn;
+    crt_s_ctx = saved_ctx;
+    R[0] = 0;
+}
+
+void ss_imp_bsearch_s(void)
+{
+    uint64_t key = R[1], base = R[2], num = R[8], size = R[9];
+    uint64_t fn = ss_arg(5), ctx = ss_arg(6);
+    uint64_t saved_fn = crt_s_fn, saved_ctx = crt_s_ctx;
+    uintptr_t hb;
+    const void *found;
+
+    if (num == 0 || size == 0) {
+        R[0] = 0;
+        return;
+    }
+    if (key == 0 || base == 0 || fn == 0 || num > UINT32_MAX / size) {
+        ss_ucrt_set_errno(CRT_EINVAL);
+        R[0] = 0;
+        return;
+    }
+    hb = ss_addr(base, (unsigned)(num * size), 0);
+    crt_s_fn = fn;
+    crt_s_ctx = ctx;
+    found = bsearch((const void *)ss_addr(key, (unsigned)size, 0), (const void *)hb, (size_t)num, (size_t)size, crt_s_cmp);
+    crt_s_fn = saved_fn;
+    crt_s_ctx = saved_ctx;
+    R[0] = found ? base + ((uintptr_t)found - hb) : 0;
+}
+
+/* ---- math (api-ms-win-crt-math): the functions of <math.h> that ss_env.c does not answer (sin, cos, tan, acos, exp, log, round, atan2, pow, fmod,
+ * _copysign, the float forms of sin to log2, roundf, atan2f, powf, fmaxf, fminf and copysignf, frexp, ldexp, _finite and _dclass are there). A double is
+ * in xmm0 (the second in xmm1), a float is the low lane, the result is in xmm0; an int result is in eax and a long long result in rax. The answer is the C
+ * library's own function on the same arguments (-lc-mt in the wasm build, libm in the host build). */
+static void crt_vital_d1(double (*f)(double)) { X[0].f64[0] = f(X[0].f64[0]); }
+static void crt_vital_d2(double (*f)(double, double)) { X[0].f64[0] = f(X[0].f64[0], X[1].f64[0]); }
+static void crt_vital_f1(float (*f)(float)) { X[0].f32[0] = f(X[0].f32[0]); }
+static void crt_vital_f2(float (*f)(float, float)) { X[0].f32[0] = f(X[0].f32[0], X[1].f32[0]); }
+
+void ss_imp_asin(void) { crt_vital_d1(asin); }
+void ss_imp_atan(void) { crt_vital_d1(atan); }
+void ss_imp_sinh(void) { crt_vital_d1(sinh); }
+void ss_imp_cosh(void) { crt_vital_d1(cosh); }
+void ss_imp_tanh(void) { crt_vital_d1(tanh); }
+void ss_imp_asinh(void) { crt_vital_d1(asinh); }
+void ss_imp_acosh(void) { crt_vital_d1(acosh); }
+void ss_imp_atanh(void) { crt_vital_d1(atanh); }
+void ss_imp_sqrt(void) { crt_vital_d1(sqrt); }
+void ss_imp_fabs(void) { crt_vital_d1(fabs); }
+void ss_imp_floor(void) { crt_vital_d1(floor); }
+void ss_imp_ceil(void) { crt_vital_d1(ceil); }
+void ss_imp_trunc(void) { crt_vital_d1(trunc); }
+void ss_imp_rint(void) { crt_vital_d1(rint); }
+void ss_imp_nearbyint(void) { crt_vital_d1(nearbyint); }
+void ss_imp_cbrt(void) { crt_vital_d1(cbrt); }
+void ss_imp_erf(void) { crt_vital_d1(erf); }
+void ss_imp_erfc(void) { crt_vital_d1(erfc); }
+void ss_imp_lgamma(void) { crt_vital_d1(lgamma); }
+void ss_imp_tgamma(void) { crt_vital_d1(tgamma); }
+void ss_imp_exp2(void) { crt_vital_d1(exp2); }
+void ss_imp_expm1(void) { crt_vital_d1(expm1); }
+void ss_imp_log1p(void) { crt_vital_d1(log1p); }
+void ss_imp_log2(void) { crt_vital_d1(log2); }
+void ss_imp_log10(void) { crt_vital_d1(log10); }
+void ss_imp_hypot(void) { crt_vital_d2(hypot); }
+void ss_imp_fmin(void) { crt_vital_d2(fmin); }
+void ss_imp_fmax(void) { crt_vital_d2(fmax); }
+void ss_imp_remainder(void) { crt_vital_d2(remainder); }
+void ss_imp_nextafter(void) { crt_vital_d2(nextafter); }
+void ss_imp_fdim(void) { crt_vital_d2(fdim); }
+void ss_imp_copysign(void) { crt_vital_d2(copysign); }
+
+void ss_imp_acosf(void) { crt_vital_f1(acosf); }
+void ss_imp_asinhf(void) { crt_vital_f1(asinhf); }
+void ss_imp_acoshf(void) { crt_vital_f1(acoshf); }
+void ss_imp_atanhf(void) { crt_vital_f1(atanhf); }
+void ss_imp_sinhf(void) { crt_vital_f1(sinhf); }
+void ss_imp_coshf(void) { crt_vital_f1(coshf); }
+void ss_imp_tanhf(void) { crt_vital_f1(tanhf); }
+void ss_imp_sqrtf(void) { crt_vital_f1(sqrtf); }
+void ss_imp_fabsf(void) { crt_vital_f1(fabsf); }
+void ss_imp_floorf(void) { crt_vital_f1(floorf); }
+void ss_imp_ceilf(void) { crt_vital_f1(ceilf); }
+void ss_imp_truncf(void) { crt_vital_f1(truncf); }
+void ss_imp_rintf(void) { crt_vital_f1(rintf); }
+void ss_imp_nearbyintf(void) { crt_vital_f1(nearbyintf); }
+void ss_imp_cbrtf(void) { crt_vital_f1(cbrtf); }
+void ss_imp_erff(void) { crt_vital_f1(erff); }
+void ss_imp_erfcf(void) { crt_vital_f1(erfcf); }
+void ss_imp_lgammaf(void) { crt_vital_f1(lgammaf); }
+void ss_imp_tgammaf(void) { crt_vital_f1(tgammaf); }
+void ss_imp_exp2f(void) { crt_vital_f1(exp2f); }
+void ss_imp_expm1f(void) { crt_vital_f1(expm1f); }
+void ss_imp_log1pf(void) { crt_vital_f1(log1pf); }
+void ss_imp_fmodf(void) { crt_vital_f2(fmodf); }
+void ss_imp_hypotf(void) { crt_vital_f2(hypotf); }
+void ss_imp_remainderf(void) { crt_vital_f2(remainderf); }
+void ss_imp_nextafterf(void) { crt_vital_f2(nextafterf); }
+void ss_imp_fdimf(void) { crt_vital_f2(fdimf); }
+
+/* modf and modff: the integral part is stored through the pointer in rdx (a double or a float), the fraction is the result. */
+void ss_imp_modf(void)
+{
+    double ip = 0;
+
+    X[0].f64[0] = modf(X[0].f64[0], &ip);
+    if (R[2] != 0) *(double *)ss_addr(R[2], sizeof ip, 1) = ip;
+}
+
+void ss_imp_modff(void)
+{
+    float ip = 0;
+
+    X[0].f32[0] = modff(X[0].f32[0], &ip);
+    if (R[2] != 0) *(float *)ss_addr(R[2], sizeof ip, 1) = ip;
+}
+
+void ss_imp_frexpf(void)
+{
+    int e = 0;
+
+    X[0].f32[0] = frexpf(X[0].f32[0], &e);
+    if (R[2] != 0) *(int32_t *)ss_addr(R[2], sizeof e, 1) = e;
+}
+
+void ss_imp_ldexpf(void) { X[0].f32[0] = ldexpf(X[0].f32[0], (int)(int32_t)(uint32_t)R[2]); }
+void ss_imp_scalbn(void) { X[0].f64[0] = scalbn(X[0].f64[0], (int)(int32_t)(uint32_t)R[2]); }
+
+/* The int and long results: ilogb and lrint, lround are 32-bit (a Windows long); llrint and llround are 64-bit. */
+void ss_imp_ilogb(void) { R[0] = (uint32_t)(int32_t)ilogb(X[0].f64[0]); }
+void ss_imp_lround(void) { R[0] = (uint32_t)(int32_t)lround(X[0].f64[0]); }
+void ss_imp_lrint(void) { R[0] = (uint32_t)(int32_t)lrint(X[0].f64[0]); }
+void ss_imp_llround(void) { R[0] = (uint64_t)llround(X[0].f64[0]); }
+void ss_imp_llrint(void) { R[0] = (uint64_t)llrint(X[0].f64[0]); }
+
+/* The C99 functions that are left: fma and fmaf take a third argument in xmm2; remquo and remquof store the quotient through the pointer in r8. nan and
+ * nanf read a guest tag (NULL is the empty tag). nexttoward and nexttowardf take a long double, which the Win64 ABI passes as a double in xmm1. The exponent of
+ * scalbln, and the long results of lrintf and lroundf, are 32-bit (a Windows long). */
+void ss_imp_fma(void) { X[0].f64[0] = fma(X[0].f64[0], X[1].f64[0], X[2].f64[0]); }
+void ss_imp_fmaf(void) { X[0].f32[0] = fmaf(X[0].f32[0], X[1].f32[0], X[2].f32[0]); }
+void ss_imp_logb(void) { crt_vital_d1(logb); }
+void ss_imp_logbf(void) { crt_vital_f1(logbf); }
+void ss_imp_ilogbf(void) { R[0] = (uint32_t)(int32_t)ilogbf(X[0].f32[0]); }
+void ss_imp_scalbnf(void) { X[0].f32[0] = scalbnf(X[0].f32[0], (int)(int32_t)(uint32_t)R[2]); }
+void ss_imp_scalbln(void) { X[0].f64[0] = scalbln(X[0].f64[0], (long)(int32_t)(uint32_t)R[2]); }
+void ss_imp_scalblnf(void) { X[0].f32[0] = scalblnf(X[0].f32[0], (long)(int32_t)(uint32_t)R[2]); }
+void ss_imp_lrintf(void) { R[0] = (uint32_t)(int32_t)lrintf(X[0].f32[0]); }
+void ss_imp_llrintf(void) { R[0] = (uint64_t)llrintf(X[0].f32[0]); }
+void ss_imp_lroundf(void) { R[0] = (uint32_t)(int32_t)lroundf(X[0].f32[0]); }
+void ss_imp_llroundf(void) { R[0] = (uint64_t)llroundf(X[0].f32[0]); }
+
+void ss_imp_remquo(void)
+{
+    int q = 0;
+
+    X[0].f64[0] = remquo(X[0].f64[0], X[1].f64[0], &q);
+    if (R[8] != 0) *(int32_t *)ss_addr(R[8], sizeof q, 1) = q;
+}
+
+void ss_imp_remquof(void)
+{
+    int q = 0;
+
+    X[0].f32[0] = remquof(X[0].f32[0], X[1].f32[0], &q);
+    if (R[8] != 0) *(int32_t *)ss_addr(R[8], sizeof q, 1) = q;
+}
+
+void ss_imp_nan(void) { X[0].f64[0] = nan(R[1] ? (const char *)ss_guest_cstr(R[1], SIZE_MAX) : ""); }
+void ss_imp_nanf(void) { X[0].f32[0] = nanf(R[1] ? (const char *)ss_guest_cstr(R[1], SIZE_MAX) : ""); }
+void ss_imp_nexttoward(void) { X[0].f64[0] = nexttoward(X[0].f64[0], (long double)X[1].f64[0]); }
+void ss_imp_nexttowardf(void) { X[0].f32[0] = nexttowardf(X[0].f32[0], (long double)X[1].f64[0]); }
 
 /* ---- time (api-ms-win-crt-time) ----
  * The broken-down time is the struct tm of the UCRT: nine 4-byte ints (sec, min, hour, mday, mon, year - 1900, wday, yday, isdst), 36 bytes. The civil
@@ -604,71 +935,128 @@ void ss_imp__ftime64_s(void)
     R[0] = 0;
 }
 
-/* One numeric conversion at s + *on (the buffer holds cap bytes). The number is formatted into a local buffer that holds any int, and is copied only when
- * it fits in the rest of the buffer; a conversion that does not fit stops the run (the buffer is sized for the format, so this does not happen). */
-static void wcsftime_num(char *s, size_t cap, size_t *on, const char *conv, int v)
-{
-    char num[16];
-    int n = snprintf(num, sizeof num, conv, v);
+/* The ISO C99 conversions of strftime (the E and O modifiers take the conversions listed after them in the C99 table). */
+static const char crt_c99_conv[] = "aAbBcCdDeFgGhHIjmMnprRStTuUVwWxXyYzZ%";
+static const char crt_e_conv[] = "cCxXyY";
+static const char crt_o_conv[] = "deHImMSuUVwWy";
 
-    if (n < 0 || (size_t)n >= sizeof num || (size_t)n >= cap - *on) ss_stop("wcsftime", "formatted time overflow");
-    memcpy(s + *on, num, (size_t)n);
-    *on += (size_t)n;
+static int crt_conv_defined(unsigned modifier, unsigned conv)
+{
+    if (conv >= 0x80) return 0;
+    if (modifier == 'E') return conv && strchr(crt_e_conv, (int)conv) != NULL;
+    if (modifier == 'O') return conv && strchr(crt_o_conv, (int)conv) != NULL;
+    return conv && strchr(crt_c99_conv, (int)conv) != NULL;
 }
 
-/* wcsftime(wchar_t *buf rcx, size_t max rdx, const wchar_t *format r8, const struct tm *tm r9): the conversions Y y m d H M S j and %%, in the C locale.
- * Any other conversion stops the run (not modelled); a non-ASCII format unit stops it too. The result is the count without the NUL, or 0 when the text
- * (with its NUL) does not fit in max units. */
-void ss_imp_wcsftime(void)
+/* A wide text under construction: the units written so far (n) in a buffer of cap units, grown by realloc. 0 when the memory is out. */
+static int wbuf_grow(uint16_t **u, size_t *cap, size_t need)
 {
-    static const char api[] = "wcsftime";
-    uint64_t out = R[1], fmt = R[8], tmp = R[9], max = R[2];
-    size_t len = 0, i, on = 0, cap;
-    int64_t f[9];
-    char *s;
+    size_t c;
+    uint16_t *p;
+
+    if (need <= *cap) return 1;
+    c = *cap ? *cap * 2u : 64u;
+    if (c < need) c = need;
+    p = realloc(*u, c * sizeof *p);
+    if (!p) return 0;
+    *u = p;
+    *cap = c;
+    return 1;
+}
+
+/* _tzset_js(long *offset, int *dst, char *std, char *dst_name): the zone that musl's __tz.c reads (tzset, and the %Z of strftime, reach it). The Emscripten C library
+ * takes it from the host, so without this definition the engine imports it and does not instantiate. The runtime supplies the emulated zone (ss_time.h): UTC
+ * with no daylight saving time. Each name is written with its NUL. */
+void _tzset_js(long *offset, int *dst, char *std, char *dst_name)
+{
+    *offset = (long)SS_TZ_BIAS_MINUTES * 60L;
+    *dst = 0;
+    memcpy(std, SS_TZ_STANDARD_NAME, sizeof SS_TZ_STANDARD_NAME);
+    memcpy(dst_name, SS_TZ_STANDARD_NAME, sizeof SS_TZ_STANDARD_NAME);
+}
+
+/* The C99 strftime on the guest's format and struct tm: unit is the width of a format unit and of a result unit (2 for wcsftime, 1 for strftime). The C library's
+ * strftime (musl in the wasm build) formats each conversion of the format, in the C locale, and a unit that is not a conversion is copied as it is. The struct tm
+ * is the UCRT's (the fields are used as they are, as strftime uses them); the time zone is the one the runtime reports (ss_time.h). A conversion that C99 does not
+ * define is invalid, and so is a format that ends with '%': the result is 0. The result is the count without the NUL, or 0 when the text (with its NUL) does not fit
+ * in max units. The format has no length limit: its NUL is found by reading it. */
+static uint64_t crt_strftime(const char *api, unsigned unit, uint64_t out, uint64_t max, uint64_t fmt, uint64_t tmp)
+{
+    size_t len = 0, i, on = 0, cap = 0;
+    uint16_t *w = NULL;
+    struct tm t;
 
     if (tmp == 0 || fmt == 0) ss_stop(api, "a NULL format or tm is not defined by the page");
-    for (i = 0; i < 9; i++) f[i] = (int32_t)(uint32_t)ss_ld(tmp + 4u * i, 4);
-    while (ss_ld(fmt + 2u * len, 2)) {
-        if (len >= 4096) ss_stop(api, "format longer than the supported limit");
-        len++;
-    }
-    cap = len * 16u + 1u;
-    s = malloc(cap);
-    if (!s) ss_stop(api, "out of memory");
+    memset(&t, 0, sizeof t);
+    t.tm_sec = (int)(int32_t)ss_ld(tmp + 0, 4);
+    t.tm_min = (int)(int32_t)ss_ld(tmp + 4, 4);
+    t.tm_hour = (int)(int32_t)ss_ld(tmp + 8, 4);
+    t.tm_mday = (int)(int32_t)ss_ld(tmp + 12, 4);
+    t.tm_mon = (int)(int32_t)ss_ld(tmp + 16, 4);
+    t.tm_year = (int)(int32_t)ss_ld(tmp + 20, 4);
+    t.tm_wday = (int)(int32_t)ss_ld(tmp + 24, 4);
+    t.tm_yday = (int)(int32_t)ss_ld(tmp + 28, 4);
+    t.tm_isdst = (int)(int32_t)ss_ld(tmp + 32, 4);
+    t.tm_gmtoff = -(long)SS_TZ_BIAS_MINUTES * 60L;
+    t.tm_zone = SS_TZ_STANDARD_NAME;
+    while (ss_ld(fmt + (uint64_t)unit * len, unit)) len++;
     for (i = 0; i < len; i++) {
-        uint16_t c = (uint16_t)ss_ld(fmt + 2u * i, 2);
+        uint16_t c = (uint16_t)ss_ld(fmt + (uint64_t)unit * i, unit);
+        unsigned modifier = 0;
+        char spec[4] = "%", piece[256];
+        size_t m, k;
 
-        if (c >= 0x80) ss_stop(api, "a format unit that is not ASCII is not modelled");
         if (c != '%') {
-            s[on++] = (char)c;
+            if (!wbuf_grow(&w, &cap, on + 1u)) ss_stop(api, "out of memory");
+            w[on++] = c;
             continue;
         }
-        if (++i >= len) ss_stop(api, "a format that ends with '%' is not defined");
-        c = (uint16_t)ss_ld(fmt + 2u * i, 2);
-        switch (c) {
-        case 'Y': wcsftime_num(s, cap, &on, "%d", (int)(f[5] + 1900)); break;
-        case 'y': wcsftime_num(s, cap, &on, "%02d", (int)floor_mod(f[5] + 1900, 100)); break;
-        case 'm': wcsftime_num(s, cap, &on, "%02d", (int)(f[4] + 1)); break;
-        case 'd': wcsftime_num(s, cap, &on, "%02d", (int)f[3]); break;
-        case 'H': wcsftime_num(s, cap, &on, "%02d", (int)f[2]); break;
-        case 'M': wcsftime_num(s, cap, &on, "%02d", (int)f[1]); break;
-        case 'S': wcsftime_num(s, cap, &on, "%02d", (int)f[0]); break;
-        case 'j': wcsftime_num(s, cap, &on, "%03d", (int)(f[7] + 1)); break;
-        case '%': s[on++] = '%'; break;
-        default: ss_stop(api, "a conversion other than Y y m d H M S j % is not modelled");
+        if (++i >= len) {
+            free(w);
+            return 0;
         }
+        c = (uint16_t)ss_ld(fmt + (uint64_t)unit * i, unit);
+        if (c == 'E' || c == 'O') {
+            modifier = c;
+            if (++i >= len) {
+                free(w);
+                return 0;
+            }
+            c = (uint16_t)ss_ld(fmt + (uint64_t)unit * i, unit);
+        }
+        if (c >= 0x80 || !crt_conv_defined(modifier, c)) {
+            free(w);
+            return 0;
+        }
+        k = 1;
+        if (modifier) spec[k++] = (char)modifier;
+        spec[k++] = (char)c;
+        spec[k] = 0;
+        m = strftime(piece, sizeof piece, spec, &t);
+        if (!wbuf_grow(&w, &cap, on + m)) ss_stop(api, "out of memory");
+        for (k = 0; k < m; k++) w[on++] = (uint8_t)piece[k];
     }
-    s[on] = 0;
+    if (!wbuf_grow(&w, &cap, on + 1u)) ss_stop(api, "out of memory");
     if ((uint64_t)on + 1u > max) {
-        free(s);
-        R[0] = 0;
-        return;
+        free(w);
+        return 0;
     }
-    for (i = 0; i < on; i++) ss_st(out + 2u * i, 2, (uint8_t)s[i]);
-    ss_st(out + 2u * on, 2, 0);
-    free(s);
-    R[0] = on;
+    for (i = 0; i < on; i++) ss_st(out + (uint64_t)unit * i, unit, w[i]);
+    ss_st(out + (uint64_t)unit * on, unit, 0);
+    free(w);
+    return on;
+}
+
+/* wcsftime(wchar_t *buf rcx, size_t max rdx, const wchar_t *format r8, const struct tm *tm r9): crt_strftime on UTF-16 units. */
+void ss_imp_wcsftime(void)
+{
+    R[0] = crt_strftime("wcsftime", 2, R[1], R[2], R[8], R[9]);
+}
+
+/* strftime(char *buf rcx, size_t max rdx, const char *format r8, const struct tm *tm r9): crt_strftime on bytes. */
+void ss_imp_strftime(void)
+{
+    R[0] = crt_strftime("strftime", 1, R[1], R[2], R[8], R[9]);
 }
 
 /* ---- vcruntime140 (C++ runtime and setjmp) ----

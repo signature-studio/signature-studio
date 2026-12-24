@@ -205,11 +205,11 @@ void ss_vfs_host_set_io(const ss_vfs_host_io *io, void *ctx);
  * Re-registering the same ID refreshes an idle node. An OPFS profile file can supersede an idle profile default. */
 int ss_vfs_put_host_file(const uint16_t *wpath, unsigned file, uint64_t size, uint32_t attrs, uint64_t filetime);
 
-/* For ss_ucrt_stdio.c (the CRT fd and FILE layer), on host arguments: ss_vfs_crt_open takes a UTF-16 path of n units (no NUL) and a CreateFileW disposition (1 to 5); app: every write goes to the end.
- * It returns a file handle, or 0 with *err set to the Win32 error. ss_vfs_crt_read, ss_vfs_crt_write and ss_vfs_crt_seek work on the file pointer of the handle (see ss_vfs_crt_seek for whence); ss_vfs_crt_close
+/* For ss_ucrt_stdio.c (the CRT fd and FILE layer), on host arguments: ss_vfs_crt_open takes a UTF-16 path of n units (no NUL) and a CreateFileW disposition (1 to 5); app: every write goes to the end;
+ * temp: the file is removed at its last close (_O_TEMPORARY and the fopen letter D, FILE_FLAG_DELETE_ON_CLOSE). It returns a file handle, or 0 with *err set to the Win32 error. ss_vfs_crt_read, ss_vfs_crt_write and ss_vfs_crt_seek work on the file pointer of the handle (see ss_vfs_crt_seek for whence); ss_vfs_crt_close
  * returns 1 for a handle that was open, 0 for a handle that is not open or a streamed file whose host refused the publish (ss_vfs_crt_flush is 1, or 0 for the same refusal). The rules of their guest
  * counterparts (ReadFile, WriteFile, SetFilePointerEx, FlushFileBuffers, CloseHandle) apply, with the results documented in ss_vfs.c. */
-uint64_t ss_vfs_crt_open(const uint16_t *w, size_t n, unsigned rd, unsigned wr, unsigned app, unsigned disp, uint32_t *err);
+uint64_t ss_vfs_crt_open(const uint16_t *w, size_t n, unsigned rd, unsigned wr, unsigned app, unsigned disp, unsigned temp, uint32_t *err);
 size_t ss_vfs_crt_read(uint64_t h, void *dst, size_t n, uint32_t *err);
 size_t ss_vfs_crt_write(uint64_t h, const void *src, size_t n, uint32_t *err);
 int64_t ss_vfs_crt_seek(uint64_t h, int64_t off, int whence);

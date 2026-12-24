@@ -1208,9 +1208,9 @@ static int close_handle(const char *api, fh_ent *e)
 /* For ss_ucrt_stdio.c (the CRT fd and FILE layer): the file rules of CreateFileW, ReadFile, WriteFile, SetFilePointerEx and CloseHandle on host arguments (no guest memory). `disp` is a
  * CreateFileW disposition (1 to 5); `app` is FILE_APPEND_DATA: every write goes to the end. The sharing is the CRT's (read and write shared). On failure the result is 0 and *err the Win32 error.
  * The open rules copy ss_imp_CreateFileW (keep the two in step). The differences: the CRT passes no dwFlagsAndAttributes, so the refusal of a truncating open of a hidden or system
- * file (CreateFileW with FILE_ATTRIBUTE_NORMAL) is not modelled here; there is no delete-on-close; a disposition 5 without write access fails with 87 and does not stop;
+ * file (CreateFileW with FILE_ATTRIBUTE_NORMAL) is not modelled here; temp is FILE_FLAG_DELETE_ON_CLOSE (DELETE access is granted with it, as in CreateFileW); a disposition 5 without write access fails with 87 and does not stop;
  * a trailing separator fails with 123 and does not stop here (CreateFileW stops on it), because the CRT reports the failure to the guest. */
-uint64_t ss_vfs_crt_open(const uint16_t *w, size_t n, unsigned rd, unsigned wr, unsigned app, unsigned disp, uint32_t *err)
+uint64_t ss_vfs_crt_open(const uint16_t *w, size_t n, unsigned rd, unsigned wr, unsigned app, unsigned disp, unsigned temp, uint32_t *err)
 {
     static const char api[] = "_wopen";
     uint16_t *s;
@@ -1300,7 +1300,7 @@ uint64_t ss_vfs_crt_open(const uint16_t *w, size_t n, unsigned rd, unsigned wr, 
     if (created) node->dirty = 1;
     if (wr || app) saved_write_open(node);
     *err = 0;
-    return fh_alloc(node, rd, wr, app, 0, 0, 3, 0, NULL);
+    return fh_alloc(node, rd, wr, app, temp != 0, 0, 3, temp != 0, NULL);
 }
 
 uint64_t ss_vfs_crt_dup(uint64_t h)
