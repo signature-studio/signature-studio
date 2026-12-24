@@ -474,6 +474,12 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
     );
     assert.equal(infra8.haltedReason, 'infra_loop');
+    assert.equal(infra8.desiredStatus, 'Backlog');
+    assert.equal(
+      infra8.effects.some((e) => e.kind === 'add-label' && e.label === BRIDGE_CONFIG.needsOwnerLabel),
+      true,
+      '8 consecutive identical stage=infra failures must add needs-owner label',
+    );
 
     const codeqlPr = {
       prNumber: 91,
@@ -1205,6 +1211,7 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
     let failLabelAdd = false;
     const drainComments = [];
     const postedWorkerComments = [];
+    const outageLabelsAdded = new Map();
     const prevFetch = globalThis.fetch;
     clearTokenCache();
     globalThis.fetch = async (url, init) => {
@@ -1288,6 +1295,11 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         });
       }
       if (method === 'GET' && u.includes('/issues/811/comments')) return Response.json(drainComments);
+      if (method === 'POST' && /\/issues\/(\d+)\/labels$/.test(u) && !u.endsWith('/issues/811/labels')) {
+        const num = Number(/\/issues\/(\d+)\/labels$/.exec(u)[1]);
+        outageLabelsAdded.set(num, [...(outageLabelsAdded.get(num) ?? []), ...(body?.labels ?? [])]);
+        return Response.json([]);
+      }
       if (method === 'POST' && u.endsWith('/issues/811/labels')) {
         if (failLabelAdd) return new Response('label api outage', { status: 500 });
         return Response.json([{ name: BRIDGE_CONFIG.needsOwnerLabel }]);
@@ -1360,6 +1372,12 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         env,
       );
       assert.equal((await failCloseRes.json()).dependentUnblockDeferred, true);
+      assert.equal(
+        outageLabelsAdded.size,
+        0,
+        'L-117/L-126: needs-owner MUST NEVER be applied during a dependent-lookup GraphQL outage',
+      );
+      assert.equal(postedWorkerComments.length, 0, 'dependent-lookup outage must not post spurious notes/dispatches');
 
       // 3. Subsequent cron tick recovers BOTH: replays deferred/502-retried drain #811 ONCE (0 duplicates!)
       //    AND unblocks #920 -> In progress + worker!
@@ -1567,7 +1585,10 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
                   body: 'Task body',
                   author: { __typename: 'User', login: 'pycabbage' },
                   issueType: { name: 'Task' },
-                  labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  labels: {
+                    pageInfo: { hasNextPage: false },
+                    nodes: num === 2397 ? [{ name: BRIDGE_CONFIG.needsOwnerLabel }] : [],
+                  },
                   blockedBy: {
                     pageInfo: { hasNextPage: false },
                     nodes: num === 202 ? [{ number: 201, state: 'CLOSED' }] : [],
@@ -1615,11 +1636,13 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         return Response.json({ data: {} });
       }
       if (method === 'GET' && u.includes('/search/issues')) {
-        // Discover body-only "Blocked by #201" dependent #209 outside native GraphQL blocking!
+        // Discover body-only "Blocked by #201" dependents: #209 (no needs-owner -> launches) and
+        // #2397 (has needs-owner -> MUST stay Backlog with 0 dispatches!).
         return Response.json({
-          total_count: 1,
+          total_count: 2,
           items: [
             { number: 209, state: 'open', body: 'Body-only task\nBlocked by #201', user: { login: 'pycabbage' } },
+            { number: 2397, state: 'open', body: 'Body-only halted\nBlocked by #201', user: { login: 'pycabbage' } },
           ],
         });
       }
@@ -1684,6 +1707,11 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
         postedComments.some((c) => c.u.endsWith('/issues/209/comments') && c.body.includes('"target":"worker"')),
         true,
         'body-only Blocked by #201 dependent #209 must dispatch worker on issue.closed',
+      );
+      assert.equal(
+        postedComments.some((c) => c.u.endsWith('/issues/2397/comments')),
+        false,
+        'body-only Blocked by #201 dependent #2397 WITH needs-owner must NEVER be launched',
       );
       // Live MQ guard: dependent #205 had a live queued PR -> intercepted to In review with zero worker dispatch!
       assert.equal(
@@ -2557,6 +2585,132 @@ describe('webhooks.ts & stateless router.ts (ZERO DO, KILL_SWITCH_KV only)', () 
       crAfterUnblock2338.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'primary'),
       true,
     );
+    // L-113 / #1453 slow_used persistence check: after unblock, slowUsed MUST remain true and
+    // 4 consecutive identical failures MUST halt identical_failure with ZERO OPENCODE_MODEL_SLOW dispatch!
+    const postUnblock2338Comments = [
+      ...priorHalted2338,
+      ...[11, 12, 13, 14].flatMap((a) => [
+        {
+          authorLogin: BOT_LOGINS.bridge,
+          body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 2338, attempt: a, model_tier: 'primary', reason: a === 11 ? 'unblocked' : 'retry', idempotency_key: `worker:2338:${a}` })} -->`,
+          createdAtMs: T0 + (a - 11) * 60_000,
+        },
+        {
+          authorLogin: BOT_LOGINS.worker,
+          body: `<!-- harness-v3:report ${JSON.stringify({ event: 'worker.failed', issue: 2338, attempt: a, stage: 'judge', signature: 'aaaa2338bbbb2338', idempotency_key: `worker:2338:${a}` })} -->`,
+          createdAtMs: T0 + (a - 11) * 60_000 + 5_000,
+        },
+      ]),
+    ];
+    const postUnblock2338Halt = reconcileIssue(
+      {
+        issueNumber: 2338,
+        nodeId: 'I_2338',
+        state: 'OPEN',
+        stateReason: null,
+        isTask: true,
+        authorTrusted: true,
+        hasNeedsOwnerLabel: false,
+        openBlockedBy: [],
+        projectItemId: 'PVTI_2338',
+        projectStatus: 'In progress',
+        comments: postUnblock2338Comments,
+        openPr: null,
+      },
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 + 300_000 },
+    );
+    assert.equal(postUnblock2338Halt.haltedReason, 'identical_failure');
+    assert.equal(
+      postUnblock2338Halt.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
+      false,
+      '#1453 / L-113: slowUsed carryover after unblock must NEVER re-escalate to OPENCODE_MODEL_SLOW',
+    );
+    assert.equal(
+      postUnblock2338Halt.effects.some((e) => e.kind === 'add-label' && e.label === BRIDGE_CONFIG.needsOwnerLabel),
+      true,
+    );
+
+    // (a4) Layer B Merge Queue guards (openPr.inMergeQueue === true):
+    //      (1) pull_request.enqueued moves Running (In progress) -> In review with 0 dispatches;
+    //      (2) blocker.closed on a dependent whose PR is queued parks In review with 0 worker/comment;
+    //      (3) worker.failed(stage='open-pr') while PR is queued yields In review with 0 retry & 0 substantive increment;
+    //      (4) cron / pr.conflict / check_suite NEVER dispatch worker while PR is in Merge Queue!
+    const queuedPr2401 = {
+      prNumber: 2401,
+      headRef: 'agent/issue-2401',
+      headSha: shaN(22),
+      baseRef: 'main',
+      isDraft: false,
+      mergeable: 'CONFLICTING',
+      autoMergeEnabled: true,
+      inMergeQueue: true,
+      updatedAtMs: T0 - 10_000,
+      reviews: [],
+      checkRuns: [{ id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'failure' }],
+      comments: [],
+    };
+    const mqBaseSnap = {
+      issueNumber: 2401,
+      nodeId: 'I_2401',
+      state: 'OPEN',
+      stateReason: null,
+      isTask: true,
+      authorTrusted: true,
+      hasNeedsOwnerLabel: false,
+      openBlockedBy: [],
+      projectItemId: 'PVTI_2401',
+      projectStatus: 'In progress',
+      comments: [],
+      openPr: queuedPr2401,
+    };
+    const mqEnqueued = reconcileIssue(mqBaseSnap, { trigger: 'pr.enqueued', killSwitch: false, nowMs: T0 });
+    assert.equal(mqEnqueued.desiredStatus, 'In review');
+    assert.equal(
+      mqEnqueued.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'post-comment'),
+      false,
+    );
+    const mqBlockerClosed = reconcileIssue(
+      { ...mqBaseSnap, projectStatus: 'Backlog' },
+      { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(mqBlockerClosed.desiredStatus, 'In review');
+    assert.equal(
+      mqBlockerClosed.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'post-comment'),
+      false,
+    );
+    const mqOpenPrFailed = reconcileIssue(
+      {
+        ...mqBaseSnap,
+        comments: [
+          {
+            authorLogin: BOT_LOGINS.bridge,
+            body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'worker', issue: 2401, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:2401:1' })} -->`,
+            createdAtMs: T0 - 60_000,
+          },
+          {
+            authorLogin: BOT_LOGINS.worker,
+            body: `<!-- harness-v3:report ${JSON.stringify({ event: 'worker.failed', issue: 2401, attempt: 1, stage: 'open-pr', signature: 'gh006-mq', idempotency_key: 'worker:2401:1' })} -->`,
+            createdAtMs: T0 - 5_000,
+          },
+        ],
+      },
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(mqOpenPrFailed.desiredStatus, 'In review');
+    assert.equal(mqOpenPrFailed.reason, 'pr-in-merge-queue');
+    assert.equal(
+      mqOpenPrFailed.effects.some((e) => e.kind === 'dispatch-worker' || e.kind === 'dispatch-pm'),
+      false,
+    );
+    for (const trig of ['cron', 'pr.conflict', 'check_suite']) {
+      const mqProtected = reconcileIssue(mqBaseSnap, { trigger: trig, killSwitch: false, nowMs: T0 });
+      assert.equal(mqProtected.desiredStatus, 'In review');
+      assert.equal(
+        mqProtected.effects.some((e) => e.kind === 'dispatch-worker'),
+        false,
+        `Layer B MQ guard: ${trig} must NEVER dispatch worker while PR is in Merge Queue`,
+      );
+    }
 
     // (a2) Bug 2 (#1443) CodeQL bounce E2E on PR #2339:
     //      (1) Trusted worker codeql-blocked marker moves In review -> In progress + dispatches codeql-blocked:<sha12>;

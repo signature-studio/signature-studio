@@ -1395,6 +1395,85 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       normalizeFailureSignature('FAIL 2026-12-20T01:02:03Z abcdef1234 at file.ts:42:10 (150ms)'),
       'fail <ts> <sha> at file.ts:<loc> (<num>)',
     );
+    // Equivalence across timestamp, commit SHA, line number, and duration (raw failures dedupe identically!)
+    assert.equal(
+      normalizeFailureSignature('error at 2026-12-17T10:00:00Z sha deadbeef123 src/a.rs:42:5 123ms'),
+      normalizeFailureSignature('error at 2026-12-17T11:22:33Z sha cafebabe456 src/a.rs:99:1 888ms'),
+      'raw failures differing only in timestamp, SHA, line number, or duration must normalize identically',
+    );
+    const rawIdenticalComments = [
+      'error at 2026-12-17T10:00:00Z sha deadbeef123 src/a.rs:42:5 123ms',
+      'error at 2026-12-17T10:10:00Z sha cafebabe456 src/a.rs:99:1 888ms',
+      'error at 2026-12-17T10:20:00Z sha 1234567890a src/a.rs:12:9 45ms',
+      'error at 2026-12-17T10:30:00Z sha fedcba98765 src/a.rs:7:2 999ms',
+    ].flatMap((sig, idx) => [
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: idx + 1,
+          model_tier: 'primary',
+          idempotency_key: `worker:101:${idx + 1}`,
+        },
+        T0 - (20 - idx) * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: idx + 1,
+          stage: 'agent',
+          signature: sig,
+          idempotency_key: `worker:101:${idx + 1}`,
+        },
+        T0 - (20 - idx) * 60_000 + 5_000,
+      ),
+    ]);
+    assert.equal(
+      parseIssueTimeline(rawIdenticalComments, [], T0).consecutiveIdenticalFailures,
+      4,
+      '4 raw failures differing only in ts/sha/loc/ms must accumulate consecutiveIdenticalFailures === 4',
+    );
+    assert.equal(
+      reconcileIssue(makeSnap({ projectStatus: 'In progress', comments: rawIdenticalComments }), {
+        trigger: 'worker.failed',
+        killSwitch: false,
+        nowMs: T0,
+      }).effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
+      true,
+    );
+
+    // Concurrent webhook + cron duplicate worker dispatch marker with identical idempotency_key:
+    // MUST yield 1 attempt, 0 substantiveFailures increments, and 1 reason count (never ghost-counted!).
+    const dupDispatchComments = [
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 1,
+          model_tier: 'primary',
+          reason: `ci-failure:${SHA(1).slice(0, 12)}`,
+          idempotency_key: 'worker:101:1',
+        },
+        T0 - 60_000,
+      ),
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 101,
+          attempt: 1,
+          model_tier: 'primary',
+          reason: `ci-failure:${SHA(1).slice(0, 12)}`,
+          idempotency_key: 'worker:101:1',
+        },
+        T0 - 59_000,
+      ),
+    ];
+    const dupTl = parseIssueTimeline(dupDispatchComments, [], T0);
+    assert.equal(dupTl.maxAttempt, 1);
+    assert.equal(dupTl.substantiveFailures, 0, 'duplicate worker idempotency_key must never count as ghost failure');
+    assert.equal(dupTl.workerDispatchesByReason.get(`ci-failure:${SHA(1).slice(0, 12)}`), 1);
+
     const prTl = parsePrTimeline(
       [
         dispatchComment(
@@ -1437,6 +1516,33 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     assert.deepEqual(
       unblockedPaused.effects.map((e) => `${e.kind}:${e.status ?? ''}`),
       ['set-project-status:Ready'],
+    );
+
+    // Multi-blocker & mixed native + body-text blocker preservation:
+    // (1) Backlog task initially blocked by [2200, 2201]: after 2200 closes, openBlockedBy still holds [2201]
+    //     -> MUST stay Backlog with 0 worker dispatches until the final blocker closes!
+    const multiBlockerRemaining = reconcileIssue(makeSnap({ projectStatus: 'Backlog', openBlockedBy: [2201] }), {
+      trigger: 'blocker.closed',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(multiBlockerRemaining.desiredStatus, 'Backlog');
+    assert.deepEqual(
+      multiBlockerRemaining.effects,
+      [],
+      'closing 1 of 2 blockers ([2200, 2201] -> [2201]) must keep Backlog with 0 dispatches',
+    );
+    // (2) Mixed native (#200) + body-text (#100) task (#2340): closing native #200 keeps body-text #100 open
+    //     (verified in openBlockedBy: [100]) -> MUST stay Backlog with 0 dispatches!
+    const mixedNativeBodyRemaining = reconcileIssue(
+      makeSnap({ issueNumber: 2340, projectStatus: 'Backlog', openBlockedBy: [100] }),
+      { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(mixedNativeBodyRemaining.desiredStatus, 'Backlog');
+    assert.deepEqual(
+      mixedNativeBodyRemaining.effects,
+      [],
+      '#2340: closing native #200 while body-text blocker #100 remains open must keep Backlog with 0 dispatches',
     );
 
     // #1453 / L-113 slow_used carryover: a former-Halted task whose slow tier was ALREADY spent
@@ -2236,6 +2342,27 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     );
     assert.equal(closedAlreadyReplenishedKs.desiredStatus, 'Done');
     assert.deepEqual(closedAlreadyReplenishedKs.effects, []);
+
+    // Even when Project Status is ALREADY 'Done' (dropped webhook / failed dispatch-pm / Project automation),
+    // BOTH issue.closed AND cron with killSwitch=false emit dispatch-pm(replenish) when missing,
+    // and commentsTruncated fails closed without skipping replenish!
+    for (const trig of ['issue.closed', 'cron']) {
+      const doneNeedsReplenish = reconcileIssue(
+        makeSnap({ state: 'CLOSED', stateReason: 'completed', projectStatus: 'Done' }),
+        { trigger: trig, killSwitch: false, nowMs: T0 },
+      );
+      assert.equal(
+        doneNeedsReplenish.effects.some((e) => e.kind === 'dispatch-pm' && e.mode === 'replenish'),
+        true,
+        `${trig} on already-Done closed Task without replenish marker must dispatch pm replenish`,
+      );
+    }
+    const doneTruncated = reconcileIssue(
+      makeSnap({ state: 'CLOSED', stateReason: 'completed', projectStatus: 'Done', commentsTruncated: true }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(doneTruncated.reason, 'closed-comments-truncated-fail-closed');
+    assert.deepEqual(doneTruncated.effects, []);
 
     const closedResumed = reconcileIssue(closedSnap, {
       trigger: 'cron',

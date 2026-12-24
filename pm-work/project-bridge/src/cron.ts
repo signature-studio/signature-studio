@@ -168,8 +168,8 @@ export const reconcileClosedIssueWithDependents = async (
   const unblockedWorkers: number[] = [];
   let dependentUnblockDeferred = false;
 
-  // On cron Step 1, reconcile closedIssueNumber (pm replenish + Done) FIRST so dependent
-  // SubrequestBudgetError or permanent dependent errors can NEVER starve Done/replenish!
+  // On cron Step 1, reconcile closedIssueNumber (pm replenish + Done) first so dependent budget
+  // exhaustion or permanent dependent errors cannot block Done/replenish.
   let closedResult: Awaited<ReturnType<typeof reconcileLiveIssue>> | null = null;
   if (closedTrigger === "cron") {
     closedResult = await reconcileLiveIssue(token, env, closedIssueNumber, {
@@ -595,6 +595,7 @@ export const handleScheduled = async (
             fresh.openPr?.commentsTruncated ||
             fresh.openPrUnknown
           ) {
+            bucketErrors++;
             continue;
           }
           plan = reconcileIssue(fresh, { trigger: "cron", killSwitch: false, nowMs });

@@ -844,6 +844,172 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
         );
       },
     );
+
+    // Dependent-level unreadable blockedBy fail-closed (null node in blockedBy.nodes for #2400):
+    // (a) fetchBoardSnapshot keeps fail-closed sentinel openBlockedBy=[2400], holding #2400 in Backlog with 0 dispatches;
+    // (b) fetchLiveIssueSnapshot falls back to fetchOpenBlockedBy which rejects null blockedBy node (fail-closed throw);
+    // (c) recentClosedIssues page-0 alias surfaces already-Done completed trusted Tasks lacking pm replenish,
+    //     while skipping already-replenished Done Tasks!
+    await withMockFetch(
+      async (_url, init) => {
+        const q = String(JSON.parse(String(init.body)).query ?? '');
+        if (q.includes('issues(states: [OPEN]')) {
+          return Response.json({
+            data: {
+              repository: {
+                issues: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      id: 'I_2400',
+                      number: 2400,
+                      state: 'OPEN',
+                      body: 'Dependent with unreadable blockedBy',
+                      author: { __typename: 'User', login: 'pycabbage' },
+                      issueType: { name: 'Task' },
+                      labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      blockedBy: { pageInfo: { hasNextPage: false }, nodes: [null] },
+                      projectItems: {
+                        nodes: [
+                          {
+                            id: 'PVTI_2400',
+                            project: { id: BRIDGE_CONFIG.projectId },
+                            fieldValueByName: { name: 'Backlog' },
+                          },
+                        ],
+                      },
+                      comments: { totalCount: 0, nodes: [] },
+                    },
+                  ],
+                },
+                recentClosedIssues: {
+                  nodes: [
+                    {
+                      id: 'I_3001',
+                      number: 3001,
+                      state: 'CLOSED',
+                      stateReason: 'COMPLETED',
+                      author: { __typename: 'User', login: 'pycabbage' },
+                      issueType: { name: 'Task' },
+                      projectItems: {
+                        nodes: [
+                          {
+                            id: 'PVTI_3001',
+                            project: { id: BRIDGE_CONFIG.projectId },
+                            fieldValueByName: { name: 'Done' },
+                          },
+                        ],
+                      },
+                      comments: { totalCount: 0, nodes: [] },
+                    },
+                    {
+                      id: 'I_3002',
+                      number: 3002,
+                      state: 'CLOSED',
+                      stateReason: 'COMPLETED',
+                      author: { __typename: 'User', login: 'pycabbage' },
+                      issueType: { name: 'Task' },
+                      projectItems: {
+                        nodes: [
+                          {
+                            id: 'PVTI_3002',
+                            project: { id: BRIDGE_CONFIG.projectId },
+                            fieldValueByName: { name: 'Done' },
+                          },
+                        ],
+                      },
+                      comments: {
+                        totalCount: 1,
+                        nodes: [
+                          {
+                            author: { __typename: 'Bot', login: 'oc-bridge-for-signature-studio' },
+                            body: `<!-- harness-v3:dispatch ${JSON.stringify({ target: 'pm', issue: 3002, mode: 'replenish', idempotency_key: 'pm:replenish:3002' })} -->`,
+                            createdAt: new Date().toISOString(),
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          });
+        }
+        if (q.includes('pullRequests(states: [OPEN]')) {
+          return Response.json({
+            data: { repository: { pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+          });
+        }
+        if (q.includes('is:closed -status:Done')) {
+          return Response.json({
+            data: { node: { items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+          });
+        }
+        return Response.json({
+          data: { repository: { issue: { blockedBy: { pageInfo: { hasNextPage: false }, nodes: [null] } } } },
+        });
+      },
+      async () => {
+        const snap = await fetchBoardSnapshot('tok', { used: 0, limit: 20 });
+        assert.deepEqual(
+          snap.openIssues[0].openBlockedBy,
+          [2400],
+          'unreadable null blockedBy node on dependent #2400 must fail closed and never appear unblocked',
+        );
+        const held = reconcileIssue(snap.openIssues[0], {
+          trigger: 'blocker.closed',
+          killSwitch: false,
+          nowMs: 1_765_000_000_000,
+        });
+        assert.equal(held.desiredStatus, 'Backlog');
+        assert.deepEqual(held.effects, [], 'dependent #2400 with unreadable blockedBy must never dispatch worker');
+        assert.deepEqual(
+          snap.closedNeedsDone.map((c) => c.issueNumber),
+          [3001],
+          'recentClosedIssues must include already-Done unreplenished #3001 and skip already-replenished #3002',
+        );
+      },
+    );
+
+    await withMockFetch(
+      async (_url, init) => {
+        const q = String(JSON.parse(String(init.body)).query ?? '');
+        if (q.includes('issue(number: $num)')) {
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  id: 'I_2400',
+                  number: 2400,
+                  state: 'OPEN',
+                  stateReason: null,
+                  body: 'Dependent',
+                  author: { __typename: 'User', login: 'pycabbage' },
+                  issueType: { name: 'Task' },
+                  labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  blockedBy: { pageInfo: { hasNextPage: false }, nodes: [null] },
+                  projectItems: { nodes: [] },
+                  comments: { totalCount: 0, nodes: [] },
+                },
+                pullRequests: { nodes: [] },
+              },
+            },
+          });
+        }
+        return Response.json({
+          data: {
+            repository: { issue: { blockedBy: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [null] } } },
+          },
+        });
+      },
+      async () => {
+        await assert.rejects(
+          () => fetchLiveIssueSnapshot('tok', 2400),
+          /null|unreadable/i,
+          'fetchLiveIssueSnapshot must fail closed on null blockedBy node',
+        );
+      },
+    );
   });
 
   it('executeEffects guards dispatch-worker against live queued PRs and uses 1-mutation Project status update when projectItemId known', async () => {

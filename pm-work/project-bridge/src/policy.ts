@@ -248,6 +248,14 @@ export const parseIssueTimeline = (
   let lastResetAt = 0;
   const workerDispatchesByReason = new Map<string, number>();
 
+  const isRunInFlightAt = (ts: number): boolean =>
+    (lastWorkerDispatch !== null &&
+      !lastWorkerDispatch.completed &&
+      ts - lastWorkerDispatch.createdAtMs <= FSM_THRESHOLDS.staleRecoveryMs) ||
+    (lastPmDecomposeDispatch !== null &&
+      !lastPmDecomposeDispatch.completed &&
+      ts - lastPmDecomposeDispatch.createdAtMs < FSM_THRESHOLDS.pmActiveWindowMs);
+
   const resetCycle = (preserveSlowUsed: boolean, ts: number) => {
     substantiveFailures = 0;
     lastFailureSignature = null;
@@ -263,8 +271,10 @@ export const parseIssueTimeline = (
     hasHaltComment = false;
     pendingDeferredPrFixReason = null;
     workerDispatchesByReason.clear();
-    if (lastWorkerDispatch) lastWorkerDispatch.completed = true;
-    if (lastPmDecomposeDispatch) lastPmDecomposeDispatch.completed = true;
+    if (!isRunInFlightAt(ts)) {
+      if (lastWorkerDispatch) lastWorkerDispatch.completed = true;
+      if (lastPmDecomposeDispatch) lastPmDecomposeDispatch.completed = true;
+    }
     // Always advance the CR cutoff so prior-cycle CHANGES_REQUESTED reviews do not carry over
     // into a fresh unblock/decompose/reset cycle (while preserveSlowUsed keeps slowUsed=true per L-113).
     lastResetAt = ts;
@@ -272,14 +282,6 @@ export const parseIssueTimeline = (
       slowUsed = false;
     }
   };
-
-  const isRunInFlightAt = (ts: number): boolean =>
-    (lastWorkerDispatch !== null &&
-      !lastWorkerDispatch.completed &&
-      ts - lastWorkerDispatch.createdAtMs <= FSM_THRESHOLDS.staleRecoveryMs) ||
-    (lastPmDecomposeDispatch !== null &&
-      !lastPmDecomposeDispatch.completed &&
-      ts - lastPmDecomposeDispatch.createdAtMs < FSM_THRESHOLDS.pmActiveWindowMs);
 
   for (const c of ordered) {
     const login = c.authorLogin;
@@ -316,6 +318,16 @@ export const parseIssueTimeline = (
       const d = parseDispatchMarker(trimmed);
       if (!d) continue;
       if (d.target === "worker") {
+        // Concurrent webhook + cron race can occasionally post the exact same idempotency_key twice;
+        // deduplicate here so it never counts as a superseded ghost failure or inflates reason caps.
+        if (
+          d.idempotency_key &&
+          lastWorkerDispatch &&
+          !lastWorkerDispatch.completed &&
+          d.idempotency_key === lastWorkerDispatch.idempotencyKey
+        ) {
+          continue;
+        }
         pendingDeferredPrFixReason = null;
         const attempt = d.attempt ?? maxAttempt + 1;
         if (attempt > maxAttempt) maxAttempt = attempt;
@@ -771,25 +783,22 @@ export const reconcileIssue = (
     }
     const isReplenishableTask =
       snap.stateReason === "completed" && snap.isTask && snap.authorTrusted;
-    // Fail closed if comments are truncated on a non-Done completed trusted Task: we cannot prove
-    // whether pm replenish was already dispatched, so never mark Done prematurely.
-    if (isReplenishableTask && snap.commentsTruncated && snap.projectStatus !== "Done") {
+    // Fail closed if comments are truncated on a completed trusted Task (even if Project Status
+    // is already Done): we cannot prove whether pm replenish was already dispatched.
+    if (isReplenishableTask && snap.commentsTruncated) {
       return {
         desiredStatus: snap.projectStatus,
         effects,
         reason: "closed-comments-truncated-fail-closed",
       };
     }
-    // Emit pm replenish BEFORE set-project-status("Done") regardless of trigger whenever a completed
-    // trusted Task has not yet been replenished. While killSwitch is ON, defer BOTH replenish and
-    // Done — and if Project Status was already set to "Done" (or unset) before the webhook ran, park
-    // it in "In review" so cron Step 1's `is:closed -status:Done` scan is guaranteed to pick it up
-    // after resume, dispatch `pm replenish`, and immediately restore "Done"!
+    // Emit pm replenish BEFORE set-project-status("Done") regardless of trigger or existing Done
+    // status whenever a completed trusted Task has not yet been replenished (backed by cron's
+    // recentClosedIssues scan when status was already Done). While killSwitch is ON, defer BOTH
+    // replenish and Done (parking Done/unset cards in "In review") so cron Step 1 picks them up!
     const needsReplenish =
       isReplenishableTask && !snap.commentsTruncated && !timeline.hasReplenishDispatch;
-    const shouldReplenishNow =
-      needsReplenish && (trigger === "issue.closed" || snap.projectStatus !== "Done");
-    if (shouldReplenishNow && !killSwitch) {
+    if (needsReplenish && !killSwitch) {
       effects.push({
         kind: "dispatch-pm",
         mode: "replenish",
@@ -797,7 +806,7 @@ export const reconcileIssue = (
         idempotencyKey: `pm:replenish:${snap.issueNumber}`,
       });
     }
-    const deferDoneForKillSwitchReplenish = killSwitch && shouldReplenishNow;
+    const deferDoneForKillSwitchReplenish = killSwitch && needsReplenish;
     if (deferDoneForKillSwitchReplenish) {
       const parkedStatus: ProjectStatus =
         snap.projectStatus && snap.projectStatus !== "Done" ? snap.projectStatus : "In review";

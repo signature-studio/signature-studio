@@ -1164,6 +1164,7 @@ export const fetchBoardSnapshot = async (
   budget: SubrequestBudget,
 ): Promise<BoardSnapshot> => {
   const rawIssuesByNum = new Map<number, GqlIssueNode>();
+  const recentClosedRaw: GqlIssueNode[] = [];
   let issueCursor: string | null = null;
   let openIssuesTruncated = false;
   for (let p = 0; p < CRON_LIMITS.maxOpenIssuePages; p++) {
@@ -1171,10 +1172,41 @@ export const fetchBoardSnapshot = async (
       openIssuesTruncated = true;
       break;
     }
+    // Bundle recentClosedIssues on page 0 at 0 extra subrequests so closed completed trusted Tasks
+    // whose Project Status is already "Done" (dropped webhook / failed dispatch-pm) still get replenished!
+    const closedAlias =
+      p === 0
+        ? `recentClosedIssues: issues(states: [CLOSED], first: 15, orderBy: { field: UPDATED_AT, direction: DESC }) {
+            nodes {
+              id
+              number
+              state
+              stateReason
+              author { __typename login }
+              issueType { name }
+              projectItems(first: 5) {
+                nodes {
+                  id
+                  project { id }
+                  fieldValueByName(name: "Status") {
+                    ... on ProjectV2ItemFieldSingleSelectValue { name optionId }
+                  }
+                }
+              }
+              comments(last: 15) {
+                totalCount
+                nodes { author { __typename login } body createdAt }
+              }
+            }
+          }`
+        : "";
     const data: {
       repository?: {
         issues?: {
           pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+          nodes?: Array<GqlIssueNode | null>;
+        } | null;
+        recentClosedIssues?: {
           nodes?: Array<GqlIssueNode | null>;
         } | null;
       } | null;
@@ -1208,6 +1240,7 @@ export const fetchBoardSnapshot = async (
               }
             }
           }
+          ${closedAlias}
         }
       }`,
       { owner: BRIDGE_CONFIG.owner, repo: BRIDGE_CONFIG.repo, cursor: issueCursor },
@@ -1217,6 +1250,11 @@ export const fetchBoardSnapshot = async (
     for (const n of conn?.nodes ?? []) {
       if (n && typeof n.number === "number" && !rawIssuesByNum.has(n.number)) {
         rawIssuesByNum.set(n.number, n);
+      }
+    }
+    if (p === 0) {
+      for (const cn of data.repository?.recentClosedIssues?.nodes ?? []) {
+        if (cn && typeof cn.number === "number") recentClosedRaw.push(cn);
       }
     }
     if (!conn?.pageInfo?.hasNextPage) break;
@@ -1401,6 +1439,33 @@ export const fetchBoardSnapshot = async (
     closedCursor = itemsConn.pageInfo.endCursor;
   }
 
+  // Backstop for closed completed trusted Tasks whose Project Status is ALREADY "Done" (e.g., dropped
+  // issue.closed webhook, failed dispatch-pm POST, or premature Project automation) and lack a pm replenish marker.
+  for (const cn of recentClosedRaw) {
+    if (typeof cn.number !== "number" || typeof cn.id !== "string") continue;
+    if (seenClosedNums.has(cn.number)) continue;
+    if (cn.state?.toUpperCase() !== "CLOSED") continue;
+    if (cn.stateReason?.toUpperCase() !== "COMPLETED") continue;
+    if (cn.issueType?.name !== "Task") continue;
+    if (!isTrustedTaskAuthor(normalizeGraphqlActorLogin(cn.author))) continue;
+    const mapped = mapGqlComments(cn.comments?.nodes);
+    const hasReplenish = mapped.some(
+      (c) =>
+        c.authorLogin === BOT_LOGINS.bridge &&
+        c.body.trimStart().startsWith(BRIDGE_CONFIG.dispatchMarkerPrefix) &&
+        c.body.includes('"target":"pm"') &&
+        c.body.includes('"mode":"replenish"'),
+    );
+    if (hasReplenish) continue;
+    const { projectItemId } = extractProjectInfo(cn);
+    seenClosedNums.add(cn.number);
+    closedNeedsDone.push({
+      issueNumber: cn.number,
+      nodeId: cn.id,
+      projectItemId: projectItemId ?? "",
+    });
+  }
+
   const openIssueNums = new Set<number>(
     rawIssues.map((i) => i.number).filter((n): n is number => typeof n === "number"),
   );
@@ -1456,9 +1521,12 @@ export const fetchBoardSnapshot = async (
   for (const node of rawIssues) {
     if (typeof node.number !== "number") continue;
     const bbNodes = node.blockedBy?.nodes;
-    const bbTruncated = !Array.isArray(bbNodes) || node.blockedBy?.pageInfo?.hasNextPage === true;
+    const bbUnreadable =
+      !Array.isArray(bbNodes) ||
+      node.blockedBy?.pageInfo?.hasNextPage === true ||
+      bbNodes.some((b) => !b || typeof b.number !== "number" || b.number <= 0);
     const knownClosed = new Set<number>();
-    if (!bbTruncated) {
+    if (!bbUnreadable) {
       for (const b of bbNodes) {
         if (b && typeof b.number === "number" && b.state?.toUpperCase() === "CLOSED") {
           knownClosed.add(b.number);
@@ -1493,10 +1561,13 @@ export const fetchBoardSnapshot = async (
   for (const node of rawIssues) {
     if (typeof node.number !== "number") continue;
     const bbNodes = node.blockedBy?.nodes;
-    const bbTruncated = !Array.isArray(bbNodes) || node.blockedBy?.pageInfo?.hasNextPage === true;
+    const bbUnreadable =
+      !Array.isArray(bbNodes) ||
+      node.blockedBy?.pageInfo?.hasNextPage === true ||
+      bbNodes.some((b) => !b || typeof b.number !== "number" || b.number <= 0);
     const openBlockers = new Set<number>();
-    if (bbTruncated) {
-      // Fail closed in cron batch if blockedBy > 30: keep sentinel so it's never wrongly launched.
+    if (bbUnreadable) {
+      // Fail closed in cron batch if blockedBy is truncated or contains null/unreadable nodes.
       openBlockers.add(node.number);
     } else {
       for (const b of bbNodes) {
@@ -1506,7 +1577,7 @@ export const fetchBoardSnapshot = async (
       }
     }
     const knownClosedBlockers = new Set<number>();
-    if (!bbTruncated) {
+    if (!bbUnreadable) {
       for (const b of bbNodes) {
         if (b && typeof b.number === "number" && b.state?.toUpperCase() === "CLOSED") {
           knownClosedBlockers.add(b.number);
