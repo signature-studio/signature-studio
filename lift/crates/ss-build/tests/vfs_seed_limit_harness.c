@@ -164,7 +164,18 @@ int32_t ss_rt_path_parse(const uint16_t *s, size_t len, int32_t wild, const ss_r
     return 0;
 }
 
-int main(void)
+/* With a path argument (ASCII), the last write time of that path on the volume is printed after a good seeding (Issue #3077). */
+int main(int argc, char **argv)
 {
-    return vfs_seed_from_env() == 0 ? 0 : 1;
+    uint16_t w[256];
+    uint32_t attrs;
+    uint64_t ct, at, wt, size;
+    size_t n;
+    if (vfs_seed_from_env() != 0) return 1;
+    if (argc < 2) return 0;
+    for (n = 0; argv[1][n] && n < 255; n++) w[n] = (uint16_t)(unsigned char)argv[1][n];
+    w[n] = 0;
+    if (ss_vfs_path_stat("GetFileAttributesExW", w, n, &attrs, &ct, &at, &wt, &size) != 0) return 1;
+    printf("wt %llu\n", (unsigned long long)wt);
+    return 0;
 }

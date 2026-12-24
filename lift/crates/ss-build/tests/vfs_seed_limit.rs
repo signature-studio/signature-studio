@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The start-up of the seeding neither reads nor hashes a file of the list (#1345), so the SHA-256 field is all zeros here and is never checked.
 const SHA256_UNCHECKED: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -75,6 +76,26 @@ fn seed_one_file(bin: &Path, root: &Path, name: &str, size: u64) -> Output {
         .expect("run the vfs_seed harness")
 }
 
+/// Issue #3077: like seed_one_file, with the host file's modification time set to `mtime`. The harness prints the write time of the file on the volume.
+fn seed_one_file_probed(bin: &Path, root: &Path, name: &str, mtime: SystemTime) -> Output {
+    let host = fs::File::create(root.join(name)).expect("create the host file");
+    host.set_len(3).expect("make the host file 3 bytes");
+    host.set_modified(mtime).expect("set the host file's modification time");
+    drop(host);
+    let list = root.join("seed.tsv");
+    fs::write(
+        &list,
+        format!("C:\\Program Files\\Shared\\{name}\t{name}\t{SHA256_UNCHECKED}\n"),
+    )
+    .expect("write the seed list");
+    Command::new(bin)
+        .arg(format!("C:\\Program Files\\Shared\\{name}"))
+        .env("SS_VFS_SEED", &list)
+        .env("SS_VFS_SEED_ROOT", root)
+        .output()
+        .expect("run the vfs_seed harness")
+}
+
 /// Issue #2893: the largest host file of a seed row is 128 MiB (vfs_seed.h VS_MAX_FILE_BYTES; it was 64 MiB, and the shared core of an external plugin is 76,642,304 bytes).
 /// A sparse file of that size is put on the volume, and the seeding finishes.
 #[test]
@@ -119,5 +140,54 @@ fn a_seed_file_over_128_mib_is_refused_by_its_name() {
     assert!(
         !stdout.contains("vfs seed: done"),
         "a refused list must not finish:\n{stdout}",
+    );
+}
+
+/// Issue #3077: the browser host reports a modification time of 0 when it does not know one. A seed file with that time is dated the volume's
+/// clock start (SS_VFS_CLOCK_START, 2021-01-01T00:00:00Z), not 1970-01-01, whose time_t 0 makes the kHs Filter loader take the absent debug core.
+/// A seed file with a modification time keeps it: FILETIME = Unix seconds * 10^7 + 116,444,736,000,000,000.
+#[test]
+fn a_seed_file_without_a_modification_time_is_dated_the_clock_start() {
+    let dir = scratch("mtime");
+    let root = fs::canonicalize(&dir.0).expect("canonicalize the scratch directory");
+    let bin = compile_harness(&root);
+
+    let run = seed_one_file_probed(&bin, &root, "unknown-time.core_64", UNIX_EPOCH);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "the seeding must finish (status {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        run.status,
+    );
+    assert!(
+        stdout.contains("wt 132539328000000000"),
+        "a seed file with mtime 0 must be dated SS_VFS_CLOCK_START (132539328000000000):\n{stdout}",
+    );
+}
+
+/// Issue #3077: the modification time of a seed file that has one is kept (1,700,000,000 Unix seconds = 133444736000000000 FILETIME ticks).
+#[test]
+fn a_seed_file_with_a_modification_time_keeps_it() {
+    let dir = scratch("keep-mtime");
+    let root = fs::canonicalize(&dir.0).expect("canonicalize the scratch directory");
+    let bin = compile_harness(&root);
+
+    let run = seed_one_file_probed(
+        &bin,
+        &root,
+        "dated.core_64",
+        UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "the seeding must finish (status {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        run.status,
+    );
+    assert!(
+        stdout.contains("wt 133444736000000000"),
+        "a seed file with mtime 1700000000 must keep it (133444736000000000):\n{stdout}",
     );
 }

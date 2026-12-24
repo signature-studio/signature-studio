@@ -1,5 +1,5 @@
 /* The virtual standard cursor (docs/decisions/0059-virtual-cursors.md; the pages read are listed there and in
- * docs/investigations/loadcursor-caller.md). Stateless. One identifier is answered; every other argument stops the run
+ * docs/investigations/loadcursor-caller.md). Stateless. The fourteen standard identifiers are answered; every other argument stops the run
  * through ss_stop (ss_env.h). Nothing here reads the host: no cursor, no theme, no mouse setting, no display, no resource
  * file, no clock, no thread. */
 #include <stdint.h>
@@ -10,11 +10,11 @@
 #include "ss_cursor.h"
 #include "ss_monitor.h"
 
-/* The thirteen identifiers of the guest's LoadImageW(NULL, ...) calls (decision 0061). */
+/* The fourteen identifiers of the guest's LoadCursorW(NULL, ...) and LoadImageW(NULL, ...) calls (decision 0061). */
 static const uint32_t image_ids[] = {
     SS_CURSOR_IDC_ARROW, SS_CURSOR_IDC_IBEAM, SS_CURSOR_IDC_WAIT, SS_CURSOR_IDC_CROSS, SS_CURSOR_IDC_UPARROW,
     SS_CURSOR_IDC_SIZENWSE, SS_CURSOR_IDC_SIZENESW, SS_CURSOR_IDC_SIZEWE, SS_CURSOR_IDC_SIZENS, SS_CURSOR_IDC_SIZEALL,
-    SS_CURSOR_IDC_NO, SS_CURSOR_IDC_APPSTARTING, SS_CURSOR_IDC_HELP,
+    SS_CURSOR_IDC_NO, SS_CURSOR_IDC_HAND, SS_CURSOR_IDC_APPSTARTING, SS_CURSOR_IDC_HELP,
 };
 
 static uint64_t std_handle(uint32_t idc)
@@ -73,8 +73,7 @@ int ss_cursor_is_shared_handle(uint64_t h)
 
 uint32_t ss_cursor_idc_of(uint64_t h)
 {
-    if (h == ss_cursor_handle_of(SS_CURSOR_IDC_ARROW)) return SS_CURSOR_IDC_ARROW;
-    return 0;
+    return ss_cursor_image_idc_of(h);
 }
 
 /* user32!LoadCursorW: HCURSOR f(HINSTANCE hInstance rcx, LPCWSTR lpCursorName rdx). Learn (LoadCursorW): with hInstance NULL,
@@ -82,7 +81,8 @@ uint32_t ss_cursor_idc_of(uint64_t h)
  * failure; "The LoadCursor function loads the cursor resource only if it has not been loaded; otherwise, it retrieves the
  * handle to the existing resource" (one handle for every call). Learn (About Cursors): IDC_ARROW is MAKEINTRESOURCE(32512);
  * LoadCursor "always uses LR_SHARED internally regardless of the instance parameter", so the handle is shared and is not
- * passed to DestroyCursor by its owner. Only IDC_ARROW is answered (the one identifier of the guest's static call sites).
+ * passed to DestroyCursor by its owner. The fourteen standard identifiers are answered (ss_cursor_image_handle_of; IDC_ARROW is
+ * the one of the first guest call sites, IDC_HAND the one of HeartCore.core_64, Issue #3077).
  * A non-NULL hInstance needs the resources of a module (the guest's other call sites do that, with a string name); a string
  * name and another identifier are not answered: all stop. The whole 64 bits of rcx and rdx are compared (a value of rdx that
  * has bits above the low 16 is a pointer to a name, not an identifier: Learn IS_INTRESOURCE). The last error is left alone. */
@@ -96,17 +96,18 @@ void ss_imp_LoadCursorW(void)
     char why[160];
 
     if (inst != 0) {
-        if (ss_cursor_load_named == NULL) ss_stop(api, "hInstance is not NULL: cursor resources of a module are not implemented (decision 0059; only IDC_ARROW is answered)");
+        if (ss_cursor_load_named == NULL) ss_stop(api, "hInstance is not NULL: cursor resources of a module are not implemented (decision 0059; only the standard identifiers are answered)");
         (void)ss_cursor_load_named(api, inst, name, &h);
         R[0] = h;
         return;
     }
     if ((name >> 16) != 0) ss_stop(api, "lpCursorName is a pointer to a name, not an integer identifier: not answered (decision 0059)");
-    if (name != SS_CURSOR_IDC_ARROW) {
-        snprintf(why, sizeof why, "lpCursorName MAKEINTRESOURCE(%u) is not IDC_ARROW (32512): not answered (decision 0059)", (unsigned)name);
+    h = ss_cursor_image_handle_of((uint32_t)name);
+    if (h == 0) {
+        snprintf(why, sizeof why, "lpCursorName MAKEINTRESOURCE(%u) is not one of the fourteen standard cursors (IDC_*): not answered (decision 0059)", (unsigned)name);
         ss_stop(api, why);
     }
-    R[0] = ss_cursor_handle_of((uint32_t)name);
+    R[0] = h;
 }
 
 /* user32!GetClipCursor (decision 0098, PROVISIONAL): BOOL f(LPRECT lpRect rcx). Learn (GetClipCursor): "A pointer to a RECT structure that

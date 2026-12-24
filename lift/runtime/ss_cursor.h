@@ -1,4 +1,4 @@
-/* The virtual standard cursor: user32!LoadCursorW(NULL, IDC_ARROW) (docs/decisions/0059-virtual-cursors.md; the pages read and
+/* The virtual standard cursor: user32!LoadCursorW(NULL, IDC_*) (docs/decisions/0059-virtual-cursors.md; the pages read and
  * the source of every number are listed there and in docs/investigations/loadcursor-caller.md). Same convention as
  * ss_imports.h: arguments in R[1] (rcx), R[2] (rdx); the Win32 return value in R[0]; the guest return address stays on the
  * stack for the caller's ret. Stateless: a handle is a pure function of the IDC_ identifier, so there is no thread rule.
@@ -6,15 +6,15 @@
  * Nothing is read from the host: no cursor, no theme, no mouse settings, no display, no module resource. The handle value is a
  * value of this lift environment (no page gives one), fixed, so that a run does not depend on the machine it runs on.
  *
- * Only the form the guest uses is answered: hInstance NULL and lpCursorName IDC_ARROW. Every other argument (a non-NULL
- * hInstance, a string name, another identifier) stops the run through ss_stop (ss_env.h): "fle: LoadCursorW: <why>" and
+ * Answered: hInstance NULL and lpCursorName one of the fourteen standard identifiers (ss_cursor_image_handle_of). Every other argument (a
+ * non-NULL hInstance, a string name, another identifier) stops the run through ss_stop (ss_env.h): "fle: LoadCursorW: <why>" and
  * abort(). A value is never made up for it. */
 #ifndef SS_CURSOR_H
 #define SS_CURSOR_H
 
 #include <stdint.h>
 
-/* Learn "About Cursors": IDC_ARROW is MAKEINTRESOURCE(32512) (OFFICIAL). It is the only identifier answered. */
+/* Learn "About Cursors": IDC_ARROW is MAKEINTRESOURCE(32512) (OFFICIAL). It is one of the fourteen identifiers answered (ss_cursor_image_handle_of). */
 #define SS_CURSOR_IDC_ARROW 32512
 
 /* Handles of the virtual standard cursors (decision 0059, a PROVISIONAL choice): SS_CURSOR_HANDLE_BASE + 4 * (idc - 32512 + 1),
@@ -28,9 +28,9 @@
 #define SS_CURSOR_HANDLE_BASE UINT64_C(0x7FCA0000)
 #define SS_CURSOR_REGION_SIZE UINT64_C(0x00100000)
 
-/* The other twelve standard cursors that the guest loads through user32!LoadImageW(NULL, IDC_*, IMAGE_CURSOR, 32, 32,
- * LR_SHARED) (decision 0061; ss_loadimage.c). Learn "About Cursors" (OFFICIAL) gives the numbers. LoadCursorW still answers
- * IDC_ARROW only (decision 0059): the guest calls LoadCursorW for no other identifier. */
+/* The other thirteen standard cursors that the guest loads through user32!LoadCursorW(NULL, IDC_*) or user32!LoadImageW(NULL, IDC_*, IMAGE_CURSOR,
+ * 32, 32, LR_SHARED) (decision 0061; ss_loadimage.c). Learn "About Cursors" (OFFICIAL) gives the numbers. IDC_HAND is loaded with LoadCursorW by
+ * the HeartCore.core_64 of kHs Filter (Issue #3077), so both functions answer the same fourteen identifiers (ss_cursor_image_handle_of). */
 #define SS_CURSOR_IDC_IBEAM       32513
 #define SS_CURSOR_IDC_WAIT        32514
 #define SS_CURSOR_IDC_CROSS       32515
@@ -41,6 +41,7 @@
 #define SS_CURSOR_IDC_SIZENS      32645
 #define SS_CURSOR_IDC_SIZEALL     32646
 #define SS_CURSOR_IDC_NO          32648
+#define SS_CURSOR_IDC_HAND        32649
 #define SS_CURSOR_IDC_APPSTARTING 32650
 #define SS_CURSOR_IDC_HELP        32651
 
@@ -72,9 +73,9 @@ typedef struct {
  * stops by name (the page defines no failure for it). */
 void ss_imp_GetClipCursor(void);
 
-/* Inspection (for tests and tools; pure, none of them moves any state). The handle that LoadCursorW answers for an IDC_
- * identifier (0 when that identifier is not answered), and the identifier of a handle that LoadCursorW answers (0 when h is
- * not such a handle). */
+/* Inspection (for tests and tools; pure, none of them moves any state). The handle of IDC_ARROW (0 for any other identifier;
+ * the other standard identifiers are in ss_cursor_image_handle_of), and the identifier of a handle that LoadCursorW answers
+ * (ss_cursor_image_idc_of; 0 when h is not such a handle). */
 uint64_t ss_cursor_handle_of(uint32_t idc);
 uint32_t ss_cursor_idc_of(uint64_t h);
 
@@ -84,9 +85,9 @@ uint32_t ss_cursor_idc_of(uint64_t h);
  * stateless (a handle is a function of the arguments), so this says "has the form", not "was issued". Else 0. */
 int ss_cursor_is_shared_handle(uint64_t h);
 
-/* The same for the thirteen identifiers that LoadImageW(NULL, ...) answers (IDC_ARROW and the twelve above; 0 for any other
- * identifier, IDC_HAND included: the guest loads IDC_HAND only from its own module). The handle of an identifier is the one
- * formula of ss_cursor_handle_of, so IDC_ARROW has the same handle in LoadCursorW and in LoadImageW (decision 0061). */
+/* The same for the fourteen identifiers that LoadCursorW(NULL, ...) and LoadImageW(NULL, ...) answer (IDC_ARROW and the thirteen above; 0 for
+ * any other identifier). The handle of an identifier is the one formula of ss_cursor_handle_of, so IDC_ARROW has the same handle in LoadCursorW
+ * and in LoadImageW (decision 0061). */
 uint64_t ss_cursor_image_handle_of(uint32_t idc);
 uint32_t ss_cursor_image_idc_of(uint64_t h);
 

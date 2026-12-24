@@ -486,7 +486,12 @@ static int vs_put_lazy_file(const char *list, vs_entry *e, size_t *ndirs)
     if (id != (int)vl_n_streams) return vs_fail(list, e->line, "the volume cannot take the file %s (%d)", e->guest, id);
     vl_n_streams++;
     ss_vfs_lazy_set_reader(vl_read, NULL);
-    ft = (uint64_t)st.st_mtime * UINT64_C(10000000) + UINT64_C(116444736000000000);
+    /* The browser's host stat answers 0 for a time it does not know (app/src/engine/hostfiles.ts writeStat), so in the browser every seed
+     * file arrives here with st_mtime 0. Stored as 1970-01-01 (time_t 0), HeartCore.core_64 loses the kHs Filter loader's signed compare
+     * (khs_filter.dll, Issue #3077: cmp at VA 0x180001755, cmovg at 0x180001766) to the absent HeartCore_d.core_64, which counts as 0. So such a
+     * file is dated the time the volume gives every file it creates (SS_VFS_CLOCK_START, ss_vfs.h): 2021-01-01 instead of 1970-01-01 for every
+     * browser seed file. A native stat with a time keeps it. */
+    ft = st.st_mtime != 0 ? (uint64_t)st.st_mtime * UINT64_C(10000000) + UINT64_C(116444736000000000) : SS_VFS_CLOCK_START;
     vs_wide(w, e->guest, strlen(e->guest));
     rc = ss_vfs_put_lazy_file(w, (unsigned)id, 0, (uint64_t)st.st_size, VL_ATTR_ARCHIVE, ft);
     if (rc != 0) return vs_fail(list, e->line, "file %s: the volume answered %d", e->guest, rc);

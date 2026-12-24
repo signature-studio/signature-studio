@@ -8,7 +8,7 @@
  * resource directory, to check that an RT_GROUP_CURSOR exists (ss_res.h). No cursor image or hot spot is read.
  *
  * Two forms are answered:
- *  (a) hInst NULL, name MAKEINTRESOURCE(one of the 13 standard IDC_ identifiers the guest loads): the handle of that cursor in
+ *  (a) hInst NULL, name MAKEINTRESOURCE(one of the 14 standard IDC_ identifiers the guest loads): the handle of that cursor in
  *      ss_cursor.h (the same one LoadCursorW(NULL, IDC_ARROW) gives for IDC_ARROW);
  *  (b) hInst the lifted DLL (0x400000), name MAKEINTRESOURCE(32762..32767) (RT_GROUP_CURSOR ids of the DLL): a handle in the
  *      region below.
