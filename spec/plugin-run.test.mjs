@@ -906,13 +906,18 @@ try {
     fs.mkdirSync(out1);
     const madeTpl = sceneProjectFor('FL Studio Mobile Rack', [root1], out1, { kind: 'generator' });
     const madeTplParsed = madeTpl ? flp.parseFlp(fs.readFileSync(madeTpl.project)) : null;
-    ok('sceneProjectFor (Wave 12): kind=generator picks Data/Templates project with fewest native generators & smallest size, preserving 212 and stripping 213',
+    const madeTplGenAt = madeTplParsed ? flp.generatorPluginsOf(madeTplParsed.events)[0] : -1;
+    const madeTplNotes = madeTplParsed ? flp.patternNotesOf(madeTplParsed.events) : [];
+    ok('sceneProjectFor (Wave 12): kind=generator picks Data/Templates project with fewest native generators & smallest size, preserving 212, stripping 213, and injecting isolated Pattern Mode notes for the replaced channel',
       madeTpl !== null && path.basename(madeTpl.template) === '04-one-gen-small.flp' &&
-      flp.nameOf(madeTplParsed.events[2].data) === 'FL Studio Mobile Rack' &&
-      madeTplParsed.events[3].id === flp.EV_NEW_PLUGIN &&
-      madeTplParsed.events[3].data.equals(nativeGen1) &&
-      !madeTplParsed.events.some((e) => e.id === flp.EV_PLUGIN_PARAMS),
-      JSON.stringify(madeTpl));
+      madeTplGenAt >= 0 &&
+      flp.nameOf(madeTplParsed.events[madeTplGenAt].data) === 'FL Studio Mobile Rack' &&
+      madeTplParsed.events[madeTplGenAt + 1].id === flp.EV_NEW_PLUGIN &&
+      madeTplParsed.events[madeTplGenAt + 1].data.equals(nativeGen1) &&
+      !madeTplParsed.events.some((e) => e.id === flp.EV_PLUGIN_PARAMS) &&
+      madeTpl.notes?.channelId === 0 && madeTpl.notes?.pattern === 1 && madeTpl.notes?.noteCount === 4 &&
+      madeTplNotes.length === 4 && madeTplNotes.every((n) => n.pattern === 1 && n.channel === 0 && n.key === 60 && n.velocity > 0),
+      JSON.stringify({ madeTpl, madeTplGenAt, madeTplNotes }));
 
     // Data/Demo projects fallback when Data/Templates has zero generator templates
     const root2 = path.join(tmpK, 'root2');
@@ -925,12 +930,17 @@ try {
     fs.mkdirSync(out2);
     const madeDemo = sceneProjectFor('FL Studio Mobile Rack', [root2], out2, { kind: 'generator' });
     const madeDemoParsed = madeDemo ? flp.parseFlp(fs.readFileSync(madeDemo.project)) : null;
-    ok('sceneProjectFor (Wave 12): kind=generator falls back to Data/Demo projects when Data/Templates has no native generator',
+    const madeDemoGenAt = madeDemoParsed ? flp.generatorPluginsOf(madeDemoParsed.events)[0] : -1;
+    const madeDemoNotes = madeDemoParsed ? flp.patternNotesOf(madeDemoParsed.events) : [];
+    ok('sceneProjectFor (Wave 12): kind=generator falls back to Data/Demo projects when Data/Templates has no native generator and injects Pattern Mode notes',
       madeDemo !== null && path.basename(madeDemo.template) === 'demo-one-gen.flp' &&
-      flp.nameOf(madeDemoParsed.events[2].data) === 'FL Studio Mobile Rack' &&
-      madeDemoParsed.events[3].data.equals(nativeGen1) &&
-      !madeDemoParsed.events.some((e) => e.id === flp.EV_PLUGIN_PARAMS),
-      JSON.stringify(madeDemo));
+      madeDemoGenAt >= 0 &&
+      flp.nameOf(madeDemoParsed.events[madeDemoGenAt].data) === 'FL Studio Mobile Rack' &&
+      madeDemoParsed.events[madeDemoGenAt + 1].data.equals(nativeGen1) &&
+      !madeDemoParsed.events.some((e) => e.id === flp.EV_PLUGIN_PARAMS) &&
+      madeDemo.notes?.channelId === 0 && madeDemo.notes?.pattern === 1 && madeDemo.notes?.noteCount === 4 &&
+      madeDemoNotes.length === 4 && madeDemoNotes.every((n) => n.pattern === 1 && n.channel === 0),
+      JSON.stringify({ madeDemo, madeDemoGenAt, madeDemoNotes }));
 
     // Returns null when no project anywhere has a native generator
     const root3 = path.join(tmpK, 'root3');
@@ -1804,16 +1814,22 @@ try {
 
       const madeVital = sceneProjectFor('Vital', qRoots, qWork, { kind: 'generator', isExternal: true, ...fullBundle });
       const vitalFlp = madeVital ? flp.parseFlp(fs.readFileSync(madeVital.project)) : null;
-      ok('external VST3: sceneProjectFor(Vital, generator) loads Installed/Generators/VST3/Vital.fst from bundle seedPack, uses Data/Demo projects fallback, and writes vital.flp with Fruity Wrapper + PLUGIN_KIND_WRAPPER + 0x51 + EV_PLUGIN_PARAMS',
+      const vitalNameIdx = vitalFlp ? vitalFlp.events.findIndex((e) => e.id === flp.EV_PLUGIN_NAME && flp.nameOf(e.data) === 'Fruity Wrapper') : -1;
+      const vitalNotes = vitalFlp ? flp.patternNotesOf(vitalFlp.events) : [];
+      ok('external VST3: sceneProjectFor(Vital, generator) loads Installed/Generators/VST3/Vital.fst from bundle seedPack, uses Data/Demo projects fallback, writes vital.flp with Fruity Wrapper + PLUGIN_KIND_WRAPPER + 0x51 + EV_PLUGIN_PARAMS, and injects isolated Pattern Mode notes targeting the replaced channel',
         madeVital !== null &&
         path.basename(madeVital.project) === 'vital.flp' &&
         path.basename(madeVital.template) === 'gen-demo.flp' &&
-        flp.nameOf(vitalFlp.events[2].data) === 'Fruity Wrapper' &&
-        vitalFlp.events[3].data.readUInt32LE(8) === flp.PLUGIN_KIND_WRAPPER &&
-        vitalFlp.events[3].data.readUInt32LE(16) === 0x51 &&
-        vitalFlp.events[6].id === flp.EV_PLUGIN_PARAMS &&
-        vitalFlp.events[6].data.equals(vitalState),
-        JSON.stringify(madeVital));
+        vitalNameIdx >= 0 &&
+        vitalFlp.events[vitalNameIdx + 1].data.readUInt32LE(8) === flp.PLUGIN_KIND_WRAPPER &&
+        vitalFlp.events[vitalNameIdx + 1].data.readUInt32LE(16) === 0x51 &&
+        vitalFlp.events[vitalNameIdx + 4].id === flp.EV_PLUGIN_PARAMS &&
+        vitalFlp.events[vitalNameIdx + 4].data.equals(vitalState) &&
+        madeVital.notes?.channelId === 0 && madeVital.notes?.pattern === 1 && madeVital.notes?.noteCount === 4 &&
+        vitalFlp.events.find((e) => e.id === flp.EV_LOOP_ACTIVE)?.data[0] === 0 &&
+        vitalFlp.events.find((e) => e.id === flp.EV_CURRENT_PAT)?.data.readUInt16LE(0) === 1 &&
+        vitalNotes.length === 4 && vitalNotes.every((n) => n.pattern === 1 && n.channel === 0 && n.key === 60 && n.velocity === 100),
+        JSON.stringify({ madeVital, vitalNameIdx, vitalNotes }));
 
       // q5: fail-closed on real base layout (Fruity-only vfs-seed-idle1.tsv with zero external VST3 rows), missing bundle/pack entry, invalid .fst, and unsafe host paths
       const baseFruityOnlyBundle = writeBundleWithSeedPack(path.join(tmpQ, 'bundle-base'), [
@@ -1855,20 +1871,187 @@ try {
         assertThrows(() => readExternalPresetFromBundle('OTT', { kind: 'effect', ...unsafeHostBundle }), /unsafe seed host path/) &&
         assertThrows(() => readExternalPresetFromBundle('OTT', { kind: 'effect' }), /missing bundleDir/));
 
-      // q6: native Fruity plugin scene (d) generation stays bit-for-bit identical
+      // q6: native Fruity effect stays bit-for-bit identical (zero notes injected) and native generator receives isolated pattern notes cleanly
       const qNativeWork = path.join(tmpQ, 'native-work');
       fs.mkdirSync(qNativeWork, { recursive: true });
       const madeNativeFx = sceneProjectFor('Fruity Balance', qRoots, qNativeWork, { kind: 'effect' });
       const expectedNativeFx = flp.encodeFlp(flp.renamePlugin(flp.parseFlp(fxTemplateBytes), 'Fruity Balance'));
       const madeNativeGen = sceneProjectFor('Sytrus', qRoots, qNativeWork, { kind: 'generator', isExternal: false });
-      const expectedNativeGen = flp.encodeFlp(flp.renameGeneratorPlugin(flp.parseFlp(genTemplateBytes), 'Sytrus'));
-      ok('external VST3: native Fruity effect and generator scene (d) .flp outputs remain bit-for-bit identical',
+      const expectedNativeGen = flp.encodeFlp(flp.withGeneratorPatternNotes(flp.renameGeneratorPlugin(flp.parseFlp(genTemplateBytes), 'Sytrus'), 0));
+      ok('external VST3: native Fruity effect scene (d) stays bit-for-bit identical (no notes injected) and native generator matches renameGeneratorPlugin + withGeneratorPatternNotes',
         madeNativeFx !== null &&
         fs.readFileSync(madeNativeFx.project).equals(expectedNativeFx) &&
         !('isExternal' in madeNativeFx) &&
+        !('notes' in madeNativeFx) &&
         madeNativeGen !== null &&
         fs.readFileSync(madeNativeGen.project).equals(expectedNativeGen) &&
-        !('isExternal' in madeNativeGen));
+        !('isExternal' in madeNativeGen) &&
+        madeNativeGen.notes?.channelId === 0 && madeNativeGen.notes?.pattern === 1 && madeNativeGen.notes?.noteCount === 4);
+
+      // (r) Generator scene (d) pattern note injection, FL Studio 25+ event 172 (0xac) framing, non-zero channel rack IDs (Basic with limiter ch4), Song-mode isolation, and unmuting
+      const synthFlpWithPpq = (evs, ppq = 96) => {
+        const hdr = Buffer.alloc(14);
+        hdr.write('FLhd', 0, 'latin1');
+        hdr.writeUInt32LE(6, 4);
+        hdr.writeUInt16LE(ppq, 12);
+        const body = Buffer.concat(evs);
+        const dt = Buffer.alloc(8);
+        dt.write('FLdt', 0, 'latin1');
+        dt.writeUInt32LE(body.length, 4);
+        return Buffer.concat([hdr, dt, body]);
+      };
+      const samplerDesc = makeDesc({ kind: 0xffffffff, flags: 0x50 });
+      const fl26BasicWithLimiterBytes = synthFlpWithPpq([
+        ev(flp.EV_VERSION, Buffer.from('26.1.0.5528\0', 'latin1')),
+        ev(159, Buffer.from([0x98, 0x15, 0x00, 0x00])),
+        ev(28, Buffer.from([1])),
+        // FL Studio 25/26 1-byte event 172 (0xac) followed by 1-byte event 1 and varint event 192
+        Buffer.from([172, 0x01]),
+        ev(1, Buffer.from([0])),
+        ev(192, u16('FL Studio 26.1.0.5528')),
+        ev(flp.EV_CURRENT_PAT, Buffer.from([1, 0])),
+        ev(flp.EV_LOOP_ACTIVE, Buffer.from([0])),
+        Buffer.from([172, 0x00]),
+        ev(flp.EV_INIT_CONTROLS, Buffer.alloc(0)),
+        ev(flp.EV_REMOTE_CTRL, Buffer.alloc(20, 1)),
+        // Channels 0..3: silent Sampler channels (808 Kick/Clap/HiHat/Snare)
+        ...[0, 1, 2, 3].flatMap((cid) => [
+          ev(flp.EV_NEW_CHAN, Buffer.from([cid, 0])),
+          ev(flp.EV_CHAN_TYPE, Buffer.from([0])),
+          ev(flp.EV_PLUGIN_NAME, Buffer.from([0, 0])),
+          ev(flp.EV_NEW_PLUGIN, samplerDesc),
+          ev(flp.EV_ENABLED, Buffer.from([1])),
+        ]),
+        // Channel 4: single native generator (FLEX) — zero notes in template!
+        ev(flp.EV_NEW_CHAN, Buffer.from([4, 0])),
+        ev(flp.EV_CHAN_TYPE, Buffer.from([flp.CHAN_TYPE_GENERATOR])),
+        ev(flp.EV_PLUGIN_NAME, u16('FLEX')),
+        ev(flp.EV_NEW_PLUGIN, genTemplateDesc),
+        ev(flp.EV_PLUGIN_PARAMS, Buffer.alloc(32, 3)),
+        ev(flp.EV_ENABLED, Buffer.from([1])),
+        ev(flp.EV_PLAYLIST_ITEMS, Buffer.alloc(0)),
+      ], 96);
+
+      // r1: FL Studio 25+ event 172 parses cleanly without desyncing EV_CURRENT_PAT, EV_LOOP_ACTIVE, or Channel 0, and round-trips byte-for-byte
+      const bwlParsed = flp.parseFlp(fl26BasicWithLimiterBytes);
+      const bwlGenIdx = flp.generatorPluginsOf(bwlParsed.events);
+      ok('scene (d) gen notes (r1): parseFlp handles FL Studio 25/26 1-byte event 172 without desyncing header/channels and round-trips bit-for-bit',
+        flp.encodeFlp(bwlParsed).equals(fl26BasicWithLimiterBytes) &&
+        bwlParsed.events.find((e) => e.id === flp.EV_CURRENT_PAT)?.data.readUInt16LE(0) === 1 &&
+        bwlParsed.events.find((e) => e.id === flp.EV_LOOP_ACTIVE)?.data[0] === 0 &&
+        bwlParsed.events.filter((e) => e.id === flp.EV_NEW_CHAN).map((e) => e.data.readUInt16LE(0)).join(',') === '0,1,2,3,4' &&
+        bwlGenIdx.length === 1 &&
+        flp.channelIdAt(bwlParsed.events, bwlGenIdx[0]) === 4,
+        JSON.stringify({ gens: bwlGenIdx, ch: flp.channelIdAt(bwlParsed.events, bwlGenIdx[0]) }));
+
+      // r2: FL Studio <=24 preserves standard 4-byte DWORD framing for event 172
+      const fl24Dword172 = synthFlpWithPpq([
+        ev(flp.EV_VERSION, Buffer.from('24.2.99.4720\0', 'latin1')),
+        ev(172, Buffer.from([1, 2, 3, 4])),
+        ev(flp.EV_CURRENT_PAT, Buffer.from([1, 0])),
+      ], 96);
+      const fl24Parsed = flp.parseFlp(fl24Dword172);
+      ok('scene (d) gen notes (r2): FL Studio <=24 keeps 4-byte DWORD framing for event 172 and round-trips',
+        fl24Parsed.events.length === 3 &&
+        fl24Parsed.events[1].id === 172 &&
+        fl24Parsed.events[1].data.equals(Buffer.from([1, 2, 3, 4])) &&
+        fl24Parsed.events[2].id === flp.EV_CURRENT_PAT &&
+        flp.encodeFlp(fl24Parsed).equals(fl24Dword172));
+
+      // r3: encodeNoteRecord matches exact 24-byte FL Studio binary layout (SFX transitions.flp ground truth)
+      const exactNote = flp.encodeNoteRecord({ position: 0, channel: 0, length: 1536, key: 60, velocity: 100 });
+      ok('scene (d) gen notes (r3): encodeNoteRecord matches exact 24-byte FL Studio EV_NOTE_DATA binary layout',
+        exactNote.length === flp.NOTE_RECORD_BYTES &&
+        exactNote.toString('hex') === '0000000000400000000600003c0000007800400040648080',
+        exactNote.toString('hex'));
+
+      // r4: sceneProjectFor(Vital) on Basic-with-limiter-like 0-note template injects Pattern 1 notes targeting ONLY channel 4 (NOT Sampler channel 0!) right between EV_INIT_CONTROLS and EV_REMOTE_CTRL
+      const bwlRoot = path.join(tmpQ, 'bwl-root');
+      fs.mkdirSync(path.join(bwlRoot, 'Data', 'Templates', 'Minimal', 'Basic with limiter'), { recursive: true });
+      fs.writeFileSync(path.join(bwlRoot, 'Data', 'Templates', 'Minimal', 'Basic with limiter', 'Basic with limiter.flp'), fl26BasicWithLimiterBytes);
+      const bwlOut = path.join(tmpQ, 'bwl-out');
+      fs.mkdirSync(bwlOut, { recursive: true });
+      const madeBwlVital = sceneProjectFor('Vital', [bwlRoot], bwlOut, { kind: 'generator', isExternal: true, ...fullBundle });
+      const bwlVitalBytes = madeBwlVital ? fs.readFileSync(madeBwlVital.project) : null;
+      const bwlVitalParsed = bwlVitalBytes ? flp.parseFlp(bwlVitalBytes) : null;
+      const bwlVitalNotes = bwlVitalParsed ? flp.patternNotesOf(bwlVitalParsed.events) : [];
+      const bwlInitIdx = bwlVitalParsed ? bwlVitalParsed.events.findIndex((e) => e.id === flp.EV_INIT_CONTROLS) : -1;
+      const bwlPatIdx = bwlVitalParsed ? bwlVitalParsed.events.findIndex((e) => e.id === flp.EV_NEW_PAT) : -1;
+      const bwlRemoteIdx = bwlVitalParsed ? bwlVitalParsed.events.findIndex((e) => e.id === flp.EV_REMOTE_CTRL) : -1;
+      const bwlFirstChanIdx = bwlVitalParsed ? bwlVitalParsed.events.findIndex((e) => e.id === flp.EV_NEW_CHAN) : -1;
+      const bwlWrapperIdx = bwlVitalParsed ? bwlVitalParsed.events.findIndex((e) => e.id === flp.EV_PLUGIN_NAME && flp.nameOf(e.data) === 'Fruity Wrapper') : -1;
+      ok('scene (d) gen notes (r4): sceneProjectFor(Vital) on 0-note FL26 Basic with limiter replaces channel 4 with Vital.fst and writes Pattern 1 with 4 C5 notes targeting ONLY channel 4 in Pattern mode',
+        madeBwlVital !== null &&
+        madeBwlVital.notes?.channelId === 4 &&
+        madeBwlVital.notes?.pattern === 1 &&
+        madeBwlVital.notes?.noteCount === 4 &&
+        bwlVitalParsed.events.find((e) => e.id === flp.EV_LOOP_ACTIVE)?.data[0] === 0 &&
+        bwlVitalParsed.events.find((e) => e.id === flp.EV_CURRENT_PAT)?.data.readUInt16LE(0) === 1 &&
+        bwlInitIdx >= 0 && bwlPatIdx === bwlInitIdx + 1 &&
+        bwlVitalParsed.events[bwlPatIdx + 1].id === flp.EV_NOTE_DATA &&
+        bwlPatIdx + 2 === bwlRemoteIdx && bwlRemoteIdx < bwlFirstChanIdx &&
+        flp.channelIdAt(bwlVitalParsed.events, bwlWrapperIdx) === 4 &&
+        bwlVitalNotes.length === 4 &&
+        bwlVitalNotes.map((n) => n.position).join(',') === '0,96,192,288' &&
+        bwlVitalNotes.every((n) => n.pattern === 1 && n.channel === 4 && n.length === 72 && n.key === 60 && n.velocity === 100 && n.flags === flp.NOTE_FLAG_NORMAL) &&
+        flp.encodeFlp(bwlVitalParsed).equals(bwlVitalBytes),
+        JSON.stringify({ madeBwlVital, bwlInitIdx, bwlPatIdx, bwlRemoteIdx, bwlFirstChanIdx, bwlVitalNotes }));
+
+      // r5: Song-mode project with existing patterns 1..2 on OTHER channels + muted target generator channel -> allocates isolated Pattern 3, switches to Pattern mode (EV_LOOP_ACTIVE=0, EV_CURRENT_PAT=3), unmutes target channel, and keeps existing patterns & pattern metadata intact
+      const songModeDemoBytes = synthFlpWithPpq([
+        ev(flp.EV_VERSION, Buffer.from('24.2.99.4720\0', 'latin1')),
+        ev(flp.EV_CURRENT_PAT, Buffer.from([1, 0])),
+        ev(flp.EV_LOOP_ACTIVE, Buffer.from([1])), // Song mode!
+        ev(flp.EV_INIT_CONTROLS, Buffer.alloc(0)),
+        ev(flp.EV_NEW_PAT, Buffer.from([1, 0])),
+        ev(flp.EV_NOTE_DATA, flp.encodeNoteRecord({ position: 0, channel: 0, length: 96, key: 60, velocity: 100 })),
+        ev(160, Buffer.from([0, 0, 0, 0])), // Pattern 1 metadata must stay attached to Pattern 1
+        ev(flp.EV_NEW_PAT, Buffer.from([2, 0])),
+        ev(flp.EV_NOTE_DATA, flp.encodeNoteRecord({ position: 0, channel: 0, length: 96, key: 64, velocity: 100 })),
+        ev(flp.EV_REMOTE_CTRL, Buffer.alloc(20, 2)),
+        // Channel 0: Sampler (already has notes in patterns 1 & 2, must NOT play in isolated pattern 3!)
+        ev(flp.EV_NEW_CHAN, Buffer.from([0, 0])),
+        ev(flp.EV_CHAN_TYPE, Buffer.from([0])),
+        ev(flp.EV_PLUGIN_NAME, Buffer.from([0, 0])),
+        ev(flp.EV_NEW_PLUGIN, samplerDesc),
+        ev(flp.EV_ENABLED, Buffer.from([1])),
+        // Channel 1: muted native generator (EV_ENABLED=0)
+        ev(flp.EV_NEW_CHAN, Buffer.from([1, 0])),
+        ev(flp.EV_CHAN_TYPE, Buffer.from([flp.CHAN_TYPE_GENERATOR])),
+        ev(flp.EV_PLUGIN_NAME, u16('Sytrus')),
+        ev(flp.EV_NEW_PLUGIN, genTemplateDesc),
+        ev(flp.EV_ENABLED, Buffer.from([0])),
+        ev(flp.EV_PLAYLIST_ITEMS, Buffer.alloc(40, 5)),
+      ], 48);
+      const songSeeded = flp.withGeneratorPatternNotes(flp.parseFlp(songModeDemoBytes), 1);
+      const songSeededBytes = flp.encodeFlp(songSeeded);
+      const songBack = flp.parseFlp(songSeededBytes);
+      const songNotes = flp.patternNotesOf(songBack.events);
+      const pat3Notes = songNotes.filter((n) => n.pattern === 3);
+      const pat1Notes = songNotes.filter((n) => n.pattern === 1);
+      const ch1Start = songBack.events.findIndex((e) => e.id === flp.EV_NEW_CHAN && e.data.readUInt16LE(0) === 1);
+      const ch1Enabled = songBack.events.slice(ch1Start).find((e) => e.id === flp.EV_ENABLED)?.data[0];
+      const pat1MetaIdx = songBack.events.findIndex((e) => e.id === 160);
+      const pat3EvIdx = songBack.events.findIndex((e) => e.id === flp.EV_NEW_PAT && e.data.readUInt16LE(0) === 3);
+      ok('scene (d) gen notes (r5): Song-mode multi-pattern project switches to Pattern mode on isolated Pattern 3 with ONLY channel 1 notes (scaled to ppq=48), preserves Pattern 1 metadata, and unmutes target channel',
+        songBack.events.find((e) => e.id === flp.EV_LOOP_ACTIVE)?.data[0] === 0 &&
+        songBack.events.find((e) => e.id === flp.EV_CURRENT_PAT)?.data.readUInt16LE(0) === 3 &&
+        pat1MetaIdx >= 0 && pat3EvIdx > pat1MetaIdx &&
+        pat1Notes.length === 1 && pat1Notes[0].channel === 0 &&
+        pat3Notes.length === 4 &&
+        pat3Notes.map((n) => n.position).join(',') === '0,48,96,144' &&
+        pat3Notes.every((n) => n.channel === 1 && n.length === 36 && n.key === 60 && n.velocity === 100) &&
+        ch1Enabled === 1 &&
+        flp.encodeFlp(songBack).equals(songSeededBytes),
+        JSON.stringify({ pat1MetaIdx, pat3EvIdx, ch1Enabled, pat3Notes }));
+
+      // r6: withGeneratorPatternNotes fails closed on missing/invalid channelId, beats, key, or velocity
+      ok('scene (d) gen notes (r6): withGeneratorPatternNotes fails closed on missing channelId, negative/out-of-range channelId, and invalid beats/key/velocity',
+        assertThrows(() => flp.withGeneratorPatternNotes(bwlParsed, 99), /does not exist/) &&
+        assertThrows(() => flp.withGeneratorPatternNotes(bwlParsed, -1), /invalid channelId/) &&
+        assertThrows(() => flp.withGeneratorPatternNotes(bwlParsed, 0, { beats: 0 }), /invalid beats/) &&
+        assertThrows(() => flp.withGeneratorPatternNotes(bwlParsed, 0, { key: 200 }), /invalid key/) &&
+        assertThrows(() => flp.withGeneratorPatternNotes(bwlParsed, 0, { velocity: 0 }), /invalid velocity/));
     } finally {
       fs.rmSync(tmpQ, { recursive: true, force: true });
     }
