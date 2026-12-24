@@ -39,6 +39,11 @@ static void warn_counts_print(void)
     fprintf(stderr, "}\n");
 }
 
+static void vital_counts_print(void)
+{
+    if (SS_REALMOD_PRESENT()) ss_realmod_vital_totals();
+}
+
 void ss_warn(const char *api, uint64_t value)
 {
     unsigned i;
@@ -65,11 +70,13 @@ void ss_warn_idle(void)
     if (++warn_idles < SS_WARN_IDLE_EVERY) return;
     warn_idles = 0;
     warn_counts_print();
+    vital_counts_print();
 }
 
 static void stop_line(const char *api, const char *why)
 {
     warn_counts_print();
+    vital_counts_print();
     fprintf(stderr, "fle: %s: %s\n", api, why);
 }
 
