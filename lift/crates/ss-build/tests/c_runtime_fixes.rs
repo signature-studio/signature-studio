@@ -11744,6 +11744,204 @@ fn real_module_loaded_by_a_path_records_that_path_before_dllmain_and_a_failed_lo
     );
 }
 
+/// Issue #2893 (kHs Filter): a path that repeats a separator (`ProgramData\\Kilohearts\HeartCore.core_64`, as the Fruity Wrapper's LoadLibrary
+/// names it) finds the path-table entry of the single-separator form, a '/' run too; the entry still has to end the path at a separator.
+const C_REALMOD_PATH_RUNS_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_realmod.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    exit(1);
+}
+
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
+
+const ss_realmod_entry ss_realmod_table[] = { { "heartcore.core_64", UINT64_C(0x10000000) }, { "other.dll", UINT64_C(0x20000000) } };
+const uint64_t ss_realmod_count = 2;
+const ss_realmod_path_entry ss_realmod_path_table[] = { { "programdata\\kilohearts\\heartcore.core_64", "heartcore.core_64" } };
+const uint64_t ss_realmod_path_count = 1;
+
+static int find_path(const char *s)
+{
+    uint16_t w[256];
+    size_t n = strlen(s);
+    for (size_t i = 0; i < n; i++) w[i] = (uint16_t)(unsigned char)s[i];
+    return ss_realmod_find_path(w, n);
+}
+
+int main(void)
+{
+    CHECK(ss_realmod_find_path(NULL, 0) == -1);
+    CHECK(find_path("C:\\ProgramData\\Kilohearts\\HeartCore.core_64") == 0);
+    CHECK(find_path("C:\\ProgramData\\\\Kilohearts\\HeartCore.core_64") == 0);
+    CHECK(find_path("C:\\ProgramData\\Kilohearts\\\\HeartCore.core_64") == 0);
+    CHECK(find_path("C://ProgramData\\\\Kilohearts/HeartCore.core_64") == 0);
+    CHECK(find_path("C:\\ProgramData\\\\Kilohearts\\HEARTCORE.CORE_64") == 0);
+    CHECK(find_path("C:\\ProgramData\\\\Kilohearts\\HeartCore.core_6") == -1);
+    CHECK(find_path("C:\\OtherData\\\\Kilohearts\\HeartCore.core_64") == -1);
+    CHECK(find_path("xProgramData\\\\Kilohearts\\HeartCore.core_64") == -1);
+    return 0;
+}
+"#;
+
+#[test]
+fn realmod_path_with_repeated_separators_finds_the_single_separator_entry() {
+    run_linked_c_harness_ld(
+        "realmod_path_runs",
+        C_REALMOD_PATH_RUNS_HARNESS,
+        &["ss_realmod.c"],
+        "-O0",
+        &["-Wl,--unresolved-symbols=ignore-all"],
+    );
+}
+
+/// Issue #2893 (kHs Filter): GetFileInformationByHandleEx answers the classes that HeartCore.core_64 asks about (FileBasicInfo 0, FileStandardInfo 1,
+/// FileAttributeTagInfo 9, FileIdInfo 18) with the structures of their pages, and the file id is the one GetFileInformationByHandle gives (ss_wall_dlg1.c).
+/// A class the model does not answer, or a buffer smaller than its structure, stops the run by name; an invalid handle fails with ERROR_INVALID_HANDLE.
+const C_FILE_INFO_EX_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_wall_dlg1.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+static uint32_t last_error;
+static int node_a, node_b, node_dir;
+
+void ss_set_last_error(uint32_t code) { last_error = code; }
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "fle: %s: %s\n", api, why);
+    exit(3);
+}
+
+/* the files of the test: 0x10 an archive of 0x100000005 bytes, 0x20 an empty file, 0x30 a directory; any other handle is invalid */
+int ss_vfs_file_stat(const char *api, uint64_t h, const void **node, uint32_t *attrs, uint64_t *ct, uint64_t *at, uint64_t *wt, uint64_t *size)
+{
+    (void)api;
+    if (h == 0x10) { *node = &node_a; *attrs = 0x20; *ct = 0x1111; *at = 0x2222; *wt = 0x3333; *size = 0x100000005ull; return 1; }
+    if (h == 0x20) { *node = &node_b; *attrs = 0x80; *ct = 0x4444; *at = 0x5555; *wt = 0x6666; *size = 0; return 1; }
+    if (h == 0x30) { *node = &node_dir; *attrs = 0x10; *ct = 0x7777; *at = 0x8888; *wt = 0x9999; *size = 0; return 1; }
+    return 0;
+}
+int ss_vfs_file_set_end(const char *api, uint64_t h) { (void)api; (void)h; return 0; }
+
+static uint64_t call_ex(uint64_t h, uint64_t cls, uint64_t out, uint64_t len)
+{
+    R[1] = h;
+    R[2] = cls;
+    R[8] = out;
+    R[9] = len;
+    ss_imp_GetFileInformationByHandleEx();
+    return R[0];
+}
+
+static uint64_t call_by_handle(uint64_t h, uint64_t out)
+{
+    R[1] = h;
+    R[2] = out;
+    ss_imp_GetFileInformationByHandle();
+    return R[0];
+}
+
+static uint64_t rd(const unsigned char *p, unsigned n)
+{
+    uint64_t v = 0;
+    memcpy(&v, p, n);
+    return v;
+}
+
+int main(int argc, char **argv)
+{
+    unsigned char b[64];
+    const char *mode = argc > 1 ? argv[1] : "";
+
+    if (strcmp(mode, "class") == 0) { memset(b, 0, sizeof b); call_ex(0x10, 2, (uint64_t)(uintptr_t)b, sizeof b); return 0; }
+    if (strcmp(mode, "short") == 0) { memset(b, 0, sizeof b); call_ex(0x10, 0, (uint64_t)(uintptr_t)b, 39); return 0; }
+    if (strcmp(mode, "null") == 0) { call_ex(0x10, 0, 0, 64); return 0; }
+
+    memset(b, 0xAA, sizeof b);
+    CHECK(call_ex(0x10, 0, (uint64_t)(uintptr_t)b, 40) == 1);
+    CHECK(rd(b + 0, 8) == 0x1111 && rd(b + 8, 8) == 0x2222 && rd(b + 16, 8) == 0x3333 && rd(b + 24, 8) == 0x3333);
+    CHECK(rd(b + 32, 4) == 0x20);
+    CHECK(b[36] == 0xAA && b[39] == 0xAA);
+
+    memset(b, 0xAA, sizeof b);
+    CHECK(call_ex(0x10, 1, (uint64_t)(uintptr_t)b, 24) == 1);
+    CHECK(rd(b + 0, 8) == 0x100000005ull && rd(b + 8, 8) == 0x100000005ull && rd(b + 16, 4) == 1);
+    CHECK(b[20] == 0 && b[21] == 0 && b[22] == 0xAA);
+    CHECK(call_ex(0x30, 1, (uint64_t)(uintptr_t)b, 24) == 1 && b[21] == 1);
+
+    CHECK(call_ex(0x10, 9, (uint64_t)(uintptr_t)b, 8) == 1);
+    CHECK(rd(b + 0, 4) == 0x20 && rd(b + 4, 4) == 0);
+
+    CHECK(call_ex(0x20, 18, (uint64_t)(uintptr_t)b, 24) == 1);
+    CHECK(rd(b + 0, 8) == 0x464C5601u && rd(b + 8, 8) == 3 && rd(b + 16, 8) == 0);
+    CHECK(call_ex(0x10, 18, (uint64_t)(uintptr_t)b, 24) == 1 && rd(b + 8, 8) == 1);
+
+    CHECK(call_by_handle(0x30, (uint64_t)(uintptr_t)b) == 1);
+    CHECK(rd(b + 48, 4) == 2);
+    CHECK(call_by_handle(0x10, (uint64_t)(uintptr_t)b) == 1 && rd(b + 48, 4) == 1 && rd(b + 44, 4) == 0);
+
+    last_error = 0;
+    CHECK(call_ex(0x99, 0, (uint64_t)(uintptr_t)b, 40) == 0 && last_error == 6);
+    CHECK(call_by_handle(0x99, (uint64_t)(uintptr_t)b) == 0 && last_error == 6);
+    return 0;
+}
+"#;
+
+#[test]
+fn file_info_by_handle_ex_answers_the_classes_heartcore_asks_about_with_the_handle_file_id() {
+    run_linked_c_harness("file_info_ex", C_FILE_INFO_EX_HARNESS, &["ss_wall_dlg1.c"], "-O0");
+}
+
+#[test]
+fn file_info_by_handle_ex_stops_by_name_for_a_class_or_a_buffer_it_does_not_model() {
+    for mode in ["class", "short", "null"] {
+        let run = run_linked_c_harness_output(
+            &format!("file_info_ex_stop_{mode}"),
+            C_FILE_INFO_EX_HARNESS,
+            &["ss_wall_dlg1.c"],
+            "-O0",
+            &[],
+            &[],
+            &[mode],
+        );
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success(), "{mode}: the run must stop, stderr:\n{stderr}");
+        assert!(
+            stderr.contains("fle: GetFileInformationByHandleEx"),
+            "{mode}: stderr names GetFileInformationByHandleEx:\n{stderr}"
+        );
+    }
+}
+
 /// PIN-04: the unwinder's image table (ss_seh.c) holds every mapped image: 1100 PE images (the exe and the 512 real modules, and the plugin images after them,
 /// more than the 1024 the table starts with, so that it grows) are all found by their base, where the former fixed table of 513 stopped the run at the 514th.
 /// The images are built in host memory; the runtime symbols that the path does not reach are left unresolved (the link flag).

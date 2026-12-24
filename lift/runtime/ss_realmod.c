@@ -118,11 +118,12 @@ static void table_check(const char *api)
 const ss_realmod_path_entry ss_realmod_path_table[] __attribute__((weak)) = { { NULL, NULL } };
 const uint64_t ss_realmod_path_count __attribute__((weak)) = 0;
 
-/* The path-table entry whose suffix the path u[0..n) ends with (the rule of ss_realmod_find_path), or -1. */
+/* The path-table entry whose suffix the path u[0..n) ends with (the rule of ss_realmod_find_path), or -1. Runs of '\' (and '/') are one separator
+ * (a path written as ProgramData\\Kilohearts\HeartCore.core_64 names the same file as the single-separator form). */
 static int path_entry_of(const uint16_t *u, size_t n)
 {
     char buf[520];
-    size_t i, k;
+    size_t i, k, m = 0;
     uint64_t e;
     if (n == 0 || n >= sizeof buf) return -1;
     for (i = 0; i < n; i++) {
@@ -130,9 +131,11 @@ static int path_entry_of(const uint16_t *u, size_t n)
         if (c > 0x7f) return -1;
         if (c >= 'A' && c <= 'Z') c = (uint16_t)(c - 'A' + 'a');
         if (c == '/') c = '\\';
-        buf[i] = (char)c;
+        if (c == '\\' && m > 0 && buf[m - 1] == '\\') continue;
+        buf[m++] = (char)c;
     }
-    buf[n] = 0;
+    buf[m] = 0;
+    n = m;
     for (e = 0; e < ss_realmod_path_count; e++) {
         const char *suf = ss_realmod_path_table[e].suffix;
         size_t sl = strlen(suf);

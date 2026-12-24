@@ -1,0 +1,4 @@
+# kHs Filter (Effects, Kilohearts; an external VST3 module of the Kilohearts offline installer, Issue #2893). The 補助 row is the shared core HeartCore.core_64 under ProgramData (Issue #2891). hook: none (a VST3 module has no Delphi hook points). omit: - (none). args: --pdata.
+key	guest	role	sha256	size	hook	args	omit
+effects.khs-filter.khs_filter.dll	VST3\kHs Filter.vst3	本体	1ff4a9365194e8555b6371b875292be96fa9ebadf9fea119e24e5dec3e526996	247296	none	--pdata	-
+effects.khs-filter.heartcore.dll	ProgramData\Kilohearts\HeartCore.core_64	補助	d55ce8b4c0ad7ebedf1a4a1f74443a91d255596be887a514e54269ec8751441e	76642304	none	--pdata	-

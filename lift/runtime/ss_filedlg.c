@@ -1665,7 +1665,9 @@ void ss_imp_SHGetKnownFolderPath(void)
 
     if (prfid == 0 || pp == 0) ss_stop(api, "NULL rfid / ppszPath: the page gives no behaviour");
     if (R[8] != 0) ss_stop(api, "hToken is not NULL: another user's folders are not modelled");
-    if (flags != 0) ss_stop(api, "KNOWN_FOLDER_FLAG values are not modelled (dwFlags must be 0)");
+    /* the KF_FLAG_ bits of ShlObj.h from KF_FLAG_SIMPLE_IDLIST (0x100) to KF_FLAG_FORCE_APP_DATA_REDIRECTION (0x80000) are accepted: they choose how the shell
+     * makes the path (an id list, a redirection, the folder's creation), and the model answers the same path for them; any other bit stops by name */
+    if (flags & ~0x000FFF00u) ss_stop(api, "a KNOWN_FOLDER_FLAG bit outside KF_FLAG_SIMPLE_IDLIST (0x100) to KF_FLAG_FORCE_APP_DATA_REDIRECTION (0x80000) is not modelled");
     guid_read(prfid, &g);
     guid_text(&g, gt);
     /* S-dlg1-kf: the same virtual profile as SHGetFolderPathW (ss_env.c, decision 0126): C:\Users\user; Documents = Profile\Documents; Desktop and Downloads below it (a choice, as there) */
