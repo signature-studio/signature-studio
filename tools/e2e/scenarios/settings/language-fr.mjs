@@ -1,15 +1,16 @@
 // settings/language-fr: settings/language/fr (languageRun). item of the drop-down, DPR 1.
 import { defineScenario } from '../../lib/scenario.mjs';
 import * as S from '../../lib/settings.mjs';
+import { captionAfterChoice } from './_language-caption.mjs';
 
 export default defineScenario({
   id: 'settings/language-fr',
   covers: ["settings/language/fr"],
   displays: ["4k-dpr1"],
-  expectFail: "new",
-  expectStop: "new",
+  expectFail: null,
+  expectStop: null,
   ownPage: true,
-  run(ctx) {
-    return S.languageRun(ctx, 3);
+  async run(ctx) {
+    return captionAfterChoice(ctx, await S.languageRun(ctx, 3), 'fr');
   },
 });
