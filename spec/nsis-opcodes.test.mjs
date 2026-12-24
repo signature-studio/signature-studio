@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from 'node:test';
-import { EW_CREATEDIR, EW_EXTRACTFILE, EW_SETFILEATTRIBUTES, OP_ASSIGNVAR, OPCODE_TABLE, classifyOpcode } from '../app/scripts/lib/nsis.mjs';
+import { EW_CREATEDIR, EW_EXTRACTFILE, EW_SETFILEATTRIBUTES, NON_BRANCH_UNKNOWN_OPCODES, OP_ASSIGNVAR, OPCODE_TABLE, classifyOpcode } from '../app/scripts/lib/nsis.mjs';
 
 test('既知の命令は 10・11・20・27 の 4 件に限る', () => {
   const known = [
@@ -15,6 +15,13 @@ test('既知の命令は 10・11・20・27 の 4 件に限る', () => {
   assert.deepEqual([EW_SETFILEATTRIBUTES, EW_CREATEDIR, EW_EXTRACTFILE, OP_ASSIGNVAR], known.map((r) => r.number));
   assert.deepEqual(OPCODE_TABLE, known);
   for (const row of known) assert.deepEqual(classifyOpcode(row.number), row);
+});
+
+test('飛び先の候補から外す番号は 33 だけ。分類表には入れず(代入の追跡は unknown のまま)、30 は外さない', () => {
+  assert.deepEqual(NON_BRANCH_UNKNOWN_OPCODES, [33]);
+  assert.equal(classifyOpcode(33).cls, 'unknown');
+  assert.equal(OPCODE_TABLE.some((r) => r.number === 33), false);
+  assert.equal(NON_BRANCH_UNKNOWN_OPCODES.includes(30), false);
 });
 
 test('未確認の番号と標準版の代入番号は unknown として返す', () => {

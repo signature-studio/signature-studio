@@ -26,6 +26,10 @@ export function classifyOpcode(n) {
   return OPCODE_BY_NUMBER.get(n) ?? { number: n, name: null, cls: 'unknown' };
 }
 
+// 分類しない番号のうち、操作数を飛び先の候補にしない番号（landingSources）。33 は標準の PUSHPOP（31）に 2 を足した番号と見なし、文字列を積むだけで戻り値を持たない（spec/nsis-source-evidence.tsv の用途 3）。
+// 分類表には入れない: 登録変数を書き得るので、代入の追跡は unknown のまま止める。30 は標準の INTCMP（28）に当たると見なせ、操作数 2 が飛び先になり得るので、ここに入れない。
+export const NON_BRANCH_UNKNOWN_OPCODES = Object.freeze([33]);
+
 export class Installer {
   constructor(file) {
     this.fd = fs.openSync(file, 'r');

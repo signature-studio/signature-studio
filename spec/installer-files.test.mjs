@@ -745,7 +745,7 @@ try {
     ok('(i) stop: SetOutPath と抽出の間の $OUTDIR への代入は outdir-assigned', stops([setOut('$INSTDIR\\Data\\Func'), assign(22, 'z.bin'), extract('x.wav')]), ['outdir-assigned']);
     ok('(i) stop: SetOutPath と抽出の間へ飛ぶ分岐は jump-target:2', stops([(str, at) => [2, at + 2, 0, 0, 0, 0, 0], setOut('$INSTDIR\\Data\\Func'), extract('x.wav')]), ['jump-target:2']);
     ok('(i) stop: 先行の SetOutPath が無い $OUTDIR は no-setoutpath', stops([setOut('$OUTDIR\\Sub'), extract('x.wav')]), ['no-setoutpath']);
-    ok('(i) stop: SetOutPath の先が $_OUTDIR なら outdir-token', stops([setOut('$_OUTDIR\\Sub'), extract('x.wav')]), ['outdir-token']);
+    ok('(i) stop: SetOutPath の先が $_OUTDIR で、先行の代入が無ければ no-assignment', stops([setOut('$_OUTDIR\\Sub'), extract('x.wav')]), ['no-assignment']);
     ok('(i) stop: $OUTDIR の SetOutPath と抽出の間へ飛ぶ分岐は jump-target:2', stops([(str, at) => [2, at + 2, 0, 0, 0, 0, 0], setOut('$OUTDIR\\Sub'), extract('x.wav')]), ['jump-target:2']);
     ok('(i) stop: $OUTDIR の先の SetOutPath の範囲へ飛ぶ分岐は、再帰の先で jump-target:2', stops([(str, at) => [2, at + 2, 0, 0, 0, 0, 0], setOut('$INSTDIR\\Data'), setOut('$OUTDIR\\Sub'), extract('x.wav')]), ['jump-target:2']);
     ok('(i) stop: SetOutPath の先が $INSTDIR の外なら outside-instdir', stops([setOut('D:\\Elsewhere'), extract('x.wav')]), ['outside-instdir']);
@@ -781,6 +781,19 @@ try {
       { n: 1, op: 2, operandIndex: 1, value: 2 },
     ]);
     ok('landingSourcesOf: 飛び先でない 1 と、範囲外の 0 は []', [landing[1], landing[2]], [[], []]);
+    // 番号 33 は飛び先の候補にしない(標準の PUSHPOP と見なす。NON_BRANCH_UNKNOWN_OPCODES)。番号 30 の操作数 2 は、INTCMP と見なして飛び先のまま
+    const landing33File = path.join(O, `landing-33-${seqOut++}.exe`);
+    fs.writeFileSync(landing33File, nsisInstaller([], {
+      outsideOps: [() => [33, 2, 2, 2, 0, 0, 0], () => [30, 0, 0, 2, 0, 0, 0], () => [99, 0, 0, 0, 0, 0, 0]],
+    }));
+    const landing33Inst = new Installer(landing33File);
+    let landing33;
+    try {
+      landing33 = landingSourcesOf(new Script(landing33Inst), 2);
+    } finally {
+      landing33Inst.close();
+    }
+    ok('landingSourcesOf: 番号 33 の操作数(値 2)は飛び先を作らず、番号 30 の操作数 2 は飛び先を作る', landing33, [{ n: 1, op: 30, operandIndex: 2, value: 2 }]);
     // outsideSectionGuest の戻り値 { guest, stop } を直接確かめる。導けない物は guest が null で、stop に止まった理由を持つ
     const guestOf = (outsideOps, n) => {
       const file = path.join(O, `g-${seqOut++}.exe`);
@@ -813,6 +826,16 @@ try {
     ok('(j) SetOutPath の連鎖が 2 段(Data, A, B)なら、$INSTDIR 配下の Data\\A\\B へ導く', outside([setOut('$INSTDIR\\Data'), setOut('$OUTDIR\\A'), setOut('$OUTDIR\\B'), extract('x.wav')]), [
       ['placed-outside-section', 'x.wav -> Data\\A\\B\\x.wav'],
     ]);
+    // (k) $_OUTDIR は直前の代入 Assign $_OUTDIR $OUTDIR で退避された $OUTDIR。その代入の時点の出力先で展開する。代入が追えない物は止める
+    ok('(k) SetOutPath の先が $_OUTDIR なら、直前の代入 $_OUTDIR = $OUTDIR の時点の出力先(Data)へ導く(間に SetOutPath があっても)', outside([setOut('$INSTDIR\\Data'), assign(31, '$OUTDIR'), setOut('$INSTDIR\\Data\\Func'), setOut('$_OUTDIR\\Sub'), extract('x.wav')]), [
+      ['placed-outside-section', 'x.wav -> Data\\Sub\\x.wav'],
+    ]);
+    ok('(k) $_OUTDIR の代入と SetOutPath の間に、分類しない番号(99)があれば、理由は unknown-opcode:99', stops([setOut('$INSTDIR\\Data'), assign(31, '$OUTDIR'), unknown, setOut('$_OUTDIR\\Sub'), extract('x.wav')]), ['unknown-opcode:99']);
+    ok('(k) 代入と SetOutPath の間へ飛ぶ分岐があれば、$_OUTDIR の追跡は jump-target:3 で止まる', stops([(str, at) => [2, at + 3, 0, 0, 0, 0, 0], setOut('$INSTDIR\\Data'), assign(31, '$OUTDIR'), setOut('$_OUTDIR\\Sub'), extract('x.wav')]), ['jump-target:3']);
+    ok('(k) 代入の値が $OUTDIR でなければ(ここでは $INSTDIR\\Data)、理由は underscore-outdir-value', stops([setOut('$INSTDIR\\Data\\Func'), assign(31, '$INSTDIR\\Data'), setOut('$_OUTDIR\\Sub'), extract('x.wav')]), ['underscore-outdir-value']);
+    ok('(k) $_OUTDIR の連鎖が $INSTDIR の外(D:\\Elsewhere)を指せば outside-instdir', stops([setOut('D:\\Elsewhere'), assign(31, '$OUTDIR'), setOut('$_OUTDIR\\Sub'), extract('x.wav')]), ['outside-instdir']);
+    ok('(k) $_OUTDIR の連鎖が $TEMP を指せば、$INSTDIR の外として落ちる(表には出さない)', stops([setOut('$TEMP'), assign(31, '$OUTDIR'), setOut('$_OUTDIR\\Sub'), extract('x.wav')]), ['outside-instdir']);
+    ok('(k) $_OUTDIR の連鎖が .. で $INSTDIR の外へ出れば unsafe-segment', stops([setOut('$INSTDIR\\Data'), assign(31, '$OUTDIR'), setOut('$_OUTDIR\\..\\Evil'), extract('x.wav')]), ['unsafe-segment']);
     ok('(g) SetOutPath の先が $INSTDIR の外なら導けない', outside([setOut('D:\\Elsewhere'), extract('x.wav')]), [['outside-section', 'x.wav']]);
     ok('(g) SetOutPath が .. で $INSTDIR の外へ出れば導けない(パストラバーサル)', outside([setOut('$INSTDIR\\..\\Evil'), extract('x.wav')]), [['outside-section', 'x.wav']]);
     ok('(g) SetOutPath の段が . なら導けない', outside([setOut('$INSTDIR\\.\\Data'), extract('x.wav')]), [['outside-section', 'x.wav']]);
