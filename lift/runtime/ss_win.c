@@ -2298,6 +2298,9 @@ void ss_imp_DefWindowProcW(void)
 
 /* ---- Decision 0122 (PROVISIONAL): the message queues. One FIFO per guest thread (ss_thread.c); a window's posted messages go to the queue of its owner thread. ---- */
 
+/* ss_wall_ia2.c: the box an OS worker thread sent (a sent message with hwnd 0, which no window has) */
+extern void ss_msgbox_serve_sent(ss_sent *s) __attribute__((weak));
+
 /* The messages that other threads sent (SendMessageW across threads) to the running thread's windows: each is answered by the window's procedure in the running thread's context, the result is
  * handed back, and the sender is woken (Learn SendMessage: "processed only when the receiving thread executes message retrieval code"). */
 void ss_win_process_sent(const char *api)
@@ -2309,8 +2312,12 @@ void ss_win_process_sent(const char *api)
     while ((sm = ss_thread_dequeue_sent(me)) != NULL) {
         int64_t i = live_index(sm->hwnd);
 
-        if (i >= 0) callwndproc_hooks(i, sm->hwnd, sm->msg, sm->wp, sm->lp);
-        sm->result = i >= 0 ? call_wndproc(api, tab[i].wndproc, sm->hwnd, sm->msg, sm->wp, sm->lp) : 0;
+        if (sm->hwnd == 0 && ss_msgbox_serve_sent) {
+            ss_msgbox_serve_sent(sm);
+        } else {
+            if (i >= 0) callwndproc_hooks(i, sm->hwnd, sm->msg, sm->wp, sm->lp);
+            sm->result = i >= 0 ? call_wndproc(api, tab[i].wndproc, sm->hwnd, sm->msg, sm->wp, sm->lp) : 0;
+        }
         if (ss_thread_sent_done) ss_thread_sent_done(sm);
         else {
             sm->done = 1;

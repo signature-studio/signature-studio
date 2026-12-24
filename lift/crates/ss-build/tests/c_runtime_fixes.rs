@@ -9513,6 +9513,7 @@ const C_MSGBOX_HARNESS: &str = r#"
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -9680,13 +9681,21 @@ ss_tmsg ss_thread_queue_remove(ss_tqueue *q, int pos)
     return m;
 }
 
-/* the message another thread sent to a window of this thread (the sent queue of ss_thread.c): one, handed out by the next retrieval of ss_win_process_sent */
+/* the message another thread sent to a window of this thread (the sent queue of ss_thread.c): one, handed out by the next retrieval of ss_win_process_sent.
+ * The box an OS worker sends to thread 0 (ss_thread_send in suite_osbox) is handed out first, once. */
 static ss_sent g_sent;
 static int g_sent_pending;
 
+/* the request an OS worker sends to thread 0 (ss_thread_send, C_MSGBOX_SCHED_STUBS): handed out once */
+ss_sent *g_fwd;
+
 ss_sent *ss_thread_dequeue_sent(unsigned idx)
 {
+    ss_sent *f;
+
     (void)idx;
+    f = __atomic_exchange_n(&g_fwd, (ss_sent *)0, __ATOMIC_ACQ_REL);
+    if (f) return f;
     if (!g_sent_pending) return NULL;
     g_sent_pending = 0;
     return &g_sent;
@@ -10430,21 +10439,91 @@ static void suite_storagenotice(void)
     CHECK(ss_msgbox_storage_notice_take() == 0);
 }
 
-/* a guest's MessageBox on an OS worker thread stops by name (the child process ends with 0 at the stop, see ss_stop) */
-static void suite_osstop(void)
-{
-    int st = 0;
-    pid_t pid = fork();
+/* Issue #3127: a guest's MessageBoxW and MessageBoxA on an OS worker thread are sent to thread 0. The worker's calls wait; the owner's retrieval (ss_win_process_sent, called
+ * here as the owner's loop does) shows each box and takes the Enter of the script, and the worker's calls return IDOK with the box drawn in the owner. Nothing stops. */
+static uint16_t g_wt[64], g_wc[64];
+static char g_at[8] = "t", g_ac[8] = "c";
+static uint64_t g_worker_w, g_worker_a, g_wtype;
 
-    CHECK(pid >= 0);
-    if (pid == 0) {
-        g_expect_stop = 1;
-        ss_is_os_worker = 1;
-        (void)call_box(0, 0, "t", "c");
-        _exit(3);
+static void *os_thread_box(void *arg)
+{
+    (void)arg;
+    ss_is_os_worker = 1;
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)g_wt;
+    R[8] = (uint64_t)(uintptr_t)g_wc;
+    R[9] = g_wtype;
+    ss_imp_MessageBoxW();
+    g_worker_w = R[0];
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)g_at;
+    R[8] = (uint64_t)(uintptr_t)g_ac;
+    R[9] = g_wtype;
+    ss_imp_MessageBoxA();
+    g_worker_a = R[0];
+    ss_is_os_worker = 0;
+    return NULL;
+}
+
+static void suite_osbox(void)
+{
+    static const step enter[2] = { { OP_KEY, 0, 0x0D, 0 }, { OP_KEY, 0, 0x0D, 0 } };
+    pthread_t t;
+    unsigned round, spins;
+    int k;
+
+    wstr(g_wt, "t");
+    wstr(g_wc, "c");
+    set_script(enter, 2);
+    R[4] = (uint64_t)(uintptr_t)&gstack[256];
+    CHECK(pthread_create(&t, NULL, os_thread_box, NULL) == 0);
+    for (round = 0; round < 2; round++) {
+        for (spins = 0; __atomic_load_n(&g_fwd, __ATOMIC_ACQUIRE) == NULL; spins++) {
+            CHECK(spins < 10000000u);
+            sched_yield();
+        }
+        g_outer = 0;
+        ss_win_process_sent("test");
+        k = last_snap(g_outer);
+        CHECK(k >= 0);
+        CHECK(snaps[k].n == 3u);
+        CHECK(strcmp(snaps[k].texts[0], "c") == 0 && strcmp(snaps[k].texts[1], "t") == 0 && strcmp(snaps[k].texts[2], "OK") == 0);
     }
-    CHECK(waitpid(pid, &st, 0) == pid);
-    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(g_worker_w == 1u);
+    CHECK(g_worker_a == 1u);
+    CHECK(cur == 2);
+}
+
+/* Issue #3127: no thread scheduler is linked, so the box cannot be sent: the call answers 0 (the failure of the page) and writes one line to stderr. Nothing is shown. */
+static void suite_osnosched(void)
+{
+    pthread_t t;
+
+    wstr(g_wt, "t");
+    wstr(g_wc, "c");
+    R[4] = (uint64_t)(uintptr_t)&gstack[256];
+    CHECK(pthread_create(&t, NULL, os_thread_box, NULL) == 0);
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(g_worker_w == 0u);
+    CHECK(g_worker_a == 0u);
+    CHECK(ss_win_count() == 0);
+}
+
+/* Issue #3127: a button set the page does not list is refused on the worker (0 and one stderr line per call); the owner thread is not asked, so the run is not stopped. */
+static void suite_osbadtype(void)
+{
+    pthread_t t;
+
+    wstr(g_wt, "t");
+    wstr(g_wc, "c");
+    g_wtype = 7;
+    R[4] = (uint64_t)(uintptr_t)&gstack[256];
+    CHECK(pthread_create(&t, NULL, os_thread_box, NULL) == 0);
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(g_worker_w == 0u);
+    CHECK(g_worker_a == 0u);
+    CHECK(ss_win_count() == 0);
 }
 
 int main(int argc, char **argv)
@@ -10466,7 +10545,9 @@ int main(int argc, char **argv)
     else if (strcmp(suite, "sendmsg") == 0) suite_sendmsg();
     else if (strcmp(suite, "sentmsg") == 0) suite_sentmsg();
     else if (strcmp(suite, "osnotice") == 0) suite_osnotice();
-    else if (strcmp(suite, "osstop") == 0) suite_osstop();
+    else if (strcmp(suite, "osbox") == 0) suite_osbox();
+    else if (strcmp(suite, "osnosched") == 0) suite_osnosched();
+    else if (strcmp(suite, "osbadtype") == 0) suite_osbadtype();
     else if (strcmp(suite, "storagenotice") == 0) suite_storagenotice();
     else if (strcmp(suite, "title") == 0) suite_title();
     else {
@@ -10477,14 +10558,56 @@ int main(int argc, char **argv)
 }
 "#;
 
+/// The scheduler of ss_thread.c as the box of an OS worker needs it (ss_thread_send, ss_thread_wait_sent, ss_thread_sent_done): the request goes to thread 0,
+/// the worker waits until the owner's retrieval sets its done flag. Linked only by the runs with a scheduler (run_msgbox_suite_with); without them ss_wall_ia2.c
+/// finds no scheduler and answers 0 with a stderr line.
+const C_MSGBOX_SCHED_STUBS: &str = r#"
+#include <sched.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#include "ss_thread.h"
+
+extern ss_sent *g_fwd;
+
+void ss_thread_send(unsigned to, ss_sent *s)
+{
+    if (to != 0u) abort();
+    __atomic_store_n(&g_fwd, s, __ATOMIC_RELEASE);
+}
+
+void ss_thread_wait_sent(const char *api, ss_sent *s, unsigned to)
+{
+    (void)api;
+    (void)to;
+    while (!__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) sched_yield();
+}
+
+void ss_thread_sent_done(ss_sent *s)
+{
+    __atomic_store_n(&s->done, 1, __ATOMIC_RELEASE);
+}
+"#;
+
 fn run_msgbox_suite(suite: &str) {
+    run_msgbox_suite_with(suite, true);
+}
+
+/// Builds the message box harness (with C_MSGBOX_SCHED_STUBS when `scheduler`) and runs `suite`; returns the run's stderr.
+fn run_msgbox_suite_with(suite: &str, scheduler: bool) -> String {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
     let base = env::temp_dir().join(format!("ss_msgbox_{}_{suite}", std::process::id()));
     let c_path = base.with_extension("c");
+    let sched_path = base.with_extension("sched.c");
     let bin_path = base.with_extension("bin");
-    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+    let _cleanup = TempFiles(vec![c_path.clone(), sched_path.clone(), bin_path.clone()]);
 
     fs::write(&c_path, C_MSGBOX_HARNESS).expect("write C message box harness");
+    let mut sources = vec![c_path.clone()];
+    if scheduler {
+        fs::write(&sched_path, C_MSGBOX_SCHED_STUBS).expect("write C scheduler stubs");
+        sources.push(sched_path.clone());
+    }
     let compile = Command::new("cc")
         .args([
             "-std=gnu11",
@@ -10497,7 +10620,7 @@ fn run_msgbox_suite(suite: &str) {
             "-pthread",
         ])
         .arg(format!("-I{}", runtime_dir.display()))
-        .arg(&c_path)
+        .args(&sources)
         .arg(runtime_dir.join("ss_win.c"))
         .arg(runtime_dir.join("ss_class.c"))
         .arg(runtime_dir.join("ss_input.c"))
@@ -10528,6 +10651,7 @@ fn run_msgbox_suite(suite: &str) {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr),
     );
+    String::from_utf8_lossy(&run.stderr).into_owned()
 }
 
 #[test]
@@ -10605,9 +10729,46 @@ fn msgbox_modal_notice_from_an_os_worker_thread_is_not_stopped_and_leaves_the_ow
     run_msgbox_suite("osnotice");
 }
 
+/// Issue #3127: a guest's MessageBoxW and MessageBoxA on an OS worker thread are shown by the owner thread, and the worker gets the answer (IDOK).
 #[test]
-fn msgbox_modal_box_from_an_os_worker_thread_stops_by_name() {
-    run_msgbox_suite("osstop");
+fn msgbox_modal_box_from_an_os_worker_thread_is_shown_by_the_owner_thread_and_answered() {
+    run_msgbox_suite("osbox");
+}
+
+/// Issue #3127: with no thread scheduler the box cannot be sent to the owner thread: the call answers 0 and writes one line per call to stderr; nothing stops.
+#[test]
+fn msgbox_modal_box_from_an_os_worker_thread_without_a_scheduler_answers_zero_and_logs_a_line() {
+    let stderr = run_msgbox_suite_with("osnosched", false);
+    assert_eq!(
+        stderr.matches("fle: MessageBoxW not shown (").count(),
+        1,
+        "stderr:\n{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("fle: MessageBoxA not shown (").count(),
+        1,
+        "stderr:\n{stderr}"
+    );
+}
+
+/// Issue #3127: a button set the page does not list is refused on an OS worker thread as well: the call answers 0 and writes one line per call to stderr, and nothing stops.
+#[test]
+fn msgbox_modal_box_from_an_os_worker_thread_with_an_unlisted_button_set_answers_zero_and_logs_a_line() {
+    let stderr = run_msgbox_suite_with("osbadtype", false);
+    assert_eq!(
+        stderr
+            .matches("fle: MessageBoxW not shown (uType holds a button set")
+            .count(),
+        1,
+        "stderr:\n{stderr}"
+    );
+    assert_eq!(
+        stderr
+            .matches("fle: MessageBoxA not shown (uType holds a button set")
+            .count(),
+        1,
+        "stderr:\n{stderr}"
+    );
 }
 
 /// Issue #2786 (WEB-07): a storage notice the page asked for is shown at the owner thread's next GetMessageW, and only once.
