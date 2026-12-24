@@ -104,3 +104,4 @@ generators.flex.flex_x64.dll	0x29050000	5308416	Plugins\Fruity\Generators\FLEX\F
 effects.ott.ott.dll	0x29560000	3342336	VST3\OTT.vst3
 effects.khs-filter.khs_filter.dll	0x29890000	327680	VST3\kHs Filter.vst3
 effects.khs-filter.heartcore.dll	0x298e0000	103153664	ProgramData\Kilohearts\HeartCore.core_64
+effects.maximus.maximus_x64.dll	0x2fb40000	6029312	Plugins\Fruity\Effects\Maximus\Maximus_x64.dll
