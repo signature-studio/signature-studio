@@ -206,6 +206,7 @@ export interface IssueTimeline {
     createdAtMs: number;
   } | null;
   staleWorkerDispatch: boolean;
+  stalePmDecomposeDispatch: boolean;
   lastConflictDispatchAt: number | null;
   restackConflictAfterLastDispatch: boolean;
   codeqlBlockedPrNumber: number | null;
@@ -353,6 +354,9 @@ export const parseIssueTimeline = (
         if (reason.startsWith("merge-conflict")) {
           lastConflictDispatchAt = c.createdAtMs;
         }
+        if (lastPmDecomposeDispatch && !lastPmDecomposeDispatch.completed) {
+          lastPmDecomposeDispatch.completed = true;
+        }
         if (lastWorkerDispatch && !lastWorkerDispatch.completed) {
           lastWorkerDispatch.completed = true;
           // ADR-002 / L-130: a superseded unmatched worker dispatch (ghost run that timed out
@@ -490,6 +494,7 @@ export const parseIssueTimeline = (
 
   let activeRun: IssueTimeline["activeRun"] = null;
   let staleWorkerDispatch = false;
+  let stalePmDecomposeDispatch = false;
   if (lastPmDecomposeDispatch && !lastPmDecomposeDispatch.completed) {
     if (nowMs - lastPmDecomposeDispatch.createdAtMs < FSM_THRESHOLDS.pmActiveWindowMs) {
       activeRun = {
@@ -497,6 +502,11 @@ export const parseIssueTimeline = (
         idempotencyKey: lastPmDecomposeDispatch.idempotencyKey,
         createdAtMs: lastPmDecomposeDispatch.createdAtMs,
       };
+    } else if (
+      !lastWorkerDispatch ||
+      lastPmDecomposeDispatch.createdAtMs >= lastWorkerDispatch.createdAtMs
+    ) {
+      stalePmDecomposeDispatch = true;
     }
   }
   if (!activeRun && lastWorkerDispatch && !lastWorkerDispatch.completed) {
@@ -542,6 +552,7 @@ export const parseIssueTimeline = (
     lastPmDecomposeDispatch,
     activeRun,
     staleWorkerDispatch,
+    stalePmDecomposeDispatch,
     lastConflictDispatchAt,
     restackConflictAfterLastDispatch,
     codeqlBlockedPrNumber,
@@ -1041,6 +1052,12 @@ export const reconcileIssue = (
               timeline.lastWorkerDispatch.createdAtMs)));
     const isDeferredSendbackOnPr = deferredPrFix === "operator-sendback";
     const isDeferredDequeueFixOnPr = deferredPrFix === "merge-conflict";
+    // ADR-002 / L-130: recover PR-backed runs whose worker dispatch (>180m) or pm:decompose
+    // dispatch (>=30m) expired without posting a report, even when CI/CR/conflict are clean.
+    const isStaleWorkerOnPr =
+      !timeline.activeRun && !isManualDequeue && timeline.staleWorkerDispatch;
+    const isStalePmDecomposeOnPr =
+      !timeline.activeRun && !isManualDequeue && timeline.stalePmDecomposeDispatch;
 
     const needsWorkerFix =
       isConflicting ||
@@ -1051,7 +1068,9 @@ export const reconcileIssue = (
       isOperatorSendback ||
       isDeferredSendbackOnPr ||
       isWorkerFailedOnPr ||
-      isPmDecomposeRetryOnPr;
+      isPmDecomposeRetryOnPr ||
+      isStaleWorkerOnPr ||
+      isStalePmDecomposeOnPr;
 
     if (needsWorkerFix) {
       if (timeline.activeRun) {
@@ -1134,7 +1153,10 @@ export const reconcileIssue = (
         !isCiFailing &&
         !isOperatorSendback &&
         !isDeferredSendbackOnPr &&
-        !isWorkerFailedOnPr;
+        !isWorkerFailedOnPr &&
+        !isPmDecomposeRetryOnPr &&
+        !isStaleWorkerOnPr &&
+        !isStalePmDecomposeOnPr;
       if (
         conflictOnly &&
         timeline.lastConflictDispatchAt !== null &&
@@ -1189,7 +1211,14 @@ export const reconcileIssue = (
       }
       if (effectiveSubstantive >= FSM_THRESHOLDS.maxSubstantiveFailures) {
         if (!timeline.slowUsed) {
-          return launchOrReady(snap, timeline, "slow", "substantive-slow", false, nowMs);
+          return launchOrReady(
+            snap,
+            timeline,
+            "slow",
+            timeline.staleWorkerDispatch ? "stale-lease-slow" : "substantive-slow",
+            false,
+            nowMs,
+          );
         }
         return makeHaltResult(
           snap,
@@ -1239,7 +1268,11 @@ export const reconcileIssue = (
                   ? codeqlReasonKey
                   : isCiFailing
                     ? `ci-failure:${pr.headSha.slice(0, 12)}`
-                    : "retry";
+                    : isStaleWorkerOnPr
+                      ? "stale-recovery"
+                      : isStalePmDecomposeOnPr
+                        ? "pm-stale-retry"
+                        : "retry";
       return launchOrReady(snap, timeline, "primary", fixReason, false, nowMs);
     }
 
@@ -1450,12 +1483,13 @@ export const reconcileIssue = (
     return launchOrReady(snap, timeline, "primary", "operator-sendback", killSwitch, nowMs);
   }
 
-  // Reject/no-op worker.pr_opened, pr.enqueued, and non-stale operator.sendback when no live open
-  // agent PR exists (prevents bogus launches from Ready/Backlog when no PR is active).
+  // Reject/no-op worker.pr_opened, pr.enqueued, pr.dequeued, and non-stale operator.sendback
+  // when no live open agent PR exists (prevents bogus launches from Ready/Backlog when no PR is active).
   if (
     trigger === "worker.pr_opened" ||
     trigger === "operator.sendback" ||
-    trigger === "pr.enqueued"
+    trigger === "pr.enqueued" ||
+    trigger === "pr.dequeued"
   ) {
     return {
       desiredStatus: snap.projectStatus,
@@ -1465,7 +1499,9 @@ export const reconcileIssue = (
           ? "sendback-without-open-pr"
           : trigger === "pr.enqueued"
             ? "pr-enqueued-without-live-pr"
-            : "pr-opened-without-live-pr",
+            : trigger === "pr.dequeued"
+              ? "pr-dequeued-without-live-pr"
+              : "pr-opened-without-live-pr",
     };
   }
 

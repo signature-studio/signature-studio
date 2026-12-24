@@ -294,9 +294,13 @@ export const reconcileClosedIssueWithDependents = async (
 const findPendingClientErrorDrain = (
   snap: LiveIssueSnapshot,
 ): { pending: boolean; rearm: boolean } => {
-  if (!snap.isClientErrorTriage || snap.hasNeedsOwnerLabel || snap.commentsTruncated) {
+  if (!snap.isClientErrorTriage || snap.hasNeedsOwnerLabel) {
     return { pending: false, rearm: false };
   }
+  // Even when snap.commentsTruncated is true (>15 comments on the triage issue), the board
+  // snapshot holds the newest 15 comments: any client-error PM dispatch posted after a visible
+  // drain marker is also visible within this window, and Step 5 calls executeClientErrorRedrive
+  // which fetches the full comment thread via REST before deciding to dispatch or escalate.
   let latestDrainAt = 0;
   let latestDrainRearm = false;
   let latestPmDispatchAt = 0;
@@ -595,7 +599,9 @@ export const handleScheduled = async (
       const isStaleRecovery = plan.effects.some(
         (e) =>
           e.kind === "dispatch-worker" &&
-          (e.reason === "stale-recovery" || e.reason === "stale-lease-slow"),
+          (e.reason === "stale-recovery" ||
+            e.reason === "stale-lease-slow" ||
+            e.reason === "pm-stale-retry"),
       );
       if (isStaleRecovery && deadRecoveries >= CRON_LIMITS.maxDeadRecoveriesPerTick) {
         continue;
@@ -648,7 +654,9 @@ export const handleScheduled = async (
             plan.effects.some(
               (e) =>
                 e.kind === "dispatch-worker" &&
-                (e.reason === "stale-recovery" || e.reason === "stale-lease-slow"),
+                (e.reason === "stale-recovery" ||
+                  e.reason === "stale-lease-slow" ||
+                  e.reason === "pm-stale-retry"),
             )
           ) {
             deadRecoveries++;

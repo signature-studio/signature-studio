@@ -1468,6 +1468,156 @@ describe('github.ts (fail-closed live GraphQL snapshots, pagination & check-run 
     assert.equal(tightBoard.snap.openIssues[0].commentsTruncated, true);
     assert.equal(tightBoard.snap.openIssues[0].openPr.commentsTruncated, true);
 
+    // fetchBoardSnapshot paginates >30 native blockedBy via fetchOpenBlockedBy when budget allows:
+    // (a) 31 CLOSED native blockers -> openBlockedBy=[] (NOT held in Backlog; reconciles to worker launch!)
+    // (b) 30 CLOSED + 1 OPEN native blocker (#31 on page 2) -> openBlockedBy=[31] (held in Backlog)
+    // (c) budget exhausted OR fetchOpenBlockedBy error -> fail-closed sentinel openBlockedBy=[402]
+    const runManyBlockersBoard = async ({
+      page2State = 'CLOSED',
+      budgetObj = { used: 0, limit: 20 },
+      failPaged = false,
+    }) => {
+      let pagedBlockedByCalls = 0;
+      const snap = await withMockFetch(
+        async (_url, init) => {
+          const parsed = JSON.parse(String(init.body ?? '{}'));
+          const q = String(parsed.query ?? '');
+          const vars = parsed.variables ?? {};
+          if (q.includes('issues(states: [OPEN]')) {
+            return Response.json({
+              data: {
+                repository: {
+                  issues: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [
+                      {
+                        id: 'I_402',
+                        number: 402,
+                        state: 'OPEN',
+                        body: 'Task with 31 native blockers',
+                        author: { __typename: 'User', login: 'pycabbage' },
+                        issueType: { name: 'Task' },
+                        labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                        blockedBy: {
+                          pageInfo: { hasNextPage: true },
+                          nodes: Array.from({ length: 30 }, (_, idx) => ({
+                            number: idx + 1,
+                            state: 'CLOSED',
+                          })),
+                        },
+                        projectItems: {
+                          nodes: [
+                            {
+                              id: 'PVTI_402',
+                              project: { id: BRIDGE_CONFIG.projectId },
+                              fieldValueByName: { name: 'Ready' },
+                            },
+                          ],
+                        },
+                        comments: { totalCount: 0, nodes: [] },
+                      },
+                    ],
+                  },
+                },
+              },
+            });
+          }
+          if (q.includes('blockedBy(first: 50')) {
+            pagedBlockedByCalls++;
+            if (failPaged) {
+              return Response.json({ errors: [{ message: 'transient blockedBy error' }] });
+            }
+            if (!vars.cursor) {
+              return Response.json({
+                data: {
+                  repository: {
+                    issue: {
+                      blockedBy: {
+                        pageInfo: { hasNextPage: true, endCursor: 'bb_p2' },
+                        nodes: Array.from({ length: 30 }, (_, idx) => ({
+                          number: idx + 1,
+                          state: 'CLOSED',
+                        })),
+                      },
+                    },
+                  },
+                },
+              });
+            }
+            return Response.json({
+              data: {
+                repository: {
+                  issue: {
+                    blockedBy: {
+                      pageInfo: { hasNextPage: false, endCursor: null },
+                      nodes: [{ number: 31, state: page2State }],
+                    },
+                  },
+                },
+              },
+            });
+          }
+          if (q.includes('pullRequests(states: [OPEN]')) {
+            return Response.json({
+              data: {
+                repository: {
+                  pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+                },
+              },
+            });
+          }
+          if (q.includes('is:closed -status:Done')) {
+            return Response.json({
+              data: { node: { items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } },
+            });
+          }
+          return Response.json({});
+        },
+        () => fetchBoardSnapshot('tok', budgetObj),
+      );
+      return { snap, pagedBlockedByCalls };
+    };
+    const all31Closed = await runManyBlockersBoard({ page2State: 'CLOSED' });
+    assert.equal(all31Closed.pagedBlockedByCalls, 2);
+    assert.deepEqual(
+      all31Closed.snap.openIssues[0].openBlockedBy,
+      [],
+      '31 CLOSED native blockers must NOT hold an open trusted Task in Backlog',
+    );
+    const plan31Closed = reconcileIssue(all31Closed.snap.openIssues[0], {
+      trigger: 'cron',
+      killSwitch: false,
+      nowMs: 1_765_000_000_000,
+    });
+    assert.equal(plan31Closed.desiredStatus, 'In progress');
+    assert.equal(
+      plan31Closed.effects.some((e) => e.kind === 'dispatch-worker'),
+      true,
+      'Task with 31 CLOSED native blockers must launch worker instead of being held',
+    );
+
+    const open31st = await runManyBlockersBoard({ page2State: 'OPEN' });
+    assert.deepEqual(
+      open31st.snap.openIssues[0].openBlockedBy,
+      [31],
+      '31st OPEN native blocker must keep Task blocked',
+    );
+
+    const tightBlocked = await runManyBlockersBoard({ budgetObj: { used: 0, limit: 4 } });
+    assert.equal(tightBlocked.pagedBlockedByCalls, 0);
+    assert.deepEqual(
+      tightBlocked.snap.openIssues[0].openBlockedBy,
+      [402],
+      'exhausted budget with >30 native blockers must fail closed with self-entry sentinel',
+    );
+
+    const erroredBlocked = await runManyBlockersBoard({ failPaged: true });
+    assert.deepEqual(
+      erroredBlocked.snap.openIssues[0].openBlockedBy,
+      [402],
+      'fetchOpenBlockedBy error with >30 native blockers must fail closed with self-entry sentinel',
+    );
+
     await withMockFetch(
       async (_url, init) => {
         const q = String(JSON.parse(String(init.body)).query ?? '');

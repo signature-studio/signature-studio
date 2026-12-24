@@ -1644,27 +1644,48 @@ export const fetchBoardSnapshot = async (
   const openIssues: LiveIssueSnapshot[] = [];
   for (const node of rawIssues) {
     if (typeof node.number !== "number") continue;
+    const authorLogin = normalizeGraphqlActorLogin(node.author);
+    const isTask = node.issueType?.name === "Task";
+    const authorTrusted = isTrustedTaskAuthor(authorLogin);
     const bbNodes = node.blockedBy?.nodes;
-    const bbUnreadable =
+    const bbHasNextPage = node.blockedBy?.pageInfo?.hasNextPage === true;
+    const bbNodesUnreadable =
       !Array.isArray(bbNodes) ||
-      node.blockedBy?.pageInfo?.hasNextPage === true ||
       bbNodes.some((b) => !b || typeof b.number !== "number" || b.number <= 0);
     const openBlockers = new Set<number>();
-    if (bbUnreadable) {
-      // Fail closed in cron batch if blockedBy is truncated or contains null/unreadable nodes.
+    const knownClosedBlockers = new Set<number>();
+    if (bbNodesUnreadable) {
+      // Fail closed in cron batch if blockedBy is missing or contains null/unreadable nodes.
       openBlockers.add(node.number);
+    } else if (bbHasNextPage) {
+      // Hydrate >30 native blockers via fetchOpenBlockedBy when budget allows so cron agrees with
+      // fetchLiveIssueSnapshot (keep self-entry fail-closed if budget is exhausted or lookup throws).
+      if (isTask && authorTrusted && budget.used + 2 <= budget.limit) {
+        try {
+          const pagedOpen = await fetchOpenBlockedBy(token, node.number, budget);
+          for (const b of pagedOpen) openBlockers.add(b);
+          for (const b of bbNodes) {
+            if (b && typeof b.number === "number" && b.state?.toUpperCase() === "CLOSED") {
+              knownClosedBlockers.add(b.number);
+            }
+          }
+        } catch (err) {
+          if (!(err instanceof SubrequestBudgetError)) {
+            console.error(`fetchBoardSnapshot blockedBy pagination(#${node.number}) failed:`, err);
+          }
+          openBlockers.add(node.number);
+        }
+      } else {
+        openBlockers.add(node.number);
+      }
     } else {
       for (const b of bbNodes) {
-        if (b && typeof b.number === "number" && b.state?.toUpperCase() !== "CLOSED") {
-          openBlockers.add(b.number);
-        }
-      }
-    }
-    const knownClosedBlockers = new Set<number>();
-    if (!bbUnreadable) {
-      for (const b of bbNodes) {
-        if (b && typeof b.number === "number" && b.state?.toUpperCase() === "CLOSED") {
-          knownClosedBlockers.add(b.number);
+        if (b && typeof b.number === "number") {
+          if (b.state?.toUpperCase() === "CLOSED") {
+            knownClosedBlockers.add(b.number);
+          } else {
+            openBlockers.add(b.number);
+          }
         }
       }
     }
@@ -1681,9 +1702,6 @@ export const fetchBoardSnapshot = async (
       }
     }
     const { projectItemId, projectStatus } = extractProjectInfo(node);
-    const authorLogin = normalizeGraphqlActorLogin(node.author);
-    const isTask = node.issueType?.name === "Task";
-    const authorTrusted = isTrustedTaskAuthor(authorLogin);
     let mappedComments = mapGqlComments(node.comments?.nodes);
     let commentsTruncated =
       typeof node.comments?.totalCount === "number" &&

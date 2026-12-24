@@ -3293,5 +3293,233 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       closedKsOrphan.effects.some((e) => e.kind === 'set-project-status' && e.status === 'Done'),
       false,
     );
+
+    // (p) ADR-002 / L-130: PR-backed runs that expire without posting a report MUST recover even
+    // when CI, CHANGES_REQUESTED, and mergeable signals are completely clean!
+    const prStaleAtBoundary = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: makePr({ mergeable: 'MERGEABLE', reviews: [], checkRuns: [] }),
+        comments: [
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 2,
+              model_tier: 'primary',
+              reason: 'operator-sendback',
+              idempotency_key: 'worker:101:2',
+            },
+            T0 - FSM_THRESHOLDS.staleRecoveryMs,
+          ),
+        ],
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(prStaleAtBoundary.reason, 'active-run-in-flight');
+    assert.deepEqual(prStaleAtBoundary.effects, []);
+
+    const prStaleRecovered = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({ mergeable: 'MERGEABLE', reviews: [], checkRuns: [] }),
+        comments: [
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 2,
+              model_tier: 'primary',
+              reason: 'operator-sendback',
+              idempotency_key: 'worker:101:2',
+            },
+            T0 - FSM_THRESHOLDS.staleRecoveryMs - 1,
+          ),
+        ],
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(prStaleRecovered.desiredStatus, 'In progress');
+    assert.equal(
+      prStaleRecovered.effects.some(
+        (e) =>
+          e.kind === 'dispatch-worker' && e.attempt === 3 && e.modelTier === 'primary' && e.reason === 'stale-recovery',
+      ),
+      true,
+      'PR-backed stale worker run (>180m) with clean CI/CR/conflict must recover cleanly',
+    );
+
+    // PR-backed stale worker run honors effectiveSubstantive (+1) -> slow escalation then substantive_cap halt
+    const mkPrPriorSubstantive = (slowUsed) =>
+      Array.from({ length: FSM_THRESHOLDS.maxSubstantiveFailures - 1 }, (_, idx) => [
+        dispatchComment(
+          {
+            target: 'worker',
+            issue: 101,
+            attempt: idx + 1,
+            model_tier: slowUsed && idx === 10 ? 'slow' : 'primary',
+            idempotency_key: `worker:101:${idx + 1}`,
+          },
+          T0 - (400 - idx * 10) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 101,
+            attempt: idx + 1,
+            stage: 'judge',
+            signature: `pr-stale-sig-${idx}`,
+            idempotency_key: `worker:101:${idx + 1}`,
+          },
+          T0 - (400 - idx * 10) * 60_000 + 60_000,
+        ),
+      ]).flat();
+
+    const prStaleSlow = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: makePr({ mergeable: 'MERGEABLE', reviews: [], checkRuns: [] }),
+        comments: [
+          ...mkPrPriorSubstantive(false),
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 12,
+              model_tier: 'primary',
+              reason: 'operator-sendback',
+              idempotency_key: 'worker:101:12',
+            },
+            T0 - FSM_THRESHOLDS.staleRecoveryMs - 1,
+          ),
+        ],
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      prStaleSlow.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow' && e.reason === 'stale-lease-slow',
+      ),
+      true,
+      'PR-backed stale run reaching substantive cap with !slowUsed must escalate to slow',
+    );
+
+    const prStaleHalt = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: makePr({ mergeable: 'MERGEABLE', reviews: [], checkRuns: [] }),
+        comments: [
+          ...mkPrPriorSubstantive(true),
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 12,
+              model_tier: 'primary',
+              reason: 'operator-sendback',
+              idempotency_key: 'worker:101:12',
+            },
+            T0 - FSM_THRESHOLDS.staleRecoveryMs - 1,
+          ),
+        ],
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
+    );
+    assertFullHaltEffects(prStaleHalt, 'substantive_cap');
+
+    // Expired uncompleted PR-backed pm:decompose dispatch (>= pmActiveWindowMs) also recovers and clears once worker runs!
+    const prDecomposeComments = [
+      dispatchComment(
+        { target: 'worker', issue: 101, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:101:1' },
+        T0 - 60 * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 101,
+          attempt: 1,
+          stage: 'judge',
+          signature: 'sig-1',
+          idempotency_key: 'worker:101:1',
+        },
+        T0 - 50 * 60_000,
+      ),
+      dispatchComment(
+        { target: 'pm', issue: 101, mode: 'decompose', idempotency_key: 'pm:decompose:101:1:1' },
+        T0 - FSM_THRESHOLDS.pmActiveWindowMs,
+      ),
+    ];
+    const prPmActive = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In progress',
+        openPr: makePr({ mergeable: 'MERGEABLE', reviews: [], checkRuns: [] }),
+        comments: prDecomposeComments,
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 - 1 },
+    );
+    assert.equal(prPmActive.reason, 'active-run-in-flight');
+    assert.deepEqual(prPmActive.effects, []);
+
+    const prPmStaleRecovered = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({ mergeable: 'MERGEABLE', reviews: [], checkRuns: [] }),
+        comments: prDecomposeComments,
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(prPmStaleRecovered.desiredStatus, 'In progress');
+    assert.equal(
+      prPmStaleRecovered.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.attempt === 2 && e.reason === 'pm-stale-retry',
+      ),
+      true,
+      'expired uncompleted PR-backed pm:decompose must relaunch worker even when CI/CR/conflict are clean',
+    );
+
+    const prPmClearedAfterWorker = reconcileIssue(
+      makeSnap({
+        projectStatus: 'In review',
+        openPr: makePr({
+          mergeable: 'MERGEABLE',
+          reviews: [],
+          checkRuns: [{ id: 1, name: BRIDGE_CONFIG.llmReviewCheckName, status: 'in_progress', conclusion: null }],
+        }),
+        comments: [
+          ...prDecomposeComments,
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 101,
+              attempt: 2,
+              model_tier: 'primary',
+              reason: 'pm-stale-retry',
+              idempotency_key: 'worker:101:2',
+            },
+            T0,
+          ),
+          reportComment(
+            { event: 'worker.pr_opened', issue: 101, attempt: 2, pr: 501, idempotency_key: 'worker:101:2' },
+            T0 + 60_000,
+          ),
+        ],
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 + 120_000 },
+    );
+    assert.equal(prPmClearedAfterWorker.desiredStatus, 'In review');
+    assert.deepEqual(
+      prPmClearedAfterWorker.effects,
+      [],
+      'subsequent worker launch + pr_opened must clear stalePmDecomposeDispatch without looping',
+    );
+
+    // No-PR pr.dequeued is a strict no-op (never falls through to launch a redundant worker)
+    const noPrDeq = reconcileIssue(makeSnap({ projectStatus: 'In review', openPr: null }), {
+      trigger: 'pr.dequeued',
+      killSwitch: false,
+      nowMs: T0,
+    });
+    assert.equal(noPrDeq.reason, 'pr-dequeued-without-live-pr');
+    assert.deepEqual(noPrDeq.effects, []);
   });
 });

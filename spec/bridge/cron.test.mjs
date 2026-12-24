@@ -2195,6 +2195,115 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
           [985],
           'full REST check-run refresh revealing failing check must dispatch fix worker instead of auto-merge',
         );
+
+        // Step 5: pending client-error-drain on a >15-comment issue (commentsTruncated=true) MUST still
+        // replay from the visible newest-15 window, while an already-dispatched drain stays idle!
+        const redrivePosted = [];
+        globalThis.fetch = async (url, init = {}) => {
+          const u = String(url);
+          const method = String(init.method ?? 'GET').toUpperCase();
+          if (u.includes('/access_tokens')) {
+            return Response.json({ token: 'ghs_test', expires_at: new Date(T0 + 3_600_000).toISOString() });
+          }
+          if (method === 'GET' && u.endsWith('/issues/809')) {
+            return Response.json({
+              number: 809,
+              state: 'open',
+              body: `${BRIDGE_CONFIG.clientErrorTriageMarker}\ntriage body`,
+              user: { login: BOT_LOGINS.bridge },
+              labels: [],
+            });
+          }
+          if (method === 'GET' && u.includes('/issues/809/comments')) {
+            const pageMatch = /[?&]page=(\d+)/.exec(u);
+            if (pageMatch && Number(pageMatch[1]) > 1) return Response.json([]);
+            return Response.json([
+              ...Array.from({ length: 16 }, (_, idx) => ({
+                id: idx + 1,
+                user: { login: 'pycabbage', type: 'User' },
+                body: `chatter ${idx + 1}`,
+                created_at: new Date(T0 - (20 - idx) * 60_000).toISOString(),
+              })),
+              {
+                id: 17,
+                user: { login: BOT_LOGINS.worker, type: 'Bot' },
+                body: '<!-- harness-v3:client-error-drain -->',
+                created_at: new Date(T0 - 15_000).toISOString(),
+              },
+            ]);
+          }
+          if (method === 'POST' && u.endsWith('/issues/809/comments')) {
+            redrivePosted.push(JSON.parse(String(init.body ?? '{}')).body);
+            return Response.json({ id: 999 });
+          }
+          return Response.json({});
+        };
+        const truncDrainRes = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+          nowMs: T0,
+          fetchSnapshot: async (_t, b) => {
+            b.used += 1;
+            return {
+              openIssuesTruncated: false,
+              openPrsTruncated: false,
+              closedIssuesTruncated: false,
+              closedNeedsDone: [],
+              orphanAgentPrs: [],
+              dependabotPrs: [],
+              openIssues: [
+                makeIssue({
+                  issueNumber: 809,
+                  isTask: false,
+                  authorTrusted: false,
+                  isClientErrorTriage: true,
+                  commentsTruncated: true,
+                  comments: [
+                    ...Array.from({ length: 14 }, (_, idx) => ({
+                      authorLogin: 'pycabbage',
+                      body: `chatter ${idx + 3}`,
+                      createdAtMs: T0 - (18 - idx) * 60_000,
+                    })),
+                    {
+                      authorLogin: BOT_LOGINS.worker,
+                      body: '<!-- harness-v3:client-error-drain -->',
+                      createdAtMs: T0 - 15_000,
+                    },
+                  ],
+                }),
+                makeIssue({
+                  issueNumber: 810,
+                  isTask: false,
+                  authorTrusted: false,
+                  isClientErrorTriage: true,
+                  commentsTruncated: true,
+                  comments: [
+                    ...Array.from({ length: 13 }, (_, idx) => ({
+                      authorLogin: 'pycabbage',
+                      body: `chatter ${idx + 3}`,
+                      createdAtMs: T0 - (18 - idx) * 60_000,
+                    })),
+                    {
+                      authorLogin: BOT_LOGINS.worker,
+                      body: '<!-- harness-v3:client-error-drain -->',
+                      createdAtMs: T0 - 20_000,
+                    },
+                    {
+                      authorLogin: BOT_LOGINS.bridge,
+                      body: `${BRIDGE_CONFIG.dispatchMarkerPrefix}{"target":"pm","issue":810,"mode":"client-error","idempotency_key":"pm:client-error:810:1"} -->`,
+                      createdAtMs: T0 - 10_000,
+                    },
+                  ],
+                }),
+              ],
+            };
+          },
+        });
+        assert.deepEqual(
+          truncDrainRes.reconciled.clientErrorRedrives,
+          [809],
+          'pending client-error-drain visible in newest 15 comments must replay even when commentsTruncated=true (and skip already-dispatched #810)',
+        );
+        assert.equal(redrivePosted.length, 1);
+        assert.equal(redrivePosted[0].includes('"mode":"client-error"'), true);
       } finally {
         globalThis.fetch = prevStep3Fetch;
       }
