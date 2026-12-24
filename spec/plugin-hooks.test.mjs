@@ -172,6 +172,14 @@ ok('SG: 検出表の確信が高で、同じ 3 点を plugin.tsv に登録する
 const vocodexRow = body.find((r) => r[0] === 'Plugins\\Fruity\\Effects\\Vocodex\\Synthesizer\\Sytrus_x64.dll');
 const vocodexPlugin = fs.readFileSync(path.join(ROOT, 'lift/plugins/vocodex/plugin.tsv'), 'utf8').split('\n').find((line) => line.startsWith('effects.vocodex.sytrus_x64.dll\t'))?.split('\t');
 ok('Vocodex: 補助 Sytrus_x64.dll は、検出表の確信が高の 3 点を plugin.tsv に登録する(none のまま残さない。Issue #2243)', [vocodexRow?.[8], vocodexPlugin?.[5]], ['高', `rva:${vocodexRow?.slice(1, 4).join(',')}`]);
+// lift/plugins/<名前>/plugin.tsv の hook 欄(6 列目)は none か明示の rva:0x..,0x..,0x.. だけで、共有ファイル経由の existing は 1 件も無い(見出し行の hook は除く)
+const pluginHookCells = fs.readdirSync(path.join(ROOT, 'lift/plugins')).flatMap((folder) => {
+  const file = path.join(ROOT, 'lift/plugins', folder, 'plugin.tsv');
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').split(/\r?\n/).filter((l) => l.trim() && !l.startsWith('#')).slice(1).map((l) => `${folder}: ${l.split('\t')[5]}`);
+});
+ok('plugin.tsv: hook 欄に existing は 1 件も無い', pluginHookCells.filter((c) => c.endsWith(': existing')), []);
+ok('plugin.tsv: hook 欄は none か rva:0x..,0x..,0x.. の 3 点', pluginHookCells.filter((c) => !/: (none|rva:(0x)?[0-9a-fA-F]+,(0x)?[0-9a-fA-F]+,(0x)?[0-9a-fA-F]+)$/.test(c)), []);
 
 if (failed) console.log(`plugin-hooks test: ${failed} 件が失敗`);
 else console.log('plugin-hooks test: 全部通った');

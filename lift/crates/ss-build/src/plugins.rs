@@ -32,7 +32,6 @@ const PROGRAM_DATA_PREFIX: &str = "ProgramData\\";
 const PROGRAM_DATA_ROOT: &str = "C:\\";
 const SEED_ROOT: &str = "lift/out-idle1/inputs/install";
 const EXTRA_IMPORTS: &str = "lift/harness/seeds/ship6-imports.txt";
-const HOOK_EXISTING: &str = "lift/harness/hooks/sigengine-delphi-effect-hook-points.txt";
 const XMOD_DIR: &str = "lift/out-app/xmod";
 const ALIGN: u64 = 0x1_0000;
 /// The end of the image area (Issue #1573, from 0x3AFD_0000 of Issue #1379): 0x48000000 (1,207,959,552 B). The images are at the bases of BASES_TABLE
@@ -127,8 +126,6 @@ pub const SUFFIX_SEP: &str = "|";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hook {
     None,
-    /// the three hook points of the Delphi runtime that the Fruity plugins share (lift/harness/hooks/sigengine-delphi-effect-hook-points.txt)
-    Existing,
     Rva(Vec<u64>),
 }
 
@@ -569,7 +566,6 @@ fn check_lazy_file(path: &str, d: &Data) -> Result<(), String> {
 fn parse_hook(text: &str) -> Result<Hook, String> {
     match text {
         "none" => Ok(Hook::None),
-        "existing" => Ok(Hook::Existing),
         t if t.starts_with("rva:") => {
             let rvas = t["rva:".len()..]
                 .split(',')
@@ -580,7 +576,7 @@ fn parse_hook(text: &str) -> Result<Hook, String> {
             }
             Ok(Hook::Rva(rvas))
         }
-        other => Err(format!("hook {other}: want none, existing or rva:0x..,0x..,0x..")),
+        other => Err(format!("hook {other}: want none or rva:0x..,0x..,0x..")),
     }
 }
 
@@ -969,41 +965,25 @@ fn fixed_rows(path: &str) -> Result<Vec<Vec<String>>, String> {
 }
 
 /// The hook points of a DLL as VAs at its base (lists stage: these are left out of the direct list).
-fn hook_vas(d: &Dll, base: u64) -> Result<Vec<u64>, String> {
-    let rvas = match &d.hook {
-        Hook::None => return Ok(Vec::new()),
-        Hook::Existing => existing_hook_rvas()?,
-        Hook::Rva(v) => v.clone(),
-    };
-    Ok(rvas.into_iter().map(|r| base + r).collect())
-}
-
-fn existing_hook_rvas() -> Result<Vec<u64>, String> {
-    rvas_of_hook_file(&read_text(HOOK_EXISTING)?).map_err(|e| format!("{HOOK_EXISTING}: {e}"))
-}
-
-/// The RVAs of a hook file (its `rva:` lines; exactly three).
-fn rvas_of_hook_file(text: &str) -> Result<Vec<u64>, String> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("rva:") {
-            out.push(hex(rest.split_whitespace().next().unwrap_or(""))?);
-        }
+fn hook_vas(d: &Dll, base: u64) -> Vec<u64> {
+    match &d.hook {
+        Hook::None => Vec::new(),
+        Hook::Rva(rvas) => rvas.iter().map(|r| base + r).collect(),
     }
-    if out.len() != 3 {
-        return Err(format!("{} rva lines, want 3", out.len()));
-    }
-    Ok(out)
 }
 
-/// The hook file of a DLL for fe-lift (`--hook-points`): the shared one, or one written for the plugin's own RVAs.
+/// The path of the hook file of a DLL (one per key, under OUT_DIR/hooks).
+fn hook_path(d: &Dll) -> String {
+    format!("{OUT_DIR}/hooks/{}.txt", d.key)
+}
+
+/// The hook file of a DLL for fe-lift (`--hook-points`): one written for the plugin's own RVAs.
 fn hook_file(d: &Dll) -> Result<Option<String>, String> {
     match &d.hook {
         Hook::None => Ok(None),
-        Hook::Existing => Ok(Some(HOOK_EXISTING.to_string())),
         Hook::Rva(v) => {
             fs::create_dir_all(format!("{OUT_DIR}/hooks")).map_err(|e| format!("{OUT_DIR}/hooks: {e}"))?;
-            let path = format!("{OUT_DIR}/hooks/{}.txt", d.key);
+            let path = hook_path(d);
             let text: String = v.iter().map(|r| format!("rva:0x{r:x}\n")).collect();
             fs::write(&path, text).map_err(|e| format!("{path}: {e}"))?;
             Ok(Some(path))
@@ -1908,7 +1888,7 @@ pub fn generate(with_base: bool) -> Result<(), String> {
         let hook = hook_file(d)?;
         modules.push_str(&format!("{}\n", module_row_of(&members, *base, hook.as_deref())));
         hyb.push_str(&format!("{}\n", hyb_row(d, *base, hook.as_deref())));
-        let hooks = vas_text(&hook_vas(d, *base)?);
+        let hooks = vas_text(&hook_vas(d, *base));
         let omit = vas_text(&d.omit.iter().map(|r| base + r).collect::<Vec<u64>>());
         plan.push_str(&format!(
             "{}\t{}\t{}\t{}\t0x{:x}\t{}\t{hooks}\t{omit}\n",
@@ -2082,7 +2062,11 @@ mod tests {
             d.suffix(),
             "plugins/fruity/effects/fruity balance/fruity balance_x64.dll"
         );
-        assert_eq!(module_row_of(&[&d], 0x6800000, Some("lift/harness/hooks/sigengine-delphi-effect-hook-points.txt")), "effects.fruity-balance.fruity_balance_x64.dll\tlift/out-plugins/effects.fruity-balance.fruity_balance_x64.dll\t0x6800000\t--pdata --hook-points lift/harness/hooks/sigengine-delphi-effect-hook-points.txt --extra-imports lift/harness/seeds/ship6-imports.txt\tplugins/fruity/effects/fruity balance/fruity balance_x64.dll");
+        assert_eq!(
+            hook_path(&d),
+            "lift/out-app/plugins/hooks/effects.fruity-balance.fruity_balance_x64.dll.txt"
+        );
+        assert_eq!(module_row_of(&[&d], 0x6800000, Some(hook_path(&d).as_str())), "effects.fruity-balance.fruity_balance_x64.dll\tlift/out-plugins/effects.fruity-balance.fruity_balance_x64.dll\t0x6800000\t--pdata --hook-points lift/out-app/plugins/hooks/effects.fruity-balance.fruity_balance_x64.dll.txt --extra-imports lift/harness/seeds/ship6-imports.txt\tplugins/fruity/effects/fruity balance/fruity balance_x64.dll");
         assert_eq!(
             hyb_row(&d, 0x6800000, None),
             format!(
@@ -2090,8 +2074,19 @@ mod tests {
                 d.key
             )
         );
-        assert_eq!(d.hook, Hook::Existing);
+        assert_eq!(d.hook, Hook::Rva(vec![0x17bc0, 0x31d70, 0x31d90]));
         assert_eq!(d.omit, vec![0x2c13a0]);
+    }
+
+    #[test]
+    fn a_hook_is_none_or_three_explicit_rvas() {
+        assert_eq!(parse_hook("none"), Ok(Hook::None));
+        assert_eq!(
+            parse_hook("rva:0x17bc0,0x31d70,0x31d90"),
+            Ok(Hook::Rva(vec![0x17bc0, 0x31d70, 0x31d90]))
+        );
+        let err = parse_hook("existing").unwrap_err();
+        assert_eq!(err, "hook existing: want none or rva:0x..,0x..,0x..");
     }
 
     #[test]
@@ -2274,7 +2269,7 @@ mod tests {
             "f4801444224236132b61983b7b81d0d3f89395085a1dc5430653a5edb7273d6c"
         );
         assert_eq!(d.size, 3780608);
-        assert_eq!(d.hook, Hook::Existing);
+        assert_eq!(d.hook, Hook::Rva(vec![0x17bc0, 0x31d70, 0x31d90]));
         assert!(
             d.omit.is_empty(),
             "the entry 0x2cdf20 comes from ss-decode setjmp-entries (run_list), not from the omit column"
@@ -2543,16 +2538,29 @@ mod tests {
         assert_eq!(fs::read(&seed).unwrap(), b"an external module");
     }
 
+    /// The RVAs of the shared hook file (its `rva:` lines; exactly three). Only the test reads it: the plugins give their RVAs in plugin.tsv.
+    fn rvas_of_hook_file(text: &str) -> Result<Vec<u64>, String> {
+        let mut out = Vec::new();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("rva:") {
+                out.push(hex(rest.split_whitespace().next().unwrap_or(""))?);
+            }
+        }
+        if out.len() != 3 {
+            return Err(format!("{} rva lines, want 3", out.len()));
+        }
+        Ok(out)
+    }
+
     #[test]
     fn the_hook_points_of_balance_are_the_three_of_the_delphi_runtime() {
         let rvas = rvas_of_hook_file(include_str!(
             "../../../harness/hooks/sigengine-delphi-effect-hook-points.txt"
         ))
         .unwrap();
-        assert_eq!(
-            rvas.iter().map(|r| 0x6800000 + r).collect::<Vec<u64>>(),
-            vec![0x6817bc0, 0x6831d70, 0x6831d90]
-        );
+        let d = balance();
+        assert_eq!(d.hook, Hook::Rva(rvas));
+        assert_eq!(hook_vas(&d, 0x6800000), vec![0x6817bc0, 0x6831d70, 0x6831d90]);
     }
 
     #[test]

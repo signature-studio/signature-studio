@@ -30,7 +30,7 @@ const SHA_FILTER = 'f4801444224236132b61983b7b81d0d3f89395085a1dc5430653a5edb727
 const SHA_DELAY = 'c4fed60da5034d5c04019a4992563334aa6eb89e2adc211214aaca520ea928fc';
 const SHA_REVERB = '892423bcce3d516eb42d303566e8a15a23a9ae9014fbc589c79afa542019ba40';
 const GUEST = 'C:\\Program Files\\Image-Line\\FL Studio 21\\';
-const BALANCE_ROW = ['effects.fruity-balance.fruity_balance_x64.dll', 'Plugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll', '本体', SHA_BALANCE, '3718656', 'existing', '--pdata', '0x2c13a0'].join('\t');
+const BALANCE_ROW = ['effects.fruity-balance.fruity_balance_x64.dll', 'Plugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll', '本体', SHA_BALANCE, '3718656', 'rva:0x17bc0,0x31d70,0x31d90', '--pdata', '0x2c13a0'].join('\t');
 
 const tmp = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-pr-'));
 // 一時のフォルダを作り、その中の plugin.tsv を書く(files: フォルダ名 → 中身)
@@ -128,6 +128,7 @@ try {
     b: row(SHA_FILTER, '本体', 'plugins\\x\\y\\one_X64.dll').replace('k.dll', 'k2.dll'),
   }), /guest path is not unique/), 'yes');
   ok('検査: hook の RVA が 3 つでなければ、例外', fails(plugins({ a: row(SHA_BALANCE, '本体', 'Plugins\\X\\Y\\One_x64.dll', '1\trva:0x10,0x20\t\t-') }), /hook/), 'yes');
+  ok('検査: hook が existing なら、例外(none か明示の RVA だけ)', fails(plugins({ a: row(SHA_BALANCE, '本体', 'Plugins\\X\\Y\\One_x64.dll', '1\texisting\t\t-') }), /want none or rva/), 'yes');
   ok('検査: 行が無い plugin.tsv は、例外', fails(plugins({ a: `${HEADER}\n` }), /no DLL row/), 'yes');
   ok('検査: 鍵が .dll で終わらないなら、例外', fails(plugins({ a: `${HEADER}\nk\tPlugins\\X\\Y\\One_x64.dll\t本体\t${SHA_BALANCE}\t1\tnone\t\t-\n` }), /ends with \.dll/), 'yes');
 

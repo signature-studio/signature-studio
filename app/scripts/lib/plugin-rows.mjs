@@ -41,10 +41,10 @@ function parsePlugin(plugin, text) {
     const [key, guest, role, sha256, size, hook, , omit] = f;
     if (role !== '本体' && role !== '補助') throw at(`role ${role}: want 本体 or 補助`);
     if (!/^[0-9]+$/.test(size) || Number(size) <= 0) throw at('size must be a positive integer');
-    if (!['none', 'existing'].includes(hook)) {
+    if (hook !== 'none') {
       const rvas = /^rva:(.*)$/.exec(hook)?.[1].split(',') ?? [];
       if (rvas.length !== 3 || !rvas.every((v) => /^(0x)?[0-9a-fA-F]+$/.test(v.trim())))
-        throw at(`hook ${hook}: want none, existing or rva:0x..,0x..,0x..`);
+        throw at(`hook ${hook}: want none or rva:0x..,0x..,0x..`);
     }
     if (omit !== '-' && !omit.split(',').every((v) => /^(0x)?[0-9a-fA-F]+$/.test(v)))
       throw at(`omit ${omit}: want - or comma separated hex RVAs`);
