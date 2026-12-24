@@ -165,7 +165,7 @@ export const hasFatalCheckRunOnSha = (
 };
 
 export const decideDependabotAction = (
-  mode: DependabotMode,
+  mode: Exclude<DependabotMode, "verify-failure">,
   pr: DependabotPullSummary,
   files: readonly PullFileEntry[],
   prComments: readonly LiveComment[],
@@ -411,30 +411,56 @@ export const processDependabotWebhook = async (
   return decision;
 };
 
+const MAX_OPEN_PR_LIST_PAGES = 10;
+
+const fetchAllOpenMainPrs = async (
+  token: string,
+  budget: SubrequestBudget,
+  maxPages = MAX_OPEN_PR_LIST_PAGES,
+): Promise<DependabotPullSummary[]> => {
+  const seen = new Set<number>();
+  const all: DependabotPullSummary[] = [];
+  for (let page = 1; page <= maxPages; page++) {
+    if (budget.used + 1 > budget.limit) break;
+    // Preserve subrequest room for actual release inspection/dispatch once we have candidates.
+    if (page > 1 && all.length > 0 && budget.used + 6 > budget.limit) break;
+    const batch = await ghRest<DependabotPullSummary[]>(
+      token,
+      "GET",
+      `/repos/${BRIDGE_CONFIG.repoFull}/pulls?state=open&base=main&sort=updated&direction=desc&per_page=100&page=${page}`,
+      undefined,
+      true,
+      budget,
+    );
+    if (!Array.isArray(batch) || batch.length === 0) break;
+    for (const pr of batch) {
+      if (typeof pr.number === "number" && !seen.has(pr.number)) {
+        seen.add(pr.number);
+        all.push(pr);
+      }
+    }
+    if (batch.length < 100) break;
+  }
+  return all;
+};
+
 /**
  * Statelessly releases waiting open agent PRs (approved + green + auto_merge == null) after
- * a Dependabot PR leaves the Merge Queue.
+ * a Dependabot PR leaves the Merge Queue, paginating across open PRs within budget.
  */
 export const releaseDeferredAgentPrsAfterDependabot = async (
   token: string,
   env: Pick<Env, "DISPATCH_MODE">,
   now = Date.now(),
   maxRelease = 5,
-  budget: SubrequestBudget = { used: 0, limit: 20 },
+  budget: SubrequestBudget = { used: 0, limit: 35 },
 ): Promise<number[]> => {
   if (budget.used + 1 > budget.limit) return [];
-  const openPrs = await ghRest<DependabotPullSummary[]>(
-    token,
-    "GET",
-    `/repos/${BRIDGE_CONFIG.repoFull}/pulls?state=open&base=main&sort=updated&direction=desc&per_page=30`,
-    undefined,
-    true,
-    budget,
-  );
+  const openPrs = await fetchAllOpenMainPrs(token, budget);
   const released: number[] = [];
   const dispatchMode = resolveDispatchMode(env.DISPATCH_MODE);
 
-  for (const pr of Array.isArray(openPrs) ? openPrs : []) {
+  for (const pr of openPrs) {
     if (released.length >= maxRelease || budget.used + 4 > budget.limit) break;
     if (
       typeof pr.number !== "number" ||
@@ -501,19 +527,12 @@ export const releaseDeferredDependabotAfterAgent = async (
   env: Pick<Env, "DISPATCH_MODE">,
   now = Date.now(),
   maxRelease = 3,
-  budget: SubrequestBudget = { used: 0, limit: 20 },
+  budget: SubrequestBudget = { used: 0, limit: 35 },
 ): Promise<number[]> => {
   if (budget.used + 1 > budget.limit) return [];
-  const openPrs = await ghRest<DependabotPullSummary[]>(
-    token,
-    "GET",
-    `/repos/${BRIDGE_CONFIG.repoFull}/pulls?state=open&base=main&sort=updated&direction=desc&per_page=30`,
-    undefined,
-    true,
-    budget,
-  );
+  const openPrs = await fetchAllOpenMainPrs(token, budget);
   const released: number[] = [];
-  for (const pr of Array.isArray(openPrs) ? openPrs : []) {
+  for (const pr of openPrs) {
     if (released.length >= maxRelease || budget.used + 5 > budget.limit) break;
     if (!isSameRepoDependabotPr(pr) || pr.auto_merge) continue;
     try {

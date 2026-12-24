@@ -446,7 +446,22 @@ describe('dependabot.ts (L-110/L-120/L-140 pure stateless allowlist & lifecycle)
       const u = String(url);
       const method = init?.method ?? 'GET';
       if (method === 'GET' && u.includes('/pulls?state=open&base=main')) {
-        // List endpoint intentionally omits changed_files (matching GitHub REST API behavior)
+        // Page 1 returns 100 non-eligible PRs (human PRs / already auto_merge) to verify pagination
+        // past the first 100 open PRs so waiting agent PR #500 and Dependabot PR #43 on page 2 are released!
+        if (u.includes('&page=1')) {
+          return Response.json(
+            Array.from({ length: 100 }, (_, idx) => ({
+              number: 9000 + idx,
+              state: 'open',
+              draft: false,
+              auto_merge: { enabled_by: { login: BOT_LOGINS.review } },
+              user: { login: 'pycabbage' },
+              head: { ref: `feat/p-${idx}`, sha: SHA2, repo: { full_name: BRIDGE_CONFIG.repoFull } },
+              base: { ref: 'main', repo: { full_name: BRIDGE_CONFIG.repoFull } },
+            })),
+          );
+        }
+        // Page 2 holds the waiting approved agent PR #500 and Dependabot PR #43 (list omits changed_files)
         return Response.json([
           {
             number: 500,

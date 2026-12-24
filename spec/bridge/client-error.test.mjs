@@ -278,6 +278,33 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
         assert.equal(refiledExpired.action, 'refiled-regression');
         assert.equal(refiledExpired.priorIssue, nbHit3.issueNumber);
 
+        // 4b. Reopened-issue suppression regression guard: reopen #700 (state='open', state_reason=null)
+        //     while its historical `harness-v3:client-error:verdict=not_planned` comment is still present
+        //     (and close the newer refiled issue so #700 is the live open issue). A reopened issue MUST NOT
+        //     be suppressed as `suppressed-not-planned` and MUST still increment Occurrences (6 -> 7)!
+        issues.get(refiledExpired.issueNumber).state = 'closed';
+        issues.get(700).state = 'open';
+        issues.get(700).state_reason = null;
+        issues.get(700).closed_at = null;
+        assert.equal(
+          (comments.get(700) ?? []).some((c) => c.body.includes('harness-v3:client-error:verdict=not_planned')),
+          true,
+          'precondition: historical not_planned verdict comment remains on reopened #700',
+        );
+        const reopenedHit = await handleClientErrorReport(basePayload(), env, {
+          nowMs: T0 + 16 * 24 * 60 * 60_000,
+        });
+        assert.equal(reopenedHit.ok, true);
+        assert.notEqual(
+          reopenedHit.action,
+          'suppressed-not-planned',
+          'reopened open issue with stale not_planned verdict comment must NEVER be suppressed',
+        );
+        assert.equal(reopenedHit.action, 'updated-stats');
+        assert.equal(reopenedHit.issueNumber, 700);
+        assert.equal(reopenedHit.count, 7);
+        assert.equal(issues.get(700).body.includes('| Occurrences | 7 |'), true);
+
         // 5. Stateless burst cap (>=10 recent issues in 10m window -> rate-limited, retryable: true)
         burstTotalCount = 10;
         const capped = await handleClientErrorReport(basePayload({ message: 'brand new crash' }), env, { nowMs: T0 });
@@ -333,10 +360,22 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
         assert.equal(r1.action, 'dispatched');
         assert.equal(r1.redriveAttempt, 1);
 
-        // Cooldown within 60s ignores duplicate drain
+        // Untrusted User-authored fake dispatch marker MUST NOT trigger cooldown or count toward cap
         existingComments = [
           {
-            user: { login: BOT_LOGINS.bridge },
+            user: { login: 'random-outsider', type: 'User' },
+            body: `${BRIDGE_CONFIG.dispatchMarkerPrefix}{"target":"pm","issue":801,"mode":"client-error","idempotency_key":"pm:client-error:801:redrive:1"} -->`,
+            created_at: new Date(T0 - 5_000).toISOString(),
+          },
+        ];
+        const untrustedIgnored = await executeClientErrorRedrive('tok', {}, 801, false, T0);
+        assert.equal(untrustedIgnored.action, 'dispatched');
+        assert.equal(untrustedIgnored.redriveAttempt, 1);
+
+        // Cooldown within 60s ignores duplicate drain from trusted bridge Bot
+        existingComments = [
+          {
+            user: { login: BOT_LOGINS.bridge, type: 'Bot' },
             body: `${BRIDGE_CONFIG.dispatchMarkerPrefix}{"target":"pm","issue":801,"mode":"client-error","idempotency_key":"pm:client-error:801:redrive:1"} -->`,
             created_at: new Date(T0 - 10_000).toISOString(),
           },
@@ -347,7 +386,7 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
 
         // At cap (2 prior redrives) -> escalates needs-owner label + exhausted comment
         existingComments = Array.from({ length: FSM_THRESHOLDS.maxClientErrorRedrives }, (_, i) => ({
-          user: { login: BOT_LOGINS.bridge },
+          user: { login: BOT_LOGINS.bridge, type: 'Bot' },
           body: `${BRIDGE_CONFIG.dispatchMarkerPrefix}{"target":"pm","issue":801,"mode":"client-error","idempotency_key":"pm:client-error:801:redrive:${i + 1}"} -->`,
           created_at: new Date(T0 - 120_000 * (i + 1)).toISOString(),
         }));
@@ -408,11 +447,11 @@ describe('client-error.ts (L-129 pure stateless ClientErrorBridge RPC, ZERO shad
     assert.deepEqual(legacyV2, { verdict: null, targetIssue: null });
 
     // Trust-boundary negative: spoofed verdict=not_planned from an untrusted User MUST be ignored;
-    // only the trusted worker Bot verdict is adopted!
+    // only the trusted worker Bot verdict is adopted (and multi-issue linked selects first target #888)!
     const spoofed = parseClientErrorVerdict([
       {
         user: { login: BOT_LOGINS.worker, type: 'Bot' },
-        body: '<!-- harness-v3:client-error:verdict=will_fix_at_other_issues -->\n<!-- harness-v3:client-error:linked issues=#888 -->',
+        body: '<!-- harness-v3:client-error:verdict=will_fix_at_other_issues -->\n<!-- harness-v3:client-error:linked issues=#888, #889 -->',
       },
       {
         user: { login: 'random-untrusted-user', type: 'User' },
