@@ -323,20 +323,59 @@ fn runtime_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime")
 }
 
-fn seed_section() -> &'static str {
-    let (_, section) = SEED
-        .split_once("# Issue #2742 ")
-        .expect("ship6-imports.txt: the Issue #2742 section");
-    section
+/// The text of `seed` from the line after its header line `head` (`# Issue #2742 `) up to the next line that starts with `# Issue #`, or to the end.
+/// ship6-imports.txt is append-only (decision 0015), so a later section can follow this one. None when there is no header line `head`.
+fn section_after<'a>(seed: &'a str, head: &str) -> Option<&'a str> {
+    let mut start = None;
+    let mut offset = 0;
+    for line in seed.split_inclusive('\n') {
+        match start {
+            Some(from) if line.starts_with("# Issue #") => return Some(&seed[from..offset]),
+            Some(_) => {}
+            None if line.starts_with(head) => start = Some(offset + line.len()),
+            None => {}
+        }
+        offset += line.len();
+    }
+    start.map(|from| &seed[from..])
 }
 
-fn section_rows() -> Vec<Vec<&'static str>> {
-    seed_section()
+fn seed_section() -> &'static str {
+    section_after(SEED, "# Issue #2742 ").expect("ship6-imports.txt: the Issue #2742 section")
+}
+
+fn rows_of(section: &str) -> Vec<Vec<&str>> {
+    section
         .lines()
-        .skip(1)
         .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
         .map(|line| line.split_whitespace().collect())
         .collect()
+}
+
+fn section_rows() -> Vec<Vec<&'static str>> {
+    rows_of(seed_section())
+}
+
+#[test]
+fn section_after_stops_at_the_next_issue_header() {
+    let seed = "\
+row.dll EarlierApi ss_imp_EarlierApi
+# Issue #2742 (python312.dll)
+a.dll ApiA ss_imp_ApiA
+# a comment
+b.dll ApiB ss_imp_ApiB
+# Issue #3000 (a later section)
+c.dll ApiC ss_imp_ApiC
+";
+    let section = section_after(seed, "# Issue #2742 ").unwrap();
+    assert_eq!(
+        rows_of(section),
+        vec![
+            vec!["a.dll", "ApiA", "ss_imp_ApiA"],
+            vec!["b.dll", "ApiB", "ss_imp_ApiB"]
+        ]
+    );
+    assert!(section_after(seed, "# Issue #9 ").is_none());
 }
 
 #[test]
