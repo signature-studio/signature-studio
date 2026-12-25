@@ -1,0 +1,529 @@
+#!/usr/bin/env node
+// tools/plugin-run/vital-state-null.mjs (Issue #3263): a diagnosis, not a check. The engine (real browser, real WASM bundle) opens the default project (Welcome > Default),
+// inserts Vital from the Plugin picker (F8), and saves the project to OPFS with Save As (Ctrl+Shift+S): save A. It plays for PLAY_MS, stops, and saves again under
+// another name: save B. Both .flp files are read back from OPFS (window.__app.readSaved) and not reopened (Ctrl+O shows the trial window).
+// For each save the event 213 Vital JSON (the Fruity Wrapper state, chunk 53) is read: its top-level keys, the settings values by type, the null keys (the first 20)
+// and the non-null keys (all); the audio state (quantaWhilePlaying, nonSilentQuanta); the engine log lines about Vital, and the lines with NaN, an exception or a warning.
+// Stdout is the report. ok is true only when the script runs to its end without an exception: a null value, a missing Vital or a missing save is recorded, not an error.
+// Not changed here: the engine (the NaN count is a separate Issue), the product code and the earlier verification scripts (plugin-run/flp.mjs is read only).
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Cdp, freePort, launchChrome, shutdown, sleep } from '../boot-check/cdp.mjs';
+import { stageAssets } from '../boot-check/stage-assets.mjs';
+import { EV_PLUGIN_PARAMS, parseFlp } from './flp.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repo = path.resolve(here, '..', '..');
+const appDir = path.join(repo, 'app');
+const BUNDLE = 'ss-Oz';
+const bundleDir = path.join(repo, 'lift', 'out-app', 'bundle', 'raw', BUNDLE);
+const brDir = path.join(repo, 'lift', 'out-app', 'bundle', 'br', BUNDLE);
+const PLAY_MS = 3000;
+const WAIT_LIMIT_MS = 180000;
+const POLL_MS = 1000;
+const CDP_TIMEOUT_MS = 20000;
+const QUIET_MS = 4000;
+const WAIT_EACH_MS = 6000;
+const TRIES = 3;
+const PICKER_MS = 15000;
+const AFTER_INSERT_MS = 20000;
+const SAVE_MS = 40000;
+const NULL_HEAD = 20;
+const LINE_HEAD = 10;
+const LINE_MAX = 300;
+const PLUGIN_LIST = 'TPlugListForm';
+const WELCOME = 'TWelcomeWizard';
+const SHOP = 'TInAppShopForm';
+const VITAL = /Vital/i;
+const VITAL_LINE = /vital/i;
+const FAULT_LINE = /\bNaN\b|\bnan\b|exception|warning|\bwarn/i;
+const DRAW_LINE = /^(?:\[err\] )?window-api: (TextOutW|ExtTextOutW|DrawTextW) hdc=(\S+) x=(-?\d+) y=(-?\d+) c=(\d+) units=(.*)$/;
+const SCENE_ROOM_W = 1836;
+const SCENE_ROOM_H = 1056;
+const SCENE_VIEW_START = { width: 2176, height: 1092 };
+const SCENE_NO_THANKS = { dx: 512, dy: 307 };
+const SCENE_LIST = { dx: 235, dy: 180 };
+const SCENE_DEFAULT_ROW = { dx: 235, dy: 117 };
+
+// the isolation flags of tools/plugin-run/run.mjs (the same as tools/boot-check/boot-bundle.mjs)
+const ISOLATION = [
+  '--password-store=basic',
+  '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+  '--no-proxy-server', '--disable-ipv6', '--disable-quic',
+  '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-default-apps', '--disable-domain-reliability',
+  '--no-pings', '--metrics-recording-only', '--disable-client-side-phishing-detection', '--disable-breakpad', '--disable-extensions', '--safebrowsing-disable-auto-update', '--disable-search-engine-choice-screen', '--no-service-autorun',
+  '--disable-features=OptimizationHints,MediaRouter,Translate,CertificateTransparencyComponentUpdater,NetworkTimeServiceQuerying,AutofillServerCommunication,OptimizationGuideModelDownloading,SafeBrowsingEnhancedProtection,PrivacySandboxSettings4,Variations,SafeBrowsing,SafeBrowsingHashPrefixRealTimeLookups,HashPrefixRealTimeLookups,SafeBrowsingOnUIThread,SafeBrowsingNewGmsApiForBrowseUrlDatabaseCheck',
+  '--variations-server-url=http://127.0.0.1:9/', '--disable-field-trial-config',
+  '--force-color-profile=srgb', '--disable-lcd-text',
+];
+
+const SNAPSHOT = `(() => { const a = window.__app ?? null; return { state: a ? a.state : null, error: a && a.error ? a.error : null, exit: a && a.exit ? { reason: a.exit.reason, code: a.exit.code } : null }; })()`;
+const AUDIO = `(() => { const a = window.__app?.audio; if (!a) return null; const d = a.detail(); return { quantaWhilePlaying: d.quantaWhilePlaying, nonSilentQuanta: d.nonSilentQuanta, ctxState: d.ctxState, status: d.status }; })()`;
+const SCENE_ROOM = `(() => { const s = document.getElementById('stage').getBoundingClientRect(); return { sw: s.width, sh: s.height, iw: window.innerWidth, ih: window.innerHeight }; })()`;
+const SCENE_GEOMETRY = `(() => { const r = document.getElementById('desktop').getBoundingClientRect(); const g = window.__app.screen.guest; return { x: r.x, y: r.y, w: r.width, h: r.height, gw: g.width, gh: g.height }; })()`;
+const SCENE_WINDOWS = `(async () => (await window.__app.deskDumpBase64(false)).windows)()`;
+const SAVED_LIST = "window.__app && window.__app.saved ? window.__app.saved.map((f) => ({ name: f.name, size: f.size, opfsPath: f.opfsPath ?? null })) : []";
+const SAVE_DIALOG_OPEN = "Boolean(window.__app?.fileDlg?.open || document.getElementById('fx-filename'))";
+const FX_OK_POINT = "(() => { const e = document.getElementById('fx-ok'); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()";
+const FOCUS_DESKTOP = "document.getElementById('desktop')?.focus({ preventScroll: true }); true";
+const ENGINE_LOG = 'window.__app.engineLog()';
+const ENGINE_COUNT = 'window.__app.engineCount()';
+// the functions below take their values as arguments (Runtime.callFunctionOn), so no value is written into the text of an expression
+const SET_SAVE_NAME_FN = 'function (name) { const i = document.getElementById("fx-filename"); if (!i) return false; i.value = name; i.dispatchEvent(new Event("input")); return true; }';
+const ENGINE_LOG_SINCE_FN = 'function (since) { return window.__app.engineLogSince(since).lines; }';
+const READ_SAVED_B64_FN = 'async function (opfsPath) { const u = new Uint8Array(await window.__app.readSaved(opfsPath)); let s = ""; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); }';
+
+const log = (s) => process.stdout.write(`${s}\n`);
+const clip = (s) => String(s ?? '').slice(0, LINE_MAX);
+
+/** the windows of a window list: the lid at (x, y) and the class of each line (the page's format: lid N at (x, y) WxH ... class "..." title "...") */
+function parseWindows(text) {
+  return text.split('\n').map((l) => /^lid (\d+) at \((-?\d+), (-?\d+)\) (\d+)x(\d+)(.*)$/.exec(l)).filter(Boolean).map((m) => {
+    const names = /class "([^"]*)"/.exec(m[6]);
+    const title = /title "([^"]*)"/.exec(m[6]);
+    return { lid: Number(m[1]), x: Number(m[2]), y: Number(m[3]), w: Number(m[4]), h: Number(m[5]), cls: names ? names[1] : '', title: title ? title[1] : '' };
+  });
+}
+
+/** one drawn text of a window-API trace line: the point (x, y) of the DC and the text decoded from its UTF-16 units; null for another line */
+function drawOf(line) {
+  const m = DRAW_LINE.exec(String(line));
+  if (!m) return null;
+  const units = m[6].split(' truncated')[0].trim();
+  const text = units === '' ? '' : units.split(' ').map((u) => String.fromCharCode(parseInt(u, 16))).join('');
+  return { x: Number(m[3]), y: Number(m[4]), text };
+}
+
+/** the Vital state of one event 213 (the Fruity Wrapper state, Issue #3145's layout): its JSON text, or null when the data is not a Fruity Wrapper holding Vital; a throw when the layout is broken */
+function vitalJsonOf(wrapper) {
+  if (wrapper.length < 4 || wrapper.readUInt32LE(0) !== 12) return null;
+  let vital = false;
+  let state = null;
+  for (let at = 4; at < wrapper.length;) {
+    if (wrapper.length - at < 12) throw new Error('truncated Fruity Wrapper chunk header');
+    const id = wrapper.readUInt32LE(at);
+    const length = wrapper.readUInt32LE(at + 4);
+    const start = at + 12;
+    if (wrapper.readUInt32LE(at + 8) !== 0 || length > wrapper.length - start) throw new Error('Fruity Wrapper chunk extends beyond its event');
+    const chunk = wrapper.subarray(start, start + length);
+    if (id === 54) vital = chunk.equals(Buffer.from('Vital'));
+    if (id === 53) state = chunk;
+    at = start + length;
+  }
+  if (!vital) return null;
+  const VSTW = 92;
+  const BANK = VSTW + 16;
+  const DATA = BANK + 160;
+  if (
+    !state ||
+    state.length < DATA ||
+    state.readUInt32LE(80) !== 3 ||
+    state.toString('latin1', VSTW, VSTW + 4) !== 'VstW' ||
+    state.readUInt32BE(VSTW + 4) !== 8 ||
+    state.toString('latin1', BANK, BANK + 4) !== 'CcnK' ||
+    state.toString('latin1', BANK + 8, BANK + 12) !== 'FBCh' ||
+    state.toString('latin1', BANK + 16, BANK + 20) !== 'Vita'
+  ) {
+    throw new Error('Vital has no VST state bank');
+  }
+  const jsonEnd = state.indexOf(0, DATA);
+  if (jsonEnd < DATA) throw new Error('Vital state has no terminated JSON payload');
+  return state.toString('utf8', DATA, jsonEnd);
+}
+
+/** the Vital states of a project: one entry per event 213 that holds a Vital bank ({ index, json } or { index, error }); an unreadable project is one entry with error */
+function vitalStatesOf(flp) {
+  const out = [];
+  let events;
+  try {
+    events = parseFlp(flp).events;
+  } catch (err) {
+    return [{ error: `not read as FLP: ${String(err?.message ?? err)}` }];
+  }
+  events.forEach((e, index) => {
+    if (e.id !== EV_PLUGIN_PARAMS) return;
+    try {
+      const json = vitalJsonOf(e.data);
+      if (json !== null) out.push({ index, json });
+    } catch (err) {
+      out.push({ index, error: String(err?.message ?? err) });
+    }
+  });
+  return out;
+}
+
+/** the facts of a parsed Vital state: the top-level keys, the settings values by type, the null keys (the first NULL_HEAD) and the non-null keys (all) */
+function factsOf(state) {
+  const topKeys = state && typeof state === 'object' ? Object.keys(state) : [];
+  const settings = state && typeof state.settings === 'object' && state.settings !== null && !Array.isArray(state.settings) ? state.settings : null;
+  const entries = Object.entries(settings ?? {});
+  const types = { number: 0, null: 0, string: 0, boolean: 0, other: 0 };
+  for (const [, v] of entries) {
+    if (v === null) types.null++;
+    else if (typeof v === 'number') types.number++;
+    else if (typeof v === 'string') types.string++;
+    else if (typeof v === 'boolean') types.boolean++;
+    else types.other++;
+  }
+  return {
+    topKeys,
+    settingsPresent: settings !== null,
+    settingsCount: entries.length,
+    types,
+    nullKeys: entries.filter(([, v]) => v === null).map(([k]) => k),
+    nonNullKeys: entries.filter(([, v]) => v !== null).map(([k]) => k),
+  };
+}
+
+/** the lines of the engine log that are about Vital, and the lines with NaN, an exception or a warning (the count and the first LINE_HEAD) */
+function logFacts(lines) {
+  const vital = lines.filter((l) => VITAL_LINE.test(l));
+  const faults = lines.filter((l) => FAULT_LINE.test(l));
+  return { total: lines.length, vital: vital.length, faults: faults.length, faultHead: faults.slice(0, LINE_HEAD).map(clip) };
+}
+
+/** the default project (Welcome > No thanks, then the Default row by a double click), its title changed and the Welcome closed; the Problems box is answered with Enter */
+async function openDefault({ ev, click, wheel, keyPress, windows }, notes) {
+  const wizard = async () => (await windows()).find((w) => w.cls === WELCOME) ?? null;
+  const titleBefore = await ev('document.title');
+  const w0 = await wizard();
+  if (w0) {
+    await click(w0.x + SCENE_NO_THANKS.dx, w0.y + SCENE_NO_THANKS.dy);
+    await sleep(2500);
+    const w1 = await wizard();
+    if (w1) {
+      await wheel(w1.x + SCENE_LIST.dx, w1.y + SCENE_LIST.dy, 12, -120);
+      await wheel(w1.x + SCENE_LIST.dx, w1.y + SCENE_LIST.dy, 3, 120);
+      await sleep(400);
+      await click(w1.x + SCENE_DEFAULT_ROW.dx, w1.y + SCENE_DEFAULT_ROW.dy, 2);
+      notes.push('the Welcome: No thanks, then the Default row (2 clicks)');
+    } else notes.push('the Welcome closed after No thanks');
+  } else notes.push('no Welcome window (the project is open)');
+  const t0 = Date.now();
+  while (Date.now() - t0 < 120000 && (await wizard())) await sleep(1000);
+  notes.push(`the Welcome gone after ${Date.now() - t0} ms; title ${JSON.stringify(await ev('document.title'))} (before ${JSON.stringify(titleBefore)})`);
+  // the project is loaded when the engine is idle and no Problems box shows for QUIET_MS (as run.mjs waitForProjectLoad)
+  const quietStart = Date.now();
+  let quietSince = null;
+  while (Date.now() - quietStart < 90000) {
+    const problems = (await windows()).some((w) => w.cls === 'TMissingPluginsForm' || /Problems loading/i.test(w.title));
+    if (problems) {
+      await ev(FOCUS_DESKTOP);
+      await keyPress('Enter', 'Enter', 0x0d);
+      quietSince = null;
+      await sleep(1000);
+      continue;
+    }
+    const st = (await ev(SNAPSHOT).catch(() => null))?.state ?? null;
+    if (st === 'engine-idle') {
+      if (quietSince === null) quietSince = Date.now();
+      if (Date.now() - quietSince >= QUIET_MS) break;
+    } else quietSince = null;
+    await sleep(500);
+  }
+  notes.push(`the project loaded: engine ${(await ev(SNAPSHOT).catch(() => null))?.state ?? null}, quiet ${QUIET_MS} ms after ${Date.now() - quietStart} ms`);
+  await ev(FOCUS_DESKTOP);
+}
+
+/** runs `press` up to `tries` times until `done` is true (a key that the engine did not take is pressed again); each try waits WAIT_EACH_MS */
+async function retryUntil(press, done, tries, notes, what) {
+  for (let i = 1; i <= tries; i++) {
+    await press();
+    const t0 = Date.now();
+    while (Date.now() - t0 < WAIT_EACH_MS) {
+      if (await done()) return i;
+      await sleep(300);
+    }
+  }
+  notes.push(`${what}: not taken after ${tries} tries`);
+  return 0;
+}
+
+async function main() {
+  const report = { ok: false, phases: {}, saves: [], error: null };
+  if (!fs.existsSync(bundleDir)) throw new Error(`no ${bundleDir}: run ss-build bundle first`);
+  const top = fs.mkdtempSync(path.join(repo, '.tmp-vital-state-null-'));
+  const assets = path.join(top, 'assets');
+  let server = null;
+  let chrome = null;
+  let cdp = null;
+  let targetId = null;
+  try {
+    stageAssets({ rawDir: bundleDir, brDir, assets, bundle: BUNDLE });
+    process.env.SS_ASSETS_DIR = assets;
+    const vite = await import(pathToFileURL(createRequire(path.join(appDir, 'package.json')).resolve('vite')).href);
+    const port = await freePort();
+    server = await vite.preview({ root: appDir, logLevel: 'silent', preview: { host: '127.0.0.1', port, strictPort: true } });
+    chrome = await launchChrome({ profile: path.join(top, 'profile'), extraArgs: ISOLATION });
+    cdp = new Cdp(chrome.version.webSocketDebuggerUrl);
+    await cdp.opened;
+    await cdp.send('Browser.setPermission', { permission: { name: 'persistent-storage' }, setting: 'granted', origin: `http://127.0.0.1:${port}` });
+    ({ targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' }));
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    const S = (method, params) => {
+      let t;
+      return Promise.race([cdp.send(method, params, sessionId), new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`timeout ${CDP_TIMEOUT_MS} ms: ${method}`)), CDP_TIMEOUT_MS); })]).finally(() => clearTimeout(t));
+    };
+    const ev = async (expression) => {
+      const r = await S('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) throw new Error(`evaluate: ${r.exceptionDetails.text}`);
+      return r.result.value;
+    };
+    const callWith = async (functionDeclaration, value, awaitPromise = false) => {
+      const docObj = await S('Runtime.evaluate', { expression: 'document', returnByValue: false });
+      const objectId = docObj?.result?.objectId;
+      if (!objectId) throw new Error('no document object for callFunctionOn');
+      try {
+        const r = await S('Runtime.callFunctionOn', { objectId, functionDeclaration, arguments: [{ value }], awaitPromise, returnByValue: true });
+        if (r.exceptionDetails) throw new Error(`callFunctionOn: ${r.exceptionDetails.text}`);
+        return r.result.value;
+      } finally {
+        await S('Runtime.releaseObject', { objectId }).catch(() => {});
+      }
+    };
+    const pointAt = async (gx, gy) => {
+      const g = await ev(SCENE_GEOMETRY);
+      return { x: g.x + (gx + 0.5) * (g.w / g.gw), y: g.y + (gy + 0.5) * (g.h / g.gh) };
+    };
+    const click = async (gx, gy, clicks = 1) => {
+      const c = await pointAt(gx, gy);
+      await S('Input.dispatchMouseEvent', { type: 'mouseMoved', x: c.x, y: c.y, button: 'none', buttons: 0, pointerType: 'mouse' });
+      await sleep(60);
+      for (let k = 1; k <= clicks; k++) {
+        await S('Input.dispatchMouseEvent', { type: 'mousePressed', x: c.x, y: c.y, button: 'left', buttons: 1, clickCount: k, pointerType: 'mouse' });
+        await sleep(80);
+        await S('Input.dispatchMouseEvent', { type: 'mouseReleased', x: c.x, y: c.y, button: 'left', buttons: 0, clickCount: k, pointerType: 'mouse' });
+        await sleep(150);
+      }
+    };
+    const clickPage = async (pt) => {
+      await S('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y, button: 'none', buttons: 0, pointerType: 'mouse' });
+      await sleep(60);
+      await S('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', buttons: 1, clickCount: 1, pointerType: 'mouse' });
+      await sleep(60);
+      await S('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', buttons: 0, clickCount: 1, pointerType: 'mouse' });
+      await sleep(150);
+    };
+    const wheel = async (gx, gy, notches, deltaY) => {
+      const c = await pointAt(gx, gy);
+      for (let i = 0; i < notches; i++) {
+        await S('Input.dispatchMouseEvent', { type: 'mouseWheel', x: c.x, y: c.y, deltaX: 0, deltaY, pointerType: 'mouse' });
+        await sleep(300);
+      }
+    };
+    const keyPress = async (code, k, vk, modifiers = 0) => {
+      await S('Input.dispatchKeyEvent', { type: 'rawKeyDown', code, key: k, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers });
+      await sleep(40);
+      await S('Input.dispatchKeyEvent', { type: 'keyUp', code, key: k, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers });
+      await sleep(60);
+    };
+    const ctrlShiftS = async () => {
+      await S('Input.dispatchKeyEvent', { type: 'rawKeyDown', code: 'ControlLeft', key: 'Control', windowsVirtualKeyCode: 0xa2, nativeVirtualKeyCode: 0xa2, modifiers: 2 });
+      await sleep(40);
+      await S('Input.dispatchKeyEvent', { type: 'rawKeyDown', code: 'ShiftLeft', key: 'Shift', windowsVirtualKeyCode: 0xa0, nativeVirtualKeyCode: 0xa0, modifiers: 10 });
+      await sleep(40);
+      await S('Input.dispatchKeyEvent', { type: 'rawKeyDown', code: 'KeyS', key: 's', windowsVirtualKeyCode: 83, nativeVirtualKeyCode: 83, modifiers: 10 });
+      await sleep(40);
+      await S('Input.dispatchKeyEvent', { type: 'keyUp', code: 'KeyS', key: 's', windowsVirtualKeyCode: 83, nativeVirtualKeyCode: 83, modifiers: 10 });
+      await sleep(40);
+      await S('Input.dispatchKeyEvent', { type: 'keyUp', code: 'ShiftLeft', key: 'Shift', windowsVirtualKeyCode: 0xa0, nativeVirtualKeyCode: 0xa0, modifiers: 2 });
+      await S('Input.dispatchKeyEvent', { type: 'keyUp', code: 'ControlLeft', key: 'Control', windowsVirtualKeyCode: 0xa2, nativeVirtualKeyCode: 0xa2, modifiers: 0 });
+    };
+    const windows = async () => parseWindows(await ev(SCENE_WINDOWS));
+    const closeShop = async () => {
+      if (!(await windows()).some((w) => w.cls === SHOP)) return false;
+      await ev("document.getElementById('desktop')?.focus({ preventScroll: true }); true");
+      await keyPress('Escape', 'Escape', 0x1b);
+      await sleep(500);
+      return true;
+    };
+
+    await S('Page.enable');
+    await S('Emulation.setDeviceMetricsOverride', { width: SCENE_VIEW_START.width, height: SCENE_VIEW_START.height, deviceScaleFactor: 1, mobile: false });
+    const nav = await S('Page.navigate', { url: `http://127.0.0.1:${port}/` });
+    if (nav.errorText) throw new Error(`navigate: ${nav.errorText}`);
+    const navAt = Date.now();
+    let snap = null;
+    for (;;) {
+      snap = await ev(SNAPSHOT).catch(() => null);
+      if (snap && (snap.state === 'engine-idle' || snap.state === 'error' || snap.state === 'exited')) break;
+      if (Date.now() - navAt >= WAIT_LIMIT_MS) break;
+      await sleep(POLL_MS);
+    }
+    report.phases.start = `state ${snap?.state ?? null} after ${Date.now() - navAt} ms`;
+    for (let i = 0; i < 4; i++) {
+      const r = await ev(SCENE_ROOM);
+      if (Math.abs(r.sw - SCENE_ROOM_W) <= 0.5 && Math.abs(r.sh - SCENE_ROOM_H) <= 0.5) break;
+      await S('Emulation.setDeviceMetricsOverride', { width: Math.round(r.iw + (SCENE_ROOM_W - r.sw)), height: Math.round(r.ih + (SCENE_ROOM_H - r.sh)), deviceScaleFactor: 1, mobile: false });
+      await sleep(1500);
+    }
+    await sleep(1500);
+
+    const openNotes = [];
+    await openDefault({ ev, click, wheel, keyPress, windows }, openNotes);
+    report.phases.open = openNotes;
+
+    // Vital: F8 opens the Plugin picker (TPlugListForm); its Vital tile is double-clicked (the drawn text is found in the window-API trace)
+    const insertNotes = [];
+    await ev('window.__app.windowApiTrace(true); true');
+    const fromInsert = await ev(ENGINE_COUNT);
+    const f8Tries = await retryUntil(
+      async () => { await ev(FOCUS_DESKTOP); await sleep(200); await keyPress('F8', 'F8', 119); },
+      async () => (await windows()).some((w) => w.cls === PLUGIN_LIST),
+      TRIES,
+      insertNotes,
+      'F8 (the Plugin picker)',
+    );
+    insertNotes.push(`F8 presses: ${f8Tries || 'none took'}`);
+    const t0 = Date.now();
+    let list = null;
+    let tile = null;
+    while (Date.now() - t0 < PICKER_MS) {
+      list = (await windows()).find((w) => w.cls === PLUGIN_LIST) ?? null;
+      const draws = (await callWith(ENGINE_LOG_SINCE_FN, Number(fromInsert))).map(drawOf).filter((d) => d && d.text !== '');
+      tile = list ? draws.find((d) => VITAL.test(d.text) && d.x >= 0 && d.y >= 0 && d.x < list.w && d.y < list.h) ?? null : null;
+      if (tile) break;
+      await sleep(500);
+    }
+    insertNotes.push(`F8: the picker ${list ? `${list.w}x${list.h} at ${list.x},${list.y}` : 'not shown'}; the Vital tile ${tile ? `drawn as ${JSON.stringify(tile.text)} at (${tile.x}, ${tile.y})` : 'not drawn'} within ${PICKER_MS} ms`);
+    if (tile) {
+      await click(list.x + tile.x + 4, list.y + tile.y + 4, 2);
+      await sleep(AFTER_INSERT_MS);
+    }
+    const pickerOpen = async () => (await windows()).some((w) => w.cls === PLUGIN_LIST);
+    const closed = await retryUntil(
+      async () => { await ev(FOCUS_DESKTOP); await sleep(200); await keyPress('Escape', 'Escape', 0x1b); },
+      async () => !(await pickerOpen()),
+      TRIES,
+      insertNotes,
+      'Escape (the Plugin picker closed)',
+    );
+    const sinceInsert = await callWith(ENGINE_LOG_SINCE_FN, Number(fromInsert));
+    const insertLines = sinceInsert.filter((l) => VITAL_LINE.test(l));
+    insertNotes.push(`inserted ${tile ? 'by the double-click' : 'NO (no tile)'}; the picker closed by Escape: ${closed > 0 ? `yes (press ${closed})` : 'no'}; engine lines about Vital since the picker: ${insertLines.length}`);
+    report.phases.insert = insertNotes;
+
+    const audioAt = async () => (await ev(AUDIO)) ?? null;
+    const saveAs = async (label) => {
+      const before = new Set((await ev(SAVED_LIST)).map((f) => f.opfsPath ?? f.name));
+      const saveNotes = [];
+      const tries = await retryUntil(
+        async () => { await ev(FOCUS_DESKTOP); await sleep(200); await ctrlShiftS(); },
+        async () => Boolean(await ev(SAVE_DIALOG_OPEN)),
+        TRIES,
+        saveNotes,
+        `Ctrl+Shift+S (save ${label})`,
+      );
+      const open = tries > 0;
+      const row = { label, dialog: open, tries, name: null, size: null, opfsPath: null, bytes: null, shop: false, error: null, audio: null, log: null, vital: [], notes: saveNotes };
+      if (!open) {
+        row.error = `no Save window after ${TRIES} Ctrl+Shift+S tries`;
+        return row;
+      }
+      row.name = `vital-null-${label}-${Date.now() % 1000000}.flp`;
+      await callWith(SET_SAVE_NAME_FN, row.name);
+      const okPt = await ev(FX_OK_POINT);
+      if (okPt) await clickPage(okPt);
+      else row.error = 'the Save button (#fx-ok) is not on the page';
+      const s0 = Date.now();
+      let written = null;
+      while (!row.error && Date.now() - s0 < SAVE_MS) {
+        if (await closeShop()) row.shop = true;
+        written = (await ev(SAVED_LIST)).find((f) => f.name === row.name && !before.has(f.opfsPath ?? f.name) && f.size > 0) ?? null;
+        if (written) break;
+        await sleep(500);
+      }
+      await sleep(800);
+      if (await closeShop()) row.shop = true;
+      if (!written && !row.error) row.error = `the engine did not list ${row.name} within ${SAVE_MS} ms`;
+      if (written) {
+        row.size = written.size;
+        row.opfsPath = written.opfsPath;
+        const b64 = await callWith(READ_SAVED_B64_FN, written.opfsPath, true);
+        row.bytes = Buffer.from(b64, 'base64');
+      }
+      row.audio = await audioAt();
+      const all = (await ev(ENGINE_LOG)) ?? [];
+      row.log = logFacts(all);
+      row.vitalPerSave = all.filter((l) => VITAL_LINE.test(l)).length;
+      row.vital = row.bytes ? vitalStatesOf(row.bytes) : [];
+      return row;
+    };
+
+    const saveA = await saveAs('a');
+    report.saves.push(saveA);
+    if (saveA.bytes) {
+      // the play: Space starts, PLAY_MS pass, Space stops (both are the Space key of the project)
+      const before = await audioAt();
+      await ev(FOCUS_DESKTOP);
+      await keyPress('Space', ' ', 32);
+      await sleep(PLAY_MS);
+      await keyPress('Space', ' ', 32);
+      await sleep(1500);
+      const after = await audioAt();
+      report.phases.play = { before, after, quantaWhilePlaying: before && after ? after.quantaWhilePlaying - before.quantaWhilePlaying : null, nonSilentQuanta: before && after ? after.nonSilentQuanta - before.nonSilentQuanta : null, state: (await ev(SNAPSHOT).catch(() => null))?.state ?? null };
+    } else {
+      report.phases.play = 'skipped (no save A)';
+    }
+    const saveB = await saveAs('b');
+    report.saves.push(saveB);
+    report.phases.end = { state: (await ev(SNAPSHOT).catch(() => null))?.state ?? null };
+    const finalLines = (await ev(ENGINE_LOG)) ?? [];
+    report.engineLog = logFacts(finalLines);
+    report.engineLog.vitalLines = finalLines.filter((l) => VITAL_LINE.test(l)).slice(0, LINE_HEAD).map(clip);
+    report.ok = true;
+  } catch (e) {
+    report.error = String(e?.message ?? e).slice(0, 1200);
+  } finally {
+    if (cdp && targetId !== null) await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
+    if (cdp) await shutdown(chrome, cdp).catch(() => {});
+    else if (chrome) chrome.proc.kill('SIGKILL');
+    if (server) await server.close().catch(() => {});
+    fs.rmSync(top, { recursive: true, force: true });
+  }
+  printReport(report);
+  process.exitCode = report.ok ? 0 : 1;
+}
+
+/** the report on stdout: the phases, each save (the Vital JSON's keys, types, null and non-null keys, the audio and the log), and the engine log */
+function printReport(report) {
+  log(`vital-state-null (Issue #3263): ${report.ok ? 'ran to the end' : 'an exception stopped the run'}`);
+  if (report.error) log(`exception: ${report.error}`);
+  for (const [k, v] of Object.entries(report.phases)) log(`phase ${k}: ${JSON.stringify(v)}`);
+  for (const s of report.saves) {
+    log(`--- save ${s.label.toUpperCase()} (${s.name ?? 'no name'}) ---`);
+    log(`dialog ${s.dialog} (Ctrl+Shift+S tries ${s.tries ?? 0}); size ${s.size ?? 'none'}; opfsPath ${s.opfsPath ?? 'none'}; trial window ${s.shop}; error ${s.error ?? 'none'}`);
+    for (const n of s.notes ?? []) log(`  ${n}`);
+    log(`audio at this save: ${JSON.stringify(s.audio)}`);
+    log(`engine lines about Vital (cumulative): ${s.vitalPerSave ?? 'none'}; log lines ${s.log?.total ?? 'none'}, with NaN/exception/warning ${s.log?.faults ?? 'none'}`);
+    for (const l of s.log?.faultHead ?? []) log(`  fault: ${l}`);
+    if (!s.vital) continue;
+    if (s.vital.length === 0) log('event 213 Vital state: none');
+    for (const v of s.vital) {
+      if (v.error) {
+        log(`event 213 (index ${v.index}): error ${v.error}`);
+        continue;
+      }
+      let state = null;
+      try {
+        state = JSON.parse(v.json);
+      } catch (e) {
+        log(`event 213 (index ${v.index}): the JSON does not parse: ${clip(e.message)}; head ${clip(v.json.slice(0, 200))}`);
+        continue;
+      }
+      const f = factsOf(state);
+      log(`event 213 (index ${v.index}) Vital JSON: top-level keys ${JSON.stringify(f.topKeys)}`);
+      log(`  settings present ${f.settingsPresent}, count ${f.settingsCount}; types ${JSON.stringify(f.types)}`);
+      log(`  null keys (first ${NULL_HEAD} of ${f.nullKeys.length}): ${JSON.stringify(f.nullKeys.slice(0, NULL_HEAD))}`);
+      log(`  non-null keys (all ${f.nonNullKeys.length}): ${JSON.stringify(f.nonNullKeys)}`);
+    }
+  }
+  if (report.engineLog) {
+    log(`engine log at the end: lines ${report.engineLog.total}, about Vital ${report.engineLog.vital}, with NaN/exception/warning ${report.engineLog.faults}`);
+    for (const l of report.engineLog.faultHead) log(`  fault: ${l}`);
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
