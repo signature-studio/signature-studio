@@ -1077,18 +1077,15 @@ test('perf-gate (#3135): matchesProfileRoot and findProfileRootPid strictly reso
   const dir = '/runner/work/.tmp-e2e-profile-abc123';
   const spaceDir = '/runner/my work/.tmp-e2e-profile-xyz';
 
-  // Positive cases: NUL-delimited, space-in-path, separate --user-data-dir arg, space-joined cmdline
+  // Positive cases: NUL-delimited /proc/<pid>/cmdline (standard, space-in-path, separate --user-data-dir arg)
   assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--headless\0--user-data-dir=${dir}\0--remote-debugging-pipe\0`, dir), true);
   assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--headless\0--user-data-dir=${spaceDir}\0--remote-debugging-pipe\0`, spaceDir), true);
   assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--headless\0--user-data-dir\0${dir}\0--remote-debugging-pipe\0`, dir), true);
-  assert.equal(matchesProfileRoot(`/usr/bin/chrome --headless --user-data-dir=${dir} --remote-debugging-pipe about:blank`, dir), true);
-  assert.equal(matchesProfileRoot(`/usr/bin/chrome --headless --user-data-dir ${dir} --remote-debugging-pipe`, dir), true);
 
   // Negative cases: sibling prefix, child --type=*, missing pipe, wrong profile, empty profile
   assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--user-data-dir=${dir}999\0--remote-debugging-pipe\0`, dir), false);
-  assert.equal(matchesProfileRoot(`/usr/bin/chrome --user-data-dir=${dir}999 --remote-debugging-pipe`, dir), false);
   assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--type=renderer\0--user-data-dir=${dir}\0--remote-debugging-pipe\0`, dir), false);
-  assert.equal(matchesProfileRoot(`/usr/bin/chrome --type=gpu-process --user-data-dir=${dir} --remote-debugging-pipe`, dir), false);
+  assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--type=gpu-process\0--user-data-dir=${dir}\0--remote-debugging-pipe\0`, dir), false);
   assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--user-data-dir=${dir}\0`, dir), false);
   assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--user-data-dir=/other/prof\0--remote-debugging-pipe\0`, dir), false);
   assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--user-data-dir=${dir}\0--remote-debugging-pipe\0`, ''), false);

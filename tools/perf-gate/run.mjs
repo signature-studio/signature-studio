@@ -2,7 +2,7 @@
 // tools/perf-gate/run.mjs — Always-On GitHub Actions Performance Regression Gate (L-105).
 // Runs 3 suites against local production delivery (wrangler dev --local + Access proxy) in headless Chromium:
 //   1. P1 Boot & Size: build-stats.json / manifest .br sizes, AOT coverage, 3x cold-profile first_pixel & engine_idle, boot ss-interp budget, engine wasm memory (engineMemoryBytes),
-//      peak browser resident memory over the run (rssMb, VmRSS of the Chromium tree) and peak live OS pthread workers (osWorkerCount, Issue #1819).
+//      peak browser resident memory across per-phase disk-backed persistent Chromium contexts (rssMb, VmRSS of each active Chromium tree) and peak live OS pthread workers (osWorkerCount, Issue #1819).
 //   2. P2 Interactive UI & Drag: Playlist drag, Piano Roll drag, Channel Rack Mute/Solo LED fade, menu latency, tear/edge checks, ss-interp delta.
 //   3. P3 Real-Time Audio: Basic 808 with limiter 4-channel drum beat (Kick/Clap/Hat/Snare + Limiter) 15s playback (5s steady + 10s 200Hz mouse/UI load) — 0 underruns, 0 gaps, 0 skipped, 0 lateWriteLost, ASIO CPU %.
 // Usage: node tools/perf-gate/run.mjs [--baseline FILE] [--summary FILE] [--out FILE] [--runs N]
@@ -395,36 +395,20 @@ export function formatRssBreakdownTable(diag) {
 }
 
 /**
- * Matches a Chromium root process cmdline (NUL-delimited /proc/<pid>/cmdline or space-joined)
- * strictly to the active persistent context's --user-data-dir=<profileDir> so unrelated browsers
- * or lingering processes from previous phases never skew rssMb.
+ * Matches a NUL-delimited Linux /proc/<pid>/cmdline strictly to the active persistent context's
+ * --user-data-dir=<profileDir> Chromium browser root (with --remote-debugging-pipe and no --type=*)
+ * so unrelated browsers or lingering processes from previous phases never skew rssMb.
  */
 export function matchesProfileRoot(cmdline, profileDir) {
   const raw = String(cmdline ?? '');
   if (!profileDir || !raw) return false;
-  if (raw.includes('\0')) {
-    const argv = raw.split('\0').filter((a) => a.length > 0);
-    if (argv.some((a) => a.startsWith('--type='))) return false;
-    if (!argv.includes('--remote-debugging-pipe')) return false;
-    const eqArg = `--user-data-dir=${profileDir}`;
-    for (let i = 0; i < argv.length; i++) {
-      if (argv[i] === eqArg) return true;
-      if (argv[i] === '--user-data-dir' && argv[i + 1] === profileDir) return true;
-    }
-    return false;
-  }
-  if (/(?:^| )--type=/.test(raw)) return false;
-  if (!/(?:^| )--remote-debugging-pipe(?:$| )/.test(raw)) return false;
-  for (const needle of [`--user-data-dir=${profileDir}`, `--user-data-dir ${profileDir}`]) {
-    let from = 0;
-    while (from <= raw.length) {
-      const idx = raw.indexOf(needle, from);
-      if (idx < 0) break;
-      const before = idx === 0 ? '' : raw[idx - 1];
-      const after = raw[idx + needle.length] ?? '';
-      if ((before === '' || before === ' ') && (after === '' || after === ' ')) return true;
-      from = idx + 1;
-    }
+  const argv = raw.split('\0').filter((a) => a.length > 0);
+  if (argv.some((a) => a.startsWith('--type='))) return false;
+  if (!argv.includes('--remote-debugging-pipe')) return false;
+  const eqArg = `--user-data-dir=${profileDir}`;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === eqArg) return true;
+    if (argv[i] === '--user-data-dir' && argv[i + 1] === profileDir) return true;
   }
   return false;
 }

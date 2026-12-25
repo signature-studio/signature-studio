@@ -318,10 +318,15 @@ test('LazyFileError diagnostics: detects LazyFileError and formats capped failed
   assert.deepEqual(formatLazyFailureDiagnostics({ lazy: [{ name: 'a.wasm', ok: true, message: null }], pageLog: ['[info] boot ok'] }), []);
 });
 
-test('perf-gate/run.mjs uses disk-backed persistent contexts via browser.mjs and never detaches persistent CDP', () => {
+test('perf-gate/run.mjs pins disk-backed persistent-context topology, profile-scoped memory sampler, and persistent CDP', () => {
   const src = fs.readFileSync(path.join(repo, 'tools/perf-gate/run.mjs'), 'utf8');
   assert.match(src, /import\s*\{[^}]*\blaunchBrowser\b[^}]*\bnewPage\b[^}]*\}\s*from\s*'\.\.\/e2e\/lib\/browser\.mjs'/);
+  assert.match(src, /browser\s*=\s*await\s+launchBrowser\s*\(\s*'raf'\s*,\s*proxy\.port\s*\)/);
+  assert.match(src, /mem\s*=\s*startMemorySampler\s*\(\s*\)/);
+  assert.match(src, /mem\.setContext\s*\(\s*pg\.browserContextId\s*,\s*pg\.browserCdp\s*,\s*pg\.profileDir\s*\)/);
+  assert.match(src, /mem\.clearContext\s*\(\s*\)/);
   assert.equal(/\bchromium\.launch\s*\(/.test(src), false, 'perf-gate must not call incognito chromium.launch()');
   assert.equal(/\.newContext\s*\(/.test(src), false, 'perf-gate must not call incognito browser.newContext()');
+  assert.equal(/\.newBrowserCDPSession\s*\(/.test(src), false, 'perf-gate must use persistent context CDP session');
   assert.equal(/(?:browserCdp|cdp)\.detach\s*\(/.test(src), false, 'perf-gate must never detach persistent CDP');
 });
