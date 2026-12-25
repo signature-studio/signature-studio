@@ -27,11 +27,11 @@ Untrusted authors, non-`Task` issues, and `needs-owner` issues are never auto-la
 
 ## 3. Halts and escalation
 
-- Halt thresholds (`L-134`): `consecutive_identical_failures >= 4`, `substantive_failures >= 12`, `changes_requested_shas >= 10` distinct SHAs; `ADR-006`/`ADR-011`: `consecutive_infra_failures >= 8` (same signature), `stage=spec` (immediate, 0 retries).
-- `L-113` single slow escalation: first substantive/CR threshold hit on `primary` runs 1 attempt with `OPENCODE_MODEL_SLOW` (`model_tier: slow`); next hit halts (`needs-owner` label, `<!-- harness-v3:halt ... -->` summary comment, Project → `Backlog`).
+- Halt thresholds (`L-134`): `consecutive_identical_failures >= 4`, `substantive_failures >= 12`, `changes_requested_shas >= 10` distinct SHAs; `ADR-006`/`ADR-011`: `consecutive_infra_failures >= 8` (same sig, `infra_loop`), `stage=spec` (immediate, 0 retries). `worker.pr_opened` resets both consecutive streaks (`identical` + `infra`) while keeping `substantive_failures`, `changes_requested_shas`, same-SHA `ci-failure`, and `slowUsed`.
+- `L-113` single slow escalation: first substantive/CR hit on `primary` runs 1 attempt on `OPENCODE_MODEL_SLOW` (`model_tier: slow`); next hit halts (`needs-owner`, `<!-- harness-v3:halt ... -->`, Project → `Backlog`).
 - Decompose (`L-126`): at `substantive_failures % 3 == 0` (`decompose_request_count < 3`, `pm_decomposed_count < 3`), dispatch `pm` (`mode=decompose`).
-- Infra failures (`stage=infra`) never count as substantive; 60s backoff parks in `Ready` until the next cron tick; 8 consecutive identical infra failures halt (`infra_loop`).
-- Stale unmatched worker dispatches (`> 180m`, `L-130`, `ADR-002`) recover automatically via `policy.ts` + cron.
+- `stage=infra`: non-substantive; 60s backoff parks in `Ready` until next cron tick.
+- Stale unmatched worker dispatches (`> 180m`, `L-130`, `ADR-002`) recover via `policy.ts` + cron.
 
 ## 4. Workflow topology (Path B, ADR-008/ADR-011)
 
