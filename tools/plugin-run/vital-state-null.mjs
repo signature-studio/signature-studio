@@ -43,6 +43,7 @@ const WELCOME = 'TWelcomeWizard';
 const SHOP = 'TInAppShopForm';
 const VITAL_LINE = /vital/i;
 const FAULT_LINE = /\bNaN\b|\bnan\b|exception|warning|\bwarn/i;
+const MATH_LINE = /vital\.vst3 math /;
 const SCENE_ROOM_W = 1836;
 const SCENE_ROOM_H = 1056;
 const SCENE_VIEW_START = { width: 2176, height: 1092 };
@@ -219,11 +220,14 @@ function verdictOf(a, b) {
   return 'neither save has null (none of (a) to (c))';
 }
 
-/** the lines of the engine log that are about Vital, and the lines with NaN, an exception or a warning (the count and the first LINE_HEAD) */
+/** the lines of the engine log that are about Vital, and the lines with NaN, an exception or a warning (the count and the first LINE_HEAD). The math diagnosis lines (Issue #3294, "vital.vst3 math") are shown first when one of them is not among the first LINE_HEAD */
 function logFacts(lines) {
   const vital = lines.filter((l) => VITAL_LINE.test(l));
   const faults = lines.filter((l) => FAULT_LINE.test(l));
-  return { total: lines.length, vital: vital.length, faults: faults.length, faultHead: faults.slice(0, LINE_HEAD).map(clip) };
+  const math = faults.filter((l) => MATH_LINE.test(l));
+  const head = faults.slice(0, LINE_HEAD);
+  const shown = math.every((l) => head.includes(l)) ? head : [...math, ...faults.filter((l) => !MATH_LINE.test(l))].slice(0, LINE_HEAD);
+  return { total: lines.length, vital: vital.length, faults: faults.length, faultHead: shown.map(clip) };
 }
 
 /** the default project (Welcome > No thanks, then the Default row by a double click), its title changed and the Welcome closed; the Problems box is answered with Enter */
