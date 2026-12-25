@@ -558,8 +558,7 @@ const L141_DELPHI_CLASS_RE =
 const L141_TARGET_CODE_RE =
   /(vital\.vst3|ilvideo|iltools|quickfontcache|blend2d|flengine|elastique|dsp_ippv2|python312)|(?<![A-Za-z0-9])(serum|maximus|khs|vocodex|lameenc|ilsvg|sytrus|luxeverb)(?![A-Za-z])/gi;
 const L141_FRUITY_LITERAL_RE = /(?<![A-Za-z0-9])(fruity)(?![A-Za-z])/gi;
-const L141_DLL_OR_VST3_LITERAL_RE =
-  /(?<![A-Za-z0-9_{}%$])([A-Za-z0-9][A-Za-z0-9._+-]*\.(?:dll|vst3))(?![A-Za-z0-9_])/gi;
+const L141_DLL_OR_VST3_LITERAL_RE = /(?<![A-Za-z0-9_])([A-Za-z0-9][A-Za-z0-9._+-]*\.(?:dll|vst3))(?![A-Za-z0-9_])/gi;
 // Strict exact-versioned Windows system DLL families (zero open alphabetic wildcards).
 const L141_WINDOWS_SYSTEM_DLL_FAMILIES_RE =
   /^(?:d3d(?:8|9|10|10_1|11|12)|d3d(?:10|12)core|d3d8thk|d3dcompiler_(?:3[3-9]|4[0-7])|d3dx(?:9_(?:2[4-9]|3\d|4[0-3])|10_(?:3[3-9]|4[0-3])|11_(?:42|43))|xaudio2_[0-9]|xinput(?:1_[1-4]|9_1_0|uap)|x3daudio1_[0-7]|xapofx1_[1-5]|xactengine[23]_[0-9]|msxml[2346]?|(?:atl|concrt|mfc|msvcm|msvcp|msvcr|vcomp)(?:60|70|71|80|90|100|110|120|140)|(?:msvcp|msvcr)120_app|msvcp140_(?:1|2|atomic_wait|codecvt_ids)|vcruntime140(?:_1|_threads)?)\.dll$/;
@@ -750,6 +749,195 @@ function extractRustTestIncludes(src = '') {
     }
   }
   return tokens;
+}
+
+function stripFormatPlaceholdersForDllScan(lit = '') {
+  return String(lit ?? '')
+    .replace(/%%/g, ' ')
+    .replace(/\{\{|\}\}/g, ' ')
+    .replace(/\$\{[^{}]*\}/g, ' ')
+    .replace(/\{[^{}]*\}/g, ' ')
+    .replace(/%(?:[-+ #0']*(?:\*|\d+)?(?:\.(?:\*|\d+))?(?:hh|h|ll|l|j|z|t|L|I64|I32|I)?[diuoxXfFeEgGaAcspnS])/g, ' ');
+}
+
+function maskBlockComments(src = '', { isRust = false, isC = false } = {}) {
+  const s = String(src ?? '');
+  if (!s.includes('/*')) return s;
+  let out = '';
+  let lastCode = '';
+  const ctx = ['code'];
+  let rawHashes = 0;
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    const next = s[i + 1] ?? '';
+    const top = ctx[ctx.length - 1];
+    if (top === '"' || top === "'") {
+      out += ch;
+      if (ch === '\\' && i + 1 < s.length) {
+        out += s[++i];
+        i += 1;
+        continue;
+      }
+      if (ch === top || (!isRust && (ch === '\n' || ch === '\r'))) {
+        ctx.pop();
+        lastCode = ch;
+      }
+      i += 1;
+      continue;
+    }
+    if (top === 'raw_rs') {
+      out += ch;
+      if (ch === '"' && s.slice(i + 1, i + 1 + rawHashes) === '#'.repeat(rawHashes)) {
+        out += '#'.repeat(rawHashes);
+        i += rawHashes + 1;
+        ctx.pop();
+        lastCode = '"';
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (top === '`') {
+      out += ch;
+      if (ch === '\\' && i + 1 < s.length) {
+        out += s[++i];
+        i += 1;
+        continue;
+      }
+      if (ch === '`') {
+        ctx.pop();
+        lastCode = '`';
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && next === '{') {
+        out += '{';
+        ctx.push('tpl');
+        i += 2;
+        lastCode = '{';
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      const nl = s.indexOf('\n', i + 2);
+      const end = nl < 0 ? s.length : nl + 1;
+      out += s.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      let depth = 1;
+      const start = i;
+      i += 2;
+      while (i < s.length && depth > 0) {
+        if (isRust && s[i] === '/' && s[i + 1] === '*') {
+          depth += 1;
+          i += 2;
+          continue;
+        }
+        if (s[i] === '*' && s[i + 1] === '/') {
+          depth -= 1;
+          i += 2;
+          continue;
+        }
+        i += 1;
+      }
+      out += s.slice(start, i).replace(/[^\r\n]/g, ' ');
+      continue;
+    }
+    if (isRust && (ch === 'r' || (ch === 'b' && next === 'r')) && (i === 0 || !/[A-Za-z0-9_]/.test(s[i - 1]))) {
+      const rm = /^b?r(#*)"/.exec(s.slice(i));
+      if (rm) {
+        rawHashes = rm[1].length;
+        out += rm[0];
+        ctx.push('raw_rs');
+        i += rm[0].length;
+        continue;
+      }
+    }
+    if (isRust && ch === "'") {
+      const cm = RUST_CHAR_LIT_RE.exec(s.slice(i));
+      if (cm) {
+        out += cm[0];
+        i += cm[0].length;
+        lastCode = "'";
+        continue;
+      }
+      out += ch;
+      lastCode = ch;
+      i += 1;
+      continue;
+    }
+    if (!isRust && !isC && ch === '/' && (lastCode === '' || '=(,[{;:?!&|+-*%^~'.includes(lastCode))) {
+      let r = i + 1;
+      let inCls = false;
+      let closed = false;
+      for (; r < s.length && s[r] !== '\n' && s[r] !== '\r'; r += 1) {
+        if (s[r] === '\\' && r + 1 < s.length) {
+          r += 1;
+          continue;
+        }
+        if (s[r] === '[') inCls = true;
+        else if (s[r] === ']') inCls = false;
+        else if (s[r] === '/' && !inCls) {
+          closed = true;
+          break;
+        }
+      }
+      if (closed) {
+        out += s.slice(i, r + 1);
+        i = r + 1;
+        lastCode = '/';
+        continue;
+      }
+    }
+    if (ch === '"' || (!isRust && ch === "'")) {
+      out += ch;
+      ctx.push(ch);
+      i += 1;
+      continue;
+    }
+    if (!isRust && !isC && ch === '`') {
+      out += ch;
+      ctx.push('`');
+      i += 1;
+      continue;
+    }
+    if (!isRust && !isC && ch === '{') {
+      out += ch;
+      ctx.push('{');
+      lastCode = '{';
+      i += 1;
+      continue;
+    }
+    if (!isRust && !isC && ch === '}' && (top === 'tpl' || top === '{')) {
+      out += ch;
+      ctx.pop();
+      lastCode = '}';
+      i += 1;
+      continue;
+    }
+    out += ch;
+    if (!/\s/.test(ch)) lastCode = ch;
+    i += 1;
+  }
+  return out;
+}
+
+function maskL141ExcludedSpans(src = '', { isRust = false, isC = false } = {}) {
+  const s = String(src ?? '');
+  const rawLines = s.split(/\r?\n/);
+  const noBlockComments = maskBlockComments(s, { isRust, isC });
+  const finalText = isRust ? maskRustCfgTestSpans(noBlockComments).maskedLines.join('\n') : noBlockComments;
+  const maskedLines = finalText.split(/\r?\n/);
+  const maskedLineSet = new Set();
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    if (maskedLines[idx] !== rawLines[idx]) maskedLineSet.add(idx + 1);
+  }
+  return { maskedLines, maskedLineSet };
 }
 
 function isAllowedWindowsSystemDll(dllName = '') {
@@ -1486,8 +1674,8 @@ function extractL141CodeTargets(
       }
     };
     const pushDll = (lit) => {
-      for (const m of lit.matchAll(L141_DLL_OR_VST3_LITERAL_RE)) {
-        if (m.index > 0 && lit[m.index - 1] === '%') continue;
+      const scanLit = stripFormatPlaceholdersForDllScan(lit);
+      for (const m of scanLit.matchAll(L141_DLL_OR_VST3_LITERAL_RE)) {
         const name = m[1].toLowerCase();
         if (name.endsWith('.dll') && isAllowedWindowsSystemDll(name)) continue;
         emit(name.endsWith('.vst3') ? `vst3:${name}` : `dll:${name}`);
@@ -2509,40 +2697,38 @@ export function reviewDiff({
         const isSsBuild = e.file.startsWith('lift/crates/ss-build/');
         let addedLinesForL141 = addedHunksByFile.get(e.file) ?? [];
         let removedLinesForL141 = removedHunksByFile.get(e.file) ?? [];
-        if (isRust) {
-          const rustFc = getFileContent(e.file);
-          const headMask = rustFc?.headText ? maskRustCfgTestSpans(rustFc.headText) : null;
-          const baseMask = rustFc?.baseText ? maskRustCfgTestSpans(rustFc.baseText) : null;
-          if (headMask && headMask.maskedLineSet.size > 0) {
-            addedLinesForL141 = [];
-            for (const entry of addedHunksWithNumsByFile.get(e.file) ?? []) {
-              if (entry === null) addedLinesForL141.push(null);
-              else {
-                const lineText =
-                  entry.lineNo >= 1 && entry.lineNo <= headMask.maskedLines.length
-                    ? headMask.maskedLines[entry.lineNo - 1]
-                    : entry.line.slice(1);
-                addedLinesForL141.push(`+${lineText}`);
-              }
+        const srcFc = getFileContent(e.file);
+        const headMask = srcFc?.headText ? maskL141ExcludedSpans(srcFc.headText, { isRust, isC }) : null;
+        const baseMask = srcFc?.baseText ? maskL141ExcludedSpans(srcFc.baseText, { isRust, isC }) : null;
+        if (headMask && headMask.maskedLineSet.size > 0) {
+          addedLinesForL141 = [];
+          for (const entry of addedHunksWithNumsByFile.get(e.file) ?? []) {
+            if (entry === null) addedLinesForL141.push(null);
+            else {
+              const lineText =
+                entry.lineNo >= 1 && entry.lineNo <= headMask.maskedLines.length
+                  ? headMask.maskedLines[entry.lineNo - 1]
+                  : entry.line.slice(1);
+              addedLinesForL141.push(`+${lineText}`);
             }
           }
-          if (baseMask && baseMask.maskedLineSet.size > 0) {
-            removedLinesForL141 = [];
-            for (const entry of removedHunksWithNumsByFile.get(e.file) ?? []) {
-              if (entry === null) removedLinesForL141.push(null);
-              else {
-                const lineText =
-                  entry.lineNo >= 1 && entry.lineNo <= baseMask.maskedLines.length
-                    ? baseMask.maskedLines[entry.lineNo - 1]
-                    : entry.line.slice(1);
-                removedLinesForL141.push(`-${lineText}`);
-              }
+        }
+        if (baseMask && baseMask.maskedLineSet.size > 0) {
+          removedLinesForL141 = [];
+          for (const entry of removedHunksWithNumsByFile.get(e.file) ?? []) {
+            if (entry === null) removedLinesForL141.push(null);
+            else {
+              const lineText =
+                entry.lineNo >= 1 && entry.lineNo <= baseMask.maskedLines.length
+                  ? baseMask.maskedLines[entry.lineNo - 1]
+                  : entry.line.slice(1);
+              removedLinesForL141.push(`-${lineText}`);
             }
-            if (headMask) {
-              const promoted = collectPromotedRustCfgTestLines(baseMask, headMask, hunkHeadersByFile.get(e.file) ?? []);
-              if (promoted.length > 0) {
-                addedLinesForL141 = [...addedLinesForL141, null, ...promoted];
-              }
+          }
+          if (headMask) {
+            const promoted = collectPromotedRustCfgTestLines(baseMask, headMask, hunkHeadersByFile.get(e.file) ?? []);
+            if (promoted.length > 0) {
+              addedLinesForL141 = [...addedLinesForL141, null, ...promoted];
             }
           }
         }
@@ -2783,7 +2969,7 @@ function main(argv) {
       e.kind !== 'D' &&
       (GATING_SCENARIO_DIRS.some((d) => e.file.startsWith(d)) ||
         e.file === PERF_BASELINE_PATH ||
-        (isL141CodeSourceFile(e.file) && /\.rs$/i.test(e.file))),
+        isL141CodeSourceFile(e.file)),
   );
   if (needBase) {
     try {
@@ -2803,7 +2989,7 @@ function main(argv) {
         const baseText = e.kind === 'A' ? '' : git('show', `${mergeBase}:${e.file}`);
         const headText = git('show', `${head}:${e.file}`);
         baselineContents = { baseText, headText };
-      } else if (isL141CodeSourceFile(e.file) && /\.rs$/i.test(e.file)) {
+      } else if (isL141CodeSourceFile(e.file)) {
         const baseText = e.kind === 'A' ? '' : git('show', `${mergeBase}:${e.file}`);
         const headText = git('show', `${head}:${e.file}`);
         gatingFileContents.set(e.file, { baseText, headText });

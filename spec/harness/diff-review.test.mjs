@@ -516,6 +516,11 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
     ['lift/crates/ss-build/src/plugins.rs', 'let n = "FutureCustomPlugin".to_owned() + ".vst3";'],
     ['lift/crates/ss-build/src/plugins.rs', 'let n = format!("{0}.vst3", "FutureCustomPlugin");'],
     ['lift/crates/ss-build/src/plugins.rs', 'let n = "FutureCustomPlugin\\u{2e}vst3";'],
+    ['lift/crates/ss-build/src/plugins.rs', 'let n = format!("{}FutureCustomPlugin.vst3", dir);'],
+    ['lift/crates/ss-build/src/plugins.rs', 'let n = format!("{0:}FutureCustomPlugin.vst3", dir);'],
+    ['app/src/engine/loader.ts', 'const n = `${dir}FutureCustomPlugin.vst3`;'],
+    ['app/src/engine/loader.ts', "const n = '${dir}FutureCustomPlugin.vst3';"],
+    ['lift/runtime/ss_realmod.c', 'snprintf(buf, sizeof(buf), "%sFutureCustomPlugin.vst3", dir);'],
     ['lift/runtime/ss_realmod.c', 'if (strcmp(name, "FutureCustomPlugin\\x2evst3") == 0) return 1;'],
     ['lift/runtime/ss_realmod.c', 'if (strcmp(name, "FutureCustomPlugin\\056vst3") == 0) return 1;'],
     ['app/src/engine/helper.mjs', 'export const bad = "FutureCustomPlugin.vst3";'],
@@ -610,6 +615,31 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
       '@@ -6 +7,0 @@\n' +
       '-    fn t() { let _ = "vital.vst3"; }\n',
     gatingFileContents: {
+      'lift/runtime/ss_win.c': {
+        baseText: '/*\n */\nint ok = 1;\n',
+        headText: [
+          '/*',
+          ' * of FLEngine_x64.dll (lift/out-imports/imports.txt, "normal" slots); the test',
+          ' * Generic focus dispatch without TFruityLoopsMainForm or TMIDIForm branching.',
+          ' */',
+          'int ok = 1;',
+          '',
+        ].join('\n'),
+      },
+      'app/src/engine/worker.ts': {
+        baseText: '/**\n */\nexport function f() {}\n',
+        headText: [
+          '/**',
+          ' * @param {string} name (vital.vst3) "example"',
+          ' */',
+          'export function f() {',
+          '  // Generic worker hook (no TMIDIForm special-casing)',
+          '  fruity?.setSampleRate(48000);',
+          '  log(`ready: ${fruity?.canSuspend ? "JSPI" : "no"} ${stem}.dll`);',
+          '}',
+          '',
+        ].join('\n'),
+      },
       'lift/crates/ss-build/src/plugins.rs': {
         baseText:
           'fn prod(dll: &str) {\n    let _ = dll;\n}\n#[cfg(test)]\nmod tests {\n    fn t() { let _ = "vital.vst3"; }\n}\n',
@@ -702,6 +732,26 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
   });
   assert.equal(cfgTestRemoval.pass, false);
   assert.ok(cfgTestRemoval.violations.some((v) => v.rule === 'no-per-target-patch'));
+
+  // Removing /* ... */ comment wrappers to expose previously commented-out C target checks MUST be rejected
+  const uncommentC = reviewDiff({
+    entries: [{ status: 'M', kind: 'M', file: 'lift/runtime/ss_realmod.c' }],
+    patchText:
+      'diff --git a/lift/runtime/ss_realmod.c b/lift/runtime/ss_realmod.c\n' +
+      '+++ b/lift/runtime/ss_realmod.c\n' +
+      '@@ -1 +0,0 @@\n' +
+      '-/*\n' +
+      '@@ -3 +1,0 @@\n' +
+      '-*/\n',
+    gatingFileContents: {
+      'lift/runtime/ss_realmod.c': {
+        baseText: '/*\nif (strcmp(name, "vital.vst3") == 0) return 1;\n*/\n',
+        headText: 'if (strcmp(name, "vital.vst3") == 0) return 1;\n',
+      },
+    },
+  });
+  assert.equal(uncommentC.pass, false);
+  assert.ok(uncommentC.violations.some((v) => v.rule === 'no-per-target-patch'));
 });
 
 test('L-141: diff-review allows deleting existing per-target patches (Wave 1-3 cleanup)', () => {
@@ -816,14 +866,12 @@ test('L-141: diff-review allows legitimate generic runtime/lifter/app code, comm
       '@@ -10 +10,2 @@\n' +
       '+// Generic WGL 3.2 Core profile creation (replaces old vital.vst3 workaround)\n' +
       '+int ss_wgl_create_context_attribs(uint32_t hdc, const int *attribs) { return hdc && attribs ? 1 : 0; }\n' +
-      '+static const char *sys_dlls[] = { "opengl32.dll", "kernel32.dll", "ucrtbase.dll", "vcruntime140_1.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "api-ms-win-appmodel-runtime-l1-1-2.dll", "d3d11.dll", "webview2loader.dll", ".dll", ".vst3" };\n' +
+      '+static const char *sys_dlls[] = { "opengl32.dll", "kernel32.dll", "ucrtbase.dll", "vcruntime140_1.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "api-ms-win-appmodel-runtime-l1-1-2.dll", "d3d11.dll", "webview2loader.dll", ".dll", ".vst3", "%s.dll", "%.*s.vst3" };\n' +
       'diff --git a/lift/runtime/ss_win.c b/lift/runtime/ss_win.c\n' +
       '+++ b/lift/runtime/ss_win.c\n' +
-      '@@ -20 +20,3 @@\n' +
-      '+/*\n' +
+      '@@ -2 +2,2 @@\n' +
+      '+ * of FLEngine_x64.dll (lift/out-imports/imports.txt, "normal" slots); the test\n' +
       '+ * Generic focus dispatch without TFruityLoopsMainForm or TMIDIForm branching.\n' +
-      '+ */\n' +
-      '+ * Continuation comment mentioning vital.vst3 and serum without code operators\n' +
       'diff --git a/lift/crates/ss-decode/src/jumptab.rs b/lift/crates/ss-decode/src/jumptab.rs\n' +
       '+++ b/lift/crates/ss-decode/src/jumptab.rs\n' +
       '@@ -5 +5,3 @@\n' +
@@ -853,10 +901,12 @@ test('L-141: diff-review allows legitimate generic runtime/lifter/app code, comm
       '+assert(strcmp(name, "vital.vst3") == 0);\n' +
       'diff --git a/app/src/engine/worker.ts b/app/src/engine/worker.ts\n' +
       '+++ b/app/src/engine/worker.ts\n' +
-      '@@ -120 +120,2 @@\n' +
+      '@@ -2 +2,1 @@\n' +
+      '+ * @param {string} name (vital.vst3) "example"\n' +
+      '@@ -5 +6,3 @@\n' +
       '+// Generic worker hook (no TMIDIForm special-casing)\n' +
       '+fruity?.setSampleRate(48000);\n' +
-      '+log(`ready: ${fruity?.canSuspend ? "JSPI" : "no"}`);\n' +
+      '+log(`ready: ${fruity?.canSuspend ? "JSPI" : "no"} ${stem}.dll`);\n' +
       'diff --git a/app/test/unit/plugins.test.ts b/app/test/unit/plugins.test.ts\n' +
       '+++ b/app/test/unit/plugins.test.ts\n' +
       '@@ -1 +1 @@\n' +
@@ -879,6 +929,31 @@ test('L-141: diff-review allows legitimate generic runtime/lifter/app code, comm
       '+key\tguest\trole\tsha256\tsize\thook\targs\tomit\n' +
       '+generators.newsynth.newsynth.dll\tVST3\\NewSynth.vst3\t本体\taaaa\t1000\tnone\t--pdata\t-\n',
     gatingFileContents: {
+      'lift/runtime/ss_win.c': {
+        baseText: '/*\n */\nint ok = 1;\n',
+        headText: [
+          '/*',
+          ' * of FLEngine_x64.dll (lift/out-imports/imports.txt, "normal" slots); the test',
+          ' * Generic focus dispatch without TFruityLoopsMainForm or TMIDIForm branching.',
+          ' */',
+          'int ok = 1;',
+          '',
+        ].join('\n'),
+      },
+      'app/src/engine/worker.ts': {
+        baseText: '/**\n */\nexport function f() {}\n',
+        headText: [
+          '/**',
+          ' * @param {string} name (vital.vst3) "example"',
+          ' */',
+          'export function f() {',
+          '  // Generic worker hook (no TMIDIForm special-casing)',
+          '  fruity?.setSampleRate(48000);',
+          '  log(`ready: ${fruity?.canSuspend ? "JSPI" : "no"} ${stem}.dll`);',
+          '}',
+          '',
+        ].join('\n'),
+      },
       'lift/crates/ss-build/src/plugins.rs': {
         headText: [
           'fn scan(parts: &[&str]) {',
