@@ -3,18 +3,20 @@
 // POSIX key sorting, deduplication, symlink-cycle safety, and Worker serving parity) and putBucketObjects() concurrency.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { BR_CACHE, RAW_CACHE, bundleObjects, inProcessDelivery, putBucketObjects } from '../lib/delivery.mjs';
 import { useBundle, workerFetch } from '../lib/delivery-tests.mjs';
 import { mimeFor } from '../../../app/shared/headers.ts';
 
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repo = path.resolve(here, '..', '..', '..');
 const BUNDLE = 'ss-Oz';
 
 function withTempDir(fn) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-delivery-bundle-'));
+  const dir = fs.mkdtempSync(path.join(repo, '.tmp-delivery-bundle-'));
   const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
   try {
     const res = fn(dir);
@@ -127,14 +129,14 @@ test('bundleObjects: recursively collects nested br and raw/identity VFS files w
       });
     }
 
-    // raw/identity VFS chunks: identity (no contentEncoding) + immutable cache
+    // raw/identity VFS chunks: identity (no contentEncoding) + RAW_CACHE matching ss-build upload's raw sync
     for (const rel of [`vfs/${shaRawDirect}.chk`, `vfs/chunks/${shaRawNested}.chk`]) {
       const obj = byKey.get(`${BUNDLE}/${rel}`);
       assert.ok(obj, `missing raw chunk object ${rel}`);
       assert.equal(obj.file, path.join(rawDir, ...rel.split('/')));
       assert.deepEqual(obj.httpMetadata, {
         contentType: 'application/octet-stream',
-        cacheControl: BR_CACHE,
+        cacheControl: RAW_CACHE,
       });
       assert.equal('contentEncoding' in obj.httpMetadata, false);
     }
@@ -215,12 +217,12 @@ test('bundleObjects: nested raw vfs/index.bin, raw vfs/*.chk, and br vfs/*.chk s
       assert.equal(idxRes.headers.get('cache-control'), `${RAW_CACHE}, no-transform`);
       assert.deepEqual(Buffer.from(await idxRes.arrayBuffer()), indexBytes);
 
-      // 2. raw vfs/<sha>.chk -> identity, immutable cache, application/octet-stream
+      // 2. raw vfs/<sha>.chk -> identity, RAW_CACHE, application/octet-stream
       const rawRes = await workerFetch(`/assets/${BUNDLE}/vfs/${shaRaw}.chk`);
       assert.equal(rawRes.status, 200);
       assert.equal(rawRes.headers.get('content-type'), 'application/octet-stream');
       assert.equal(rawRes.headers.get('content-encoding'), null);
-      assert.equal(rawRes.headers.get('cache-control'), `${BR_CACHE}, no-transform`);
+      assert.equal(rawRes.headers.get('cache-control'), `${RAW_CACHE}, no-transform`);
       assert.deepEqual(Buffer.from(await rawRes.arrayBuffer()), rawChunkBytes);
 
       // 3. br vfs/<sha>.chk -> Content-Encoding br, Vary Accept-Encoding, immutable cache, exact stored bytes

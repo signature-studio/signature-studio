@@ -1,9 +1,8 @@
 // The production delivery for the test (method a): the Worker of app/worker/index.ts under `wrangler dev --local`, with its ASSETS (app/dist) and its R2
 // bucket (the bucket of app/wrangler.jsonc, binding ASSETS_BUCKET) filled with the bundle under the keys ss-build upload uses:
 //   br/<bundle>/<rel>          -> key <bundle>/<rel>, Content-Encoding br, Cache-Control "max-age=31536000, immutable", Content-Type mimeFor(<rel>)   (aws s3 sync br ...)
-//   raw/<bundle>/vfs/*.chk     -> key <bundle>/<rel>, identity (no Content-Encoding), Cache-Control "max-age=31536000, immutable", Content-Type mimeFor(<rel>)   (aws s3 sync raw --include "*/vfs/*.chk" ...)
-//   raw/<bundle>/<other rel>   -> key <bundle>/<rel>, identity (no Content-Encoding), Cache-Control "no-cache", Content-Type mimeFor(<rel>)   (aws s3 sync raw --exclude "*/vfs/*.chk" ...)
-//   raw/<bundle>/manifest.json -> keys <bundle>/manifest.json and manifest.json, Content-Type application/json, Cache-Control "no-cache"   (aws s3 sync raw ... / aws s3 cp ...)
+//   raw/<bundle>/<rel>         -> key <bundle>/<rel>, identity (no Content-Encoding), Cache-Control "no-cache", Content-Type mimeFor(<rel>)            (aws s3 sync raw ...)
+//   raw/<bundle>/manifest.json -> keys <bundle>/manifest.json and manifest.json, Content-Type application/json, Cache-Control "no-cache"               (aws s3 sync raw ... / aws s3 cp ...)
 // Access: the Worker's own check runs. ACCESS_TEAM_DOMAIN, ACCESS_AUD and ACCESS_CERTS_URL are given on the wrangler command line only (lib/access.mjs makes them for this run).
 // The bucket name and the account of the product are read from app/wrangler.jsonc at run time (the bucket's binding name, ASSETS_BUCKET, is the only name written here).
 import fs from 'node:fs';
@@ -18,7 +17,6 @@ import { mimeFor } from '../../../app/shared/headers.ts';
 
 export const BR_CACHE = 'max-age=31536000, immutable';
 export const RAW_CACHE = 'no-cache';
-const RAW_IMMUTABLE_CHUNK_RE = /(?:^|\/)vfs\/.*\.chk$/;
 const SEED_CONCURRENCY = 8;
 
 const freePort = () => new Promise((resolve, reject) => {
@@ -51,11 +49,6 @@ function listFilesRecursive(rootDir) {
   return out;
 }
 
-/** Cache-Control for an identity-encoded raw/<bundle>/<rel> object, matching ss-build's aws s3 sync filter (vfs/*.chk is immutable, other raw files are no-cache) */
-function rawCacheControl(rel) {
-  return RAW_IMMUTABLE_CHUNK_RE.test(rel) ? BR_CACHE : RAW_CACHE;
-}
-
 /** the bucket's keys of one bundle: recursive br files, recursive non-manifest raw files not in br, and the manifests (the same keys and metadata as ss-build upload's aws s3 commands) */
 export function bundleObjects(bundleDir, brDir, bundle) {
   const brFiles = listFilesRecursive(brDir).filter((rel) => rel !== 'manifest.json');
@@ -70,7 +63,7 @@ export function bundleObjects(bundleDir, brDir, bundle) {
     objects.push({
       key: `${bundle}/${rel}`,
       file: path.join(bundleDir, ...rel.split('/')),
-      httpMetadata: { contentType: mimeFor(rel), cacheControl: rawCacheControl(rel) },
+      httpMetadata: { contentType: mimeFor(rel), cacheControl: RAW_CACHE },
     });
   }
   objects.sort((a, b) => cmpPosix(a.key, b.key));
@@ -93,6 +86,7 @@ export async function putBucketObjects(bucket, objects, concurrency = SEED_CONCU
       const o = objects[next++];
       try {
         const body = await fs.promises.readFile(o.file);
+        if (failed) return;
         await bucket.put(o.key, body, { httpMetadata: o.httpMetadata });
         bytes += body.length;
       } catch (err) {
