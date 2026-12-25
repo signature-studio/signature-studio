@@ -500,8 +500,16 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
     ['lift/runtime/ss_realmod.c', '/* note */ if (strcmp(name, "vital" ".vst3") == 0) return 1;'],
     ['lift/runtime/ss_realmod.c', 'if (strcmp(name, "vital"".vst3") == 0) return 1;'],
     ['lift/crates/ss-build/src/plugins.rs', 'args.push("--seh-handler".into());'],
+    ['lift/crates/ss-build/src/plugins.rs', 'args.push(format!("--seh-handler {}", addr));'],
+    ['lift/crates/ss-build/src/plugins.rs', 'args.push(format!("--seh-handler={addr}"));'],
+    ['lift/crates/ss-build/src/plugins.rs', 'args.push(format!("--seh-handler{suffix}"));'],
     ['lift/crates/ss-build/src/plugins.rs', 'let s = format!("rva:0x{:x}\\n", r);'],
+    ['lift/crates/ss-build/src/plugins.rs', 'let s = format!("rva:{r:#x}\\n");'],
     ['lift/crates/ss-build/src/plugins.rs', 'let s = format!("omit=0x{:x}", r);'],
+    ['lift/crates/ss-build/src/plugins.rs', 'let s = format!("omit={r:#x}");'],
+    ['lift/crates/ss-build/src/plugins.rs', '#[path = "../tests/vital_patch.rs"] mod vital_patch;'],
+    ['lift/crates/ss-build/src/plugins.rs', 'const PATCH: &str = include_str!("../tests/vital_patch.txt");'],
+    ['lift/crates/ss-build/src/plugins.rs', 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vital_patch.rs"));'],
     ['lift/crates/ss-build/src/vital_test.rs', 'pub fn check(dll: &str) -> bool { dll == "vital.vst3" }'],
     ['app/src/engine/vital.test.ts', 'export const isVital = (name: string) => name === "vital.vst3";'],
     ['lift/runtime/ss_load.c', '  * strcmp(name, "vital.vst3");'],
@@ -510,6 +518,7 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
     ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "msvcp140_vital.dll") == 0) return 0;'],
     ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "windows.vital.dll") == 0) return 0;'],
     ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "xinput_serum.dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "api-ms-win-core-vitalx-l1-1-0.dll") == 0) return 0;'],
     ['lift/crates/ss-build/src/plugins.rs', 'args.push("--seh-handler 0x112c0".into());'],
     ['lift/crates/ss-build/src/plugins.rs', 'args.push("--hle-entries lift/harness/hooks/foo.txt".into());'],
     ['lift/crates/ss-build/src/plugins.rs', 'let hook = "rva:0x19660,0x35920";'],
@@ -544,12 +553,6 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
     ['app/src/engine/loader.ts', 'if (name.toLowerCase().includes("vital.vst3")) return;'],
     ['app/src/engine/loader.ts', 'if (name.toLowerCase().includes("fruity")) return;'],
     ['app/src/engine/loader.ts', 'if (/serum/i.test(name)) return;'],
-    ['lift/runtime/ss_load.c', '  * strcmp(name, "vital.vst3");'],
-    ['lift/runtime/ss_load.c', '        * load_plugin("vital.vst3")'],
-    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "d3dserum.dll") == 0) return 0;'],
-    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "msvcp140_vital.dll") == 0) return 0;'],
-    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "windows.vital.dll") == 0) return 0;'],
-    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "xinput_serum.dll") == 0) return 0;'],
     ['lift/crates/ss-build/src/plugins.rs', 'args.extend(["--seh-handler", "0x112c0"]);'],
     ['lift/crates/ss-decode/src/lib.rs', 'fn special<\'a>(dll: &\'a str) -> bool { dll.contains("vital.vst3") }'],
     [
@@ -765,7 +768,7 @@ test('L-141: diff-review allows legitimate generic runtime/lifter/app code, comm
       '@@ -10 +10,2 @@\n' +
       '+// Generic WGL 3.2 Core profile creation (replaces old vital.vst3 workaround)\n' +
       '+int ss_wgl_create_context_attribs(uint32_t hdc, const int *attribs) { return hdc && attribs ? 1 : 0; }\n' +
-      '+static const char *sys_dlls[] = { "opengl32.dll", "kernel32.dll", "ucrtbase.dll", "vcruntime140_1.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "d3d11.dll", "webview2loader.dll", ".dll", ".vst3" };\n' +
+      '+static const char *sys_dlls[] = { "opengl32.dll", "kernel32.dll", "ucrtbase.dll", "vcruntime140_1.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "api-ms-win-appmodel-runtime-l1-1-2.dll", "d3d11.dll", "webview2loader.dll", ".dll", ".vst3" };\n' +
       'diff --git a/lift/runtime/ss_win.c b/lift/runtime/ss_win.c\n' +
       '+++ b/lift/runtime/ss_win.c\n' +
       '@@ -20 +20,3 @@\n' +
@@ -775,8 +778,9 @@ test('L-141: diff-review allows legitimate generic runtime/lifter/app code, comm
       '+ * Continuation comment mentioning vital.vst3 and serum without code operators\n' +
       'diff --git a/lift/crates/ss-decode/src/jumptab.rs b/lift/crates/ss-decode/src/jumptab.rs\n' +
       '+++ b/lift/crates/ss-decode/src/jumptab.rs\n' +
-      '@@ -5 +5,2 @@\n' +
+      '@@ -5 +5,3 @@\n' +
       '+/// Generic indirect jump table solver (no flengine or iltools hardcoded specs)\n' +
+      '+#[path = "dataflow.rs"] mod dataflow;\n' +
       '+pub fn solve_generic_table(base: u64, count: usize) -> Vec<u64> { (0..count as u64).map(|i| base + i).collect() }\n' +
       'diff --git a/lift/crates/ss-wasmgen/src/main.rs b/lift/crates/ss-wasmgen/src/main.rs\n' +
       '+++ b/lift/crates/ss-wasmgen/src/main.rs\n' +
@@ -788,8 +792,9 @@ test('L-141: diff-review allows legitimate generic runtime/lifter/app code, comm
       '@@ -3 +3,2 @@\n' +
       '+let is_builtin = parts[0] == "Plugins" && parts[1] == "Fruity";\n' +
       '+let dir = "Plugins\\\\Fruity\\\\Effects\\\\";\n' +
-      '@@ -10 +12,1 @@\n' +
+      '@@ -10 +12,2 @@\n' +
       '+    assert_eq!(parse("Vital.vst3"), Ok("vital"));\n' +
+      '+    const PLAN: &str = include_str!("../tests/plan/engine.txt");\n' +
       'diff --git a/lift/crates/ss-build/tests/vital_walls.rs b/lift/crates/ss-build/tests/vital_walls.rs\n' +
       '+++ b/lift/crates/ss-build/tests/vital_walls.rs\n' +
       '@@ -1 +1 @@\n' +
@@ -840,6 +845,7 @@ test('L-141: diff-review allows legitimate generic runtime/lifter/app code, comm
           '    fn test_vital_name() {',
           '        let _ = 1;',
           '        assert_eq!(parse("Vital.vst3"), Ok("vital"));',
+          '        const PLAN: &str = include_str!("../tests/plan/engine.txt");',
           '    }',
           '}',
           '',

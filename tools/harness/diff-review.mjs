@@ -542,9 +542,9 @@ const L141_PATCH_FLAG_RE =
   /(?:^|\s)(--(?:seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds|roots|select-file|rel-sites|hybrid-only))(?:(?:=| +)(?!--)([^\s#]+))?/gi;
 const L141_CODE_PATCH_FLAG_VAL_RE =
   /(?:^|\s)(--(?:seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds|roots|select-file|rel-sites|hybrid-only))(?:=| +)(?!--)(0x[0-9a-f]+|[^\s"'`#]*(?:[/\\][^\s"'`#]+|\.(?:txt|tsv|patch)))/gi;
-const L141_CODE_PATCH_FLAG_BARE_RE =
-  /^--(seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds|roots|select-file|rel-sites|hybrid-only)$/i;
-const L141_CODE_RVA_OR_OMIT_FMT_RE = /\b(rva:0x|omit=0x)/gi;
+const L141_SS_BUILD_PATCH_FLAG_RE =
+  /(?<![A-Za-z0-9_-])(--(?:seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds|roots|select-file|rel-sites|hybrid-only))(?=$|[\s={])/gi;
+const L141_CODE_RVA_OR_OMIT_FMT_RE = /\b(rva:|omit=)(?:0x|\{)/gi;
 const L141_CODE_PATCH_FLAG_PAIR_RE =
   /["'](--(?:seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds|roots|select-file|rel-sites|hybrid-only))["']\s*,\s*["'](?!--)(0x[0-9a-f]+|[^"'\s#]*(?:[/\\][^"'\s#]+|\.(?:txt|tsv|patch)))["']/gi;
 const L141_CODE_PATCH_PATH_RE =
@@ -561,7 +561,100 @@ const L141_DLL_OR_VST3_LITERAL_RE =
   /(?<![A-Za-z0-9_{}%$])([A-Za-z0-9][A-Za-z0-9._+-]*\.(?:dll|vst3))(?![A-Za-z0-9_])/gi;
 // Strict exact-versioned Windows system DLL families (zero open alphabetic wildcards).
 const L141_WINDOWS_SYSTEM_DLL_FAMILIES_RE =
-  /^(?:(?:api|ext)-ms-win-(?:core|crt|base|downlevel|eventing|gaming|mm|ntuser|ole|perf|power|ro|rtcore|security|service|shcore|shell|storage|ui|winrt)-[a-z0-9-]+-l\d+-\d+(?:-\d+)?|d3d(?:8|9|10|10_1|11|12)|d3d(?:10|12)core|d3d8thk|d3dcompiler_(?:3[3-9]|4[0-7])|d3dx(?:9_(?:2[4-9]|3\d|4[0-3])|10_(?:3[3-9]|4[0-3])|11_(?:42|43))|xaudio2_[0-9]|xinput(?:1_[1-4]|9_1_0|uap)|x3daudio1_[0-7]|xapofx1_[1-5]|xactengine[23]_[0-9]|msxml[2346]?|(?:atl|concrt|mfc|msvcm|msvcp|msvcr|vcomp)(?:60|70|71|80|90|100|110|120|140)|(?:msvcp|msvcr)120_app|msvcp140_(?:1|2|atomic_wait|codecvt_ids)|vcruntime140(?:_1|_threads)?)\.dll$/;
+  /^(?:d3d(?:8|9|10|10_1|11|12)|d3d(?:10|12)core|d3d8thk|d3dcompiler_(?:3[3-9]|4[0-7])|d3dx(?:9_(?:2[4-9]|3\d|4[0-3])|10_(?:3[3-9]|4[0-3])|11_(?:42|43))|xaudio2_[0-9]|xinput(?:1_[1-4]|9_1_0|uap)|x3daudio1_[0-7]|xapofx1_[1-5]|xactengine[23]_[0-9]|msxml[2346]?|(?:atl|concrt|mfc|msvcm|msvcp|msvcr|vcomp)(?:60|70|71|80|90|100|110|120|140)|(?:msvcp|msvcr)120_app|msvcp140_(?:1|2|atomic_wait|codecvt_ids)|vcruntime140(?:_1|_threads)?)\.dll$/;
+const L141_APISET_DLL_RE = /^((?:api|ext)-ms-win-[a-z0-9-]+)-l\d+-\d+(?:-\d+)?\.dll$/;
+const L141_WINDOWS_APISET_STEMS = new Set([
+  ...[
+    'appmodel-runtime appmodel-runtime-internal base-bootconfig base-util core-apiquery core-appcompat',
+    'core-appinit core-atoms core-backgroundtask core-calendar core-com core-com-midlproxystub',
+    'core-com-private core-comm core-console core-console-ansi core-console-internal core-crt',
+    'core-datetime core-debug core-delayload core-enclave core-errorhandling core-featurestaging',
+    'core-fibers core-file core-file-ansi core-firmware core-guard core-handle core-heap',
+    'core-heap-obsolete core-interlocked core-io core-ioring core-job core-kernel32-legacy',
+    'core-kernel32-legacy-ansi core-kernel32-private core-largeinteger core-libraryloader',
+    'core-libraryloader-private core-localization core-localization-ansi core-localization-obsolete',
+    'core-localization-private core-localregistry core-marshal core-memory core-misc',
+    'core-multipleproviderrouter core-namedpipe core-namedpipe-ansi core-namespace core-namespace-ansi',
+    'core-normalization core-path core-pcw core-perfcounters core-perfstm core-privateprofile',
+    'core-processenvironment core-processenvironment-ansi core-processsecurity core-processsnapshot',
+    'core-processthreads core-processtopology core-processtopology-obsolete core-processtopology-private',
+    'core-profile core-psapi core-psapi-ansi core-psapi-obsolete core-psapiansi core-psm-appnotify',
+    'core-psm-key core-quirks core-realtime core-registry core-registry-private core-registryuserspecific',
+    'core-rtlsupport core-shlwapi-legacy core-shlwapi-obsolete core-shutdown core-shutdown-ansi',
+    'core-sidebyside core-sidebyside-ansi core-slapi core-state-helpers core-string core-string-obsolete',
+    'core-stringansi core-stringloader core-synch core-synch-ansi core-sysinfo core-systemtopology',
+    'core-threadpool core-threadpool-legacy core-threadpool-private core-timezone core-timezone-private',
+    'core-toolhelp core-ums core-url core-util core-version core-version-private core-versionansi',
+    'core-windowsceip core-windowserrorreporting core-winrt core-winrt-error core-winrt-errorprivate',
+    'core-winrt-propertysetprivate core-winrt-registration core-winrt-robuffer',
+    'core-winrt-roparameterizediid core-winrt-string core-wow64 core-xstate crt-conio crt-convert',
+    'crt-environment crt-filesystem crt-heap crt-locale crt-math crt-multibyte crt-private crt-process',
+    'crt-runtime crt-stdio crt-string crt-time crt-utility deprecated-apis-advapi deprecated-apis-legacy',
+    'deprecated-apis-obsolete devices-config devices-query devices-swdevice downlevel-advapi32',
+    'downlevel-kernel32 downlevel-normaliz downlevel-ole32 downlevel-shell32 downlevel-shlwapi',
+    'downlevel-user32 downlevel-version dwmapi dx-d3dkmt eventing-classicprovider eventing-consumer',
+    'eventing-controller eventing-legacy eventing-obsolete eventing-provider eventing-tdh eventlog-legacy',
+    'eventlog-private gaming-deviceinformation gaming-tcui gdi-dpiinfo http-time legacy-shlwapi',
+    'mm-joystick mm-mci mm-misc mm-mme mm-playsound mm-time ntuser-dc-access ntuser-ie-message',
+    'ntuser-ie-window ntuser-ie-wmpointer ntuser-rectangle ntuser-sysparams obsolete-localization',
+    'obsolete-psapi obsolete-shlwapi ole32-ie oobe-notification perf-legacy power-base',
+    'power-limitsmanagement power-setting ro-typeresolution rtcore-ntuser-clipboard rtcore-ntuser-draw',
+    'rtcore-ntuser-powermanagement rtcore-ntuser-private rtcore-ntuser-shell rtcore-ntuser-synch',
+    'rtcore-ntuser-window rtcore-ntuser-winevent rtcore-ntuser-wmpointer rtcore-ole32-clipboard',
+    'security-accesshlpr security-activedirectoryclient security-appcontainer security-audit',
+    'security-base security-base-ansi security-base-private security-capability security-cpwl',
+    'security-credentials security-cryptoapi security-grouppolicy security-isolatedcontainer',
+    'security-isolationapi security-isolationpolicy security-logon security-lsalookup',
+    'security-lsalookup-ansi security-lsapolicy security-provider security-provider-ansi security-sddl',
+    'security-sddl-ansi security-sddl-private security-sddlparsecond security-systemfunctions',
+    'security-trustee service-core service-core-ansi service-legacy service-management service-private',
+    'service-winsvc shcore-comhelpers shcore-obsolete shcore-path shcore-registry shcore-scaling',
+    'shcore-stream shcore-stream-winrt shcore-sysinfo shcore-taskpool shcore-thread shcore-unicodeansi',
+    'shell-shdirectory shell-shellcom shell-shellfolders shlwapi-ie shlwapi-winrt-storage',
+    'stateseparation-helpers',
+  ]
+    .join(' ')
+    .split(/\s+/)
+    .map((s) => `api-ms-win-${s}`),
+  ...[
+    'adsi-activeds advapi32-auth advapi32-encryptedfile advapi32-eventingcontroller advapi32-eventlog',
+    'advapi32-eventlog-ansi advapi32-hwprof advapi32-idletask advapi32-lsa advapi32-msi',
+    'advapi32-npusername advapi32-ntmarta advapi32-registry advapi32-safer advapi32-shutdown',
+    'appcompat-apphelp appmodel-opc authz-claimpolicies authz-context base-psapi base-rstrtmgr',
+    'bluetooth-apis bluetooth-apis-internal bluetooth-apis-private cluster-clusapi cluster-resutils',
+    'com-ole32 com-sta compositor-hosting core-iuri core-marshal drvinst-desktop dwmapi-ext',
+    'dwmapidxgi-ext dx-d3d9 dx-d3dkmt-dxcore dx-d3dkmt-gdi dx-ddraw dx-dinput8 dxcore dxcore-internal',
+    'eventing-pdh eventing-tdh-ext eventing-tdh-priv gaming-xinput gdi-clipping gdi-dc gdi-dc-create',
+    'gdi-devcaps gdi-draw gdi-font gdi-gdiplus gdi-metafile gdi-path gdi-print gdi-private gdi-render',
+    'gdi-rgn gdi-wcs kernel32-appcompat kernel32-datetime kernel32-elevation kernel32-errorhandling',
+    'kernel32-file kernel32-localization kernel32-package kernel32-package-current kernel32-process',
+    'kernel32-quirks kernel32-registry kernel32-sidebyside kernel32-transacted kernel32-updateresource',
+    'kernel32-windowserrorreporting kernelbase-processthread mapi-mapi32 media-avi mm-msacm mm-pehelper',
+    'mm-wmvcore msi-misc msimg-draw networking-wlanapi ntdsapi-activedirectoryclient ntuser-caret',
+    'ntuser-chartranslation ntuser-dc-access-ext ntuser-dialogbox ntuser-draw ntuser-gui ntuser-keyboard',
+    'ntuser-keyboard-ansi ntuser-menu ntuser-message ntuser-misc ntuser-mit ntuser-mouse',
+    'ntuser-powermanagement ntuser-private ntuser-rawinput ntuser-rectangle-ext ntuser-rim',
+    'ntuser-rotationmanager ntuser-server ntuser-string ntuser-synch ntuser-sysparams-ext',
+    'ntuser-touch-hittest ntuser-uicontext-ext ntuser-window ntuser-windowclass ntuser-windowstation',
+    'ntuser-windowstation-ansi odbc-odbc32 ole32-bindctx ole32-ie-ext ole32-oleautomation oleacc',
+    'printer-prntvpt printer-winspool printer-winspool-core profile-extender ras-rasapi32 ras-rasdlg',
+    'ras-tapi32 ro-typeresolution rtcore-gdi-devcaps rtcore-gdi-object rtcore-gdi-rgn',
+    'rtcore-ntuser-cursor rtcore-ntuser-dc-access rtcore-ntuser-dpi rtcore-ntuser-iam',
+    'rtcore-ntuser-inputintercept rtcore-ntuser-integration rtcore-ntuser-keyboard rtcore-ntuser-message',
+    'rtcore-ntuser-message-ansi rtcore-ntuser-rawinput rtcore-ntuser-synch-ext rtcore-ntuser-syscolors',
+    'rtcore-ntuser-sysparams rtcore-ntuser-usersecurity rtcore-ntuser-window rtcore-ntuser-window-ansi',
+    'rtcore-ntuser-window-ext rtcore-ntuser-winevent-ext rtcore-ntuser-wmpointer rtcore-ole32-dragdrop',
+    'rtcore-ole32-misc secur32-translatename security-credui security-cryptui security-kerberos',
+    'security-slc session-usertoken session-winsta session-wtsapi32 setupapi-classinstallers setupapi-inf',
+    'setupapi-logging shell-aclui shell-comctl32 shell-comctl32-da shell-comctl32-init',
+    'shell-comctl32-window shell-comdlg32 shell-exports-internal shell-propsys shell-shdocvw',
+    'shell-shell32 shell-shlwapi sxs-oleautomation tsf-msctf uiacore usp10 uxtheme-themes',
+    'wevtapi-eventlog wlan-scard',
+  ]
+    .join(' ')
+    .split(/\s+/)
+    .map((s) => `ext-ms-win-${s}`),
+]);
 const L141_WINDOWS_SYSTEM_DLLS = new Set(
   [
     'acledit aclui activeds actxprxy adsldp adsldpc advapi32 advpack amsi amstream apisetschema apphelp',
@@ -616,9 +709,53 @@ const L141_SS_BUILD_GENERIC_FRUITY_RE =
 const L141_CODE_OP_RE =
   /(?:["'`]|[\w$]\s*\(|;|[!=]==?|\b(?:strcmp|stricmp|_stricmp|strcasecmp|strncmp|strncasecmp|strstr|strcasestr|wcscmp|wcsicmp|_wcsicmp|wcsstr|memcmp|atom_named)\s*\(|\.(?:includes|startsWith|endsWith|indexOf|match|matchAll|test|contains|eq_ignore_ascii_case)\s*\()/;
 
+function extractRustTestIncludes(src = '') {
+  const tokens = [];
+  for (const m of src.matchAll(/#\s*\[\s*path\s*=\s*(?:r#*)?"([^"]*)"/g)) {
+    const ref = m[1].replace(/\\/g, '/').toLowerCase();
+    if (/(?:^|\/)tests\//.test(ref)) tokens.push(`rust-test-include:${ref}`);
+  }
+  const pairs = { '(': ')', '[': ']', '{': '}' };
+  for (const m of src.matchAll(/\binclude(?:_str|_bytes)?!\s*([([{])/g)) {
+    const open = m[1];
+    const close = pairs[open];
+    let depth = 1;
+    let inStr = false;
+    let i = m.index + m[0].length;
+    while (i < src.length && depth > 0) {
+      const ch = src[i];
+      if (inStr) {
+        if (ch === '\\' && i + 1 < src.length) {
+          i += 2;
+          continue;
+        }
+        if (ch === '"') inStr = false;
+      } else if (ch === '"') {
+        inStr = true;
+      } else if (ch === open) {
+        depth += 1;
+      } else if (ch === close) {
+        depth -= 1;
+      }
+      i += 1;
+    }
+    const end = depth === 0 ? i - 1 : i;
+    const inner = src
+      .slice(m.index + m[0].length, end)
+      .replace(/\\/g, '/')
+      .toLowerCase();
+    if (/(?:^|["'/])tests\//.test(inner)) {
+      tokens.push(`rust-test-include:${inner.replace(/\s+/g, '')}`);
+    }
+  }
+  return tokens;
+}
+
 function isAllowedWindowsSystemDll(dllName = '') {
   const lower = String(dllName ?? '').toLowerCase();
-  return L141_WINDOWS_SYSTEM_DLLS.has(lower) || L141_WINDOWS_SYSTEM_DLL_FAMILIES_RE.test(lower);
+  if (L141_WINDOWS_SYSTEM_DLLS.has(lower) || L141_WINDOWS_SYSTEM_DLL_FAMILIES_RE.test(lower)) return true;
+  const apiset = L141_APISET_DLL_RE.exec(lower);
+  return apiset !== null && L141_WINDOWS_APISET_STEMS.has(apiset[1]);
 }
 
 function collapseCAdjacentStrings(src = '') {
@@ -1156,7 +1293,10 @@ function stripAndTokenizeL141CodeLines(diffLines = [], { isRust = false, isC = f
   return out;
 }
 
-function extractL141CodeTargets({ code, literals }, { isJs = false, isC = false, isSsBuild = false } = {}) {
+function extractL141CodeTargets(
+  { code, literals },
+  { isJs = false, isC = false, isRust = false, isSsBuild = false } = {},
+) {
   const tokens = [];
   const pushMatches = (src, re, prefix) => {
     for (const m of src.matchAll(re)) {
@@ -1189,9 +1329,9 @@ function extractL141CodeTargets({ code, literals }, { isJs = false, isC = false,
       }
     };
     if (isSsBuild) {
-      const trimmedLit = lit.trim();
-      const bareFlag = L141_CODE_PATCH_FLAG_BARE_RE.exec(trimmedLit);
-      if (bareFlag) emit(`flag:--${bareFlag[1].toLowerCase()}`);
+      for (const m of lit.matchAll(L141_SS_BUILD_PATCH_FLAG_RE)) {
+        emit(`flag:${m[1].toLowerCase()}`);
+      }
       for (const m of lit.matchAll(L141_CODE_RVA_OR_OMIT_FMT_RE)) {
         emit(`fmt:${m[1].toLowerCase()}`);
       }
@@ -1220,6 +1360,9 @@ function extractL141CodeTargets({ code, literals }, { isJs = false, isC = false,
   pushMatches(scanCode, L141_TARGET_CODE_RE, 'target');
   for (const m of scanCode.matchAll(L141_CODE_PATCH_FLAG_PAIR_RE)) {
     tokens.push(`flag:${m[1].toLowerCase()}=${m[2].toLowerCase()}`);
+  }
+  if (isRust) {
+    tokens.push(...extractRustTestIncludes(scanCode));
   }
   const scanLits =
     isC && scanCode !== code
@@ -2229,8 +2372,8 @@ export function reviewDiff({
         }
         const removedCode = stripAndTokenizeL141CodeLines(removedLinesForL141, { isRust, isC });
         const addedCode = stripAndTokenizeL141CodeLines(addedLinesForL141, { isRust, isC });
-        const removedTokenized = extractL141TokensWithMultilineHunks(removedCode, { isJs, isC, isSsBuild });
-        const addedTokenized = extractL141TokensWithMultilineHunks(addedCode, { isJs, isC, isSsBuild });
+        const removedTokenized = extractL141TokensWithMultilineHunks(removedCode, { isJs, isC, isRust, isSsBuild });
+        const addedTokenized = extractL141TokensWithMultilineHunks(addedCode, { isJs, isC, isRust, isSsBuild });
         for (const { item, tokens } of findNetNewTokens(removedTokenized, addedTokenized, (x) => x.tokens)) {
           violations.push({
             rule: 'no-per-target-patch',
