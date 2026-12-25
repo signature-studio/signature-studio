@@ -3412,9 +3412,10 @@ mod tests {
     /// FL Studio Mobile (Issue #2554) is too: its 本体 and 補助 are deferred DLLs (inputs/vfx-deferred.tsv) that lift/plugins has, so the table leaves the folder out.
     /// FLEX (Issue #2547) is too: its helpers engine_x64.dll and engineV2_x64.dll are deferred (opengl32.dll), so the table leaves the folder out.
     /// Fruity Slicer 2 (Issue #2971) is too: its helper engine_x64.dll is deferred (opengl32.dll), so the table leaves the folder out.
+    /// Kepler (Issue #2959) is too: its helper engine_x64.dll is deferred (opengl32.dll, inputs/vfx-deferred.tsv), so the table leaves the folder out.
     /// The seven FFmpeg DLLs of Shared\ffmpeg\x64\ (Issue #2649: lift/plugins/ffmpeg has them, and the second wave's check stops without them) are too, except ILVideo_x64.dll, which #2195 registers when its synthesized module replaces it.
     fn first_wave_folder(guest: &str) -> bool {
-        const FIRST_WAVE: [&str; 25] = [
+        const FIRST_WAVE: [&str; 26] = [
             r"Plugins\Fruity\Effects\Fruity Balance",
             r"Plugins\Fruity\Effects\Fruity Filter",
             r"Plugins\Fruity\Effects\Fruity Delay 2",
@@ -3423,6 +3424,7 @@ mod tests {
             r"Plugins\Fruity\Generators\FL Studio Mobile Rack",
             r"Plugins\Fruity\Generators\FL Studio Mobile",
             r"Plugins\Fruity\Generators\FLEX",
+            r"Plugins\Fruity\Generators\Kepler",
             r"Plugins\Fruity\Generators\Fruity Slicer 2",
             r"Shared\Reverb_x64.dll",
             r"System\Tools\Plugin Manager\PluginManager.exe",

@@ -1,0 +1,6 @@
+# Kepler（Generators、本体 1、Issue #2959）。hook: inputs/plugin-hooks.tsv の Kepler_x64.dll の 3 点（RVA 0x17bc0・0x31d70・0x31d90、先頭 5 バイトは既存と一致）。omit: -（setjmp エントリは自動検出、#1370）。
+# args: --pdata --seh-handler 0xcc80。Kepler_x64.dll の .pdata（11,846 件）のうち UNW_FLAG_EHANDLER を持つ 565 件の handler RVA が、すべて 0xcc80（plugin-manager の 0x10530・control-creator の 0x10b20 と同じ規則）。
+# 停止 frame 0xd8b0a10・0xd8b0c09 は Kepler の像（基底表の末尾 0x395a0000 以降）の外で、inputs/plugin-bases.tsv の effects.frequency-splitter.frequency_splitter_x64.dll（0xd7c0000、4521984 B）に入る。Kepler の登録は停止 frame を根拠にせず、この .pdata の集計を根拠にする。
+# 補助 engine_x64.dll は opengl32.dll を import する遅延 DLL（inputs/vfx-deferred.tsv）で、この表には入らない（補助行は #2548 で足す）。
+key	guest	role	sha256	size	hook	args	omit
+generators.kepler.kepler_x64.dll	Plugins\Fruity\Generators\Kepler\Kepler_x64.dll	本体	33316d361e38b769332c2a7bd12a07c733940ee492e5d98a3d11726c5cd5755f	3860480	rva:0x17bc0,0x31d70,0x31d90	--pdata --seh-handler 0xcc80	-
