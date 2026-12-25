@@ -52,6 +52,7 @@ void ss_imp_SetLastError(void);
 /* kernel32!SetErrorMode: UINT SetErrorMode(UINT). ecx. Returns the previous mode.
  * kernel32!SetThreadErrorMode: BOOL SetThreadErrorMode(DWORD dwNewMode, LPDWORD lpOldMode). ecx, rdx. */
 void ss_imp_SetErrorMode(void);
+void ss_imp_GetErrorMode(void);
 void ss_imp_SetThreadErrorMode(void);
 
 /* kernel32!SetPriorityClass: BOOL f(HANDLE, DWORD). rcx, edx. kernel32!SetThreadPriority: BOOL f(HANDLE, int).

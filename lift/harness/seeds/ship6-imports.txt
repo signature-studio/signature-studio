@@ -1015,3 +1015,51 @@ avrt.dll AvSetMmThreadCharacteristicsW ss_imp_AvSetMmThreadCharacteristicsW
 avrt.dll AvRevertMmThreadCharacteristics ss_imp_AvRevertMmThreadCharacteristics
 avrt.dll AvSetMmThreadPriority ss_imp_AvSetMmThreadPriority
 userenv.dll GetUserProfileDirectoryW ss_imp_GetUserProfileDirectoryW
+# Issue #2742 (python312.dll, PROVISIONAL): the imports of Shared\Python\python312.dll that no row answered before (44 rows; the list is lift/crates/ss-build/tests/py312_unanswered_imports.txt; the walls are in runtime/ss_wall_py312.c, runtime/ss_proc.c for GetErrorMode, and runtime/ss_wall_dlg1.c for GetFileInformationByHandleEx).
+# A row answers its Microsoft Learn page for this runtime, or stops the run by name where the answer would be made up. Several rows stop by name unconditionally (AdjustTokenPrivileges, LookupPrivilegeValueA, CopyFile2, GetDiskFreeSpaceExW, GetHandleInformation, GetProcessTimes, GetThreadTimes, GetSystemTimeAdjustment, GetVolumePathNameW, NeedCurrentDirectoryForExePathW, OpenFileMappingA, FlushViewOfFile).
+# bcrypt!BCryptGenRandom has its row earlier in this file (ss_wall_heartcore.c): it answers a length of 0 only, and a longer buffer stops by name, because the runtime has no entropy source (decision 0078). The python312.dll startup path past that stop is not verified.
+# ws2_32 (#7, #19, #111), version and advapi32!GetUserNameW are answered before this section and have no row here. The rows are appended at the end, so the pseudo-VAs of the earlier rows do not move (the TABLE of imports_table.rs is not changed for the same reason: extra rows are indexed TABLE.len() + j, so a TABLE row would move them).
+advapi32.dll AdjustTokenPrivileges ss_imp_AdjustTokenPrivileges
+advapi32.dll LookupPrivilegeValueA ss_imp_LookupPrivilegeValueA
+advapi32.dll RegConnectRegistryW ss_imp_RegConnectRegistryW
+advapi32.dll RegCreateKeyW ss_imp_RegCreateKeyW
+advapi32.dll RegLoadKeyW ss_imp_RegLoadKeyW
+advapi32.dll RegSaveKeyW ss_imp_RegSaveKeyW
+api-ms-win-core-path-l1-1-0.dll PathCchCombineEx ss_imp_PathCchCombineEx
+api-ms-win-core-path-l1-1-0.dll PathCchSkipRoot ss_imp_PathCchSkipRoot
+kernel32.dll AddDllDirectory ss_imp_AddDllDirectory
+kernel32.dll CancelIoEx ss_imp_CancelIoEx
+kernel32.dll CopyFile2 ss_imp_CopyFile2
+kernel32.dll CreateHardLinkW ss_imp_CreateHardLinkW
+kernel32.dll CreateNamedPipeA ss_imp_CreateNamedPipeA
+kernel32.dll CreateWaitableTimerExW ss_imp_CreateWaitableTimerExW
+kernel32.dll DeleteProcThreadAttributeList ss_imp_DeleteProcThreadAttributeList
+kernel32.dll FindFirstVolumeW ss_imp_FindFirstVolumeW
+kernel32.dll FindNextVolumeW ss_imp_FindNextVolumeW
+kernel32.dll FindVolumeClose ss_imp_FindVolumeClose
+kernel32.dll FlushViewOfFile ss_imp_FlushViewOfFile
+kernel32.dll GenerateConsoleCtrlEvent ss_imp_GenerateConsoleCtrlEvent
+kernel32.dll GetActiveProcessorCount ss_imp_GetActiveProcessorCount
+kernel32.dll GetConsoleScreenBufferInfo ss_imp_GetConsoleScreenBufferInfo
+kernel32.dll GetDiskFreeSpaceExW ss_imp_GetDiskFreeSpaceExW
+kernel32.dll GetErrorMode ss_imp_GetErrorMode
+kernel32.dll GetFileInformationByHandleEx ss_imp_GetFileInformationByHandleEx
+kernel32.dll GetHandleInformation ss_imp_GetHandleInformation
+kernel32.dll GetNamedPipeHandleStateW ss_imp_GetNamedPipeHandleStateW
+kernel32.dll GetNumberOfConsoleInputEvents ss_imp_GetNumberOfConsoleInputEvents
+kernel32.dll GetProcessTimes ss_imp_GetProcessTimes
+kernel32.dll GetSystemTimeAdjustment ss_imp_GetSystemTimeAdjustment
+kernel32.dll GetThreadTimes ss_imp_GetThreadTimes
+kernel32.dll GetVolumePathNameW ss_imp_GetVolumePathNameW
+kernel32.dll GetVolumePathNamesForVolumeNameW ss_imp_GetVolumePathNamesForVolumeNameW
+kernel32.dll InitializeProcThreadAttributeList ss_imp_InitializeProcThreadAttributeList
+kernel32.dll NeedCurrentDirectoryForExePathW ss_imp_NeedCurrentDirectoryForExePathW
+kernel32.dll OpenFileMappingA ss_imp_OpenFileMappingA
+kernel32.dll OpenProcess ss_imp_OpenProcess
+kernel32.dll PssCaptureSnapshot ss_imp_PssCaptureSnapshot
+kernel32.dll PssFreeSnapshot ss_imp_PssFreeSnapshot
+kernel32.dll PssQuerySnapshot ss_imp_PssQuerySnapshot
+kernel32.dll RemoveDllDirectory ss_imp_RemoveDllDirectory
+kernel32.dll SetNamedPipeHandleState ss_imp_SetNamedPipeHandleState
+kernel32.dll SetWaitableTimerEx ss_imp_SetWaitableTimerEx
+kernel32.dll UpdateProcThreadAttribute ss_imp_UpdateProcThreadAttribute

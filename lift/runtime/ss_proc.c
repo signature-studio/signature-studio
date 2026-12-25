@@ -77,6 +77,13 @@ void ss_imp_SetErrorMode(void)
     R[0] = prev;
 }
 
+/* kernel32!GetErrorMode (Issue #2742): UINT f(void). Learn: "Retrieves the process default error mode"; it returns the mode that SetErrorMode keeps, 0 before any call. */
+void ss_imp_GetErrorMode(void)
+{
+    ss_proc_check_thread("GetErrorMode");
+    R[0] = ss_proc_error_mode;
+}
+
 /* MSDN SetThreadErrorMode: values 0, 1, 2, 0x8000 (the page does not list 4); lpOldMode may be NULL and
  * gets the thread's previous mode; nonzero on success. "A thread inherits the error mode of the process":
  * until this thread sets a mode, the previous mode reported is the process mode (reading of that
