@@ -347,12 +347,14 @@ export async function fetchAssetToStore(ref: AssetRef, label: string, opts: Lazy
   if (!writer) throw new LoadError('fetch', url, 'another page did not finish writing this file');
   const sha = new Sha256();
   let loaded = 0;
+  let response: Response | undefined;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   const tStore = now();
   // the writer is open from here on: a failure of the request, the decoding, the write or the commit aborts it too (the file and its write lock are released)
   try {
-    const res = await fetchChecked(url, 'fetch', opts);
+    response = await fetchChecked(url, 'fetch', opts);
     tr.headersMs = now() - t0;
-    const reader = decodedBody(res, ref, url).getReader();
+    reader = decodedBody(response, ref, url).getReader();
     for (;;) {
       const r = await reader.read();
       if (r.done) break;
@@ -378,6 +380,8 @@ export async function fetchAssetToStore(ref: AssetRef, label: string, opts: Lazy
       throw storeFailed(e, 'the stored copy could not be committed');
     });
   } catch (e) {
+    // Drop queued network/decoder chunks when verification or the OPFS write fails.
+    void (reader ?? response?.body)?.cancel(e).catch(() => {});
     await writer.abort().catch(() => {});
     if (e instanceof LoadError) {
       if (e.stage === 'verify') {
@@ -395,6 +399,8 @@ export async function fetchAssetToStore(ref: AssetRef, label: string, opts: Lazy
     tr.fail = 'fetch';
     emit();
     throw new LoadError('fetch', url, `the transfer broke after ${loaded} bytes: ${String(e)}`, { cause: e });
+  } finally {
+    reader?.releaseLock();
   }
   tr.storeMs = now() - tStore;
   tr.store = 'stored';

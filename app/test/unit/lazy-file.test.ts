@@ -352,6 +352,43 @@ describe('downloadLazy: the page side (verified, written to the stored copy, rea
     expect(Buffer.from(got).equals(body)).toBe(true);
   });
 
+  it('cancels an oversized transfer and frees its partial write and writer lock', async () => {
+    const r = ref('oversized.bin', '/a/oversized.bin', Buffer.from([1, 2, 3, 4]));
+    const shared = makeLazyShared(1);
+    const root = new FakeDir();
+    const env = fakeEnv(root);
+    const store = AssetStore.open(env);
+    const path = [...STORE_PATH, entryName(r)].join('/');
+    let cancelled = false;
+    const response = new Response(
+      new ReadableStream({
+        start(c) {
+          c.enqueue(Uint8Array.of(1, 2));
+          c.enqueue(Uint8Array.of(3, 4, 5));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }),
+    );
+    const result = await downloadOneLazy(
+      { ref: r, feed: new LazyFileFeed(shared, 0) },
+      {
+        baseUrl: 'https://example.test',
+        store,
+        hashStored: hashStoredBlob,
+        fetchImpl: async () => response,
+        onProgress: () => expect(root.at(path)?.writeCalls).toBe(1),
+      },
+    );
+    expect(result.message).toContain('size mismatch');
+    expect(cancelled).toBe(true);
+    expect(response.body?.locked).toBe(false);
+    expect(root.at(path)).toBeUndefined();
+    expect(env.locks.held()).toEqual([]);
+    expect(new LazyByteClient(shared).failure(0)).toEqual({ code: 'verify', status: 0 });
+  });
+
   it('a file whose SHA-256 does not match fails: its state says so, nothing is stored, the others still come', async () => {
     const bad = ref('one.dll', '/a/one.dll', body, { sha256: 'f'.repeat(64) });
     const good = ref('two.bin', '/a/two.bin', other);
