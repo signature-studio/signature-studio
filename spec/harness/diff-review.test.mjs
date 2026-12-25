@@ -569,6 +569,12 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
     ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "lameenc_x64.dll") == 0) return 0;'],
     ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "ott.vst3") == 0) return 0;'],
     ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "FutureCustomPlugin.vst3") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "FutureCustomPlugin(x64).vst3") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "Future(x64).dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "テスト.vst3") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "プラグイン(x64).dll") == 0) return 0;'],
+    ['app/worker/index.ts', 'const bad = "FutureCustomPlugin.vst3";'],
+    ['app/shared/asset-key.ts', 'const bad = "FutureCustomPlugin.vst3";'],
     ['lift/runtime/ss_win_dll_roster.inc', '"vocodex_x64.dll",'],
     ['lift/runtime/ss_wall_ia2.c', 'static const char *absent[] = { "python\\\\python312.dll" };'],
     ['lift/runtime/ss_win.c', 'if (atom_named(atom, "TFruityLoopsMainForm")) return 1;'],
@@ -813,6 +819,46 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
   });
   assert.equal(cLeadingStarExpr.pass, false);
   assert.ok(cLeadingStarExpr.violations.some((v) => v.rule === 'no-per-target-patch'));
+
+  // Inserting a continuation fragment (@@ -N,0 +M @@) next to an UNCHANGED literal line in C, JS, or Rust MUST be rejected
+  for (const [label, file, patchLine, baseText, headText] of [
+    [
+      'c-adjacent-after-unchanged',
+      'lift/runtime/ss_realmod.c',
+      '@@ -2,0 +3 @@\n+    ".vst3",\n',
+      'static const char *p[] = {\n    "vital"\n};\n',
+      'static const char *p[] = {\n    "vital"\n    ".vst3",\n};\n',
+    ],
+    [
+      'js-plus-after-unchanged',
+      'app/src/engine/loader.ts',
+      '@@ -1,0 +2 @@\n+  ".vst3";\n',
+      'const n = "FutureCustomPlugin" +\n',
+      'const n = "FutureCustomPlugin" +\n  ".vst3";\n',
+    ],
+    [
+      'rust-concat-after-unchanged',
+      'lift/crates/ss-build/src/plugins.rs',
+      '@@ -1,0 +2 @@\n+  ".vst3");\n',
+      'const N: &str = concat!("FutureCustomPlugin",\n',
+      'const N: &str = concat!("FutureCustomPlugin",\n  ".vst3");\n',
+    ],
+    [
+      'rust-plus-after-unchanged',
+      'lift/crates/ss-build/src/plugins.rs',
+      '@@ -1,0 +2 @@\n+  ".vst3";\n',
+      'let n = "FutureCustomPlugin".to_owned() +\n',
+      'let n = "FutureCustomPlugin".to_owned() +\n  ".vst3";\n',
+    ],
+  ]) {
+    const adjRes = reviewDiff({
+      entries: [{ status: 'M', kind: 'M', file }],
+      patchText: `diff --git a/${file} b/${file}\n+++ b/${file}\n${patchLine}`,
+      gatingFileContents: { [file]: { baseText, headText } },
+    });
+    assert.equal(adjRes.pass, false, `expected unchanged-adjacent literal rejection for ${label}`);
+    assert.ok(adjRes.violations.some((v) => v.rule === 'no-per-target-patch'));
+  }
 });
 
 test('L-141: diff-review allows deleting existing per-target patches (Wave 1-3 cleanup)', () => {
@@ -927,7 +973,7 @@ test('L-141: diff-review allows legitimate generic runtime/lifter/app code, comm
       '@@ -10 +10,2 @@\n' +
       '+// Generic WGL 3.2 Core profile creation (replaces old vital.vst3 workaround)\n' +
       '+int ss_wgl_create_context_attribs(uint32_t hdc, const int *attribs) { return hdc && attribs ? 1 : 0; }\n' +
-      '+static const char *sys_dlls[] = { "opengl32.dll", "kernel32.dll", "ucrtbase.dll", "vcruntime140_1.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "api-ms-win-appmodel-runtime-l1-1-2.dll", "d3d11.dll", "webview2loader.dll", ".dll", ".vst3", "%s.dll", "%.*s.vst3" };\n' +
+      '+static const char *sys_dlls[] = { "opengl32.dll", "kernel32.dll", "(kernel32.dll)", "dll=kernel32.dll", "ucrtbase.dll", "vcruntime140_1.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "api-ms-win-appmodel-runtime-l1-1-2.dll", "d3d11.dll", "webview2loader.dll", ".dll", ".vst3", "%s.dll", "%.*s.vst3", "{}.{:x}.dll" };\n' +
       'diff --git a/lift/runtime/ss_win.c b/lift/runtime/ss_win.c\n' +
       '+++ b/lift/runtime/ss_win.c\n' +
       '@@ -2 +2,2 @@\n' +

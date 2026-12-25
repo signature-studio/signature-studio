@@ -56,7 +56,7 @@ Signature Studio は、Windows 向け DAW エンジンを x86-64 から WebAssem
 - `L-112`・`L-132`: **ローカルで `bws` と `wrangler` を実行しない**。
 - `L-113`: モデル指定は `OPENCODE_MODEL` と `OPENCODE_MODEL_SLOW` の 2 変数だけとする。
 - `L-127`・`L-129`: FL のデータは未同梱 0 バイトで配信する。読み込み中の資源に独自のローディング UI を作らず、FL からは「遅いハードディスク」に見えるようにする。
-- `L-141`（個別パッチ禁止）: シンプルなロジックでバイナリを lift し、汎用 API を網羅する。個別の関数・DLL・プラグインに対するパッチ（HLE・RVA フック、関数スキップ、ハードコード DLL 分岐・ダミー DLL、手動ジャンプテーブル・シード・プルーニングリスト、Delphi クラス名分岐等）を新たに追加せず、既存分を全廃する（`diff-review.mjs` Rule 15 `no-per-target-patch` が専用パッチファイル・`.tsv`/`.args`・製品コード対象範囲 `lift/runtime/*.{c,h,inc}`・`lift/crates/**/*.rs`・`app/src/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}` 内のパッチフラグ／RVA／非システム DLL・`.vst3`／列挙済み対象名の新規追加を機械遮断し、既存の削除を通す。裸の 16 進定数・対象外パス・列挙外の裸の名称は `review.yml` で補完する；ADR-018）。
+- `L-141`（個別パッチ禁止）: シンプルなロジックでバイナリを lift し、汎用 API を網羅する。個別の関数・DLL・プラグインに対するパッチ（HLE・RVA フック、関数スキップ、ハードコード DLL 分岐・ダミー DLL、手動ジャンプテーブル・シード・プルーニングリスト、Delphi クラス名分岐等）を新たに追加せず、既存分を全廃する（`diff-review.mjs` Rule 15 `no-per-target-patch` が専用パッチファイル・`.tsv`/`.args`・製品コード対象範囲 `lift/runtime/*.{c,h,inc}`・`lift/crates/**/*.rs`・`app/{src,worker,shared}/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}` 内のパッチフラグ／RVA／非システム DLL・`.vst3`／列挙済み対象名の新規追加を機械遮断し、既存の削除を通す。裸の 16 進定数・対象外パス・列挙外の裸の名称は `review.yml` で補完する；ADR-018）。
 
 ## commit と受け入れの規則
 
