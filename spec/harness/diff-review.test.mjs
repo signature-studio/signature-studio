@@ -448,6 +448,10 @@ test('L-141: diff-review rejects adding per-target flags, rva:0x hooks, or omit 
       'newmod_x64.dll\tlift/out/newmod.dll\t0x7000000\t--pdata --hle-entries lift/harness/hooks/new.txt\t',
     ],
     ['lift/harness/b2d2/ss.args', '--pdata --seh-handler 0x112c0'],
+    ['lift/harness/b2d2/ss.args', '--pdata # --seh-handler 0x112c0'],
+    ['lift/harness/b2d2/ss.args', '# --seh-handler 0x112c0'],
+    ['lift/harness/b2d2/modules.tsv', '#mod.dll\tlift/out-ext/mod.dll\t0x2000000\t--seh-handler 0x112c0\t'],
+    ['lift/harness/hyb/hyb-args.tsv', ' #fle\tFLEngine_x64.dll\t--pdata --seh-handler 0x112c0'],
     ['lift/harness/hyb/h.args', 'omit=0xdeadbeef'],
   ];
   for (const [file, line] of badCases) {
@@ -503,6 +507,10 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
     ['lift/crates/ss-build/src/plugins.rs', 'args.push(format!("--seh-handler {}", addr));'],
     ['lift/crates/ss-build/src/plugins.rs', 'args.push(format!("--seh-handler={addr}"));'],
     ['lift/crates/ss-build/src/plugins.rs', 'args.push(format!("--seh-handler{suffix}"));'],
+    ['lift/crates/ss-build/src/plugins.rs', 'args.push(concat!("--seh", "-handler").into());'],
+    ['lift/crates/ss-build/src/plugins.rs', 'args.push(format!("--{}", "seh-handler"));'],
+    ['lift/crates/ss-build/src/plugins.rs', 'args.push(["--seh", "-handler"].concat());'],
+    ['lift/crates/ss-build/src/plugins.rs', 'args.push(["--seh", "handler"].join("-"));'],
     ['lift/crates/ss-build/src/plugins.rs', 'let s = format!("rva:0x{:x}\\n", r);'],
     ['lift/crates/ss-build/src/plugins.rs', 'let s = format!("rva:{r:#x}\\n");'],
     ['lift/crates/ss-build/src/plugins.rs', 'let s = format!("omit=0x{:x}", r);'],
@@ -621,6 +629,38 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
   });
   assert.equal(sameLineSmuggle.pass, false);
   assert.ok(sameLineSmuggle.violations.some((v) => v.rule === 'no-per-target-patch'));
+
+  // Same-line production code BEFORE #[cfg(test)] item and #[cfg(test)] on match arms MUST NOT hide production code
+  for (const [label, headText, patchLine] of [
+    [
+      'prefix-before-cfg-test',
+      'fn prod() { check("vital.vst3"); } #[cfg(test)] mod t {}\n',
+      '+fn prod() { check("vital.vst3"); } #[cfg(test)] mod t {}\n',
+    ],
+    [
+      'match-arm-cfg-test',
+      'fn prod(x: Option<i32>) -> i32 { match x { #[cfg(test)] Some(_) => 0, None => { check("vital.vst3") } } }\n',
+      '+fn prod(x: Option<i32>) -> i32 { match x { #[cfg(test)] Some(_) => 0, None => { check("vital.vst3") } } }\n',
+    ],
+    [
+      'const-fn-same-line',
+      '#[cfg(test)] const fn t() -> i32 { 0 } fn prod() { check("vital.vst3"); }\n',
+      '+#[cfg(test)] const fn t() -> i32 { 0 } fn prod() { check("vital.vst3"); }\n',
+    ],
+  ]) {
+    const cfgSmuggle = reviewDiff({
+      entries: [{ status: 'M', kind: 'M', file: 'lift/crates/ss-decode/src/lib.rs' }],
+      patchText:
+        'diff --git a/lift/crates/ss-decode/src/lib.rs b/lift/crates/ss-decode/src/lib.rs\n' +
+        '+++ b/lift/crates/ss-decode/src/lib.rs\n' +
+        `@@ -1 +1 @@\n${patchLine}`,
+      gatingFileContents: {
+        'lift/crates/ss-decode/src/lib.rs': { baseText: '', headText },
+      },
+    });
+    assert.equal(cfgSmuggle.pass, false, `expected #[cfg(test)] smuggling rejection for ${label}`);
+    assert.ok(cfgSmuggle.violations.some((v) => v.rule === 'no-per-target-patch'));
+  }
 
   // Multi-line C adjacent string split, JS multi-line string concat, and multi-line template split MUST be rejected
   for (const [file, hunk] of [
