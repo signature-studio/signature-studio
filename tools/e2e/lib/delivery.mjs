@@ -1,7 +1,9 @@
 // The production delivery for the test (method a): the Worker of app/worker/index.ts under `wrangler dev --local`, with its ASSETS (app/dist) and its R2
-// bucket (the bucket of app/wrangler.jsonc, binding ASSETS_BUCKET) filled with the bundle under the keys deploy.yml uses:
-//   br/<bundle>/<file>  -> key <bundle>/<file>, Content-Encoding br, Cache-Control "max-age=31536000, immutable", Content-Type mimeFor(<file>)   (aws s3 sync br ... --content-encoding br --cache-control ...)
-//   raw/<bundle>/manifest.json -> keys <bundle>/manifest.json and manifest.json, Content-Type application/json, Cache-Control "no-cache"          (aws s3 sync raw ... / aws s3 cp ...)
+// bucket (the bucket of app/wrangler.jsonc, binding ASSETS_BUCKET) filled with the bundle under the keys ss-build upload uses:
+//   br/<bundle>/<rel>          -> key <bundle>/<rel>, Content-Encoding br, Cache-Control "max-age=31536000, immutable", Content-Type mimeFor(<rel>)   (aws s3 sync br ...)
+//   raw/<bundle>/vfs/*.chk     -> key <bundle>/<rel>, identity (no Content-Encoding), Cache-Control "max-age=31536000, immutable", Content-Type mimeFor(<rel>)   (aws s3 sync raw --include "*/vfs/*.chk" ...)
+//   raw/<bundle>/<other rel>   -> key <bundle>/<rel>, identity (no Content-Encoding), Cache-Control "no-cache", Content-Type mimeFor(<rel>)   (aws s3 sync raw --exclude "*/vfs/*.chk" ...)
+//   raw/<bundle>/manifest.json -> keys <bundle>/manifest.json and manifest.json, Content-Type application/json, Cache-Control "no-cache"   (aws s3 sync raw ... / aws s3 cp ...)
 // Access: the Worker's own check runs. ACCESS_TEAM_DOMAIN, ACCESS_AUD and ACCESS_CERTS_URL are given on the wrangler command line only (lib/access.mjs makes them for this run).
 // The bucket name and the account of the product are read from app/wrangler.jsonc at run time (the bucket's binding name, ASSETS_BUCKET, is the only name written here).
 import fs from 'node:fs';
@@ -16,6 +18,8 @@ import { mimeFor } from '../../../app/shared/headers.ts';
 
 export const BR_CACHE = 'max-age=31536000, immutable';
 export const RAW_CACHE = 'no-cache';
+const RAW_IMMUTABLE_CHUNK_RE = /(?:^|\/)vfs\/.*\.chk$/;
+const SEED_CONCURRENCY = 8;
 
 const freePort = () => new Promise((resolve, reject) => {
   const s = net.createServer();
@@ -30,14 +34,77 @@ const cleanEnv = () => {
   return { ...out, WRANGLER_SEND_METRICS: 'false', CI: '1' };
 };
 
-/** the bucket's keys of one bundle: br files and the manifests (the same keys and metadata as deploy.yml's aws s3 commands) */
+const cmpPosix = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+/** recursively lists regular files under `rootDir` as sorted POSIX `/` relative paths (symlinks skipped) */
+function listFilesRecursive(rootDir) {
+  const out = [];
+  const walk = (dir, prefix) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${e.name}` : e.name;
+      if (e.isDirectory()) walk(path.join(dir, e.name), rel);
+      else if (e.isFile()) out.push(rel);
+    }
+  };
+  walk(rootDir, '');
+  out.sort(cmpPosix);
+  return out;
+}
+
+/** Cache-Control for an identity-encoded raw/<bundle>/<rel> object, matching ss-build's aws s3 sync filter (vfs/*.chk is immutable, other raw files are no-cache) */
+function rawCacheControl(rel) {
+  return RAW_IMMUTABLE_CHUNK_RE.test(rel) ? BR_CACHE : RAW_CACHE;
+}
+
+/** the bucket's keys of one bundle: recursive br files, recursive non-manifest raw files not in br, and the manifests (the same keys and metadata as ss-build upload's aws s3 commands) */
 export function bundleObjects(bundleDir, brDir, bundle) {
-  const files = fs.readdirSync(brDir, { withFileTypes: true }).filter((e) => e.isFile()).map((e) => e.name).sort();
-  const objects = files.map((f) => ({ key: `${bundle}/${f}`, file: path.join(brDir, f), httpMetadata: { contentType: mimeFor(f), contentEncoding: 'br', cacheControl: BR_CACHE } }));
+  const brFiles = listFilesRecursive(brDir).filter((rel) => rel !== 'manifest.json');
+  const brSet = new Set(brFiles);
+  const objects = brFiles.map((rel) => ({
+    key: `${bundle}/${rel}`,
+    file: path.join(brDir, ...rel.split('/')),
+    httpMetadata: { contentType: mimeFor(rel), contentEncoding: 'br', cacheControl: BR_CACHE },
+  }));
+  for (const rel of listFilesRecursive(bundleDir)) {
+    if (rel === 'manifest.json' || brSet.has(rel)) continue;
+    objects.push({
+      key: `${bundle}/${rel}`,
+      file: path.join(bundleDir, ...rel.split('/')),
+      httpMetadata: { contentType: mimeFor(rel), cacheControl: rawCacheControl(rel) },
+    });
+  }
+  objects.sort((a, b) => cmpPosix(a.key, b.key));
   const manifest = path.join(bundleDir, 'manifest.json');
   objects.push({ key: `${bundle}/manifest.json`, file: manifest, httpMetadata: { contentType: 'application/json', cacheControl: RAW_CACHE } });
   objects.push({ key: 'manifest.json', file: manifest, httpMetadata: { contentType: 'application/json', cacheControl: RAW_CACHE } });
   return objects;
+}
+
+/** writes `objects` into an R2Bucket handle with bounded concurrency; returns total bytes written */
+export async function putBucketObjects(bucket, objects, concurrency = SEED_CONCURRENCY) {
+  if (!bucket || typeof bucket.put !== 'function') throw new Error('the Worker has no ASSETS_BUCKET binding');
+  if (objects.length === 0) return 0;
+  let bytes = 0;
+  let next = 0;
+  let failed = false;
+  const lanes = Math.max(1, Math.min(Number(concurrency) || SEED_CONCURRENCY, objects.length));
+  const lane = async () => {
+    while (!failed && next < objects.length) {
+      const o = objects[next++];
+      try {
+        const body = await fs.promises.readFile(o.file);
+        await bucket.put(o.key, body, { httpMetadata: o.httpMetadata });
+        bytes += body.length;
+      } catch (err) {
+        failed = true;
+        throw err;
+      }
+    }
+  };
+  const results = await Promise.allSettled(Array.from({ length: lanes }, () => lane()));
+  const firstErr = results.find((r) => r.status === 'rejected');
+  if (firstErr) throw firstErr.reason;
+  return bytes;
 }
 
 /** writes the bundle into the local R2 (the state wrangler dev reads: persist path <stateDir>/v3) */
@@ -46,13 +113,7 @@ export async function seedBucket({ appDir, stateDir, objects, log }) {
   const proxy = await wrangler.getPlatformProxy({ configPath: path.join(appDir, 'wrangler.jsonc'), persist: { path: path.join(stateDir, 'v3') }, remoteBindings: false });
   let bytes = 0;
   try {
-    const bucket = proxy.env.ASSETS_BUCKET;
-    if (!bucket || typeof bucket.put !== 'function') throw new Error('the Worker has no ASSETS_BUCKET binding');
-    for (const o of objects) {
-      const body = fs.readFileSync(o.file);
-      await bucket.put(o.key, body, { httpMetadata: o.httpMetadata });
-      bytes += body.length;
-    }
+    bytes = await putBucketObjects(proxy.env.ASSETS_BUCKET, objects);
   } finally {
     await proxy.dispose();
   }
