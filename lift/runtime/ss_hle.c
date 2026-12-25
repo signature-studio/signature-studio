@@ -43,6 +43,7 @@
 #include "ss_mxcsr.h"
 #include "ss_filedlg.h"
 #include "ss_vfs.h"
+#include "ss_win.h"
 
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -376,6 +377,40 @@ int ss_hle_manage_files_click(void) {
     if (sender == 0 || ss_ld(sender + 0x18u, 4) != 0x4d46u) return 0;
     (void)ss_filedlg_manage_open();
     return 1;
+}
+
+/* TPlugListForm rasterizes text-only tiles into bitmaps with its own font renderer, not GDI.
+ * f_ec3e10 calls the bitmap-label builder f_6ca1f0 (return ec4a51) only for the branch
+ * without a thumbnail. In it, the f_6c99c0 call returning to 6ca460 actually rasterizes
+ * the caption; the earlier call returning to 6ca2a8 only measures it. The builder's
+ * return address is at rbp+0xf8 (four pushes and a 0xd8-byte local frame). */
+int ss_hle_trace_picker_label(void) {
+    if (!ss_win_api_trace_on() || ss_ld(R[4], 8) != 0x6ca460 || ss_ld(R[5] + 0xf8, 8) != 0xec4a51) return 0;
+    const uint64_t s = R[8];
+    if (s < 10 || !addr_ok(s - 10, 10) || ss_ld(s - 10, 2) != 2) return 0;
+    const uint32_t n = ld32(s - 4);
+    if (!n || n > 256 || !addr_ok(s, 2 * n) || !ld32(R[4] + 0x38)) return 0;
+    fprintf(stderr, "window-api: PickerLabel bitmap=%#llx c=%u units=", (unsigned long long)R[1], n);
+    for (uint32_t i = 0; i < n; i++) fprintf(stderr, "%s%04x", i ? " " : "", (unsigned)ss_ld(s + 2 * i, 2));
+    fputc('\n', stderr);
+    return 0;
+}
+
+/* The tile paint loop f_ec8a90 calls f_6c01a0 at ec8f73 with the actual destination
+ * position and source rectangle. RDI holds the item; item+0x6c is the original bitmap
+ * even when the source argument is a scaled copy. The outer paint frame at [rbp+0x58]
+ * holds Self at +0x2b0; Self+0x45c is the HWND field read by f_617920. */
+int ss_hle_trace_picker_tile_blit(void) {
+    if (!ss_win_api_trace_on() || ss_ld(R[4], 8) != 0xec8f78 || !ld32(R[4] + 0x30)) return 0;
+    const uint64_t paint_frame = ss_ld(R[5] + 0x58, 8);
+    const uint64_t form = ss_ld(paint_frame + 0x2b0, 8);
+    const uint64_t hwnd = ss_ld(form + 0x45c, 8);
+    ss_win_dcq window;
+    if (!ss_win_dc_query(hwnd, &window) || !window.visible) return 0;
+    const uint64_t bitmap = ss_ld(R[7] + 0x6c, 8), rect = ss_ld(R[4] + 0x28, 8);
+    fprintf(stderr, "window-api: PickerTileBlit lid=%u bitmap=%#llx x=%d y=%d w=%d h=%d\n", window.lid, (unsigned long long)bitmap,
+            (int32_t)R[8], (int32_t)R[9], (int32_t)ld32(rect + 8), (int32_t)ld32(rect + 12));
+    return 0;
 }
 
 int ss_hle_trace_plugin_database(void) {
