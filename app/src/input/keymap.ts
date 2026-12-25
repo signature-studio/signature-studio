@@ -1,6 +1,9 @@
 // KeyboardEvent.code -> the virtual-key code, scan code and extended flag the engine's ss_g3_key(kind, vk, scan, extended) takes (lift/runtime/ss_input.h; decision 0141).
 // `code` is the PHYSICAL key (MDN KeyboardEvent.code: "isn't altered by keyboard layout or the state of the modifier keys"), so the table is the US layout of S-us-layout (decision 0136): the
-// virtual key and the scan code are the physical key's. The character a key prints is `key` (keyTyped): the page sends it with the key-down, and the engine's TranslateMessage makes WM_CHAR from it;
+// scan code is the physical key's. So is the virtual key, except at a letter position, which names the ASCII letter its `key` types (keyInfo): on AZERTY the physical Z types w, so it is VK_W.
+// Known limits: a non-letter position keeps its physical virtual key whatever its `key` is (Turkish Q's i on the Quote position); a non-ASCII letter (Russian) can share its virtual key with an ASCII letter typed on another position;
+// with an IME on, `key` is 'Process' and the physical letter is named.
+// The character a key prints is `key` (keyTyped): the page sends it with the key-down, and the engine's TranslateMessage makes WM_CHAR from it;
 // a key that sends none gets the character of the US layout from the virtual key and the shift state (ss_input.c vk_to_char), except an IME key (a dead key too), which types no letter, digit or symbol (its text comes as text records);
 // Space, Enter, Escape and Backspace keep theirs (ss_input.c ss_input_translate).
 // Scan codes are set 1 make codes (the same table as scan_of_vk in ss_input.c, which fills the scan in when the page sends 0). Extended keys (lParam bit 24) are those of Learn WM_KEYDOWN:
@@ -18,6 +21,16 @@ const t: Record<string, KeyInfo> = {};
 const add = (code: string, vk: number, scan: number, ext = false): void => {
   t[code] = { vk, scan, ext };
 };
+
+/**
+ * Virtual keys that Learn "Virtual-Key Codes" leaves undefined, reserved or unassigned. A letter position whose key is another ASCII character takes SPARE_VK[its letter index]; IntlYen (JIS ¥) takes
+ * SPARE_VK[26], since the JIS ] key (code Backslash) is on the same keyboard and has VK_OEM_5 too. Two keys of one layout have distinct virtual keys (keymap.test.ts); IntlBackslash (ISO) and IntlRo (JIS)
+ * share VK_OEM_102, as no keyboard has both.
+ */
+const SPARE_VK: readonly number[] = [
+  0x07, 0x0a, 0x0b, 0x0e, 0x0f, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x5e, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c,
+  0x9d, 0x9e, 0x9f, 0xb8, 0xb9, 0xc1, 0xc2, 0xe8,
+];
 
 for (let i = 0; i < 26; i++) add(`Key${String.fromCharCode(0x41 + i)}`, 0x41 + i, 0);
 const LETTER_SCAN: Record<string, number> = {
@@ -80,7 +93,7 @@ add('ScrollLock', 0x91, 0x46);
 add('IntlBackslash', 0xe2, 0x56);
 // the keys of a JIS keyboard that a US table has none of (the Japanese 106-key scan codes; the virtual keys of Learn "Virtual-Key Codes": VK_OEM_102, VK_OEM_5, VK_CONVERT, VK_NONCONVERT, VK_KANA)
 add('IntlRo', 0xe2, 0x73);
-add('IntlYen', 0xdc, 0x7d);
+add('IntlYen', SPARE_VK[26] as number, 0x7d);
 add('Convert', 0x1c, 0x79);
 add('NonConvert', 0x1d, 0x7b);
 add('KanaMode', 0x15, 0x70);
@@ -120,13 +133,37 @@ add('Pause', 0x13, 0x45);
 
 export const KEY_TABLE: Readonly<Record<string, KeyInfo>> = t;
 
-export function keyInfo(code: string): KeyInfo | null {
-  return Object.prototype.hasOwnProperty.call(KEY_TABLE, code) ? (KEY_TABLE[code] as KeyInfo) : null;
+const LETTER_CODE = /^Key[A-Z]$/;
+
+/** the virtual key a letter position names: the ASCII letter its key types (either case); undefined for any other key, and for every key that is not a letter position */
+const letterVk = (code: string, key: string): number | undefined => {
+  if (!LETTER_CODE.test(code) || key.length !== 1) return undefined;
+  const c = key.charCodeAt(0);
+  if (c >= 0x61 && c <= 0x7a) return c - 0x20;
+  if (c >= 0x41 && c <= 0x5a) return c;
+  return undefined;
+};
+
+/** one printable ASCII character that is not a letter: the digits and symbols a layout puts on a letter position (AZERTY's M types ',', Dvorak's Q types "'") */
+const isAsciiNonLetter = (key: string): boolean => /^[!-~]$/.test(key) && !/^[A-Za-z]$/.test(key);
+
+/**
+ * The virtual key and the scan code of a key: `code` is the physical key (KEY_TABLE), `key` (KeyboardEvent.key) the character the layout puts on it. A letter position takes the virtual key of
+ * the ASCII letter its key types (letterVk), or its spare one (SPARE_VK) when its key is another ASCII character; every other key keeps the physical key's virtual key.
+ */
+export function keyInfo(code: string, key: string): KeyInfo | null {
+  if (!Object.prototype.hasOwnProperty.call(KEY_TABLE, code)) return null;
+  const k = KEY_TABLE[code] as KeyInfo;
+  const named = letterVk(code, key);
+  if (named !== undefined) return named === k.vk ? k : { ...k, vk: named };
+  if (LETTER_CODE.test(code) && isAsciiNonLetter(key))
+    return { ...k, vk: SPARE_VK[code.charCodeAt(3) - 0x41] as number };
+  return k;
 }
 
 export interface KeyEventLike {
   code: string;
-  key?: string;
+  key: string;
   ctrlKey: boolean;
   altKey: boolean;
   shiftKey: boolean;
@@ -152,12 +189,12 @@ export interface KeyDecision {
 export const KEY_FLAG = { EXT: 1, IME: 2, CAPS: 4, NUM: 8, LOCKS: 16 } as const;
 export const KEY_UNIT_SHIFT = 8;
 
-/** what a key event types beyond its key: `unit` the UTF-16 code unit the key prints (0 = none), `locks` the CapsLock and NumLock state (null = not known) */
+/** what a key event types beyond its code: `unit` the UTF-16 code unit the key prints (0 = none), `locks` the CapsLock and NumLock state (null = not known), `key` the key value (KeyboardEvent.key: keyInfo takes the virtual key from it) */
 export interface KeyTyped {
   unit: number;
   locks: { caps: boolean; num: boolean } | null;
+  key: string;
 }
-export const NO_TYPED: KeyTyped = { unit: 0, locks: null };
 
 /**
  * The facts of a key event that the engine's WM_CHAR and lock state need (ss_input.c translate_key, ss_input_translate):
@@ -167,7 +204,7 @@ export const NO_TYPED: KeyTyped = { unit: 0, locks: null };
  *  - locks: the CapsLock and NumLock state of the page (getModifierState), so the engine's toggles follow the page's keyboard.
  */
 export function keyTyped(e: KeyEventLike, down: boolean, ime: boolean): KeyTyped {
-  const code = e.key?.length === 1 ? e.key.charCodeAt(0) : 0;
+  const code = e.key.length === 1 ? e.key.charCodeAt(0) : 0;
   const printable = code >= 0x20 && code !== 0x7f && (code < 0xd800 || code > 0xdfff);
   // AltGr types the character of its layout; Windows reports it as Ctrl+Alt, so with AltGraph on the Ctrl, Alt and Meta state is not a chord
   const altGraph = typeof e.getModifierState === 'function' && e.getModifierState('AltGraph');
@@ -177,12 +214,15 @@ export function keyTyped(e: KeyEventLike, down: boolean, ime: boolean): KeyTyped
     typeof e.getModifierState === 'function'
       ? { caps: e.getModifierState('CapsLock'), num: e.getModifierState('NumLock') }
       : null;
-  return { unit, locks };
+  return { unit, locks, key: e.key };
 }
+
+const VK_W = 0x57;
 
 /**
  * What the desktop does with a key while it has the focus.
- *  - not forwarded and not suppressed (the browser keeps them): Tab (unless `sendTab`), Ctrl+W (and Cmd+W). Tab is how the keyboard leaves the desktop; Ctrl+W closes the tab (a page cannot stop it anyway).
+ *  - not forwarded and not suppressed (the browser keeps them): Tab (unless `sendTab`), and Ctrl+W (Cmd+W) by the virtual key the engine gets (keyInfo: VK_W, so on AZERTY the physical Z). A page cannot stop Ctrl+W anyway.
+ *    Their key-up is withheld too, unless the engine holds the key (pointer.ts forwards the key-up of a held key).
  *  - F5 is the engine's (FL: show / hide the Playlist; Learn WM_KEYDOWN: a key message goes to the window with the focus): it is forwarded and the browser's reload is suppressed, like every other key of the table. Neither Chromium's reserved list (kReservedCommandIds) nor Firefox's `reserved="true"` keys contain F5, so a page may cancel it.
  *  - not forwarded: the Meta keys (the OS takes them), a code the table does not know.
  *  - a key an IME took (keyCode 229 / isComposing; its `code` is still the physical key) is forwarded with KEY_FLAG.IME and its browser action left alone (the IME owns it). A Japanese IME turns the letters of
@@ -199,9 +239,10 @@ export function keyTyped(e: KeyEventLike, down: boolean, ime: boolean): KeyTyped
 export function keyPolicy(e: KeyEventLike, opts: { sendTab?: boolean } = {}): KeyDecision {
   const ime = e.isComposing === true || e.keyCode === 229;
   if (e.code === 'Tab' && !opts.sendTab) return { forward: false, prevent: false, why: 'tab-leaves-the-desktop' };
-  if (e.code === 'KeyW' && (e.ctrlKey || e.metaKey)) return { forward: false, prevent: false, why: 'close-tab' };
+  const info = keyInfo(e.code, e.key);
+  if (info?.vk === VK_W && (e.ctrlKey || e.metaKey)) return { forward: false, prevent: false, why: 'close-tab' };
   if (e.code === 'MetaLeft' || e.code === 'MetaRight') return { forward: false, prevent: false, why: 'meta' };
-  if (!keyInfo(e.code)) return { forward: false, prevent: false, why: 'unknown-code' };
+  if (!info) return { forward: false, prevent: false, why: 'unknown-code' };
   if (e.key === 'Dead') return { forward: true, prevent: false, why: 'dead-key', ime: true };
   if (ime) return { forward: true, prevent: false, why: 'ime', ime: true };
   return { forward: true, prevent: true, why: 'forward' };

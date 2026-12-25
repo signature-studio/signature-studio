@@ -387,6 +387,30 @@ static void typed_characters(void)
     key_up(0x43u, 0x2Eu);
 }
 
+/* The protocol contract of keymap.ts keyInfo: the virtual key of a key record is the one the page names, so the engine's key state and its WM_CHAR follow the layout.
+ * On a DE keyboard the key at the physical Y position that types z is VK_Z (0x5A) with the scan code of that position (0x15). Ctrl+Z is that VK_Z with no character typed,
+ * so TranslateMessage makes the control character of the letter (0x1A). On an AZERTY keyboard the key at the physical M position types ',' and takes the spare VK 0x5E (keymap.ts
+ * SPARE_VK): the character comes from its unit, and a spare VK names no key of the US table, so the engine makes no letter from it. */
+static void label_vk_names_the_key(void)
+{
+    ss_tmsg m;
+
+    focus_hwnd = WIN_EDIT;
+    CHECK(key_down(0xA2u, 0x1Du, 0u) == 0);
+    CHECK(ss_input_host_key(SS_IN_KDOWN, 0x5Au, 0x15u, 0));
+    CHECK(ss_input_synth(0, 0, 0, 0, 1, SS_QS_KEY, &m) == 1);
+    CHECK(m.msg == WM_KEYDOWN_ && m.hwnd == focus_hwnd && m.wp == 0x5Au);
+    CHECK(translate(&m) == 0x1Au && posted_msg == WM_CHAR_);
+    key_up(0x5Au, 0x15u);
+    key_up(0xA2u, 0x1Du);
+    CHECK(key_down(0x5Au, 0x15u, (uint32_t)'z' << 8) == 'z');
+    key_up(0x5Au, 0x15u);
+    CHECK(key_down(0x5Eu, 0x32u, (uint32_t)',' << 8) == ',');
+    key_up(0x5Eu, 0x32u);
+    CHECK(key_down(0x5Eu, 0x32u, 0u) == 0);
+    key_up(0x5Eu, 0x32u);
+}
+
 /* DefWindowProcW of the composition messages, in any focus window: the default IME window is not drawn in this model, so the default processing is handled with the result 0 (a window whose
  * procedure forwards them to DefWindowProc keeps running: no ss_stop) */
 static void ime_messages_default_processing(void)
@@ -493,6 +517,7 @@ int main(int argc, char **argv)
     key_state_across_focus();
     dead_key_types_no_character();
     typed_characters();
+    label_vk_names_the_key();
     ime_messages_default_processing();
     printf("ok ss_input IME composition routing\n");
     return 0;

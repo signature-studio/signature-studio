@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { BTN, IN, type RawInput } from '../../src/input/events.ts';
-import { KEY_FLAG } from '../../src/input/keymap.ts';
+import { KEY_FLAG, type KeyTyped } from '../../src/input/keymap.ts';
 import { clientToScreen, InputTracker, WheelAccumulator } from '../../src/input/tracker.ts';
 
 const rig = () => {
   const out: RawInput[] = [];
   return { out, t: new InputTracker((e) => out.push(e)) };
 };
+/** a key with no character and no lock state, whose key value is `key` */
+const plain = (key: string): KeyTyped => ({ unit: 0, locks: null, key });
 const M = (kind: number, x: number, y: number, data = 0): RawInput => ({ k: 'mouse', kind: kind as 1, x, y, data });
 
 describe("clientToScreen: CSS position on the desktop view -> the engine's integer screen position", () => {
@@ -109,8 +111,8 @@ describe('InputTracker: pointer', () => {
 describe('InputTracker: keys', () => {
   it('Space down and up: the virtual key 0x20, the scan code 0x39', () => {
     const { out, t } = rig();
-    expect(t.keyDown('Space')).toBe(true);
-    expect(t.keyUp('Space')).toBe(true);
+    expect(t.keyDown('Space', false, plain(' '))).toBe(true);
+    expect(t.keyUp('Space', false, plain(' '))).toBe(true);
     expect(out).toEqual([
       { k: 'key', kind: IN.KDOWN, vk: 0x20, scan: 0x39, ext: 0 },
       { k: 'key', kind: IN.KUP, vk: 0x20, scan: 0x39, ext: 0 },
@@ -118,8 +120,8 @@ describe('InputTracker: keys', () => {
   });
   it('Enter is 0xd / 0x1c and the keypad Enter is extended', () => {
     const { out, t } = rig();
-    t.keyDown('Enter');
-    t.keyDown('NumpadEnter');
+    t.keyDown('Enter', false, plain('Enter'));
+    t.keyDown('NumpadEnter', false, plain('Enter'));
     expect(out).toEqual([
       { k: 'key', kind: IN.KDOWN, vk: 0xd, scan: 0x1c, ext: 0 },
       { k: 'key', kind: IN.KDOWN, vk: 0xd, scan: 0x1c, ext: 1 },
@@ -127,17 +129,39 @@ describe('InputTracker: keys', () => {
   });
   it('an auto-repeat is another key down (the engine derives the previous-state bit from its own state)', () => {
     const { out, t } = rig();
-    t.keyDown('KeyA');
-    t.keyDown('KeyA');
-    t.keyDown('KeyA');
+    t.keyDown('KeyA', false, plain('a'));
+    t.keyDown('KeyA', false, plain('a'));
+    t.keyDown('KeyA', false, plain('a'));
     expect(out.filter((e) => e.k === 'key' && e.kind === IN.KDOWN)).toHaveLength(3);
     expect(t.keysDown).toEqual(['KeyA']);
   });
+  it("a key whose virtual key changes while it is held is released with the old one before the new one goes down (an IME turns the key value into 'Process'), and up with the new one", () => {
+    const { out, t } = rig();
+    const ime = { unit: 0, locks: null, key: 'Process' };
+    t.keyDown('KeyQ', false, plain('a'));
+    t.keyDown('KeyQ', true, ime);
+    t.keyUp('KeyQ', true, ime);
+    expect(out).toEqual([
+      { k: 'key', kind: IN.KDOWN, vk: 0x41, scan: 0x10, ext: 0 },
+      { k: 'key', kind: IN.KUP, vk: 0x41, scan: 0x10, ext: 0 },
+      { k: 'key', kind: IN.KDOWN, vk: 0x51, scan: 0x10, ext: KEY_FLAG.IME },
+      { k: 'key', kind: IN.KUP, vk: 0x51, scan: 0x10, ext: KEY_FLAG.IME },
+    ]);
+    expect(t.keysDown).toEqual([]);
+  });
+  it('a key whose virtual key changes while it is held is released with the new one on a blur, and the old one is not released twice', () => {
+    const { out, t } = rig();
+    t.keyDown('KeyQ', false, plain('a'));
+    t.keyDown('KeyQ', false, { unit: 0, locks: null, key: 'й' });
+    out.length = 0;
+    t.releaseAll();
+    expect(out).toEqual([{ k: 'key', kind: IN.KUP, vk: 0x51, scan: 0x10, ext: 0 }]);
+  });
   it('modifiers are keys like the others: Shift down, click, Shift up arrive in that order', () => {
     const { out, t } = rig();
-    t.keyDown('ShiftLeft');
+    t.keyDown('ShiftLeft', false, plain('Shift'));
     t.pointer({ x: 2, y: 2, buttons: 1 });
-    t.keyUp('ShiftLeft');
+    t.keyUp('ShiftLeft', false, plain('Shift'));
     expect(out.map((e) => (e.k === 'key' ? `key${e.kind}:${e.vk.toString(16)}` : `m${e.kind}`))).toEqual([
       'key5:a0',
       'm1',
@@ -147,14 +171,14 @@ describe('InputTracker: keys', () => {
   });
   it('an unknown code is not sent', () => {
     const { out, t } = rig();
-    expect(t.keyDown('LaunchMail')).toBe(false);
-    expect(t.keyUp('LaunchMail')).toBe(false);
+    expect(t.keyDown('LaunchMail', false, plain('LaunchMail'))).toBe(false);
+    expect(t.keyUp('LaunchMail', false, plain('LaunchMail'))).toBe(false);
     expect(out).toHaveLength(0);
   });
   it('losing the focus releases every held key (last pressed first) and every held button', () => {
     const { out, t } = rig();
-    t.keyDown('ControlLeft');
-    t.keyDown('KeyC');
+    t.keyDown('ControlLeft', false, plain('Control'));
+    t.keyDown('KeyC', false, plain('c'));
     t.pointer({ x: 8, y: 8, buttons: 1 });
     out.length = 0;
     t.releaseAll();
@@ -175,22 +199,22 @@ describe('InputTracker: the character and the lock state of a key (keymap.ts key
   const keys = (out: RawInput[]) => out.filter((e): e is Extract<RawInput, { k: 'key' }> => e.k === 'key');
   it('a key-down carries the unit it types and the lock state in the ext word; a key-up types nothing', () => {
     const { out, t } = rig();
-    t.keyDown('Digit2', false, { unit: 0x22, locks: { caps: true, num: false } });
-    t.keyUp('Digit2', false, { unit: 0x22, locks: { caps: true, num: false } });
+    t.keyDown('Digit2', false, { unit: 0x22, locks: { caps: true, num: false }, key: '"' });
+    t.keyUp('Digit2', false, { unit: 0x22, locks: { caps: true, num: false }, key: '"' });
     expect(keys(out).map((e) => [e.kind, e.vk, e.ext])).toEqual([
       [IN.KDOWN, 0x32, 0x22 * 256 + KEY_FLAG.LOCKS + KEY_FLAG.CAPS],
       [IN.KUP, 0x32, KEY_FLAG.LOCKS + KEY_FLAG.CAPS],
     ]);
   });
-  it('a key with no character and no lock state (the default) keeps the ext word of before', () => {
+  it('a key that types no character and has no lock state keeps the ext word of before (0 for a letter, the extended flag for an arrow)', () => {
     const { out, t } = rig();
-    t.keyDown('KeyA');
-    t.keyDown('ArrowLeft', true);
+    t.keyDown('KeyA', false, plain('a'));
+    t.keyDown('ArrowLeft', true, plain('ArrowLeft'));
     expect(keys(out).map((e) => e.ext)).toEqual([0, 3]);
   });
   it('the release of the desktop sends the key up without the lock state (the page does not know it then)', () => {
     const { out, t } = rig();
-    t.keyDown('KeyB', false, { unit: 0x62, locks: { caps: false, num: true } });
+    t.keyDown('KeyB', false, { unit: 0x62, locks: { caps: false, num: true }, key: 'b' });
     out.length = 0;
     t.releaseAll();
     expect(keys(out)).toEqual([{ k: 'key', kind: IN.KUP, vk: 0x42, scan: 0x30, ext: 0 }]);

@@ -8,6 +8,7 @@ import {
   keyInfo,
   keyPolicy,
   KEY_TABLE,
+  type KeyTyped,
   keyTyped,
   textRecords,
   utf16Units,
@@ -17,6 +18,7 @@ import { InputTracker } from '../../src/input/tracker.ts';
 const ev = (
   code: string,
   o: Partial<{
+    key: string;
     ctrlKey: boolean;
     altKey: boolean;
     shiftKey: boolean;
@@ -24,37 +26,40 @@ const ev = (
     isComposing: boolean;
     keyCode: number;
   }> = {},
-) => ({ code, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, ...o });
+) => ({ code, key: '', ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, ...o });
+/** a key with no character and no lock state, whose key value is `key` */
+const plain = (key: string): KeyTyped => ({ unit: 0, locks: null, key });
 
 describe('KeyboardEvent.code -> virtual key, scan code, extended flag', () => {
   it('letters: the virtual key is the capital letter, the scan codes are the US set-1 make codes', () => {
-    for (const ch of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') expect(keyInfo(`Key${ch}`)?.vk).toBe(ch.charCodeAt(0));
-    expect(keyInfo('KeyQ')).toEqual({ vk: 0x51, scan: 0x10, ext: false });
-    expect(keyInfo('KeyA')).toEqual({ vk: 0x41, scan: 0x1e, ext: false });
-    expect(keyInfo('KeyZ')).toEqual({ vk: 0x5a, scan: 0x2c, ext: false });
-    expect(keyInfo('KeyM')).toEqual({ vk: 0x4d, scan: 0x32, ext: false });
+    for (const ch of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
+      expect(keyInfo(`Key${ch}`, ch.toLowerCase())?.vk).toBe(ch.charCodeAt(0));
+    expect(keyInfo('KeyQ', 'q')).toEqual({ vk: 0x51, scan: 0x10, ext: false });
+    expect(keyInfo('KeyA', 'a')).toEqual({ vk: 0x41, scan: 0x1e, ext: false });
+    expect(keyInfo('KeyZ', 'z')).toEqual({ vk: 0x5a, scan: 0x2c, ext: false });
+    expect(keyInfo('KeyM', 'm')).toEqual({ vk: 0x4d, scan: 0x32, ext: false });
   });
   it('digits and function keys', () => {
-    expect(keyInfo('Digit1')).toEqual({ vk: 0x31, scan: 0x02, ext: false });
-    expect(keyInfo('Digit9')).toEqual({ vk: 0x39, scan: 0x0a, ext: false });
-    expect(keyInfo('Digit0')).toEqual({ vk: 0x30, scan: 0x0b, ext: false });
-    expect(keyInfo('F1')).toEqual({ vk: 0x70, scan: 0x3b, ext: false });
-    expect(keyInfo('F10')).toEqual({ vk: 0x79, scan: 0x44, ext: false });
-    expect(keyInfo('F11')).toEqual({ vk: 0x7a, scan: 0x57, ext: false });
-    expect(keyInfo('F12')).toEqual({ vk: 0x7b, scan: 0x58, ext: false });
+    expect(keyInfo('Digit1', '1')).toEqual({ vk: 0x31, scan: 0x02, ext: false });
+    expect(keyInfo('Digit9', '9')).toEqual({ vk: 0x39, scan: 0x0a, ext: false });
+    expect(keyInfo('Digit0', '0')).toEqual({ vk: 0x30, scan: 0x0b, ext: false });
+    expect(keyInfo('F1', 'F1')).toEqual({ vk: 0x70, scan: 0x3b, ext: false });
+    expect(keyInfo('F10', 'F10')).toEqual({ vk: 0x79, scan: 0x44, ext: false });
+    expect(keyInfo('F11', 'F11')).toEqual({ vk: 0x7a, scan: 0x57, ext: false });
+    expect(keyInfo('F12', 'F12')).toEqual({ vk: 0x7b, scan: 0x58, ext: false });
   });
   it('Escape, Enter, Space (the keys of the G3 measurement: decision 0136 sent Space 0x20 / 0x390001 and Enter 0xd / 0x1c0001)', () => {
-    expect(keyInfo('Escape')).toEqual({ vk: 0x1b, scan: 0x01, ext: false });
-    expect(keyInfo('Enter')).toEqual({ vk: 0x0d, scan: 0x1c, ext: false });
-    expect(keyInfo('Space')).toEqual({ vk: 0x20, scan: 0x39, ext: false });
+    expect(keyInfo('Escape', 'Escape')).toEqual({ vk: 0x1b, scan: 0x01, ext: false });
+    expect(keyInfo('Enter', 'Enter')).toEqual({ vk: 0x0d, scan: 0x1c, ext: false });
+    expect(keyInfo('Space', ' ')).toEqual({ vk: 0x20, scan: 0x39, ext: false });
   });
   it('modifiers are sent as the left / right virtual keys; the right Ctrl and Alt are extended', () => {
-    expect(keyInfo('ShiftLeft')).toEqual({ vk: 0xa0, scan: 0x2a, ext: false });
-    expect(keyInfo('ShiftRight')).toEqual({ vk: 0xa1, scan: 0x36, ext: false });
-    expect(keyInfo('ControlLeft')).toEqual({ vk: 0xa2, scan: 0x1d, ext: false });
-    expect(keyInfo('ControlRight')).toEqual({ vk: 0xa3, scan: 0x1d, ext: true });
-    expect(keyInfo('AltLeft')).toEqual({ vk: 0xa4, scan: 0x38, ext: false });
-    expect(keyInfo('AltRight')).toEqual({ vk: 0xa5, scan: 0x38, ext: true });
+    expect(keyInfo('ShiftLeft', 'Shift')).toEqual({ vk: 0xa0, scan: 0x2a, ext: false });
+    expect(keyInfo('ShiftRight', 'Shift')).toEqual({ vk: 0xa1, scan: 0x36, ext: false });
+    expect(keyInfo('ControlLeft', 'Control')).toEqual({ vk: 0xa2, scan: 0x1d, ext: false });
+    expect(keyInfo('ControlRight', 'Control')).toEqual({ vk: 0xa3, scan: 0x1d, ext: true });
+    expect(keyInfo('AltLeft', 'Alt')).toEqual({ vk: 0xa4, scan: 0x38, ext: false });
+    expect(keyInfo('AltRight', 'Alt')).toEqual({ vk: 0xa5, scan: 0x38, ext: true });
   });
   it('the extended keys of Learn WM_KEYDOWN: Ins, Del, Home, End, PgUp, PgDn, the arrows, keypad / and Enter', () => {
     const ext = [
@@ -73,28 +78,28 @@ describe('KeyboardEvent.code -> virtual key, scan code, extended flag', () => {
       'ControlRight',
       'AltRight',
     ];
-    for (const c of ext) expect(keyInfo(c)?.ext, c).toBe(true);
-    for (const c of ['Enter', 'Numpad0', 'Numpad7', 'NumpadAdd', 'KeyA', 'Space', 'ControlLeft'])
-      expect(keyInfo(c)?.ext, c).toBe(false);
-    expect(keyInfo('ArrowLeft')).toEqual({ vk: 0x25, scan: 0x4b, ext: true });
-    expect(keyInfo('NumpadEnter')).toEqual({ vk: 0x0d, scan: 0x1c, ext: true });
+    for (const c of ext) expect(keyInfo(c, c)?.ext, c).toBe(true);
+    for (const c of ['Enter', 'Numpad0', 'Numpad7', 'NumpadAdd', 'Space', 'ControlLeft'])
+      expect(keyInfo(c, c)?.ext, c).toBe(false);
+    expect(keyInfo('ArrowLeft', 'ArrowLeft')).toEqual({ vk: 0x25, scan: 0x4b, ext: true });
+    expect(keyInfo('NumpadEnter', 'Enter')).toEqual({ vk: 0x0d, scan: 0x1c, ext: true });
   });
   it('punctuation (US layout) and the keypad with NumLock on', () => {
-    expect(keyInfo('Semicolon')?.vk).toBe(0xba);
-    expect(keyInfo('Equal')?.vk).toBe(0xbb);
-    expect(keyInfo('Comma')?.vk).toBe(0xbc);
-    expect(keyInfo('Minus')?.vk).toBe(0xbd);
-    expect(keyInfo('Period')?.vk).toBe(0xbe);
-    expect(keyInfo('Slash')?.vk).toBe(0xbf);
-    expect(keyInfo('Backquote')?.vk).toBe(0xc0);
-    expect(keyInfo('BracketLeft')?.vk).toBe(0xdb);
-    expect(keyInfo('Backslash')?.vk).toBe(0xdc);
-    expect(keyInfo('BracketRight')?.vk).toBe(0xdd);
-    expect(keyInfo('Quote')?.vk).toBe(0xde);
-    expect(keyInfo('Numpad0')?.vk).toBe(0x60);
-    expect(keyInfo('Numpad9')?.vk).toBe(0x69);
-    expect(keyInfo('NumpadMultiply')?.vk).toBe(0x6a);
-    expect(keyInfo('NumpadDecimal')?.vk).toBe(0x6e);
+    expect(keyInfo('Semicolon', ';')?.vk).toBe(0xba);
+    expect(keyInfo('Equal', '=')?.vk).toBe(0xbb);
+    expect(keyInfo('Comma', ',')?.vk).toBe(0xbc);
+    expect(keyInfo('Minus', '-')?.vk).toBe(0xbd);
+    expect(keyInfo('Period', '.')?.vk).toBe(0xbe);
+    expect(keyInfo('Slash', '/')?.vk).toBe(0xbf);
+    expect(keyInfo('Backquote', '`')?.vk).toBe(0xc0);
+    expect(keyInfo('BracketLeft', '[')?.vk).toBe(0xdb);
+    expect(keyInfo('Backslash', '\\')?.vk).toBe(0xdc);
+    expect(keyInfo('BracketRight', ']')?.vk).toBe(0xdd);
+    expect(keyInfo('Quote', "'")?.vk).toBe(0xde);
+    expect(keyInfo('Numpad0', '0')?.vk).toBe(0x60);
+    expect(keyInfo('Numpad9', '9')?.vk).toBe(0x69);
+    expect(keyInfo('NumpadMultiply', '*')?.vk).toBe(0x6a);
+    expect(keyInfo('NumpadDecimal', '.')?.vk).toBe(0x6e);
   });
   it('no two codes share a virtual key and a scan code unless one is the extended / keypad twin', () => {
     const seen = new Map<string, string>();
@@ -109,16 +114,16 @@ describe('KeyboardEvent.code -> virtual key, scan code, extended flag', () => {
     }
   });
   it('an unknown or inherited name has no entry (prototype properties are not keys)', () => {
-    expect(keyInfo('Nope')).toBeNull();
-    expect(keyInfo('constructor')).toBeNull();
-    expect(keyInfo('__proto__')).toBeNull();
+    expect(keyInfo('Nope', 'a')).toBeNull();
+    expect(keyInfo('constructor', 'a')).toBeNull();
+    expect(keyInfo('__proto__', 'a')).toBeNull();
   });
   it('the keys of a JIS keyboard: ろ, ¥, 変換, 無変換 and カタカナ/ひらがな', () => {
-    expect(keyInfo('IntlRo')).toEqual({ vk: 0xe2, scan: 0x73, ext: false });
-    expect(keyInfo('IntlYen')).toEqual({ vk: 0xdc, scan: 0x7d, ext: false });
-    expect(keyInfo('Convert')).toEqual({ vk: 0x1c, scan: 0x79, ext: false });
-    expect(keyInfo('NonConvert')).toEqual({ vk: 0x1d, scan: 0x7b, ext: false });
-    expect(keyInfo('KanaMode')).toEqual({ vk: 0x15, scan: 0x70, ext: false });
+    expect(keyInfo('IntlRo', 'ろ')).toEqual({ vk: 0xe2, scan: 0x73, ext: false });
+    expect(keyInfo('IntlYen', '¥')).toEqual({ vk: 0xe8, scan: 0x7d, ext: false }); // a spare VK: VK_OEM_5 is the US backslash's
+    expect(keyInfo('Convert', 'Convert')).toEqual({ vk: 0x1c, scan: 0x79, ext: false });
+    expect(keyInfo('NonConvert', 'NonConvert')).toEqual({ vk: 0x1d, scan: 0x7b, ext: false });
+    expect(keyInfo('KanaMode', 'KanaMode')).toEqual({ vk: 0x15, scan: 0x70, ext: false });
   });
 });
 
@@ -163,7 +168,7 @@ describe('the character a key prints (keyTyped): the engine makes WM_CHAR from i
   });
 });
 
-describe('the characters of a JIS and a DE keyboard (WEB-12): the page key types, the physical code is the virtual key', () => {
+describe('the characters of a JIS, a DE and an AZERTY keyboard (WEB-12): the page key types, and the virtual key of a letter or a digit is the one its key names', () => {
   type Mods = { shift?: boolean; altGr?: boolean };
   type Row = [code: string, key: string, mods: Mods, typed: string];
   const press = (code: string, key: string, o: Mods = {}): KeyEventLike => ({
@@ -231,19 +236,180 @@ describe('the characters of a JIS and a DE keyboard (WEB-12): the page key types
     ['Digit7', '{', { altGr: true }, '{'],
     ['Digit8', '[', { altGr: true }, '['],
   ];
+  const AZERTY: Row[] = [
+    ['KeyQ', 'a', {}, 'a'],
+    ['KeyQ', 'A', { shift: true }, 'A'],
+    ['KeyZ', 'w', {}, 'w'],
+    ['Semicolon', 'm', {}, 'm'],
+    ['KeyM', ',', {}, ','],
+    ['Comma', ';', {}, ';'],
+    ['Digit1', '&', {}, '&'],
+    ['Digit1', '1', { shift: true }, '1'],
+    ['Digit2', 'é', {}, 'é'],
+    ['Digit2', '2', { shift: true }, '2'],
+    ['Digit3', '"', {}, '"'],
+    ['Digit3', '3', { shift: true }, '3'],
+  ];
   it('a JIS keyboard: each key types the character its key value says (BracketLeft is @ there, [ on a US keyboard), and keeps its virtual key', () => {
     for (const [code, key, o, want] of JIS)
-      expect(sent(press(code, key, o)), `${code} ${key}`).toEqual({ vk: keyInfo(code)?.vk, typed: want });
+      expect(sent(press(code, key, o)), `${code} ${key}`).toEqual({ vk: keyInfo(code, key)?.vk, typed: want });
   });
-  it('a DE keyboard: the umlauts, ß, § and the AltGr characters (@, €, {, [) are typed, each with the virtual key of its physical key', () => {
+  it('a DE keyboard: the umlauts, ß, § and the AltGr characters (@, €, {, [) are typed, each with the virtual key its key names', () => {
     for (const [code, key, o, want] of DE)
-      expect(sent(press(code, key, o)), `${code} ${key}`).toEqual({ vk: keyInfo(code)?.vk, typed: want });
+      expect(sent(press(code, key, o)), `${code} ${key}`).toEqual({ vk: keyInfo(code, key)?.vk, typed: want });
+  });
+  it('an AZERTY keyboard: A, W and M sit at the physical Q, Z and ; positions, and the top row types & é " on its first layer and the digits on the Shift layer', () => {
+    for (const [code, key, o, want] of AZERTY)
+      expect(sent(press(code, key, o)), `${code} ${key}`).toEqual({ vk: keyInfo(code, key)?.vk, typed: want });
   });
   it('the same physical key types the character of the layout the page reports', () => {
     expect(sent(press('BracketLeft', '[')).typed).toBe('[');
     expect(sent(press('BracketLeft', '@')).typed).toBe('@');
     expect(sent(press('KeyY', 'y')).typed).toBe('y');
     expect(sent(press('KeyY', 'z')).typed).toBe('z');
+  });
+  it('a letter position names its letter whatever its physical key is: DE Z (the physical Y) is VK_Z, AZERTY A (the physical Q) is VK_A; AZERTY M is on the physical ; and keeps its VK_OEM_1', () => {
+    expect(sent(press('KeyY', 'z'))).toEqual({ vk: 0x5a, typed: 'z' });
+    expect(sent(press('KeyQ', 'a'))).toEqual({ vk: 0x41, typed: 'a' });
+    expect(sent(press('Semicolon', 'm'))).toEqual({ vk: 0xba, typed: 'm' });
+  });
+  it('Shift and digits: on a US keyboard Shift+1 types ! with VK_1, and on DE Shift+2 types " with VK_2 (the digit keys keep their digit keys)', () => {
+    expect(sent(press('Digit1', '!', { shift: true }))).toEqual({ vk: 0x31, typed: '!' });
+    expect(sent(press('Digit2', '"', { shift: true }))).toEqual({ vk: 0x32, typed: '"' });
+  });
+  it('AltGr: the characters of the layout (@ on DE Q, € on DE E) are typed; the letter position names no letter, so it takes its spare virtual key, and nothing else changes', () => {
+    expect(sent(press('KeyQ', '@', { altGr: true }))).toEqual({ vk: keyInfo('KeyQ', '@')?.vk, typed: '@' });
+    expect(sent(press('KeyE', '€', { altGr: true }))).toEqual({ vk: keyInfo('KeyE', '€')?.vk, typed: '€' });
+    expect(keyInfo('KeyQ', '@')?.vk).not.toBe(0x51);
+  });
+  it('a Ctrl chord keeps the virtual key of the letter it names (Ctrl+Z on DE is VK_Z, Ctrl+A on AZERTY is VK_A) and types nothing: the engine makes the control character', () => {
+    const chord = (code: string, key: string): KeyEventLike => ({ ...press(code, key), ctrlKey: true });
+    expect(sent(chord('KeyY', 'z'))).toEqual({ vk: 0x5a, typed: '\u0000' });
+    expect(sent(chord('KeyQ', 'a'))).toEqual({ vk: 0x41, typed: '\u0000' });
+  });
+  it('a Russian layout keeps the physical virtual keys: Ctrl+C (the key that types с) is VK_C and Ctrl+Z (the key that types я) is VK_Z, so the shortcuts still match', () => {
+    const chord = (code: string, key: string): KeyEventLike => ({ ...press(code, key), ctrlKey: true });
+    expect(sent(chord('KeyC', 'с'))).toEqual({ vk: 0x43, typed: '\u0000' });
+    expect(sent(chord('KeyZ', 'я'))).toEqual({ vk: 0x5a, typed: '\u0000' });
+  });
+  it('the character a dead key composes (DE: the accent key, then e, gives é): the dead key types none, the commit of the composition is one WM_CHAR of é', () => {
+    const got: RawInput[] = [];
+    const t = new InputTracker((r) => got.push(r));
+    const dead = press('Equal', 'Dead');
+    const d = keyPolicy(dead);
+    t.keyDown('Equal', d.ime === true, keyTyped(dead, true, d.ime === true));
+    const c = new ImeComposer();
+    c.start();
+    for (const op of c.end('é')) t.text(op);
+    expect(got).toEqual([
+      { k: 'key', kind: IN.KDOWN, vk: 0xbb, scan: 0x0d, ext: KEY_FLAG.IME | KEY_FLAG.LOCKS },
+      { k: 'text', kind: IN.TEXT, op: TEXT_OP.COMMIT, unit: 0xe9, first: true },
+    ]);
+  });
+  it('the keys of one layout name distinct virtual keys (no two codes share one, so a release cannot clear another key), and a key keeps its virtual key whatever its shift state', () => {
+    const DVORAK: Row[] = [
+      ['KeyQ', "'", {}, "'"],
+      ['KeyW', ',', {}, ','],
+      ['KeyE', '.', {}, '.'],
+      ['KeyZ', ';', {}, ';'],
+      ['KeyS', 'o', {}, 'o'],
+      ['KeyR', 'p', {}, 'p'],
+      ['Quote', '-', {}, '-'],
+      ['Comma', 'w', {}, 'w'],
+      ['Period', 'v', {}, 'v'],
+      ['Semicolon', 's', {}, 's'],
+      ['Slash', 'z', {}, 'z'],
+    ];
+    const TURKISH_Q: Row[] = [
+      ['KeyI', 'ı', {}, 'ı'],
+      ['KeyI', 'I', { shift: true }, 'I'],
+      ['Quote', 'i', {}, 'i'],
+      ['Quote', 'İ', { shift: true }, 'İ'],
+      ['Semicolon', 'ş', {}, 'ş'],
+      ['BracketLeft', 'ğ', {}, 'ğ'],
+    ];
+    for (const [name, rows] of Object.entries({ JIS, DE, AZERTY, DVORAK, TURKISH_Q })) {
+      const vkOf = new Map<string, number>();
+      for (const [code, key] of rows) {
+        const vk = keyInfo(code, key)?.vk as number;
+        expect(vkOf.get(code) ?? vk, `${name}: ${code} ${key} has another VK`).toBe(vk);
+        vkOf.set(code, vk);
+      }
+      const owner = new Map<number, string>();
+      for (const [code, vk] of vkOf) {
+        expect(owner.get(vk), `${name}: ${code} and ${owner.get(vk)} share VK ${vk.toString(16)}`).toBeUndefined();
+        owner.set(vk, code);
+      }
+    }
+  });
+  it('the spare virtual keys: each letter position has its own, and none is the virtual key of a key of the table', () => {
+    const named = new Set(Object.values(KEY_TABLE).map((k) => k.vk));
+    const spare = Array.from(
+      { length: 26 },
+      (_, i) => keyInfo(`Key${String.fromCharCode(0x41 + i)}`, ',')?.vk as number,
+    );
+    expect(new Set(spare).size).toBe(26);
+    for (const vk of spare) expect(named.has(vk), vk.toString(16)).toBe(false);
+  });
+});
+
+describe('the virtual key of a letter or a digit is the one the layout names (keyInfo(code, key))', () => {
+  it('DE: the key at the physical Y position that types z is VK_Z, and the key at the physical Z position that types y is VK_Y; the scan codes stay the physical ones', () => {
+    expect(keyInfo('KeyY', 'z')).toEqual({ vk: 0x5a, scan: 0x15, ext: false });
+    expect(keyInfo('KeyZ', 'y')).toEqual({ vk: 0x59, scan: 0x2c, ext: false });
+  });
+  it('AZERTY: the key at the physical Q position that types a is VK_A; the key at the physical ; position that types m keeps the VK of its position (VK_OEM_1)', () => {
+    expect(keyInfo('KeyQ', 'a')).toEqual({ vk: 0x41, scan: 0x10, ext: false });
+    expect(keyInfo('Semicolon', 'm')).toEqual({ vk: 0xba, scan: 0x27, ext: false });
+  });
+  it('Dvorak: the key at the physical S position that types o is VK_O; upper case (Shift, CapsLock) names the same virtual key', () => {
+    expect(keyInfo('KeyS', 'o')?.vk).toBe(0x4f);
+    expect(keyInfo('KeyQ', 'A')?.vk).toBe(0x41);
+  });
+  it('a digit keeps the virtual key of its position (AZERTY types & on the 1 key, VK_1 with Shift too), and the keypad keeps VK_NUMPAD* whatever it types', () => {
+    expect(keyInfo('Digit1', '1')?.vk).toBe(0x31);
+    expect(keyInfo('Digit1', '&')?.vk).toBe(0x31);
+    expect(keyInfo('Numpad1', '1')?.vk).toBe(0x61);
+    expect(keyInfo('Numpad1', 'End')?.vk).toBe(0x61);
+  });
+  it('a symbol, a dead key on a non-letter position keep the virtual key of the physical key (the OEM keys keep the VK of their position)', () => {
+    expect(keyInfo('Digit2', '"')?.vk).toBe(0x32);
+    expect(keyInfo('Equal', 'Dead')?.vk).toBe(0xbb);
+    expect(keyInfo('Quote', 'ä')?.vk).toBe(0xde);
+  });
+  it('a non-letter position never names a letter: the Turkish Q key at the Quote position types i and keeps VK_OEM_7, so the key that types ı keeps VK_I', () => {
+    expect(keyInfo('Quote', 'i')).toEqual({ vk: 0xde, scan: 0x28, ext: false });
+    expect(keyInfo('Quote', 'İ')?.vk).toBe(0xde);
+    expect(keyInfo('KeyI', 'ı')?.vk).toBe(0x49);
+    expect(keyInfo('KeyI', 'I')?.vk).toBe(0x49);
+  });
+  it('a letter position whose key is an ASCII digit or symbol takes a spare virtual key, not the letter (AZERTY M types ",", Dvorak Q types "\'")', () => {
+    expect(keyInfo('KeyM', ',')?.vk).not.toBe(0x4d);
+    expect(keyInfo('KeyQ', "'")?.vk).not.toBe(0x51);
+    expect(keyInfo('KeyQ', '1')?.vk).not.toBe(0x51);
+    expect(keyInfo('KeyM', ',')?.vk).toBe(keyInfo('KeyM', '?')?.vk); // the same key, whatever its shift state
+  });
+  it('a letter position whose key is not one ASCII character keeps its physical virtual key: a non-Latin letter (Russian), an IME key (Process), an Option-composed character (macOS)', () => {
+    expect(keyInfo('KeyQ', 'й')).toEqual({ vk: 0x51, scan: 0x10, ext: false });
+    expect(keyInfo('KeyC', 'с')?.vk).toBe(0x43);
+    expect(keyInfo('KeyA', 'Process')).toEqual({ vk: 0x41, scan: 0x1e, ext: false });
+    expect(keyInfo('KeyA', 'Unidentified')?.vk).toBe(0x41);
+    expect(keyInfo('KeyO', 'ø')?.vk).toBe(0x4f); // Option+O on a US Mac
+    expect(keyInfo('KeyA', 'å')?.vk).toBe(0x41); // Option+A on a US Mac
+  });
+  it('a key the table does not know is null whatever its key value', () => {
+    expect(keyInfo('Nope', 'a')).toBeNull();
+    expect(keyInfo('constructor', 'a')).toBeNull();
+  });
+  it('the key goes up with the virtual key it went down with, when the layout names another character on release', () => {
+    const got: RawInput[] = [];
+    const t = new InputTracker((r) => got.push(r));
+    t.keyDown('KeyY', false, { unit: 0x7a, locks: null, key: 'z' });
+    t.keyUp('KeyY', false, { unit: 0x79, locks: null, key: 'y' });
+    expect(got).toEqual([
+      { k: 'key', kind: IN.KDOWN, vk: 0x5a, scan: 0x15, ext: 0x7a * 256 },
+      { k: 'key', kind: IN.KUP, vk: 0x5a, scan: 0x15, ext: 0 },
+    ]);
   });
 });
 
@@ -263,9 +429,28 @@ describe('what the desktop does with a key', () => {
   });
   it('leaves Tab and Ctrl+W to the browser: not forwarded, not suppressed', () => {
     expect(keyPolicy(ev('Tab'))).toMatchObject({ forward: false, prevent: false });
-    expect(keyPolicy(ev('KeyW', { ctrlKey: true }))).toMatchObject({ forward: false, prevent: false });
-    expect(keyPolicy(ev('KeyW', { metaKey: true }))).toMatchObject({ forward: false, prevent: false });
-    expect(keyPolicy(ev('KeyW'))).toMatchObject({ forward: true, prevent: true }); // W alone is a key of the engine
+    expect(keyPolicy({ ...ev('KeyW', { ctrlKey: true }), key: 'w' })).toMatchObject({ forward: false, prevent: false });
+    expect(keyPolicy({ ...ev('KeyW', { metaKey: true }), key: 'w' })).toMatchObject({ forward: false, prevent: false });
+    expect(keyPolicy({ ...ev('KeyW'), key: 'w' })).toMatchObject({ forward: true, prevent: true }); // W alone is a key of the engine
+  });
+  it('Ctrl+W is the key whose virtual key is VK_W: on AZERTY that is the key at the physical Z position (types w), and it leaves the tab to the browser too', () => {
+    expect(keyPolicy({ ...ev('KeyZ', { ctrlKey: true }), key: 'w' })).toMatchObject({ forward: false, prevent: false });
+    expect(keyPolicy({ ...ev('KeyW', { ctrlKey: true }), key: 'z' })).toMatchObject({ forward: true, prevent: true });
+  });
+  it('Ctrl+ц on a Russian layout is the physical W key (VK_W), so it closes the tab as Ctrl+W does; the physical Z key (я) is a key of the engine', () => {
+    expect(keyPolicy({ ...ev('KeyW', { ctrlKey: true }), key: 'ц' })).toMatchObject({ forward: false, prevent: false });
+    expect(keyPolicy({ ...ev('KeyZ', { ctrlKey: true }), key: 'я' })).toMatchObject({ forward: true, prevent: true });
+  });
+  it('Ctrl+W with an IME on (key Process, no character) is the physical W, as before: the browser closes the tab, and the engine gets no key', () => {
+    expect(keyPolicy({ ...ev('KeyW', { keyCode: 229, ctrlKey: true }), key: 'Process' })).toMatchObject({
+      forward: false,
+      prevent: false,
+    });
+    expect(keyPolicy({ ...ev('KeyZ', { keyCode: 229, ctrlKey: true }), key: 'Process' })).toMatchObject({
+      forward: true,
+      prevent: false,
+      ime: true,
+    });
   });
   it('Tab goes to the engine when the user asks for it', () => {
     expect(keyPolicy(ev('Tab'), { sendTab: true })).toMatchObject({ forward: true, prevent: true });
@@ -292,7 +477,10 @@ describe('what the desktop does with a key', () => {
   });
   it('an IME key keeps the Tab, Ctrl+W and Meta rules: the browser keeps those keys too', () => {
     expect(keyPolicy(ev('Tab', { keyCode: 229 }))).toMatchObject({ forward: false, prevent: false });
-    expect(keyPolicy(ev('KeyW', { keyCode: 229, ctrlKey: true }))).toMatchObject({ forward: false, prevent: false });
+    expect(keyPolicy({ ...ev('KeyW', { keyCode: 229, ctrlKey: true }), key: 'w' })).toMatchObject({
+      forward: false,
+      prevent: false,
+    });
     expect(keyPolicy(ev('MetaLeft', { keyCode: 229 }))).toMatchObject({ forward: false, prevent: false });
   });
 });
@@ -302,8 +490,8 @@ describe('the key records of an IME key (issue #1947): the IME flag is bit 1 of 
   it('a letter the IME took goes down with ext 2, and goes up with ext 2 too (a text field is given neither)', () => {
     const got: RawInput[] = [];
     const t = new InputTracker((r) => got.push(r));
-    t.keyDown('KeyA', true);
-    t.keyUp('KeyA', true);
+    t.keyDown('KeyA', true, plain('a'));
+    t.keyUp('KeyA', true, plain('a'));
     expect(keys(got).map((r) => [r.kind, r.vk, r.ext])).toEqual([
       [IN.KDOWN, 0x41, 2],
       [IN.KUP, 0x41, 2],
@@ -312,15 +500,15 @@ describe('the key records of an IME key (issue #1947): the IME flag is bit 1 of 
   it('a key without the IME keeps ext 0, and the extended key keeps ext 1 with or without the IME flag', () => {
     const got: RawInput[] = [];
     const t = new InputTracker((r) => got.push(r));
-    t.keyDown('KeyA');
-    t.keyDown('ArrowLeft', true);
-    t.keyUp('ArrowLeft', true);
+    t.keyDown('KeyA', false, plain('a'));
+    t.keyDown('ArrowLeft', true, plain('ArrowLeft'));
+    t.keyUp('ArrowLeft', true, plain('ArrowLeft'));
     expect(keys(got).map((r) => r.ext)).toEqual([0, 3, 3]);
   });
   it('a release of the desktop (blur) sends the IME key up with the same flag it went down with', () => {
     const got: RawInput[] = [];
     const t = new InputTracker((r) => got.push(r));
-    t.keyDown('KeyB', true);
+    t.keyDown('KeyB', true, plain('b'));
     t.releaseAll();
     expect(keys(got).map((r) => [r.kind, r.vk, r.ext])).toEqual([
       [IN.KDOWN, 0x42, 2],
@@ -330,10 +518,10 @@ describe('the key records of an IME key (issue #1947): the IME flag is bit 1 of 
   it('a key goes up with the flag it went down with, whatever the flag of its keyup event says', () => {
     const got: RawInput[] = [];
     const t = new InputTracker((r) => got.push(r));
-    t.keyDown('KeyA');
-    t.keyUp('KeyA', true);
-    t.keyDown('KeyB', true);
-    t.keyUp('KeyB', false);
+    t.keyDown('KeyA', false, plain('a'));
+    t.keyUp('KeyA', true, plain('a'));
+    t.keyDown('KeyB', true, plain('b'));
+    t.keyUp('KeyB', false, plain('b'));
     expect(keys(got).map((r) => [r.kind, r.vk, r.ext])).toEqual([
       [IN.KDOWN, 0x41, 0],
       [IN.KUP, 0x41, 0],

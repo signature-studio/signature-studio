@@ -59,8 +59,11 @@ function ptr(type: string, o: Record<string, unknown> = {}): Event & Record<stri
 }
 function key(type: string, code: string, o: Record<string, unknown> = {}): Event & Record<string, unknown> {
   const e = new Event(type, { cancelable: true }) as Event & Record<string, unknown>;
+  // the key value of the US layout for a letter or a digit, the code's name for the others
+  const usKey = /^Key[A-Z]$/.test(code) ? code[3]!.toLowerCase() : /^Digit[0-9]$/.test(code) ? code[5] : code;
   Object.assign(e, {
     code,
+    key: usKey,
     ctrlKey: false,
     altKey: false,
     shiftKey: false,
@@ -196,7 +199,7 @@ describe('attachDesktopInput', () => {
       space = key('keydown', 'Space'),
       tab = key('keydown', 'Tab'),
       f5 = key('keydown', 'F5'),
-      cw = key('keydown', 'KeyW', { ctrlKey: true });
+      cw = key('keydown', 'KeyW', { ctrlKey: true, key: 'w' });
     for (const e of [enter, space, tab, f5, cw]) el.dispatchEvent(e);
     expect(raws.map(([r]) => (r.k === 'key' ? r.vk : -1))).toEqual([0x0d, 0x20, 0x74]);
     expect([
@@ -206,6 +209,27 @@ describe('attachDesktopInput', () => {
       f5.defaultPrevented,
       cw.defaultPrevented,
     ]).toEqual([true, true, false, true, false]);
+  });
+  it('the key-up of a key the engine holds goes through when Ctrl came down meanwhile: on AZERTY the Z key (types w) is down, Ctrl goes down, and the release of Z sends VK_W up', () => {
+    const { el, raws } = make();
+    el.dispatchEvent(key('keydown', 'KeyZ', { key: 'w' }));
+    el.dispatchEvent(key('keydown', 'ControlLeft', { key: 'Control', ctrlKey: true }));
+    const up = key('keyup', 'KeyZ', { key: 'w', ctrlKey: true });
+    el.dispatchEvent(up);
+    expect(raws.map(([r]) => (r.k === 'key' ? [r.kind, r.vk] : r.k))).toEqual([
+      [IN.KDOWN, 0x57],
+      [IN.KDOWN, 0xa2],
+      [IN.KUP, 0x57],
+    ]);
+    expect(up.defaultPrevented).toBe(false);
+  });
+  it('a Ctrl+W on AZERTY (the Z key) that the engine does not hold is left to the browser, down and up', () => {
+    const { el, raws } = make();
+    const down = key('keydown', 'KeyZ', { key: 'w', ctrlKey: true });
+    const up = key('keyup', 'KeyZ', { key: 'w', ctrlKey: true });
+    el.dispatchEvent(down);
+    el.dispatchEvent(up);
+    expect([down.defaultPrevented, up.defaultPrevented, raws]).toEqual([false, false, []]);
   });
   it('a disabled desktop keeps F5 for the browser (the engine cannot take it yet: the reload is the way out of a stopped page)', () => {
     const { el, raws } = make(false);
@@ -637,6 +661,6 @@ describe('attachDesktopInput: the composition and the text the browser inserts (
     const e = key('keydown', 'KeyA');
     el.dispatchEvent(e);
     expect(e.defaultPrevented).toBe(true);
-    expect(raws.map(([r]) => r)).toEqual([{ k: 'key', kind: IN.KDOWN, vk: 0x41, scan: 0x1e, ext: 0 }]);
+    expect(raws.map(([r]) => r)).toEqual([{ k: 'key', kind: IN.KDOWN, vk: 0x41, scan: 0x1e, ext: 0x61 * 256 }]); // the unit 'a' the key types
   });
 });

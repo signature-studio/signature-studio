@@ -10,7 +10,6 @@ import {
   KEY_FLAG,
   KEY_UNIT_SHIFT,
   keyInfo,
-  NO_TYPED,
   textRecords,
   type CompositionOp,
   type KeyInfo,
@@ -18,7 +17,7 @@ import {
 } from './keymap.ts';
 
 /** the `ext` word of a key record: the extended flag of the key, the IME flag, the lock state and the typed unit (keymap.ts KEY_FLAG, KeyTyped) */
-const keyFlags = (k: KeyInfo, ime: boolean, typed: KeyTyped): number =>
+const keyFlags = (k: KeyInfo, ime: boolean, typed: Omit<KeyTyped, 'key'>): number =>
   (k.ext ? KEY_FLAG.EXT : 0) |
   (ime ? KEY_FLAG.IME : 0) |
   (typed.locks ? KEY_FLAG.LOCKS | (typed.locks.caps ? KEY_FLAG.CAPS : 0) | (typed.locks.num ? KEY_FLAG.NUM : 0) : 0) |
@@ -108,20 +107,30 @@ export class InputTracker {
     this.emit({ k: 'mouse', kind, x, y, data: delta });
   }
 
-  /** a keydown for a key code the policy forwards (auto-repeats too: the engine derives "previous key state" from its own state); `ime`: an IME took the key (keymap.ts KEY_FLAG.IME); `typed`: the character and locks of the event (keymap.ts keyTyped) */
-  keyDown(code: string, ime = false, typed: KeyTyped = NO_TYPED): boolean {
-    const k = keyInfo(code);
+  /** a keydown for a key code the policy forwards (auto-repeats too: the engine derives "previous key state" from its own state); `ime`: an IME took the key (keymap.ts KEY_FLAG.IME); `typed`: the key value, character and locks of the event (keymap.ts keyTyped).
+   * A key whose virtual key changes while it is held (its key value changed: an IME turned it into 'Process', say) is released with the old virtual key first, so the engine keeps no key stuck */
+  keyDown(code: string, ime: boolean, typed: KeyTyped): boolean {
+    const k = keyInfo(code, typed.key);
     if (!k) return false;
+    const was = this.held.get(code);
+    if (was && was.k.vk !== k.vk)
+      this.emit({
+        k: 'key',
+        kind: IN.KUP,
+        vk: was.k.vk,
+        scan: was.k.scan,
+        ext: keyFlags(was.k, was.ime, { unit: 0, locks: null }),
+      });
     this.held.set(code, { k, ime });
     this.emit({ k: 'key', kind: IN.KDOWN, vk: k.vk, scan: k.scan, ext: keyFlags(k, ime, typed) });
     return true;
   }
 
-  /** the key-up carries the flag its key-down had (`held`), so a key goes up as it went down; the flag of the event serves a key that was not held. A key-up types nothing: its unit is 0 */
-  keyUp(code: string, ime = false, typed: KeyTyped = NO_TYPED): boolean {
-    const k = keyInfo(code);
-    if (!k) return false;
+  /** the key-up carries the key and the flag its key-down had (`held`), so a key goes up as it went down, whatever the layout says on release; the flag and the key value of the event serve a key that was not held. A key-up types nothing: its unit is 0 */
+  keyUp(code: string, ime: boolean, typed: KeyTyped): boolean {
     const down = this.held.get(code);
+    const k = down ? down.k : keyInfo(code, typed.key);
+    if (!k) return false;
     this.held.delete(code);
     this.emit({
       k: 'key',
@@ -141,7 +150,13 @@ export class InputTracker {
   /** the desktop lost the focus (blur, hidden tab, window deactivated): release every key (last pressed first) and every button */
   releaseAll(): void {
     for (const [, h] of [...this.held.entries()].reverse())
-      this.emit({ k: 'key', kind: IN.KUP, vk: h.k.vk, scan: h.k.scan, ext: keyFlags(h.k, h.ime, NO_TYPED) });
+      this.emit({
+        k: 'key',
+        kind: IN.KUP,
+        vk: h.k.vk,
+        scan: h.k.scan,
+        ext: keyFlags(h.k, h.ime, { unit: 0, locks: null }),
+      });
     this.held.clear();
     if (this.mask !== 0) this.pointerCancel();
   }
