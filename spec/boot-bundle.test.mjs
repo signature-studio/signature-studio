@@ -307,5 +307,110 @@ srv.listen(port, '127.0.0.1');
     true);
 }
 
+// stageAssets: flat files + recursive nested directories in rawDir and brDir
+{
+  const { stageAssets } = await import(pathToFileURL(path.join(ROOT, 'tools/boot-check/stage-assets.mjs')).href);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'stage-assets-spec-'));
+  try {
+    const bundle = 'ss-Oz';
+    const rawDir = path.join(tmp, 'raw', bundle);
+    const brDir = path.join(tmp, 'br', bundle);
+    const assets = path.join(tmp, 'staged-assets');
+
+    fs.mkdirSync(path.join(rawDir, 'vfs', 'chunks'), { recursive: true });
+    fs.mkdirSync(path.join(rawDir, 'raw-only'), { recursive: true });
+    fs.mkdirSync(path.join(brDir, 'vfs', 'chunks'), { recursive: true });
+    fs.mkdirSync(path.join(brDir, 'br-only', 'deep'), { recursive: true });
+
+    const manifestJson = JSON.stringify({ schema: 1, bundle: { name: bundle, version: 'test' } });
+    fs.writeFileSync(path.join(rawDir, 'manifest.json'), manifestJson);
+    fs.writeFileSync(path.join(rawDir, 'build-stats.json'), '{"ok":true}');
+    fs.writeFileSync(path.join(rawDir, 'vfs', 'index.bin'), 'raw-index');
+    fs.writeFileSync(path.join(rawDir, 'vfs', 'chunks', 'abc.chk'), 'raw-chunk-abc');
+    fs.writeFileSync(path.join(rawDir, 'raw-only', 'meta.txt'), 'raw-only-meta');
+    fs.symlinkSync(rawDir, path.join(rawDir, 'vfs', 'cycle-link'));
+
+    fs.writeFileSync(path.join(brDir, 'engine.wasm'), 'br-wasm');
+    fs.writeFileSync(path.join(brDir, 'vfs', 'index.bin'), 'br-index');
+    fs.writeFileSync(path.join(brDir, 'vfs', 'chunks', 'def.chk'), 'br-chunk-def');
+    fs.writeFileSync(path.join(brDir, 'br-only', 'deep', 'item.bin'), 'br-deep-item');
+    fs.symlinkSync(brDir, path.join(brDir, 'cycle-link'));
+
+    const stagedDir = stageAssets({ rawDir, brDir, assets, bundle });
+    ok('stageAssets: returns assets/<bundle> path', stagedDir, path.join(assets, bundle));
+    ok('stageAssets: copies top-level manifest.json as a regular file', [
+      fs.lstatSync(path.join(assets, 'manifest.json')).isFile(),
+      fs.lstatSync(path.join(assets, 'manifest.json')).isSymbolicLink(),
+      fs.readFileSync(path.join(assets, 'manifest.json'), 'utf8'),
+    ], [true, false, manifestJson]);
+
+    ok('stageAssets: symlinks top-level raw and br files', [
+      fs.lstatSync(path.join(stagedDir, 'manifest.json')).isSymbolicLink(),
+      fs.lstatSync(path.join(stagedDir, 'build-stats.json')).isSymbolicLink(),
+      fs.lstatSync(path.join(stagedDir, 'engine.wasm.br')).isSymbolicLink(),
+      fs.readFileSync(path.join(stagedDir, 'build-stats.json'), 'utf8'),
+      fs.readFileSync(path.join(stagedDir, 'engine.wasm.br'), 'utf8'),
+    ], [true, true, true, '{"ok":true}', 'br-wasm']);
+
+    ok('stageAssets: creates real nested directories without colliding when shared by rawDir and brDir', [
+      fs.lstatSync(path.join(stagedDir, 'vfs')).isDirectory(),
+      fs.lstatSync(path.join(stagedDir, 'vfs')).isSymbolicLink(),
+      fs.lstatSync(path.join(stagedDir, 'vfs', 'chunks')).isDirectory(),
+      fs.lstatSync(path.join(stagedDir, 'vfs', 'chunks')).isSymbolicLink(),
+    ], [true, false, true, false]);
+
+    ok('stageAssets: recursively stages nested raw files as <rel> and nested br files as <rel>.br', [
+      fs.lstatSync(path.join(stagedDir, 'vfs', 'index.bin')).isSymbolicLink(),
+      fs.lstatSync(path.join(stagedDir, 'vfs', 'index.bin.br')).isSymbolicLink(),
+      fs.lstatSync(path.join(stagedDir, 'vfs', 'chunks', 'abc.chk')).isSymbolicLink(),
+      fs.lstatSync(path.join(stagedDir, 'vfs', 'chunks', 'def.chk.br')).isSymbolicLink(),
+      fs.lstatSync(path.join(stagedDir, 'raw-only', 'meta.txt')).isSymbolicLink(),
+      fs.lstatSync(path.join(stagedDir, 'br-only', 'deep', 'item.bin.br')).isSymbolicLink(),
+      fs.readFileSync(path.join(stagedDir, 'vfs', 'index.bin'), 'utf8'),
+      fs.readFileSync(path.join(stagedDir, 'vfs', 'index.bin.br'), 'utf8'),
+      fs.readFileSync(path.join(stagedDir, 'vfs', 'chunks', 'abc.chk'), 'utf8'),
+      fs.readFileSync(path.join(stagedDir, 'vfs', 'chunks', 'def.chk.br'), 'utf8'),
+      fs.readFileSync(path.join(stagedDir, 'raw-only', 'meta.txt'), 'utf8'),
+      fs.readFileSync(path.join(stagedDir, 'br-only', 'deep', 'item.bin.br'), 'utf8'),
+    ], [
+      true, true, true, true, true, true,
+      'raw-index', 'br-index', 'raw-chunk-abc', 'br-chunk-def', 'raw-only-meta', 'br-deep-item',
+    ]);
+
+    ok('stageAssets: skips symlink entries to avoid cyclic recursion', [
+      fs.existsSync(path.join(stagedDir, 'vfs', 'cycle-link')),
+      fs.existsSync(path.join(stagedDir, 'cycle-link.br')),
+    ], [false, false]);
+
+    // Relative input paths produce valid absolute symlinks inside nested subdirectories
+    const relAssets = path.join(tmp, 'staged-relative');
+    const relStaged = stageAssets({
+      rawDir: path.relative(process.cwd(), rawDir),
+      brDir: path.relative(process.cwd(), brDir),
+      assets: relAssets,
+      bundle,
+    });
+    ok('stageAssets: resolves relative rawDir/brDir to absolute symlink targets at nested depth', [
+      path.isAbsolute(fs.readlinkSync(path.join(relStaged, 'vfs', 'chunks', 'abc.chk'))),
+      path.isAbsolute(fs.readlinkSync(path.join(relStaged, 'vfs', 'chunks', 'def.chk.br'))),
+      fs.readFileSync(path.join(relStaged, 'vfs', 'chunks', 'abc.chk'), 'utf8'),
+      fs.readFileSync(path.join(relStaged, 'vfs', 'chunks', 'def.chk.br'), 'utf8'),
+    ], [true, true, 'raw-chunk-abc', 'br-chunk-def']);
+
+    // Missing brDir throws expected error
+    let missingErr = null;
+    try {
+      stageAssets({ rawDir, brDir: path.join(tmp, 'missing-br'), assets: path.join(tmp, 'missing-out'), bundle });
+    } catch (e) {
+      missingErr = e.message;
+    }
+    ok('stageAssets: throws clear error when brDir is absent',
+      typeof missingErr === 'string' && missingErr.includes('the brotli directory of the bundle must be next to raw/'),
+      true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 console.log(failed === 0 ? 'all passed' : `${failed} failed`);
 process.exitCode = failed === 0 ? 0 : 1;
