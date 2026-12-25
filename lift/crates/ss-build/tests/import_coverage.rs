@@ -236,6 +236,20 @@ fn the_table_and_the_shipping_list_are_read_in_full() {
     assert!(rows_of(&shipping_list()).len() > 100);
 }
 
+#[test]
+fn d2d1_ordinals_match_the_windows_x64_export_table() {
+    let table = response_table();
+    let defined = runtime_imp_names();
+    let fixture = include_str!("fixtures/windows-x64-d2d1-ordinals.txt");
+    let mut exports = fixture.lines().filter(|line| !line.starts_with('#'));
+    let (ordinal, name) = exports.next().unwrap().split_once(' ').unwrap();
+    assert!(exports.next().is_none());
+    let handler = format!("ss_imp_{name}");
+    assert!(defined.contains(&handler));
+    assert!(answered("d2d1.dll", name, &handler, &table, &defined));
+    assert!(answered("d2d1.dll", &format!("#{ordinal}"), &handler, &table, &defined));
+}
+
 /// Issue #2928: the data import std::cout is no function row, and the DATA_ROWS of imports_table.rs name for it the object that the runtime defines
 /// (ss_msvcp140.c). gen-tables writes that object's address into the IAT slot, so the guest loads the object pointer from the slot.
 #[test]

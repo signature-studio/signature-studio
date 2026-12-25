@@ -1,0 +1,4 @@
+# Windows x64 d2d1.dll, file version 10.0.16299.1004.
+# Source: https://msdl.microsoft.com/download/symbols/d2d1.dll/48BDF2AC5b8000/d2d1.dll
+# objdump -p: ordinal base 1, name pointer index 0x0004, ordinal index 0.
+1 D2D1CreateFactory

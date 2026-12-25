@@ -6,6 +6,10 @@
 
 #include <stdint.h>
 
+/* Decode a guest IStream with the shared PNG/JPEG/BMP decoder. On success
+ * the caller owns a top-down, straight BGRA32 malloc buffer. */
+uint8_t *ss_wic_decode_stream(uint64_t stream, uint32_t *w, uint32_t *h);
+
 /* Pseudo-VA slot range for WIC COM vtable methods (above ASIO 0x7FF970000000). */
 #define SS_WIC_SLOT_BASE UINT64_C(0x7FF980000000)
 #define SS_WIC_SLOT_STEP UINT64_C(0x10)

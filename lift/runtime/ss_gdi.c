@@ -2043,6 +2043,7 @@ typedef struct {
     int has_app_clip;                       /* the pieces in `pieces` are the clip (surface coordinates, each inside `clip`): an application-defined clipping region (SelectClipRgn), the visible region of the window when it is not one rectangle, or both */
     uint32_t npieces;
     int has_vis;                            /* decision 0142: the visible region of a window DC is not the one rectangle `clip`: it is `vis` (the pieces of apply_app_clip come from it) */
+    int32_t ext[2];                         /* the extent of the DC: its bitmap, its window's client area or the screen */
     ss_visrgn vis;                         /* kept at the end with `pieces`: get_target0 clears only what comes before */
     ss_rrect pieces[SS_VISRGN_MAX];
 } target;
@@ -2125,6 +2126,13 @@ int ss_gdi_memdc_surface(uint64_t h, ss_rsurf *out)
     return 1;
 }
 
+void ss_gdi_gfx_wrote(const ss_gfx_target *t, ss_rrect r, const char *api)
+{
+    if (!t->window) return;
+    ss_r_clip(&r, &t->clip);
+    if (r.x0 < r.x1 && r.y0 < r.y1) ss_raster_wrote(ss_raster_surface_peek(t->lid), r, api);
+}
+
 /* Decision 0319 section 14 (alpha1, PROVISIONAL): the pixels of the bitmap `hbm` (a DIB section or a device-dependent bitmap; mt3's design, docs/decisions/0313 section 11.3: ImageList_Add reads its source through this). 1 and the view in *out; 0 when
  * `hbm` is not a live bitmap. A device-dependent bitmap that was never drawn into has its (zero) pixel block made now (S-ddb-lazy). */
 int ss_gdi_bitmap_view(uint64_t hbm, ss_rsurf *out)
@@ -2139,12 +2147,101 @@ int ss_gdi_bitmap_view(uint64_t hbm, ss_rsurf *out)
     return ddb_view(b, out);
 }
 
-/* The target of a drawing call: the DC `h` (a memory DC or a window / screen DC). `pre` names the arguments in every stop. */
-static void apply_app_clip(uint64_t h, target *t);
-static void get_target0(const char *api, const char *pre, uint64_t h, const char *role, target *t)
+/* The reason of a DC that cannot be drawn on, written to `why` (the target functions answer 0). */
+static int target_fail(char *why, size_t whyn, const char *reason)
+{
+    snprintf(why, whyn, "%s", reason);
+    return 0;
+}
+
+/* The surface of a window or screen target: the pixels of its top-level window (t->lid, the extent in q) and the clip of the target in them. */
+static int target_surface(target *t, const ss_gdc_info *gi, const ss_win_dcq *q, char *why, size_t whyn)
+{
+    int32_t w = q->root_cx, ht = q->root_cy;
+    ss_rsurf *surf;
+
+    t->is_window = 1;
+    surf = ss_raster_window_surface(t->lid, (uint32_t)(w > 0 ? w : 0), (uint32_t)(ht > 0 ? ht : 0));
+    if (!surf) {
+        if (w <= 0 || ht <= 0) {
+            /* a window with no area has an empty surface and an empty visible region: nothing can be drawn */
+            memset(&t->s, 0, sizeof t->s);
+            t->hidden = 1;
+            return 1;
+        }
+        return target_fail(why, whyn, "the drawing surface of the top-level window cannot be made (a size above 16384 or no memory)");
+    }
+    t->s = *surf;
+    {
+        /* decision 0244: a window whose frame is extended into the client area (DwmExtendFrameIntoClientArea) has a surface whose fourth byte is an alpha that the DWM composes (ss_desk.c), so a plain SRCCOPY from a 32-bit
+         * DIB copies it like it copies the unused byte between two DIB sections (keep_x, decision 0111). Another window's surface has no such byte. */
+        int32_t fm[4];
+
+        if (gi->kind != SS_GDC_K_SCREEN && ss_win_frame_margins && ss_win_frame_margins(q->root, fm)) t->s.keep_x = 1;
+    }
+    ss_r_clip(&t->clip, &(ss_rrect){ 0, 0, (int64_t)t->s.width, (int64_t)t->s.height });
+    return 1;
+}
+
+/* The target of a window DC (or of the window itself, for a Direct2D HWND render target: gi.kind SS_GDC_K_WINDOW, no paint rectangle): its origin, its clip and its visible region (decision 0142). */
+static int target_window(const ss_gdc_info *gi, target *t, char *why, size_t whyn)
+{
+    ss_win_dcq q;
+
+    if (!ss_win_dc_query) return target_fail(why, whyn, "no window table is linked: a window DC has no surface");
+    if (!(ss_win_dc_query_ex ? ss_win_dc_query_ex(gi->hwnd, gi->from_ex ? gi->flags : 0u, &q) : ss_win_dc_query(gi->hwnd, &q))) return target_fail(why, whyn, "the window of the DC is gone");   /* decision 0319 section 13: a GetDCEx DC with DCX_LOCKWINDOWUPDATE draws during LockWindowUpdate */
+    t->hwnd = gi->hwnd;
+    t->lid = q.root_lid;
+    t->ext[0] = q.cx;
+    t->ext[1] = q.cy;
+    t->whole_window = gi->kind == SS_GDC_K_WINDOW;
+    t->org[0] = q.org_x;
+    t->org[1] = q.org_y;
+    if (t->whole_window) {
+        t->clip.x0 = q.org_x;
+        t->clip.y0 = q.org_y;
+        t->clip.x1 = q.org_x + q.cx;
+        t->clip.y1 = q.org_y + q.cy;
+    } else {
+        t->clip.x0 = q.clip_l;
+        t->clip.y0 = q.clip_t;
+        t->clip.x1 = q.clip_r;
+        t->clip.y1 = q.clip_b;
+    }
+    t->hidden = !q.visible;
+    /* Decision 0142: the visible region of the window's DC: its rectangle minus the visible children (WS_CLIPCHILDREN) and the visible siblings above it (WS_CLIPSIBLINGS), kept inside the parents; BeginPaint clips to
+     * the update region. When the window is not visible the old rule (the call is discarded and counted) stays. */
+    if (q.visible && ss_win_dc_region && ss_visrgn_dc_flags) {
+        uint32_t vflags = ss_visrgn_dc_flags((int)gi->from_ex, gi->from_ex ? gi->flags : 0u, gi->class_style, q.style);
+        /* a DC made by BeginPaint draws only inside the update rectangle (the intersection below): the region is made for that rectangle alone, so that the children and siblings elsewhere do not count against the room of a region (decision 0240) */
+        ss_rrect pr = { (int64_t)gi->paint[0] + q.org_x, (int64_t)gi->paint[1] + q.org_y, (int64_t)gi->paint[2] + q.org_x, (int64_t)gi->paint[3] + q.org_y };
+        int rr = gi->paint_valid && ss_win_dc_region_within ? ss_win_dc_region_within(gi->hwnd, vflags, &pr, &t->vis) : ss_win_dc_region(gi->hwnd, vflags, &t->vis);
+
+        if (rr < 0) return target_fail(why, whyn, "the visible region of the window has more rectangles than this runtime keeps (decision 0142)");
+        if (rr > 0) {
+            if (gi->paint_valid) {
+                ss_visrgn_intersect_rect(&t->vis, pr);
+                if (gi->paint_np > 1) {
+                    /* decision 0247 (alpha3): the update region of the PAINTSTRUCT is more than one rectangle (Learn BeginPaint: the DC is clipped "to exclude any area outside the update region"): the visible region is cut by the pieces */
+                    ss_visrgn pr_;
+
+                    pr_.n = gi->paint_np;
+                    for (uint32_t k = 0; k < gi->paint_np; k++)
+                        pr_.r[k] = (ss_rrect){ (int64_t)gi->pp[k][0] + q.org_x, (int64_t)gi->pp[k][1] + q.org_y, (int64_t)gi->pp[k][2] + q.org_x, (int64_t)gi->pp[k][3] + q.org_y };
+                    if (ss_visrgn_intersect && !ss_visrgn_intersect(&t->vis, &pr_)) return target_fail(why, whyn, "the visible region of the window cut by the update region has more rectangles than this runtime keeps (decision 0247)");
+                }
+            }
+            t->clip = ss_visrgn_bounds(&t->vis);
+            t->has_vis = !ss_visrgn_equal_rect(&t->vis, t->clip);
+        }
+    }
+    return target_surface(t, gi, &q, why, whyn);
+}
+
+/* The target of a drawing call: the DC `h` (a memory DC or a window / screen DC). A DC that cannot be drawn on answers 0 with the reason in `why`. */
+static int target_try(uint64_t h, const char *role, target *t, char *why, size_t whyn)
 {
     gdi_dc *dc = NULL;
-    char why[320];
 
     memset(t, 0, offsetof(target, vis));
     t->vis.n = 0;
@@ -2152,126 +2249,59 @@ static void get_target0(const char *api, const char *pre, uint64_t h, const char
     case DCK_MEM: {
         gdi_obj *b = live_obj(dc->bmp);
 
-        if (!b || b->kind != SS_GDI_KIND_BITMAP) pixel_stop(api, pre, "the bitmap selected into the DC is gone");
+        if (!b || b->kind != SS_GDI_KIND_BITMAP) return target_fail(why, whyn, "the bitmap selected into the DC is gone");
         if (b->fmt == SS_GDI_BMP_DIB) dib_view((const gdi_dib *)b->ext, &t->s);
-        else if (!ddb_view(b, &t->s)) pixel_stop(api, pre, "out of memory for the pixels of a device-dependent bitmap");
+        else if (!ddb_view(b, &t->s)) return target_fail(why, whyn, "out of memory for the pixels of a device-dependent bitmap");
         t->clip = ss_r_bounds(&t->s);
-        return;
+        t->ext[0] = (int32_t)t->s.width;
+        t->ext[1] = (int32_t)t->s.height;
+        return 1;
     }
     case DCK_SCREEN: {
         ss_gdc_info gi;
         ss_win_dcq q;
-        ss_rsurf *surf;
-        int32_t w, ht;
 
-        if (!ss_gdc_dc_info(h, &gi)) pixel_stop(api, pre, "the DC is not live");
-        if (gi.kind == SS_GDC_K_SCREEN) {
-            if (!ss_win_dc_query) pixel_stop(api, pre, "no window table is linked: the screen DC has no surface");
-            ss_win_dc_query(SS_DESKTOP_HANDLE, &q);
-            t->lid = 0;
-            t->clip.x0 = 0;
-            t->clip.y0 = 0;
-            t->clip.x1 = q.root_cx;
-            t->clip.y1 = q.root_cy;
-            t->org[0] = t->org[1] = 0;
-            w = q.root_cx;
-            ht = q.root_cy;
-        } else {
-            if (!ss_win_dc_query) pixel_stop(api, pre, "no window table is linked: a window DC has no surface");
-            if (!(ss_win_dc_query_ex ? ss_win_dc_query_ex(gi.hwnd, gi.from_ex ? gi.flags : 0u, &q) : ss_win_dc_query(gi.hwnd, &q))) pixel_stop(api, pre, "the window of the DC is gone");   /* decision 0319 section 13: a GetDCEx DC with DCX_LOCKWINDOWUPDATE draws during LockWindowUpdate */
-            t->hwnd = gi.hwnd;
-            t->lid = q.root_lid;
-            w = q.root_cx;
-            ht = q.root_cy;
-            t->whole_window = gi.kind == SS_GDC_K_WINDOW;
-            if (t->whole_window) {
-                t->org[0] = q.org_x;
-                t->org[1] = q.org_y;
-                t->clip.x0 = q.org_x;
-                t->clip.y0 = q.org_y;
-                t->clip.x1 = q.org_x + q.cx;
-                t->clip.y1 = q.org_y + q.cy;
-            } else {
-                t->org[0] = q.org_x;
-                t->org[1] = q.org_y;
-                t->clip.x0 = q.clip_l;
-                t->clip.y0 = q.clip_t;
-                t->clip.x1 = q.clip_r;
-                t->clip.y1 = q.clip_b;
-            }
-            t->hidden = !q.visible;
-            /* Decision 0142: the visible region of the window's DC: its rectangle minus the visible children (WS_CLIPCHILDREN) and the visible siblings above it (WS_CLIPSIBLINGS), kept inside the parents; BeginPaint clips to
-             * the update region. When the window is not visible the old rule (the call is discarded and counted) stays. */
-            if (q.visible && ss_win_dc_region && ss_visrgn_dc_flags) {
-                uint32_t vflags = ss_visrgn_dc_flags((int)gi.from_ex, gi.from_ex ? gi.flags : 0u, gi.class_style, q.style);
-                /* a DC made by BeginPaint draws only inside the update rectangle (the intersection below): the region is made for that rectangle alone, so that the children and siblings elsewhere do not count against the room of a region (decision 0240) */
-                ss_rrect pr = { (int64_t)gi.paint[0] + q.org_x, (int64_t)gi.paint[1] + q.org_y, (int64_t)gi.paint[2] + q.org_x, (int64_t)gi.paint[3] + q.org_y };
-                int rr = gi.paint_valid && ss_win_dc_region_within ? ss_win_dc_region_within(gi.hwnd, vflags, &pr, &t->vis) : ss_win_dc_region(gi.hwnd, vflags, &t->vis);
-
-                if (rr < 0) pixel_stop(api, pre, "the visible region of the window has more rectangles than this runtime keeps (decision 0142)");
-                if (rr > 0) {
-                    if (gi.paint_valid) {
-                        ss_visrgn_intersect_rect(&t->vis, (ss_rrect){ (int64_t)gi.paint[0] + q.org_x, (int64_t)gi.paint[1] + q.org_y, (int64_t)gi.paint[2] + q.org_x, (int64_t)gi.paint[3] + q.org_y });
-                        if (gi.paint_np > 1) {
-                            /* decision 0247 (alpha3): the update region of the PAINTSTRUCT is more than one rectangle (Learn BeginPaint: the DC is clipped "to exclude any area outside the update region"): the visible region is cut by the pieces */
-                            ss_visrgn pr_;
-
-                            pr_.n = gi.paint_np;
-                            for (uint32_t k = 0; k < gi.paint_np; k++)
-                                pr_.r[k] = (ss_rrect){ (int64_t)gi.pp[k][0] + q.org_x, (int64_t)gi.pp[k][1] + q.org_y, (int64_t)gi.pp[k][2] + q.org_x, (int64_t)gi.pp[k][3] + q.org_y };
-                            if (ss_visrgn_intersect && !ss_visrgn_intersect(&t->vis, &pr_)) pixel_stop(api, pre, "the visible region of the window cut by the update region has more rectangles than this runtime keeps (decision 0247)");
-                        }
-                    }
-                    t->clip = ss_visrgn_bounds(&t->vis);
-                    t->has_vis = !ss_visrgn_equal_rect(&t->vis, t->clip);
-                }
-            }
-        }
-        t->is_window = 1;
-        surf = ss_raster_window_surface(t->lid, (uint32_t)(w > 0 ? w : 0), (uint32_t)(ht > 0 ? ht : 0));
-        if (!surf) {
-            if (w <= 0 || ht <= 0) {
-                /* a window with no area has an empty surface and an empty visible region: nothing can be drawn */
-                memset(&t->s, 0, sizeof t->s);
-                t->hidden = 1;
-                return;
-            }
-            pixel_stop(api, pre, "the drawing surface of the top-level window cannot be made (a size above 16384 or no memory)");
-        }
-        t->s = *surf;
-        {
-            /* decision 0244: a window whose frame is extended into the client area (DwmExtendFrameIntoClientArea) has a surface whose fourth byte is an alpha that the DWM composes (ss_desk.c), so a plain SRCCOPY from a 32-bit
-             * DIB copies it like it copies the unused byte between two DIB sections (keep_x, decision 0111). Another window's surface has no such byte. */
-            int32_t fm[4];
-
-            if (gi.kind != SS_GDC_K_SCREEN && ss_win_frame_margins && ss_win_frame_margins(q.root, fm)) t->s.keep_x = 1;
-        }
-        ss_r_clip(&t->clip, &(ss_rrect){ 0, 0, (int64_t)t->s.width, (int64_t)t->s.height });
-        return;
+        if (!ss_gdc_dc_info(h, &gi)) return target_fail(why, whyn, "the DC is not live");
+        if (gi.kind != SS_GDC_K_SCREEN) return target_window(&gi, t, why, whyn);
+        if (!ss_win_dc_query) return target_fail(why, whyn, "no window table is linked: the screen DC has no surface");
+        ss_win_dc_query(SS_DESKTOP_HANDLE, &q);
+        t->lid = 0;
+        t->clip.x0 = 0;
+        t->clip.y0 = 0;
+        t->clip.x1 = q.root_cx;
+        t->clip.y1 = q.root_cy;
+        t->org[0] = t->org[1] = 0;
+        t->ext[0] = q.root_cx;
+        t->ext[1] = q.root_cy;
+        return target_surface(t, &gi, &q, why, whyn);
     }
-    case DCK_DELETED: snprintf(why, sizeof why, "%s was deleted by DeleteDC: the page does not say what the call returns for it", role); break;
-    default: snprintf(why, sizeof why, "%s is not a DC of this runtime (NULL, a number never issued or another kind of handle): the page does not define it", role); break;
+    case DCK_DELETED: snprintf(why, whyn, "%s was deleted by DeleteDC: the page does not say what the call returns for it", role); return 0;
+    default: snprintf(why, whyn, "%s is not a DC of this runtime (NULL, a number never issued or another kind of handle): the page does not define it", role); return 0;
     }
-    pixel_stop(api, pre, why);
 }
 
-/* Decision 0126: the application-defined clip region of the DC `h` (device units of the DC: the origin of the DC in its surface is added) intersected with the visible rectangle of the target: `has_app_clip` and the
- * pieces. A region with no piece (an empty one) leaves nothing to draw. */
-static void apply_app_clip(uint64_t h, target *t)
+static void get_target0(const char *api, const char *pre, uint64_t h, const char *role, target *t)
 {
-    gdi_dc *dc = NULL;
+    char why[420];
+
+    if (!target_try(h, role, t, why, sizeof why)) pixel_stop(api, pre, why);
+}
+
+/* Decision 0126: the application-defined clip region of the DC `dc` (device units of the DC: the origin of the DC in its surface is added) intersected with the visible rectangle of the target: `has_app_clip` and the
+ * pieces. A region with no piece (an empty one) leaves nothing to draw. `dc` is NULL for a window itself: the visible region alone is the clip. */
+static int apply_app_clip(const gdi_dc *dc, target *t, char *why, size_t whyn)
+{
     uint32_t k;
 
     t->has_app_clip = 0;
     t->npieces = 0;
-    if (dc_class(h, &dc) != DCK_MEM) dc = screen_state("pixel", h);
     if (!dc || !dc->clip.has) {
         if (t->has_vis) {
             /* decision 0142: the visible region alone is the clip */
             t->has_app_clip = 1;
             for (k = 0; k < t->vis.n; k++) t->pieces[t->npieces++] = t->vis.r[k];
         }
-        return;
+        return 1;
     }
     t->has_app_clip = 1;
     for (k = 0; k < dc->clip.n; k++) {
@@ -2289,16 +2319,83 @@ static void apply_app_clip(uint64_t h, target *t)
 
             ss_r_clip(&q, &t->vis.r[v]);
             if (ss_r_empty(&q)) continue;
-            if (t->npieces == SS_VISRGN_MAX) pixel_stop("clip", "the clip of a window DC", "the application-defined clipping region cut by the visible region of the window has more pieces than this runtime keeps (decision 0142)");
+            if (t->npieces == SS_VISRGN_MAX) return target_fail(why, whyn, "the application-defined clipping region cut by the visible region of the window has more pieces than this runtime keeps (decision 0142)");
             t->pieces[t->npieces++] = q;
         }
     }
+    return 1;
+}
+
+/* The DC whose application-defined clipping region applies to the target of `h`: a memory DC, or the attribute state of a window / screen DC. */
+static gdi_dc *app_clip_dc(uint64_t h)
+{
+    gdi_dc *dc = NULL;
+
+    if (dc_class(h, &dc) != DCK_MEM) dc = screen_state("pixel", h);
+    return dc;
 }
 
 static void get_target(const char *api, const char *pre, uint64_t h, const char *role, target *t)
 {
+    char why[420];
+
     get_target0(api, pre, h, role, t);
-    apply_app_clip(h, t);
+    if (!apply_app_clip(app_clip_dc(h), t, why, sizeof why)) pixel_stop("clip", "the clip of a window DC", why);
+}
+
+/* The target of the Direct2D / GDI+ calls (ss_d2d.c, ss_gdiplus.c): the DC `h`, or with `hwnd` the window `h` itself. It has the clip of the drawing calls of this file (the visible region of
+ * a window, decision 0142, and the application-defined region, decision 0126): the pieces in out->pieces when out->has_pieces, else the rectangle out->clip. A DC that cannot be drawn on
+ * answers 0 (the caller reports NotImplemented or an invalid argument; nothing is stopped). */
+int ss_gdi_gfx_target(uint64_t h, int hwnd, ss_gfx_target *out)
+{
+    target t;
+    ss_gdc_info gi;
+    char why[420];
+
+    memset(out, 0, sizeof *out);
+    if (hwnd) {
+        memset(&gi, 0, sizeof gi);
+        memset(&t, 0, offsetof(target, vis));
+        t.vis.n = 0;
+        gi.kind = SS_GDC_K_WINDOW;
+        gi.hwnd = h;
+        if (!target_window(&gi, &t, why, sizeof why)) return 0;
+    } else if (!target_try(h, "the DC", &t, why, sizeof why)) {
+        return 0;
+    }
+    if (!apply_app_clip(hwnd ? NULL : app_clip_dc(h), &t, why, sizeof why)) return 0;
+    if (!t.is_window && !ss_r_direct(&t.s)) return 0;
+    if (t.is_window && (!t.s.width || !t.s.height)) return 0;
+    out->surf = t.s;
+    out->clip = t.hidden ? (ss_rrect){0} : t.clip;
+    out->x = t.org[0];
+    out->y = t.org[1];
+    out->lid = t.lid;
+    out->window = t.is_window;
+    out->width = t.ext[0] > 0 ? (uint32_t)t.ext[0] : 0u;
+    out->height = t.ext[1] > 0 ? (uint32_t)t.ext[1] : 0u;
+    out->has_pieces = t.has_app_clip;
+    out->npieces = t.npieces;
+    memcpy(out->pieces, t.pieces, sizeof t.pieces[0] * t.npieces);
+    return 1;
+}
+
+uint32_t ss_gdi_gfx_clip(const ss_gfx_target *t, const ss_rrect **list)
+{
+    if (!t->has_pieces) {
+        *list = &t->clip;
+        return 1;
+    }
+    *list = t->pieces;
+    return t->npieces;
+}
+
+int ss_gdi_gfx_inside(const ss_gfx_target *t, int64_t x, int64_t y)
+{
+    if (!t->has_pieces) return 1;
+    for (uint32_t i = 0; i < t->npieces; i++)
+        if (x >= t->pieces[i].x0 && x < t->pieces[i].x1 && y >= t->pieces[i].y0 && y < t->pieces[i].y1) return 1;
+    return 0;
 }
 
 /* The attribute state of the DC of a target: a memory DC's, or the screen state of a window / screen DC (ss_gdi.c keeps one for every live GetDC handle: the attribute calls made it, or the defaults). */
@@ -5408,6 +5505,7 @@ typedef struct {
     int64_t ox, oy;                         /* the pen of the glyph (1/256 pixel units, device): the origin, the baseline */
     ss_redge *e;
     uint32_t n, cap;
+    const char *error;
 } tf_draw;
 
 static const tf_mat tf_ident = { 16384, 0, 0, 16384, 0, 0 };
@@ -5471,12 +5569,12 @@ static int64_t tf_run_width(const char *api, const text_font *f, uint64_t s, int
 
 static void td_edge(tf_draw *d, int64_t x0, int64_t y0, int64_t x1, int64_t y1)
 {
-    if (y0 == y1) return;
+    if (y0 == y1 || d->error) return;
     if (d->n == d->cap) {
         uint32_t nc = d->cap ? 2u * d->cap : 256u;
         ss_redge *p = realloc(d->e, (size_t)nc * sizeof *p);
 
-        if (!p) ss_stop(d->api, "out of memory for the outline of a glyph");
+        if (!p) { d->error = "out of memory for the outline of a glyph"; return; }
         d->e = p;
         d->cap = nc;
     }
@@ -5571,7 +5669,7 @@ static void td_simple(tf_draw *d, uint64_t at, uint32_t nc, const tf_mat *m)
     p += 2u * nc;
     p += 2u + tf_u(api, f, p, 2);
     blk = malloc((size_t)np * (4 * sizeof(int64_t) + 1));
-    if (!blk) ss_stop(api, "out of memory for the outline of a glyph");
+    if (!blk) { d->error = "out of memory for the outline of a glyph"; return; }
     xs = blk;
     ys = xs + np;
     X = ys + np;
@@ -5619,7 +5717,8 @@ static void td_simple(tf_draw *d, uint64_t at, uint32_t nc, const tf_mat *m)
 
         if (e < k || e >= np) {
             free(blk);
-            ss_stop(api, "the endPtsOfContours of a glyph are not increasing (the glyph data is damaged)");
+            d->error = "the endPtsOfContours of a glyph are not increasing (the glyph data is damaged)";
+            return;
         }
         td_contour(d, X + k, Y + k, fl + k, e - k + 1);
         k = e + 1;
@@ -5654,8 +5753,8 @@ static void td_composite(tf_draw *d, uint64_t at, const tf_mat *m, int depth)
             a2 = (int8_t)tf_u(api, f, p + 1, 1);
             p += 2;
         }
-        if (!(flags & 2)) ss_stop(api, "a composite glyph is placed by point matching (ARGS_ARE_XY_VALUES clear): not modelled");
-        if (flags & 0x800) ss_stop(api, "a composite glyph scales its component offset (SCALED_COMPONENT_OFFSET): not modelled");
+        if (!(flags & 2)) { d->error = "a composite glyph is placed by point matching (ARGS_ARE_XY_VALUES clear): not modelled"; return; }
+        if (flags & 0x800) { d->error = "a composite glyph scales its component offset (SCALED_COMPONENT_OFFSET): not modelled"; return; }
         c = tf_ident;
         c.dx = a1;
         c.dy = a2;
@@ -5680,7 +5779,7 @@ static void td_composite(tf_draw *d, uint64_t at, const tf_mat *m, int depth)
         r.dx = tf_rdiv(m->a * c.dx + m->c * c.dy, 16384) + m->dx;
         r.dy = tf_rdiv(m->b * c.dx + m->d * c.dy, 16384) + m->dy;
         td_glyph(d, g, &r, depth + 1);
-    } while (flags & 0x20);
+    } while (!d->error && (flags & 0x20));
 }
 
 /* The edges of glyph g (the empty glyph of a space adds none). Depth counts the nesting of composites. */
@@ -5691,7 +5790,8 @@ static void td_glyph(tf_draw *d, uint32_t g, const tf_mat *m, int depth)
     uint64_t at, end;
     int64_t nc;
 
-    if (depth > 8) ss_stop(api, "a composite glyph nests more than 8 components deep (not modelled)");
+    if (d->error) return;
+    if (depth > 8) { d->error = "a composite glyph nests more than 8 components deep (not modelled)"; return; }
     at = f->glyf + tf_loca(api, f, g);
     end = f->glyf + tf_loca(api, f, g + 1);
     if (end <= at) return;
@@ -5709,12 +5809,13 @@ static ss_rrect rect_union(ss_rrect a, ss_rrect b)
 
 /* The coverage of the edges of d (the glyph's pen is d->ox, d->oy) blended into the target with the text colour fg. The mask is the pixel box of the
  * edges; wr grows by the box and n by the pixels written. */
-static void td_paint(const char *api, tf_draw *d, target *t, uint32_t fg, uint64_t *n, ss_rrect *wr)
+static int td_mask(tf_draw *d, ss_rrect *box, uint8_t **out)
 {
     int64_t mnx = INT64_MAX, mny = INT64_MAX, mxx = INT64_MIN, mxy = INT64_MIN, bx0, by0, bw, bh;
     uint8_t *mask;
 
-    if (d->n == 0) return;
+    *out = NULL;
+    if (d->n == 0) return 1;
     for (uint32_t i = 0; i < d->n; i++) {
         const ss_redge *q = &d->e[i];
 
@@ -5731,7 +5832,7 @@ static void td_paint(const char *api, tf_draw *d, target *t, uint32_t fg, uint64
     by0 = tf_fdiv(mny, TF_FP);
     bw = tf_cdiv(mxx, TF_FP) - bx0;
     bh = tf_cdiv(mxy, TF_FP) - by0;
-    if (bw <= 0 || bh <= 0) return;
+    if (bw <= 0 || bh <= 0) return 1;
     for (uint32_t i = 0; i < d->n; i++) {
         d->e[i].x0 -= bx0 * TF_FP;
         d->e[i].x1 -= bx0 * TF_FP;
@@ -5739,14 +5840,142 @@ static void td_paint(const char *api, tf_draw *d, target *t, uint32_t fg, uint64
         d->e[i].y1 -= by0 * TF_FP;
     }
     mask = calloc((size_t)bw * (size_t)bh, 1);
-    if (!mask) ss_stop(api, "out of memory for the coverage of a glyph");
+    if (!mask) return 0;
     if (!ss_r_cover(d->e, d->n, (uint32_t)bw, (uint32_t)bh, mask)) {
         free(mask);
-        ss_stop(api, "out of memory for the coverage of a glyph");
+        return 0;
     }
-    EACH_CLIP(*t, *n += ss_r_text_blend(&t->s, CL_, bx0, by0, (uint32_t)bw, (uint32_t)bh, mask, fg));
-    *wr = rect_union(*wr, (ss_rrect){ bx0, by0, bx0 + bw, by0 + bh });
+    *box = (ss_rrect){bx0, by0, bx0 + bw, by0 + bh};
+    *out = mask;
+    return 1;
+}
+
+static void td_paint(const char *api, tf_draw *d, target *t, uint32_t fg, uint64_t *n, ss_rrect *wr)
+{
+    ss_rrect box;
+    uint8_t *mask;
+
+    if (!td_mask(d, &box, &mask)) ss_stop(api, "out of memory for the coverage of a glyph");
+    if (!mask) return;
+    EACH_CLIP(*t, *n += ss_r_text_blend(&t->s, CL_, box.x0, box.y0, (uint32_t)(box.x1 - box.x0),
+                                      (uint32_t)(box.y1 - box.y0), mask, fg));
+    *wr = rect_union(*wr, box);
     free(mask);
+}
+
+const char *ss_gdi_gfx_font_name(unsigned index)
+{
+    return index < sizeof text_seed_rows / sizeof text_seed_rows[0] ? text_seed_rows[index].face : NULL;
+}
+
+int ss_gdi_gfx_find_font(const uint16_t *name)
+{
+    for (unsigned i = 0; ; i++) {
+        const char *face = ss_gdi_gfx_font_name(i);
+        unsigned j = 0;
+
+        if (!face) break;
+        while (face[j] && ss_w_fold(name[j]) == ss_w_fold((uint8_t)face[j])) j++;
+        if (!face[j] && !name[j]) return (int)i;
+    }
+    return -1;
+}
+
+static int64_t gfx_advance(const text_font *f, uint32_t ch, uint32_t *glyph)
+{
+    const char *api = "GfxText";
+    *glyph = tf_glyph(api, f, ch == '\t' ? ' ' : ch);
+    if (!*glyph) *glyph = tf_glyph(api, f, '?');
+    return (ch == '\t' ? 4 : 1) * tf_adv(api, f, *glyph);
+}
+
+int ss_gdi_gfx_text(unsigned face, unsigned weight, float size, uint64_t text, uint32_t len,
+                    ss_gfx_text_flow flow, ss_gfx_text_metrics *metrics,
+                    int64_t x, int64_t y, ss_gfx_glyph glyph, void *ctx)
+{
+    static const char api[] = "GfxText";
+    text_font f = {0};
+    const text_seed_row *row;
+    const uint8_t *data;
+    uint64_t bytes;
+    int64_t asc, line_height;
+    uint32_t start = 0;
+    ss_gfx_text_metrics m = {0};
+    tf_draw d = {0};
+    int ok = 1;
+
+    if (!ss_gdi_gfx_font_name(face) || !(size >= 1 && size <= 256) || len > 65535 ||
+        !(flow.max_width >= 0 && flow.max_width < 2147483647.0f) || flow.align > 2) return 0;
+    row = &text_seed_rows[face];
+    if (!tf_file(weight >= 600 && row->bold ? row->bold : row->file, &data, &bytes, &f.owned)) return 0;
+    tf_open(api, data, bytes, &f);
+    f.ppem = (int32_t)(size + 0.5f);
+    asc = tf_scale(&f, (int64_t)tf_u(api, &f, f.os2 + 74, 2));
+    line_height = tf_height(api, &f);
+    if (glyph) tf_outlines(api, &f);
+    d.api = api;
+    d.f = &f;
+    for (;;) {
+        uint32_t end = start, next = start, last_break = start;
+        int64_t pen = 0, visible = 0, break_pen = 0, break_visible = 0;
+
+        while (end < len) {
+            uint32_t ch = (uint32_t)ss_ld(text + 2u * end, 2), g;
+            if (ch == '\r' || ch == '\n') {
+                next = end + 1;
+                if (ch == '\r' && next < len && ss_ld(text + 2u * next, 2) == '\n') next++;
+                break;
+            }
+            int64_t advance = gfx_advance(&f, ch, &g);
+            int space = ch == ' ' || ch == '\t';
+            if (flow.wrap && !space && end > start && pen + advance > flow.max_width) {
+                if (last_break > start) {
+                    end = last_break; pen = break_pen; visible = break_visible;
+                }
+                next = end;
+                break;
+            }
+            pen += advance;
+            end++;
+            next = end;
+            if (space) { last_break = end; break_pen = pen; break_visible = visible; }
+            else visible = pen;
+        }
+        float left = flow.align ? (flow.max_width - (float)visible) / (flow.align == 1 ? 1 : 2) : 0;
+        if (!m.lines || left < m.left) m.left = left;
+        if (visible > m.width) m.width = (float)visible;
+        if (pen > m.width_trailing) m.width_trailing = (float)pen;
+        m.lines++;
+
+        if (glyph) {
+            int64_t pos = x + (int64_t)(left < 0 ? left - 0.5 : left + 0.5);
+            for (uint32_t i = start; i < end; i++) {
+                uint32_t ch = (uint32_t)ss_ld(text + 2u * i, 2), g;
+                int64_t advance = gfx_advance(&f, ch, &g);
+                if (ch == ' ' || ch == '\t') { pos += advance; continue; }
+                ss_rrect box;
+                uint8_t *mask;
+
+                d.ox = pos * TF_FP;
+                d.oy = (y + (m.lines - 1) * line_height + asc) * TF_FP;
+                d.n = 0;
+                td_glyph(&d, g, &tf_ident, 0);
+                if (d.error || !td_mask(&d, &box, &mask)) { ok = 0; break; }
+                if (mask) {
+                    glyph(ctx, box.x0, box.y0, (uint32_t)(box.x1 - box.x0), (uint32_t)(box.y1 - box.y0), mask);
+                    free(mask);
+                }
+                pos += advance;
+            }
+        }
+        if (!ok || end == len) break;
+        start = next;
+    }
+    m.height = (float)(m.lines * line_height);
+    if (metrics) *metrics = m;
+    free(d.e);
+    free(f.owned);
+    return ok;
 }
 
 static void clip_target(target *t, ss_rrect r)
@@ -5822,6 +6051,10 @@ static void text_draw(const char *api, uint64_t hdc, int64_t x, int64_t y, uint6
         d.oy = (cell.y0 + asc) * TF_FP;
         d.n = 0;
         td_glyph(&d, g, &id, 0);
+        if (d.error) {
+            free(d.e);
+            ss_stop(api, d.error);
+        }
         td_paint(api, &d, &t, dc->text, &n, &wr);
         pen += tf_adv(api, f, g);
     }
