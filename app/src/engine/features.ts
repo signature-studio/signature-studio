@@ -10,7 +10,7 @@
 //  - OPFS FileSystemFileHandle (WEB-04): the engine keeps its files there. createSyncAccessHandle exists only in a Worker, so the page cannot check it and the engine Worker is where it is used.
 //  - Web Locks, navigator.locks (WEB-06): the session lock that keeps a second tab from running the engine on the same files (start-state.ts).
 // The function takes the global object as a parameter so that the unit tests can describe a browser that lacks one of them.
-import { GL_MIN_TEXTURE_SIZE, webgl2Probe } from './desk-gl.ts';
+import { GL_MIN_TEXTURE_SIZE, webgl2Probe, type GlProbe, type GlProbeSurface } from './desk-gl.ts';
 
 /** the name of the feature that a page without SharedArrayBuffer (or not cross-origin isolated) lacks: the boot reports that failure with its own kind */
 export const SHARED_MEMORY_FEATURE = 'SharedArrayBuffer (cross-origin isolated page)';
@@ -20,10 +20,18 @@ export interface Feature {
   ok: boolean;
   detail: string;
 }
+/** the WebGL2 probes the feature check made (null: not made); the capability report reads them, so that no context is made twice */
+export interface Webgl2Probes {
+  /** the canvas of the page: the last canvas probe made */
+  canvas: GlProbe | null;
+  /** an OffscreenCanvas, the surface the engine Worker draws the desktop on */
+  offscreen: GlProbe | null;
+}
 export interface FeatureReport {
   ok: boolean;
   features: Feature[];
   missing: Feature[];
+  webgl2: Webgl2Probes;
 }
 
 export interface FeatureEnv {
@@ -48,26 +56,51 @@ function has(v: unknown): boolean {
   return typeof v === 'function';
 }
 
-/** WEB-04: the WebGL2 context of a canvas, with the largest texture the desktop needs (the probe of desk-gl.ts) */
-function webgl2Feature(doc: FeatureEnv['document']): Feature {
-  const createElement = doc?.createElement;
-  if (typeof createElement !== 'function')
+/** a fresh canvas of the page asked for WebGL2 with `attrs` (none given: the probe's own attributes); null when the page cannot make a canvas */
+export function probeWebgl2Canvas(env: FeatureEnv, attrs?: WebGLContextAttributes): GlProbe | null {
+  const createElement = env.document?.createElement;
+  if (typeof createElement !== 'function') return null;
+  return webgl2Probe(() => createElement.call(env.document, 'canvas') as unknown as GlProbeSurface, attrs);
+}
+
+/** an OffscreenCanvas asked for WebGL2 (the surface the engine Worker draws on); null when the browser has no OffscreenCanvas */
+export function probeWebgl2Offscreen(env: FeatureEnv): GlProbe | null {
+  const Offscreen = env.OffscreenCanvas;
+  if (typeof Offscreen !== 'function') return null;
+  return webgl2Probe(() => new (Offscreen as new (w: number, h: number) => GlProbeSurface)(1, 1));
+}
+
+/**
+ * WEB-04 / #3331: the WebGL2 context the desktop needs. Tried in order, and the first usable one decides: a canvas with the probe's attributes, a canvas with the default attributes, then an OffscreenCanvas.
+ * The probes are kept in `probes` as they are made, so the failure report can read them.
+ */
+function webgl2Feature(env: FeatureEnv, probes: Webgl2Probes): Feature {
+  const tried: string[] = [];
+  const attempt = (how: string, probe: GlProbe | null): GlProbe | null => {
+    if (probe) tried.push(`${how}: ${probe.reason}`);
+    return probe?.usable ? probe : null;
+  };
+  const canvas = (attrs?: WebGLContextAttributes): GlProbe | null => (probes.canvas = probeWebgl2Canvas(env, attrs));
+  const offscreen = (): GlProbe | null => (probes.offscreen = probeWebgl2Offscreen(env));
+  const found =
+    attempt('a canvas', canvas()) ??
+    attempt('a canvas with the default attributes', canvas({})) ??
+    attempt('an OffscreenCanvas', offscreen());
+  if (found)
     return {
       name: 'WebGL2',
-      ok: false,
-      detail: 'document.createElement is missing, so no canvas can be probed for WebGL2',
+      ok: true,
+      detail: `a WebGL2 context (${found.reason}), with textures of at least ${GL_MIN_TEXTURE_SIZE} texels`,
     };
-  const usable = webgl2Probe(() => createElement.call(doc, 'canvas') as HTMLCanvasElement).usable;
   return {
     name: 'WebGL2',
-    ok: usable,
-    detail: usable
-      ? `a WebGL2 context with textures of at least ${GL_MIN_TEXTURE_SIZE} texels`
-      : `missing, or its largest texture is under ${GL_MIN_TEXTURE_SIZE} texels; the desktop is presented with WebGL2 and no other picture is drawn`,
+    ok: false,
+    detail: `missing, or its largest texture is under ${GL_MIN_TEXTURE_SIZE} texels; the desktop is presented with WebGL2 and no other picture is drawn; tried: ${tried.join('; ') || 'no canvas and no OffscreenCanvas to try'}`,
   };
 }
 
 export function detectFeatures(env: FeatureEnv = globalThis as unknown as FeatureEnv): FeatureReport {
+  const webgl2: Webgl2Probes = { canvas: null, offscreen: null };
   const wa = env.WebAssembly;
   const jspi = !!wa && has(wa.Suspending) && has(wa.promising);
   const missingJspi = [
@@ -136,7 +169,7 @@ export function detectFeatures(env: FeatureEnv = globalThis as unknown as Featur
         ? 'present, and the page is cross-origin isolated'
         : `missing: ${sharedMemoryWhy}; the engine takes its input through a SharedArrayBuffer`,
     },
-    webgl2Feature(env.document),
+    webgl2Feature(env, webgl2),
     {
       name: 'OPFS (FileSystemFileHandle)',
       ok: has(env.FileSystemFileHandle),
@@ -153,7 +186,7 @@ export function detectFeatures(env: FeatureEnv = globalThis as unknown as Featur
     },
   ];
   const missing = features.filter((f) => !f.ok);
-  return { ok: missing.length === 0, features, missing };
+  return { ok: missing.length === 0, features, missing, webgl2 };
 }
 
 /** the features without which the real engine cannot run at all: every feature above (since desk2 the page has no display method that needs no OffscreenCanvas) */
@@ -163,7 +196,7 @@ export function blockingMissing(report: FeatureReport): Feature[] {
 
 export function describeMissing(missing: readonly Feature[]): { what: string; where: string } {
   return {
-    what: `This browser lacks what the FL engine needs: ${missing.map((f) => `${f.name} - ${f.detail}`).join('; ')}. The app was measured with Chrome 156 (V8 15.6) only.`,
+    what: `This browser lacks what the FL engine needs: ${missing.map((f) => `${f.name} - ${f.detail}`).join('; ')}.`,
     where: 'feature check (before any download)',
   };
 }

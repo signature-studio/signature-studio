@@ -455,7 +455,10 @@ function onEngine(m: EngineToRender): void {
 function makeDeskPresenter(scene: boolean): GlDeskPresenter {
   if (!scene) throw new Error('this engine build has no scene description (ss_desk_scene)');
   const probe = webgl2Probe(() => new OffscreenCanvas(1, 1) as unknown as GlSurface);
-  if (!probe.usable) throw new Error(`no usable WebGL2 (a largest texture of at least ${GL_MIN_TEXTURE_SIZE})`);
+  if (!probe.usable)
+    throw new Error(
+      `no usable WebGL2 (${probe.reason}; the desktop needs textures of at least ${GL_MIN_TEXTURE_SIZE} texels)`,
+    );
   const memFn = (): ArrayBufferLike | null => memory;
   const gl = new GlDeskPresenter(canvas as unknown as GlSurface, engineApi, memFn, undefined, {
     partialScissor: probe.software,

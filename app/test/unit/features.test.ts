@@ -143,6 +143,54 @@ describe('detectFeatures', () => {
     expect(r.missing.map((f) => f.name)).toEqual(['WebGL2']);
   });
 
+  it('passes through the canvas with the default attributes when the canvas refuses the probe attributes (#3331)', () => {
+    const canvas = (_kind: string, attrs?: WebGLContextAttributes) =>
+      attrs?.failIfMajorPerformanceCaveat !== false ? gl() : null;
+    const r = detectFeatures({ ...full(), document: { createElement: () => ({ getContext: canvas }) } });
+    expect(r.ok).toBe(true);
+    expect(r.webgl2.canvas).toMatchObject({ context: true, usable: true, maxTexture: 16384 });
+    expect(r.webgl2.offscreen).toBeNull();
+  });
+  it('passes through an OffscreenCanvas when neither canvas gives a usable WebGL2 (the surface the engine Worker draws on)', () => {
+    class Offscreen {
+      getContext(kind: string) {
+        return kind === 'webgl2' ? gl() : null;
+      }
+    }
+    const r = detectFeatures({ ...full(), document: canvasWith(null), OffscreenCanvas: Offscreen });
+    expect(r.ok).toBe(true);
+    expect(r.webgl2.offscreen).toMatchObject({ context: true, usable: true, maxTexture: 16384 });
+  });
+  it('names each try and what it got in the detail: the status of a refused context, the texture size, and an exception (#3331)', () => {
+    class Broken {
+      constructor() {
+        throw new Error('no OffscreenCanvas here');
+      }
+    }
+    const canvas = () => {
+      let listener: ((ev: Event) => void) | undefined;
+      return {
+        addEventListener: (_t: string, fn: (ev: Event) => void) => {
+          listener = fn;
+        },
+        getContext: (_kind: string, attrs?: WebGLContextAttributes) => {
+          if (attrs?.failIfMajorPerformanceCaveat !== false) return gl(4096);
+          listener?.({ statusMessage: 'GPU process was killed' } as unknown as Event);
+          return null;
+        },
+      };
+    };
+    const r = detectFeatures({ ...full(), document: { createElement: canvas }, OffscreenCanvas: Broken });
+    expect(r.ok).toBe(false);
+    const detail = r.missing[0]!.detail;
+    expect(detail).toContain('under 8192 texels');
+    expect(detail).toContain('a canvas: getContext returned null (statusMessage: GPU process was killed)');
+    expect(detail).toContain('a canvas with the default attributes: largest texture 4096 texels');
+    expect(detail).toContain(
+      'an OffscreenCanvas: the request for a WebGL2 context threw: Error: no OffscreenCanvas here',
+    );
+  });
+
   it('blocks a browser without OPFS FileSystemFileHandle, before the downloads (WEB-04)', () => {
     const env = full();
     delete env.FileSystemFileHandle;
