@@ -4990,10 +4990,50 @@ static void test_host_open_refused(void)
     fclose(tmp);
 }
 
+static uint64_t call_get_file_attributes(const char *path)
+{
+    uint16_t w[260];
+    to_utf16(path, w, 260u);
+    R[1] = (uint64_t)(uintptr_t)w;
+    ss_imp_GetFileAttributesW();
+    return R[0];
+}
+
+/* Issue #3114: the Shared folder of the install tree exists and ILTools_x64.dll does not, so GetFileAttributesW fails with 2 (the stop line of Maximus). After
+ * ss_vfs_seed_shared_iltools the file answers as a normal file; the other Shared modules stay missing. */
+static void test_shared_iltools_stub(void)
+{
+    static const char dir[] = "C:\\Program Files\\Image-Line\\FL Studio 21\\Shared";
+    static const char iltools[] = "C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\ILTools_x64.dll";
+    static const char blend2d[] = "C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\Blend2D.dll";
+    uint16_t w[260];
+    uint64_t size = 0, wt = 0;
+    unsigned opens = 0;
+
+    to_utf16(dir, w, 260u);
+    CHECK(ss_vfs_make_dirs(w) == 0);
+    CHECK(call_get_file_attributes(iltools) == 0xFFFFFFFFu);
+    CHECK(g_last_err == 2u);
+    CHECK(call_get_file_attributes(blend2d) == 0xFFFFFFFFu);
+    CHECK(g_last_err == 2u);
+
+    ss_vfs_seed_shared_iltools();
+    CHECK(call_get_file_attributes(iltools) == ATTR_NORMAL_);
+    to_utf16(iltools, w, 260u);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 1);
+    CHECK(size == 64u && opens == 0);
+    CHECK(call_get_file_attributes(blend2d) == 0xFFFFFFFFu);
+    CHECK(g_last_err == 2u);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "watch") == 0) {
         test_write_open_is_offered_within_the_path_limit();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "shared") == 0) {
+        test_shared_iltools_stub();
         return 0;
     }
     if (argc > 1 && strcmp(argv[1], "version") == 0) {
@@ -5132,6 +5172,13 @@ fn vfs_empty_files_directories_and_pcm_are_saved() {
 #[test]
 fn vfs_write_open_is_offered_to_the_watch_list_within_the_path_limit() {
     run_vfs_suite("watch");
+}
+
+/// Issue #3114: the ILTools_x64.dll that Maximus probes is a normal file on the volume after ss_vfs_seed_shared_iltools, and the other
+/// Shared modules are still missing (their probes keep the failure of GetFileAttributesW).
+#[test]
+fn vfs_shared_iltools_stub_answers_the_probe_as_a_normal_file_and_nothing_else_changes() {
+    run_vfs_suite("shared");
 }
 
 /// Issue #2285: the state of a lazy file over the 256 MiB limit comes with no bytes and no host read (the save dialog only asks for the state),

@@ -4123,6 +4123,28 @@ int ss_vfs_put_file(const uint16_t *wpath, uint8_t *data, uint64_t size)
     return 0;
 }
 
+/* Issue #3114 (temporary): the file ILTools_x64.dll in the Shared folder of SS_VIRTUAL_SHARED_DIR. Maximus_x64.dll's DllMain asks GetFileAttributesW for it. The module is lifted at
+ * 0x6000000 (lift/harness/b2d2/modules.tsv), but lookup() sees the tree only, so the answer is ERROR_FILE_NOT_FOUND (2) and the run stops at ExitProcess. The file is put here as a normal
+ * file of 64 bytes made at run time, the form of the ASIO driver's stub (ss_asio.c). Nothing goes into the bundle (L-127, L-129). The other Shared modules are not put here. Replaced by the
+ * whole install tree of Issue #2020, which lists this file with the others: this registration goes then. The virtual clock is not moved (as for the lazy files). */
+void ss_vfs_seed_shared_iltools(void)
+{
+    static const char dll_path[] = SS_VIRTUAL_SHARED_DIR "ILTools_x64.dll";
+    uint16_t wp[128];
+    size_t i, n = strlen(dll_path);
+    uint64_t vtime_saved = vtime_now;
+    uint8_t *stub = calloc(1, 64u);
+
+    if (stub) {
+        stub[0] = 'M';
+        stub[1] = 'Z';
+        for (i = 0; i < n; i++) wp[i] = (uint16_t)(unsigned char)dll_path[i];
+        wp[n] = 0;
+        (void)ss_vfs_put_file(wp, stub, 64u);
+    }
+    vtime_now = vtime_saved;
+}
+
 /* The state of a file of the volume, by its UTF-16 guest path: 1 and the size, the number of open handles, the last-write time (FILETIME ticks) and the bytes (valid until the next write; NULL for size 0, and for a lazy
  * file over the 256 MiB limit, whose bytes stay on the host and are not copied); 0 when the path is not a file or does not exist. The path comes from the caller's own record (a path the engine was handed), so a malformed
  * one stops by name as everywhere else in this file. */

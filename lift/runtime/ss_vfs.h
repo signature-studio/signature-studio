@@ -166,6 +166,8 @@ int ss_vfs_file_read_at(const char *api, uint64_t h, uint64_t off, void *dst, si
 int ss_vfs_make_dirs(const uint16_t *wdir);
 int ss_vfs_put_file(const uint16_t *wpath, uint8_t *data, uint64_t size);
 int ss_vfs_file_state(const uint16_t *wpath, uint64_t *size, unsigned *opens, uint64_t *wt, const uint8_t **data);
+/* Issue #3114 (temporary, see ss_vfs.c): puts the file ILTools_x64.dll of the Shared folder on the volume as a normal file. Called before the guest runs. */
+void ss_vfs_seed_shared_iltools(void);
 
 /* Decision 0314 (PROVISIONAL): lazy files of the install tree. The volume keeps the size, attributes and times of a file and asks the HOST for its bytes when the guest reads them; the runtime itself touches no host file.
  *   ss_vfs_lazy_set_reader: the one read function (ctx is passed back). It must copy exactly `n` bytes of the logical byte string of `stream`, starting at `off`, into `dst` and return 1, or return 0 (the guest's request for those bytes fails with ERROR_READ_FAULT, or the write or copy that needed them fails; the run goes on).
