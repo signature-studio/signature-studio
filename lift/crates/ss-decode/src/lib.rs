@@ -298,6 +298,8 @@ pub fn analyze_with_prune(
 ) -> Result<Analysis, String> {
     let spec_at: BTreeMap<u64, &Spec> = specs.iter().map(|s| (s.jmp_va, s)).collect();
     let mut jumptabs: BTreeMap<u64, JumpTable> = BTreeMap::new();
+    // an inline-table jump with an index guard (issue #3368) → the first instruction of its guard chain
+    let mut inline_guards: BTreeMap<u64, u64> = BTreeMap::new();
     let text = Text::from_pe(pe)?;
     let iat: HashSet<u64> = pe
         .imports()
@@ -518,17 +520,25 @@ pub fn analyze_with_prune(
                                 // not an inline table (no `.pdata`, the table is not in the function, no relocated pointers into it): nothing
                                 // is reported, the jump stays unresolved as before
                                 let t = match fm {
-                                    Ok(fm) => {
-                                        jumptab::resolve_inline(pe, fm, relocs.as_ref().expect("set above"), &form, va)
-                                    }
+                                    Ok(fm) => jumptab::resolve_inline(
+                                        pe,
+                                        fm,
+                                        relocs.as_ref().expect("set above"),
+                                        &insns,
+                                        &form,
+                                        va,
+                                    ),
                                     Err(_) => None,
                                 };
-                                if let Some(t) = t {
+                                if let Some((t, guard)) = t {
                                     cl.indirect.move_kind("jmp:unresolved", t.kind_key());
                                     cl.jumptabs += 1;
                                     cl.inline_tables += 1;
                                     for &(_, tg) in &t.cases {
                                         blocks.push_back(tg);
+                                    }
+                                    if let Some(start) = guard {
+                                        inline_guards.insert(va, start);
                                     }
                                     jumptabs.insert(va, t);
                                 }
@@ -637,6 +647,11 @@ pub fn analyze_with_prune(
 
     // MSVC tables (decision 0089): is there a way into the function other than its entry, or into the switch idiom other
     // than through the guard? Both are branch sources whose target lies in a protected range.
+    let inline_idioms: Vec<(u64, u64)> = inline_guards
+        .iter()
+        .filter(|(va, _)| jumptabs.contains_key(va))
+        .map(|(&va, &start)| (start, va))
+        .collect();
     let (foreign, landings) = {
         let mut protected: Vec<(u64, u64, u32, u64)> = Vec::new();
         let mut idioms: Vec<(u64, u64)> = Vec::new();
@@ -671,7 +686,7 @@ pub fn analyze_with_prune(
             }
         }
         protected.sort_unstable();
-        if protected.is_empty() {
+        if protected.is_empty() && inline_idioms.is_empty() {
             (BTreeMap::new(), BTreeMap::new())
         } else {
             let mut sources: Vec<(u64, u64)> = Vec::new();
@@ -699,6 +714,7 @@ pub fn analyze_with_prune(
                 &swapped_idioms,
                 sources.iter().copied(),
             ));
+            landings.extend(jumptab::landings_in_idioms(&inline_idioms, sources.iter().copied()));
             (jumptab::foreign_entries(&protected, sources.iter().copied()), landings)
         }
     };
@@ -712,7 +728,12 @@ pub fn analyze_with_prune(
             let stub = match t.origin {
                 jumptab::Origin::Stub { .. } => jumptab::verify_stub(va, &insns, &block_seen),
                 jumptab::Origin::Annotated => Ok(()),
-                jumptab::Origin::Inline { .. } => jumptab::verify_inline(va, &insns),
+                jumptab::Origin::Inline { .. } => match landings.get(&va) {
+                    Some(&(src, tgt)) => Err(format!(
+                        "the branch at {src:#x} lands at {tgt:#x}, inside the index guard in front of the inline-table jump (the guard is skipped)"
+                    )),
+                    None => jumptab::verify_inline(va, &insns, &functions, inline_guards.get(&va).copied()),
+                },
                 jumptab::Origin::Msvc { from, guard_ja, guard_cmp, function, swapped, entry2, .. } => {
                     let entry = pe.rva_to_va(function);
                     match (foreign.get(&function), landings.get(&va)) {
