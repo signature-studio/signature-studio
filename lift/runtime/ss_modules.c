@@ -475,8 +475,9 @@ static uint64_t ss_rt_proc_lookup(const char *mod, const char *name)
             return SS_RT_PROC_BASE + (uint64_t)RT_PROC_RET_TRUE * SS_RT_PROC_STEP;
         if (strcmp(name, "SetThreadDpiAwarenessContext") == 0)
             return SS_RT_PROC_BASE + (uint64_t)RT_PROC_DPI_CONTEXT * SS_RT_PROC_STEP;
+        /* IsTouchWindow (Windows 7 and later): no window is touch-registered here (RegisterTouchWindow fails), so it answers FALSE. */
         if (strcmp(name, "SetThreadDpiHostingBehavior") == 0 || strcmp(name, "RegisterTouchWindow") == 0 ||
-            strcmp(name, "SetGestureConfig") == 0 || strcmp(name, "GetGestureInfo") == 0 ||
+            strcmp(name, "IsTouchWindow") == 0 || strcmp(name, "SetGestureConfig") == 0 || strcmp(name, "GetGestureInfo") == 0 ||
             strcmp(name, "CloseGestureInfoHandle") == 0 || strcmp(name, "RegisterTouchHitTestingWindow") == 0 ||
             strcmp(name, "EvaluateProximityToRect") == 0 || strcmp(name, "PackTouchHitTestingProximityEvaluation") == 0)
             return SS_RT_PROC_BASE + (uint64_t)RT_PROC_RET_ZERO * SS_RT_PROC_STEP;

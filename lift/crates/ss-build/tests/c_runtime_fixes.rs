@@ -22162,7 +22162,7 @@ int main(void)
     CHECK(h != 0u);
 
     R[1] = h;
-    R[2] = (uint64_t)(uintptr_t)"IsTouchWindow";
+    R[2] = (uint64_t)(uintptr_t)"GetTouchInputInfo";
     ss_imp_GetProcAddress();
     CHECK(R[0] == 0u);
     CHECK(g_last_err == 127u);
@@ -22197,8 +22197,147 @@ fn exit_process_stop_line_carries_the_last_file_attribute_and_proc_address_resul
         concat!(
             r#"STOP ExitProcess: the program asked to end the process (exit code 3); stopped here, not exited; "#,
             r#"GetFileAttributesW("C:\Missing\absent.dll") returned 0xffffffff, GetLastError 3; "#,
-            r#"GetProcAddress("user32.dll", "IsTouchWindow") returned 0x0, GetLastError 127"#,
+            r#"GetProcAddress("user32.dll", "GetTouchInputInfo") returned 0x0, GetLastError 127"#,
         ),
+    );
+}
+
+/// Issue #3114: user32 exports IsTouchWindow (Windows 7 and later), so GetProcAddress returns its stub (FALSE, as RegisterTouchWindow fails here) and
+/// not NULL with ERROR_PROC_NOT_FOUND. An export that is not modelled still answers NULL with 127. ss_load.c and ss_modules.c are linked.
+const C_TOUCH_PROC_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_modules.h"
+#include "ss_load.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+static uint32_t g_last_err;
+static uint16_t g_wbuf[256];
+
+int ss_modules_try_proc(uint64_t va);
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_err = code;
+}
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = ss_w_len(s);
+    uint16_t *out;
+    if (n > maxlen) ss_stop(api, "too long");
+    out = (uint16_t *)malloc((n + 1u) * sizeof(uint16_t));
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof(uint16_t));
+    if (len) *len = n;
+    return out;
+}
+
+static uint64_t wstr(const char *s)
+{
+    size_t n = strlen(s), i;
+
+    for (i = 0; i <= n; i++) g_wbuf[i] = (uint16_t)s[i];
+    return (uint64_t)(uintptr_t)g_wbuf;
+}
+
+int main(void)
+{
+    uint64_t mod, proc;
+
+    R[1] = wstr("user32.dll");
+    ss_imp_LoadLibraryW();
+    mod = R[0];
+    CHECK(mod != 0u);
+
+    R[1] = mod;
+    R[2] = (uint64_t)(uintptr_t)"IsTouchWindow";
+    ss_imp_GetProcAddress();
+    proc = R[0];
+    CHECK(proc != 0u);
+    CHECK(ss_modules_try_proc(proc) == 1);
+    CHECK(R[0] == 0u);
+
+    R[1] = mod;
+    R[2] = (uint64_t)(uintptr_t)"GetTouchInputInfo";
+    ss_imp_GetProcAddress();
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 127u);
+    return 0;
+}
+"#;
+
+#[test]
+fn user32_is_touch_window_answers_false_and_an_unmodelled_export_stays_missing() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_touch_proc_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_TOUCH_PROC_HARNESS).expect("write C touch proc harness");
+
+    let compile = Command::new("cc")
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_load.c"))
+        .arg(runtime_dir.join("ss_modules.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile touch proc test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path).output().expect("run compiled touch proc test");
+
+    assert!(
+        run.status.success(),
+        "touch proc test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
     );
 }
 
