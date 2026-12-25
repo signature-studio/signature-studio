@@ -556,8 +556,8 @@ const L141_HEX_RE = /\b0x[0-9a-f]+\b/gi;
 const L141_DELPHI_CLASS_RE =
   /\b(TMIDIForm|TFruityLoopsMainForm|TPlugListForm|TQuickPopupMenuWindow|TMixerThread_ASIO|TSTBThread)\b/gi;
 const L141_TARGET_CODE_RE =
-  /(vital\.vst3|ilvideo|iltools|quickfontcache|blend2d|flengine|elastique|dsp_ippv2|python312)|(?<![A-Za-z0-9])(serum|maximus|khs|vocodex|lameenc|ilsvg|sytrus|luxeverb)(?![A-Za-z])/gi;
-const L141_FRUITY_LITERAL_RE = /(?<![A-Za-z0-9])(fruity)(?![A-Za-z])/gi;
+  /(vital\.vst3|ilvideo|iltools|quickfontcache|blend2d|flengine|elastique|dsp_ippv2|python312)|(?<![A-Za-z0-9])(serum|maximus|khs|vocodex|lameenc|ilsvg|sytrus|luxeverb)/gi;
+const L141_FRUITY_LITERAL_RE = /(?<![A-Za-z0-9])(fruity)/gi;
 const L141_DLL_OR_VST3_LITERAL_RE = /(?<![A-Za-z0-9_])([A-Za-z0-9][A-Za-z0-9._+-]*\.(?:dll|vst3))(?![A-Za-z0-9_])/gi;
 // Strict exact-versioned Windows system DLL families (zero open alphabetic wildcards).
 const L141_WINDOWS_SYSTEM_DLL_FAMILIES_RE =
@@ -755,9 +755,9 @@ function stripFormatPlaceholdersForDllScan(lit = '') {
   return String(lit ?? '')
     .replace(/%%/g, ' ')
     .replace(/\{\{|\}\}/g, ' ')
-    .replace(/\$\{[^{}]*\}/g, ' ')
-    .replace(/\{[^{}]*\}/g, ' ')
-    .replace(/%(?:[-+ #0']*(?:\*|\d+)?(?:\.(?:\*|\d+))?(?:hh|h|ll|l|j|z|t|L|I64|I32|I)?[diuoxXfFeEgGaAcspnS])/g, ' ');
+    .replace(/\$\{[^{}]*\}/g, '')
+    .replace(/\{[^{}]*\}/g, '')
+    .replace(/%(?:[-+ #0']*(?:\*|\d+)?(?:\.(?:\*|\d+))?(?:hh|h|ll|l|j|z|t|L|I64|I32|I)?[diuoxXfFeEgGaAcspnS])/g, '');
 }
 
 function maskBlockComments(src = '', { isRust = false, isC = false } = {}) {
@@ -989,7 +989,7 @@ function collapseCAdjacentStrings(src = '') {
 }
 
 function collapseRustStaticStrings(src = '') {
-  let out = String(src ?? '');
+  let out = String(src ?? '').replace(/\\\r?\n[ \t]*/g, '');
   for (let pass = 0; pass < 6; pass += 1) {
     const next = out
       .replace(/\b(?:String|Box)::from\s*\(\s*"((?:[^"\\]|\\.)*)"\s*\)/g, '"$1"')
@@ -1359,7 +1359,7 @@ function parsePatchHunkHeadersByFile(patchText = '') {
   return byFile;
 }
 
-function collectPromotedRustCfgTestLines(baseMask, headMask, hunks = []) {
+function collectPromotedMaskedLineNums(baseMask, headMask, hunks = []) {
   if (!baseMask || !headMask || baseMask.maskedLineSet.size === 0) return [];
   const sortedHunks = [...hunks].sort((a, b) => a.bStart - b.bStart);
   const promoted = [];
@@ -1382,7 +1382,7 @@ function collectPromotedRustCfgTestLines(baseMask, headMask, hunks = []) {
       const baseMasked = baseMask.maskedLines[bLine - 1] ?? '';
       const headMasked = headMask.maskedLines[hLine - 1] ?? '';
       if (headMasked.trim() !== '' && headMasked !== baseMasked) {
-        promoted.push(`+${headMasked}`);
+        promoted.push(hLine);
       }
     }
   }
@@ -1452,17 +1452,239 @@ function extractL141ArgsTokens(file, rawLine) {
   return tokens;
 }
 
+function tokenizeL141FullFileLines(maskedLines = [], { isRust = false, isC = false } = {}) {
+  const byLine = new Map();
+  const multilineStrings = [];
+  const ctx = ['code'];
+  let rawHashes = 0;
+  let activeSpan = null;
+  const tplStack = [];
+  for (let idx = 0; idx < maskedLines.length; idx += 1) {
+    const lineNo = idx + 1;
+    const raw = String(maskedLines[idx] ?? '');
+    let code = '';
+    const literals = [];
+    const joinedTemplates = [];
+    let curLit = '';
+    let lastCode = '';
+    for (let i = 0; i < raw.length; i += 1) {
+      const ch = raw[i];
+      const next = raw[i + 1] ?? '';
+      const top = ctx[ctx.length - 1];
+      if (top === '"' || top === "'") {
+        code += ch;
+        if (ch === '\\' && i + 1 < raw.length) {
+          const esc = raw[++i];
+          code += esc;
+          curLit += `\\${esc}`;
+          if (activeSpan) activeSpan.text += `\\${esc}`;
+          continue;
+        }
+        if (ch === '\\' && i + 1 === raw.length) {
+          curLit += '\\';
+          if (activeSpan) activeSpan.text += '\\';
+          continue;
+        }
+        if (ch === top) {
+          literals.push(curLit);
+          curLit = '';
+          ctx.pop();
+          lastCode = ch;
+          if (activeSpan) {
+            if (lineNo > activeSpan.startLine) {
+              const text = isRust
+                ? activeSpan.text.replace(/\\\r?\n[ \t]*/g, '')
+                : isC
+                  ? activeSpan.text.replace(/\\\r?\n/g, '')
+                  : activeSpan.text;
+              multilineStrings.push({ startLine: activeSpan.startLine, endLine: lineNo, text, isTemplate: false });
+            }
+            activeSpan = null;
+          }
+        } else {
+          curLit += ch;
+          if (activeSpan) activeSpan.text += ch;
+        }
+        continue;
+      }
+      if (top === 'raw_rs') {
+        code += ch;
+        if (ch === '"' && raw.slice(i + 1, i + 1 + rawHashes) === '#'.repeat(rawHashes)) {
+          code += '#'.repeat(rawHashes);
+          literals.push(curLit);
+          curLit = '';
+          i += rawHashes;
+          ctx.pop();
+          lastCode = '"';
+          if (activeSpan) {
+            if (lineNo > activeSpan.startLine) {
+              multilineStrings.push({
+                startLine: activeSpan.startLine,
+                endLine: lineNo,
+                text: activeSpan.text,
+                isTemplate: false,
+              });
+            }
+            activeSpan = null;
+          }
+        } else {
+          curLit += ch;
+          if (activeSpan) activeSpan.text += ch;
+        }
+        continue;
+      }
+      if (top === '`') {
+        code += ch;
+        if (ch === '\\' && i + 1 < raw.length) {
+          const esc = raw[++i];
+          code += esc;
+          curLit += `\\${esc}`;
+          if (tplStack.length > 0) tplStack[tplStack.length - 1].text += `\\${esc}`;
+          continue;
+        }
+        if (ch === '`') {
+          literals.push(curLit);
+          curLit = '';
+          ctx.pop();
+          lastCode = '`';
+          const tpl = tplStack.pop();
+          if (tpl) {
+            if (tpl.hasInterp && tpl.text) joinedTemplates.push(tpl.text);
+            if (lineNo > tpl.startLine && tpl.text) {
+              multilineStrings.push({ startLine: tpl.startLine, endLine: lineNo, text: tpl.text, isTemplate: true });
+            }
+          }
+          continue;
+        }
+        if (ch === '$' && next === '{') {
+          literals.push(curLit);
+          curLit = '';
+          code += '{';
+          ctx.push('tpl');
+          i += 1;
+          lastCode = '{';
+          if (tplStack.length > 0) tplStack[tplStack.length - 1].hasInterp = true;
+          continue;
+        }
+        curLit += ch;
+        if (tplStack.length > 0) tplStack[tplStack.length - 1].text += ch;
+        continue;
+      }
+      if (ch === '/' && next === '/') break;
+      if (isRust && (ch === 'r' || (ch === 'b' && next === 'r')) && (i === 0 || !/[A-Za-z0-9_]/.test(raw[i - 1]))) {
+        const rm = /^b?r(#*)"/.exec(raw.slice(i));
+        if (rm) {
+          rawHashes = rm[1].length;
+          code += rm[0];
+          curLit = '';
+          ctx.push('raw_rs');
+          activeSpan = { startLine: lineNo, text: '' };
+          i += rm[0].length - 1;
+          continue;
+        }
+      }
+      if (isRust && ch === "'") {
+        const cm = RUST_CHAR_LIT_RE.exec(raw.slice(i));
+        if (cm) {
+          code += cm[0];
+          i += cm[0].length - 1;
+          lastCode = "'";
+          continue;
+        }
+        code += ch;
+        lastCode = ch;
+        continue;
+      }
+      if (!isRust && !isC && ch === '/' && (lastCode === '' || '=(,[{;:?!&|+-*%^~'.includes(lastCode))) {
+        let r = i + 1;
+        let inCls = false;
+        let closed = false;
+        for (; r < raw.length; r += 1) {
+          if (raw[r] === '\\' && r + 1 < raw.length) {
+            r += 1;
+            continue;
+          }
+          if (raw[r] === '[') inCls = true;
+          else if (raw[r] === ']') inCls = false;
+          else if (raw[r] === '/' && !inCls) {
+            closed = true;
+            break;
+          }
+        }
+        if (closed) {
+          const lit = raw.slice(i, r + 1);
+          code += lit;
+          literals.push(lit.slice(1, -1));
+          i = r;
+          lastCode = '/';
+          continue;
+        }
+      }
+      if (ch === '"' || (!isRust && ch === "'")) {
+        code += ch;
+        curLit = '';
+        ctx.push(ch);
+        activeSpan = { startLine: lineNo, text: '' };
+        continue;
+      }
+      if (!isRust && !isC && ch === '`') {
+        code += ch;
+        curLit = '';
+        ctx.push('`');
+        tplStack.push({ startLine: lineNo, text: '', hasInterp: false });
+        continue;
+      }
+      if (!isRust && !isC && ch === '{') {
+        code += ch;
+        ctx.push('{');
+        lastCode = '{';
+        continue;
+      }
+      if (!isRust && !isC && ch === '}' && (top === 'tpl' || top === '{')) {
+        code += ch;
+        ctx.pop();
+        lastCode = '}';
+        continue;
+      }
+      code += ch;
+      if (!/\s/.test(ch)) lastCode = ch;
+    }
+    const endTop = ctx[ctx.length - 1];
+    if (endTop === '`' || endTop === 'raw_rs') {
+      if (curLit) literals.push(curLit);
+      if (endTop === '`' && tplStack.length > 0) tplStack[tplStack.length - 1].text += '\n';
+      if (endTop === 'raw_rs' && activeSpan) activeSpan.text += '\n';
+    } else if (endTop === '"' || endTop === "'") {
+      if (curLit) literals.push(curLit);
+      const hasLineCont = /(?:^|[^\\])(?:\\\\)*\\$/.test(raw);
+      if ((isRust && endTop === '"') || hasLineCont) {
+        if (activeSpan) activeSpan.text += '\n';
+      } else {
+        ctx.pop();
+        activeSpan = null;
+      }
+    }
+    const trimmed = code.trim();
+    if (trimmed || literals.length > 0 || joinedTemplates.length > 0) {
+      byLine.set(lineNo, { code: trimmed, literals, joinedTemplates });
+    }
+  }
+  return { byLine, multilineStrings };
+}
+
 function stripAndTokenizeL141CodeLines(diffLines = [], { isRust = false, isC = false } = {}) {
   const out = [];
   let inBlock = false;
   let ctx = ['code'];
   let rawHashes = 0;
   let hunkId = 0;
+  let tplStack = [];
   for (const diffLine of diffLines) {
     if (diffLine === null) {
       inBlock = false;
       ctx = ['code'];
       rawHashes = 0;
+      tplStack = [];
       hunkId += 1;
       continue;
     }
@@ -1479,6 +1701,7 @@ function stripAndTokenizeL141CodeLines(diffLines = [], { isRust = false, isC = f
     }
     let code = '';
     const literals = [];
+    const joinedTemplates = [];
     let curLit = '';
     let lastCode = '';
     for (let i = 0; i < raw.length; i += 1) {
@@ -1531,6 +1754,7 @@ function stripAndTokenizeL141CodeLines(diffLines = [], { isRust = false, isC = f
           const esc = raw[++i];
           code += esc;
           curLit += `\\${esc}`;
+          if (tplStack.length > 0) tplStack[tplStack.length - 1].text += `\\${esc}`;
           continue;
         }
         if (ch === '`') {
@@ -1538,6 +1762,8 @@ function stripAndTokenizeL141CodeLines(diffLines = [], { isRust = false, isC = f
           curLit = '';
           ctx.pop();
           lastCode = '`';
+          const tpl = tplStack.pop();
+          if (tpl && tpl.hasInterp && tpl.text) joinedTemplates.push(tpl.text);
           continue;
         }
         if (ch === '$' && next === '{') {
@@ -1547,14 +1773,17 @@ function stripAndTokenizeL141CodeLines(diffLines = [], { isRust = false, isC = f
           ctx.push('tpl');
           i += 1;
           lastCode = '{';
+          if (tplStack.length > 0) tplStack[tplStack.length - 1].hasInterp = true;
           continue;
         }
         curLit += ch;
+        if (tplStack.length > 0) tplStack[tplStack.length - 1].text += ch;
         continue;
       }
       if (ch === '*' && next === '/') {
         code = '';
         literals.length = 0;
+        joinedTemplates.length = 0;
         lastCode = '';
         i += 1;
         continue;
@@ -1624,6 +1853,7 @@ function stripAndTokenizeL141CodeLines(diffLines = [], { isRust = false, isC = f
         code += ch;
         curLit = '';
         ctx.push('`');
+        tplStack.push({ text: '', hasInterp: false });
         continue;
       }
       if (!isRust && !isC && ch === '{') {
@@ -1644,18 +1874,24 @@ function stripAndTokenizeL141CodeLines(diffLines = [], { isRust = false, isC = f
     const endTop = ctx[ctx.length - 1];
     if (endTop === '`' || endTop === 'raw_rs') {
       if (curLit) literals.push(curLit);
+      if (endTop === '`' && tplStack.length > 0) tplStack[tplStack.length - 1].text += '\n';
     } else if (endTop === '"' || endTop === "'") {
       if (curLit) literals.push(curLit);
-      ctx.pop();
+      const hasLineCont = /(?:^|[^\\])(?:\\\\)*\\$/.test(raw);
+      if (!((isRust && endTop === '"') || hasLineCont)) {
+        ctx.pop();
+      }
     }
     const trimmed = code.trim();
-    if (trimmed) out.push({ original: diffLine, code: trimmed, literals, hunkId });
+    if (trimmed || literals.length > 0 || joinedTemplates.length > 0) {
+      out.push({ original: diffLine, code: trimmed, literals, joinedTemplates, hunkId });
+    }
   }
   return out;
 }
 
 function extractL141CodeTargets(
-  { code, literals },
+  { code, literals, joinedTemplates = [] },
   { isJs = false, isC = false, isRust = false, isSsBuild = false } = {},
 ) {
   const decodeLit = (lit) => (isC ? decodeCLiteralEscapes(lit) : isRust ? decodeRustLiteralEscapes(lit) : lit);
@@ -1743,6 +1979,21 @@ function extractL141CodeTargets(
   const scanCode = isC ? collapseCAdjacentStrings(code) : code;
   const scanLits = isC && scanCode !== code ? scanLiteralsFromCode(scanCode, { isRust: false, isC: true }) : literals;
   const tokens = scanSinglePass(scanCode, scanLits);
+  if (joinedTemplates.length > 0) {
+    const tplToks = scanSinglePass('', joinedTemplates);
+    for (const jt of joinedTemplates) {
+      const dec = decodeJsEscapes(jt);
+      for (const m of dec.matchAll(L141_DELPHI_CLASS_RE)) {
+        const hit = (m[1] ?? '').toLowerCase();
+        if (hit) tplToks.push(`delphi:${hit}`);
+      }
+      for (const m of dec.matchAll(L141_TARGET_CODE_RE)) {
+        const hit = (m[1] ?? m[2] ?? '').toLowerCase();
+        if (hit) tplToks.push(`target:${hit}`);
+      }
+    }
+    mergeMaxTokens(tokens, tplToks);
+  }
   if (isRust) {
     const collapsed = collapseRustStaticStrings(code);
     if (collapsed !== code) {
@@ -1758,6 +2009,74 @@ function extractL141CodeTargets(
     }
   }
   return tokens;
+}
+
+function collectTouchedMultilineStringTokens(
+  multilineStrings = [],
+  hunks = [],
+  side = 'head',
+  lineTokenMap = new Map(),
+  opts = {},
+) {
+  if (multilineStrings.length === 0 || hunks.length === 0) return [];
+  const extras = [];
+  for (const span of multilineStrings) {
+    const touched = hunks.some((h) => {
+      const start = side === 'head' ? h.hStart : h.bStart;
+      const count = side === 'head' ? h.hCount : h.bCount;
+      const end = start + Math.max(count, 1) - 1;
+      return start <= span.endLine && end >= span.startLine;
+    });
+    if (!touched) continue;
+    const spanToks = extractL141CodeTargets(
+      {
+        code: '',
+        literals: [span.text],
+        joinedTemplates: span.isTemplate ? [span.text] : [],
+      },
+      opts,
+    );
+    const dec = opts.isRust
+      ? decodeRustLiteralEscapes(span.text)
+      : opts.isC
+        ? decodeCLiteralEscapes(span.text)
+        : decodeJsEscapes(span.text);
+    const extraLitToks = [];
+    for (const m of dec.matchAll(L141_DELPHI_CLASS_RE)) {
+      const hit = (m[1] ?? '').toLowerCase();
+      if (hit) extraLitToks.push(`delphi:${hit}`);
+    }
+    for (const m of dec.matchAll(L141_TARGET_CODE_RE)) {
+      const hit = (m[1] ?? m[2] ?? '').toLowerCase();
+      if (hit) extraLitToks.push(`target:${hit}`);
+    }
+    const existingCounts = new Map();
+    for (const t of spanToks) existingCounts.set(t, (existingCounts.get(t) ?? 0) + 1);
+    for (const t of extraLitToks) {
+      const left = existingCounts.get(t) ?? 0;
+      if (left > 0) existingCounts.set(t, left - 1);
+      else spanToks.push(t);
+    }
+    const lineCounts = new Map();
+    for (let ln = span.startLine; ln <= span.endLine; ln += 1) {
+      for (const t of lineTokenMap.get(ln) ?? []) {
+        lineCounts.set(t, (lineCounts.get(t) ?? 0) + 1);
+      }
+    }
+    const netSpanToks = [];
+    for (const t of spanToks) {
+      const left = lineCounts.get(t) ?? 0;
+      if (left > 0) lineCounts.set(t, left - 1);
+      else netSpanToks.push(t);
+    }
+    if (netSpanToks.length > 0) {
+      extras.push({
+        entry: { original: `+${span.text.replace(/\r?\n/g, ' ').trim()}` },
+        tokens: netSpanToks,
+      });
+    }
+  }
+  return extras;
 }
 
 function extractL141TokensWithMultilineHunks(codeEntries = [], opts = {}) {
@@ -2695,47 +3014,89 @@ export function reviewDiff({
         const isC = /\.(?:c|h|inc)$/i.test(e.file);
         const isJs = !isRust && !isC;
         const isSsBuild = e.file.startsWith('lift/crates/ss-build/');
-        let addedLinesForL141 = addedHunksByFile.get(e.file) ?? [];
-        let removedLinesForL141 = removedHunksByFile.get(e.file) ?? [];
+        const codeOpts = { isJs, isC, isRust, isSsBuild };
         const srcFc = getFileContent(e.file);
-        const headMask = srcFc?.headText ? maskL141ExcludedSpans(srcFc.headText, { isRust, isC }) : null;
-        const baseMask = srcFc?.baseText ? maskL141ExcludedSpans(srcFc.baseText, { isRust, isC }) : null;
-        if (headMask && headMask.maskedLineSet.size > 0) {
-          addedLinesForL141 = [];
-          for (const entry of addedHunksWithNumsByFile.get(e.file) ?? []) {
-            if (entry === null) addedLinesForL141.push(null);
-            else {
-              const lineText =
-                entry.lineNo >= 1 && entry.lineNo <= headMask.maskedLines.length
-                  ? headMask.maskedLines[entry.lineNo - 1]
-                  : entry.line.slice(1);
-              addedLinesForL141.push(`+${lineText}`);
+        const headMask = srcFc?.headText !== undefined ? maskL141ExcludedSpans(srcFc.headText, { isRust, isC }) : null;
+        const baseMask = srcFc?.baseText !== undefined ? maskL141ExcludedSpans(srcFc.baseText, { isRust, isC }) : null;
+        const fileHunks = hunkHeadersByFile.get(e.file) ?? [];
+
+        const buildFullFileSide = (mask, hunksWithNums, side, extraPromoted = []) => {
+          const full = tokenizeL141FullFileLines(mask.maskedLines, { isRust, isC });
+          const entriesForSide = [];
+          let hunkId = 0;
+          for (const item of hunksWithNums) {
+            if (item === null) {
+              hunkId += 1;
+              continue;
+            }
+            const parsed = full.byLine.get(item.lineNo);
+            if (parsed) {
+              entriesForSide.push({
+                original: `${side === 'head' ? '+' : '-'}${mask.maskedLines[item.lineNo - 1] ?? ''}`,
+                code: parsed.code,
+                literals: parsed.literals,
+                joinedTemplates: parsed.joinedTemplates,
+                hunkId,
+                lineNo: item.lineNo,
+              });
             }
           }
+          if (extraPromoted.length > 0) {
+            hunkId += 1;
+            for (const ln of extraPromoted) {
+              const parsed = full.byLine.get(ln);
+              if (parsed) {
+                entriesForSide.push({
+                  original: `+${mask.maskedLines[ln - 1] ?? ''}`,
+                  code: parsed.code,
+                  literals: parsed.literals,
+                  joinedTemplates: parsed.joinedTemplates,
+                  hunkId,
+                  lineNo: ln,
+                });
+              }
+            }
+          }
+          const tokenized = extractL141TokensWithMultilineHunks(entriesForSide, codeOpts);
+          const lineTokenMap = new Map();
+          for (const t of tokenized) {
+            const ln = t.entry.lineNo;
+            if (!ln) continue;
+            if (!lineTokenMap.has(ln)) lineTokenMap.set(ln, []);
+            lineTokenMap.get(ln).push(...t.tokens);
+          }
+          const spanExtras = collectTouchedMultilineStringTokens(
+            full.multilineStrings,
+            fileHunks,
+            side,
+            lineTokenMap,
+            codeOpts,
+          );
+          return [...tokenized, ...spanExtras];
+        };
+
+        let removedTokenized;
+        let addedTokenized;
+        if (headMask) {
+          const promotedHeadLines = collectPromotedMaskedLineNums(baseMask, headMask, fileHunks);
+          addedTokenized = buildFullFileSide(
+            headMask,
+            addedHunksWithNumsByFile.get(e.file) ?? [],
+            'head',
+            promotedHeadLines,
+          );
+          removedTokenized = baseMask
+            ? buildFullFileSide(baseMask, removedHunksWithNumsByFile.get(e.file) ?? [], 'base')
+            : extractL141TokensWithMultilineHunks(
+                stripAndTokenizeL141CodeLines(removedHunksByFile.get(e.file) ?? [], { isRust, isC }),
+                codeOpts,
+              );
+        } else {
+          const removedCode = stripAndTokenizeL141CodeLines(removedHunksByFile.get(e.file) ?? [], { isRust, isC });
+          const addedCode = stripAndTokenizeL141CodeLines(addedHunksByFile.get(e.file) ?? [], { isRust, isC });
+          removedTokenized = extractL141TokensWithMultilineHunks(removedCode, codeOpts);
+          addedTokenized = extractL141TokensWithMultilineHunks(addedCode, codeOpts);
         }
-        if (baseMask && baseMask.maskedLineSet.size > 0) {
-          removedLinesForL141 = [];
-          for (const entry of removedHunksWithNumsByFile.get(e.file) ?? []) {
-            if (entry === null) removedLinesForL141.push(null);
-            else {
-              const lineText =
-                entry.lineNo >= 1 && entry.lineNo <= baseMask.maskedLines.length
-                  ? baseMask.maskedLines[entry.lineNo - 1]
-                  : entry.line.slice(1);
-              removedLinesForL141.push(`-${lineText}`);
-            }
-          }
-          if (headMask) {
-            const promoted = collectPromotedRustCfgTestLines(baseMask, headMask, hunkHeadersByFile.get(e.file) ?? []);
-            if (promoted.length > 0) {
-              addedLinesForL141 = [...addedLinesForL141, null, ...promoted];
-            }
-          }
-        }
-        const removedCode = stripAndTokenizeL141CodeLines(removedLinesForL141, { isRust, isC });
-        const addedCode = stripAndTokenizeL141CodeLines(addedLinesForL141, { isRust, isC });
-        const removedTokenized = extractL141TokensWithMultilineHunks(removedCode, { isJs, isC, isRust, isSsBuild });
-        const addedTokenized = extractL141TokensWithMultilineHunks(addedCode, { isJs, isC, isRust, isSsBuild });
         for (const { item, tokens } of findNetNewTokens(removedTokenized, addedTokenized, (x) => x.tokens)) {
           violations.push({
             rule: 'no-per-target-patch',

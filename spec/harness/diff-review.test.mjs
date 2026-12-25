@@ -518,9 +518,16 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
     ['lift/crates/ss-build/src/plugins.rs', 'let n = "FutureCustomPlugin\\u{2e}vst3";'],
     ['lift/crates/ss-build/src/plugins.rs', 'let n = format!("{}FutureCustomPlugin.vst3", dir);'],
     ['lift/crates/ss-build/src/plugins.rs', 'let n = format!("{0:}FutureCustomPlugin.vst3", dir);'],
+    ['lift/crates/ss-build/src/plugins.rs', 'let n = format!("FutureCustomPlugin{}.vst3", suffix);'],
+    ['lift/crates/ss-build/src/plugins.rs', 'let n = format!("Future{}Plugin.vst3", mid);'],
+    ['lift/crates/ss-build/src/plugins.rs', 'if name == "SerumFX" || name == "FruityDelay2" { return; }'],
     ['app/src/engine/loader.ts', 'const n = `${dir}FutureCustomPlugin.vst3`;'],
+    ['app/src/engine/loader.ts', 'const n = `FutureCustomPlugin${suffix}.vst3`;'],
+    ['app/src/engine/loader.ts', 'const n = `Future${mid}Plugin.vst3`;'],
     ['app/src/engine/loader.ts', "const n = '${dir}FutureCustomPlugin.vst3';"],
     ['lift/runtime/ss_realmod.c', 'snprintf(buf, sizeof(buf), "%sFutureCustomPlugin.vst3", dir);'],
+    ['lift/runtime/ss_realmod.c', 'snprintf(buf, sizeof(buf), "FutureCustomPlugin%s.vst3", suffix);'],
+    ['lift/runtime/ss_realmod.c', 'snprintf(buf, sizeof(buf), "Future%sPlugin.vst3", mid);'],
     ['lift/runtime/ss_realmod.c', 'if (strcmp(name, "FutureCustomPlugin\\x2evst3") == 0) return 1;'],
     ['lift/runtime/ss_realmod.c', 'if (strcmp(name, "FutureCustomPlugin\\056vst3") == 0) return 1;'],
     ['app/src/engine/helper.mjs', 'export const bad = "FutureCustomPlugin.vst3";'],
@@ -700,10 +707,11 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
     assert.ok(cfgSmuggle.violations.some((v) => v.rule === 'no-per-target-patch'));
   }
 
-  // Multi-line C adjacent string split, JS multi-line string concat, and multi-line template split MUST be rejected
+  // Multi-line C adjacent string split, Rust backslash line continuation, JS multi-line string concat, and multi-line template split MUST be rejected
   for (const [file, hunk] of [
     ['lift/runtime/ss_realmod.c', '+"vital"\n+".vst3"\n'],
     ['lift/runtime/ss_realmod.c', '+"vital\\\n+.vst3"\n'],
+    ['lift/crates/ss-build/src/plugins.rs', '+let n = "FutureCustomPlugin\\\n+        .vst3";\n'],
     ['app/src/engine/loader.ts', "+const n = 'vital' +\n+  '.vst3';\n"],
     ['app/src/engine/loader.ts', "+const n = `vital${\n+  ''}.vst3`;\n"],
   ]) {
@@ -752,6 +760,59 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
   });
   assert.equal(uncommentC.pass, false);
   assert.ok(uncommentC.violations.some((v) => v.rule === 'no-per-target-patch'));
+
+  // Inserting a .vst3 line into an existing multi-line Rust string under --unified=0, Rust backslash line continuation with full headText, and leading '*' multiplication in uncommented C code MUST be rejected
+  const rustExistingMultilineStr = reviewDiff({
+    entries: [{ status: 'M', kind: 'M', file: 'lift/crates/ss-build/src/plugins.rs' }],
+    patchText:
+      'diff --git a/lift/crates/ss-build/src/plugins.rs b/lift/crates/ss-build/src/plugins.rs\n' +
+      '+++ b/lift/crates/ss-build/src/plugins.rs\n' +
+      '@@ -2,0 +2,1 @@\n' +
+      '+  FutureCustomPlugin.vst3\n',
+    gatingFileContents: {
+      'lift/crates/ss-build/src/plugins.rs': {
+        baseText: 'let help = "usage:\n";\n',
+        headText: 'let help = "usage:\n  FutureCustomPlugin.vst3\n";\n',
+      },
+    },
+  });
+  assert.equal(rustExistingMultilineStr.pass, false);
+  assert.ok(rustExistingMultilineStr.violations.some((v) => v.rule === 'no-per-target-patch'));
+
+  const rustBackslashContFull = reviewDiff({
+    entries: [{ status: 'M', kind: 'M', file: 'lift/crates/ss-build/src/plugins.rs' }],
+    patchText:
+      'diff --git a/lift/crates/ss-build/src/plugins.rs b/lift/crates/ss-build/src/plugins.rs\n' +
+      '+++ b/lift/crates/ss-build/src/plugins.rs\n' +
+      '@@ -1 +1,2 @@\n' +
+      '+let n = "FutureCustomPlugin\\\n' +
+      '+        .vst3";\n',
+    gatingFileContents: {
+      'lift/crates/ss-build/src/plugins.rs': {
+        baseText: '',
+        headText: 'let n = "FutureCustomPlugin\\\n        .vst3";\n',
+      },
+    },
+  });
+  assert.equal(rustBackslashContFull.pass, false);
+  assert.ok(rustBackslashContFull.violations.some((v) => v.rule === 'no-per-target-patch'));
+
+  const cLeadingStarExpr = reviewDiff({
+    entries: [{ status: 'M', kind: 'M', file: 'lift/runtime/ss_modules.c' }],
+    patchText:
+      'diff --git a/lift/runtime/ss_modules.c b/lift/runtime/ss_modules.c\n' +
+      '+++ b/lift/runtime/ss_modules.c\n' +
+      '@@ -2,0 +2,1 @@\n' +
+      '+    * flengine_table\n',
+    gatingFileContents: {
+      'lift/runtime/ss_modules.c': {
+        baseText: 'int v = base\n;\n',
+        headText: 'int v = base\n    * flengine_table\n;\n',
+      },
+    },
+  });
+  assert.equal(cLeadingStarExpr.pass, false);
+  assert.ok(cLeadingStarExpr.violations.some((v) => v.rule === 'no-per-target-patch'));
 });
 
 test('L-141: diff-review allows deleting existing per-target patches (Wave 1-3 cleanup)', () => {
