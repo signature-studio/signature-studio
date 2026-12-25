@@ -48,9 +48,10 @@
 #define LLEX_SEARCH_USER_DIRS       0x00000400u
 #define LLEX_SEARCH_SYSTEM32        0x00000800u
 #define LLEX_SEARCH_DEFAULT_DIRS    0x00001000u
+#define LLEX_ALTERED_SEARCH_PATH    0x00000008u
 #define LLEX_MODELLED (LLEX_AS_DATAFILE | LLEX_AS_IMAGE_RESOURCE | LLEX_AS_DATAFILE_EXCLUSIVE | \
                        LLEX_SEARCH_APPLICATION_DIR | LLEX_SEARCH_USER_DIRS | LLEX_SEARCH_SYSTEM32 | \
-                       LLEX_SEARCH_DEFAULT_DIRS)
+                       LLEX_SEARCH_DEFAULT_DIRS | LLEX_ALTERED_SEARCH_PATH)
 
 /* Names (lower-case, with extension) that are not loaded in the virtual process and that this environment is
  * defined to lack: exactly the nine DLLs that the PE only delay-loads, which decision 0015 (PM) already says are
@@ -190,7 +191,8 @@ static void read_ansi_name(const char *api, uint64_t p, uint16_t *buf, size_t *n
  *  1. the link's path table (decision 0183, opt-in) maps the path to a real module: the file must be on the volume, else NULL / 126; on the volume the real module loads (DllMain runs before this returns);
  *  2. a file of the volume at the full path (or at the relative path under a directory of the search order) is a module file that this run cannot load: native code that was not lifted into the build does not run, and no
  *     handle is invented for it: NULL and ERROR_MOD_NOT_FOUND, logged as load-isolated (the boundary (b) of decision 0233; PIN-04: the run goes on);
- *  3. the base name is a virtual module (kernel32.dll ...): the module has no path in this environment (ss_modules.c), so neither a handle nor a failure is true: stop by name;
+ *  3. the base name is a virtual module (kernel32.dll ...) and the folder is one of Windows (C:\Windows, C:\Windows\System32, C:\Windows\SysWOW64): the module is the table's one, so the handle and one more
+ *     reference are those of the bare name (#3197); a DLL of the roster that is not a virtual module in such a folder stops by name: neither a handle nor a failure is true for it;
  *  4. otherwise the search ends without a module: NULL, ERROR_MOD_NOT_FOUND (the boundary (a)). A full path on another drive than C: ends the same way (the volume has the drive C: only, decision 0018).
  * Forms that the volume does not model stop by name as they did: a UNC or device prefix, a drive-relative name (C:name), a ':' elsewhere. */
 extern int ss_vfs_guest_is_file(const char *api, uint64_t guest) __attribute__((weak));
@@ -380,15 +382,17 @@ static void load_with_path(const char *api, const uint16_t *u, size_t n)
         size_t bn = n - base;
         if (bn > 0 && bn <= LOAD_NAME_MAX && in_windows_dir(u, base)) {
             normalize(api, u + base, bn, name);
+            for (i = 0; i < ss_module_count(); i++) {
+                if (strcmp(name, ss_module_name(i)) == 0) {
+                    refs[i]++;
+                    R[0] = ss_module_handle(i);
+                    return;
+                }
+            }
             if (on_roster(name)) {
                 snprintf(why, sizeof why, "a path to \"%s\", a DLL that a Windows installation ships (the roster of decision 0233), in a folder of Windows: this environment holds no such file and has no module for it, so neither a handle nor a failure is true (decision 0233)", name);
                 ss_stop(api, why);
             }
-            for (i = 0; i < ss_module_count(); i++)
-                if (strcmp(name, ss_module_name(i)) == 0) {
-                    snprintf(why, sizeof why, "a path to the virtual module \"%s\": the virtual modules have no path in this environment, so neither a handle nor a failure is true for it (decision 0233)", name);
-                    ss_stop(api, why);
-                }
         }
         /* Synthetic image-codec module ilvideo_x64.dll (loaded by path from Shared\ffmpeg\x64\). */
         if (bn > 0 && bn <= LOAD_NAME_MAX) {
@@ -589,7 +593,9 @@ void ss_imp_LoadLibraryA(void)
  *    0x1000) steer the file search, which the page says happens when "a module of the same name is not already
  *    loaded"; for a loaded module they change nothing (inference from that sentence). The page forbids
  *    LOAD_LIBRARY_AS_DATAFILE with ..._EXCLUSIVE in one call (Security Remarks).
- *  - Any other bit (DONT_RESOLVE_DLL_REFERENCES 0x1, LOAD_WITH_ALTERED_SEARCH_PATH 0x8, IGNORE_CODE_AUTHZ_LEVEL
+ *  - LOAD_WITH_ALTERED_SEARCH_PATH 0x8 is answered like 0: the page says it changes only the search for the modules that
+ *    the module of an absolute path depends on, so the module itself, its handle and its count are those of the same load (#3197).
+ *  - Any other bit (DONT_RESOLVE_DLL_REFERENCES 0x1, IGNORE_CODE_AUTHZ_LEVEL
  *    0x10, SEARCH_DLL_LOAD_DIR 0x100, REQUIRE_SIGNED_TARGET 0x80, SAFE_CURRENT_DIRS 0x2000, unknown bits) stops:
  *    the page defines them for a file load, not for a loaded virtual module. */
 void ss_imp_LoadLibraryExW(void)
