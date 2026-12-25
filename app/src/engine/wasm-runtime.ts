@@ -510,10 +510,10 @@ export class WasmRuntime {
   async run(): Promise<number> {
     const ex = this.exports();
     const stackInit = ex.emscripten_stack_init as (() => void) | undefined;
-    if (typeof stackInit === 'function') stackInit();
-
     const ctors = ex.__wasm_call_ctors as (() => void) | undefined;
-    if (typeof ctors === 'function') ctors();
+    // Issue #3202: a constructor can wait on a lock or switch threads (a JSPI suspend), so it runs in a promising frame as main does.
+    if (typeof stackInit === 'function') await wrapPromising(stackInit)();
+    if (typeof ctors === 'function') await wrapPromising(ctors)();
 
     // Bare wasm-ld fallback when libc-mt's _emscripten_init_main_thread_js was not invoked by ctors.
     if (!this.tlsInitialized && typeof ex.__wasm_init_tls === 'function') {
@@ -524,7 +524,7 @@ export class WasmRuntime {
       if (tlsSize > 0) {
         const raw = this.callMalloc(tlsSize + tlsAlign);
         const aligned = ((raw + tlsAlign - 1) & ~(tlsAlign - 1)) >>> 0;
-        (ex.__wasm_init_tls as (p: number) => void)(aligned);
+        await wrapPromising(ex.__wasm_init_tls as (p: number) => void)(aligned);
         this.tlsInitialized = true;
       }
     }
