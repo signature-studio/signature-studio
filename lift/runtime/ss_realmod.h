@@ -90,12 +90,17 @@ int ss_realmod_code_contains(uint64_t va) SS_REALMOD_REF;
 /* Issue #2515 (PIN-04): 1 when va is a known function entry of the host as a call under a plugin guard sees it (not a real module's code, not a separate plugin module), else 0. */
 int ss_plugin_host_code(uint64_t va) SS_REALMOD_REF;
 
-/* Issue #3176: prints the running counts of the real module of Vital.vst3 as one line "fle: warn: vital.vst3 totals: ..." when they changed since the last print (count-only). */
-void ss_realmod_vital_totals(void) SS_REALMOD_REF;
+/* Issue #3176: prints the running counts of the real module of Vital.vst3 as one line "fle: warn: vital.vst3 totals: ..." when they changed since the last print (count-only).
+ * Issue #3320: at_stop is 1 before a stop line (not capped) and 0 for the idle report (its classification totals are capped, ss_realmod.c). */
+void ss_realmod_vital_totals(int at_stop) SS_REALMOD_REF;
 
 /* Issue #3294: a math call (ss_env.c, ss_crt_vital.c) with a non-finite input (in1 or in2) or result (out): fn is its name, ra the return address of the call.
  * Counted for the calls of Vital.vst3 (ss_realmod.c), count-only; a math call checks its values first and calls this only when one is not finite. */
 void ss_realmod_vital_nonfinite(const char *fn, uint64_t ra, double in1, double in2, double out) SS_REALMOD_REF;
+
+/* Issue #3320: a classification call (_finite, _dclass, _fdclass in ss_env.c) with its name fn, the return address ra, its input bits, its result ret and
+ * whether its input is non-finite. Counted for the calls of Vital.vst3 (ss_realmod.c), count-only. */
+void ss_realmod_vital_classify(const char *fn, uint64_t ra, uint64_t bits, uint64_t ret, int nonfinite) SS_REALMOD_REF;
 
 /* Base of the real module with index idx (0-based, in table order), or 0 when idx is not below the number of real modules. */
 uint64_t ss_realmod_base_of(int idx) SS_REALMOD_REF;

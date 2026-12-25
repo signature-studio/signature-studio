@@ -715,10 +715,79 @@ static void vnf_totals_print(void)
     if (vnf_other) fprintf(stderr, "%s other %llu", first ? "" : ",", (unsigned long long)vnf_other);
 }
 
-void ss_realmod_vital_totals(void)
+/* Issue #3320: the classification calls of Vital.vst3 (_finite, _dclass, _fdclass in ss_env.c) with their input bits, their result and the return address.
+ * The boundary is the one of the calls above (every call counts when there is no vital.vst3 row). The first call and the first non-finite call of a function
+ * print one "fle: warn: vital.vst3 math classify ..." line (VCL_PRINT_MAX lines in all). The totals line of the idle report prints at most VCL_TOTALS_MAX times;
+ * the totals line before a stop prints whenever the counts changed and is not counted (a stop prints its stop line anyway, so this adds one line per stop). The
+ * idle cap leaves room for a stop line among the 10 lines (LINE_HEAD) that vital-state-null.mjs shows. Count-only: no value is changed. */
+#define VCL_MAX 4u
+#define VCL_PRINT_MAX 6u
+#define VCL_TOTALS_MAX 3u
+
+typedef struct {
+    const char *fn;
+    uint64_t calls, nonfinite, finite;
+    uint64_t last_bits, last_ret, last_ra;
+} vcl_t;
+
+static vcl_t vcl_tab[VCL_MAX];
+static unsigned vcl_n, vcl_totals_n;
+static uint64_t vcl_other, vcl_events, vcl_lines, vcl_reported_events;
+
+void ss_realmod_vital_classify(const char *fn, uint64_t ra, uint64_t bits, uint64_t ret, int nonfinite)
+{
+    vcl_t *e = NULL;
+    unsigned k;
+
+    if (vital_idx() >= 0 && !vital_contains(ra)) return;
+    for (k = 0; k < vcl_n && !e; k++)
+        if (strcmp(vcl_tab[k].fn, fn) == 0) e = &vcl_tab[k];
+    if (!e && vcl_n < VCL_MAX) {
+        e = &vcl_tab[vcl_n++];
+        e->fn = fn;
+    }
+    if (!e) {
+        vcl_other++;
+        return;
+    }
+    vcl_events++;
+    e->calls++;
+    if (nonfinite) e->nonfinite++;
+    else e->finite++;
+    e->last_bits = bits;
+    e->last_ret = ret;
+    e->last_ra = ra;
+    if (vcl_lines >= VCL_PRINT_MAX || !(e->calls == 1 || (nonfinite && e->nonfinite == 1))) return;
+    vcl_lines++;
+    fprintf(stderr, "fle: warn: vital.vst3 math classify %s: call %llu (%s), input bits %#llx, result %#llx, caller %#llx\n", fn,
+            (unsigned long long)e->calls, nonfinite ? "non-finite input" : "finite input", (unsigned long long)bits, (unsigned long long)ret,
+            (unsigned long long)ra);
+}
+
+static void vcl_totals_print(int at_stop)
+{
+    unsigned k;
+    int first = 1;
+
+    if (vcl_events == vcl_reported_events || (!at_stop && vcl_totals_n >= VCL_TOTALS_MAX)) return;
+    if (!at_stop) vcl_totals_n++;
+    vcl_reported_events = vcl_events;
+    fprintf(stderr, "fle: warn: vital.vst3 math classify totals (%s):", vital_idx() >= 0 ? "calls from vital.vst3" : "all calls, no vital.vst3 row");
+    for (k = 0; k < vcl_n; k++) {
+        fprintf(stderr, "%s %s calls %llu (non-finite %llu, finite %llu; last input bits %#llx, result %#llx, caller %#llx)", first ? "" : ",", vcl_tab[k].fn,
+                (unsigned long long)vcl_tab[k].calls, (unsigned long long)vcl_tab[k].nonfinite, (unsigned long long)vcl_tab[k].finite,
+                (unsigned long long)vcl_tab[k].last_bits, (unsigned long long)vcl_tab[k].last_ret, (unsigned long long)vcl_tab[k].last_ra);
+        first = 0;
+    }
+    if (vcl_other) fprintf(stderr, "%s other %llu", first ? "" : ",", (unsigned long long)vcl_other);
+    fprintf(stderr, "\n");
+}
+
+void ss_realmod_vital_totals(int at_stop)
 {
     unsigned k;
 
+    vcl_totals_print(at_stop);
     if (vc_calls == vc_reported_calls && vc_faults == vc_reported_faults && vc_procs == vc_reported_procs && vnf_events == vnf_reported_events) return;
     vc_reported_calls = vc_calls;
     vc_reported_faults = vc_faults;

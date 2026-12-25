@@ -39,9 +39,12 @@ static void warn_counts_print(void)
     fprintf(stderr, "}\n");
 }
 
+/* Issue #3320: set while stop_line prints, so the Vital.vst3 totals before a stop are not held back by the cap of the idle reports (ss_realmod.c). */
+static int vital_at_stop;
+
 static void vital_counts_print(void)
 {
-    if (SS_REALMOD_PRESENT()) ss_realmod_vital_totals();
+    if (SS_REALMOD_PRESENT()) ss_realmod_vital_totals(vital_at_stop);
 }
 
 void ss_warn(const char *api, uint64_t value)
@@ -76,7 +79,9 @@ void ss_warn_idle(void)
 static void stop_line(const char *api, const char *why)
 {
     warn_counts_print();
+    vital_at_stop = 1;
     vital_counts_print();
+    vital_at_stop = 0;
     fprintf(stderr, "fle: %s: %s\n", api, why);
 }
 
@@ -654,10 +659,22 @@ void ss_imp_ldexp(void)
     X[0].f64[0] = ldexp(X[0].f64[0], (int)(int32_t)(uint32_t)R[2]);
 }
 
+/* Issue #3320: the classification calls hand their input bits, their result and the non-finite flag to ss_realmod_vital_classify (the calls of Vital.vst3 are
+ * counted there, with the return address). The value and the result are not changed. */
+static void crt_classify(const char *fn, uint64_t bits, int nonfinite)
+{
+    if (SS_REALMOD_PRESENT()) ss_realmod_vital_classify(fn, ss_ld(R[4], 8), bits, R[0], nonfinite);
+}
+
 /* api-ms-win-crt-math!_finite: int _finite(double x xmm0): nonzero when x is neither infinite nor NaN. */
 void ss_imp__finite(void)
 {
-    R[0] = isfinite(X[0].f64[0]) ? 1u : 0u;
+    double x = X[0].f64[0];
+    uint64_t b;
+
+    memcpy(&b, &x, sizeof b);
+    R[0] = isfinite(x) ? 1u : 0u;
+    crt_classify("_finite", b, !isfinite(x));
 }
 
 /* api-ms-win-crt-math!_dclass, _fdclass (Issue #2894): short f(double x xmm0) and short f(float x xmm0): the class of x as <float.h> names it
@@ -690,6 +707,7 @@ void ss_imp__dclass(void)
 
     memcpy(&b, &x, sizeof b);
     R[0] = fp_class((int)(b >> 63), isnan(x), (int)((b >> 51) & 1u), isinf(x), x == 0.0, fpclassify(x) == FP_SUBNORMAL);
+    crt_classify("_dclass", b, !isfinite(x));
 }
 
 void ss_imp__fdclass(void)
@@ -699,6 +717,7 @@ void ss_imp__fdclass(void)
 
     memcpy(&b, &x, sizeof b);
     R[0] = fp_class((int)(b >> 31), isnan(x), (int)((b >> 22) & 1u), isinf(x), x == 0.0f, fpclassify(x) == FP_SUBNORMAL);
+    crt_classify("_fdclass", b, !isfinite(x));
 }
 
 /* api-ms-win-crt-math!_dsign, _fdsign (Issue #2894): int f(double x xmm0) and int f(float x xmm0): 1 when the sign bit of x is set, else 0 (so -0.0 gives 1). */
