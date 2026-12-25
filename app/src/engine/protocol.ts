@@ -21,6 +21,8 @@ export interface RenderHandover {
   canvas: OffscreenCanvas;
   port: MessagePort;
   ctl: SharedArrayBuffer;
+  /** The guest's startup UI scale, not the browser's live device pixel ratio. */
+  guestScalePercent: number;
 }
 
 /** #1358 (a test aid): a text the engine's memory holds, the one with the most lines: the marker it was found by, its encoding (ASCII, or UTF-16LE), the place (byte offset in the memory), and its non-empty lines */

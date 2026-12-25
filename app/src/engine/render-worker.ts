@@ -70,6 +70,7 @@ const DESK_WAKE_MS = 33;
 const SW_WANT_MS = 33;
 
 let canvas: OffscreenCanvas | null = null;
+let guestScalePercent = 100;
 let port: MessagePort | null = null;
 let gate: DeskGate | null = null;
 let presenter: GlDeskPresenter | null = null;
@@ -387,7 +388,9 @@ function addDetached(lid: number, id: number, surface: OffscreenCanvas): void {
   const old = detached.get(lid);
   if (old) removeDetached(lid, old.id);
   try {
-    const gl = new GlDeskPresenter(surface as unknown as GlSurface, engineApi, () => memory);
+    const gl = new GlDeskPresenter(surface as unknown as GlSurface, engineApi, () => memory, undefined, {
+      guestScalePercent,
+    });
     const lost = (e: Event): void => {
       e.preventDefault();
       gl.setLost(true);
@@ -420,6 +423,7 @@ function addDetached(lid: number, id: number, surface: OffscreenCanvas): void {
 
 function init(desk: Extract<ToRender, { cmd: 'init' }>['desk']): void {
   canvas = desk.canvas;
+  guestScalePercent = desk.guestScalePercent;
   port = desk.port;
   gate = new DeskGate(desk.ctl);
   port.onmessage = (ev: MessageEvent<EngineToRender>) => onEngine(ev.data);
@@ -459,6 +463,7 @@ function makeDeskPresenter(scene: boolean): GlDeskPresenter {
   const memFn = (): ArrayBufferLike | null => memory;
   const gl = new GlDeskPresenter(canvas as unknown as GlSurface, engineApi, memFn, undefined, {
     partialScissor: probe.software,
+    guestScalePercent,
   });
   const target = canvas as unknown as { addEventListener(type: string, listener: (ev: Event) => void): void };
   target.addEventListener('webglcontextlost', (ev) => {

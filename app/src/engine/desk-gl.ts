@@ -205,6 +205,8 @@ export interface SceneApi {
 
 // The backing canvas uses device pixels, independent of its CSS size. The outline replaces the guest bevel.
 const FRAME_PX = 2;
+// Keep the accent within the 96-DPI sizing gutter, leaving the Settings panels untouched.
+const SETTINGS_TRIM_PX = 8;
 const VERT = `#version 300 es
 uniform vec4 u_rect;
 uniform vec2 u_screen;
@@ -220,8 +222,8 @@ void main() {
 // mode 0: an ordinary window, opaque (the surface is B, G, R, X: the fourth byte is not an alpha); mode 3: a window with an extended frame (decision 0244): opaque inside the inner box, a premultiplied ARGB over what is below outside it;
 // mode 1: LWA_ALPHA / UpdateLayeredWindow's constant alpha and LWA_COLORKEY; mode 2: UpdateLayeredWindow with a per-pixel alpha
 // (Src = Src * SCA, Dst = Src + (1 - Src.A) * Dst, which is blendFunc(ONE, ONE_MINUS_SRC_ALPHA) on the scaled source)
-// mode 4: opaque surface with a FRAME_PX device px frame on its four sides (a selected Settings window, see the worker)
-const FRAG = `#version 300 es
+// mode 4: opaque Settings surface with a device-pixel outline and contrast accent on the default trim (see the worker)
+const frag = (trimPx: number) => `#version 300 es
 precision highp float;
 uniform sampler2D u_tex;
 uniform int u_mode;
@@ -239,12 +241,21 @@ void main() {
   if (p.x < u_region.x || p.y < u_region.y || p.x >= u_region.z || p.y >= u_region.w) discard;
   int mode = u_mode & 7;
   bool fromGl = u_mode >= 8;
+  bool settingsTrim = false;
   if (mode == 4) {
     vec2 edge = min(p, u_rect.zw - 1.0 - p);
-    if (min(edge.x, edge.y) < ${FRAME_PX}.0) { o = vec4(vec3(0.04), 1.0); return; }
+    float distanceToEdge = min(edge.x, edge.y);
+    if (distanceToEdge < ${FRAME_PX}.0) { o = vec4(vec3(0.04), 1.0); return; }
+    settingsTrim = distanceToEdge < ${trimPx}.0;
   }
   vec4 t = texture(u_tex, fromGl ? vec2(v_uv.x, 1.0 - v_uv.y) : v_uv);
   vec3 c = fromGl ? t.rgb : t.bgr;
+  if (settingsTrim) {
+    // The default trim is close in luminance to the desktop. Lift that swatch
+    // without changing the outline, guest shading, or other theme colours.
+    const vec3 defaultTrim = vec3(60.0, 69.0, 75.0);
+    if (all(lessThan(abs(c * 255.0 - defaultTrim), vec3(0.5)))) c += vec3(20.0 / 255.0);
+  }
   if (mode == 0 || mode == 4) { o = vec4(c, 1.0); return; }
   if (mode == 3) {
     if (p.x >= u_inner.x && p.y >= u_inner.y && p.x < u_inner.z && p.y < u_inner.w) { o = vec4(c, 1.0); return; }
@@ -307,6 +318,7 @@ export interface GlSurface {
 export interface GlDeskOptions {
   /** Only enable preserveDrawingBuffer + scissor partial redraw on CPU software GL (SwiftShader/llvmpipe); real GPUs use zero-copy swapchain flip (preserveDrawingBuffer: false). */
   partialScissor?: boolean;
+  guestScalePercent?: number;
 }
 
 interface Tex {
@@ -406,6 +418,7 @@ export class GlDeskPresenter {
   private needDraw = true;
   private lost = false;
   private readonly partialScissor: boolean;
+  private readonly settingsTrimPx: number;
   private readonly surface: GlSurface;
   private readonly api: SceneApi;
   private readonly memory: () => ArrayBufferLike | null;
@@ -423,6 +436,8 @@ export class GlDeskPresenter {
     this.memory = memory;
     this.now = now;
     this.partialScissor = opts?.partialScissor === true;
+    // Accent the trim at fractional guest scales without changing the integer-scale palette.
+    this.settingsTrimPx = (opts?.guestScalePercent ?? 100) % 100 === 0 ? 0 : SETTINGS_TRIM_PX;
     // Real GPUs: preserveDrawingBuffer: false enables zero-copy swapchain flip; each changed frame draws visible window quads once from GPU textures.
     // Software GL (SwiftShader/llvmpipe): preserveDrawingBuffer: true + scissor dirty rects avoids full-4K CPU fill.
     const gl = surface.getContext('webgl2', {
@@ -466,7 +481,7 @@ export class GlDeskPresenter {
     };
     const p = gl.createProgram() as WebGLProgram;
     gl.attachShader(p, sh(gl.VERTEX_SHADER, VERT));
-    gl.attachShader(p, sh(gl.FRAGMENT_SHADER, FRAG));
+    gl.attachShader(p, sh(gl.FRAGMENT_SHADER, frag(this.settingsTrimPx)));
     gl.linkProgram(p);
     if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(`desktop program: ${gl.getProgramInfoLog(p)}`);
     for (const n of ['u_rect', 'u_screen', 'u_tex', 'u_mode', 'u_alpha', 'u_use_key', 'u_key', 'u_inner', 'u_region'])

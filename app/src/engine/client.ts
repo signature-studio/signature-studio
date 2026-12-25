@@ -16,6 +16,7 @@ import type {
   ToWorker,
 } from './protocol.ts';
 import { newRingBuffer, RingWriter } from '../input/ring.ts';
+import { guestDisplayScale } from '../ui/screen-fit.ts';
 import { newDeskControl } from './desk-link.ts';
 import type { MidiPortName } from './midi-ports.ts';
 
@@ -244,7 +245,8 @@ export class EngineClient {
     this.ring = new RingWriter(sab);
     const ctl = newDeskControl();
     const link = new MessageChannel();
-    const renderDesk: RenderHandover = { canvas: off, port: link.port1, ctl };
+    const { percent: guestScalePercent } = guestDisplayScale(Number(manifest.engine.env.SS_MONITOR_DPR) / 10000);
+    const renderDesk: RenderHandover = { canvas: off, port: link.port1, ctl, guestScalePercent };
     r.postMessage({ cmd: 'init', desk: renderDesk } satisfies ToRender, [off, link.port1]);
     const desk: DeskHandover = { ring: sab, ctl, port: link.port2 };
     transfer.push(link.port2);
