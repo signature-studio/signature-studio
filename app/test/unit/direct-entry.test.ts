@@ -59,4 +59,59 @@ describe('directEntry (#3212: a direct call of an engine export)', () => {
     expect((caught as Error).message).toBe('out of memory [direct entry: malloc]');
     expect((caught as Error).cause).toBe('out of memory');
   });
+
+  it('gives the position of the first wasm frame of the stack in the tag, keeping the error', () => {
+    const suspend = Object.assign(new Error('trying to suspend without WebAssembly.promising'), {
+      name: 'SuspendError',
+    });
+    suspend.stack = [
+      'SuspendError: trying to suspend without WebAssembly.promising',
+      '    at wasm-function[812]:0x3a4f',
+      '    at wasm-function[40]:0x1c0',
+      '    at ss_g3_mouse (wasm://wasm/9f2c1d:wasm-function[7]:0x10)',
+    ].join('\n');
+    const caught = thrownBy(() =>
+      directEntry('ss_g3_mouse', () => {
+        throw suspend;
+      }),
+    );
+    expect(caught).toBe(suspend);
+    expect(suspend.name).toBe('SuspendError');
+    expect(suspend.message).toBe(
+      'trying to suspend without WebAssembly.promising [direct entry: ss_g3_mouse at wasm-function[812]:0x3a4f]',
+    );
+    expect(classifyEngineError(suspend.message).kind).toBe('jspi');
+  });
+
+  it('keeps the plain tag when the stack has no wasm frame', () => {
+    const range = new RangeError('offset is out of bounds');
+    range.stack = ['RangeError: offset is out of bounds', '    at f (/assets/app.js:10:5)'].join('\n');
+    const caught = thrownBy(() =>
+      directEntry('ss_desk_compose', () => {
+        throw range;
+      }),
+    );
+    expect(caught).toBe(range);
+    expect((caught as Error).message).toBe('offset is out of bounds [direct entry: ss_desk_compose]');
+  });
+
+  it('keeps the plain tag when the stack is not a string', () => {
+    const range = Object.assign(new RangeError('offset is out of bounds'), { stack: 12 });
+    const caught = thrownBy(() =>
+      directEntry('ss_desk_compose', () => {
+        throw range;
+      }),
+    );
+    expect(caught).toBe(range);
+    expect((caught as Error).message).toBe('offset is out of bounds [direct entry: ss_desk_compose]');
+  });
+
+  it('keeps the plain tag for a thrown string, which has no stack', () => {
+    const caught = thrownBy(() =>
+      directEntry('malloc', () => {
+        throw 'out of memory';
+      }),
+    );
+    expect((caught as Error).message).toBe('out of memory [direct entry: malloc]');
+  });
 });

@@ -231,6 +231,11 @@ ss_tmsg ss_thread_queue_remove(ss_tqueue *q, int pos) SS_THREAD_REF;
 void ss_thread_wait_message(const char *api, int kind, uint64_t fhwnd, uint32_t fmin, uint32_t fmax) SS_THREAD_REF;
 /* A sender waits for its sent message to be processed by thread `to` (cross-thread SendMessageW); it also wakes when a message is sent to it (so it can process it). */
 void ss_thread_wait_sent(const char *api, ss_sent *s, unsigned to) SS_THREAD_REF;
+/* Issue #3219: an OS worker (ss_is_os_worker) that blocks in a futex wait names the wait for the boot-sched line (ss_thread.c): the kind, the object (the section, the first handle, or 0),
+ * and for SS_OS_WAIT_SENT the API name. The end clears it. Other threads are not recorded. */
+enum { SS_OS_WAIT_NONE = 0, SS_OS_WAIT_CS, SS_OS_WAIT_SRW, SS_OS_WAIT_SENT, SS_OS_WAIT_OBJECTS, SS_OS_WAIT_MUTEX, SS_OS_WAIT_EVENT, SS_OS_WAIT_LDR, SS_OS_WAIT_SLEEP };
+void ss_thread_os_wait_begin(unsigned kind, uint64_t obj, const char *api) SS_THREAD_REF;
+void ss_thread_os_wait_end(void) SS_THREAD_REF;
 /* Number of threads in the table (0 until the first CreateThread: the first thread is entered then); the virtual id and the index of a thread (-1 when no thread has that id). */
 unsigned ss_thread_count(void) SS_THREAD_REF;
 unsigned ss_thread_vid(unsigned idx) SS_THREAD_REF;
