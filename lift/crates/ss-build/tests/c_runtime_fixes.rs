@@ -20701,6 +20701,7 @@ fn crt_vital_dynamic_cast_answers_from_the_x64_class_hierarchy() {
 /// Issue #3093: the throw stop of _CxxThrowException names the thrown type. The objects live in one guest array whose start is the image base, so an RVA is an
 /// offset into it; each object's vtable[-1] holds a synthetic COL (signature 1) with the TypeDescriptor's name 0x10 bytes past its RVA. The probe accepts the
 /// array only, so a vfptr outside it and a NULL object both give "型名不明". The stop is caught by ss_plugin_guard_fault and the stop lines go to stderr.
+/// Issue #3232: a nlohmann::detail type gives its message from the runtime_error at obj + 0x20 (its _What at obj + 0x28); a sub-object of another type gives none.
 const C_CXX_THROW_TYPE_HARNESS: &str = r#"
 #include <setjmp.h>
 #include <stdint.h>
@@ -20713,7 +20714,7 @@ void ss_imp__CxxThrowException(void);
 
 static jmp_buf stop_point;
 static const char *stop_api;
-static uint8_t guest[0x1000] __attribute__((aligned(16)));
+static uint8_t guest[0x2000] __attribute__((aligned(16)));
 
 #define GUEST_BASE ((uint64_t)(uintptr_t)guest)
 
@@ -20772,9 +20773,22 @@ int main(void)
     put_throwable(0x500, 0x600, 0x700, 0x800, ".?AVVitalError@@");
     put(0x900, 0x20000, 8);
 
+    put_throwable(0xA00, 0xB00, 0xC00, 0xD00, ".?AVout_of_range@detail@nlohmann@@");
+    put(0xA18, 403, 4);
+    put_throwable(0xA20, 0xE10, 0xE20, 0xE40, ".?AVruntime_error@std@@");
+    put(0xA28, GUEST_BASE + 0xF00, 8);
+    strcpy((char *)guest + 0xF00, "[json.exception.out_of_range.403] key 'x' not found");
+
+    put_throwable(0x1000, 0x1100, 0x1200, 0x1300, ".?AVout_of_range@detail@nlohmann@@");
+    put_throwable(0x1020, 0x1410, 0x1420, 0x1440, ".?AVexception@std@@");
+    put(0x1028, GUEST_BASE + 0x1500, 8);
+    strcpy((char *)guest + 0x1500, "this message is not read: the sub-object is not a runtime_error");
+
     failed |= expect_stop(GUEST_BASE + 0x000);
     failed |= expect_stop(GUEST_BASE + 0x500);
     failed |= expect_stop(GUEST_BASE + 0x900);
+    failed |= expect_stop(GUEST_BASE + 0xA00);
+    failed |= expect_stop(GUEST_BASE + 0x1000);
     failed |= expect_stop(0);
     return failed;
 }
@@ -20800,9 +20814,15 @@ fn cxx_throw_stop_line_names_the_thrown_type() {
     for line in [
         "fle: _CxxThrowException: a C++ exception is thrown (type .?AVlength_error@std@@, what \"vector too long\"): C++ exception unwinding is not modelled, the run stops here\n",
         "fle: _CxxThrowException: a C++ exception is thrown (type .?AVVitalError@@): C++ exception unwinding is not modelled, the run stops here\n",
+        "fle: _CxxThrowException: a C++ exception is thrown (type .?AVout_of_range@detail@nlohmann@@, what \"[json.exception.out_of_range.403] key 'x' not found\"): C++ exception unwinding is not modelled, the run stops here\n",
+        "fle: _CxxThrowException: a C++ exception is thrown (type .?AVout_of_range@detail@nlohmann@@): C++ exception unwinding is not modelled, the run stops here\n",
     ] {
         assert!(stderr.contains(line), "stop line missing: {line}stderr:\n{stderr}");
     }
+    assert!(
+        !stderr.contains("this message is not read"),
+        "a sub-object that is not a runtime_error must not give a message:\nstderr:\n{stderr}"
+    );
     let unknown = "fle: _CxxThrowException: a C++ exception is thrown (型名不明): C++ exception unwinding is not modelled, the run stops here\n";
     assert_eq!(
         stderr.matches(unknown).count(),
