@@ -60,10 +60,10 @@ fn run_harness(bin_path: &Path, args: &[&str]) -> Output {
         .expect("run the LoadCursorW and LoadImageW harness")
 }
 
-/// Issue #3077 (kHs Filter): HeartCore.core_64 loads IDC_HAND (32649) with LoadCursorW(NULL, IDC_HAND). The fourteen standard identifiers are answered
+/// Issue #3077 (kHs Filter): HeartCore.core_64 loads IDC_HAND (32649) with LoadCursorW(NULL, IDC_HAND). The eighteen standard identifiers are answered
 /// by LoadCursorW and by LoadImageW(NULL, ..., IMAGE_CURSOR, 32, 32, LR_SHARED), each with the handle of ss_cursor_image_handle_of.
 #[test]
-fn load_cursor_and_load_image_answer_the_fourteen_standard_cursors() {
+fn load_cursor_and_load_image_answer_the_eighteen_standard_cursors() {
     let bin_path = repo_tmp(&format!("ss_cursor_load_{}.bin", std::process::id()));
     let _cleanup = TempFiles(vec![bin_path.clone()]);
     compile_harness(&bin_path);
@@ -71,38 +71,33 @@ fn load_cursor_and_load_image_answer_the_fourteen_standard_cursors() {
     let run = run_harness(&bin_path, &[]);
     assert!(
         run.status.success(),
-        "the fourteen standard cursors must be answered (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        "the eighteen standard cursors must be answered (status {:?}):\nstdout:\n{}\nstderr:\n{}",
         run.status,
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr),
     );
 }
 
-/// Issue #3077: an identifier outside the fourteen standard cursors stops the run, through LoadCursorW and through LoadImageW. IDC_ICON (32641) is not
-/// loaded by the guest and is not answered: no handle is made up for it.
+/// Issue #3388: an identifier that is not a standard cursor does not stop the run. LoadCursorW and LoadImageW return NULL and set
+/// ERROR_RESOURCE_TYPE_NOT_FOUND (1813); no handle is made up for it. 32700 is not an identifier of any standard cursor.
 #[test]
-fn an_identifier_outside_the_fourteen_stops_load_cursor_and_load_image() {
-    let bin_path = repo_tmp(&format!("ss_cursor_load_stop_{}.bin", std::process::id()));
+fn an_undefined_identifier_returns_null_and_resource_type_not_found() {
+    let bin_path = repo_tmp(&format!("ss_cursor_load_undefined_{}.bin", std::process::id()));
     let _cleanup = TempFiles(vec![bin_path.clone()]);
     compile_harness(&bin_path);
 
-    for (mode, api) in [("cursor", "LoadCursorW"), ("image", "LoadImageW")] {
-        let run = run_harness(&bin_path, &[mode, "32641"]);
+    for mode in ["cursor", "image"] {
+        let run = run_harness(&bin_path, &[mode, "32700"]);
         let stdout = String::from_utf8_lossy(&run.stdout);
         let stderr = String::from_utf8_lossy(&run.stderr);
-        assert_eq!(
-            run.status.code(),
-            Some(2),
-            "{api} must stop on IDC_ICON 32641 (status {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        assert!(
+            run.status.success(),
+            "{mode} must not stop on an undefined identifier (status {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
             run.status,
         );
         assert!(
-            stderr.contains(&format!("ss_stop {api} ")) && stderr.contains("MAKEINTRESOURCE(32641)"),
-            "the stop must name {api} and the identifier:\n{stderr}",
-        );
-        assert!(
-            !stdout.contains("not stopped"),
-            "{api} must not return a handle for IDC_ICON:\n{stdout}",
+            stdout.contains("handle=0 last_error=1813"),
+            "{mode} must return NULL with ERROR_RESOURCE_TYPE_NOT_FOUND:\n{stdout}",
         );
     }
 }

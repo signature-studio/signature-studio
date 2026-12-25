@@ -6799,6 +6799,8 @@ void ss_stop(const char *api, const char *why)
     abort();
 }
 
+void ss_set_last_error(uint32_t code) { (void)code; }
+
 void ss_warn(const char *api, uint64_t value)
 {
     (void)api;

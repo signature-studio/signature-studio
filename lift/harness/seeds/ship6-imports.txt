@@ -1120,3 +1120,5 @@ gdiplus.dll GdipDeleteStringFormat ss_imp_GdipDeleteStringFormat
 gdiplus.dll GdipCreateMatrix ss_imp_GdipCreateMatrix
 gdiplus.dll GdipCreateMatrix2 ss_imp_GdipCreateMatrix2
 gdiplus.dll GdipDeleteMatrix ss_imp_GdipDeleteMatrix
+# Issue #3388 (Type-B B2-3a, PROVISIONAL): user32!LoadImageA, the ANSI form of the virtual LoadImageW (runtime/ss_loadimage.c). An integer resource is answered as LoadImageW answers it; a name string fails with ERROR_CALL_NOT_IMPLEMENTED (120), as LoadCursorA does. Appended LAST (decision 0015).
+user32.dll LoadImageA ss_imp_LoadImageA

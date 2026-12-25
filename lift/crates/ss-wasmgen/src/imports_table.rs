@@ -1193,16 +1193,16 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
         "ss_imp_GetSystemMetrics",
         "jmp_imp:GetSystemMetrics",
     ),
-    // Virtual SystemParametersInfoW (decision 0058): runtime/ss_spi.c. Only SPI_GETWHEELSCROLLLINES is answered; the other uiActions stop by name.
+    // Virtual SystemParametersInfoW (decision 0058): runtime/ss_spi.c. The guest's uiActions are answered; every other uiAction and argument form fails with FALSE and ERROR_INVALID_PARAMETER (Issue #3388).
     (
         "user32.dll",
         "SystemParametersInfoW",
         "ss_imp_SystemParametersInfoW",
         "jmp_imp:SystemParametersInfoW",
     ),
-    // Virtual standard cursor (decision 0059): runtime/ss_cursor.c. LoadCursorW(NULL, IDC_*) answers the fourteen standard identifiers; every other form stops by name.
+    // Virtual standard cursor (decision 0059): runtime/ss_cursor.c. LoadCursorW(NULL, IDC_*) answers the eighteen standard identifiers; another identifier returns NULL (ERROR_RESOURCE_TYPE_NOT_FOUND); every other form stops by name.
     ("user32.dll", "LoadCursorW", "ss_imp_LoadCursorW", "jmp_imp:LoadCursorW"),
-    // Virtual LoadImageW (decision 0061): runtime/ss_loadimage.c. Only (IMAGE_CURSOR, 32, 32, LR_SHARED) with the guest's identifiers; every other form stops by name.
+    // Virtual LoadImageW (decision 0061): runtime/ss_loadimage.c. IMAGE_CURSOR (32, 32) and IMAGE_ICON (0 or 32) with LR_SHARED and the standard identifiers; another identifier returns NULL (ERROR_RESOURCE_TYPE_NOT_FOUND); every other form stops by name.
     ("user32.dll", "LoadImageW", "ss_imp_LoadImageW", "jmp_imp:LoadImageW"),
     // Virtual input locale (decision 0063, provisional): runtime/ss_kbd.c. Only GetKeyboardLayout(0) is answered; every other idThread stops by name.
     (

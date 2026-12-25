@@ -6,10 +6,10 @@
  *
  * Nothing is read from the host: no settings, no registry, no mouse, no theme, no font. The values below are values of this
  * lift environment, fixed, so that a run does not depend on the machine it runs on. Nothing is written either: a call that
- * would set a parameter or write the user profile stops.
+ * would set a parameter or write the user profile fails.
  *
- * Every other call stops the run through ss_stop (ss_env.h): "fle: SystemParametersInfoW: <why>" and abort(). A value is
- * never made up for it. */
+ * Every other call (an action that is not answered, an argument form the page does not define) fails: FALSE and
+ * ERROR_INVALID_PARAMETER (Issue #3388; ss_spi.c). A value is never made up for it. */
 #ifndef SS_SPI_H
 #define SS_SPI_H
 
@@ -17,8 +17,7 @@
 
 #include "ss_gdc.h"
 
-/* SPI_* numbers: the Learn page of SystemParametersInfoW lists each name with its number (OFFICIAL). Only the one answered
- * has a macro here; the names the guest uses and the run stops on are in ss_spi.c. */
+/* SPI_* numbers: the Learn page of SystemParametersInfoW lists each name with its number (OFFICIAL). The answered ones have a macro here. */
 #define SS_SPI_GETWHEELSCROLLLINES 0x0068
 /* Decision 0102 W13 (provisional): SPI_GETFONTSMOOTHINGCONTRAST and the page's default value. */
 #define SS_SPI_GETFONTSMOOTHINGCONTRAST 0x200C
