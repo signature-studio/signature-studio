@@ -339,8 +339,14 @@ async function opfsNameCalls(
 it.skipIf(!hasJspi())(
   'a create of a name that is taken is refused (-1) and only logged: the browser storage worked, so it is not a storage write (WEB-07)',
   async () => {
+    // the folder holds a file of that name: every lookup finds it
+    const taken: OpfsDirLike = {
+      getDirectoryHandle: async () => taken,
+      getFileHandle: async () => ({ createSyncAccessHandle: async () => ({}) as OpfsSyncHandle }),
+      removeEntry: async () => {},
+    };
     const files = new OpfsUserFiles(
-      opfsStreamStore(async () => ({}) as OpfsDirLike),
+      opfsStreamStore(async () => taken),
       {
         exists: async () => true,
         move: async () => '',
@@ -390,7 +396,7 @@ it.skipIf(!hasJspi())(
     const files = new OpfsUserFiles(
       {
         ...store,
-        open: async () => {
+        create: async () => {
           throw new DOMException('disk full', 'QuotaExceededError');
         },
         remove: async () => {},
@@ -723,6 +729,9 @@ it.skipIf(!hasJspi())(
     const remove = vi.fn(async () => {});
     const files = new OpfsUserFiles(
       {
+        async create(path) {
+          return this.open(path, true);
+        },
         async open() {
           return {
             getSize: () => (value ? Number(offset) + 1 : 0),

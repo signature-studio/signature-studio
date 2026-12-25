@@ -580,9 +580,9 @@ describe('regstore: a failed write is reported, and the store goes on (WEB-07)',
     const path = 'Users/user/Song.flp';
     const old = Uint8Array.of(1, 2, 3, 4);
     const replacement = Uint8Array.of(5, 6);
-    const id = await files.create({ guestPath: 'C:\\Users\\user\\Song.flp', path, size: old.length, modified: 1 });
+    t.put(path, old.slice());
+    const id = files.register({ guestPath: 'C:\\Users\\user\\Song.flp', path, size: old.length, modified: 1 });
     const original = t.get(path) as MemFile;
-    original.data = old.slice();
     const stage = await files.mutate(() => files.stage(path, true));
     await files.pool.using(stage, () => files.transfer(stage, 0, replacement, true));
     t.tree.failWrites = true;

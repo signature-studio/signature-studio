@@ -25,6 +25,8 @@ export interface OpfsStreamStore {
 }
 
 export interface OpfsUserFileStore extends OpfsStreamStore {
+  /** makes a new file at `path` and opens its handle: a name taken by a file or a folder is refused (OpfsNameConflictError) */
+  create(path: string): Promise<OpfsSyncHandle>;
   stage(path: string, empty: boolean): Promise<string>;
   /** makes the stage the file at `path`. true: the stage was renamed onto the file, so it is gone; false: its bytes were copied, and the stage is still there */
   publish(stage: string, path: string): Promise<boolean>;
@@ -148,6 +150,12 @@ export class OpfsStreamPool {
       this.inflight.set(path, p);
     }
     await p;
+  }
+
+  /** keeps `h`, the handle a store made for a new file at `path`, as the file's open handle (the file is not opened again) */
+  adopt(path: string, h: OpfsSyncHandle): void {
+    this.makeRoom();
+    this.handles.set(path, h);
   }
 
   /** runs `use` on the open handle of `path`, opening the file first. An open that a close dropped while it was in flight is opened again: the close meant that handle, and the file is still there.
@@ -432,7 +440,40 @@ export function opfsStreamStore(
       });
     });
   };
+  /** makes the file at `path` (its folders made as needed) and opens its handle. A name taken by a file or a folder is refused before anything is made; a file made here is removed again when its handle is refused.
+   * A file another context made between that check and the create is opened by this create: a file with bytes is refused and kept (its handle is closed, nothing is removed). */
+  const createFile = async (path: string): Promise<OpfsSyncHandle> => {
+    const { parts, name } = split(path);
+    const dir = await dirOf(parts, true);
+    const taken = await dir.getFileHandle(name).then(
+      () => true,
+      (e: unknown) => {
+        if ((e as { name?: string })?.name === 'NotFoundError') return false;
+        // a folder of that name takes the name as well
+        if ((e as { name?: string })?.name === 'TypeMismatchError') return true;
+        throw e;
+      },
+    );
+    if (taken) throw new OpfsNameConflictError(`OPFS destination already exists: ${path}`);
+    const file = await dir.getFileHandle(name, { create: true });
+    let h: OpfsSyncHandle;
+    try {
+      h = await whileHeld(() => file.createSyncAccessHandle());
+    } catch (e) {
+      // the browser refuses the removal of a file another context holds open, so such a file stays
+      await removePath(path).catch((r: unknown) => onCleanupFault?.(`OPFS cleanup failed for ${path}: ${String(r)}`));
+      throw e;
+    }
+    if (h.getSize() !== 0) {
+      closeHandle(path, h);
+      throw new OpfsNameConflictError(`OPFS destination already exists: ${path}`);
+    }
+    return h;
+  };
   return {
+    async create(path) {
+      return createFile(path);
+    },
     async stage(path, empty) {
       // Internal, outside the mounted user profile. Unique across Workers/tabs.
       const stage = `${STAGE_DIR}/${crypto.randomUUID()}`;
@@ -544,6 +585,10 @@ export class OpfsUserFiles {
   private readonly unpublishable = new Set<string>();
   /** the saves that a refused write poisoned: a write does not resume them, so their commit stays refused until the save restarts (an empty stage) or ends */
   private readonly refusedSaves = new Set<string>();
+  /** the new files whose first save is open: that save writes into the file itself, since the file had no bytes to keep (no stage is made for it) */
+  private readonly fresh = new Set<string>();
+  /** the new files whose in-place save failed: their bytes may be partial, and an abort or a refused commit cuts them back to none */
+  private readonly partial = new Set<string>();
   private readonly fileMutations = new Map<string, Promise<unknown>>();
   private readonly store: OpfsUserFileStore;
   private readonly fs: Pick<OpfsFs, 'exists' | 'move'>;
@@ -569,6 +614,8 @@ export class OpfsUserFiles {
   /** a handle that the cap closed, and whose commit failed: when it is a save's stage, the bytes may not be on disk, so the save is refused as a failed write is */
   private evictionFailed(handle: string): void {
     for (const [path, stage] of this.staged) if (stage === handle) this.markFailed(path);
+    // a new file's in-place save is written to the file itself: its handle is the file's
+    if (this.fresh.has(handle)) this.markFailed(handle);
   }
 
   /** Directory records and streamed namespace changes must reach OPFS in guest order. */
@@ -642,29 +689,18 @@ export class OpfsUserFiles {
     return USER_PROFILE_PREFIX.test(guestPath) || this.saves.has(guestPath.toLowerCase());
   }
 
+  /** makes a new file: the store refuses a name that is taken (in OPFS, as a file or a folder), and makes the file in its cached folder. The file's handle stays open for its first save */
   async create(entry: OpfsEntry): Promise<number> {
-    const previous = this.byGuestPath(entry.guestPath);
-    if (await this.fs.exists('/' + entry.path))
-      throw new OpfsNameConflictError(`OPFS destination already exists: ${entry.path}`);
-    const id = this.register(entry);
-    let opened = false;
+    this.pool.adopt(entry.path, await this.store.create(entry.path));
+    let id: number;
     try {
-      await this.pool.open(entry.path, true);
-      opened = true;
-      // The file may have appeared between the lookup and opening the handle.
-      // Explicit replacement uses a mounted VFS node instead of this create path.
-      if (this.pool.size(entry.path) !== 0)
-        throw new OpfsNameConflictError(`OPFS destination already exists: ${entry.path}`);
-      return id;
+      id = this.register(entry);
     } catch (e) {
-      // a file that was already mounted keeps its previous entry (size and time): its file is still in OPFS with its old bytes
-      if (previous) this.entries[id] = previous;
-      else this.forget(id, entry);
-      if (opened) this.pool.close(entry.path);
-      // an open that failed may have created the file (the lookup above found none): it is removed, so that the name is free again and no empty file is mounted after a reload
-      else if (!previous) await this.pool.remove(entry.path).catch((r: unknown) => this.cleanupFailed(entry.path, r));
+      await this.pool.remove(entry.path).catch((r: unknown) => this.cleanupFailed(entry.path, r));
       throw e;
     }
+    this.fresh.add(entry.path);
+    return id;
   }
 
   async remove(id: number): Promise<void> {
@@ -677,6 +713,8 @@ export class OpfsUserFiles {
   private forget(id: number, entry: OpfsEntry): void {
     this.ids.delete(entry.guestPath.toLowerCase());
     this.entries[id] = undefined;
+    this.fresh.delete(entry.path);
+    this.partial.delete(entry.path);
   }
 
   /** a file or directory tree removed by a profile change: the open handles under it are closed (a handle refuses the removal), `removeOpfs` removes it (the store's directory handles at and under `path` are dropped after it, even when it fails), and then its entries are forgotten */
@@ -740,6 +778,8 @@ export class OpfsUserFiles {
         if (this.failed.delete(entry.path)) this.failed.add(next.path);
         if (this.unpublishable.delete(entry.path)) this.unpublishable.add(next.path);
       }
+      if (this.fresh.delete(entry.path)) this.fresh.add(next.path);
+      if (this.partial.delete(entry.path)) this.partial.add(next.path);
       this.entries[id] = next;
       this.ids.set(next.guestPath.toLowerCase(), id);
     }
@@ -755,6 +795,11 @@ export class OpfsUserFiles {
    * An empty stage (a whole-file write) starts over: the stage of a failed save is not its base, so a shorter save leaves no tail of the failed one, and it ends the failure of a refused write.
    * A write that resumes the save reads the stage again, but it does not end a refused write's failure: the bytes that write refused are still missing from the stage. */
   async stage(path: string, empty: boolean): Promise<string> {
+    if (this.fresh.has(path)) {
+      // a new file's first save is written into the file itself: an empty save starts it over by cutting the bytes written so far
+      if (empty) await this.pool.using(path, () => this.pool.truncate(path, 0));
+      return path;
+    }
     if (empty) await this.discardStage(path);
     this.failed.delete(path);
     if (!this.refusedSaves.has(path)) this.unpublishable.delete(path);
@@ -788,30 +833,78 @@ export class OpfsUserFiles {
     try {
       this.pool.flush(ioPath);
     } catch (e) {
-      if (ioPath !== path) this.markFailed(path);
+      if (ioPath !== path || this.fresh.has(path)) this.markFailed(path);
       throw e;
     }
   }
 
-  /** A write that failed: the file reads as before the save, and the save is not published until its restart (an empty stage). The failure is kept even when no stage exists. */
+  /** A write that failed: the file reads as before the save, and the save is not published until its restart (an empty stage). The failure is kept even when no stage exists.
+   * A new file's in-place save is over at a failure: its bytes are partial, so it is cut back at the close of the save. */
   markFailed(path: string): void {
     this.failed.add(path);
     this.unpublishable.add(path);
     this.refusedSaves.add(path);
+    if (this.fresh.delete(path)) this.partial.add(path);
+  }
+
+  /** the close of a new file's first save, whose bytes are in the file: an abort cuts them back, and a commit flushes the bytes written since the last flush and closes the file. A commit that fails leaves the bytes in place (a repair resumes them), and the save is refused */
+  private async closeNew(path: string, commit: boolean): Promise<void> {
+    this.fresh.delete(path);
+    if (!commit) {
+      this.partial.add(path);
+      this.failed.add(path);
+      this.unpublishable.add(path);
+      await this.cutPartial(path);
+      return;
+    }
+    let size: number;
+    try {
+      size = await this.pool.using(path, () => {
+        if (this.pool.isUnflushed(path)) this.pool.flush(path);
+        return this.pool.size(path);
+      });
+      this.pool.close(path);
+    } catch (e) {
+      this.partial.add(path);
+      this.failed.add(path);
+      this.unpublishable.add(path);
+      throw e;
+    }
+    this.touch(path, size);
+  }
+
+  /** cuts the bytes of a new file whose in-place save failed back to none, so that the file reads as it was made. A cut that fails is logged, and the file stays marked partial */
+  private async cutPartial(path: string): Promise<void> {
+    if (!this.partial.has(path)) return;
+    try {
+      await this.pool.using(path, () => {
+        this.pool.truncate(path, 0);
+        this.pool.flush(path);
+      });
+      this.pool.close(path);
+      this.partial.delete(path);
+    } catch (e) {
+      this.cleanupFailed(path, e);
+    }
   }
 
   /** An aborted save (commit false) discards its stage, so the file reads as before the save; a commit is refused until a write starts a save again.
    * A commit that fails to publish is refused the same way: its bytes may not be on disk, so they are not published again without a write. */
   async close(path: string, commit: boolean): Promise<void> {
+    if (this.fresh.has(path)) return this.closeNew(path, commit);
     this.pool.close(path);
     if (!commit) {
       await this.discardStage(path);
       this.failed.add(path);
       this.unpublishable.add(path);
+      await this.cutPartial(path);
       return;
     }
-    if (this.unpublishable.has(path))
+    if (this.unpublishable.has(path)) {
+      // a refused write leaves a new file's bytes partial: they are cut back, as an abort does. A commit that failed keeps them, for the repair
+      if (this.refusedSaves.has(path)) await this.cutPartial(path);
       throw new OpfsStreamError(`${path}: the save failed, so its stage is not published`);
+    }
     const stage = this.staged.get(path);
     if (stage === undefined) return;
     let size: number;
@@ -831,6 +924,7 @@ export class OpfsUserFiles {
       throw e;
     }
     this.touch(path, size);
+    this.partial.delete(path);
     // a renamed stage is no longer at its path: there is nothing to remove
     if (renamed) this.dropStage(path);
     else await this.discardStage(path);
@@ -864,6 +958,10 @@ export class OpfsUserFiles {
       this.pool.closeAll();
     } finally {
       await this.mutate(async () => {
+        // a new file whose save never closed, or whose save failed, is cut back, as its stage would be discarded
+        for (const path of this.fresh) this.partial.add(path);
+        this.fresh.clear();
+        for (const path of this.partial) await this.cutPartial(path);
         for (const path of this.staged.keys()) await this.discardStage(path);
         this.pool.closeAll();
       });
