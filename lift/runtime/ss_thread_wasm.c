@@ -51,7 +51,11 @@ void ss_os_wake_main(void)
 
 int ss_xmod_sync(void)
 {
-    if (ss_js_xmod_pending()) ss_js_xmod_wait();
+    if (ss_js_xmod_pending()) {
+        ss_thread_js_enter();
+        ss_js_xmod_wait();
+        ss_thread_js_leave();
+    }
     return ss_js_xmod_sync();
 }
 

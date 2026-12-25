@@ -8767,6 +8767,146 @@ fn boot_sched_line_names_the_os_worker_holder_of_a_section() {
     );
 }
 
+/// Issue #3393: an OS worker (thread 1) takes a section in a sys import and then is in four states: back in its guest code, in an OS wait for 3 ms of the virtual clock, back in the guest,
+/// and in a sys import that another call entered (ss_thread_host_note) and left (ss_thread_host_leave). The boot-sched line names the phase of the holder with the ticks of that phase and
+/// the counts of the sys imports entered, the OS waits and the returns to the guest.
+const C_OS_HOLDER_PHASE_HARNESS: &str = r#"
+#include "ss_thread.c"
+#include <stdio.h>
+#include <stdlib.h>
+
+uint64_t R[16];
+ss_eflags FL;
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87;
+
+void ss_imp_InitializeCriticalSection(void);
+void ss_imp_EnterCriticalSection(void);
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); abort(); } } while (0)
+#define OH_SECTION 0x16b6aa8u
+#define OH_START 0x140005000u
+#define OH_ACQ_PC 0x140001234u
+#define OH_WAIT_PC 0x140001456u
+
+static unsigned g_cb_depth = 1u;
+static uint64_t oh_stack[16];
+static uint8_t oh_teb[SS_TEB_SIZE];
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+void ss_set_last_error(uint32_t code) { (void)code; }
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) { (void)va; (void)rcx; (void)rdx; (void)r8; (void)r9; return 0; }
+unsigned ss_callback_depth(void) { return g_cb_depth; }
+int ss_audio_paced(void) { return 0; }
+
+static void note(void)
+{
+    boot_sched_lines = 0;
+    boot_sched_note(100.0);
+}
+
+int main(void)
+{
+    uint64_t lo = (uint64_t)(uintptr_t)oh_stack, hi = lo + sizeof oh_stack;
+
+    memcpy(oh_teb + SS_TEB_STACKLIMIT, &lo, sizeof lo);
+    memcpy(oh_teb + SS_TEB_STACKBASE, &hi, sizeof hi);
+    nthr = 2;
+    T[0].state = T_WAITING;
+    T[0].w.kind = W_CS;
+    T[0].w.api = "EnterCriticalSection";
+    T[0].w.cs_addr = OH_SECTION;
+    T[1].is_os = 1;
+    T[1].state = T_RUNNING;
+    T[1].start = OH_START;
+    T[1].teb = oh_teb;
+    cur = 0;
+    R[1] = OH_SECTION;
+    ss_imp_InitializeCriticalSection();
+    cur = 1;
+    ss_is_os_worker = 1;
+    R[1] = OH_SECTION;
+    oh_stack[8] = OH_ACQ_PC;
+    R[4] = (uint64_t)(uintptr_t)&oh_stack[8];
+    ss_imp_EnterCriticalSection();
+    oh_stack[9] = OH_WAIT_PC;
+    R[4] = (uint64_t)(uintptr_t)&oh_stack[9];
+    note();
+    ss_thread_os_wait_begin(SS_OS_WAIT_CS, OH_SECTION, NULL);
+    ss_sys_clock_advance_to(ss_sys_clock_ticks() + 3u * SS_TICKS_PER_MS);
+    note();
+    ss_thread_os_wait_end();
+    note();
+    ss_thread_host_note("Sleep");
+    note();
+    ss_thread_host_leave();
+    note();
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+/// Issue #3393: the boot-sched line gives the phase of the OS worker that holds a section while it waits in an OS wait (phase=wait), with the ticks of that phase and the counts.
+#[test]
+fn boot_sched_line_gives_the_wait_phase_of_an_os_holder() {
+    let run = compile_and_run_os_worker_harness("os_holder_phase_wait", C_OS_HOLDER_PHASE_HARNESS);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the OS worker phase test failed (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+    );
+    let lines = boot_sched_lines(&stderr);
+    assert!(
+        lines.iter().any(|l| l.contains(
+            "os_holder: 1:start_pc=0x140005000,last_pc=0x140001234,last_import=EnterCriticalSection,last_wait_pc=0x140001456,last_wait=cs:0x16b6aa8,alive=1,exited=0,state=running,acq_pc=0x140001234,phase=wait,phase_ms=3,host_calls=1,wait_cnt=1,resumes=1"
+        )),
+        "no boot-sched line gives the OS holder in its wait with phase=wait, phase_ms, wait_cnt and resumes:\n{stderr}",
+    );
+}
+
+/// Issue #3393: after a sys import returns, the boot-sched line gives the holder phase=guest with host_calls=1 and resumes=1; a later sys import gives phase=host and the name of the
+/// call that is running (last_import), and its return gives phase=guest with the counts increased.
+#[test]
+fn boot_sched_line_gives_the_guest_and_host_phases_of_an_os_holder_after_a_sys_import_round_trip() {
+    let run = compile_and_run_os_worker_harness("os_holder_phase_round_trip", C_OS_HOLDER_PHASE_HARNESS);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the OS worker phase round trip test failed (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+    );
+    let lines = boot_sched_lines(&stderr);
+    assert!(
+        lines.iter().any(|l| l.contains(
+            "os_holder: 1:start_pc=0x140005000,last_pc=0x140001234,last_import=EnterCriticalSection,last_wait_pc=0x0,last_wait=none,alive=1,exited=0,state=running,acq_pc=0x140001234,phase=guest,phase_ms=0,host_calls=1,wait_cnt=0,resumes=1"
+        )),
+        "no boot-sched line gives the OS holder back in its guest code after the sys import (phase=guest, host_calls=1, resumes=1):\n{stderr}",
+    );
+    assert!(
+        lines.iter().any(|l| l.contains(
+            "os_holder: 1:start_pc=0x140005000,last_pc=0x140001456,last_import=Sleep,last_wait_pc=0x140001456,last_wait=cs:0x16b6aa8,alive=1,exited=0,state=running,acq_pc=0x140001234,phase=host,phase_ms=0,host_calls=2,wait_cnt=1,resumes=2"
+        )),
+        "no boot-sched line gives the OS holder inside a sys import with phase=host and last_import of that call:\n{stderr}",
+    );
+    assert!(
+        lines.last().is_some_and(|l| l.contains(
+            "os_holder: 1:start_pc=0x140005000,last_pc=0x140001456,last_import=Sleep,last_wait_pc=0x140001456,last_wait=cs:0x16b6aa8,alive=1,exited=0,state=running,acq_pc=0x140001234,phase=guest,phase_ms=0,host_calls=2,wait_cnt=1,resumes=3"
+        )),
+        "the last boot-sched line does not give the OS holder back in its guest code with the counts increased:\n{stderr}",
+    );
+}
+
 /// Issue #2970: a thread that waits for a critical section gets it within a bounded share of the holder's processor time, while ready threads spin without progress.
 #[test]
 fn critical_section_holder_keeps_its_share_while_a_thread_waits_for_it() {

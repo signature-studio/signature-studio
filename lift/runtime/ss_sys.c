@@ -30,11 +30,21 @@
 
 #define SS_INFINITE 0xFFFFFFFFu
 
-/* Issue #3266: an OS worker notes each sys import call that it enters (ss_thread_host_note, for the boot-sched line only; no scheduling decision reads it). */
-static void ss_sys_check_thread(const char *api)
+/* Issue #3266: an OS worker notes each sys import call that it enters (ss_thread_host_note, for the boot-sched line only; no scheduling decision reads it).
+ * Issue #3393: SS_SYS_HOST opens the host phase of the call; it is closed when the import returns, so the phase is the import's own (a helper that the import calls does not end it). */
+static int ss_sys_host_begin(const char *api)
 {
     if (ss_is_os_worker && ss_thread_host_note) ss_thread_host_note(api);
+    return 0;
 }
+
+static void ss_sys_host_end(int *opened)
+{
+    (void)opened;
+    if (ss_is_os_worker && ss_thread_host_leave) ss_thread_host_leave();
+}
+
+#define SS_SYS_HOST(api) int ss_sys_host __attribute__((cleanup(ss_sys_host_end), unused)) = ss_sys_host_begin(api)
 
 double ss_audio_now_ms(void) __attribute__((weak));
 int ss_thread_wall_paced(void) __attribute__((weak));
@@ -137,7 +147,7 @@ void ss_imp_Sleep(void)
 {
     uint32_t ms = (uint32_t)R[1];
 
-    ss_sys_check_thread("Sleep");
+    SS_SYS_HOST("Sleep");
     if (ss_thread_sleep) {
         /* decision 0122: with more than one guest thread Sleep(ms > 0) waits and the others run, Sleep(0) yields; with one thread this is what it was */
         if (ss_thread_count && ss_thread_count() > 1) {
@@ -161,14 +171,13 @@ void ss_imp_SleepEx(void)
 /* kernel32!GetTickCount: DWORD, ms since the (fictitious) system start, wraps at 2^32 (MSDN:
  * GetTickCount). winmm!timeGetTime: the same (MSDN: timeGetTime says "time elapsed since Windows was
  * started" and wraps every 2^32 ms; that both APIs read one clock is an assumption). */
-static void ss_tick_ms(const char *api)
+static void ss_tick_ms(void)
 {
-    ss_sys_check_thread(api);
     R[0] = (uint32_t)(ss_clock_read() / SS_TICKS_PER_MS);
 }
 
-void ss_imp_GetTickCount(void) { ss_tick_ms("GetTickCount"); }
-void ss_imp_timeGetTime(void) { ss_tick_ms("timeGetTime"); }
+void ss_imp_GetTickCount(void) { SS_SYS_HOST("GetTickCount"); ss_tick_ms(); }
+void ss_imp_timeGetTime(void) { SS_SYS_HOST("timeGetTime"); ss_tick_ms(); }
 
 /* kernel32!QueryPerformanceCounter(LARGE_INTEGER *lpPerformanceCount): BOOL. rcx = output. MSDN:
  * with a valid pointer it always succeeds (nonzero) on Windows XP or later; a NULL or bad pointer is
@@ -179,7 +188,7 @@ void ss_imp_QueryPerformanceCounter(void)
 {
     uint64_t out = R[1];
 
-    ss_sys_check_thread("QueryPerformanceCounter");
+    SS_SYS_HOST("QueryPerformanceCounter");
     if (out == 0) STOP("QueryPerformanceCounter(NULL) is not defined\n");
     ss_st(out, 8, ss_clock_read());
     R[0] = 1;
@@ -189,7 +198,7 @@ void ss_imp_QueryPerformanceFrequency(void)
 {
     uint64_t out = R[1];
 
-    ss_sys_check_thread("QueryPerformanceFrequency");
+    SS_SYS_HOST("QueryPerformanceFrequency");
     if (out == 0) STOP("QueryPerformanceFrequency(NULL) is not defined\n");
     ss_st(out, 8, SS_QPF_HZ);
     R[0] = 1;
@@ -199,13 +208,13 @@ void ss_imp_QueryPerformanceFrequency(void)
  * the way QueryPerformanceCounter reads it (ss_clock_read, which moves the clock on), so the two agree. */
 void ss_imp__Query_perf_counter(void)
 {
-    ss_sys_check_thread("_Query_perf_counter");
+    SS_SYS_HOST("_Query_perf_counter");
     R[0] = ss_clock_read();
 }
 
 void ss_imp__Query_perf_frequency(void)
 {
-    ss_sys_check_thread("_Query_perf_frequency");
+    SS_SYS_HOST("_Query_perf_frequency");
     R[0] = SS_QPF_HZ;
 }
 
@@ -287,7 +296,6 @@ static void ss_cs_grow(void)
 
 static uint64_t ss_cs_arg(const char *api)
 {
-    ss_sys_check_thread(api);
     if (R[1] == 0) STOP("%s(NULL) is not defined\n", api);
     return R[1];
 }
@@ -324,6 +332,7 @@ static void ss_cs_init(const char *api)
 
 void ss_imp_InitializeCriticalSection(void)
 {
+    SS_SYS_HOST("InitializeCriticalSection");
     ss_cs_init("InitializeCriticalSection");
 }
 
@@ -335,6 +344,7 @@ void ss_imp_InitializeCriticalSection(void)
  * InitializeCriticalSection. The object is the same table entry, so Enter, Leave and Delete work on it unchanged. */
 void ss_imp_InitializeCriticalSectionAndSpinCount(void)
 {
+    SS_SYS_HOST("InitializeCriticalSectionAndSpinCount");
     ss_cs_init("InitializeCriticalSectionAndSpinCount");
     R[0] = 1;
 }
@@ -376,7 +386,7 @@ void ss_imp_InitializeSListHead(void)
     uint64_t a = R[1];
     int k;
 
-    ss_sys_check_thread("InitializeSListHead");
+    SS_SYS_HOST("InitializeSListHead");
     if (a == 0) STOP("InitializeSListHead(NULL) is not defined\n");
     ss_spin_lock(&ss_slist_lock);
     k = ss_slist_find(a);
@@ -402,7 +412,7 @@ void ss_imp_InterlockedFlushSList(void)
     uint64_t a = R[1], res;
     int k;
 
-    ss_sys_check_thread("InterlockedFlushSList");
+    SS_SYS_HOST("InterlockedFlushSList");
     ss_spin_lock(&ss_slist_lock);
     k = ss_slist_find(a);
     if (k < 0) {
@@ -421,7 +431,7 @@ void ss_imp_InterlockedPushEntrySList(void)
     uint64_t a = R[1], e = R[2], prev;
     int k;
 
-    ss_sys_check_thread("InterlockedPushEntrySList");
+    SS_SYS_HOST("InterlockedPushEntrySList");
     if (e == 0 || (e & 15u)) STOP("InterlockedPushEntrySList of an entry %#llx that is NULL or not aligned on 16 bytes: the page says it behaves unpredictably\n", (unsigned long long)e);
     ss_spin_lock(&ss_slist_lock);
     k = ss_slist_find(a);
@@ -442,7 +452,7 @@ void ss_imp_InterlockedPopEntrySList(void)
     uint64_t a = R[1], e;
     int k;
 
-    ss_sys_check_thread("InterlockedPopEntrySList");
+    SS_SYS_HOST("InterlockedPopEntrySList");
     ss_spin_lock(&ss_slist_lock);
     k = ss_slist_find(a);
     if (k < 0) {
@@ -466,6 +476,7 @@ static uint64_t ss_cs_acq_pc(void)
 
 void ss_imp_EnterCriticalSection(void)
 {
+    SS_SYS_HOST("EnterCriticalSection");
     uint64_t a = ss_cs_arg("EnterCriticalSection");
     unsigned me = ss_thread_current ? ss_thread_current() : 0u;
     uint32_t stripe = ss_cs_hash(a) & (SS_CS_STRIPES - 1u);
@@ -516,6 +527,7 @@ void ss_imp_EnterCriticalSection(void)
 
 void ss_imp_TryEnterCriticalSection(void)
 {
+    SS_SYS_HOST("TryEnterCriticalSection");
     uint64_t a = ss_cs_arg("TryEnterCriticalSection");
     unsigned me = ss_thread_current ? ss_thread_current() : 0u;
     ss_cs_slot *s;
@@ -598,6 +610,7 @@ int ss_sys_cs_holder(uint64_t addr, int *os_held, uint64_t *acq_pc)
 
 void ss_imp_LeaveCriticalSection(void)
 {
+    SS_SYS_HOST("LeaveCriticalSection");
     uint64_t a = ss_cs_arg("LeaveCriticalSection");
     unsigned me = ss_thread_current ? ss_thread_current() : 0u;
     ss_cs_slot *s;
@@ -636,6 +649,7 @@ void ss_imp_LeaveCriticalSection(void)
 
 void ss_imp_DeleteCriticalSection(void)
 {
+    SS_SYS_HOST("DeleteCriticalSection");
     uint64_t a = ss_cs_arg("DeleteCriticalSection");
     ss_cs_slot *s;
 
@@ -700,7 +714,6 @@ static ss_srw_slot *ss_srw_find(uint64_t addr)
 
 static uint64_t ss_srw_arg(const char *api)
 {
-    ss_sys_check_thread(api);
     if (R[1] == 0) STOP("%s(NULL) is not defined\n", api);
     return R[1];
 }
@@ -751,6 +764,7 @@ static void ss_srw_notify(uint64_t a)
 /* kernel32!AcquireSRWLockExclusive: VOID f(PSRWLOCK rcx). */
 void ss_imp_AcquireSRWLockExclusive(void)
 {
+    SS_SYS_HOST("AcquireSRWLockExclusive");
     uint64_t a = ss_srw_arg("AcquireSRWLockExclusive");
     uint32_t me = ss_thread_current ? ss_thread_current() : 0u;
     uint32_t stripe = ss_cs_hash(a) & (SS_CS_STRIPES - 1u);
@@ -796,6 +810,7 @@ void ss_imp_AcquireSRWLockExclusive(void)
  * already held (in either mode, by this thread or another). It never waits and never stops the run for a lock that is held. */
 void ss_imp_TryAcquireSRWLockExclusive(void)
 {
+    SS_SYS_HOST("TryAcquireSRWLockExclusive");
     uint64_t a = ss_srw_arg("TryAcquireSRWLockExclusive");
     uint32_t me = ss_thread_current ? ss_thread_current() : 0u;
 
@@ -813,6 +828,7 @@ void ss_imp_TryAcquireSRWLockExclusive(void)
 /* kernel32!AcquireSRWLockShared: VOID f(PSRWLOCK rcx). */
 void ss_imp_AcquireSRWLockShared(void)
 {
+    SS_SYS_HOST("AcquireSRWLockShared");
     uint64_t a = ss_srw_arg("AcquireSRWLockShared");
     uint32_t me = ss_thread_current ? ss_thread_current() : 0u;
     uint32_t stripe = ss_cs_hash(a) & (SS_CS_STRIPES - 1u);
@@ -856,6 +872,7 @@ void ss_imp_AcquireSRWLockShared(void)
 /* kernel32!ReleaseSRWLockExclusive: VOID f(PSRWLOCK rcx). */
 void ss_imp_ReleaseSRWLockExclusive(void)
 {
+    SS_SYS_HOST("ReleaseSRWLockExclusive");
     uint64_t a = ss_srw_arg("ReleaseSRWLockExclusive");
     ss_srw_slot *s;
 
@@ -878,6 +895,7 @@ void ss_imp_ReleaseSRWLockExclusive(void)
 /* kernel32!ReleaseSRWLockShared: VOID f(PSRWLOCK rcx). */
 void ss_imp_ReleaseSRWLockShared(void)
 {
+    SS_SYS_HOST("ReleaseSRWLockShared");
     uint64_t a = ss_srw_arg("ReleaseSRWLockShared");
     ss_srw_slot *s;
     int freed = 0;
@@ -905,6 +923,7 @@ void ss_imp_ReleaseSRWLockShared(void)
  * (the result is not given), so the run stops. */
 void ss_imp_InitializeSRWLock(void)
 {
+    SS_SYS_HOST("InitializeSRWLock");
     uint64_t a = ss_srw_arg("InitializeSRWLock");
     int held;
 
@@ -919,7 +938,7 @@ void ss_imp_InitializeSRWLock(void)
  * is kept outside the variable (see above), so only the guest's 8 bytes are set. */
 void ss_imp_InitializeConditionVariable(void)
 {
-    ss_sys_check_thread("InitializeConditionVariable");
+    SS_SYS_HOST("InitializeConditionVariable");
     if (R[1] == 0) STOP("InitializeConditionVariable(NULL) is not defined\n");
     ss_st(R[1], 8, 0);
 }
@@ -932,12 +951,11 @@ void ss_imp_InitializeConditionVariable(void)
  * variable's bytes are not read or written. */
 static void ss_cv_wake(const char *api)
 {
-    ss_sys_check_thread(api);
     if (R[1] == 0) STOP("%s(NULL) is not defined\n", api);
 }
 
-void ss_imp_WakeConditionVariable(void) { ss_cv_wake("WakeConditionVariable"); }
-void ss_imp_WakeAllConditionVariable(void) { ss_cv_wake("WakeAllConditionVariable"); }
+void ss_imp_WakeConditionVariable(void) { SS_SYS_HOST("WakeConditionVariable"); ss_cv_wake("WakeConditionVariable"); }
+void ss_imp_WakeAllConditionVariable(void) { SS_SYS_HOST("WakeAllConditionVariable"); ss_cv_wake("WakeAllConditionVariable"); }
 
 /* kernel32!SleepConditionVariableSRW: BOOL f(PCONDITION_VARIABLE rcx, PSRWLOCK rdx, DWORD dwMilliseconds r8d, ULONG Flags r9d).
  * Every call stops the run (decision 0092). MSDN: "If the lock is unlocked when this function is called, the function behavior is
@@ -953,7 +971,7 @@ void ss_imp_SleepConditionVariableSRW(void)
     ss_srw_slot *s;
     const char *why;
 
-    ss_sys_check_thread("SleepConditionVariableSRW");
+    SS_SYS_HOST("SleepConditionVariableSRW");
     s = lock ? ss_srw_find(lock) : NULL;
     if (!s)
         STOP("SleepConditionVariableSRW(ConditionVariable %#llx, SRWLock %#llx, dwMilliseconds %u, Flags %u): the lock is not held (never acquired, or released); the page says the behavior is undefined\n",
@@ -983,7 +1001,7 @@ void ss_imp_SleepConditionVariableCS(void)
     ss_cs_slot *s;
     int held;
 
-    ss_sys_check_thread("SleepConditionVariableCS");
+    SS_SYS_HOST("SleepConditionVariableCS");
     if (cv == 0 || cs == 0) STOP("SleepConditionVariableCS(%#llx, %#llx) is not defined for a NULL argument\n", (unsigned long long)cv, (unsigned long long)cs);
     ss_spin_lock(&ss_cs_lock);
     s = ss_cs_find(cs);
@@ -1134,7 +1152,7 @@ void ss_imp_GetSystemInfo(void)
     uint32_t gran = (uint32_t)SS_ALLOC_GRANULARITY;
     uint64_t lo = SS_MIN_APP_ADDR, hi = SS_MAX_APP_ADDR, mask = ss_sys_proc_mask();
 
-    ss_sys_check_thread("GetSystemInfo");
+    SS_SYS_HOST("GetSystemInfo");
     if (out == 0) STOP("GetSystemInfo(NULL) is not defined\n");
     memset(si, 0, sizeof si);
     memcpy(si + 0, &arch, 2);
@@ -1496,7 +1514,7 @@ void ss_imp_VirtualAlloc(void)
     uint64_t base, end;
     ss_region *r;
 
-    ss_sys_check_thread("VirtualAlloc");
+    SS_SYS_HOST("VirtualAlloc");
     top = (type & SS_MEM_TOP_DOWN) != 0;
     if ((type & ~(SS_MEM_COMMIT | SS_MEM_RESERVE | SS_MEM_TOP_DOWN)) != 0 || (type & (SS_MEM_COMMIT | SS_MEM_RESERVE)) == 0)
         STOP("VirtualAlloc flAllocationType %#x is not supported\n", type);
@@ -1586,7 +1604,7 @@ void ss_imp_VirtualFree(void)
     ss_region *r;
     uint64_t from, to, pg;
 
-    ss_sys_check_thread("VirtualFree");
+    SS_SYS_HOST("VirtualFree");
     ss_spin_lock(&ss_vm_lock);
     ss_mem_init();
     if (type == SS_MEM_RELEASE) {
@@ -1671,7 +1689,7 @@ void ss_imp_VirtualFree(void)
 
 void ss_imp_GetProcessHeap(void)
 {
-    ss_sys_check_thread("GetProcessHeap");
+    SS_SYS_HOST("GetProcessHeap");
     R[0] = SS_PROCESS_HEAP;
 }
 
@@ -1714,7 +1732,7 @@ void ss_imp_HeapCreate(void)
     uint32_t options = (uint32_t)R[1];
     uint64_t maxsize = R[8];
 
-    ss_sys_check_thread("HeapCreate");
+    SS_SYS_HOST("HeapCreate");
     if (options & ~(SS_HEAP_NO_SERIALIZE | SS_HEAP_GENERATE_EXCEPTIONS)) STOP("HeapCreate flOptions %#x is not answered\n", options);
     if (maxsize != 0) STOP("HeapCreate dwMaximumSize %#llx: a fixed-size heap is not modelled\n", (unsigned long long)maxsize);
     ss_spin_lock(&ss_heap_lock);
@@ -1737,7 +1755,7 @@ void ss_imp_HeapDestroy(void)
     uint64_t h = R[1];
     int idx;
 
-    ss_sys_check_thread("HeapDestroy");
+    SS_SYS_HOST("HeapDestroy");
     if (h == SS_PROCESS_HEAP) {
         ss_set_last_error(5u); /* ERROR_ACCESS_DENIED */
         R[0] = 0;
@@ -1778,7 +1796,7 @@ void ss_imp_HeapSetInformation(void)
     uint64_t h = R[1], info = R[8], len = R[9];
     uint32_t cls = (uint32_t)R[2];
 
-    ss_sys_check_thread("HeapSetInformation");
+    SS_SYS_HOST("HeapSetInformation");
     if (h != 0) ss_heap_handle("HeapSetInformation", h);
     if (cls == 1) {
         if (info != 0 || len != 0) STOP("HeapSetInformation(HeapEnableTerminationOnCorruption) with HeapInformation/Length other than NULL/0\n");
@@ -1881,7 +1899,7 @@ void ss_imp_HeapAlloc(void)
     uint64_t bytes = R[8], requested;
     void *p;
 
-    ss_sys_check_thread("HeapAlloc");
+    SS_SYS_HOST("HeapAlloc");
     ss_heap_handle("HeapAlloc", R[1]);
     if (flags & ~(SS_HEAP_NO_SERIALIZE | SS_HEAP_GENERATE_EXCEPTIONS | SS_HEAP_ZERO_MEMORY))
         STOP("HeapAlloc dwFlags %#x is not defined\n", flags);
@@ -1915,7 +1933,7 @@ void ss_imp_HeapSize(void)
     heap_block *e;
     uint64_t sz, eh;
 
-    ss_sys_check_thread("HeapSize");
+    SS_SYS_HOST("HeapSize");
     ss_heap_handle("HeapSize", R[1]);
     if (flags & ~SS_HEAP_NO_SERIALIZE) STOP("HeapSize dwFlags %#x is not defined\n", flags);
     if (R[8] == 0) STOP("HeapSize on a NULL block\n");
@@ -1951,7 +1969,7 @@ void ss_imp_HeapReAlloc(void)
     void *p;
     int exceptions;
 
-    ss_sys_check_thread("HeapReAlloc");
+    SS_SYS_HOST("HeapReAlloc");
     ss_heap_handle("HeapReAlloc", heap);
     if (flags & ~(SS_HEAP_NO_SERIALIZE | SS_HEAP_GENERATE_EXCEPTIONS | SS_HEAP_REALLOC_IN_PLACE_ONLY | SS_HEAP_ZERO_MEMORY))
         STOP("HeapReAlloc dwFlags %#x is not defined\n", flags);
@@ -2005,7 +2023,7 @@ void ss_imp_HeapFree(void)
 {
     uint32_t flags = (uint32_t)R[2];
 
-    ss_sys_check_thread("HeapFree");
+    SS_SYS_HOST("HeapFree");
     ss_heap_handle("HeapFree", R[1]);
     if (flags & ~SS_HEAP_NO_SERIALIZE) STOP("HeapFree dwFlags %#x is not defined\n", flags);
     if (R[8]) {
