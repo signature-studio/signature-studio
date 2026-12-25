@@ -4990,10 +4990,86 @@ static void test_host_open_refused(void)
     fclose(tmp);
 }
 
+static uint32_t call_get_file_attributes(const char *path)
+{
+    uint16_t w[260];
+    to_utf16(path, w, 260u);
+    R[1] = (uint64_t)(uintptr_t)w;
+    ss_imp_GetFileAttributesW();
+    return (uint32_t)R[0];
+}
+
+static uint32_t call_get_file_attributes_ex(const char *path)
+{
+    uint16_t w[260];
+    uint64_t info[5] = { 0, 0, 0, 0, 0 };
+    to_utf16(path, w, 260u);
+    R[1] = (uint64_t)(uintptr_t)w;
+    R[2] = 0;
+    R[8] = (uint64_t)(uintptr_t)info;
+    ss_imp_GetFileAttributesExW();
+    return R[0] == 1 ? (uint32_t)ss_ld((uint64_t)(uintptr_t)info, 4) : 0xFFFFFFFFu;
+}
+
+int ss_vfs_path_exists(const char *api, uint64_t guest_path);
+
+/* Issue #3114: ss_vfs_seed_shared_iltools puts ILTools_x64.dll of the Shared folder on the volume as an empty file, and every lookup answers for it alike (GetFileAttributesW, the probe of
+ * Maximus_x64.dll; GetFileAttributesExW, ss_vfs_path_exists, ss_vfs_file_state), in any letter case. Before the seed it is missing; a node already there is kept. The file of that name beside the
+ * Shared folder and the other fixed Shared modules (not put here) stay missing on every lookup. */
+static void test_shared_iltools_seed(void)
+{
+    static const char dir[] = "C:\\Program Files\\Image-Line\\FL Studio 21\\Shared";
+    static const char iltools[] = "C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\ILTools_x64.dll";
+    static const char iltools_case[] = "c:\\program files\\image-line\\fl studio 21\\SHARED\\iltools_X64.DLL";
+    static const char *const missing[] = {
+        "C:\\Program Files\\Image-Line\\FL Studio 21\\ILTools_x64.dll",
+        "C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\Blend2D.dll",
+        "C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\quickfontcache_x64.dll",
+        "C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\freetype_x64.dll",
+        "C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\dsp_ippv2_x64.dll",
+    };
+    uint16_t w[260];
+    uint64_t size = 0, wt = 0;
+    unsigned opens = 0;
+    size_t i;
+
+    to_utf16(dir, w, 260u);
+    CHECK(ss_vfs_make_dirs(w) == 0);
+    CHECK(call_get_file_attributes(iltools) == 0xFFFFFFFFu && g_last_err == 2u);
+    ss_vfs_seed_shared_iltools();
+    CHECK(call_get_file_attributes(iltools) == ATTR_NORMAL_);
+    CHECK(call_get_file_attributes(iltools_case) == ATTR_NORMAL_);
+    CHECK(call_get_file_attributes_ex(iltools) == ATTR_NORMAL_);
+    to_utf16(iltools, w, 260u);
+    CHECK(ss_vfs_path_exists("test", (uint64_t)(uintptr_t)w) == 1);
+    CHECK(ss_vfs_guest_is_file("test", (uint64_t)(uintptr_t)w) == 1);
+    CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 1 && size == 0u && opens == 0);
+    {
+        uint8_t *kept = malloc(3u);
+        CHECK(kept != NULL);
+        memcpy(kept, "abc", 3u);
+        CHECK(ss_vfs_put_file(w, kept, 3u) == 0);
+        ss_vfs_seed_shared_iltools();
+        CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 1 && size == 3u);
+    }
+
+    for (i = 0; i < sizeof missing / sizeof missing[0]; i++) {
+        to_utf16(missing[i], w, 260u);
+        CHECK(call_get_file_attributes(missing[i]) == 0xFFFFFFFFu && g_last_err == 2u);
+        CHECK(call_get_file_attributes_ex(missing[i]) == 0xFFFFFFFFu && g_last_err == 2u);
+        CHECK(ss_vfs_path_exists("test", (uint64_t)(uintptr_t)w) == 0);
+        CHECK(ss_vfs_file_state(w, &size, &opens, &wt, NULL) == 0);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "watch") == 0) {
         test_write_open_is_offered_within_the_path_limit();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "shared") == 0) {
+        test_shared_iltools_seed();
         return 0;
     }
     if (argc > 1 && strcmp(argv[1], "version") == 0) {
@@ -5132,6 +5208,159 @@ fn vfs_empty_files_directories_and_pcm_are_saved() {
 #[test]
 fn vfs_write_open_is_offered_to_the_watch_list_within_the_path_limit() {
     run_vfs_suite("watch");
+}
+
+/// Issue #3114: the seed puts ILTools_x64.dll of the Shared folder on the volume, and every lookup answers for it alike; before it, and for the other fixed Shared modules, the file is missing.
+#[test]
+fn vfs_shared_iltools_seed_is_seen_by_every_lookup_and_the_other_fixed_modules_stay_missing() {
+    run_vfs_suite("shared");
+}
+
+const C_SHARED_ILTOOLS_LOAD_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_modules.h"
+#include "ss_load.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+static uint32_t g_last_err;
+static int g_iltools_on_volume;
+
+int ss_modules_try_proc(uint64_t va);
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_err = code;
+}
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = ss_w_len(s);
+    uint16_t *out;
+    if (n > maxlen) ss_stop(api, "too long");
+    out = (uint16_t *)malloc((n + 1u) * sizeof(uint16_t));
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof(uint16_t));
+    if (len) *len = n;
+    return out;
+}
+
+/* The volume with the node that ss_vfs_seed_shared_iltools puts (ss_vfs.c, checked by the shared suite): this file exists and no other path does. */
+int ss_vfs_guest_is_file(const char *api, uint64_t guest)
+{
+    static const char path[] = "C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\ILTools_x64.dll";
+    const uint16_t *w = (const uint16_t *)(uintptr_t)guest;
+    size_t i;
+
+    (void)api;
+    if (!g_iltools_on_volume) return 0;
+    for (i = 0; path[i]; i++)
+        if (w[i] != (uint16_t)(unsigned char)path[i]) return 0;
+    return w[i] == 0;
+}
+
+static uint64_t load_iltools(void)
+{
+    static const char path[] = "C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\ILTools_x64.dll";
+    uint16_t w[260];
+    size_t i;
+
+    for (i = 0; path[i]; i++) w[i] = (uint16_t)(unsigned char)path[i];
+    w[i] = 0;
+    R[1] = (uint64_t)(uintptr_t)w;
+    g_last_err = 0;
+    ss_imp_LoadLibraryW();
+    return R[0];
+}
+
+int main(void)
+{
+    CHECK(load_iltools() == 0);
+    CHECK(g_last_err == 126u);
+    g_iltools_on_volume = 1;
+    CHECK(load_iltools() == 0);
+    CHECK(g_last_err == 126u);
+    return 0;
+}
+"#;
+
+/// Issue #3114: the ILTools node on the volume does not change the answer of LoadLibrary for its path. With the file on the volume, ss_load.c finds it in step 2 of load_with_path and
+/// logs it as an unlifted module (the load-isolated line on stderr, the only change); the guest gets NULL and ERROR_MOD_NOT_FOUND, as for the missing file, because this build loads no
+/// module by that path (ilvideo_x64.dll is the only synthetic module found by path). The volume is a stub here (ss_vfs_guest_is_file); the seed itself is the shared suite's.
+#[test]
+fn shared_iltools_node_keeps_the_load_library_answer_of_a_missing_module() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_shared_iltools_load_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_SHARED_ILTOOLS_LOAD_HARNESS).expect("write C shared ILTools load harness");
+
+    let compile = Command::new("cc")
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_load.c"))
+        .arg(runtime_dir.join("ss_modules.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile shared ILTools load test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("run compiled shared ILTools load test");
+
+    assert!(
+        run.status.success(),
+        "shared ILTools load test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
 }
 
 /// Issue #2285: the state of a lazy file over the 256 MiB limit comes with no bytes and no host read (the save dialog only asks for the state),

@@ -4123,6 +4123,24 @@ int ss_vfs_put_file(const uint16_t *wpath, uint8_t *data, uint64_t size)
     return 0;
 }
 
+/* Issue #3114: ILTools_x64.dll of the Shared folder is put on the volume as an empty file: the probe of Maximus_x64.dll's DllMain (GetFileAttributesW) asks for its existence only, and
+ * it stops the run when the file is missing. The volume answers every lookup of the path alike (GetFileAttributesW, GetFileAttributesExW, ss_vfs_path_exists, ss_vfs_file_state). The module
+ * itself is the lifted ILTools (lift/harness/b2d2/modules.tsv); no byte of the file is in the bundle (L-127, L-129). A node that is already there (a row of the seed or a lazy file) is kept.
+ * The other fixed Shared modules (Blend2D.dll, quickfontcache_x64.dll, freetype_x64.dll, dsp_ippv2_x64.dll) are not put here. */
+void ss_vfs_seed_shared_iltools(void)
+{
+    static const char path[] = SS_VIRTUAL_SHARED_DIR "ILTools_x64.dll";
+    uint16_t wp[128];
+    uint64_t size = 0, wt = 0;
+    unsigned opens = 0;
+    size_t i, n = sizeof path - 1;
+
+    for (i = 0; i < n; i++) wp[i] = (uint16_t)(unsigned char)path[i];
+    wp[n] = 0;
+    if (ss_vfs_file_state(wp, &size, &opens, &wt, NULL)) return;
+    (void)ss_vfs_put_file(wp, NULL, 0u);
+}
+
 /* The state of a file of the volume, by its UTF-16 guest path: 1 and the size, the number of open handles, the last-write time (FILETIME ticks) and the bytes (valid until the next write; NULL for size 0, and for a lazy
  * file over the 256 MiB limit, whose bytes stay on the host and are not copied); 0 when the path is not a file or does not exist. The path comes from the caller's own record (a path the engine was handed), so a malformed
  * one stops by name as everywhere else in this file. */

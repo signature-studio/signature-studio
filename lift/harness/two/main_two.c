@@ -273,6 +273,8 @@ int main(int argc, char **argv) {
     if (reg_seed_from_env() != 0) return 2;
     /* Virtual ASIO driver registration and default device selection (before saved HKCU replay so user switches persist). */
     if (ss_asio_seed_environment) ss_asio_seed_environment();
+    /* Issue #3114: ILTools_x64.dll of the Shared folder, whose existence Maximus_x64.dll's DllMain asks for (ss_vfs.c). */
+    ss_vfs_seed_shared_iltools();
     /* Issue #1383: the HKCU values the page saved are replayed after the seed (a saved value replaces the seed's); the page's library only (ss_reg.c) */
     ss_reg_restore_saved();
     if (ss_opfs_mount) ss_opfs_mount();
