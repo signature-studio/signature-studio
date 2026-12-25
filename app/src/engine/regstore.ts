@@ -245,7 +245,7 @@ async function applyProfileOp(
     files.register({ guestPath, path, size: data.length, modified: Date.now() });
   } else if (op === REG_OP.fileDel) {
     const parent = await findDir(root, parts.slice(0, -1));
-    await files.removeTree(guestPath, async () => {
+    await files.removeTree(guestPath, path, async () => {
       if (parent && typeof parent.removeEntry === 'function') {
         await removeIfExists(parent, parts[parts.length - 1]!, { recursive: true });
       }

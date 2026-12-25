@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { FsError } from '../../src/files/opfs.ts';
+import { describe, expect, it, vi } from 'vitest';
+import { ACQUIRE_WAIT_MS, FsError } from '../../src/files/opfs.ts';
 import {
   MAX_OPEN_HANDLES,
   OpfsStreamError,
@@ -7,6 +7,7 @@ import {
   OpfsUserFiles,
   opfsStreamStore,
   type OpfsDirLike,
+  type OpfsFileLike,
   type OpfsUserFileStore,
   type OpfsSyncHandle,
 } from '../../src/engine/opfs-stream.ts';
@@ -47,11 +48,11 @@ class SparseFile {
   }
 }
 
-/** an OPFS store in memory: `opened` counts the handles made, `closed` the handles closed */
+/** an OPFS store in memory: `opened` counts the handles made, `closed` the handles closed, `flushes` the flushes */
 function memoryStore() {
   const files = new Map<string, SparseFile>();
   const handles = new Map<string, Handle[]>();
-  const counts = { opened: 0, closed: 0, removed: 0 };
+  const counts = { opened: 0, closed: 0, removed: 0, flushes: 0 };
   interface Handle extends OpfsSyncHandle {
     closed: boolean;
     fail: { write?: Error; flush?: Error; close?: Error };
@@ -74,6 +75,7 @@ function memoryStore() {
         f.size = size;
       },
       flush() {
+        counts.flushes++;
         if (h.fail.flush) throw h.fail.flush;
       },
       close() {
@@ -115,7 +117,9 @@ function memoryStore() {
     },
     async publish(stage, path) {
       files.set(path, files.get(stage)!);
+      return false;
     },
+    forget() {},
   };
   return { store, files, handles, counts };
 }
@@ -729,6 +733,36 @@ describe('OpfsUserFiles: staged saves', () => {
     expect(files.entry(id)!.modified).toBeGreaterThan(0);
   });
 
+  it('a close flushes a stage only for the bytes written since the guest last flushed it', async () => {
+    const mem = memoryStore();
+    const files = new OpfsUserFiles(mem.store, { exists: async () => false, move: async () => '' });
+    const path = 'Users/user/Documents/f.flp';
+    await files.create({ guestPath: 'C:\\Users\\user\\Documents\\f.flp', path, size: 0, modified: 0 });
+    const stage = await files.mutate(() => files.stage(path, true));
+    await files.pool.open(stage);
+    files.transfer(stage, 0, Uint8Array.of(1, 2), true);
+    files.flush(path, stage);
+    expect(mem.counts.flushes).toBe(1);
+    await files.close(path, true);
+    expect(mem.counts.flushes).toBe(1);
+    expect(mem.files.get(path)!.get(0, new Uint8Array(2))).toBe(2);
+
+    await files.create({
+      guestPath: 'C:\\Users\\user\\Documents\\g.flp',
+      path: 'Users/user/Documents/g.flp',
+      size: 0,
+      modified: 0,
+    });
+    const next = await files.mutate(() => files.stage('Users/user/Documents/g.flp', true));
+    await files.pool.open(next);
+    files.transfer(next, 0, Uint8Array.of(1), true);
+    files.flush('Users/user/Documents/g.flp', next);
+    files.transfer(next, 1, Uint8Array.of(2), true);
+    await files.close('Users/user/Documents/g.flp', true);
+    expect(mem.counts.flushes).toBe(3);
+    expect(mem.files.get('Users/user/Documents/g.flp')!.size).toBe(2);
+  });
+
   it('an aborted partial save is discarded: the old bytes stay, and a repair starts a new save from them', async () => {
     const mem = memoryStore();
     const files = new OpfsUserFiles(mem.store, { exists: async () => false, move: async () => '' });
@@ -1032,5 +1066,494 @@ describe('OpfsUserFiles: staged saves', () => {
     const bytes = new Uint8Array(5);
     expect(mem.files.get(path)!.get(0, bytes)).toBe(5);
     expect(bytes).toEqual(Uint8Array.of(9, 9, 9, 9, 9));
+  });
+});
+
+/** an OPFS tree in memory, object-based as the browser's: a handle is bound to the node it was made for, so a node removed under a handle fails every call through it with NotFoundError. `rename` gives the files FileSystemFileHandle.move; `fail` makes the next rename or commit fail; `counts` tallies the calls that reach the tree */
+function fakeOpfs(rename: boolean) {
+  interface DirNode {
+    dir: true;
+    children: Map<string, FsNode>;
+    removed: boolean;
+    parent: DirNode | null;
+    name: string;
+  }
+  interface FileNode {
+    dir: false;
+    bytes: Uint8Array;
+    busy: boolean;
+    removed: boolean;
+    parent: DirNode;
+    name: string;
+  }
+  type FsNode = DirNode | FileNode;
+  type FileHandle = OpfsFileLike & {
+    createWritable(): Promise<{
+      write(data: Uint8Array | string): Promise<void>;
+      close(): Promise<void>;
+      abort(): Promise<void>;
+    }>;
+    getFile(): Promise<Blob>;
+  };
+  const counts = { calls: 0, walks: 0, renames: 0, writables: 0, reads: 0 };
+  /** `renamesRefused` makes that many renames refused while a Worker holds the file (NoModificationAllowedError), then the renames go on */
+  const fail: { rename?: Error; commit?: Error; renamesRefused?: number } = {};
+  const handleNode = new WeakMap<object, DirNode>();
+  const gone = (name: string) => new DOMException(`${name} is missing`, 'NotFoundError');
+  const inUse = (name: string) => new DOMException(`${name} is in use`, 'NoModificationAllowedError');
+  const newDir = (parent: DirNode | null, name: string): DirNode => ({
+    dir: true,
+    children: new Map(),
+    removed: false,
+    parent,
+    name,
+  });
+  const removeNode = (n: FsNode): void => {
+    n.removed = true;
+    if (n.dir) for (const c of n.children.values()) removeNode(c);
+  };
+  const resized = (bytes: Uint8Array, size: number): Uint8Array => {
+    const next = new Uint8Array(size);
+    next.set(bytes.subarray(0, Math.min(size, bytes.length)));
+    return next;
+  };
+  const syncHandle = (f: FileNode): OpfsSyncHandle => {
+    let open = true;
+    f.busy = true;
+    return {
+      getSize: () => f.bytes.length,
+      read(buf, { at }) {
+        const n = Math.max(0, Math.min(buf.length, f.bytes.length - at));
+        buf.set(f.bytes.subarray(at, at + n));
+        return n;
+      },
+      write(buf, { at }) {
+        if (at + buf.length > f.bytes.length) f.bytes = resized(f.bytes, at + buf.length);
+        f.bytes.set(buf, at);
+        return buf.length;
+      },
+      truncate(size) {
+        f.bytes = resized(f.bytes, size);
+      },
+      flush() {},
+      close() {
+        if (open) f.busy = false;
+        open = false;
+      },
+    };
+  };
+  const fileHandle = (f: FileNode, name: string): FileHandle => {
+    const h: FileHandle = {
+      async createSyncAccessHandle() {
+        counts.calls++;
+        if (f.removed) throw gone(name);
+        if (f.busy) throw inUse(name);
+        return syncHandle(f);
+      },
+      async createWritable() {
+        counts.calls++;
+        counts.writables++;
+        if (f.removed) throw gone(name);
+        if (f.busy) throw inUse(name);
+        let chunks: Uint8Array[] = [];
+        return {
+          async write(data) {
+            chunks.push(typeof data === 'string' ? new TextEncoder().encode(data) : data.slice());
+          },
+          async close() {
+            if (fail.commit) throw fail.commit;
+            // the file is replaced on close: a writable that is aborted or fails leaves it as it was
+            const bytes = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+            let at = 0;
+            for (const c of chunks) {
+              bytes.set(c, at);
+              at += c.length;
+            }
+            f.bytes = bytes;
+          },
+          async abort() {
+            chunks = [];
+          },
+        };
+      },
+      async getFile() {
+        counts.calls++;
+        counts.reads++;
+        if (f.removed) throw gone(name);
+        return new Blob([f.bytes.slice()]);
+      },
+    };
+    if (rename)
+      h.move = async (dir, to) => {
+        counts.calls++;
+        if (f.removed) throw gone(name);
+        if (f.busy) throw inUse(name);
+        if (fail.renamesRefused) {
+          fail.renamesRefused--;
+          throw inUse(name);
+        }
+        if (fail.rename) throw fail.rename;
+        const target = handleNode.get(dir);
+        if (!target || target.removed) throw gone(to);
+        const existing = target.children.get(to);
+        if (existing && existing.dir) throw new DOMException(`${to} is a folder`, 'TypeMismatchError');
+        if (existing && existing.busy) throw inUse(to);
+        counts.renames++;
+        f.parent.children.delete(f.name);
+        if (existing) existing.removed = true;
+        target.children.set(to, f);
+        f.parent = target;
+        f.name = to;
+      };
+    return h;
+  };
+  const dirHandle = (d: DirNode): OpfsDirLike => {
+    const h: OpfsDirLike = {
+      async getDirectoryHandle(name, o) {
+        counts.calls++;
+        counts.walks++;
+        if (d.removed) throw gone(name);
+        let child = d.children.get(name);
+        if (!child) {
+          if (!o?.create) throw gone(name);
+          child = newDir(d, name);
+          d.children.set(name, child);
+        }
+        if (!child.dir) throw new DOMException(`${name} is a file`, 'TypeMismatchError');
+        return dirHandle(child);
+      },
+      async getFileHandle(name, o) {
+        counts.calls++;
+        if (d.removed) throw gone(name);
+        let child = d.children.get(name);
+        if (!child) {
+          if (!o?.create) throw gone(name);
+          child = { dir: false, bytes: new Uint8Array(0), busy: false, removed: false, parent: d, name };
+          d.children.set(name, child);
+        }
+        if (child.dir) throw new DOMException(`${name} is a folder`, 'TypeMismatchError');
+        return fileHandle(child, name);
+      },
+      async removeEntry(name) {
+        counts.calls++;
+        if (d.removed) throw gone(name);
+        const child = d.children.get(name);
+        if (!child) throw gone(name);
+        if (!child.dir && child.busy) throw inUse(name);
+        d.children.delete(name);
+        removeNode(child);
+      },
+      async *entries() {
+        for (const [name, child] of d.children) {
+          yield [name, child.dir ? dirHandle(child) : fileHandle(child, name)];
+        }
+      },
+      /** the names from this folder down to `descendant` as the tree has them now (null when it is not below this folder, or was removed): a handle keeps its folder, so a move shows here */
+      async resolve(descendant) {
+        counts.calls++;
+        const names: string[] = [];
+        let n: DirNode | null = handleNode.get(descendant) ?? null;
+        if (n?.removed) return null;
+        while (n && n !== d) {
+          names.unshift(n.name);
+          n = n.parent;
+        }
+        return n === d ? names : null;
+      },
+    };
+    handleNode.set(h, d);
+    return h;
+  };
+  const root = newDir(null, '');
+  const resolve = (path: string): FsNode | undefined => {
+    let n: FsNode | undefined = root;
+    if (path !== '') {
+      for (const p of path.split('/')) {
+        if (!n || !n.dir) return undefined;
+        n = n.children.get(p);
+      }
+    }
+    return n;
+  };
+  const folderAt = (path: string): DirNode => {
+    const n = resolve(path);
+    if (!n || !n.dir) throw new Error(`no folder ${path}`);
+    return n;
+  };
+  return {
+    root: dirHandle(root),
+    counts,
+    fail,
+    /** a file with `bytes` at `path`, its folders made as needed */
+    seed(path: string, bytes: Uint8Array): void {
+      const parts = path.split('/');
+      const name = parts.pop() as string;
+      let d = root;
+      for (const p of parts) {
+        let c = d.children.get(p);
+        if (!c) {
+          c = newDir(d, p);
+          d.children.set(p, c);
+        }
+        if (!c.dir) throw new Error(`${p} is a file`);
+        d = c;
+      }
+      d.children.set(name, { dir: false, bytes, busy: false, removed: false, parent: d, name });
+    },
+    bytesAt(path: string): Uint8Array | undefined {
+      const n = resolve(path);
+      return n && !n.dir ? n.bytes : undefined;
+    },
+    childrenAt(path: string): string[] {
+      return [...folderAt(path).children.keys()];
+    },
+    /** a folder moved outside the store: its node is kept, so the handles made on it see the move */
+    moveFolder(from: string, to: string): void {
+      const fromParts = from.split('/');
+      const name = fromParts.pop() as string;
+      const node = resolve(from);
+      if (!node || !node.dir) throw new Error(`no folder ${from}`);
+      folderAt(fromParts.join('/')).children.delete(name);
+      const toParts = to.split('/');
+      const toName = toParts.pop() as string;
+      const toParent = folderAt(toParts.join('/'));
+      toParent.children.set(toName, node);
+      node.parent = toParent;
+      node.name = toName;
+    },
+    /** a folder removed outside the store */
+    removeFolder(path: string): void {
+      const parts = path.split('/');
+      const name = parts.pop() as string;
+      const parent = folderAt(parts.join('/'));
+      const node = parent.children.get(name);
+      if (!node) throw new Error(`no ${path}`);
+      parent.children.delete(name);
+      removeNode(node);
+    },
+  };
+}
+
+describe('OpfsUserFiles: a save is a rename where the browser has one, and the directory handles are cached', () => {
+  const GUEST = (name: string) => `C:\\Users\\user\\Documents\\${name}`;
+  const PATH = (name: string) => `Users/user/Documents/${name}`;
+  const filesOver = (tree: ReturnType<typeof fakeOpfs>) =>
+    new OpfsUserFiles(
+      opfsStreamStore(async () => tree.root),
+      { exists: async () => false, move: async () => '' },
+    );
+
+  /** a whole-file save as the engine makes it: a stage, written, then published onto the file */
+  async function saveWhole(files: OpfsUserFiles, path: string, bytes: Uint8Array): Promise<void> {
+    const stage = await files.mutate(() => files.stage(path, true));
+    await files.pool.open(stage);
+    expect(files.transfer(stage, 0, bytes, true)).toBe(true);
+    await files.close(path, true);
+  }
+
+  async function createAndSave(files: OpfsUserFiles, name: string, bytes: Uint8Array): Promise<void> {
+    await files.create({ guestPath: GUEST(name), path: PATH(name), size: 0, modified: 0 });
+    await saveWhole(files, PATH(name), bytes);
+  }
+
+  it('a save with a file rename is one rename: no bytes are read or written again, and no stage is left', async () => {
+    const tree = fakeOpfs(true);
+    const files = filesOver(tree);
+    await createAndSave(files, 'a.flp', Uint8Array.of(1, 2, 3));
+    expect(tree.counts.renames).toBe(1);
+    expect(tree.counts.reads).toBe(0);
+    expect(tree.counts.writables).toBe(0);
+    expect(tree.bytesAt(PATH('a.flp'))).toEqual(Uint8Array.of(1, 2, 3));
+    expect(tree.childrenAt('ss/state/user-saves')).toEqual([]);
+    expect(files.byGuestPath(GUEST('a.flp'))).toMatchObject({ size: 3 });
+  });
+
+  it('the rename replaces the file it publishes onto: the committed size is the new one', async () => {
+    const tree = fakeOpfs(true);
+    tree.seed(PATH('a.flp'), Uint8Array.of(9, 9, 9, 9, 9, 9));
+    const files = filesOver(tree);
+    const id = files.register({ guestPath: GUEST('a.flp'), path: PATH('a.flp'), size: 6, modified: 1 });
+    await saveWhole(files, PATH('a.flp'), Uint8Array.of(1, 2));
+    expect(tree.bytesAt(PATH('a.flp'))).toEqual(Uint8Array.of(1, 2));
+    expect(tree.childrenAt('Users/user/Documents')).toEqual(['a.flp']);
+    expect(files.entry(id)).toMatchObject({ size: 2 });
+  });
+
+  it('a save whose rename is refused keeps the file as it was, and its stage for the repair', async () => {
+    const tree = fakeOpfs(true);
+    const old = Uint8Array.of(1, 2, 3, 4, 5);
+    tree.seed(PATH('s.flp'), old);
+    const files = filesOver(tree);
+    files.register({ guestPath: GUEST('s.flp'), path: PATH('s.flp'), size: 5, modified: 10 });
+    const stage = await files.mutate(() => files.stage(PATH('s.flp'), false));
+    await files.pool.open(stage);
+    files.transfer(stage, 0, Uint8Array.of(9, 9, 9), true);
+    tree.fail.rename = new DOMException('in use', 'NoModificationAllowedError');
+    // the refused rename is asked for the whole budget of waits (whileHeld): the fake clock runs them
+    vi.useFakeTimers();
+    let refusal: unknown;
+    try {
+      const closing = files.close(PATH('s.flp'), true).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      for (let i = 0; i < 100; i++) await vi.advanceTimersByTimeAsync(ACQUIRE_WAIT_MS);
+      refusal = await closing;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(refusal).toEqual(expect.objectContaining({ message: 'in use' }));
+    tree.fail.rename = undefined;
+
+    expect(tree.bytesAt(PATH('s.flp'))).toEqual(old);
+    expect(tree.childrenAt('ss/state/user-saves')).toEqual([stage.split('/').pop()]);
+    expect(files.byGuestPath(GUEST('s.flp'))).toMatchObject({ size: 5, modified: 10 });
+    await expect(files.close(PATH('s.flp'), true)).rejects.toThrow('the save failed');
+    expect(await files.mutate(() => files.stage(PATH('s.flp'), false))).toBe(stage);
+  });
+
+  it('a browser without a file rename copies the stage onto the file, and removes the stage', async () => {
+    const tree = fakeOpfs(false);
+    tree.seed(PATH('a.flp'), Uint8Array.of(9, 9, 9, 9));
+    const files = filesOver(tree);
+    files.register({ guestPath: GUEST('a.flp'), path: PATH('a.flp'), size: 4, modified: 1 });
+    await saveWhole(files, PATH('a.flp'), Uint8Array.of(1, 2));
+    expect(tree.counts.renames).toBe(0);
+    expect(tree.counts.writables).toBeGreaterThan(0);
+    expect(tree.bytesAt(PATH('a.flp'))).toEqual(Uint8Array.of(1, 2));
+    expect(tree.childrenAt('ss/state/user-saves')).toEqual([]);
+    expect(files.byGuestPath(GUEST('a.flp'))).toMatchObject({ size: 2 });
+  });
+
+  it('a rename that fails for another reason is made as a copy, and the save is published', async () => {
+    const tree = fakeOpfs(true);
+    tree.seed(PATH('a.flp'), Uint8Array.of(9, 9, 9, 9));
+    tree.fail.rename = new DOMException('partial', 'NotSupportedError');
+    const files = filesOver(tree);
+    files.register({ guestPath: GUEST('a.flp'), path: PATH('a.flp'), size: 4, modified: 1 });
+    await saveWhole(files, PATH('a.flp'), Uint8Array.of(1, 2));
+    expect(tree.bytesAt(PATH('a.flp'))).toEqual(Uint8Array.of(1, 2));
+    expect(tree.childrenAt('ss/state/user-saves')).toEqual([]);
+  });
+
+  it('500 new files, each created and saved: the folders are walked once, about twelve calls reach OPFS per file (five of them check a kept folder handle), and no bytes are copied', async () => {
+    const tree = fakeOpfs(true);
+    const files = filesOver(tree);
+    for (let i = 0; i < 500; i++) await createAndSave(files, `f${i}.flp`, Uint8Array.of(i & 0xff, (i >> 8) & 0xff));
+    expect(tree.counts.walks).toBe(6);
+    expect(tree.counts.renames).toBe(500);
+    expect(tree.counts.reads).toBe(0);
+    expect(tree.counts.writables).toBe(0);
+    expect(tree.counts.calls).toBeLessThanOrEqual(12 * 500 + 6);
+    expect(tree.childrenAt('Users/user/Documents')).toHaveLength(500);
+    expect(tree.bytesAt(PATH('f499.flp'))).toEqual(Uint8Array.of(499 & 0xff, 499 >> 8));
+    expect(tree.childrenAt('ss/state/user-saves')).toEqual([]);
+  });
+
+  it('a folder moved through OpfsUserFiles.move is not reached through the handles cached under its old path', async () => {
+    const tree = fakeOpfs(true);
+    const files = new OpfsUserFiles(
+      opfsStreamStore(async () => tree.root),
+      {
+        exists: async () => false,
+        move: async (src, destDir, newName) => {
+          tree.moveFolder(src.slice(1), `${destDir.slice(1)}/${newName}`);
+          return '';
+        },
+      },
+    );
+    const folder = 'C:\\Users\\user\\A';
+    files.register({ guestPath: folder, path: 'Users/user/A', size: null, modified: 0 });
+    await files.create({ guestPath: `${folder}\\x.flp`, path: 'Users/user/A/x.flp', size: 0, modified: 0 });
+    await saveWhole(files, 'Users/user/A/x.flp', Uint8Array.of(1));
+    expect(await files.move(files.byGuestPath(folder)!, 'C:\\Users\\user\\B', 'Users/user/B')).toBe(true);
+
+    await files.create({ guestPath: `${folder}\\y.flp`, path: 'Users/user/A/y.flp', size: 0, modified: 0 });
+    await saveWhole(files, 'Users/user/A/y.flp', Uint8Array.of(7));
+    expect(tree.bytesAt('Users/user/B/x.flp')).toEqual(Uint8Array.of(1));
+    expect(tree.bytesAt('Users/user/B/y.flp')).toBeUndefined();
+    expect(tree.bytesAt('Users/user/A/y.flp')).toEqual(Uint8Array.of(7));
+    expect(tree.childrenAt('Users/user/A')).toEqual(['y.flp']);
+  });
+
+  it('a folder removed outside the store, whose handles are cached, is made again by the next save', async () => {
+    const tree = fakeOpfs(true);
+    const files = filesOver(tree);
+    await createAndSave(files, 'z1.flp', Uint8Array.of(1));
+    tree.removeFolder('Users/user/Documents');
+    await createAndSave(files, 'z2.flp', Uint8Array.of(2));
+    expect(tree.bytesAt(PATH('z2.flp'))).toEqual(Uint8Array.of(2));
+    expect(tree.childrenAt('Users/user/Documents')).toEqual(['z2.flp']);
+  });
+
+  it('a folder removed through the store (removeTree) drops its cached handles: the next save walks to the folder once, and finds it', async () => {
+    const tree = fakeOpfs(true);
+    const files = filesOver(tree);
+    await createAndSave(files, 'r1.flp', Uint8Array.of(1));
+    const walks = tree.counts.walks;
+    await files.removeTree('C:\\Users\\user\\Documents', 'Users/user/Documents', async () =>
+      tree.removeFolder('Users/user/Documents'),
+    );
+    expect(files.byGuestPath(GUEST('r1.flp'))).toBeUndefined();
+    await createAndSave(files, 'r2.flp', Uint8Array.of(2));
+    expect(tree.counts.walks - walks).toBe(1);
+    expect(tree.bytesAt(PATH('r2.flp'))).toEqual(Uint8Array.of(2));
+    expect(tree.childrenAt('Users/user/Documents')).toEqual(['r2.flp']);
+  });
+
+  it('a folder moved outside the store (the file manager, another tab) is not written through the handle cached under its old path', async () => {
+    const tree = fakeOpfs(true);
+    const files = filesOver(tree);
+    await createAndSave(files, 'm1.flp', Uint8Array.of(1));
+    tree.moveFolder('Users/user/Documents', 'Users/user/Moved');
+    await createAndSave(files, 'm2.flp', Uint8Array.of(2));
+    expect(tree.bytesAt(PATH('m2.flp'))).toEqual(Uint8Array.of(2));
+    expect(tree.childrenAt('Users/user/Moved')).toEqual(['m1.flp']);
+    expect(tree.childrenAt('Users/user/Documents')).toEqual(['m2.flp']);
+  });
+
+  it('a folder above a cached folder moved outside the store is not reached through the cached handles either', async () => {
+    const tree = fakeOpfs(true);
+    const files = filesOver(tree);
+    await createAndSave(files, 'p1.flp', Uint8Array.of(1));
+    tree.moveFolder('Users/user', 'Users/away');
+    await createAndSave(files, 'p2.flp', Uint8Array.of(2));
+    expect(tree.childrenAt('Users/away/Documents')).toEqual(['p1.flp']);
+    expect(tree.childrenAt('Users/user/Documents')).toEqual(['p2.flp']);
+  });
+
+  it('a browser without resolve() keeps no directory handle: each save walks to its folder again', async () => {
+    const tree = fakeOpfs(true);
+    const top: OpfsDirLike = { ...tree.root };
+    delete top.resolve;
+    const files = new OpfsUserFiles(
+      opfsStreamStore(async () => top),
+      {
+        exists: async () => false,
+        move: async () => '',
+      },
+    );
+    const before = tree.counts.walks;
+    await createAndSave(files, 'n1.flp', Uint8Array.of(1));
+    const first = tree.counts.walks - before;
+    await createAndSave(files, 'n2.flp', Uint8Array.of(2));
+    expect(first).toBeGreaterThan(6);
+    expect(tree.counts.walks - before - first).toBe(first);
+    expect(tree.childrenAt('Users/user/Documents')).toEqual(['n1.flp', 'n2.flp']);
+  });
+
+  it('a rename that a Worker still holding the file refuses is asked again, and the save is published', async () => {
+    const tree = fakeOpfs(true);
+    tree.seed(PATH('h.flp'), Uint8Array.of(9, 9, 9));
+    const files = filesOver(tree);
+    files.register({ guestPath: GUEST('h.flp'), path: PATH('h.flp'), size: 3, modified: 1 });
+    tree.fail.renamesRefused = 2;
+    await saveWhole(files, PATH('h.flp'), Uint8Array.of(1, 2));
+    expect(tree.fail.renamesRefused).toBe(0);
+    expect(tree.counts.renames).toBe(1);
+    expect(tree.counts.reads).toBe(0);
+    expect(tree.bytesAt(PATH('h.flp'))).toEqual(Uint8Array.of(1, 2));
+    expect(tree.childrenAt('ss/state/user-saves')).toEqual([]);
+    expect(files.byGuestPath(GUEST('h.flp'))).toMatchObject({ size: 2 });
   });
 });
