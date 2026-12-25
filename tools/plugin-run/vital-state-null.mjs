@@ -43,7 +43,8 @@ const WELCOME = 'TWelcomeWizard';
 const SHOP = 'TInAppShopForm';
 const VITAL_LINE = /vital/i;
 const FAULT_LINE = /\bNaN\b|\bnan\b|exception|warning|\bwarn/i;
-const MATH_LINE = /vital\.vst3 math /;
+const DIAG_LINE = /vital\.vst3 (math|classify) /;
+const TOTALS_LINE = /fle: warn: vital\.vst3 totals: /;
 const SCENE_ROOM_W = 1836;
 const SCENE_ROOM_H = 1056;
 const SCENE_VIEW_START = { width: 2176, height: 1092 };
@@ -220,14 +221,15 @@ function verdictOf(a, b) {
   return 'neither save has null (none of (a) to (c))';
 }
 
-/** the lines of the engine log that are about Vital, and the lines with NaN, an exception or a warning (the count and the first LINE_HEAD). The math diagnosis lines (Issue #3294, "vital.vst3 math") are shown first when one of them is not among the first LINE_HEAD */
+/** the lines of the engine log that are about Vital, and the lines with NaN, an exception or a warning (the count and the first LINE_HEAD). The diagnosis lines (Issue #3294, "vital.vst3 math"; Issue #3369, "vital.vst3 classify") are shown first when one of them is not among the first LINE_HEAD. The last totals line (the counts up to that point, not clipped) is kept as well */
 function logFacts(lines) {
   const vital = lines.filter((l) => VITAL_LINE.test(l));
   const faults = lines.filter((l) => FAULT_LINE.test(l));
-  const math = faults.filter((l) => MATH_LINE.test(l));
+  const diag = faults.filter((l) => DIAG_LINE.test(l));
   const head = faults.slice(0, LINE_HEAD);
-  const shown = math.every((l) => head.includes(l)) ? head : [...math, ...faults.filter((l) => !MATH_LINE.test(l))].slice(0, LINE_HEAD);
-  return { total: lines.length, vital: vital.length, faults: faults.length, faultHead: shown.map(clip) };
+  const shown = diag.every((l) => head.includes(l)) ? head : [...diag, ...faults.filter((l) => !DIAG_LINE.test(l))].slice(0, LINE_HEAD);
+  const totals = lines.filter((l) => TOTALS_LINE.test(l)).at(-1) ?? null;
+  return { total: lines.length, vital: vital.length, faults: faults.length, faultHead: shown.map(clip), totals };
 }
 
 /** the default project (Welcome > No thanks, then the Default row by a double click), its title changed and the Welcome closed; the Problems box is answered with Enter */
@@ -553,6 +555,7 @@ function printReport(report) {
     log(`menu ${s.menu ?? 'none'}; Save window ${s.dialog}; size ${s.size ?? 'none'}; opfsPath ${s.opfsPath ?? 'none'}; trial window (TInAppShopForm) ${s.shop}; error ${s.error ?? 'none'}`);
     log(`audio at this save: ${JSON.stringify(s.audio)}`);
     log(`engine lines about Vital (cumulative): ${s.log?.vital ?? 'none'}; log lines ${s.log?.total ?? 'none'}, with NaN/exception/warning ${s.log?.faults ?? 'none'}`);
+    log(`  totals (last line before this save): ${s.log?.totals ?? 'none'}`);
     for (const l of s.log?.faultHead ?? []) log(`  fault: ${l}`);
     for (const n of s.vital?.notes ?? []) log(`  ${n}`);
     if (s.vital?.state) {
@@ -569,6 +572,7 @@ function printReport(report) {
   log(`verdict: ${report.verdict}`);
   if (report.engineLog) {
     log(`engine log at the end: lines ${report.engineLog.total}, about Vital ${report.engineLog.vital}, with NaN/exception/warning ${report.engineLog.faults}`);
+    log(`totals (last line at the end): ${report.engineLog.totals ?? 'none'}`);
     for (const l of report.engineLog.faultHead) log(`  fault: ${l}`);
   }
 }

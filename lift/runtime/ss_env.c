@@ -654,10 +654,22 @@ void ss_imp_ldexp(void)
     X[0].f64[0] = ldexp(X[0].f64[0], (int)(int32_t)(uint32_t)R[2]);
 }
 
+/* Issue #3369: the input bits of _finite, _dclass and _fdclass are counted for Vital.vst3 (ss_realmod_vital_classify), with the return address of the call.
+ * Count-only: the value and the result are computed before, and not changed. */
+static void crt_class_count(const char *fn, uint64_t bits, int wide)
+{
+    if (SS_REALMOD_PRESENT()) ss_realmod_vital_classify(fn, R[4] != 0 ? ss_ld(R[4], 8) : 0, bits, wide);
+}
+
 /* api-ms-win-crt-math!_finite: int _finite(double x xmm0): nonzero when x is neither infinite nor NaN. */
 void ss_imp__finite(void)
 {
-    R[0] = isfinite(X[0].f64[0]) ? 1u : 0u;
+    double x = X[0].f64[0];
+    uint64_t b;
+
+    memcpy(&b, &x, sizeof b);
+    R[0] = isfinite(x) ? 1u : 0u;
+    crt_class_count("_finite", b, 1);
 }
 
 /* api-ms-win-crt-math!_dclass, _fdclass (Issue #2894): short f(double x xmm0) and short f(float x xmm0): the class of x as <float.h> names it
@@ -690,6 +702,7 @@ void ss_imp__dclass(void)
 
     memcpy(&b, &x, sizeof b);
     R[0] = fp_class((int)(b >> 63), isnan(x), (int)((b >> 51) & 1u), isinf(x), x == 0.0, fpclassify(x) == FP_SUBNORMAL);
+    crt_class_count("_dclass", b, 1);
 }
 
 void ss_imp__fdclass(void)
@@ -699,6 +712,7 @@ void ss_imp__fdclass(void)
 
     memcpy(&b, &x, sizeof b);
     R[0] = fp_class((int)(b >> 31), isnan(x), (int)((b >> 22) & 1u), isinf(x), x == 0.0f, fpclassify(x) == FP_SUBNORMAL);
+    crt_class_count("_fdclass", b, 0);
 }
 
 /* api-ms-win-crt-math!_dsign, _fdsign (Issue #2894): int f(double x xmm0) and int f(float x xmm0): 1 when the sign bit of x is set, else 0 (so -0.0 gives 1). */

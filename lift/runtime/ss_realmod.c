@@ -715,15 +715,75 @@ static void vnf_totals_print(void)
     if (vnf_other) fprintf(stderr, "%s other %llu", first ? "" : ",", (unsigned long long)vnf_other);
 }
 
+/* Issue #3369: the classes of the inputs of _finite, _dclass and _fdclass (ss_env.c), for the question whether the non-finite values that the Vital state saves as null
+ * are in the values Vital.vst3 reads. Per function: (a) every call, (b) the calls whose return address is in the image of Vital.vst3, and of those (c) the NaN
+ * inputs and the infinite inputs. The first (c) of a function prints one "fle: warn: vital.vst3 classify" line with the input's bits, all of them. Count-only. */
+#define VCL_MAX 4u
+
+typedef struct {
+    const char *fn;
+    uint64_t all, inside, nan, inf;
+    int printed;
+} vcl_t;
+
+static vcl_t vcl_tab[VCL_MAX];
+static unsigned vcl_n;
+static uint64_t vcl_events, vcl_other, vcl_reported_events;
+
+void ss_realmod_vital_classify(const char *fn, uint64_t ra, uint64_t bits, int wide)
+{
+    unsigned eb = wide ? 11u : 8u, mb = wide ? 52u : 23u;
+    uint64_t emax = (UINT64_C(1) << eb) - 1, expo = (bits >> mb) & emax, mant = bits & ((UINT64_C(1) << mb) - 1);
+    int inside = vital_contains(ra), nan, inf;
+    vcl_t *e = NULL;
+    unsigned k;
+
+    vcl_events++;
+    for (k = 0; k < vcl_n && !e; k++)
+        if (strcmp(vcl_tab[k].fn, fn) == 0) e = &vcl_tab[k];
+    if (!e && vcl_n < VCL_MAX) {
+        e = &vcl_tab[vcl_n++];
+        e->fn = fn;
+    }
+    if (!e) {
+        vcl_other++;
+        return;
+    }
+    e->all++;
+    if (!inside) return;
+    e->inside++;
+    nan = expo == emax && mant != 0;
+    inf = expo == emax && mant == 0;
+    e->nan += (uint64_t)nan;
+    e->inf += (uint64_t)inf;
+    if (!(nan || inf) || e->printed) return;
+    e->printed = 1;
+    fprintf(stderr, "fle: warn: vital.vst3 classify %s: first non-finite input bits 0x%0*llx\n", fn, wide ? 16 : 8, (unsigned long long)bits);
+}
+
+static void vcl_totals_print(void)
+{
+    unsigned k;
+
+    fprintf(stderr, ", classify (%s):", vital_idx() >= 0 ? "all, inside vital.vst3, NaN and infinite inputs of the inside" : "no vital.vst3 row, so inside is 0");
+    if (vcl_events == 0) fprintf(stderr, " none");
+    for (k = 0; k < vcl_n; k++)
+        fprintf(stderr, "%s %s all %llu inside %llu nan %llu inf %llu", k ? "," : "", vcl_tab[k].fn, (unsigned long long)vcl_tab[k].all,
+                (unsigned long long)vcl_tab[k].inside, (unsigned long long)vcl_tab[k].nan, (unsigned long long)vcl_tab[k].inf);
+    if (vcl_other) fprintf(stderr, "%s other %llu", vcl_n ? "," : "", (unsigned long long)vcl_other);
+}
+
 void ss_realmod_vital_totals(void)
 {
     unsigned k;
 
-    if (vc_calls == vc_reported_calls && vc_faults == vc_reported_faults && vc_procs == vc_reported_procs && vnf_events == vnf_reported_events) return;
+    if (vc_calls == vc_reported_calls && vc_faults == vc_reported_faults && vc_procs == vc_reported_procs && vnf_events == vnf_reported_events &&
+        vcl_events == vcl_reported_events) return;
     vc_reported_calls = vc_calls;
     vc_reported_faults = vc_faults;
     vc_reported_procs = vc_procs;
     vnf_reported_events = vnf_events;
+    vcl_reported_events = vcl_events;
     fprintf(stderr, "fle: warn: vital.vst3 totals: calls %llu (by what:", (unsigned long long)vc_calls);
     for (k = 0; k < vc_nwhat; k++)
         fprintf(stderr, "%s \"%s\" %llu", k ? "," : "", vc_what[k].what, (unsigned long long)vc_what[k].calls);
@@ -731,6 +791,7 @@ void ss_realmod_vital_totals(void)
     fprintf(stderr, "), guard faults %llu (last what \"%s\"), GetProcAddress %llu", (unsigned long long)vc_faults, vc_faults ? vc_last_fault : "-",
             (unsigned long long)vc_procs);
     vnf_totals_print();
+    vcl_totals_print();
     fprintf(stderr, "\n");
 }
 

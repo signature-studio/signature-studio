@@ -97,6 +97,10 @@ void ss_realmod_vital_totals(void) SS_REALMOD_REF;
  * Counted for the calls of Vital.vst3 (ss_realmod.c), count-only; a math call checks its values first and calls this only when one is not finite. */
 void ss_realmod_vital_nonfinite(const char *fn, uint64_t ra, double in1, double in2, double out) SS_REALMOD_REF;
 
+/* Issue #3369: a call of _finite, _dclass or _fdclass (ss_env.c) with the input bits (a float's in the low 32 bits, wide 0; a double's, wide 1) and the return
+ * address ra. Counted per function: every call, the calls of Vital.vst3, and of those the NaN and the infinite inputs. Count-only. */
+void ss_realmod_vital_classify(const char *fn, uint64_t ra, uint64_t bits, int wide) SS_REALMOD_REF;
+
 /* Base of the real module with index idx (0-based, in table order), or 0 when idx is not below the number of real modules. */
 uint64_t ss_realmod_base_of(int idx) SS_REALMOD_REF;
 
