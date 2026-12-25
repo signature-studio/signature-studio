@@ -39,6 +39,10 @@ const uint64_t ss_realmod_count __attribute__((weak)) = 0;
 
 enum { ST_NOT_LOADED = 0, ST_LOADING = 1, ST_LOADED = 2 };
 
+/* The link's image hook (ss_realmod_map_image) of a module, rm_t.hook. It is run until it answers 0 (RM_MAP_DONE: the image is in memory) or stops (RM_MAP_STOPPED:
+ * its registrations are not undone, so no later request runs it again, Issue #3284). A -1 answer keeps RM_MAP_NONE: the next request tries again, as before. */
+enum { RM_MAP_NONE = 0, RM_MAP_RUNNING = 1, RM_MAP_DONE = 2, RM_MAP_STOPPED = 3 };
+
 typedef struct {
     uint64_t va;
     size_t len;
@@ -53,6 +57,7 @@ typedef struct {
     unsigned state;
     uint32_t refs;
     int headers;        /* PE headers read */
+    int hook;           /* RM_MAP_*: the state of the link's image hook for this module (read_headers) */
     int program;        /* Issue #1499: an .exe image (no IMAGE_FILE_DLL): started by ShellExecute, never by LoadLibrary */
     char *file;         /* the guest path (ASCII, '\'): a program's full path, the file it was started from (Issue #1499, made at its first start); a DLL's path of the load that ran its DllMain (Issue #3008, dropped when that DllMain fails); NULL when none */
     int has_tls;        /* PE IMAGE_DIRECTORY_ENTRY_TLS present for a program (.exe) */
@@ -199,10 +204,13 @@ int ss_realmod_find_handle(uint64_t h)
 
 /* Issue #1341: the image of a real module is mapped when the guest first asks for the module (LoadLibrary), not at start. The link may define this (harness/two/main_two.c): it reads the module's file and maps the
  * PE image at the table's base, before the headers are read below. A link without it maps every image at start, as before. Returns 0 when the image is in memory, -1 when it is not (the file
- * could not be mapped, or its separate module failed to load): the module then does not load (ss_realmod_load answers NULL and ERROR_MOD_NOT_FOUND), and nothing is registered for it. */
+ * could not be mapped, or its separate module failed to load): the module then does not load (ss_realmod_load answers NULL and ERROR_MOD_NOT_FOUND), and nothing is registered for it.
+ * The hook runs once after it answers 0 or stops (rm_t.hook, Issue #3284): a later request whose headers were not read does not map the image again. */
 int ss_realmod_map_image(const char *api, int idx) __attribute__((weak));
 
-/* 1 when the image of real module idx is in memory: always, when the link maps every image at start (no ss_realmod_map_image); otherwise once its headers are read (ss_realmod_load, the first LoadLibrary). */
+/* 1 when the image of real module idx is in the state that its consumers read (ss_seh.c, and the resource lookup through ss_rust_bridge.c): always, when the link maps every image at start (no ss_realmod_map_image);
+ * otherwise once its PE headers are read (ss_realmod_load, the first LoadLibrary). An image that the hook mapped, whose headers then failed, is 0: it is in memory, but it is not
+ * a PE image that its consumers can read. */
 int ss_realmod_image_mapped(int idx)
 {
     table_check("ss_realmod_image_mapped");
@@ -224,6 +232,21 @@ int ss_realmod_image_at(uint64_t a)
     return -1;
 }
 
+/* Frees the TLS template and the writable sections that a program's capture kept, so that the capture starts from none (Issue #3284: a capture that stopped in
+ * the middle leaves a part of them, and its retry must not add to that part). */
+static void program_snapshot_drop(rm_t *m)
+{
+    unsigned k;
+
+    for (k = 0; k < m->rw_count; k++) free(m->rw_secs[k].data);
+    free(m->rw_secs);
+    m->rw_secs = NULL;
+    m->rw_count = 0;
+    free(m->tls_template);
+    m->tls_template = NULL;
+    m->has_tls = 0;
+}
+
 /* Captures a program's (.exe) PE TLS template and pristine post-load writable sections before its entry point runs. */
 static void program_capture_pristine(const char *api, int idx, uint64_t base, uint64_t lfanew, uint64_t opt)
 {
@@ -235,6 +258,7 @@ static void program_capture_pristine(const char *api, int idx, uint64_t base, ui
     uint64_t sh = nt + 24 + opt_sz;
     unsigned k;
 
+    program_snapshot_drop(m);
     if (nrva > 9u) {
         uint32_t tls_rva = (uint32_t)ss_ld(opt + 184, 4);
         uint32_t tls_sz = (uint32_t)ss_ld(opt + 188, 4);
@@ -337,12 +361,16 @@ static void dll_tls_block(const rm_t *m, uint64_t *tbl)
     tbl[m->dll_tls_idx] = (uint64_t)(uintptr_t)blk;
 }
 
-/* The TLS directory of the image at base (its optional header is at opt): a slot, the index in AddressOfIndex, the template and the callbacks. Called for a DLL only. */
+/* The TLS directory of the image at base (its optional header is at opt): a slot, the index in AddressOfIndex, the template and the callbacks. Called for a DLL only.
+ * Issue #3284: every check is made before ss_imp_TlsAlloc, because the runtime never gives an index back (ss_imp_TlsFree does not reuse it): a stop after the call would
+ * take an index at each retry of the load (read_headers_guarded). Only the block's allocation below can stop after it, and only when the memory is exhausted. */
 static void dll_tls_setup(const char *api, int idx, uint64_t base, uint64_t opt)
 {
     rm_t *m = &mods[idx];
     uint32_t rva, sz, zero;
     uint64_t tdir, start, end, idxva, cbs, *cur;
+    uint64_t cb[DLL_TLS_CB_MAX];
+    unsigned ncb = 0;
     size_t n;
 
     if (ss_ld(opt + 108, 4) <= 9u) return;
@@ -357,6 +385,20 @@ static void dll_tls_setup(const char *api, int idx, uint64_t base, uint64_t opt)
     cbs = ss_ld(tdir + 24, 8);
     zero = (uint32_t)ss_ld(tdir + 32, 4);
     if (end < start || start < base || end > base + m->size) ss_stop(api, "a real module's TLS template lies outside its image");
+    if (idxva < base || idxva - base > m->size - 4u) ss_stop(api, "a real module's TLS index lies outside its image");
+    if (cbs) {
+        if (cbs < base || cbs >= base + m->size) ss_stop(api, "a real module's TLS callback array lies outside its image");
+        for (uint64_t at = cbs;; at += 8u) {
+            uint64_t v;
+
+            if (at + 8u > base + m->size) ss_stop(api, "a real module's TLS callback array runs past its image");
+            v = ss_ld(at, 8);
+            if (v == 0) break;
+            if (ncb == DLL_TLS_CB_MAX) ss_stop(api, "a real module has more TLS callbacks than the runtime keeps");
+            if (v < base || v >= base + m->size) ss_stop(api, "a real module's TLS callback lies outside its image");
+            cb[ncb++] = v;
+        }
+    }
     if (!ss_imp_TlsAlloc) ss_stop(api, "a real module has a TLS directory, and this runtime has no TlsAlloc");
     ss_imp_TlsAlloc();
     if ((uint32_t)R[0] == 0xFFFFFFFFu) ss_stop(api, "no TLS index is left for a real module");
@@ -366,20 +408,8 @@ static void dll_tls_setup(const char *api, int idx, uint64_t base, uint64_t opt)
     m->dll_tls_raw = (size_t)(end - start);
     n = m->dll_tls_raw + zero;
     m->dll_tls_n = n ? (n + 63u) & ~(size_t)63u : 64u;
-    m->dll_tls_ncb = 0;
-    if (cbs) {
-        if (cbs < base || cbs >= base + m->size) ss_stop(api, "a real module's TLS callback array lies outside its image");
-        for (uint64_t at = cbs;; at += 8u) {
-            uint64_t cb;
-
-            if (at + 8u > base + m->size) ss_stop(api, "a real module's TLS callback array runs past its image");
-            cb = ss_ld(at, 8);
-            if (cb == 0) break;
-            if (m->dll_tls_ncb == DLL_TLS_CB_MAX) ss_stop(api, "a real module has more TLS callbacks than the runtime keeps");
-            if (cb < base || cb >= base + m->size) ss_stop(api, "a real module's TLS callback lies outside its image");
-            m->dll_tls_cb[m->dll_tls_ncb++] = cb;
-        }
-    }
+    memcpy(m->dll_tls_cb, cb, ncb * sizeof cb[0]);
+    m->dll_tls_ncb = ncb;
     m->dll_tls = 1;
     fprintf(stderr, "fle: TLS of %s: index %llu, template %zu B + zero fill %u B\n", ss_realmod_table[idx].name, (unsigned long long)m->dll_tls_idx, m->dll_tls_raw, zero);
     dll_tls_block(m, ss_tls_values);
@@ -398,7 +428,7 @@ static void dll_tls_callbacks(int idx, uint32_t reason)
 }
 
 /* The PE headers of the image that the harness mapped at the base: DOS and NT signatures, PE32+, entry point and export directory. 0 when the image is in memory, -1 when the link could not map it
- * (ss_realmod_map_image); the module's state is not changed then. */
+ * (ss_realmod_map_image); the module's state is not changed then. The hook is run once (rm_t.hook): a retry after the headers failed does not map the image again. */
 static int read_headers(const char *api, int idx)
 {
     rm_t *m = &mods[idx];
@@ -406,7 +436,15 @@ static int read_headers(const char *api, int idx)
     char why[512]; /* the message holds a name of 255 characters (Issue #1523) */
 
     if (m->headers) return 0;
-    if (ss_realmod_map_image && ss_realmod_map_image(api, idx) != 0) return -1;
+    if (m->hook == RM_MAP_STOPPED) return -1;
+    if (ss_realmod_map_image && m->hook == RM_MAP_NONE) {
+        m->hook = RM_MAP_RUNNING;
+        if (ss_realmod_map_image(api, idx) != 0) {
+            m->hook = RM_MAP_NONE;
+            return -1;
+        }
+        m->hook = RM_MAP_DONE;
+    }
     if ((uint16_t)ss_ld(base, 2) != 0x5a4d || (lfanew = ss_ld(base + 0x3c, 4)) < 0x40 || lfanew > 0x1000 ||
         (uint32_t)ss_ld(base + lfanew, 4) != 0x4550) {
         snprintf(why, sizeof why, "real module \"%s\": no PE image is mapped at %#llx", ss_realmod_table[idx].name, (unsigned long long)base);
@@ -877,6 +915,35 @@ static int pre_attach_guarded(uint64_t base, int idx)
     return 0;
 }
 
+/* Issue #3284 (FLMManagedBridge): the PE headers and the TLS directory of a DLL are read under a guard, as its DllMain is (call_dllmain). A stop in them (a malformed image,
+ * a TLS directory outside the image) ends that load only: the module is not loaded and keeps no headers, so the next request reads them again, and *faulted is set for
+ * the caller (ERROR_DLL_INIT_FAILED). The stop line and the guard's line name the reason, as for a stop in DllMain. The TLS index of a DLL is taken last (dll_tls_setup), so a
+ * retry takes none. The link's image hook runs once (rm_t.hook): a stop in it is not retried, since its registrations are not undone, and the load then fails with 1114 at each
+ * request. A program's capture is replaced by the retry's (program_snapshot_drop), so a stop in it (the memory is exhausted) leaves no part of the snapshot in use. */
+static int read_headers_guarded(const char *api, int idx, int *faulted)
+{
+    struct ss_plugin_guard g;
+    int r;
+
+    *faulted = 0;
+    if (mods[idx].headers) return 0;
+    if (mods[idx].hook == RM_MAP_STOPPED) {
+        *faulted = 1;
+        return -1;
+    }
+    plugin_guard_enter(&g, ss_realmod_name(idx), ss_realmod_table[idx].base);
+    if (_setjmp(g.jb) != 0) {
+        if (mods[idx].hook == RM_MAP_RUNNING) mods[idx].hook = RM_MAP_STOPPED;
+        mods[idx].headers = 0;
+        mods[idx].dll_tls = 0;
+        *faulted = 1;
+        return -1;
+    }
+    r = read_headers(api, idx);
+    ss_plugin_top = g.prev;
+    return r;
+}
+
 /* Issue #3008: records the guest path u[0..n) of the module m (ASCII, '/' written as '\'), replacing any record. */
 static void path_record(const char *api, rm_t *m, const uint16_t *u, size_t n)
 {
@@ -913,9 +980,13 @@ uint64_t ss_realmod_load(const char *api, int idx, const uint16_t *path, size_t 
         m->refs++;
         return base;
     }
-    if (read_headers(api, idx) != 0) {   /* PIN-04: the module is not loaded, as for a file that is not there (its state is untouched) */
-        ss_set_last_error(SS_ERROR_MOD_NOT_FOUND);
-        return 0;
+    {
+        int hfault = 0;
+
+        if (read_headers_guarded(api, idx, &hfault) != 0) {   /* PIN-04: the module is not loaded, as for a file that is not there (its state is untouched); Issue #3284: a stop in the headers fails it with 1114 */
+            ss_set_last_error(hfault ? SS_ERROR_DLL_INIT_FAILED : SS_ERROR_MOD_NOT_FOUND);
+            return 0;
+        }
     }
     if (m->program) ss_stop(api, "LoadLibrary of a program (an .exe image of the table): only ShellExecute starts it (ss_realmod_shell_program); loading it as a DLL is not modelled");
     m->state = ST_LOADING;
@@ -1297,7 +1368,11 @@ int ss_realmod_shell_program(const char *api, uint64_t verb, uint64_t file, uint
     idx = program_of_path(fu, n);
     if (idx < 0 || !ss_vfs_guest_is_file || !ss_vfs_guest_is_file(api, (uint64_t)(uintptr_t)fu)) return 0;
     pn = params != 0 ? guest_wide(params, pu, PROG_STR_MAX) : 0;
-    if (read_headers(api, idx) != 0) return 0;
+    {
+        int hfault = 0;
+
+        if (read_headers_guarded(api, idx, &hfault) != 0) return 0;   /* Issue #3284: a stop in the headers or the link's hook ends this start only; the program is not started */
+    }
     if (!mods[idx].program) ss_stop(api, "the path's file of the real module table is a DLL, not a program (the table and the file disagree)");
     if (mods[idx].file == NULL) {
         mods[idx].file = malloc(n + 1);
