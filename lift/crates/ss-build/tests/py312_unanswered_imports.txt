@@ -1,0 +1,47 @@
+# python312.dll（Shared\Python）の import で、Issue #2742 より前に応答行がなかった 44 件（<dll> <API>）。
+# 8270df97^ の ship6-imports.txt と imports_table.rs に照らし、python312.dll の import 表（objdump -p）から作った。
+# py312_walls.rs の py312_rows_match_the_unanswered_snapshot が、Issue #2742 の節の行とこの一覧の一致を確かめる。
+advapi32.dll AdjustTokenPrivileges
+advapi32.dll LookupPrivilegeValueA
+advapi32.dll RegConnectRegistryW
+advapi32.dll RegCreateKeyW
+advapi32.dll RegLoadKeyW
+advapi32.dll RegSaveKeyW
+api-ms-win-core-path-l1-1-0.dll PathCchCombineEx
+api-ms-win-core-path-l1-1-0.dll PathCchSkipRoot
+kernel32.dll AddDllDirectory
+kernel32.dll CancelIoEx
+kernel32.dll CopyFile2
+kernel32.dll CreateHardLinkW
+kernel32.dll CreateNamedPipeA
+kernel32.dll CreateWaitableTimerExW
+kernel32.dll DeleteProcThreadAttributeList
+kernel32.dll FindFirstVolumeW
+kernel32.dll FindNextVolumeW
+kernel32.dll FindVolumeClose
+kernel32.dll FlushViewOfFile
+kernel32.dll GenerateConsoleCtrlEvent
+kernel32.dll GetActiveProcessorCount
+kernel32.dll GetConsoleScreenBufferInfo
+kernel32.dll GetDiskFreeSpaceExW
+kernel32.dll GetErrorMode
+kernel32.dll GetFileInformationByHandleEx
+kernel32.dll GetHandleInformation
+kernel32.dll GetNamedPipeHandleStateW
+kernel32.dll GetNumberOfConsoleInputEvents
+kernel32.dll GetProcessTimes
+kernel32.dll GetSystemTimeAdjustment
+kernel32.dll GetThreadTimes
+kernel32.dll GetVolumePathNameW
+kernel32.dll GetVolumePathNamesForVolumeNameW
+kernel32.dll InitializeProcThreadAttributeList
+kernel32.dll NeedCurrentDirectoryForExePathW
+kernel32.dll OpenFileMappingA
+kernel32.dll OpenProcess
+kernel32.dll PssCaptureSnapshot
+kernel32.dll PssFreeSnapshot
+kernel32.dll PssQuerySnapshot
+kernel32.dll RemoveDllDirectory
+kernel32.dll SetNamedPipeHandleState
+kernel32.dll SetWaitableTimerEx
+kernel32.dll UpdateProcThreadAttribute
