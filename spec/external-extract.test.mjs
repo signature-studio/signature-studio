@@ -627,7 +627,7 @@ try {
 
 // Issue #2891: the kilohearts group also takes its shared core (共有コア HeartCore.core_64) from the nested archive, beside its VST3 row. The zip holds
 // windows.zip/<hash> (a zip) that holds the module and the core, as the real installer does. A core that differs (size, sha256 or imports), or that is
-// not in the archive, takes nothing (fail closed). Another group takes its VST3 rows only, as before.
+// not in the archive, takes nothing (fail closed). Issue #3049: the same holds for every group (see the block after this one).
 {
   const khs = fs.mkdtempSync(path.join(ROOT, '.tmp-extract-khs-'));
   try {
@@ -675,9 +675,72 @@ try {
       ok(`kilohearts: 共有コアの${what}なら、VST3 も含め何も取り出さない(fail closed)`, [threw(() => extractWith('kilohearts', core, out)), fs.existsSync(out)], [true, false]);
     }
     const small = path.join(khs, 'out-small');
-    ok('small: 共有コアは取らず、VST3 の行だけを取り出す（他のグループの動作は変わらない）', [extractWith('small', coreLine(), small), fs.readdirSync(small).sort()], [0, ['kilo-test']]);
+    ok('small: 共有コアも VST3 の行と一緒に、入れ子の zip から取り出す（グループ名に依存しない・Issue #3049）', [extractWith('small', coreLine(), small), fs.readdirSync(small).sort()], [0, ['heartcore', 'kilo-test']]);
   } finally {
     fs.rmSync(khs, { recursive: true, force: true });
+  }
+}
+
+// Issue #3049: the shared cores (共有コア rows, and 共有コア DLL such as Massive XL's onnxruntime.dll) are taken with the VST3 rows of every group, not only
+// kilohearts. This zip has no nested archive: the module, a .core_64 and a .dll core sit at its top. A core that differs (size, sha256 or imports), or that is
+// not in the archive, takes nothing (fail closed).
+{
+  const dllc = fs.mkdtempSync(path.join(ROOT, '.tmp-extract-core-'));
+  try {
+    const modPe = synthPe('USER32.dll');
+    const core64Pe = synthPe('KERNEL32.dll');
+    const dllPe = synthPe('ADVAPI32.dll');
+    const stage = path.join(dllc, 'stage');
+    fs.mkdirSync(path.join(stage, 'Demo Suite'), { recursive: true });
+    fs.writeFileSync(path.join(stage, 'Demo Suite', 'Demo.vst3'), modPe);
+    fs.writeFileSync(path.join(stage, 'Demo Suite', 'Demo Core.core_64'), core64Pe);
+    fs.writeFileSync(path.join(stage, 'Demo Suite', 'onnxruntime.dll'), dllPe);
+    const zipPath = path.join(dllc, 'Demo Suite.zip');
+    execFileSync('7z', ['a', '-tzip', '-bd', '--', zipPath, 'Demo Suite'], { cwd: stage, stdio: ['ignore', 'pipe', 'pipe'] });
+    const zip = fs.readFileSync(zipPath);
+    const lockPath = path.join(dllc, 'demo.lock');
+    fs.writeFileSync(lockPath, `installers/Demo Suite.zip\t${zip.length}\t${sha256(zip)}\tetag\tDemo Suite\n`);
+    const extraPath = path.join(dllc, 'extra.tsv');
+    fs.writeFileSync(extraPath, `demo-suite\tdllgroup\tinstallers/Demo Suite.zip\t${zip.length}\tDemo Suite\n`);
+    fs.mkdirSync(path.join(dllc, 'ext', 'dllgroup'), { recursive: true });
+    fs.copyFileSync(zipPath, path.join(dllc, 'ext', 'dllgroup', 'Demo Suite.zip'));
+    const rowOf = ({ plugin, format, p, pe, imports, sha = sha256(pe), bytes = pe.length }) =>
+      [plugin, 'Demo Suite.zip', format, p, bytes, '0', imports, '-', '-', sha].join('\t');
+    const coreLines = ({ core = {}, dll = {} } = {}) => [
+      rowOf({ plugin: 'Demo', format: 'VST3', p: 'Demo Suite/Demo.vst3', pe: modPe, imports: 'USER32.dll' }),
+      rowOf({ plugin: 'Demo Core', format: '共有コア(VST3 の shim が LoadLibrary で開く)', p: 'Demo Suite/Demo Core.core_64', pe: core64Pe, imports: 'KERNEL32.dll', ...core }),
+      rowOf({ plugin: 'onnxruntime', format: '共有コア DLL', p: 'Demo Suite/onnxruntime.dll', pe: dllPe, imports: 'ADVAPI32.dll', ...dll }),
+    ].join('\n');
+    const tsvHead = '名前\t提供元の zip\t形式\tPE の相対パス\t大きさ\tSizeOfImage\timport の DLL\tAVX 系の mnemonic の数\tlift の見込み\tsha256\n';
+    const extractWith = (body, out) => {
+      const tsvPath = path.join(dllc, `plugins-${path.basename(out)}.tsv`);
+      fs.writeFileSync(tsvPath, `${tsvHead}${body}\n`);
+      return extractExtra('dllgroup', out, { extraTsvPath: extraPath, extraDir: path.join(dllc, 'ext'), lockPath, pluginTsvPath: tsvPath });
+    };
+    ok('coreRows は 共有コア と 共有コア DLL の行を、どちらも返す', coreRows(`${tsvHead}${coreLines()}\n`, 'Demo Suite.zip').map((r) => r.base), ['Demo Core.core_64', 'onnxruntime.dll']);
+    const good = path.join(dllc, 'out-good');
+    ok('非 kilohearts(dllgroup): 共有コア(.core_64)と 共有コア DLL(.dll)を VST3 の行と一緒に取り出す（大きさ・sha256・import が表と一致）', [
+      extractWith(coreLines(), good),
+      fs.readFileSync(path.join(good, 'demo', 'Demo.vst3')).equals(modPe),
+      fs.readFileSync(path.join(good, 'demo-core', 'Demo Core.core_64')).equals(core64Pe),
+      fs.readFileSync(path.join(good, 'onnxruntime', 'onnxruntime.dll')).equals(dllPe),
+    ], [0, true, true, true]);
+    const failures = [
+      ['.core_64 の sha256 が表と違う', coreLines({ core: { sha: '0'.repeat(64) } })],
+      ['.core_64 の大きさが表と違う', coreLines({ core: { bytes: core64Pe.length + 1 } })],
+      ['.core_64 の import が表と違う', coreLines({ core: { imports: 'USER32.dll' } })],
+      ['.core_64 が zip に無い', coreLines({ core: { p: 'Demo Suite/Missing.core_64' } })],
+      ['.dll の sha256 が表と違う', coreLines({ dll: { sha: '0'.repeat(64) } })],
+      ['.dll の大きさが表と違う', coreLines({ dll: { bytes: dllPe.length + 1 } })],
+      ['.dll の import が表と違う', coreLines({ dll: { imports: 'USER32.dll' } })],
+      ['.dll が zip に無い', coreLines({ dll: { p: 'Demo Suite/Missing.dll' } })],
+    ];
+    for (const [i, [what, body]] of failures.entries()) {
+      const out = path.join(dllc, `out-bad-${i}`);
+      ok(`非 kilohearts(dllgroup): 共有コアの${what}なら、VST3 も含め何も取り出さない(fail closed)`, [threw(() => extractWith(body, out)), fs.existsSync(out)], [true, false]);
+    }
+  } finally {
+    fs.rmSync(dllc, { recursive: true, force: true });
   }
 }
 
