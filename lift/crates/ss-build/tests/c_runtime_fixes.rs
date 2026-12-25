@@ -3193,17 +3193,18 @@ uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t
 
 void ss_w_write(uint64_t dst, const uint16_t *src, size_t units)
 {
-    (void)dst;
-    (void)src;
-    (void)units;
-    ss_stop("ss_w_write", "not used by this test");
+    size_t i;
+
+    for (i = 0; i < units; i++) ss_st(dst + 2u * i, 2, src[i]);
 }
 
 uint16_t *ss_w_from_ascii(const char *s)
 {
-    (void)s;
-    ss_stop("ss_w_from_ascii", "not used by this test");
-    return NULL;
+    size_t n = strlen(s), i;
+    uint16_t *out = malloc((n + 1u) * sizeof *out);
+    CHECK(out != NULL);
+    for (i = 0; i <= n; i++) out[i] = (uint16_t)(unsigned char)s[i];
+    return out;
 }
 
 const uint16_t *ss_env_get(const uint16_t *name)
@@ -4990,6 +4991,37 @@ static void test_host_open_refused(void)
     fclose(tmp);
 }
 
+/* Issue #3114: a failed GetFileAttributesW leaves ERROR_FILE_NOT_FOUND (2); a successful GetModuleFileNameW (W and A) must then leave the
+ * last error at 0, which Maximus_x64.dll checks after GetModuleFileNameW(NULL, ...) at VA 0x5bb0e8 (GetLastError at 0x5bb0ed). */
+static void test_module_file_name_clears_the_stale_error(void)
+{
+    static const char missing[] = "C:\\Missing.dll";
+    uint16_t wmissing[260], wbuf[260];
+    char abuf[260];
+
+    to_utf16(missing, wmissing, 260u);
+    R[1] = (uint64_t)(uintptr_t)wmissing;
+    ss_imp_GetFileAttributesW();
+    CHECK((uint32_t)R[0] == SS_INVALID_FILE_ATTRIBUTES && g_last_err == 2u);
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)wbuf;
+    R[8] = sizeof wbuf / sizeof wbuf[0];
+    ss_imp_GetModuleFileNameW();
+    CHECK(R[0] == strlen(SS_VIRTUAL_EXE_PATH));
+    CHECK(g_last_err == 0u);
+
+    R[1] = (uint64_t)(uintptr_t)wmissing;
+    ss_imp_GetFileAttributesW();
+    CHECK((uint32_t)R[0] == SS_INVALID_FILE_ATTRIBUTES && g_last_err == 2u);
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)abuf;
+    R[8] = sizeof abuf;
+    ss_imp_GetModuleFileNameA();
+    CHECK(R[0] == strlen(SS_VIRTUAL_EXE_PATH));
+    CHECK(strcmp(abuf, SS_VIRTUAL_EXE_PATH) == 0);
+    CHECK(g_last_err == 0u);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "watch") == 0) {
@@ -5070,6 +5102,10 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && strcmp(argv[1], "host-open-refused") == 0) {
         test_host_open_refused();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "module-file-name") == 0) {
+        test_module_file_name_clears_the_stale_error();
         return 0;
     }
     test_vfs_save();
@@ -5239,6 +5275,12 @@ fn vfs_reopen_after_a_refused_truncating_save_cuts_the_old_bytes() {
 #[test]
 fn vfs_delete_on_close_removes_a_streamed_user_file_at_its_last_close() {
     run_vfs_suite("host-delete");
+}
+
+/// Issue #3114: a stale last error from a failed GetFileAttributesW does not survive a successful GetModuleFileNameW or GetModuleFileNameA (both leave 0). Maximus_x64.dll is not run here.
+#[test]
+fn vfs_module_file_name_clears_the_stale_last_error_of_a_failed_file_check() {
+    run_vfs_suite("module-file-name");
 }
 
 /// Issue #2786 (WEB-07): a streamed user file the host refuses to open reaches the guest as ERROR_WRITE_FAULT for a write open and as ERROR_READ_FAULT for a read open.

@@ -3029,7 +3029,9 @@ static const char *module_path(const char *api, uint64_t h, char *buf, size_t ca
 /* kernel32!GetModuleFileNameW (MSDN: GetModuleFileNameW). hModule rcx, lpFilename rdx, nSize r8d. The path is module_path().
  * A path shorter than nSize is copied and its length returned. nSize 0 returns 0 and leaves the last error.
  * A path that does not fit is truncated to nSize characters including the NUL, nSize is returned and the last
- * error is ERROR_INSUFFICIENT_BUFFER (122) (page, Windows Vista and later text). */
+ * error is ERROR_INSUFFICIENT_BUFFER (122) (page, Windows Vista and later text). A copied path sets the last error to 0, so an error left by an
+ * earlier failed call does not survive it: Maximus_x64.dll takes its failure branch when GetLastError is nonzero after this call (Issue #3114,
+ * GetLastError at VA 0x5bb0ed). The 0 is an assumption from Wine dlls/kernelbase/loader.c; Windows is not checked here. */
 void ss_imp_GetModuleFileNameW(void)
 {
     static const char api[] = "GetModuleFileNameW";
@@ -3048,6 +3050,7 @@ void ss_imp_GetModuleFileNameW(void)
     if (len < nsize) {
         ss_w_write(buf, p, len + 1);
         free(p);
+        ss_set_last_error(0);
         R[0] = (uint32_t)len;
         return;
     }
@@ -3076,6 +3079,7 @@ void ss_imp_GetModuleFileNameA(void)
     if (buf == 0) ss_stop(api, "lpFilename is NULL");
     if (len < nsize) {
         for (i = 0; i <= len; i++) ss_st(buf + i, 1, (unsigned char)p[i]);
+        ss_set_last_error(0);
         R[0] = (uint32_t)len;
         return;
     }
