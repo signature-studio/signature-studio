@@ -1260,6 +1260,42 @@ process.stdout.write(JSON.stringify(hit.body) + '\\n');
       );
       // API failure -> verified=false
       assert.equal(runVpmg({ [runsEp]: { err: true } }), 'verified=false');
+      // Newer all-skipped merge_group:destroyed (reason=merged) run ahead of passing checks_requested run -> still verified=true
+      assert.equal(
+        runVpmg({
+          [runsEp]: {
+            body: {
+              workflow_runs: [
+                {
+                  id: 9002,
+                  event: 'merge_group',
+                  head_sha: sha,
+                  status: 'completed',
+                  conclusion: 'success',
+                },
+                {
+                  id: 9001,
+                  event: 'merge_group',
+                  head_sha: sha,
+                  status: 'completed',
+                  conclusion: 'success',
+                },
+              ],
+            },
+          },
+          'repos/org/repo/actions/runs/9002/jobs?per_page=100': {
+            body: {
+              total_count: 2,
+              jobs: [
+                { name: 'Detect Scope', status: 'completed', conclusion: 'skipped' },
+                { name: 'Merge Gate (app-ci)', status: 'completed', conclusion: 'skipped' },
+              ],
+            },
+          },
+          [jobsEp]: { body: { total_count: baseJobs.length, jobs: baseJobs } },
+        }),
+        'verified=true',
+      );
     } finally {
       fs.rmSync(tmpMg, { recursive: true, force: true });
     }
@@ -1590,6 +1626,225 @@ exit 0
       );
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('ci.yml handles merge_group:destroyed via zero-secret concurrency cancellation while skipping every job cleanly', () => {
+    const ciRaw = fs.readFileSync(path.join(WF_DIR, 'ci.yml'), 'utf8');
+    const ci = parseYaml(ciRaw);
+
+    assert.deepEqual(
+      ci.on?.merge_group?.types,
+      ['checks_requested', 'destroyed'],
+      'ci.yml must listen to merge_group checks_requested and destroyed',
+    );
+    assert.deepEqual(ci.on?.merge_group?.branches, ['main'], 'ci.yml merge_group must target main');
+
+    const unwrapExpr = (raw) => {
+      const s = String(raw ?? '').trim();
+      const m = /^\$\{\{([\s\S]+)\}\}$/.exec(s);
+      return m ? m[1].trim() : s;
+    };
+    const evalGhExpr = (expr, ctx) => {
+      const format = (tpl, ...args) => String(tpl).replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)] ?? ''));
+      const startsWith = (s, prefix) => String(s ?? '').startsWith(String(prefix ?? ''));
+      const contains = (haystack, needle) =>
+        Array.isArray(haystack)
+          ? haystack.includes(needle)
+          : String(haystack ?? '')
+              .toLowerCase()
+              .includes(String(needle ?? '').toLowerCase());
+      const always = () => true;
+      const cancelled = () => false;
+      const success = () => ctx.upstreamSuccess;
+      // Translate GitHub Actions wildcard property filter `labels.*.name` and hyphenated `needs.<job-id>`
+      const jsExpr = expr
+        .replace(/([A-Za-z0-9_.]+)\.\*\.([A-Za-z0-9_]+)/g, '($1 || []).map((_x) => _x.$2)')
+        .replace(/\bneeds\.([A-Za-z0-9_-]+)/g, "needs['$1']");
+      const fn = new Function(
+        'github',
+        'inputs',
+        'needs',
+        'format',
+        'startsWith',
+        'contains',
+        'always',
+        'cancelled',
+        'success',
+        `return (${jsExpr});`,
+      );
+      return fn(
+        ctx.github,
+        ctx.inputs ?? {},
+        ctx.needs ?? {},
+        format,
+        startsWith,
+        contains,
+        always,
+        cancelled,
+        success,
+      );
+    };
+
+    const evalConcurrencyGroup = (ctx) =>
+      String(ci.concurrency?.group ?? '').replace(/\$\{\{([\s\S]+?)\}\}/g, (_, e) => String(evalGhExpr(e.trim(), ctx)));
+    const evalCancelInProgress = (ctx) => Boolean(evalGhExpr(unwrapExpr(ci.concurrency?.['cancel-in-progress']), ctx));
+
+    const sha1 = 'a'.repeat(40);
+    const sha2 = 'b'.repeat(40);
+    const mgReqCtx = {
+      github: {
+        event_name: 'merge_group',
+        ref: 'refs/heads/gh-readonly-queue/main/pr-1-abc',
+        sha: sha1,
+        event: { action: 'checks_requested', merge_group: { head_sha: sha1 } },
+      },
+    };
+    const mgInvalidatedCtx = {
+      github: {
+        event_name: 'merge_group',
+        ref: 'refs/heads/main',
+        sha: sha1,
+        event: { action: 'destroyed', reason: 'invalidated', merge_group: { head_sha: sha1 } },
+      },
+    };
+    const mgDequeuedCtx = {
+      github: {
+        event_name: 'merge_group',
+        ref: 'refs/heads/gh-readonly-queue/main/pr-1-abc',
+        sha: sha1,
+        event: { action: 'destroyed', reason: 'dequeued', merge_group: { head_sha: sha1 } },
+      },
+    };
+    const mgMergedCtx = {
+      github: {
+        event_name: 'merge_group',
+        ref: 'refs/heads/gh-readonly-queue/main/pr-1-abc',
+        sha: sha1,
+        event: { action: 'destroyed', reason: 'merged', merge_group: { head_sha: sha1 } },
+      },
+    };
+    const mgOtherCtx = {
+      github: {
+        event_name: 'merge_group',
+        ref: 'refs/heads/gh-readonly-queue/main/pr-2-def',
+        sha: sha2,
+        event: { action: 'checks_requested', merge_group: { head_sha: sha2 } },
+      },
+    };
+    const pushMainCtx = {
+      github: { event_name: 'push', ref: 'refs/heads/main', sha: sha1, event: {} },
+    };
+    const prCtx = {
+      github: { event_name: 'pull_request', ref: 'refs/pull/42/merge', sha: sha1, event: {} },
+    };
+    const depCtx = {
+      github: { event_name: 'issue_comment', ref: 'refs/heads/main', sha: sha1, event: {} },
+      inputs: { pr: 99 },
+    };
+
+    // Exact concurrency grouping: checks_requested and destroyed share one group per head_sha,
+    // strictly isolated from push: main (even when squash-merge sha matches) and from other merge groups.
+    assert.equal(evalConcurrencyGroup(mgReqCtx), `ci-merge-group-${sha1}`);
+    assert.equal(evalConcurrencyGroup(mgInvalidatedCtx), `ci-merge-group-${sha1}`);
+    assert.equal(evalConcurrencyGroup(mgDequeuedCtx), `ci-merge-group-${sha1}`);
+    assert.equal(evalConcurrencyGroup(mgMergedCtx), `ci-merge-group-${sha1}`);
+    assert.equal(evalConcurrencyGroup(mgOtherCtx), `ci-merge-group-${sha2}`);
+    assert.equal(evalConcurrencyGroup(pushMainCtx), 'ci-refs/heads/main');
+    assert.equal(evalConcurrencyGroup(prCtx), 'ci-refs/pull/42/merge');
+    assert.equal(evalConcurrencyGroup(depCtx), 'ci-dependabot-99');
+
+    // cancel-in-progress is true ONLY for non-merged destroyed merge_group, pull_request, and dependabot issue_comment.
+    assert.equal(evalCancelInProgress(mgReqCtx), false, 'checks_requested must not cancel in-progress');
+    assert.equal(evalCancelInProgress(mgInvalidatedCtx), true, 'destroyed(invalidated) must cancel zombie run');
+    assert.equal(evalCancelInProgress(mgDequeuedCtx), true, 'destroyed(dequeued) must cancel zombie run');
+    assert.equal(evalCancelInProgress(mgMergedCtx), false, 'destroyed(merged) must never cancel');
+    assert.equal(evalCancelInProgress(pushMainCtx), false, 'push:main must never cancel in-progress');
+    assert.equal(evalCancelInProgress(prCtx), true);
+    assert.equal(evalCancelInProgress(depCtx), true);
+
+    // Topological simulation across ALL jobs in ci.yml: every single job MUST skip on merge_group:destroyed
+    // (for invalidated, dequeued, and merged) and core jobs MUST remain runnable on checks_requested.
+    const simulateWorkflow = (baseCtx) => {
+      const results = {};
+      const remaining = new Map(Object.entries(ci.jobs ?? {}));
+      while (remaining.size > 0) {
+        let progressed = false;
+        for (const [jobId, job] of remaining) {
+          const deps = Array.isArray(job.needs) ? job.needs : job.needs ? [job.needs] : [];
+          if (!deps.every((d) => Object.hasOwn(results, d))) continue;
+          const needsObj = {};
+          const emptyOutputs = new Proxy({}, { get: () => '' });
+          for (const d of deps) needsObj[d] = { result: results[d], outputs: emptyOutputs };
+          const upstreamSuccess = deps.every((d) => results[d] === 'success');
+          const rawIf = job.if == null ? 'success()' : unwrapExpr(job.if);
+          const hasStatusFn = /\b(?:always|failure|cancelled|success)\s*\(/.test(rawIf);
+          const effectiveExpr = hasStatusFn ? rawIf : `success() && (${rawIf})`;
+          const ran = Boolean(
+            evalGhExpr(effectiveExpr, {
+              ...baseCtx,
+              github: {
+                ...baseCtx.github,
+                actor: 'oc-worker-for-signature-studio[bot]',
+                head_ref: 'agent/issue-1',
+                event: {
+                  ...baseCtx.github.event,
+                  pull_request: {
+                    draft: false,
+                    user: { login: 'oc-worker-for-signature-studio[bot]' },
+                    head: { repo: { full_name: 'signature-studio/signature-studio' } },
+                    labels: [],
+                  },
+                },
+                repository: 'signature-studio/signature-studio',
+              },
+              needs: needsObj,
+              upstreamSuccess,
+            }),
+          );
+          results[jobId] = ran ? 'success' : 'skipped';
+          remaining.delete(jobId);
+          progressed = true;
+        }
+        assert.ok(progressed, 'ci.yml job dependency graph must be acyclic');
+      }
+      return results;
+    };
+
+    for (const [label, ctx] of [
+      ['invalidated', mgInvalidatedCtx],
+      ['dequeued', mgDequeuedCtx],
+      ['merged', mgMergedCtx],
+    ]) {
+      const results = simulateWorkflow(ctx);
+      const ranJobs = Object.entries(results)
+        .filter(([, r]) => r !== 'skipped')
+        .map(([id]) => id);
+      assert.deepEqual(ranJobs, [], `ci.yml must skip 100% of jobs on merge_group:destroyed (${label})`);
+    }
+
+    const reqResults = simulateWorkflow(mgReqCtx);
+    for (const mustRun of [
+      'scope',
+      'audit-expect-fail-scan',
+      'audit-expect-fail',
+      'tier0',
+      'plan',
+      'merge-gate-app',
+      'merge-gate-engine',
+    ]) {
+      assert.equal(reqResults[mustRun], 'success', `ci.yml must still run ${mustRun} on merge_group:checks_requested`);
+    }
+    // Zero App PEM secrets reachable on merge_group (checks_requested or destroyed)
+    for (const [jobId, job] of Object.entries(ci.jobs ?? {})) {
+      const jobText = JSON.stringify(job);
+      if (jobText.includes('GH_APP_PEM') || jobText.includes('GH_REVIEW_APP_PEM')) {
+        assert.equal(
+          reqResults[jobId],
+          'skipped',
+          `secret-bearing job ${jobId} must never be reachable on merge_group`,
+        );
+      }
     }
   });
 });
