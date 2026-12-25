@@ -18,38 +18,6 @@
  * to change it and nothing here calls it): TRUE. (S-vst3a-fileapis-ansi: the runtime has no SetFileApisToOEM row, so the state cannot change.) */
 void ss_imp_AreFileApisANSI(void) { vst3a_note("AreFileApisANSI"); R[0] = 1; }
 
-/* kernel32!InitOnceBeginInitialize(INIT_ONCE *rcx, DWORD flags edx, BOOL *fPending r8, LPVOID *ctx r9) and InitOnceComplete(INIT_ONCE *rcx, DWORD flags edx, LPVOID ctx r8): BOOL.
- * Learn: a one-time initialisation object (a pointer-sized word, 0 at start). Synchronous use, one thread: state 0 -> Begin sets "pending" (1) and reports fPending TRUE; Complete stores
- * ctx | 2 ("complete"; the context must have its low 2 bits clear, or the page's ERROR_INVALID_PARAMETER) and Begin on a complete object reports fPending FALSE with the context;
- * Complete with INIT_ONCE_INIT_FAILED (4) resets the object to 0. Begin on a pending object would wait for another thread that cannot run: a named stop. INIT_ONCE_ASYNC (2) is not
- * modelled (stop); INIT_ONCE_CHECK_ONLY (1) reports a not-complete object as FALSE with ERROR_GEN_FAILURE (31). S-vst3a-initonce: the whole is a model for one thread. */
-void ss_imp_InitOnceBeginInitialize(void)
-{
-    uint64_t p = R[1], pend = R[8], ctx = R[9];
-    uint32_t fl = (uint32_t)R[2];
-    uint64_t st = ss_ld(p, 8);
-    vst3a_note("InitOnceBeginInitialize");
-    if (fl & ~1u) vst3a_stop("InitOnceBeginInitialize", "flags other than 0 / INIT_ONCE_CHECK_ONLY");
-    if ((st & 3) == 2) { ss_st(pend, 4, 0); if (ctx) ss_st(ctx, 8, st & ~UINT64_C(3)); R[0] = 1; return; }
-    if (fl & 1) { ss_st(pend, 4, 1); R[0] = 0; ss_set_last_error(31); return; }
-    if ((st & 3) == 1) vst3a_stop("InitOnceBeginInitialize", "the object is pending (another thread would be initialising it; none can run)");
-    ss_st(p, 8, 1);
-    ss_st(pend, 4, 1);
-    R[0] = 1;
-}
-void ss_imp_InitOnceComplete(void)
-{
-    uint64_t p = R[1], ctx = R[8];
-    uint32_t fl = (uint32_t)R[2];
-    vst3a_note("InitOnceComplete");
-    if (fl & ~4u) vst3a_stop("InitOnceComplete", "flags other than 0 / INIT_ONCE_INIT_FAILED");
-    if (ss_ld(p, 8) != 1) vst3a_stop("InitOnceComplete", "the object is not pending");
-    if (fl & 4) { ss_st(p, 8, 0); R[0] = 1; return; }
-    if (ctx & 3) { ss_set_last_error(87); R[0] = 0; return; }
-    ss_st(p, 8, ctx | 2);
-    R[0] = 1;
-}
-
 /* d2d1.dll!#1 (D2D1CreateFactory(D2D1_FACTORY_TYPE factoryType ecx, REFIID riid rdx, const D2D1_FACTORY_OPTIONS *pFactoryOptions r8, void **ppIFactory r9): HRESULT). Serum 2 calls it
  * while InitDll runs (the Direct2D factory of its editor). There is no Direct2D here; the answer is a failure: E_FAIL (0x80004005) with *ppIFactory = NULL (S-vst3a-d2d-fail: the choice of
  * failure code is mine; the page lists no code for "Direct2D absent"; a plugin that cannot take a failure stops where it dereferences the NULL, which is reported). */
