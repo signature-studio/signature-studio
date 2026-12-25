@@ -74,6 +74,9 @@ typedef struct ss_node {
     uint64_t ct, at, wt;
     struct ss_node **kids;
     size_t nkids, kcap;
+    struct ss_node **hash;       /* #3295: the index of kids. hash[h & (hcap - 1)] heads the chain (hnext) of the children whose folded name hashes to h, in kids order */
+    size_t hcap;
+    struct ss_node *hnext;
     unsigned opens;
     int pending;                 /* deleted when the last handle closes */
     unsigned dirty;              /* Issue #1385: the content changed since the user's files were last recorded (ss_vfs.c kept_file) */
@@ -97,7 +100,7 @@ static uint64_t tick(void)
  * A lazy file has its size, attributes and times in the node and its bytes in a stream the host owns (a stream = the concatenation of the files of one kind, as one logical byte string). The runtime never touches
  * the host file system itself: the harness gives it ONE read function (ss_vfs_lazy_set_reader) and the lengths of the streams. A read of a lazy file asks the host for exactly the bytes of the guest's buffer
  * (no copy in the volume); a write, SetEndOfFile, a mapping or a host-side peek first makes the file ordinary (copy-on-write of the whole file; nothing is written back to the stream). */
-#define LAZY_MAX_STREAMS 4096u  /* #1345: one stream per file of the seed list (its bytes are read when the guest reads them), and the index streams (harness/vfs_lazy.h VL_REG_MAX; #1414: 472 rows before the Sytrus Data's 109, and the plugins' rows, are about 600; #1605: the second wave's Data makes about 2,120 file rows) */
+#define LAZY_MAX_STREAMS 32768u  /* #1345: one stream per file of the seed list (its bytes are read when the guest reads them), and the index streams (harness/vfs_lazy.h VL_REG_MAX; #3295: was 4096, the test of vfs_seed_limit.rs seeds 30,000 file rows; #1414: 472 rows before the Sytrus Data's 109, and the plugins' rows, are about 600; #1605: the second wave's Data makes about 2,120 file rows) */
 static uint64_t lazy_logical[LAZY_MAX_STREAMS];
 static unsigned n_lazy_streams;
 static ss_vfs_lazy_read_fn lazy_read_fn;
@@ -234,11 +237,41 @@ static uint32_t node_attrs(const ss_node *n)
     return a ? a : ATTR_NORMAL;
 }
 
-static ss_node *find_kid(const ss_node *d, const uint16_t *c, size_t cl)
+/* #3295: the children of a directory are found through its index (hash), not by a scan of kids. The hash is over the fold that ss_w_icmp compares by, so names that
+ * are equal under ss_w_icmp hash alike. A bucket chain keeps kids order (attach appends, detach unlinks), so find_kid returns the first child that matches, as the scan did. */
+static uint32_t name_hash(const uint16_t *c, size_t cl)
+{
+    uint32_t h = 2166136261u;
+    size_t i;
+    for (i = 0; i < cl; i++) h = (h ^ ss_w_fold(c[i])) * 16777619u;
+    return h;
+}
+
+static void index_append(ss_node *par, ss_node *n)
+{
+    ss_node **link = &par->hash[name_hash(n->name, n->nlen) & (par->hcap - 1)];
+    n->hnext = NULL;
+    while (*link) link = &(*link)->hnext;
+    *link = n;
+}
+
+static void index_rebuild(ss_node *par, size_t cap)
 {
     size_t i;
-    for (i = 0; i < d->nkids; i++)
-        if (ss_w_icmp(d->kids[i]->name, d->kids[i]->nlen, c, cl) == 0) return d->kids[i];
+    ss_node **h = calloc(cap, sizeof *h);
+    if (!h) ss_stop("vfs", "out of memory");
+    free(par->hash);
+    par->hash = h;
+    par->hcap = cap;
+    for (i = 0; i < par->nkids; i++) index_append(par, par->kids[i]);
+}
+
+static ss_node *find_kid(const ss_node *d, const uint16_t *c, size_t cl)
+{
+    ss_node *k;
+    if (d->hcap == 0) return NULL;
+    for (k = d->hash[name_hash(c, cl) & (d->hcap - 1)]; k; k = k->hnext)
+        if (ss_w_icmp(k->name, k->nlen, c, cl) == 0) return k;
     return NULL;
 }
 
@@ -253,6 +286,18 @@ static void attach(ss_node *par, ss_node *n)
     }
     par->kids[par->nkids++] = n;
     n->parent = par;
+    if (par->nkids > par->hcap) index_rebuild(par, par->hcap ? par->hcap * 2 : 8);
+    else index_append(par, n);
+}
+
+/* Unlinks n from the chain of its name. Called before the name changes (rename: detach, set_name, attach). */
+static void index_remove(ss_node *n)
+{
+    ss_node *p = n->parent;
+    ss_node **link = &p->hash[name_hash(n->name, n->nlen) & (p->hcap - 1)];
+    while (*link && *link != n) link = &(*link)->hnext;
+    if (*link) *link = n->hnext;
+    n->hnext = NULL;
 }
 
 static void detach(ss_node *n)
@@ -261,6 +306,7 @@ static void detach(ss_node *n)
     size_t i;
     for (i = 0; i < p->nkids; i++) {
         if (p->kids[i] == n) {
+            index_remove(n);
             memmove(&p->kids[i], &p->kids[i + 1], (p->nkids - i - 1) * sizeof p->kids[0]);
             p->nkids--;
             break;
@@ -298,6 +344,7 @@ static void node_free(ss_node *n)
     free(n->data);
     free(n->name);
     free(n->kids);
+    free(n->hash);
     free(n);
 }
 
