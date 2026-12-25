@@ -41,7 +41,7 @@ Signature Studio は、Windows 向け DAW エンジンを x86-64 から WebAssem
 
 ## 製品の不変ルール
 
-依頼者の指示は `pm-work/ledger/instructions.tsv`（`L-001`〜`L-139`）が一次ソースです。エージェントの設計判断（`docs/DECISIONS.md`）とは区別します。
+依頼者の指示は `pm-work/ledger/instructions.tsv`（`L-001`〜`L-141`）が一次ソースです。エージェントの設計判断（`docs/DECISIONS.md`）とは区別します。
 
 - `L-103`・`L-108`（互換シム禁止）: 旧形式のフォールバック、旧 API・エクスポートの別名、一時的な互換シム、過去データの保持を、どのコミット単位でも作らない。仕様を変えるときは呼び出し元・スキーマ・テストを 1 コミットで置き換え、古いコードとアセットを削除する（`diff-review.mjs` Rule 9 が全コミットを検査する）。
 - `L-104`（命名）: プロダクト名は Signature Studio とし、旧称の表記を増やさない（`guard/scan.sh` の `flname` 規則）。
@@ -56,6 +56,7 @@ Signature Studio は、Windows 向け DAW エンジンを x86-64 から WebAssem
 - `L-112`・`L-132`: **ローカルで `bws` と `wrangler` を実行しない**。
 - `L-113`: モデル指定は `OPENCODE_MODEL` と `OPENCODE_MODEL_SLOW` の 2 変数だけとする。
 - `L-127`・`L-129`: FL のデータは未同梱 0 バイトで配信する。読み込み中の資源に独自のローディング UI を作らず、FL からは「遅いハードディスク」に見えるようにする。
+- `L-141`（個別パッチ禁止）: シンプルなロジックでバイナリを lift し、汎用 API を網羅する。個別の関数・DLL・プラグインに対するパッチ（HLE・RVA フック、関数スキップ、ハードコード DLL 分岐・ダミー DLL、手動ジャンプテーブル・シード・プルーニングリスト、Delphi クラス名分岐等）を新たに追加せず、既存分を全廃する（`diff-review.mjs` Rule 15 `no-per-target-patch` が専用パッチファイル・`.tsv`/`.args`・製品コード対象範囲 `lift/runtime/*.{c,h,inc}`・`lift/crates/**/*.rs`・`app/{src,worker,shared}/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}` 内のパッチフラグ／RVA／非システム DLL・`.vst3`／列挙済み対象名の新規追加を機械遮断し、既存の削除を通す。裸の 16 進定数・対象外パス・列挙外の裸の名称は `review.yml` で補完する；ADR-018）。
 
 ## commit と受け入れの規則
 

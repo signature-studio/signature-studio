@@ -3,7 +3,7 @@
 // Independent automated Diff-Reviewer Gate for Harness V3:
 // Enforces HRN-01 locked paths, C-03 gating suppression/regression safety, TST-12 perf-gate baseline anti-ratchet,
 // L-103/L-108 zero backwards-compat per commit, L-104 naming, L-106 no unauthorized custom UI / hidden DOM / offline mode,
-// L-107 zero-copy rendering, OPFS File->Open invariant, and anti-divergence substance checks.
+// L-107 zero-copy rendering, L-141 no per-target patches, OPFS File->Open invariant, and anti-divergence substance checks.
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -516,6 +516,1452 @@ const LEGACY_FL_SKIP_FILES = new Set([
   'tools/harness-v2/diff-review.mjs',
   'tools/harness/diff-review.mjs',
 ]);
+
+// L-141: Net-new ban on per-function, per-DLL, and per-plugin patches (ADR-018).
+const L141_BANNED_ADD_PATH_RES = [
+  /^lift\/harness\/hooks\//i,
+  /^lift\/runtime\/ss_hle\.[ch]$/i,
+  /^lift\/harness\/b2d1\//i,
+  /^lift\/data\/prune-[^/]+\.tsv$/i,
+  /^lift\/harness\/seeds\/[^/]*-seeds[^/]*\.txt$/i,
+  /^lift\/harness\/seeds\/hyb-U-[^/]+\.txt$/i,
+  /^lift\/harness\/seeds\/mt4-hyb-U-filter\.tsv$/i,
+  /^lift\/harness\/seeds\/mt4-atomic-functions[^/]*\.tsv$/i,
+  /^lift\/harness\/seeds\/ship-hot-units[^/]*\.tsv$/i,
+  /^lift\/plugins\/[^/]+\/seeds\.tsv$/i,
+  /^lift\/plugins\/[^/]+\/rva-tables\.txt$/i,
+  /^lift\/plugins\/[^/]+\/data\.tsv$/i,
+  /^inputs\/plugin-hooks\.tsv$/i,
+  /^inputs\/builtin-excluded\.tsv$/i,
+  /^inputs\/plugin-options\.tsv$/i,
+];
+const L141_PLUGIN_TSV_RE = /^lift\/plugins\/[^/]+\/plugin\.tsv$/i;
+const L141_ARGS_FILE_RE = /^lift\/harness\/.+\.args$/i;
+const L141_HYB_ARGS_TSV_RE = /^lift\/harness\/(?:.+\/)?hyb-args\.tsv$/i;
+const L141_MODULES_TSV_RE = /^lift\/harness\/(?:.+\/)?modules\.tsv$/i;
+const L141_PATCH_FLAG_RE =
+  /(?:^|\s)(--(?:seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds|roots|select-file|rel-sites|hybrid-only))(?:(?:=| +)(?!--)([^\s]+))?/gi;
+const L141_CODE_PATCH_FLAG_VAL_RE =
+  /(?:^|\s)(--(?:seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds|roots|select-file|rel-sites|hybrid-only))(?:=| +)(?!--)(0x[0-9a-f]+|[^\s"'`#]*(?:[/\\][^\s"'`#]+|\.(?:txt|tsv|patch)))/gi;
+const L141_SS_BUILD_PATCH_FLAG_RE =
+  /(?<![A-Za-z0-9_-])(--(?:seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds|roots|select-file|rel-sites|hybrid-only))(?=$|[\s={])/gi;
+const L141_CODE_RVA_OR_OMIT_FMT_RE = /\b(rva:|omit=)(?:0x|\{)/gi;
+const L141_CODE_PATCH_FLAG_PAIR_RE =
+  /["'](--(?:seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds|roots|select-file|rel-sites|hybrid-only))["']\s*,\s*["'](?!--)(0x[0-9a-f]+|[^"'\s#]*(?:[/\\][^"'\s#]+|\.(?:txt|tsv|patch)))["']/gi;
+const L141_CODE_PATCH_PATH_RE =
+  /(?:lift\/(?:harness\/(?:hooks\/[^\s"'`]+|b2d1\/[^\s"'`]+|seeds\/(?:[^/\s"'`]*-seeds[^/\s"'`]*\.txt|hyb-U-[^/\s"'`]+\.txt|mt4-hyb-U-filter\.tsv|mt4-atomic-functions[^/\s"'`]*\.tsv|ship-hot-units[^/\s"'`]*\.tsv))|data\/prune-[^/\s"'`]+\.tsv|plugins\/[^/\s"'`]+\/(?:seeds\.tsv|rva-tables\.txt|data\.tsv))|inputs\/(?:plugin-hooks|builtin-excluded|plugin-options)\.tsv)/gi;
+const L141_RVA_LIST_RE = /\brva:(0x[0-9a-f]+(?:,\s*0x[0-9a-f]+)*)/gi;
+const L141_OMIT_EQ_RE = /\bomit=(0x[0-9a-f]+(?:,\s*0x[0-9a-f]+)*)/gi;
+const L141_HEX_RE = /\b0x[0-9a-f]+\b/gi;
+const L141_DELPHI_CLASS_RE =
+  /\b(TMIDIForm|TFruityLoopsMainForm|TPlugListForm|TQuickPopupMenuWindow|TMixerThread_ASIO|TSTBThread)\b/gi;
+const L141_TARGET_CODE_RE =
+  /(vital\.vst3|ilvideo|iltools|quickfontcache|blend2d|flengine|elastique|dsp_ippv2|python312)|(?<![A-Za-z0-9])(serum|maximus|khs|vocodex|lameenc|ilsvg|sytrus|luxeverb)/gi;
+const L141_FRUITY_LITERAL_RE = /(?<![A-Za-z0-9])(fruity)/gi;
+const L141_DLL_OR_VST3_EXT_RE = /\.(?:dll|vst3)(?![A-Za-z0-9_])/gi;
+const L141_DLL_STEM_STOP_RE = /[\s"'`/\\:*?<>|,;=]/;
+const L141_DLL_SCAN_PLACEHOLDER_RE =
+  /%%|\{\{|\}\}|\$\{[^{}]*\}|\{[^{}]*\}|%(?![Ss][Yy][Ss][Tt][Ee][Mm][Rr][Oo][Oo][Tt]%(?:[/\\]|$))(?:[-+ #0']{0,6}(?:\*|\d{1,4})?(?:\.(?:\*|\d{1,4}))?(?:hh|h|ll|l|j|z|t|L|I64|I32|I)?[diuoxXfFeEgGaAcspnS])/g;
+// Canonical Windows OS system directories only (no '..' traversal, no arbitrary parent segments).
+const L141_WINDOWS_SYSTEM_DIR_PREFIX_RE =
+  /(?:^|[\s=,;([{])(?:(?:[/\\]{2,4}\?[/\\]{1,2})?[A-Za-z]:[/\\]{1,2}windows(?:[/\\]{1,2}(?:system32|syswow64|sysnative))?|%(?:systemroot|windir)%(?:[/\\]{1,2}(?:system32|syswow64|sysnative))?)[/\\]{1,2}$|^(?:[/\\]{1,2}windows(?:[/\\]{1,2}(?:system32|syswow64|sysnative))?|(?:windows[/\\]{1,2})?(?:system32|syswow64|sysnative))[/\\]{1,2}$/i;
+// Strict exact-versioned Windows system DLL families (zero open alphabetic wildcards).
+const L141_WINDOWS_SYSTEM_DLL_FAMILIES_RE =
+  /^(?:d3d(?:8|9|10|10_1|11|12)|d3d(?:10|12)core|d3d8thk|d3dcompiler_(?:3[3-9]|4[0-7])|d3dx(?:9_(?:2[4-9]|3\d|4[0-3])|10_(?:3[3-9]|4[0-3])|11_(?:42|43))|xaudio2_[0-9]|xinput(?:1_[1-4]|9_1_0|uap)|x3daudio1_[0-7]|xapofx1_[1-5]|xactengine[23]_[0-9]|msxml[2346]?|(?:atl|concrt|mfc|msvcm|msvcp|msvcr|vcomp)(?:60|70|71|80|90|100|110|120|140)|(?:msvcp|msvcr)120_app|msvcp140_(?:1|2|atomic_wait|codecvt_ids)|vcruntime140(?:_1|_threads)?)\.dll$/;
+const L141_APISET_DLL_RE = /^((?:api|ext)-ms-win-[a-z0-9-]+)-l\d+-\d+(?:-\d+)?\.dll$/;
+const L141_WINDOWS_APISET_STEMS = new Set([
+  ...[
+    'appmodel-runtime appmodel-runtime-internal base-bootconfig base-util core-apiquery core-appcompat',
+    'core-appinit core-atoms core-backgroundtask core-calendar core-com core-com-midlproxystub',
+    'core-com-private core-comm core-console core-console-ansi core-console-internal core-crt',
+    'core-datetime core-debug core-delayload core-enclave core-errorhandling core-featurestaging',
+    'core-fibers core-file core-file-ansi core-firmware core-guard core-handle core-heap',
+    'core-heap-obsolete core-interlocked core-io core-ioring core-job core-kernel32-legacy',
+    'core-kernel32-legacy-ansi core-kernel32-private core-largeinteger core-libraryloader',
+    'core-libraryloader-private core-localization core-localization-ansi core-localization-obsolete',
+    'core-localization-private core-localregistry core-marshal core-memory core-misc',
+    'core-multipleproviderrouter core-namedpipe core-namedpipe-ansi core-namespace core-namespace-ansi',
+    'core-normalization core-path core-pcw core-perfcounters core-perfstm core-privateprofile',
+    'core-processenvironment core-processenvironment-ansi core-processsecurity core-processsnapshot',
+    'core-processthreads core-processtopology core-processtopology-obsolete core-processtopology-private',
+    'core-profile core-psapi core-psapi-ansi core-psapi-obsolete core-psapiansi core-psm-appnotify',
+    'core-psm-key core-quirks core-realtime core-registry core-registry-private core-registryuserspecific',
+    'core-rtlsupport core-shlwapi-legacy core-shlwapi-obsolete core-shutdown core-shutdown-ansi',
+    'core-sidebyside core-sidebyside-ansi core-slapi core-state-helpers core-string core-string-obsolete',
+    'core-stringansi core-stringloader core-synch core-synch-ansi core-sysinfo core-systemtopology',
+    'core-threadpool core-threadpool-legacy core-threadpool-private core-timezone core-timezone-private',
+    'core-toolhelp core-ums core-url core-util core-version core-version-private core-versionansi',
+    'core-windowsceip core-windowserrorreporting core-winrt core-winrt-error core-winrt-errorprivate',
+    'core-winrt-propertysetprivate core-winrt-registration core-winrt-robuffer',
+    'core-winrt-roparameterizediid core-winrt-string core-wow64 core-xstate crt-conio crt-convert',
+    'crt-environment crt-filesystem crt-heap crt-locale crt-math crt-multibyte crt-private crt-process',
+    'crt-runtime crt-stdio crt-string crt-time crt-utility deprecated-apis-advapi deprecated-apis-legacy',
+    'deprecated-apis-obsolete devices-config devices-query devices-swdevice downlevel-advapi32',
+    'downlevel-kernel32 downlevel-normaliz downlevel-ole32 downlevel-shell32 downlevel-shlwapi',
+    'downlevel-user32 downlevel-version dwmapi dx-d3dkmt eventing-classicprovider eventing-consumer',
+    'eventing-controller eventing-legacy eventing-obsolete eventing-provider eventing-tdh eventlog-legacy',
+    'eventlog-private gaming-deviceinformation gaming-tcui gdi-dpiinfo http-time legacy-shlwapi',
+    'mm-joystick mm-mci mm-misc mm-mme mm-playsound mm-time ntuser-dc-access ntuser-ie-message',
+    'ntuser-ie-window ntuser-ie-wmpointer ntuser-rectangle ntuser-sysparams obsolete-localization',
+    'obsolete-psapi obsolete-shlwapi ole32-ie oobe-notification perf-legacy power-base',
+    'power-limitsmanagement power-setting ro-typeresolution rtcore-ntuser-clipboard rtcore-ntuser-draw',
+    'rtcore-ntuser-powermanagement rtcore-ntuser-private rtcore-ntuser-shell rtcore-ntuser-synch',
+    'rtcore-ntuser-window rtcore-ntuser-winevent rtcore-ntuser-wmpointer rtcore-ole32-clipboard',
+    'security-accesshlpr security-activedirectoryclient security-appcontainer security-audit',
+    'security-base security-base-ansi security-base-private security-capability security-cpwl',
+    'security-credentials security-cryptoapi security-grouppolicy security-isolatedcontainer',
+    'security-isolationapi security-isolationpolicy security-logon security-lsalookup',
+    'security-lsalookup-ansi security-lsapolicy security-provider security-provider-ansi security-sddl',
+    'security-sddl-ansi security-sddl-private security-sddlparsecond security-systemfunctions',
+    'security-trustee service-core service-core-ansi service-legacy service-management service-private',
+    'service-winsvc shcore-comhelpers shcore-obsolete shcore-path shcore-registry shcore-scaling',
+    'shcore-stream shcore-stream-winrt shcore-sysinfo shcore-taskpool shcore-thread shcore-unicodeansi',
+    'shell-shdirectory shell-shellcom shell-shellfolders shlwapi-ie shlwapi-winrt-storage',
+    'stateseparation-helpers',
+  ]
+    .join(' ')
+    .split(/\s+/)
+    .map((s) => `api-ms-win-${s}`),
+  ...[
+    'adsi-activeds advapi32-auth advapi32-encryptedfile advapi32-eventingcontroller advapi32-eventlog',
+    'advapi32-eventlog-ansi advapi32-hwprof advapi32-idletask advapi32-lsa advapi32-msi',
+    'advapi32-npusername advapi32-ntmarta advapi32-registry advapi32-safer advapi32-shutdown',
+    'appcompat-apphelp appmodel-opc authz-claimpolicies authz-context base-psapi base-rstrtmgr',
+    'bluetooth-apis bluetooth-apis-internal bluetooth-apis-private cluster-clusapi cluster-resutils',
+    'com-ole32 com-sta compositor-hosting core-iuri core-marshal drvinst-desktop dwmapi-ext',
+    'dwmapidxgi-ext dx-d3d9 dx-d3dkmt-dxcore dx-d3dkmt-gdi dx-ddraw dx-dinput8 dxcore dxcore-internal',
+    'eventing-pdh eventing-tdh-ext eventing-tdh-priv gaming-xinput gdi-clipping gdi-dc gdi-dc-create',
+    'gdi-devcaps gdi-draw gdi-font gdi-gdiplus gdi-metafile gdi-path gdi-print gdi-private gdi-render',
+    'gdi-rgn gdi-wcs kernel32-appcompat kernel32-datetime kernel32-elevation kernel32-errorhandling',
+    'kernel32-file kernel32-localization kernel32-package kernel32-package-current kernel32-process',
+    'kernel32-quirks kernel32-registry kernel32-sidebyside kernel32-transacted kernel32-updateresource',
+    'kernel32-windowserrorreporting kernelbase-processthread mapi-mapi32 media-avi mm-msacm mm-pehelper',
+    'mm-wmvcore msi-misc msimg-draw networking-wlanapi ntdsapi-activedirectoryclient ntuser-caret',
+    'ntuser-chartranslation ntuser-dc-access-ext ntuser-dialogbox ntuser-draw ntuser-gui ntuser-keyboard',
+    'ntuser-keyboard-ansi ntuser-menu ntuser-message ntuser-misc ntuser-mit ntuser-mouse',
+    'ntuser-powermanagement ntuser-private ntuser-rawinput ntuser-rectangle-ext ntuser-rim',
+    'ntuser-rotationmanager ntuser-server ntuser-string ntuser-synch ntuser-sysparams-ext',
+    'ntuser-touch-hittest ntuser-uicontext-ext ntuser-window ntuser-windowclass ntuser-windowstation',
+    'ntuser-windowstation-ansi odbc-odbc32 ole32-bindctx ole32-ie-ext ole32-oleautomation oleacc',
+    'printer-prntvpt printer-winspool printer-winspool-core profile-extender ras-rasapi32 ras-rasdlg',
+    'ras-tapi32 ro-typeresolution rtcore-gdi-devcaps rtcore-gdi-object rtcore-gdi-rgn',
+    'rtcore-ntuser-cursor rtcore-ntuser-dc-access rtcore-ntuser-dpi rtcore-ntuser-iam',
+    'rtcore-ntuser-inputintercept rtcore-ntuser-integration rtcore-ntuser-keyboard rtcore-ntuser-message',
+    'rtcore-ntuser-message-ansi rtcore-ntuser-rawinput rtcore-ntuser-synch-ext rtcore-ntuser-syscolors',
+    'rtcore-ntuser-sysparams rtcore-ntuser-usersecurity rtcore-ntuser-window rtcore-ntuser-window-ansi',
+    'rtcore-ntuser-window-ext rtcore-ntuser-winevent-ext rtcore-ntuser-wmpointer rtcore-ole32-dragdrop',
+    'rtcore-ole32-misc secur32-translatename security-credui security-cryptui security-kerberos',
+    'security-slc session-usertoken session-winsta session-wtsapi32 setupapi-classinstallers setupapi-inf',
+    'setupapi-logging shell-aclui shell-comctl32 shell-comctl32-da shell-comctl32-init',
+    'shell-comctl32-window shell-comdlg32 shell-exports-internal shell-propsys shell-shdocvw',
+    'shell-shell32 shell-shlwapi sxs-oleautomation tsf-msctf uiacore usp10 uxtheme-themes',
+    'wevtapi-eventlog wlan-scard',
+  ]
+    .join(' ')
+    .split(/\s+/)
+    .map((s) => `ext-ms-win-${s}`),
+]);
+const L141_WINDOWS_SYSTEM_DLLS = new Set(
+  [
+    'acledit aclui activeds actxprxy adsldp adsldpc advapi32 advpack amsi amstream apisetschema apphelp',
+    'appxdeploymentclient atl atlthunk atmlib authz avicap32 avifil32 avrt bcp47langs bcrypt bcryptprimitives',
+    'bluetoothapis browcli browseui cabinet cabview capi2032 cards cdosys cfgmgr32 clusapi colorcnv combase',
+    'comcat comctl32 comdlg32 coml2 compstui comsvcs connect coremessaging credui crtdll crypt32 cryptdlg',
+    'cryptdll cryptext cryptnet cryptowinrt cryptsp cryptui ctapi32 ctl3d32 d2d1 d3dim d3dim700 d3drm d3dxof',
+    'dataexchange davclnt dbgeng dbghelp dciman32 dcomp ddraw ddrawex devenum dhcpcsvc dhcpcsvc6 diasymreader',
+    'difxapi dinput dinput8 directmanipulation directml dispex dmband dmcompos dmime dmloader dmscript dmstyle',
+    'dmsynth dmusic dmusic32 dnsapi dplay dplayx dpnaddr dpnet dpnhpast dpnhupnp dpnlobby dpvoice dpwsockx',
+    'drmclien dsdmo dsound dsquery dssenh dsuiext dswave dwmapi dwrite dx8vb dxcore dxdiagn dxgi dxtrans dxva2',
+    'esent evr explorerframe faultrep fci fdi feclient fltlib fntcache fontsub fusion fwpuclnt gameux gamingtcui',
+    'gdi32 gdi32full gdiplus geolocation glu32 gpkcsp graphicscapture hal hid hlink hnetcfg hrtfapo httpapi',
+    'hvsimanagementapi ia2comproxy iccvid icm32 icmp icmui idndl ieframe ieproxy iertutil imagehlp imm32',
+    'inetcomm inetmib1 infosoft initpki inkobj inseng iphlpapi iprop ir50_32 itircl itss jscript jsproxy',
+    'kerberos kernel.appcore kernel32 kernelbase ksuser ktmw32 loadperf localspl localui logoncli lz32',
+    'magnification mapi32 mapistub mciavi32 mcicda mciqtz32 mciseq mciwave mf mf3216 mfasfsrcsnk mferror',
+    'mfh264enc mfmediaengine mfmp4srcsnk mfplat mfplay mfreadwrite mfsrcsnk mgmtapi midimap mlang mmcndmgr',
+    'mmdevapi mp3dmod mpr mprapi msacm32 msado15 msasn1 msauddecmft mscat32 mscms mscoree mscorwks msctf',
+    'msctfmonitor msctfp msdaps msdasql msdelta msdmo msdrm msftedit mshtml msi msident msimg32 msimsg msimtf',
+    'msisip msls31 msmpeg2vdec msnet32 mspatcha msports msrle32 mssign32 mssip32 mstask msttsengine msv1_0',
+    'msvcirt msvcp_win msvcrt msvcrt20 msvcrt40 msvcrtd msvfw32 msvidc32 msvproc mswsock mtxdm ncrypt nddeapi',
+    'netapi32 netcfgx netprofm netutils newdev ninput normaliz npmshtml npptools nsi ntdll ntdsapi ntprint',
+    'objsel odbc32 odbcbcp odbccp32 odbccu32 ole32 oleacc oleaut32 olecli32 oledb32 oledlg olepro32 olesvr32',
+    'olethk32 opcservices opencl opengl32 packager pdh photometadatahandler pidgen powrprof printui prntvpt',
+    'profapi propsys psapi pstorec pwrshplugin qasf qcap qdvd qedit qmgr qmgrprxy quartz query qwave rasapi32',
+    'rasdlg regapi resampledmo resutils riched20 riched32 rometadata rpcrt4 rsabase rsaenh rstrtmgr rtutils',
+    'rtworkq samlib sapi sas scarddlg scardsvr sccbase schannel schedsvc scrobj scrrun sechost secur32 security',
+    'sensapi serialui setupapi sfc sfc_os shcore shdoclc shdocvw shell32 shfolder shlwapi slbcsp slc snmpapi',
+    'softpub spoolss sppc srclient srvcli srvsvc sspicli sti strmdll svrapi sxs t2embed tapi32 taskschd tbs tdh',
+    'threadpoolwinrt traffic twain_32 twinapi.appcore tzres ucrtbase ucrtbased uianimation uiautomationcore',
+    'uiribbon unicows updspapi url urlmon user32 userenv usp10 utildll uxtheme vbscript vcomp vdmdbg version',
+    'vga virtdisk vssapi vulkan-1 w32skrnl wbemdisp wbemprox wdscore webservices websocket webview2loader wer',
+    'wevtapi wevtsvc wiaservc wimgapi win32u winbio winbrand windowscodecs windowscodecsext winfax wing32',
+    'winhttp wininet winmm winmmbase winnls32 winprint winrnr winscard winsta wintab32 wintrust wintypes winusb',
+    'windows.applicationmodel windows.devices.bluetooth windows.devices.enumeration windows.devices.usb',
+    'windows.gaming.input windows.gaming.ui.gamebar windows.globalization windows.graphics.capture',
+    'windows.media windows.media.devices windows.media.mediacontrol windows.media.speech windows.networking',
+    'windows.networking.connectivity windows.networking.hostname windows.perception.stub',
+    'windows.security.authentication.onlineid windows.security.credentials.ui.userconsentverifier',
+    'windows.storage.applicationdata windows.system.profile.systemmanufacturers windows.ui windows.web',
+    'wkscli wlanapi wlanui wldap32 wldp wmadmod wmasf wmi wmiutils wmp wmphoto wmvcore wmvdecod wnaspi32',
+    'wofutil wow32 wow64 wow64cpu wow64win wpc wpcap ws2_32 wsdapi wshbth wship6 wsnmp32 wsock32 wtsapi32 wuapi',
+    'wuaueng xmllite xolehlp xpsprint xpssvcs xtajit64',
+  ]
+    .join(' ')
+    .split(/\s+/)
+    .map((stem) => `${stem}.dll`),
+);
+const L141_SS_BUILD_GENERIC_FRUITY_RE =
+  /(?:Plugins(?:\\+|\/)Fruity(?:(?:\\+|\/)(?:Effects|Generators)(?:\\+|\/)?)?|Installed(?:\\+|\/)(?:Effects|Generators)(?:\\+|\/)Fruity(?:\.nfo)?|Installed plugins\/(?:Effects|Generators)\/Fruity|^Fruity$)/g;
+const L141_CODE_OP_RE =
+  /(?:["'`]|[\w$]\s*\(|;|[!=]==?|\b(?:strcmp|stricmp|_stricmp|strcasecmp|strncmp|strncasecmp|strstr|strcasestr|wcscmp|wcsicmp|_wcsicmp|wcsstr|memcmp|atom_named)\s*\(|\.(?:includes|startsWith|endsWith|indexOf|match|matchAll|test|contains|eq_ignore_ascii_case)\s*\()/;
+
+function extractRustTestIncludes(src = '') {
+  const tokens = [];
+  for (const m of src.matchAll(/#\s*\[\s*path\s*=\s*(?:r#*)?"([^"]*)"/g)) {
+    const ref = m[1].replace(/\\/g, '/').toLowerCase();
+    if (/(?:^|\/)tests\//.test(ref)) tokens.push(`rust-test-include:${ref}`);
+  }
+  const pairs = { '(': ')', '[': ']', '{': '}' };
+  for (const m of src.matchAll(/\binclude(?:_str|_bytes)?!\s*([([{])/g)) {
+    const open = m[1];
+    const close = pairs[open];
+    let depth = 1;
+    let inStr = false;
+    let i = m.index + m[0].length;
+    while (i < src.length && depth > 0) {
+      const ch = src[i];
+      if (inStr) {
+        if (ch === '\\' && i + 1 < src.length) {
+          i += 2;
+          continue;
+        }
+        if (ch === '"') inStr = false;
+      } else if (ch === '"') {
+        inStr = true;
+      } else if (ch === open) {
+        depth += 1;
+      } else if (ch === close) {
+        depth -= 1;
+      }
+      i += 1;
+    }
+    const end = depth === 0 ? i - 1 : i;
+    const inner = src
+      .slice(m.index + m[0].length, end)
+      .replace(/\\/g, '/')
+      .toLowerCase();
+    if (/(?:^|["'/])tests\//.test(inner)) {
+      tokens.push(`rust-test-include:${inner.replace(/\s+/g, '')}`);
+    }
+  }
+  return tokens;
+}
+
+function normalizeDllMatch(raw = '') {
+  let s = String(raw ?? '');
+  const openToClose = { '(': ')', '[': ']', '{': '}' };
+  while (s.length > 0 && openToClose[s[0]]) {
+    const open = s[0];
+    const close = openToClose[open];
+    let opens = 0;
+    let closes = 0;
+    for (const ch of s) {
+      if (ch === open) opens += 1;
+      else if (ch === close) closes += 1;
+    }
+    if (opens > closes) s = s.slice(1);
+    else break;
+  }
+  return s;
+}
+
+function stripFormatPlaceholdersForDllScan(lit = '') {
+  const raw = String(lit ?? '');
+  if (!raw.includes('%') && !raw.includes('{') && !raw.includes('}')) {
+    return { raw, text: raw, origIdx: null };
+  }
+  let text = '';
+  const origIdx = [];
+  let last = 0;
+  for (const m of raw.matchAll(L141_DLL_SCAN_PLACEHOLDER_RE)) {
+    for (let i = last; i < m.index; i += 1) {
+      text += raw[i];
+      origIdx.push(i);
+    }
+    if (m[0] === '%%' || m[0] === '{{' || m[0] === '}}') {
+      text += ' ';
+      origIdx.push(m.index);
+    }
+    last = m.index + m[0].length;
+  }
+  for (let i = last; i < raw.length; i += 1) {
+    text += raw[i];
+    origIdx.push(i);
+  }
+  origIdx.push(raw.length);
+  return { raw, text, origIdx };
+}
+
+function maskBlockComments(src = '', { isRust = false, isC = false } = {}) {
+  const s = String(src ?? '');
+  if (!s.includes('/*')) return s;
+  let out = '';
+  let lastCode = '';
+  const ctx = ['code'];
+  let rawHashes = 0;
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    const next = s[i + 1] ?? '';
+    const top = ctx[ctx.length - 1];
+    if (top === '"' || top === "'") {
+      out += ch;
+      if (ch === '\\' && i + 1 < s.length) {
+        out += s[++i];
+        i += 1;
+        continue;
+      }
+      if (ch === top || (!isRust && (ch === '\n' || ch === '\r'))) {
+        ctx.pop();
+        lastCode = ch;
+      }
+      i += 1;
+      continue;
+    }
+    if (top === 'raw_rs') {
+      out += ch;
+      if (ch === '"' && s.slice(i + 1, i + 1 + rawHashes) === '#'.repeat(rawHashes)) {
+        out += '#'.repeat(rawHashes);
+        i += rawHashes + 1;
+        ctx.pop();
+        lastCode = '"';
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (top === '`') {
+      out += ch;
+      if (ch === '\\' && i + 1 < s.length) {
+        out += s[++i];
+        i += 1;
+        continue;
+      }
+      if (ch === '`') {
+        ctx.pop();
+        lastCode = '`';
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && next === '{') {
+        out += '{';
+        ctx.push('tpl');
+        i += 2;
+        lastCode = '{';
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      const nl = s.indexOf('\n', i + 2);
+      const end = nl < 0 ? s.length : nl + 1;
+      out += s.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      let depth = 1;
+      const start = i;
+      i += 2;
+      while (i < s.length && depth > 0) {
+        if (isRust && s[i] === '/' && s[i + 1] === '*') {
+          depth += 1;
+          i += 2;
+          continue;
+        }
+        if (s[i] === '*' && s[i + 1] === '/') {
+          depth -= 1;
+          i += 2;
+          continue;
+        }
+        i += 1;
+      }
+      out += s.slice(start, i).replace(/[^\r\n]/g, ' ');
+      continue;
+    }
+    if (isRust && (ch === 'r' || (ch === 'b' && next === 'r')) && (i === 0 || !/[A-Za-z0-9_]/.test(s[i - 1]))) {
+      const rm = /^b?r(#*)"/.exec(s.slice(i));
+      if (rm) {
+        rawHashes = rm[1].length;
+        out += rm[0];
+        ctx.push('raw_rs');
+        i += rm[0].length;
+        continue;
+      }
+    }
+    if (isRust && ch === "'") {
+      const cm = RUST_CHAR_LIT_RE.exec(s.slice(i));
+      if (cm) {
+        out += cm[0];
+        i += cm[0].length;
+        lastCode = "'";
+        continue;
+      }
+      out += ch;
+      lastCode = ch;
+      i += 1;
+      continue;
+    }
+    if (!isRust && !isC && ch === '/' && (lastCode === '' || '=(,[{;:?!&|+-*%^~'.includes(lastCode))) {
+      let r = i + 1;
+      let inCls = false;
+      let closed = false;
+      for (; r < s.length && s[r] !== '\n' && s[r] !== '\r'; r += 1) {
+        if (s[r] === '\\' && r + 1 < s.length) {
+          r += 1;
+          continue;
+        }
+        if (s[r] === '[') inCls = true;
+        else if (s[r] === ']') inCls = false;
+        else if (s[r] === '/' && !inCls) {
+          closed = true;
+          break;
+        }
+      }
+      if (closed) {
+        out += s.slice(i, r + 1);
+        i = r + 1;
+        lastCode = '/';
+        continue;
+      }
+    }
+    if (ch === '"' || (!isRust && ch === "'")) {
+      out += ch;
+      ctx.push(ch);
+      i += 1;
+      continue;
+    }
+    if (!isRust && !isC && ch === '`') {
+      out += ch;
+      ctx.push('`');
+      i += 1;
+      continue;
+    }
+    if (!isRust && !isC && ch === '{') {
+      out += ch;
+      ctx.push('{');
+      lastCode = '{';
+      i += 1;
+      continue;
+    }
+    if (!isRust && !isC && ch === '}' && (top === 'tpl' || top === '{')) {
+      out += ch;
+      ctx.pop();
+      lastCode = '}';
+      i += 1;
+      continue;
+    }
+    out += ch;
+    if (!/\s/.test(ch)) lastCode = ch;
+    i += 1;
+  }
+  return out;
+}
+
+function maskL141ExcludedSpans(src = '', { isRust = false, isC = false } = {}) {
+  const s = String(src ?? '');
+  const noBlockComments = maskBlockComments(s, { isRust, isC });
+  return isRust ? maskRustCfgTestSpans(noBlockComments) : noBlockComments;
+}
+
+function isAllowedWindowsSystemDll(dllName = '') {
+  const lower = String(dllName ?? '').toLowerCase();
+  if (L141_WINDOWS_SYSTEM_DLLS.has(lower) || L141_WINDOWS_SYSTEM_DLL_FAMILIES_RE.test(lower)) return true;
+  const apiset = L141_APISET_DLL_RE.exec(lower);
+  return apiset !== null && L141_WINDOWS_APISET_STEMS.has(apiset[1]);
+}
+
+function decodeCLiteralEscapes(src = '') {
+  return String(src ?? '').replace(
+    /\\(\\|x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|([0-7]{1,3}))/g,
+    (m, _, hex, u4, u8, oct) => {
+      if (hex) return String.fromCharCode(Number.parseInt(hex, 16));
+      if (u4) return String.fromCharCode(Number.parseInt(u4, 16));
+      if (u8) {
+        const cp = Number.parseInt(u8, 16);
+        return cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+      }
+      if (oct) return String.fromCharCode(Number.parseInt(oct, 8) & 0xff);
+      return m;
+    },
+  );
+}
+
+function decodeRustLiteralEscapes(src = '') {
+  return String(src ?? '').replace(
+    /\\(\\|\r?\n[ \t]*|x([0-9a-fA-F]{2})|u\{([0-9a-fA-F_]{1,6})\})/g,
+    (m, whole, hex, uBrace) => {
+      if (whole === '\\') return m;
+      if (hex) return String.fromCharCode(Number.parseInt(hex, 16));
+      if (uBrace) {
+        const cp = Number.parseInt(uBrace.replace(/_/g, ''), 16);
+        return cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+      }
+      return '';
+    },
+  );
+}
+
+function collapseCAdjacentStrings(src = '') {
+  let out = String(src ?? '').replace(/\\\r?\n/g, '');
+  for (let pass = 0; pass < 6; pass += 1) {
+    const next = out.replace(/"((?:[^"\\]|\\.)*)"\s*(?:L|u8|u|U)?"((?:[^"\\]|\\.)*)"/g, '"$1$2"');
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+function collapseRustStaticStrings(src = '') {
+  let out = String(src ?? '').replace(/\\\r?\n[ \t]*/g, '');
+  for (let pass = 0; pass < 6; pass += 1) {
+    const next = out
+      .replace(/\b(?:String|Box)::from\s*\(\s*"((?:[^"\\]|\\.)*)"\s*\)/g, '"$1"')
+      .replace(/\bCow::(?:Borrowed|Owned)\s*\(\s*"((?:[^"\\]|\\.)*)"\s*\)/g, '"$1"')
+      .replace(/"((?:[^"\\]|\\.)*)"\s*\.\s*(?:to_owned|to_string|as_str|into)\s*\(\s*\)/g, '"$1"')
+      .replace(/"((?:[^"\\]|\\.)*)"\s*\+\s*&?\s*"((?:[^"\\]|\\.)*)"/g, '"$1$2"')
+      .replace(
+        /\bconcat!\s*\(\s*((?:"(?:[^"\\]|\\.)*"\s*(?:,\s*"(?:[^"\\]|\\.)*"\s*)*,?\s*))\)/g,
+        (_, list) => `"${[...list.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((x) => x[1]).join('')}"`,
+      )
+      .replace(
+        /\[\s*((?:"(?:[^"\\]|\\.)*"\s*(?:,\s*"(?:[^"\\]|\\.)*"\s*)*,?\s*))\]\s*\.\s*concat\s*\(\s*\)/g,
+        (_, list) => `"${[...list.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((x) => x[1]).join('')}"`,
+      )
+      .replace(
+        /\[\s*((?:"(?:[^"\\]|\\.)*"\s*(?:,\s*"(?:[^"\\]|\\.)*"\s*)*,?\s*))\]\s*\.\s*join\s*\(\s*"((?:[^"\\]|\\.)*)"\s*\)/g,
+        (_, list, sep) => `"${[...list.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((x) => x[1]).join(sep)}"`,
+      )
+      .replace(
+        /\bformat!\s*\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*((?:(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?"(?:[^"\\]|\\.)*"\s*(?:,\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?"(?:[^"\\]|\\.)*"\s*)*,?\s*))\)/g,
+        (full, fmt, list) => {
+          const posArgs = [];
+          const namedArgs = new Map();
+          for (const am of list.matchAll(/(?:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*)?"((?:[^"\\]|\\.)*)"/g)) {
+            if (am[1]) namedArgs.set(am[1], am[2]);
+            else posArgs.push(am[2]);
+          }
+          let nextIdx = 0;
+          let changed = false;
+          const replaced = fmt.replace(/\{([A-Za-z0-9_]*)\}/g, (ph, key) => {
+            if (key === '') {
+              if (nextIdx < posArgs.length) {
+                changed = true;
+                return posArgs[nextIdx++];
+              }
+              return ph;
+            }
+            if (/^\d+$/.test(key)) {
+              const idx = Number(key);
+              if (idx < posArgs.length) {
+                changed = true;
+                return posArgs[idx];
+              }
+              return ph;
+            }
+            if (namedArgs.has(key)) {
+              changed = true;
+              return namedArgs.get(key);
+            }
+            return ph;
+          });
+          return changed ? `"${replaced}"` : full;
+        },
+      );
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+const RUST_CFG_TEST_ITEM_KEYWORDS = new Set([
+  'mod',
+  'fn',
+  'impl',
+  'struct',
+  'enum',
+  'trait',
+  'use',
+  'const',
+  'static',
+  'type',
+]);
+
+function maskRustCfgTestSpans(src = '') {
+  const s = String(src ?? '');
+  if (!s.includes('cfg') || !s.includes('test')) return s;
+  const tokens = [];
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    const next = s[i + 1] ?? '';
+    if (ch === '/' && next === '/') {
+      const nl = s.indexOf('\n', i + 2);
+      if (nl < 0) break;
+      i = nl + 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      let depth = 1;
+      i += 2;
+      while (i < s.length && depth > 0) {
+        if (s[i] === '/' && s[i + 1] === '*') {
+          depth += 1;
+          i += 2;
+          continue;
+        }
+        if (s[i] === '*' && s[i + 1] === '/') {
+          depth -= 1;
+          i += 2;
+          continue;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if ((ch === 'r' || (ch === 'b' && next === 'r')) && (i === 0 || !/[A-Za-z0-9_]/.test(s[i - 1]))) {
+      let j = ch === 'b' ? i + 2 : i + 1;
+      let hashes = 0;
+      while (s[j] === '#') {
+        hashes += 1;
+        j += 1;
+      }
+      if (s[j] === '"') {
+        const closeSeq = `"${'#'.repeat(hashes)}`;
+        j += 1;
+        const end = s.indexOf(closeSeq, j);
+        i = end < 0 ? s.length : end + closeSeq.length;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      i += 1;
+      while (i < s.length) {
+        if (s[i] === '\\' && i + 1 < s.length) {
+          i += 2;
+          continue;
+        }
+        if (s[i] === '"') {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      const cm = RUST_CHAR_LIT_RE.exec(s.slice(i));
+      if (cm) {
+        i += cm[0].length;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '#' && next === '[') {
+      const start = i;
+      let depth = 0;
+      let inStr = false;
+      while (i < s.length) {
+        const c = s[i];
+        if (inStr) {
+          if (c === '\\' && i + 1 < s.length) {
+            i += 2;
+            continue;
+          }
+          if (c === '"') inStr = false;
+        } else if (c === '"') {
+          inStr = true;
+        } else if (c === '[') {
+          depth += 1;
+        } else if (c === ']') {
+          depth -= 1;
+          i += 1;
+          if (depth === 0) break;
+          continue;
+        }
+        i += 1;
+      }
+      tokens.push({ kind: 'attr', text: s.slice(start, i), start, end: i });
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < s.length && /[A-Za-z0-9_]/.test(s[i])) i += 1;
+      tokens.push({ kind: 'ident', text: s.slice(start, i), start, end: i });
+      continue;
+    }
+    if (ch === '{' || ch === '}' || ch === ';' || ch === '(' || ch === ')' || ch === '[' || ch === ']') {
+      tokens.push({ kind: ch, start: i, end: i + 1 });
+    }
+    i += 1;
+  }
+
+  const spans = [];
+  for (let t = 0; t < tokens.length; t += 1) {
+    const tok = tokens[t];
+    if (tok.kind !== 'attr' || tok.text.replace(/\s+/g, '') !== '#[cfg(test)]') continue;
+    const spanStart = tok.start;
+    let k = t + 1;
+    while (k < tokens.length && tokens[k].kind === 'attr') k += 1;
+    while (k < tokens.length && tokens[k].kind === 'ident') {
+      const w = tokens[k].text;
+      if (w === 'pub') {
+        k += 1;
+        if (k < tokens.length && tokens[k].kind === '(') {
+          let pd = 1;
+          k += 1;
+          while (k < tokens.length && pd > 0) {
+            if (tokens[k].kind === '(') pd += 1;
+            else if (tokens[k].kind === ')') pd -= 1;
+            k += 1;
+          }
+        }
+        continue;
+      }
+      if (w === 'unsafe' || w === 'async' || w === 'default' || w === 'extern') {
+        k += 1;
+        continue;
+      }
+      if (
+        w === 'const' &&
+        k + 1 < tokens.length &&
+        tokens[k + 1].kind === 'ident' &&
+        (tokens[k + 1].text === 'fn' || tokens[k + 1].text === 'unsafe' || tokens[k + 1].text === 'extern')
+      ) {
+        k += 1;
+        continue;
+      }
+      break;
+    }
+    if (k >= tokens.length || tokens[k].kind !== 'ident' || !RUST_CFG_TEST_ITEM_KEYWORDS.has(tokens[k].text)) {
+      continue;
+    }
+    const kw = tokens[k].text;
+    const semiOnly = kw === 'use' || kw === 'const' || kw === 'static' || kw === 'type';
+    let spanEnd = -1;
+    let braceDepth = 0;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    for (k += 1; k < tokens.length; k += 1) {
+      const tk = tokens[k];
+      if (tk.kind === '(') parenDepth += 1;
+      else if (tk.kind === ')') {
+        if (parenDepth === 0) break;
+        parenDepth -= 1;
+      } else if (tk.kind === '[') bracketDepth += 1;
+      else if (tk.kind === ']') {
+        if (bracketDepth === 0) break;
+        bracketDepth -= 1;
+      } else if (tk.kind === '{') {
+        braceDepth += 1;
+      } else if (tk.kind === '}') {
+        if (braceDepth === 0) break;
+        braceDepth -= 1;
+        if (!semiOnly && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+          spanEnd = tk.end;
+          break;
+        }
+      } else if (tk.kind === ';' && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+        spanEnd = tk.end;
+        break;
+      }
+    }
+    if (spanEnd > spanStart) {
+      spans.push([spanStart, spanEnd]);
+      t = k;
+    }
+  }
+  if (spans.length === 0) return s;
+  let out = '';
+  let pos = 0;
+  for (const [start, end] of spans) {
+    if (start > pos) out += s.slice(pos, start);
+    out += s.slice(start, end).replace(/[^\r\n]/g, ' ');
+    pos = end;
+  }
+  if (pos < s.length) out += s.slice(pos);
+  return out;
+}
+
+function isL141BannedAddPath(file = '') {
+  return L141_BANNED_ADD_PATH_RES.some((re) => re.test(file));
+}
+
+function isL141ArgsOrPluginTsv(file = '') {
+  return (
+    L141_PLUGIN_TSV_RE.test(file) ||
+    L141_ARGS_FILE_RE.test(file) ||
+    L141_HYB_ARGS_TSV_RE.test(file) ||
+    L141_MODULES_TSV_RE.test(file)
+  );
+}
+
+function isL141CodeSourceFile(file = '') {
+  if (/^lift\/runtime\/[^/]+\.(?:c|h|inc)$/i.test(file)) return true;
+  if (/^lift\/crates\/.+\.rs$/i.test(file) && !/^lift\/crates\/[^/]+\/tests\//i.test(file)) {
+    return true;
+  }
+  if (/^app\/(?:src|worker|shared)\/.+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(file)) {
+    return true;
+  }
+  return false;
+}
+
+function extractL141ArgsTokens(file, rawLine) {
+  const isPluginTsv = L141_PLUGIN_TSV_RE.test(file);
+  const isHybArgsTsv = L141_HYB_ARGS_TSV_RE.test(file);
+  const isModulesTsv = L141_MODULES_TSV_RE.test(file);
+  const isTsv = isPluginTsv || isHybArgsTsv || isModulesTsv;
+  const cleanRaw = String(rawLine ?? '').replace(/\r$/, '');
+  const trimmed = cleanRaw.trim();
+  if (!trimmed) return [];
+  // Match actual Rust consumers: plugin.tsv (plugins.rs:245) & hyb-args.tsv (hybrid.rs:61, gen_tables.rs:69)
+  // only ignore column-0 '#'; modules.tsv (gen_tables.rs:42) & *.args (gen_tables.rs:210) have NO '#' comment rule.
+  if ((isPluginTsv || isHybArgsTsv) && cleanRaw.startsWith('#')) return [];
+  if (isPluginTsv && cleanRaw === 'key\tguest\trole\tsha256\tsize\thook\targs\tomit') return [];
+  const line = cleanRaw;
+  const rowPrefix = isTsv ? `@${(cleanRaw.split('\t')[0] ?? '').trim().toLowerCase()}:` : '';
+  const tokens = [];
+  for (const m of line.matchAll(L141_PATCH_FLAG_RE)) {
+    const flag = m[1].toLowerCase();
+    const val = m[2] ? m[2].toLowerCase() : '';
+    tokens.push(`${rowPrefix}${val ? `${flag}=${val}` : flag}`);
+  }
+  for (const m of line.matchAll(L141_RVA_LIST_RE)) {
+    for (const rva of m[1].split(',')) {
+      const clean = rva.trim().toLowerCase();
+      if (clean) tokens.push(`${rowPrefix}rva:${clean}`);
+    }
+  }
+  for (const m of line.matchAll(L141_OMIT_EQ_RE)) {
+    for (const rva of m[1].split(',')) {
+      const clean = rva.trim().toLowerCase();
+      if (clean) tokens.push(`${rowPrefix}omit:${clean}`);
+    }
+  }
+  if (isPluginTsv) {
+    const cols = rawLine.split('\t');
+    if (cols.length >= 6 && cols[5].trim().toLowerCase() === 'existing') {
+      tokens.push(`${rowPrefix}hook:existing`);
+    }
+    if (cols.length >= 8) {
+      const omitCol = cols[7].trim();
+      if (omitCol && omitCol !== '-' && !/\bomit=0x/i.test(omitCol)) {
+        const hexes = omitCol.match(L141_HEX_RE);
+        if (hexes) {
+          for (const h of hexes) tokens.push(`${rowPrefix}omit:${h.toLowerCase()}`);
+        } else {
+          tokens.push(`${rowPrefix}omit:${omitCol.toLowerCase()}`);
+        }
+      }
+    }
+  }
+  return tokens;
+}
+
+function extractL141FullFileCodeAndLiterals(maskedText = '', { isRust = false, isC = false } = {}) {
+  const s = String(maskedText ?? '');
+  let code = '';
+  const literals = [];
+  const joinedTemplates = [];
+  const ctx = ['code'];
+  const tplStack = [];
+  let rawHashes = 0;
+  let curLit = '';
+  let lastCode = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    const next = s[i + 1] ?? '';
+    const top = ctx[ctx.length - 1];
+    if (top === '"' || top === "'") {
+      if (ch === '\\' && (next === '\n' || (next === '\r' && s[i + 2] === '\n'))) {
+        i += next === '\r' ? 2 : 1;
+        if (isRust) {
+          while (i + 1 < s.length && (s[i + 1] === ' ' || s[i + 1] === '\t')) i += 1;
+        }
+        continue;
+      }
+      code += ch;
+      if (ch === '\\' && i + 1 < s.length) {
+        const esc = s[++i];
+        code += esc;
+        curLit += `\\${esc}`;
+        continue;
+      }
+      if (ch === top) {
+        literals.push(curLit);
+        curLit = '';
+        ctx.pop();
+        lastCode = ch;
+      } else if (!isRust && (ch === '\n' || ch === '\r')) {
+        if (curLit) literals.push(curLit);
+        curLit = '';
+        ctx.pop();
+      } else {
+        curLit += ch;
+      }
+      continue;
+    }
+    if (top === 'raw_rs') {
+      code += ch;
+      if (ch === '"' && s.slice(i + 1, i + 1 + rawHashes) === '#'.repeat(rawHashes)) {
+        code += '#'.repeat(rawHashes);
+        literals.push(curLit);
+        curLit = '';
+        i += rawHashes;
+        ctx.pop();
+        lastCode = '"';
+      } else {
+        curLit += ch;
+      }
+      continue;
+    }
+    if (top === '`') {
+      if (ch === '\\' && (next === '\n' || (next === '\r' && s[i + 2] === '\n'))) {
+        i += next === '\r' ? 2 : 1;
+        continue;
+      }
+      code += ch;
+      if (ch === '\\' && i + 1 < s.length) {
+        const esc = s[++i];
+        code += esc;
+        curLit += `\\${esc}`;
+        if (tplStack.length > 0) tplStack[tplStack.length - 1].text += `\\${esc}`;
+        continue;
+      }
+      if (ch === '`') {
+        literals.push(curLit);
+        curLit = '';
+        ctx.pop();
+        lastCode = '`';
+        const tpl = tplStack.pop();
+        if (tpl && tpl.hasInterp && tpl.text) joinedTemplates.push(tpl.text);
+        continue;
+      }
+      if (ch === '$' && next === '{') {
+        literals.push(curLit);
+        curLit = '';
+        code += '{';
+        ctx.push('tpl');
+        i += 1;
+        lastCode = '{';
+        if (tplStack.length > 0) tplStack[tplStack.length - 1].hasInterp = true;
+        continue;
+      }
+      curLit += ch;
+      if (tplStack.length > 0) tplStack[tplStack.length - 1].text += ch;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      const nl = s.indexOf('\n', i + 2);
+      if (nl < 0) break;
+      code += '\n';
+      i = nl;
+      continue;
+    }
+    if (isRust && (ch === 'r' || (ch === 'b' && next === 'r')) && (i === 0 || !/[A-Za-z0-9_]/.test(s[i - 1]))) {
+      const rm = /^b?r(#*)"/.exec(s.slice(i));
+      if (rm) {
+        rawHashes = rm[1].length;
+        code += rm[0];
+        curLit = '';
+        ctx.push('raw_rs');
+        i += rm[0].length - 1;
+        continue;
+      }
+    }
+    if (isRust && ch === "'") {
+      const cm = RUST_CHAR_LIT_RE.exec(s.slice(i));
+      if (cm) {
+        code += cm[0];
+        i += cm[0].length - 1;
+        lastCode = "'";
+        continue;
+      }
+      code += ch;
+      lastCode = ch;
+      continue;
+    }
+    if (!isRust && !isC && ch === '/' && (lastCode === '' || '=(,[{;:?!&|+-*%^~'.includes(lastCode))) {
+      let r = i + 1;
+      let inCls = false;
+      let closed = false;
+      for (; r < s.length && s[r] !== '\n' && s[r] !== '\r'; r += 1) {
+        if (s[r] === '\\' && r + 1 < s.length) {
+          r += 1;
+          continue;
+        }
+        if (s[r] === '[') inCls = true;
+        else if (s[r] === ']') inCls = false;
+        else if (s[r] === '/' && !inCls) {
+          closed = true;
+          break;
+        }
+      }
+      if (closed) {
+        const lit = s.slice(i, r + 1);
+        code += lit;
+        literals.push(lit.slice(1, -1));
+        i = r;
+        lastCode = '/';
+        continue;
+      }
+    }
+    if (ch === '"' || (!isRust && ch === "'")) {
+      code += ch;
+      curLit = '';
+      ctx.push(ch);
+      continue;
+    }
+    if (!isRust && !isC && ch === '`') {
+      code += ch;
+      curLit = '';
+      ctx.push('`');
+      tplStack.push({ text: '', hasInterp: false });
+      continue;
+    }
+    if (!isRust && !isC && ch === '{') {
+      code += ch;
+      ctx.push('{');
+      lastCode = '{';
+      continue;
+    }
+    if (!isRust && !isC && ch === '}' && (top === 'tpl' || top === '{')) {
+      code += ch;
+      ctx.pop();
+      if (top === 'tpl') {
+        curLit = '${}';
+        if (tplStack.length > 0) tplStack[tplStack.length - 1].text += '${}';
+      }
+      lastCode = '}';
+      continue;
+    }
+    code += ch;
+    if (!/\s/.test(ch)) lastCode = ch;
+  }
+  if (curLit) literals.push(curLit);
+  return { code, literals, joinedTemplates };
+}
+
+function stripAndTokenizeL141CodeLines(diffLines = [], { isRust = false, isC = false } = {}) {
+  const out = [];
+  let inBlock = false;
+  let ctx = ['code'];
+  let rawHashes = 0;
+  let hunkId = 0;
+  let tplStack = [];
+  for (const diffLine of diffLines) {
+    if (diffLine === null) {
+      inBlock = false;
+      ctx = ['code'];
+      rawHashes = 0;
+      tplStack = [];
+      hunkId += 1;
+      continue;
+    }
+    const raw = String(diffLine ?? '').slice(1);
+    if (
+      !inBlock &&
+      ctx.length === 1 &&
+      /^\s*\*(?:\s|$)/.test(raw) &&
+      !raw.includes('*/') &&
+      !/["'`()]/.test(raw) &&
+      !L141_CODE_OP_RE.test(raw)
+    ) {
+      continue;
+    }
+    let code = '';
+    const literals = [];
+    const joinedTemplates = [];
+    let curLit = '';
+    let lastCode = '';
+    for (let i = 0; i < raw.length; i += 1) {
+      const ch = raw[i];
+      const next = raw[i + 1] ?? '';
+      if (inBlock) {
+        if (ch === '*' && next === '/') {
+          inBlock = false;
+          code += ' ';
+          i += 1;
+        }
+        continue;
+      }
+      const top = ctx[ctx.length - 1];
+      if (top === '"' || top === "'") {
+        code += ch;
+        if (ch === '\\' && i + 1 < raw.length) {
+          const esc = raw[++i];
+          code += esc;
+          curLit += `\\${esc}`;
+          continue;
+        }
+        if (ch === top) {
+          literals.push(curLit);
+          curLit = '';
+          ctx.pop();
+          lastCode = ch;
+        } else {
+          curLit += ch;
+        }
+        continue;
+      }
+      if (top === 'raw_rs') {
+        code += ch;
+        if (ch === '"' && raw.slice(i + 1, i + 1 + rawHashes) === '#'.repeat(rawHashes)) {
+          code += '#'.repeat(rawHashes);
+          literals.push(curLit);
+          curLit = '';
+          i += rawHashes;
+          ctx.pop();
+          lastCode = '"';
+        } else {
+          curLit += ch;
+        }
+        continue;
+      }
+      if (top === '`') {
+        code += ch;
+        if (ch === '\\' && i + 1 < raw.length) {
+          const esc = raw[++i];
+          code += esc;
+          curLit += `\\${esc}`;
+          if (tplStack.length > 0) tplStack[tplStack.length - 1].text += `\\${esc}`;
+          continue;
+        }
+        if (ch === '`') {
+          literals.push(curLit);
+          curLit = '';
+          ctx.pop();
+          lastCode = '`';
+          const tpl = tplStack.pop();
+          if (tpl && tpl.hasInterp && tpl.text) joinedTemplates.push(tpl.text);
+          continue;
+        }
+        if (ch === '$' && next === '{') {
+          literals.push(curLit);
+          curLit = '';
+          code += '{';
+          ctx.push('tpl');
+          i += 1;
+          lastCode = '{';
+          if (tplStack.length > 0) tplStack[tplStack.length - 1].hasInterp = true;
+          continue;
+        }
+        curLit += ch;
+        if (tplStack.length > 0) tplStack[tplStack.length - 1].text += ch;
+        continue;
+      }
+      if (ch === '*' && next === '/') {
+        code = '';
+        literals.length = 0;
+        joinedTemplates.length = 0;
+        lastCode = '';
+        i += 1;
+        continue;
+      }
+      if (ch === '/' && next === '/') break;
+      if (ch === '/' && next === '*') {
+        inBlock = true;
+        code += ' ';
+        i += 1;
+        continue;
+      }
+      if (isRust && (ch === 'r' || (ch === 'b' && next === 'r')) && (i === 0 || !/[A-Za-z0-9_]/.test(raw[i - 1]))) {
+        const rm = /^b?r(#*)"/.exec(raw.slice(i));
+        if (rm) {
+          rawHashes = rm[1].length;
+          code += rm[0];
+          curLit = '';
+          ctx.push('raw_rs');
+          i += rm[0].length - 1;
+          continue;
+        }
+      }
+      if (isRust && ch === "'") {
+        const cm = RUST_CHAR_LIT_RE.exec(raw.slice(i));
+        if (cm) {
+          code += cm[0];
+          i += cm[0].length - 1;
+          lastCode = "'";
+          continue;
+        }
+        code += ch;
+        lastCode = ch;
+        continue;
+      }
+      if (!isRust && !isC && ch === '/' && (lastCode === '' || '=(,[{;:?!&|+-*%^~'.includes(lastCode))) {
+        let r = i + 1;
+        let inCls = false;
+        let closed = false;
+        for (; r < raw.length; r += 1) {
+          if (raw[r] === '\\' && r + 1 < raw.length) {
+            r += 1;
+            continue;
+          }
+          if (raw[r] === '[') inCls = true;
+          else if (raw[r] === ']') inCls = false;
+          else if (raw[r] === '/' && !inCls) {
+            closed = true;
+            break;
+          }
+        }
+        if (closed) {
+          const lit = raw.slice(i, r + 1);
+          code += lit;
+          literals.push(lit.slice(1, -1));
+          i = r;
+          lastCode = '/';
+          continue;
+        }
+      }
+      if (ch === '"' || (!isRust && ch === "'")) {
+        code += ch;
+        curLit = '';
+        ctx.push(ch);
+        continue;
+      }
+      if (!isRust && !isC && ch === '`') {
+        code += ch;
+        curLit = '';
+        ctx.push('`');
+        tplStack.push({ text: '', hasInterp: false });
+        continue;
+      }
+      if (!isRust && !isC && ch === '{') {
+        code += ch;
+        ctx.push('{');
+        lastCode = '{';
+        continue;
+      }
+      if (!isRust && !isC && ch === '}' && (top === 'tpl' || top === '{')) {
+        code += ch;
+        ctx.pop();
+        if (top === 'tpl') {
+          curLit = '${}';
+          if (tplStack.length > 0) tplStack[tplStack.length - 1].text += '${}';
+        }
+        lastCode = '}';
+        continue;
+      }
+      code += ch;
+      if (!/\s/.test(ch)) lastCode = ch;
+    }
+    const endTop = ctx[ctx.length - 1];
+    if (endTop === '`' || endTop === 'raw_rs') {
+      if (curLit) literals.push(curLit);
+      if (endTop === '`' && tplStack.length > 0) tplStack[tplStack.length - 1].text += '\n';
+    } else if (endTop === '"' || endTop === "'") {
+      if (curLit) literals.push(curLit);
+      const hasLineCont = /(?:^|[^\\])(?:\\\\)*\\$/.test(raw);
+      if (!((isRust && endTop === '"') || hasLineCont)) {
+        ctx.pop();
+      }
+    }
+    const trimmed = code.trim();
+    if (trimmed || literals.length > 0 || joinedTemplates.length > 0) {
+      out.push({ original: diffLine, code: trimmed, literals, joinedTemplates, hunkId });
+    }
+  }
+  return out;
+}
+
+function extractL141CodeTargets(
+  { code, literals, joinedTemplates = [] },
+  { isJs = false, isC = false, isRust = false, isSsBuild = false } = {},
+) {
+  const decodeLit = (lit) =>
+    isC ? decodeCLiteralEscapes(lit) : isRust ? decodeRustLiteralEscapes(lit) : decodeJsEscapes(lit);
+  const scanLiteralsFromCode = (src, tokOpts) => extractL141FullFileCodeAndLiterals(src, tokOpts).literals;
+  const scanSinglePass = (srcCode, srcLits) => {
+    const out = [];
+    const emit = (tok) => out.push(tok);
+    const pushM = (s, re, prefix) => {
+      for (const m of s.matchAll(re)) {
+        const hit = (m[1] ?? m[2] ?? '').toLowerCase();
+        if (hit) emit(`${prefix}:${hit}`);
+      }
+    };
+    const pushDll = (lit) => {
+      const { raw: rawLit, text: scanLit, origIdx } = stripFormatPlaceholdersForDllScan(lit);
+      const rawPos = (idx) => (origIdx ? origIdx[idx] : idx);
+      for (const m of scanLit.matchAll(L141_DLL_OR_VST3_EXT_RE)) {
+        const ext = m[0].toLowerCase();
+        let start = m.index;
+        while (start > 0 && !L141_DLL_STEM_STOP_RE.test(scanLit[start - 1])) start -= 1;
+        const rawMatched = scanLit.slice(start, m.index + ext.length);
+        const hasPathPrefix = start > 0 && /[/\\:]/.test(scanLit[start - 1]);
+        const name = normalizeDllMatch(rawMatched).toLowerCase();
+        const stem = name.slice(0, -ext.length);
+        if (!stem || /^\.*$/.test(stem)) continue;
+        const nameStart = start + (rawMatched.length - name.length);
+        const origStart = rawPos(nameStart);
+        const origEnd = rawPos(m.index + ext.length);
+        const hadAdjacentPlaceholder =
+          origIdx !== null &&
+          ((nameStart === 0 ? origStart > 0 : origStart !== rawPos(nameStart - 1) + 1) ||
+            rawLit.slice(origStart, origEnd).toLowerCase() !== name);
+        const isAllowedSysDir = !hasPathPrefix || L141_WINDOWS_SYSTEM_DIR_PREFIX_RE.test(rawLit.slice(0, origStart));
+        if (ext === '.dll' && !hadAdjacentPlaceholder && isAllowedSysDir && isAllowedWindowsSystemDll(name)) continue;
+        emit(ext === '.vst3' ? `vst3:${name}` : hasPathPrefix ? `dll-path:${name}` : `dll:${name}`);
+      }
+    };
+    const pushPatches = (lit) => {
+      if (isSsBuild) {
+        for (const m of lit.matchAll(L141_SS_BUILD_PATCH_FLAG_RE)) {
+          emit(`flag:${m[1].toLowerCase()}`);
+        }
+        for (const m of lit.matchAll(L141_CODE_RVA_OR_OMIT_FMT_RE)) {
+          emit(`fmt:${m[1].toLowerCase()}`);
+        }
+      }
+      for (const m of lit.matchAll(L141_CODE_PATCH_FLAG_VAL_RE)) {
+        emit(`flag:${m[1].toLowerCase()}=${m[2].toLowerCase()}`);
+      }
+      for (const m of lit.matchAll(L141_CODE_PATCH_PATH_RE)) {
+        emit(`patchpath:${m[0].toLowerCase()}`);
+      }
+      for (const m of lit.matchAll(L141_RVA_LIST_RE)) {
+        for (const rva of m[1].split(',')) {
+          const clean = rva.trim().toLowerCase();
+          if (clean) emit(`rva:${clean}`);
+        }
+      }
+      for (const m of lit.matchAll(L141_OMIT_EQ_RE)) {
+        for (const rva of m[1].split(',')) {
+          const clean = rva.trim().toLowerCase();
+          if (clean) emit(`omit:${clean}`);
+        }
+      }
+    };
+    pushM(srcCode, L141_DELPHI_CLASS_RE, 'delphi');
+    pushM(srcCode, L141_TARGET_CODE_RE, 'target');
+    for (const m of srcCode.matchAll(L141_CODE_PATCH_FLAG_PAIR_RE)) {
+      emit(`flag:${m[1].toLowerCase()}=${m[2].toLowerCase()}`);
+    }
+    if (isRust) {
+      out.push(...extractRustTestIncludes(srcCode));
+    }
+    for (const rawLit of srcLits) {
+      const lit = decodeLit(rawLit);
+      if (lit !== rawLit) {
+        pushM(lit, L141_DELPHI_CLASS_RE, 'delphi');
+        pushM(lit, L141_TARGET_CODE_RE, 'target');
+      }
+      const cleanLit = isSsBuild ? lit.replace(L141_SS_BUILD_GENERIC_FRUITY_RE, '') : lit;
+      pushM(cleanLit, L141_FRUITY_LITERAL_RE, 'target');
+      pushDll(lit);
+      pushPatches(cleanLit);
+    }
+    return out;
+  };
+  const mergeMaxTokens = (baseToks, extraToks) => {
+    const counts = new Map();
+    for (const t of baseToks) counts.set(t, (counts.get(t) ?? 0) + 1);
+    for (const t of extraToks) {
+      const left = counts.get(t) ?? 0;
+      if (left > 0) counts.set(t, left - 1);
+      else baseToks.push(t);
+    }
+    return baseToks;
+  };
+  const scanCode = isC ? collapseCAdjacentStrings(code) : code;
+  const scanLits = isC && scanCode !== code ? scanLiteralsFromCode(scanCode, { isRust: false, isC: true }) : literals;
+  const tokens = scanSinglePass(scanCode, scanLits);
+  if (joinedTemplates.length > 0) {
+    const tplToks = scanSinglePass('', joinedTemplates);
+    for (const jt of joinedTemplates) {
+      const dec = decodeJsEscapes(jt);
+      for (const m of dec.matchAll(L141_DELPHI_CLASS_RE)) {
+        const hit = (m[1] ?? '').toLowerCase();
+        if (hit) tplToks.push(`delphi:${hit}`);
+      }
+      for (const m of dec.matchAll(L141_TARGET_CODE_RE)) {
+        const hit = (m[1] ?? m[2] ?? '').toLowerCase();
+        if (hit) tplToks.push(`target:${hit}`);
+      }
+    }
+    mergeMaxTokens(tokens, tplToks);
+  }
+  if (isRust) {
+    const collapsed = collapseRustStaticStrings(code);
+    if (collapsed !== code) {
+      const collapsedLits = scanLiteralsFromCode(collapsed, { isRust: true, isC: false });
+      mergeMaxTokens(tokens, scanSinglePass(collapsed, collapsedLits));
+    }
+  }
+  if (isJs) {
+    const collapsed = collapseDynamicLiterals(decodeJsEscapes(code));
+    if (collapsed !== code) {
+      const collapsedLits = scanLiteralsFromCode(collapsed, { isRust: false, isC: false });
+      mergeMaxTokens(tokens, scanSinglePass(collapsed, collapsedLits));
+    }
+  }
+  return tokens;
+}
+
+function extractL141TokensWithMultilineHunks(codeEntries = [], opts = {}) {
+  const byHunk = new Map();
+  const out = [];
+  for (const entry of codeEntries) {
+    const toks = extractL141CodeTargets(entry, opts);
+    out.push({ entry, tokens: toks });
+    const hid = entry.hunkId ?? 0;
+    if (!byHunk.has(hid)) byHunk.set(hid, { entries: [], lineTokenCounts: new Map() });
+    const bucket = byHunk.get(hid);
+    bucket.entries.push(entry);
+    for (const t of toks) bucket.lineTokenCounts.set(t, (bucket.lineTokenCounts.get(t) ?? 0) + 1);
+  }
+  for (const bucket of byHunk.values()) {
+    if (bucket.entries.length < 2) continue;
+    const joinedCode = bucket.entries.map((e) => e.code).join('\n');
+    const joinedLits = bucket.entries.flatMap((e) => e.literals);
+    const joinedToks = extractL141CodeTargets({ code: joinedCode, literals: joinedLits }, opts);
+    const remCounts = new Map(bucket.lineTokenCounts);
+    const extraToks = [];
+    for (const t of joinedToks) {
+      const left = remCounts.get(t) ?? 0;
+      if (left > 0) remCounts.set(t, left - 1);
+      else extraToks.push(t);
+    }
+    if (extraToks.length > 0) {
+      out.push({ entry: bucket.entries[0], tokens: extraToks });
+    }
+  }
+  return out;
+}
+
+function findNetNewTokens(removedItems, addedItems, extractFn) {
+  const removedCounts = new Map();
+  for (const item of removedItems) {
+    for (const tok of extractFn(item)) {
+      removedCounts.set(tok, (removedCounts.get(tok) ?? 0) + 1);
+    }
+  }
+  const hits = [];
+  for (const item of addedItems) {
+    const newToks = [];
+    for (const tok of extractFn(item)) {
+      const left = removedCounts.get(tok) ?? 0;
+      if (left > 0) removedCounts.set(tok, left - 1);
+      else newToks.push(tok);
+    }
+    if (newToks.length > 0) hits.push({ item, tokens: [...new Set(newToks)] });
+  }
+  return hits;
+}
 
 // Stateful per-hunk comment stripper for added code lines (resets block-comment state on `null` hunk breaks).
 // Never relies on a first-character `*` heuristic, so operator continuations (`* ctx.getImageData(...)`)
@@ -1361,6 +2807,80 @@ export function reviewDiff({
         });
       }
     }
+
+    // 15. L-141: Ban adding new per-function, per-DLL, or per-plugin patches (added-lines-only; deletions always allowed)
+    if (e.kind !== 'D') {
+      if (isL141BannedAddPath(e.file)) {
+        const added = addedByFile.get(e.file) ?? [];
+        if (e.kind === 'A' && added.length === 0) {
+          violations.push({
+            rule: 'no-per-target-patch',
+            file: e.file,
+            message: `Added banned per-target patch file ${e.file} (L-141)`,
+          });
+        } else {
+          for (const l of added) {
+            violations.push({
+              rule: 'no-per-target-patch',
+              file: e.file,
+              message: `Added per-target patch line in ${e.file} (L-141): ${l.slice(1).trim().slice(0, 120)}`,
+            });
+          }
+        }
+      } else if (isL141ArgsOrPluginTsv(e.file)) {
+        const removed = removedByFile.get(e.file) ?? [];
+        const added = addedByFile.get(e.file) ?? [];
+        for (const { item: l, tokens } of findNetNewTokens(removed, added, (dl) =>
+          extractL141ArgsTokens(e.file, dl.slice(1)),
+        )) {
+          violations.push({
+            rule: 'no-per-target-patch',
+            file: e.file,
+            message: `Added per-target lifter patch (${tokens.join(', ')}) in ${e.file} (L-141): ${l.slice(1).trim().slice(0, 120)}`,
+          });
+        }
+      } else if (isL141CodeSourceFile(e.file)) {
+        const isRust = /\.rs$/i.test(e.file);
+        const isC = /\.(?:c|h|inc)$/i.test(e.file);
+        const isJs = !isRust && !isC;
+        const isSsBuild = e.file.startsWith('lift/crates/ss-build/');
+        const codeOpts = { isJs, isC, isRust, isSsBuild };
+        const srcFc = getFileContent(e.file);
+        let removedTokenized;
+        let addedTokenized;
+        if (srcFc?.headText !== undefined) {
+          const headMasked = maskL141ExcludedSpans(srcFc.headText, { isRust, isC });
+          const headTokens = extractL141CodeTargets(
+            extractL141FullFileCodeAndLiterals(headMasked, { isRust, isC }),
+            codeOpts,
+          );
+          const baseTokens = srcFc.baseText
+            ? extractL141CodeTargets(
+                extractL141FullFileCodeAndLiterals(maskL141ExcludedSpans(srcFc.baseText, { isRust, isC }), {
+                  isRust,
+                  isC,
+                }),
+                codeOpts,
+              )
+            : [];
+          const firstAdded = (addedByFile.get(e.file) ?? [])[0] ?? '+(promoted from masked/commented code)';
+          removedTokenized = [{ entry: { original: '' }, tokens: baseTokens }];
+          addedTokenized = [{ entry: { original: firstAdded }, tokens: headTokens }];
+        } else {
+          const removedCode = stripAndTokenizeL141CodeLines(removedHunksByFile.get(e.file) ?? [], { isRust, isC });
+          const addedCode = stripAndTokenizeL141CodeLines(addedHunksByFile.get(e.file) ?? [], { isRust, isC });
+          removedTokenized = extractL141TokensWithMultilineHunks(removedCode, codeOpts);
+          addedTokenized = extractL141TokensWithMultilineHunks(addedCode, codeOpts);
+        }
+        for (const { item, tokens } of findNetNewTokens(removedTokenized, addedTokenized, (x) => x.tokens)) {
+          violations.push({
+            rule: 'no-per-target-patch',
+            file: e.file,
+            message: `Added hardcoded plugin/DLL/Delphi target check (${tokens.join(', ')}) in ${e.file} (L-141): ${item.entry.original.slice(1).trim().slice(0, 120)}`,
+          });
+        }
+      }
+    }
   }
 
   // 9. L-103 / L-108: Per-commit + PR-level zero backwards-compat enforcement
@@ -1581,7 +3101,11 @@ function main(argv) {
   const gatingFileContents = new Map();
   let baselineContents = null;
   const needBase = parsedEntries.some(
-    (e) => e.kind !== 'D' && (GATING_SCENARIO_DIRS.some((d) => e.file.startsWith(d)) || e.file === PERF_BASELINE_PATH),
+    (e) =>
+      e.kind !== 'D' &&
+      (GATING_SCENARIO_DIRS.some((d) => e.file.startsWith(d)) ||
+        e.file === PERF_BASELINE_PATH ||
+        isL141CodeSourceFile(e.file)),
   );
   if (needBase) {
     try {
@@ -1601,6 +3125,10 @@ function main(argv) {
         const baseText = e.kind === 'A' ? '' : git('show', `${mergeBase}:${e.file}`);
         const headText = git('show', `${head}:${e.file}`);
         baselineContents = { baseText, headText };
+      } else if (isL141CodeSourceFile(e.file)) {
+        const baseText = e.kind === 'A' ? '' : git('show', `${mergeBase}:${e.file}`);
+        const headText = git('show', `${head}:${e.file}`);
+        gatingFileContents.set(e.file, { baseText, headText });
       }
     }
   }
