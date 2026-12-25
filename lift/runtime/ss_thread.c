@@ -48,6 +48,7 @@ size_t trace_depth(void) __attribute__((weak));
 void trace_set_depth(size_t d) __attribute__((weak));
 /* ss_win.c: the cross-thread SendMessageW (a message sent to the running thread is answered by the window procedure) and the window report. Weak: a link without ss_win.c has no windows. */
 void ss_win_process_sent(const char *api) __attribute__((weak));
+/* Issue #3172: the boxes of OS workers that a thread serves while it waits for a section (ss_win.c). Weak, like ss_win_process_sent. */
 void ss_win_report(FILE *f) __attribute__((weak));
 void ss_win_cleanup_thread(unsigned idx) __attribute__((weak));
 /* ss_opengl.c: a thread that ends releases the WGL context it had current, so a thread that later takes its slot does not inherit it. Weak: a link without ss_opengl.c has no contexts. */
@@ -103,9 +104,7 @@ static void poll_input_ring_deep(void) {}
 /* ss_sys.c */
 int ss_sys_cs_try_take(uint64_t addr, unsigned thread);
 void ss_sys_clock_advance_to(uint64_t ticks);
-/* Issue #2970: the index of the thread that holds the section at addr, -1 when it is free (ss_sys.c). Strong, like ss_sys_cs_try_take: every link has both. */
-int ss_sys_cs_owner(uint64_t addr);
-/* Issue #3194: the holder of the section at addr, with its OS worker flag, for boot_sched_note only (ss_sys.c). */
+/* The holder of the section at addr, with its OS worker flag, or -1 if unowned (ss_sys.c). */
 int ss_sys_cs_holder(uint64_t addr, int *os_held);
 
 #define MEM_COMMIT_RESERVE 0x3000u
@@ -210,6 +209,10 @@ static uint32_t q_lock;
 static uint32_t sent_wake_seq;
 static uint32_t coop_wake_seq;
 static int ss_coop_idle;
+/* OS workers publish their current wait so diagnostics and CS donation can follow it. */
+static uint32_t os_wait_kind[SS_THREAD_MAX];
+static uint64_t os_wait_obj[SS_THREAD_MAX];
+static const char *os_wait_api[SS_THREAD_MAX];
 static _Thread_local jmp_buf os_exit_jb __attribute__((unused));
 static _Thread_local uint32_t os_exit_code __attribute__((unused));
 
@@ -994,20 +997,44 @@ static int next_deadline(uint64_t *out)
 static int cs_donee = -1;   /* the holder that took the turn of the rotation (-1: none) */
 static int cs_passed = -1;  /* the thread that the rotation would have run instead of cs_donee; it runs right after cs_donee */
 
-/* One holder per decision: the holder of the first waiter in table order whose holder is ready. While that holder is ready, a second ready holder (of another section that a waiter
- * awaits) gets no turn from this rule: the scheduler does not rank the sections. The scenario of issue #2970 waits for one section. */
-static int cs_holder_ready(void)
+/* One cooperative holder per decision. Follow CS dependencies, including an OS owner
+ * blocked on another section. An OS owner that has no recorded wait cannot be selected by
+ * switch_to; report it separately when it blocks the main thread (#3172). */
+static int cs_holder_ready(int *os_ready)
 {
     unsigned i;
 
+    *os_ready = 0;
     if (wait_cnt_cs == 0) return -1;
     for (i = 0; i < nthr; i++) {
         const thr *w = &T[i];
-        int owner;
+        uint64_t addr;
+        unsigned hops;
 
         if (w->is_os || w->state != T_WAITING || w->w.kind != W_CS) continue;
-        owner = ss_sys_cs_owner(w->w.cs_addr);
-        if (owner >= 0 && (unsigned)owner < nthr && (unsigned)owner != cur && !T[owner].is_os && T[owner].state == T_READY && T[owner].suspend == 0) return owner;
+        addr = w->w.cs_addr;
+        for (hops = 0; hops < nthr; hops++) {
+            int os_held, owner = ss_sys_cs_holder(addr, &os_held);
+            const thr *h;
+
+            if (owner < 0 || (unsigned)owner >= nthr || (unsigned)owner == cur || (unsigned)owner == i) break;
+            h = &T[owner];
+            if (os_held) {
+                uint32_t kind = __atomic_load_n(&os_wait_kind[owner], __ATOMIC_ACQUIRE);
+
+                if (kind == SS_OS_WAIT_CS) {
+                    addr = __atomic_load_n(&os_wait_obj[owner], __ATOMIC_RELAXED);
+                    continue;
+                }
+                if (i == 0 && kind == SS_OS_WAIT_NONE && h->is_os &&
+                    __atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == T_RUNNING) *os_ready = 1;
+                break;
+            }
+            if (h->is_os || h->suspend) break;
+            if (h->state == T_READY) return owner;
+            if (h->state != T_WAITING || h->w.kind != W_CS) break;
+            addr = h->w.cs_addr;
+        }
     }
     return -1;
 }
@@ -1258,12 +1285,7 @@ static uint64_t boot_sched_word(unsigned i)
     return ss_ld(rsp, 8);
 }
 
-/* Issue #3219: the wait that each OS worker is in, by guest index (ss_thread_current), read by boot_sched_note only. A worker records its wait before the blocking futex call and clears it after
- * the call, with __atomic accesses; it makes no libc call and takes no lock. */
-static uint32_t os_wait_kind[SS_THREAD_MAX];
-static uint64_t os_wait_obj[SS_THREAD_MAX];
-static const char *os_wait_api[SS_THREAD_MAX];
-
+/* Issue #3219: an OS worker records its wait before the blocking call and clears it afterward, without taking a lock. */
 void ss_thread_os_wait_begin(unsigned kind, uint64_t obj, const char *api)
 {
     unsigned me = ss_thread_current();
@@ -1287,7 +1309,7 @@ static void boot_sched_note(double now_ms)
     char list[2048], acct[2048], wait0[400], cs[1024], spin[512], osw[512];
     size_t k = 0, a = 0, c = 0, p = 0, q = 0;
     unsigned i;
-    int paced;
+    int paced, os_ready;
     uint64_t now = now_ticks();
 
     if (boot_sched_lines >= BOOT_SCHED_LINES) return;
@@ -1352,13 +1374,34 @@ static void boot_sched_note(double now_ms)
     if (q == 0) snprintf(osw, sizeof osw, " none");
     fprintf(stderr, "boot-sched: vclock %" PRIu64 " ms, audio %.1f ms, paced %d, running thread %u, waits %" PRIu64 " (%.1f ms real), min_dt skips %" PRIu64 ", low turns %" PRIu64 ", low gate closed %" PRIu64 "; threads index:priority:state:slices%s; acct index:wall_us:depth:loop_slices%s; T0 wait: %s; cs donee=%d ready_ret=%d waiters:%s; spin pc:%s; os_wait:%s\n",
             now / SS_TICKS_PER_MS, now_ms, paced, cur, boot_sched_waits, (double)boot_sched_wait_us / 1000.0, boot_sched_mindt_skips, boot_sched_lowprio_turns, boot_sched_lowprio_gate_closed, list, acct, wait0,
-            cs_donee, cs_holder_ready(), cs, spin, osw);
+            cs_donee, cs_holder_ready(&os_ready), cs, spin, osw);
+}
+
+/* Reserve a bounded host turn even if cooperative loop slices always leave a READY
+ * thread. Without it the only futex wait is on the idle path, which those loops never
+ * reach. Keep the cooperative rotation unchanged and never delay higher-priority work
+ * or an imminent deadline. The OS release changes coop_wake_seq and wakes this wait. */
+static double cs_host_turn_due_ms;
+
+static int cs_host_turn(double now_ms, uint32_t seq)
+{
+    uint64_t dl, now = now_ticks();
+    int64_t ns = 1000000; /* at most 1 ms out of each 4 ms */
+
+    if (!ss_futex_wait32 || now_ms < 0.0 || now_ms < cs_host_turn_due_ms) return 0;
+    if (next_deadline(&dl)) {
+        if (dl <= now) return 0;
+        if (dl - now < (uint64_t)ns / 100u) ns = (int64_t)(dl - now) * 100;
+    }
+    cs_host_turn_due_ms = now_ms + 4.0;
+    (void)ss_futex_wait32(&coop_wake_seq, seq, ns);
+    return 1;
 }
 
 static int schedule_ex(int slice)
 {
     for (;;) {
-        int o;
+        int o, ho, os_ready;
         uint64_t dl;
         double now_ms, headroom;
         uint32_t cseq = __atomic_load_n(&coop_wake_seq, __ATOMIC_SEQ_CST);
@@ -1443,19 +1486,18 @@ static int schedule_ex(int slice)
             int uo = pick_other_ui();
             if (uo >= 0) o = uo;
         }
+        ho = cs_holder_ready(&os_ready);
+        if (slice && os_ready && ho < 0 && prio_of(cur) <= 0 && (o < 0 || prio_of((unsigned)o) <= 0) &&
+            cs_host_turn(now_ms, cseq)) continue;
         if (cs_passed >= 0 && cs_donee == (int)cur) {
             int p = cs_passed;
 
             cs_donee = cs_passed = -1;
             if (!T[p].is_os && T[p].state == T_READY && T[p].suspend == 0 && (o < 0 || prio_of((unsigned)p) >= prio_of((unsigned)o))) o = p;
-        } else {
-            int ho = cs_holder_ready();
-
-            if (ho >= 0 && (o < 0 || prio_of((unsigned)ho) >= prio_of((unsigned)o))) {
-                cs_pick = ho;
-                cs_rest = o != ho ? o : -1;
-                o = ho;
-            }
+        } else if (ho >= 0 && (o < 0 || prio_of((unsigned)ho) >= prio_of((unsigned)o))) {
+            cs_pick = ho;
+            cs_rest = o != ho ? o : -1;
+            o = ho;
         }
         /* Windows BalanceSetManager anti-starvation floor: rotate a 2 ms quantum every 50 ms across
          * threads that prio_of() leaves below normal, including overlays that have started drawing during boot.

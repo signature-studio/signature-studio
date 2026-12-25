@@ -1604,11 +1604,6 @@ int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
     (void)thread;
     return 1;
 }
-int ss_sys_cs_owner(uint64_t addr)
-{
-    (void)addr;
-    return -1;
-}
 int ss_sys_cs_holder(uint64_t addr, int *os_held)
 {
     (void)addr;
@@ -7258,8 +7253,10 @@ uint64_t ss_sys_clock_ticks(void) { return g_vclock; }
 void ss_sys_clock_advance_to(uint64_t ticks) { if (ticks > g_vclock) g_vclock = ticks; }
 /* Issue #2970: the one section that the holder scenario contends for. cs_owner is the index of its holder (-1 when free); a waiter takes it when it is free. */
 static int cs_owner = -1;
-/* Issue #3194: 1 while the holder is reported as an OS worker (the scheduler then sees no holder, as in ss_sys.c). */
+/* Issue #3194: 1 while the holder runs on an OS worker. */
 static int cs_owner_os;
+static int cs_dependency_owner = -1;
+#define CS_DEPENDENCY 0x20000u
 int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
 {
     (void)addr;
@@ -7267,8 +7264,11 @@ int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
     cs_owner = (int)thread;
     return 1;
 }
-int ss_sys_cs_owner(uint64_t addr) { (void)addr; return cs_owner_os ? -1 : cs_owner; }
-int ss_sys_cs_holder(uint64_t addr, int *os_held) { (void)addr; *os_held = cs_owner_os; return cs_owner; }
+int ss_sys_cs_holder(uint64_t addr, int *os_held)
+{
+    *os_held = addr != CS_DEPENDENCY && cs_owner_os;
+    return addr == CS_DEPENDENCY ? cs_dependency_owner : cs_owner;
+}
 void ss_vfs_add_close_hook(int (*hook)(uint64_t h)) { (void)hook; }
 int ss_event_wait_state(uint64_t h, int consume) { (void)h; (void)consume; return -1; }
 int ss_event_wait_os(uint64_t h, uint32_t ms) { (void)h; (void)ms; return -1; }
@@ -7951,6 +7951,101 @@ static void scenario_cs_holder_gets_its_share(void)
     CHECK(all_done);
 }
 
+/* Issue #3172: model a saturated host deterministically. The OS owner gets CPU only during a
+ * host wait; three continuously READY loop workers never allow the old scheduler to go idle. */
+static unsigned cs_os_turns, cs_os_work[CS_SPINNERS + 1], cs_os_dispatches;
+static int cs_os_check_priority;
+
+int ss_futex_wait32(uint32_t *addr, uint32_t expected, int64_t ns)
+{
+    CHECK(cs_owner_os && cs_owner == 4 && !ss_is_os_worker && T[4].is_os);
+    CHECK(addr == &coop_wake_seq && *addr == expected && ns > 0 && ns <= 1000000);
+    CHECK(T[0].state == T_WAITING && T[0].w.kind == W_CS);
+    g_wall_ms += (double)ns / 1e6;
+    if (++cs_os_turns == 4) {
+        unsigned saved = cur;
+
+        cur = 4;
+        ss_is_os_worker = 1;
+        cs_owner_os = 0;
+        cs_owner = -1;
+        ss_thread_wake_cs(CS_SECTION);
+        ss_is_os_worker = 0;
+        cur = saved;
+        CHECK(*addr != expected); /* simulated OS release notifies the cooperative waiter */
+        return 0;
+    }
+    return 2;
+}
+
+static void cs_os_spinner(uint64_t i)
+{
+    while (!cs_done) {
+        CHECK(++cs_os_work[i] < 40); /* bounded failure if the scheduler never yields to the host */
+        g_wall_ms += 1.0;
+        ss_loop_slice();
+    }
+}
+
+static void cs_os_progress_worker(uint64_t unused)
+{
+    (void)unused;
+    while (!cs_done) {
+        cs_os_dispatches++;
+        if (cs_os_check_priority && cs_os_dispatches == 4) {
+            CHECK(cs_os_turns == 0);
+            T[cur].ps.prio = 0;
+        }
+        if (cs_dependency_owner == (int)cur && cs_os_dispatches == 12) {
+            unsigned i, turns = 0;
+
+            for (i = 1; i <= CS_SPINNERS; i++) turns += cs_os_work[i];
+            CHECK(turns >= 9 && turns <= 15 && cs_os_turns == 0);
+            cs_dependency_owner = -1;
+            __atomic_store_n(&os_wait_kind[4], SS_OS_WAIT_NONE, __ATOMIC_RELEASE);
+        }
+        g_wall_ms += 1.0;
+        ss_progress_slice();
+    }
+}
+
+static void scenario_cs_os_owner_gets_host_turns(int chained)
+{
+    unsigned i;
+    double start;
+    ss_sent queued = {0};
+
+    g_audio_playing = 1;
+    g_wall_ms = 100.0;
+    for (i = 1; i <= CS_SPINNERS; i++) CHECK(ss_thread_spawn(cs_os_spinner, i) != 0);
+    CHECK(ss_thread_spawn(cs_os_spinner, 0) != 0);
+    T[4].is_os = 1;
+    T[4].state = T_RUNNING;
+    cs_owner = 4;
+    cs_owner_os = 1;
+    CHECK(ss_thread_spawn(cs_os_progress_worker, 0) != 0);
+    if (chained) {
+        cs_dependency_owner = 5;
+        os_wait_obj[4] = CS_DEPENDENCY;
+        os_wait_kind[4] = SS_OS_WAIT_CS;
+    } else {
+        cs_os_check_priority = 1;
+        T[5].ps.prio = 1;
+    }
+    ss_thread_send(0, &queued); /* A message box must not re-enter the UI from W_CS. */
+    start = g_wall_ms;
+    ss_thread_wait_cs("EnterCriticalSection", CS_SECTION);
+    CHECK(cs_owner == 0 && cs_os_turns == 4 && g_wall_ms - start < (chained ? 50.0 : 26.0));
+    CHECK(ss_thread_dequeue_sent(0) == &queued && !queued.done);
+    CHECK(cs_os_dispatches >= (chained ? 12 : 3));
+    for (i = 1; i <= CS_SPINNERS; i++) {
+        CHECK(cs_os_work[i] >= 3 && T[i].slices == 0);
+        CHECK(abs((int)cs_os_work[i] - (int)cs_os_work[1]) <= 1);
+    }
+    cs_done = 1;
+    cs_owner = -1;
+}
+
 /* Issue #3194: the boot-sched line names the holder of the section that the first thread waits for. Thread 1 takes the section and holds it asleep for BS_HOLD_MS of virtual time (a
  * holder in W_SLEEP); with bs_os_holder the section is reported as held by an OS worker, which the scheduler does not see. The line is printed once a second of virtual time, while the
  * waiter is in W_CS. */
@@ -8126,6 +8221,8 @@ int main(int argc, char **argv)
     else if (argc == 2 && strcmp(argv[1], "boot-floor-keeps-higher-priority") == 0) scenario_boot_floor_keeps_higher_priority();
     else if (argc == 2 && strcmp(argv[1], "boot-first-wait-ready-workers") == 0) scenario_boot_first_wait_ready_workers();
     else if (argc == 2 && strcmp(argv[1], "cs-holder-gets-its-share") == 0) scenario_cs_holder_gets_its_share();
+    else if (argc == 2 && strcmp(argv[1], "cs-os-owner-host-turns") == 0) scenario_cs_os_owner_gets_host_turns(0);
+    else if (argc == 2 && strcmp(argv[1], "cs-os-owner-chain") == 0) scenario_cs_os_owner_gets_host_turns(1);
     else if (argc == 2 && strcmp(argv[1], "boot-accounting") == 0) scenario_boot_accounting();
     else if (argc == 2 && strcmp(argv[1], "boot-accounting-nested-callbacks") == 0) scenario_boot_accounting_nested_callbacks();
     else if (argc == 2 && strcmp(argv[1], "boot-sched-cs-holder-sleeps") == 0) scenario_boot_sched_names_the_holder(0);
@@ -8326,6 +8423,30 @@ fn boot_sched_lines(stderr: &str) -> Vec<&str> {
 
 fn spin_pc_list(line: &str) -> Option<&str> {
     line.split_once("; spin pc:").map(|(_, tail)| tail)
+}
+
+/// Issue #3172: an OS owner can release a section even if loop slices keep the cooperative scheduler busy.
+#[test]
+fn os_critical_section_owner_gets_host_turns_among_cooperative_spinners() {
+    let run = run_native_thread_harness_output("cs_os_host_turns", "cs-os-owner-host-turns");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the waiter did not get the section from the OS owner (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+    );
+}
+
+#[test]
+fn critical_section_donation_follows_os_owner_to_cooperative_dependency() {
+    let run = run_native_thread_harness_output("cs_os_chain", "cs-os-owner-chain");
+    assert!(
+        run.status.success(),
+        "mixed CS chain failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
 }
 
 /// Issue #3194: a boot-sched line names the holder of a section that the first thread waits for: its index, that it is a coop thread (owner_os=0), its wait kind and object, its pc,
