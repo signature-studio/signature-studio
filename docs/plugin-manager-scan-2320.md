@@ -3,7 +3,7 @@
 ## 過去の停止と現行の製品コード
 
 - #1569 の停止報告（`15a4feb2` の `pm-work/findings/external-guest-ott.md`、付録）には、`DispatchMessageW: the message is for a window that another thread owns: the page gives no behaviour`、`SIGABRT`、終了コード 134 が残っている。#1576 では、単一の入力キューの宛先が上書きされ、別スレッドのウィンドウへの `WM_MOUSELEAVE` を走査側のスレッドで取り出す経路を再現した（`2fa9b19a` の `pm-work/findings/plugin-manager-scan.md`）。現行の [`ss_input.c`](../lift/runtime/ss_input.c) の `out_push` は同じキューに別スレッド宛てのメッセージを混ぜず、そのスレッドに `ss_thread_post` する。現行の [`ss_win.c`](../lift/runtime/ss_win.c) の `dispatch_message` も、他スレッドのウィンドウプロシージャを呼ばずに戻る（`07812088`）。
-- #1576 の後続ログには、Delphi の例外コード `0xeedfade` がレジスタにあり、`indirect call to 0x13b22f40 is not a known function entry` で停止した記録もある。別の停止であり、その呼び先が設定された経路は当時も未確定。後続の製品修正 `087ee755` は、走査中の `ComObj.CreateComObject` などで例外を捕捉できるよう、[`plugin.tsv`](../lift/plugins/plugin-manager/plugin.tsv) に `--pdata --seh-handler 0x10530` を登録し、[`ss_realmod.c`](../lift/runtime/ss_realmod.c) の `program_tls_attach` でゲストプログラムのスレッドに PE TLS を割り当てている。どちらも現行コードにある。この計測では古いバイナリを再構築していないため、後者の停止を個々の修正に切り分けたわけではない。
+- #1576 の後続ログには、Delphi の例外コード `0xeedfade` がレジスタにあり、`indirect call to 0x13b22f40 is not a known function entry` で停止した記録もある。別の停止であり、その呼び先が設定された経路は当時も未確定。後続の製品修正 `087ee755` は、走査中の `ComObj.CreateComObject` などで例外を捕捉できるよう、[`plugin.tsv`](../lift/plugins/plugin-manager/plugin.tsv) に `--pdata --seh-handler 0x10530` を登録した。現行の [`plugin.tsv`](../lift/plugins/plugin-manager/plugin.tsv) は手動の RVA 指定を持たない。separate モジュール（プラグイン）には例外の着地点を作らない（`ss-wasmgen` の `seh_landings_of`）ため、この捕捉は現行コードでは成立しない。[`ss_realmod.c`](../lift/runtime/ss_realmod.c) の `program_tls_attach` でゲストプログラムのスレッドに PE TLS を割り当てている処理は現行コードにある。この計測では古いバイナリを再構築していないため、後者の停止を個々の修正に切り分けたわけではない。
 
 ## 今回の観測
 

@@ -1,4 +1,4 @@
-fle	FLEngine_x64.dll	--pdata --seeds lift/harness/seeds/sigengine-seeds-thunks.txt --hook-points lift/harness/hooks/sigengine-hook-points.txt --hle-entries lift/harness/hooks/sigengine-hle-entries.txt --seh-handler 0x112c0
+fle	FLEngine_x64.dll	--pdata --seeds lift/harness/seeds/sigengine-seeds-thunks.txt --hook-points lift/harness/hooks/sigengine-hook-points.txt --hle-entries lift/harness/hooks/sigengine-hle-entries.txt
 dsp	dsp_ippv2_x64.2000000.dll	--seeds lift/harness/seeds/dsp-ippv2-2000000-seeds-idle1.txt --hle-entries lift/harness/hooks/dsp-hle-entries.txt --prune-list lift/data/prune-SM.tsv
 b2d	Blend2D.4700000.dll	--seeds lift/harness/b2d1/blend2d-4700000-seeds-wrapper.txt --site-overrides lift/harness/hooks/blend2d-no-jit-sites.txt --swap-entries lift/harness/b2d1/blend2d-context-swap.txt
 qfc	quickfontcache_x64.1d00000.dll	--pdata --hook-points lift/harness/hooks/qfc-hook-points.txt

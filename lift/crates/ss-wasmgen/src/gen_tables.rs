@@ -105,6 +105,8 @@ struct ModMeta {
     skipped_imports: usize,
     /// Delay-loaded imports; gen-tables emits no IAT row for them.
     delay_imports: usize,
+    /// The image has except landings (ss_decode::seh): its SEH bodies are dispatched through `direct_seh_body_<name>` (hybrid.rs).
+    seh_landings: bool,
 }
 
 fn inspect_pe(pe_filename: String, bytes: &[u8], args: &[String]) -> Result<ModMeta, String> {
@@ -159,6 +161,11 @@ fn inspect_pe(pe_filename: String, bytes: &[u8], args: &[String]) -> Result<ModM
             0
         }
     };
+    let seh = ss_decode::seh::landings(&pe).map_err(|e| format!("{pe_filename}: {e}"))?;
+    for h in &seh.skipped_handlers {
+        eprintln!("warning: {pe_filename}: handler {h:#x} is neither a Delphi nor an MSVC scope table; its tables give no except landings");
+    }
+    let seh_landings = !seh.by_func.is_empty();
     Ok(ModMeta {
         pe_filename,
         base,
@@ -170,6 +177,7 @@ fn inspect_pe(pe_filename: String, bytes: &[u8], args: &[String]) -> Result<ModM
         data_slots,
         skipped_imports,
         delay_imports,
+        seh_landings,
     })
 }
 
@@ -373,11 +381,15 @@ fn run(argv: &[String]) -> Result<(), String> {
         .map(|m| m.base)
         .min();
     let mut core_ranges: Vec<(String, u64, u64)> = Vec::new();
+    let mut seh_ranges: Vec<(String, u64, u64)> = Vec::new();
     for (hyb_name, pe_file) in &core_list {
         let m = meta_by_pe
             .get(pe_file.as_str())
             .ok_or_else(|| format!("core module {hyb_name} ({pe_file}) not found in modules.tsv"))?;
         core_ranges.push((hyb_name.clone(), m.base, m.base + m.size_of_image));
+        if m.seh_landings {
+            seh_ranges.push((hyb_name.clone(), m.base, m.base + m.size_of_image));
+        }
     }
 
     // Emit minimal common.c (~40 KB)
@@ -435,8 +447,18 @@ fn run(argv: &[String]) -> Result<(), String> {
         s += &format!("    if (va >= UINT32_C({lo:#x}) && va < UINT32_C({hi:#x})) return direct_call_{hyb_name}(va, count_progress);\n");
     }
     s += "    return 0;\n}\n\n";
-    s += "__attribute__((import_module(\"dfle\"), import_name(\"direct_seh_body_fle\")))\nextern int direct_seh_body_fle(uint32_t va);\n";
-    s += "int ss_direct_seh_body(uint32_t va) { return direct_seh_body_fle(va); }\n\n";
+    for (hyb_name, _, _) in &seh_ranges {
+        s += &format!(
+            "__attribute__((import_module(\"d{hyb_name}\"), import_name(\"direct_seh_body_{hyb_name}\")))\nextern int direct_seh_body_{hyb_name}(uint32_t va);\n"
+        );
+    }
+    s += "int ss_direct_seh_body(uint32_t va) {\n";
+    for (hyb_name, lo, hi) in &seh_ranges {
+        s += &format!(
+            "    if (va >= UINT32_C({lo:#x}) && va < UINT32_C({hi:#x})) return direct_seh_body_{hyb_name}(va);\n"
+        );
+    }
+    s += "    return 0;\n}\n\n";
     s += "__attribute__((import_module(\"xmod\"), import_name(\"ss_xmod_route\")))\nextern int ss_xmod_route(uint32_t va, int count_progress);\n";
     if let Some(lo) = xmod_min {
         s += &format!("int ss_xmod_dispatch(uint32_t va, int count_progress) {{ if (va < UINT32_C({lo:#x})) return 0; return ss_xmod_route(va, count_progress); }}\n");
