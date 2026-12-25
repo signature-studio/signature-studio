@@ -1437,8 +1437,8 @@ fn scan_simple_plugin_db(
     Ok(map)
 }
 
-/// Builds the complete list of available plugins (lifted Fruity plugins, fixed Fruity Delay 2, and built-in FLEngine
-/// generators) for the Installed Plugin database tree. The Favorites are not made here: they are the entries of `Plugin database (simple)`.
+/// Builds the complete list of available plugins (lifted Fruity plugins, fixed Fruity Delay 2, built-in FLEngine generators, and external
+/// VST3 modules) for the Installed Plugin database tree. The Favorites are not made here: plugin_db_rows_in makes them from these entries.
 fn collect_plugin_db_entries(dlls: &[Dll], host_dir: &str) -> Result<Vec<PluginDbEntry>, String> {
     let mut entries = Vec::new();
     let mut seen = BTreeSet::new();
@@ -1524,9 +1524,10 @@ fn collect_plugin_db_entries(dlls: &[Dll], host_dir: &str) -> Result<Vec<PluginD
 
 /// Seeds the full build-time Plugin database (`PLUGIN_DB_ROOT`) from the DLLs and the resources of `host_dir` (or `host_extra_dir`):
 /// 1) Folder metadata `.nfo` nodes (`Effects.nfo`, `Generators.nfo`, `Installed*.nfo`, `Fruity.nfo`, `VST3.nfo`).
-/// 2) Favorites (`Effects\<Subcategory>\` and `Generators\<Subcategory>\`): only the entries of `Plugin database (simple)`, under their
-///    official subcategory and file name, with real `.fst`, `.nfo`, and `.png` files. A lifted plugin that the Plugin database does not list
-///    (the Fruity Wrapper, for one) has no Favorite.
+/// 2) Favorites (`Effects\<Subcategory>\` and `Generators\<Subcategory>\`): the Fruity entries of `Plugin database (simple)`, under their
+///    official subcategory and file name, with real `.fst`, `.nfo`, and `.png` files; each external VST3 module under `Misc`, with its
+///    wrapper `.fst` and its Installed `.nfo` (Issue #3206). A lifted Fruity plugin that the Plugin database does not list (the Fruity
+///    Wrapper, for one) has no Favorite.
 /// 3) Installed (`Installed\{Effects,Generators}\{Fruity,VST3}\`) with real `.fst` presets and FL Studio `fileversion=2`
 ///    `ps_*` `.nfo` descriptors so Plugin Picker, `+ -> More plugins`, Mixer FX slots, and Plugin Manager are all populated.
 fn plugin_db_rows_in(dlls: &[Dll], host_dir: &str, host_extra_dir: &str) -> Result<Vec<String>, String> {
@@ -1620,23 +1621,7 @@ fn plugin_db_rows_in(dlls: &[Dll], host_dir: &str, host_extra_dir: &str) -> Resu
             gen_fst
         };
 
-        // 1) Favorites tree (`Plugin database\{Effects,Generators}\{Subcategory}\<Name>.{fst,nfo,png}`): only the entries of
-        //    `Plugin database (simple)`, under their official subcategory and file name
-        if let Some(s) = simple_match {
-            let fav_prefix = format!("{}\\{}\\{}", entry.category, s.subcategory, s.stem);
-            push_row(&format!("{fav_prefix}.fst"), &s.fst_host)?;
-            if let Some(ref nfo) = s.nfo_host {
-                push_row(&format!("{fav_prefix}.nfo"), nfo)?;
-            }
-            if let Some(ref png) = s.png_host {
-                push_row(&format!("{fav_prefix}.png"), png)?;
-            } else if let Some(thumb) = resolve_thumb(&s.stem)? {
-                push_row(&format!("{fav_prefix}.png"), &thumb)?;
-            }
-            subcat_nfos.insert((entry.category.clone(), s.subcategory.clone()));
-        }
-
-        // 2) Installed tree (`Plugin database\Installed\{Effects,Generators}\{Fruity,VST3}\<Name>.{fst,nfo}`)
+        // The Installed `.nfo` is written before the rows (push_row hashes the file): a VST3 module's Favorite `.nfo` is that file too
         let inst_nfo = format!(
             "{PLUGIN_DB_HOST}/Installed/{}/{}/{}.nfo",
             entry.category, entry.format, entry.name
@@ -1656,6 +1641,28 @@ fn plugin_db_rows_in(dlls: &[Dll], host_dir: &str, host_extra_dir: &str) -> Resu
         );
         write(&full_inst_nfo, &nfo_text)?;
         let inst_prefix = format!("Installed\\{}\\{}\\{}", entry.category, entry.format, entry.name);
+
+        // 1) Favorites tree (`Plugin database\{Effects,Generators}\{Subcategory}\<Name>.{fst,nfo,png}`): the Fruity entries of
+        //    `Plugin database (simple)`, under their official subcategory and file name; an external VST3 module under `Misc`
+        if let Some(s) = simple_match {
+            let fav_prefix = format!("{}\\{}\\{}", entry.category, s.subcategory, s.stem);
+            push_row(&format!("{fav_prefix}.fst"), &s.fst_host)?;
+            if let Some(ref nfo) = s.nfo_host {
+                push_row(&format!("{fav_prefix}.nfo"), nfo)?;
+            }
+            if let Some(ref png) = s.png_host {
+                push_row(&format!("{fav_prefix}.png"), png)?;
+            } else if let Some(thumb) = resolve_thumb(&s.stem)? {
+                push_row(&format!("{fav_prefix}.png"), &thumb)?;
+            }
+            subcat_nfos.insert((entry.category.clone(), s.subcategory.clone()));
+        } else if entry.format == "VST3" {
+            let fav_prefix = format!("{}\\Misc\\{}", entry.category, entry.name);
+            push_row(&format!("{fav_prefix}.fst"), &fst_host_rel)?;
+            push_row(&format!("{fav_prefix}.nfo"), &inst_nfo)?;
+        }
+
+        // 2) Installed tree (`Plugin database\Installed\{Effects,Generators}\{Fruity,VST3}\<Name>.{fst,nfo}`)
         push_row(&format!("{inst_prefix}.nfo"), &inst_nfo)?;
         push_row(&format!("{inst_prefix}.fst"), &fst_host_rel)?;
     }
@@ -4288,7 +4295,7 @@ mod tests {
         assert!(!thumbs.contains_key("readme"));
     }
 
-    /// Issue #2624: the Favorites are the entries of `Plugin database (simple)` only. A lifted plugin that the Plugin database does not list
+    /// Issue #2624: the Fruity Favorites are the entries of `Plugin database (simple)` only. A lifted plugin that the Plugin database does not list
     /// (the Fruity Wrapper, Alpha) has no Favorite and no `Classic` folder, and a Favorite takes the official subcategory and file name
     /// (`Luxeverb` is `Effects\Delay reverb\LuxeVerb.fst`, `Soundfont Player` is `Generators\Misc\SoundFont Player.fst`). The Installed tree keeps
     /// every plugin, with no subcategory for an unlisted one.
@@ -4411,5 +4418,49 @@ mod tests {
         let luxe =
             fs::read_to_string(format!("{host}/{PLUGIN_DB_HOST}/Installed/Effects/Fruity/Luxeverb.nfo")).unwrap();
         assert!(luxe.contains("ps_file_category_0=Delay reverb\r\n"), "{luxe}");
+    }
+
+    /// Issue #3206: an external VST3 module has a Favorite in the `Misc` folder of its category, which the Plugin database's list reads. The
+    /// Favorite is the module's wrapper `.fst` and its Installed `.nfo`: the files of its Installed rows, which stay too.
+    #[test]
+    fn an_external_vst3_module_has_its_favorite_in_misc() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-plugin-db-vst3-favorites");
+        let _scratch = Scratch::new(root);
+        let host = format!("{root}/host");
+        let extra = format!("{root}/host-extra");
+        let dlls = parse_plugin(
+            "vital",
+            &format!(
+                "key\tguest\trole\tsha256\tsize\thook\targs\tomit\ngenerators.vital.vital.dll\tVST3\\Vital.vst3\t本体\t{}\t3244032\tnone\t\t-\n",
+                "a".repeat(64)
+            ),
+        )
+        .unwrap();
+        validate(&dlls).unwrap();
+        let rows = plugin_db_rows_in(&dlls, &host, &extra).unwrap();
+        let host_of = |guest: &str| -> String {
+            let prefix = format!("{PLUGIN_DB_ROOT}{guest}\t");
+            let row = rows
+                .iter()
+                .find(|row| row.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("{guest}: {rows:?}"));
+            row.split('\t').nth(1).unwrap().to_string()
+        };
+        let favorite_fst = host_of("Generators\\Misc\\Vital.fst");
+        let favorite_nfo = host_of("Generators\\Misc\\Vital.nfo");
+        assert_eq!(favorite_fst, host_of("Installed\\Generators\\VST3\\Vital.fst"));
+        assert_eq!(favorite_nfo, host_of("Installed\\Generators\\VST3\\Vital.nfo"));
+        assert_eq!(
+            fs::read(Path::new(&host).join(&favorite_fst)).unwrap(),
+            build_vst3_wrapper_fst("Vital", "Generators", &dlls[0].guest_path(), "", GUID_NULL)
+        );
+        let nfo = fs::read_to_string(Path::new(&host).join(&favorite_nfo)).unwrap();
+        assert!(
+            nfo.contains("ps_presetfilename=%FLPluginDBPath%\\Installed\\Generators\\VST3\\Vital.fst\r\n"),
+            "{nfo}"
+        );
+        assert!(!rows
+            .iter()
+            .any(|row| row.starts_with(&format!("{PLUGIN_DB_ROOT}Effects\\"))));
     }
 }
