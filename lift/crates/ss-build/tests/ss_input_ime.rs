@@ -13,7 +13,7 @@ impl Drop for TempFiles {
 }
 
 /// Issue #2251 (generic path of #1947): an IME's text (SS_TXT_*) reaches the focus window whatever its class: each unit is a WM_CHAR, a replaced or ended composition
-/// takes its units away with a VK_BACK each, and a focus change leaves the old composition where it was typed. A key an IME took is withheld from the window that
+/// takes its units away with a VK_BACK each, and a focus change takes the composition away where it was typed. A key an IME took is withheld from the window that
 /// holds the composition only; the other windows get it as a key, and TranslateMessage makes no letter from it (Space, Enter and Escape keep theirs).
 /// A dead key is such a key: it types no character of its physical key, and its accent comes as the commit of the browser's composition.
 /// DefWindowProcW answers the composition messages with 0.
