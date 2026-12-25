@@ -30,27 +30,40 @@ if [ "$is_pr_or_mg" = "true" ] && [ "$PERF_GATE_USE_HEAD" != "true" ]; then
   ln -s "$PWD/lift/out-app/host" "$tm/lift/out-app/host"
   "${scrub[@]}" node "$tm/tools/perf-gate/run.mjs" --summary "$GITHUB_STEP_SUMMARY" --out "$RUNNER_TEMP/perf-gate.json"
 else
+  trusted_eval=""
+  trusted_base=""
+  trusted_scale=""
   if [ "$is_pr_or_mg" = "true" ] && [ "$PERF_GATE_USE_HEAD" = "true" ]; then
     echo "run-perf-gate: executing trusted-operator HEAD tools/perf-gate (C-03 verified)"
-  fi
-  "${scrub[@]}" npm ci --prefix app
-  "${scrub[@]}" npm ci --prefix tools/e2e
-  if [ "$PW_CACHE_HIT" != "true" ]; then
-    "${scrub[@]}" npx --prefix tools/e2e playwright install chromium
-  fi
-  "${scrub[@]}" node tools/perf-gate/run.mjs --summary "$GITHUB_STEP_SUMMARY" --out "$RUNNER_TEMP/perf-gate.json"
-  if [ "$is_pr_or_mg" = "true" ] && [ "$PERF_GATE_USE_HEAD" = "true" ]; then
     git rev-parse --verify origin/main^{commit} >/dev/null
     trusted_eval="$RUNNER_TEMP/trusted-perf-eval.mjs"
     trusted_base="$RUNNER_TEMP/trusted-perf-baseline.json"
     trap 'rm -f "$trusted_eval" "$trusted_base"' EXIT
     git show origin/main:tools/perf-gate/eval.mjs > "$trusted_eval"
     git show origin/main:tools/perf-gate/baseline.json > "$trusted_base"
-    "${scrub[@]}" TRUSTED_EVAL="$trusted_eval" TRUSTED_BASELINE="$trusted_base" PERF_OUT="$RUNNER_TEMP/perf-gate.json" \
+  fi
+  "${scrub[@]}" npm ci --prefix app
+  "${scrub[@]}" npm ci --prefix tools/e2e
+  if [ "$PW_CACHE_HIT" != "true" ]; then
+    "${scrub[@]}" npx --prefix tools/e2e playwright install chromium
+  fi
+  if [ "$is_pr_or_mg" = "true" ] && [ "$PERF_GATE_USE_HEAD" = "true" ]; then
+    trusted_scale=$("${scrub[@]}" TRUSTED_EVAL="$trusted_eval" TRUSTED_BASELINE="$trusted_base" \
       node --input-type=module -e '
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
-const { calibrateCpu, evaluatePerfReport } = await import(pathToFileURL(process.env.TRUSTED_EVAL).href);
+const { calibrateCpu } = await import(pathToFileURL(process.env.TRUSTED_EVAL).href);
+const baseline = JSON.parse(fs.readFileSync(process.env.TRUSTED_BASELINE, "utf8"));
+process.stdout.write(String(calibrateCpu(baseline.calibration).cpuScale));
+')
+  fi
+  "${scrub[@]}" node tools/perf-gate/run.mjs --summary "$GITHUB_STEP_SUMMARY" --out "$RUNNER_TEMP/perf-gate.json"
+  if [ "$is_pr_or_mg" = "true" ] && [ "$PERF_GATE_USE_HEAD" = "true" ]; then
+    "${scrub[@]}" TRUSTED_EVAL="$trusted_eval" TRUSTED_BASELINE="$trusted_base" TRUSTED_SCALE="$trusted_scale" PERF_OUT="$RUNNER_TEMP/perf-gate.json" \
+      node --input-type=module -e '
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+const { evaluatePerfReport } = await import(pathToFileURL(process.env.TRUSTED_EVAL).href);
 const baseline = JSON.parse(fs.readFileSync(process.env.TRUSTED_BASELINE, "utf8"));
 const payload = JSON.parse(fs.readFileSync(process.env.PERF_OUT, "utf8"));
 if (!payload || typeof payload.measured !== "object" || !payload.measured) {
@@ -73,17 +86,21 @@ if (payload.report?.pass !== true) {
   process.stderr.write("run-perf-gate: trusted judge rejected non-passing report.pass\n");
   process.exit(1);
 }
-const trustedCalib = calibrateCpu(baseline.calibration);
+const cpuScale = Number(process.env.TRUSTED_SCALE);
+if (!Number.isFinite(cpuScale) || cpuScale <= 0) {
+  process.stderr.write("run-perf-gate: trusted judge rejected invalid pre-run cpuScale\n");
+  process.exit(1);
+}
 const report = evaluatePerfReport(payload.measured, baseline, {
   softwareRenderer: payload.report.softwareRenderer,
-  cpuScale: trustedCalib.cpuScale,
+  cpuScale,
 });
 if (!report.pass) {
   const details = report.failures.map((f) => `${f.group}.${f.name}: ${f.reason}`).join("; ");
-  process.stderr.write(`run-perf-gate: trusted origin/main judge FAILED (${report.failedChecks}/${report.totalChecks}, cpuScale=${trustedCalib.cpuScale}x): ${details}\n`);
+  process.stderr.write(`run-perf-gate: trusted origin/main judge FAILED (${report.failedChecks}/${report.totalChecks}, cpuScale=${cpuScale}x): ${details}\n`);
   process.exit(1);
 }
-process.stderr.write(`run-perf-gate: trusted origin/main judge PASSED (${report.passedChecks}/${report.totalChecks}, cpuScale=${trustedCalib.cpuScale}x)\n`);
+process.stderr.write(`run-perf-gate: trusted origin/main judge PASSED (${report.passedChecks}/${report.totalChecks}, cpuScale=${cpuScale}x)\n`);
 '
   fi
 fi

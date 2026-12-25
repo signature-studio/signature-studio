@@ -283,8 +283,18 @@ describe('.github/actions/run-perf-gate trusted-operator C-03 HEAD mode', () => 
     );
     assert.match(
       resolveText,
-      /env -u GH_TOKEN -u GITHUB_TOKEN bash tools\/harness\/setup-trusted-ref\.sh create/,
-      'resolve-perf-gate-mode.sh must scrub GH_TOKEN/GITHUB_TOKEN before running setup-trusted-ref.sh',
+      /scrub_ref=\(env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY -u GH_TOKEN -u GITHUB_TOKEN\)/,
+      'resolve-perf-gate-mode.sh must scrub GITHUB_OUTPUT/GH_TOKEN/GITHUB_TOKEN before running setup-trusted-ref.sh',
+    );
+    assert.match(
+      resolveText,
+      /"\$\{scrub_ref\[@\]\}" bash tools\/harness\/setup-trusted-ref\.sh create/,
+      'resolve-perf-gate-mode.sh must run setup-trusted-ref.sh create under scrub_ref',
+    );
+    assert.match(
+      resolveText,
+      /"\$\{scrub_ref\[@\]\}" bash tools\/harness\/setup-trusted-ref\.sh cleanup/,
+      'resolve-perf-gate-mode.sh must run setup-trusted-ref.sh cleanup under scrub_ref',
     );
 
     // Every static relative import reachable from tools/perf-gate/run.mjs MUST be covered by isPerfDep in resolve-perf-gate-mode.sh.
@@ -547,6 +557,7 @@ describe('.github/actions/run-perf-gate trusted-operator C-03 HEAD mode', () => 
         'app/shared/headers.ts',
         'app/package.json',
         'app/package-lock.json',
+        'app/wrangler.jsonc',
         'tools/harness/setup-trusted-ref.sh',
       ]) {
         const res = fx.runResolve({

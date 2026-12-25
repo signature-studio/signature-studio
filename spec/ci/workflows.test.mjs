@@ -7,8 +7,6 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parseYaml } from './parse-yaml.mjs';
 
-export { parseYaml };
-
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
 const WF_DIR = path.join(REPO, '.github', 'workflows');

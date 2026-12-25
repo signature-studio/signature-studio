@@ -11,8 +11,9 @@ git -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.renames=false -c
   diff --no-ext-diff --no-textconv --quiet origin/main HEAD -- tools/perf-gate/ || drc=$?
 if [ "$drc" -eq 1 ]; then
   tm="$RUNNER_TEMP/trusted-perf-gate-mode"
-  trap 'env -u GH_TOKEN -u GITHUB_TOKEN bash tools/harness/setup-trusted-ref.sh cleanup "$tm"' EXIT
-  env -u GH_TOKEN -u GITHUB_TOKEN bash tools/harness/setup-trusted-ref.sh create "$tm" --ref origin/main >/dev/null \
+  scrub_ref=(env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY -u GH_TOKEN -u GITHUB_TOKEN)
+  trap '"${scrub_ref[@]}" bash tools/harness/setup-trusted-ref.sh cleanup "$tm"' EXIT
+  "${scrub_ref[@]}" bash tools/harness/setup-trusted-ref.sh create "$tm" --ref origin/main >/dev/null \
     && TRUSTED_MAIN="$tm" env -u GITHUB_OUTPUT node --input-type=module -e '
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -71,6 +72,7 @@ const isPerfDep = (s) => {
     p.startsWith("app/shared/") ||
     p === "app/package.json" ||
     p === "app/package-lock.json" ||
+    p === "app/wrangler.jsonc" ||
     p === "tools/harness/setup-trusted-ref.sh"
   );
 };
