@@ -39,11 +39,6 @@ static void warn_counts_print(void)
     fprintf(stderr, "}\n");
 }
 
-static void vital_counts_print(void)
-{
-    if (SS_REALMOD_PRESENT()) ss_realmod_vital_totals();
-}
-
 void ss_warn(const char *api, uint64_t value)
 {
     unsigned i;
@@ -70,13 +65,11 @@ void ss_warn_idle(void)
     if (++warn_idles < SS_WARN_IDLE_EVERY) return;
     warn_idles = 0;
     warn_counts_print();
-    vital_counts_print();
 }
 
 static void stop_line(const char *api, const char *why)
 {
     warn_counts_print();
-    vital_counts_print();
     fprintf(stderr, "fle: %s: %s\n", api, why);
 }
 
@@ -571,73 +564,53 @@ void ss_imp__strtod_l(void) { crt_strto_double(); }
 
 /* api-ms-win-crt-math (the C standard, and the MS names _copysign and _finite): a double argument is in xmm0 (the second in xmm1), a float is the low lane
  * of xmm0, and the result is in xmm0 (an int result in eax). The answer is the C library's own function on the same arguments. */
-/* Issue #3294: a call with a non-finite input or result is counted for Vital.vst3 (ss_realmod_vital_nonfinite) with the return address of the call. A finite
- * call makes only the three isfinite tests. The value is not changed. */
-static void crt_math_nonfinite(const char *fn, double in1, double in2, double out)
+static void crt_math_d1(double (*f)(double))
 {
-    if (isfinite(in1) && isfinite(in2) && isfinite(out)) return;
-    if (SS_REALMOD_PRESENT()) ss_realmod_vital_nonfinite(fn, ss_ld(R[4], 8), in1, in2, out);
+    X[0].f64[0] = f(X[0].f64[0]);
 }
 
-static void crt_math_d1(double (*f)(double), const char *fn)
+static void crt_math_d2(double (*f)(double, double))
 {
-    double x = X[0].f64[0], y = f(x);
-
-    crt_math_nonfinite(fn, x, 0, y);
-    X[0].f64[0] = y;
+    X[0].f64[0] = f(X[0].f64[0], X[1].f64[0]);
 }
 
-static void crt_math_d2(double (*f)(double, double), const char *fn)
+static void crt_math_f1(float (*f)(float))
 {
-    double x = X[0].f64[0], z = X[1].f64[0], y = f(x, z);
-
-    crt_math_nonfinite(fn, x, z, y);
-    X[0].f64[0] = y;
+    X[0].f32[0] = f(X[0].f32[0]);
 }
 
-static void crt_math_f1(float (*f)(float), const char *fn)
+static void crt_math_f2(float (*f)(float, float))
 {
-    float x = X[0].f32[0], y = f(x);
-
-    crt_math_nonfinite(fn, x, 0, y);
-    X[0].f32[0] = y;
+    X[0].f32[0] = f(X[0].f32[0], X[1].f32[0]);
 }
 
-static void crt_math_f2(float (*f)(float, float), const char *fn)
-{
-    float x = X[0].f32[0], z = X[1].f32[0], y = f(x, z);
+void ss_imp_sin(void) { crt_math_d1(sin); }
+void ss_imp_cos(void) { crt_math_d1(cos); }
+void ss_imp_tan(void) { crt_math_d1(tan); }
+void ss_imp_acos(void) { crt_math_d1(acos); }
+void ss_imp_exp(void) { crt_math_d1(exp); }
+void ss_imp_log(void) { crt_math_d1(log); }
+void ss_imp_round(void) { crt_math_d1(round); }
+void ss_imp_atan2(void) { crt_math_d2(atan2); }
+void ss_imp_pow(void) { crt_math_d2(pow); }
+void ss_imp_fmod(void) { crt_math_d2(fmod); }
+void ss_imp__copysign(void) { crt_math_d2(copysign); }
 
-    crt_math_nonfinite(fn, x, z, y);
-    X[0].f32[0] = y;
-}
-
-void ss_imp_sin(void) { crt_math_d1(sin, "sin"); }
-void ss_imp_cos(void) { crt_math_d1(cos, "cos"); }
-void ss_imp_tan(void) { crt_math_d1(tan, "tan"); }
-void ss_imp_acos(void) { crt_math_d1(acos, "acos"); }
-void ss_imp_exp(void) { crt_math_d1(exp, "exp"); }
-void ss_imp_log(void) { crt_math_d1(log, "log"); }
-void ss_imp_round(void) { crt_math_d1(round, "round"); }
-void ss_imp_atan2(void) { crt_math_d2(atan2, "atan2"); }
-void ss_imp_pow(void) { crt_math_d2(pow, "pow"); }
-void ss_imp_fmod(void) { crt_math_d2(fmod, "fmod"); }
-void ss_imp__copysign(void) { crt_math_d2(copysign, "copysign"); }
-
-void ss_imp_sinf(void) { crt_math_f1(sinf, "sinf"); }
-void ss_imp_cosf(void) { crt_math_f1(cosf, "cosf"); }
-void ss_imp_tanf(void) { crt_math_f1(tanf, "tanf"); }
-void ss_imp_asinf(void) { crt_math_f1(asinf, "asinf"); }
-void ss_imp_atanf(void) { crt_math_f1(atanf, "atanf"); }
-void ss_imp_expf(void) { crt_math_f1(expf, "expf"); }
-void ss_imp_logf(void) { crt_math_f1(logf, "logf"); }
-void ss_imp_log10f(void) { crt_math_f1(log10f, "log10f"); }
-void ss_imp_log2f(void) { crt_math_f1(log2f, "log2f"); }
-void ss_imp_roundf(void) { crt_math_f1(roundf, "roundf"); }
-void ss_imp_atan2f(void) { crt_math_f2(atan2f, "atan2f"); }
-void ss_imp_powf(void) { crt_math_f2(powf, "powf"); }
-void ss_imp_fmaxf(void) { crt_math_f2(fmaxf, "fmaxf"); }
-void ss_imp_fminf(void) { crt_math_f2(fminf, "fminf"); }
-void ss_imp_copysignf(void) { crt_math_f2(copysignf, "copysignf"); }
+void ss_imp_sinf(void) { crt_math_f1(sinf); }
+void ss_imp_cosf(void) { crt_math_f1(cosf); }
+void ss_imp_tanf(void) { crt_math_f1(tanf); }
+void ss_imp_asinf(void) { crt_math_f1(asinf); }
+void ss_imp_atanf(void) { crt_math_f1(atanf); }
+void ss_imp_expf(void) { crt_math_f1(expf); }
+void ss_imp_logf(void) { crt_math_f1(logf); }
+void ss_imp_log10f(void) { crt_math_f1(log10f); }
+void ss_imp_log2f(void) { crt_math_f1(log2f); }
+void ss_imp_roundf(void) { crt_math_f1(roundf); }
+void ss_imp_atan2f(void) { crt_math_f2(atan2f); }
+void ss_imp_powf(void) { crt_math_f2(powf); }
+void ss_imp_fmaxf(void) { crt_math_f2(fmaxf); }
+void ss_imp_fminf(void) { crt_math_f2(fminf); }
+void ss_imp_copysignf(void) { crt_math_f2(copysignf); }
 
 /* api-ms-win-crt-math!frexp: double frexp(double value xmm0, int *exp rdx): the mantissa in xmm0, the exponent written to the guest's int. */
 void ss_imp_frexp(void)
@@ -792,24 +765,13 @@ static int cxx_what(uint64_t obj, char *what, size_t cap)
     return cxx_read_cstr(ss_ld(obj + 8u, 8), what, cap);
 }
 
-/* nlohmann::detail::exception (Issue #3232): the bundled nlohmann keeps the std::exception base's _What at obj + 8 NULL, `const int id` at obj + 0x18
- * and a std::runtime_error m at obj + 0x20, read from the constructor of out_of_range in generators.vital.vital.dll. The message is the _What of m, so
- * the probe reads it only when m's own type name is .?AVruntime_error@std@@; any other layout gives no message. */
-static int cxx_nlohmann_what(uint64_t obj, char *what, size_t cap)
-{
-    char inner[CXX_TYPE_NAME_MAX];
-
-    if (!cxx_type_name(obj + 0x20u, inner, sizeof inner) || strcmp(inner, ".?AVruntime_error@std@@") != 0) return 0;
-    return cxx_what(obj + 0x20u, what, cap);
-}
-
 void ss_imp__CxxThrowException(void)
 {
     char name[CXX_TYPE_NAME_MAX], what[CXX_WHAT_MAX], why[CXX_WHY_MAX];
 
     if (!cxx_type_name(R[1], name, sizeof name))
         ss_stop("_CxxThrowException", "a C++ exception is thrown (型名不明): C++ exception unwinding is not modelled, the run stops here");
-    if (cxx_what(R[1], what, sizeof what) || (strstr(name, "@detail@nlohmann@@") != NULL && cxx_nlohmann_what(R[1], what, sizeof what)))
+    if (cxx_what(R[1], what, sizeof what))
         snprintf(why, sizeof why, "a C++ exception is thrown (type %s, what \"%s\"): C++ exception unwinding is not modelled, the run stops here", name, what);
     else
         snprintf(why, sizeof why, "a C++ exception is thrown (type %s): C++ exception unwinding is not modelled, the run stops here", name);
