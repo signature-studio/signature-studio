@@ -573,6 +573,36 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
     ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "Future(x64).dll") == 0) return 0;'],
     ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "テスト.vst3") == 0) return 0;'],
     ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "プラグイン(x64).dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "Plugins/Fruity/Effects/Foo/msvcp140.dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "Plugins/Other/Foo/msvcp140.dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "Serum/d3dcompiler_47.dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "Vendor\\\\d3dcompiler_47.dll") == 0) return 0;'],
+    ['lift/crates/ss-build/src/plugins.rs', 'let p = "Plugins\\\\Fruity\\\\Effects\\\\msvcp140.dll";'],
+    ['lift/crates/ss-build/src/plugins.rs', 'let p = "Plugins/Fruity/System32/msvcp140.dll";'],
+    [
+      'lift/runtime/ss_modules.c',
+      'if (strcmp(mod, "Plugins\\\\Other\\\\Windows\\\\System32\\\\msvcp140.dll") == 0) return 0;',
+    ],
+    [
+      'lift/runtime/ss_modules.c',
+      'if (strcmp(mod, "C:\\\\Program Files\\\\MyPlugin System32\\\\msvcp140.dll") == 0) return 0;',
+    ],
+    [
+      'lift/runtime/ss_modules.c',
+      'if (strcmp(mod, "C:\\\\Windows\\\\System32\\\\..\\\\Plugins\\\\msvcp140.dll") == 0) return 0;',
+    ],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "C:\\\\Windows\\\\System32\\\\vocodex_x64.dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "C:\\\\Windows\\\\System32\\\\FuturePlugin.dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "C:\\\\Windows\\\\System32\\\\vital.vst3") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'snprintf(buf, n, "%sSystem32\\\\msvcp140.dll", dir);'],
+    ['lift/crates/ss-build/src/plugins.rs', 'let p = format!("{dir}/Windows/System32/msvcp140.dll");'],
+    ['lift/crates/ss-build/src/plugins.rs', 'let p = format!("C:\\\\Windows\\\\System32\\\\{}msvcp140.dll", pfx);'],
+    ['lift/crates/ss-build/src/plugins.rs', 'let p = format!("msvcp{}140.dll", tag);'],
+    ['app/src/engine/loader.ts', 'const p = `${pluginDir}/Windows/System32/msvcp140.dll`;'],
+    ['app/src/engine/loader.ts', 'const p = `${pluginDir}System32/msvcp140.dll`;'],
+    ['app/src/engine/loader.ts', 'const p = `C:\\\\Windows\\\\System32\\\\${pfx}msvcp140.dll`;'],
+    ['app/src/engine/loader.ts', 'const p = `${pfx}msvcp140.dll`;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "C:msvcp140.dll") == 0) return 0;'],
     ['app/worker/index.ts', 'const bad = "FutureCustomPlugin.vst3";'],
     ['app/shared/asset-key.ts', 'const bad = "FutureCustomPlugin.vst3";'],
     ['lift/runtime/ss_win_dll_roster.inc', '"vocodex_x64.dll",'],
@@ -973,7 +1003,7 @@ test('L-141: diff-review allows legitimate generic runtime/lifter/app code, comm
       '@@ -10 +10,2 @@\n' +
       '+// Generic WGL 3.2 Core profile creation (replaces old vital.vst3 workaround)\n' +
       '+int ss_wgl_create_context_attribs(uint32_t hdc, const int *attribs) { return hdc && attribs ? 1 : 0; }\n' +
-      '+static const char *sys_dlls[] = { "opengl32.dll", "kernel32.dll", "(kernel32.dll)", "dll=kernel32.dll", "ucrtbase.dll", "vcruntime140_1.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "api-ms-win-appmodel-runtime-l1-1-2.dll", "d3d11.dll", "webview2loader.dll", ".dll", ".vst3", "%s.dll", "%.*s.vst3", "{}.{:x}.dll" };\n' +
+      '+static const char *sys_dlls[] = { "opengl32.dll", "kernel32.dll", "(kernel32.dll)", "dll=kernel32.dll", "C:\\\\Windows\\\\System32\\\\kernel32.dll", "C:/Windows/SysWOW64/msvcp140.dll", "C:\\\\Windows\\\\user32.dll", "System32\\\\opengl32.dll", "SysWOW64/d3d11.dll", "\\\\Windows\\\\System32\\\\imm32.dll", "%SystemRoot%\\\\System32\\\\secur32.dll", "%WINDIR%/SysWOW64/ucrtbase.dll", "ucrtbase.dll", "vcruntime140_1.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "api-ms-win-appmodel-runtime-l1-1-2.dll", "d3d11.dll", "webview2loader.dll", ".dll", ".vst3", "%s.dll", "%.*s.vst3", "{}.{:x}.dll" };\n' +
       'diff --git a/lift/runtime/ss_win.c b/lift/runtime/ss_win.c\n' +
       '+++ b/lift/runtime/ss_win.c\n' +
       '@@ -2 +2,2 @@\n' +

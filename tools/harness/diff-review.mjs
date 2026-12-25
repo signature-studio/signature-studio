@@ -517,7 +517,7 @@ const LEGACY_FL_SKIP_FILES = new Set([
   'tools/harness/diff-review.mjs',
 ]);
 
-// L-141: Added-lines-only ban on per-function, per-DLL, and per-plugin patches (ADR-018).
+// L-141: Net-new ban on per-function, per-DLL, and per-plugin patches (ADR-018).
 const L141_BANNED_ADD_PATH_RES = [
   /^lift\/harness\/hooks\//i,
   /^lift\/runtime\/ss_hle\.[ch]$/i,
@@ -558,7 +558,13 @@ const L141_DELPHI_CLASS_RE =
 const L141_TARGET_CODE_RE =
   /(vital\.vst3|ilvideo|iltools|quickfontcache|blend2d|flengine|elastique|dsp_ippv2|python312)|(?<![A-Za-z0-9])(serum|maximus|khs|vocodex|lameenc|ilsvg|sytrus|luxeverb)/gi;
 const L141_FRUITY_LITERAL_RE = /(?<![A-Za-z0-9])(fruity)/gi;
-const L141_DLL_OR_VST3_LITERAL_RE = /([^\s"'`/\\:*?<>|,;=]+?\.(?:dll|vst3))(?![A-Za-z0-9_])/gi;
+const L141_DLL_OR_VST3_EXT_RE = /\.(?:dll|vst3)(?![A-Za-z0-9_])/gi;
+const L141_DLL_STEM_STOP_RE = /[\s"'`/\\:*?<>|,;=]/;
+const L141_DLL_SCAN_PLACEHOLDER_RE =
+  /%%|\{\{|\}\}|\$\{[^{}]*\}|\{[^{}]*\}|%(?![Ss][Yy][Ss][Tt][Ee][Mm][Rr][Oo][Oo][Tt]%(?:[/\\]|$))(?:[-+ #0']{0,6}(?:\*|\d{1,4})?(?:\.(?:\*|\d{1,4}))?(?:hh|h|ll|l|j|z|t|L|I64|I32|I)?[diuoxXfFeEgGaAcspnS])/g;
+// Canonical Windows OS system directories only (no '..' traversal, no arbitrary parent segments).
+const L141_WINDOWS_SYSTEM_DIR_PREFIX_RE =
+  /(?:^|[\s=,;([{])(?:(?:[/\\]{2,4}\?[/\\]{1,2})?[A-Za-z]:[/\\]{1,2}windows(?:[/\\]{1,2}(?:system32|syswow64|sysnative))?|%(?:systemroot|windir)%(?:[/\\]{1,2}(?:system32|syswow64|sysnative))?)[/\\]{1,2}$|^(?:[/\\]{1,2}windows(?:[/\\]{1,2}(?:system32|syswow64|sysnative))?|(?:windows[/\\]{1,2})?(?:system32|syswow64|sysnative))[/\\]{1,2}$/i;
 // Strict exact-versioned Windows system DLL families (zero open alphabetic wildcards).
 const L141_WINDOWS_SYSTEM_DLL_FAMILIES_RE =
   /^(?:d3d(?:8|9|10|10_1|11|12)|d3d(?:10|12)core|d3d8thk|d3dcompiler_(?:3[3-9]|4[0-7])|d3dx(?:9_(?:2[4-9]|3\d|4[0-3])|10_(?:3[3-9]|4[0-3])|11_(?:42|43))|xaudio2_[0-9]|xinput(?:1_[1-4]|9_1_0|uap)|x3daudio1_[0-7]|xapofx1_[1-5]|xactengine[23]_[0-9]|msxml[2346]?|(?:atl|concrt|mfc|msvcm|msvcp|msvcr|vcomp)(?:60|70|71|80|90|100|110|120|140)|(?:msvcp|msvcr)120_app|msvcp140_(?:1|2|atomic_wait|codecvt_ids)|vcruntime140(?:_1|_threads)?)\.dll$/;
@@ -770,12 +776,30 @@ function normalizeDllMatch(raw = '') {
 }
 
 function stripFormatPlaceholdersForDllScan(lit = '') {
-  return String(lit ?? '')
-    .replace(/%%/g, ' ')
-    .replace(/\{\{|\}\}/g, ' ')
-    .replace(/\$\{[^{}]*\}/g, '')
-    .replace(/\{[^{}]*\}/g, '')
-    .replace(/%(?:[-+ #0']*(?:\*|\d+)?(?:\.(?:\*|\d+))?(?:hh|h|ll|l|j|z|t|L|I64|I32|I)?[diuoxXfFeEgGaAcspnS])/g, '');
+  const raw = String(lit ?? '');
+  if (!raw.includes('%') && !raw.includes('{') && !raw.includes('}')) {
+    return { raw, text: raw, origIdx: null };
+  }
+  let text = '';
+  const origIdx = [];
+  let last = 0;
+  for (const m of raw.matchAll(L141_DLL_SCAN_PLACEHOLDER_RE)) {
+    for (let i = last; i < m.index; i += 1) {
+      text += raw[i];
+      origIdx.push(i);
+    }
+    if (m[0] === '%%' || m[0] === '{{' || m[0] === '}}') {
+      text += ' ';
+      origIdx.push(m.index);
+    }
+    last = m.index + m[0].length;
+  }
+  for (let i = last; i < raw.length; i += 1) {
+    text += raw[i];
+    origIdx.push(i);
+  }
+  origIdx.push(raw.length);
+  return { raw, text, origIdx };
 }
 
 function maskBlockComments(src = '', { isRust = false, isC = false } = {}) {
@@ -1518,6 +1542,10 @@ function extractL141FullFileCodeAndLiterals(maskedText = '', { isRust = false, i
     if (!isRust && !isC && ch === '}' && (top === 'tpl' || top === '{')) {
       code += ch;
       ctx.pop();
+      if (top === 'tpl') {
+        curLit = '${}';
+        if (tplStack.length > 0) tplStack[tplStack.length - 1].text += '${}';
+      }
       lastCode = '}';
       continue;
     }
@@ -1721,6 +1749,10 @@ function stripAndTokenizeL141CodeLines(diffLines = [], { isRust = false, isC = f
       if (!isRust && !isC && ch === '}' && (top === 'tpl' || top === '{')) {
         code += ch;
         ctx.pop();
+        if (top === 'tpl') {
+          curLit = '${}';
+          if (tplStack.length > 0) tplStack[tplStack.length - 1].text += '${}';
+        }
         lastCode = '}';
         continue;
       }
@@ -1763,13 +1795,27 @@ function extractL141CodeTargets(
       }
     };
     const pushDll = (lit) => {
-      const scanLit = stripFormatPlaceholdersForDllScan(lit);
-      for (const m of scanLit.matchAll(L141_DLL_OR_VST3_LITERAL_RE)) {
-        const name = normalizeDllMatch(m[1]).toLowerCase();
-        const stem = name.replace(/\.(?:dll|vst3)$/i, '');
+      const { raw: rawLit, text: scanLit, origIdx } = stripFormatPlaceholdersForDllScan(lit);
+      const rawPos = (idx) => (origIdx ? origIdx[idx] : idx);
+      for (const m of scanLit.matchAll(L141_DLL_OR_VST3_EXT_RE)) {
+        const ext = m[0].toLowerCase();
+        let start = m.index;
+        while (start > 0 && !L141_DLL_STEM_STOP_RE.test(scanLit[start - 1])) start -= 1;
+        const rawMatched = scanLit.slice(start, m.index + ext.length);
+        const hasPathPrefix = start > 0 && /[/\\:]/.test(scanLit[start - 1]);
+        const name = normalizeDllMatch(rawMatched).toLowerCase();
+        const stem = name.slice(0, -ext.length);
         if (!stem || /^\.*$/.test(stem)) continue;
-        if (name.endsWith('.dll') && isAllowedWindowsSystemDll(name)) continue;
-        emit(name.endsWith('.vst3') ? `vst3:${name}` : `dll:${name}`);
+        const nameStart = start + (rawMatched.length - name.length);
+        const origStart = rawPos(nameStart);
+        const origEnd = rawPos(m.index + ext.length);
+        const hadAdjacentPlaceholder =
+          origIdx !== null &&
+          ((nameStart === 0 ? origStart > 0 : origStart !== rawPos(nameStart - 1) + 1) ||
+            rawLit.slice(origStart, origEnd).toLowerCase() !== name);
+        const isAllowedSysDir = !hasPathPrefix || L141_WINDOWS_SYSTEM_DIR_PREFIX_RE.test(rawLit.slice(0, origStart));
+        if (ext === '.dll' && !hadAdjacentPlaceholder && isAllowedSysDir && isAllowedWindowsSystemDll(name)) continue;
+        emit(ext === '.vst3' ? `vst3:${name}` : hasPathPrefix ? `dll-path:${name}` : `dll:${name}`);
       }
     };
     const pushPatches = (lit) => {
@@ -1816,7 +1862,7 @@ function extractL141CodeTargets(
       }
       const cleanLit = isSsBuild ? lit.replace(L141_SS_BUILD_GENERIC_FRUITY_RE, '') : lit;
       pushM(cleanLit, L141_FRUITY_LITERAL_RE, 'target');
-      pushDll(cleanLit);
+      pushDll(lit);
       pushPatches(cleanLit);
     }
     return out;
