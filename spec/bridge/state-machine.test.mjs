@@ -4299,7 +4299,13 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
         attempt++;
         interleavedComments.push(
           dispatchComment(
-            { target: 'worker', issue: 3254, attempt, model_tier: 'primary', idempotency_key: `worker:3254:${attempt}` },
+            {
+              target: 'worker',
+              issue: 3254,
+              attempt,
+              model_tier: 'primary',
+              idempotency_key: `worker:3254:${attempt}`,
+            },
             T0 - (80 - attempt) * 60_000,
           ),
           reportComment(
@@ -4321,7 +4327,11 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
       }),
       { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
     );
-    assert.equal(midRes.haltedReason, undefined, 'interleaved failures with intervening worker.pr_opened must not halt at 4');
+    assert.equal(
+      midRes.haltedReason,
+      undefined,
+      'interleaved failures with intervening worker.pr_opened must not halt at 4',
+    );
     assert.equal(
       midRes.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'primary'),
       true,
