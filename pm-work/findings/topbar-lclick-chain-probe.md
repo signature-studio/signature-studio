@@ -69,3 +69,96 @@
 {"display":{"width":3840,"height":2160,"dpr":2,"refreshHzTarget":120,"achievedFps":36.64,"cssWidth":1920,"cssHeight":1080,"rafFrames":2426,"rafSeconds":66.22,"presentFps":2.32},"name":"4k-dpr2","delivery":"a","servedHeadersMatch":true,"accessGate":true,"wireContentEncoding":"br","servedChecks":[{"reading":"wire","path":"/","status":200,"diffs":[]},{"reading":"wire","path":"/assets/manifest.json","status":200,"diffs":[]},{"reading":"wire","path":"/assets/ss-Oz/01%20DEDZII%20-%20NIGHT%20TERROR%20-%20FLEX%20Croak.a567f43183d7.ogg","status":200,"diffs":[]},{"reading":"worker","path":"/assets/manifest.json","status":200,"diffs":[]},{"reading":"worker","path":"/assets/ss-Oz/01%20DEDZII%20-%20NIGHT%20TERROR%20-%20FLEX%20Croak.a567f43183d7.ogg","status":200,"diffs":[]},{"reading":"wire-no-token","path":"/","status":403,"diffs":[]},{"reading":"wire-no-token","path":"/assets/manifest.json","status":403,"diffs":[]},{"reading":"worker-no-token","path":"/","status":403,"diffs":[]},{"reading":"worker-no-token","path":"/assets/manifest.json","status":403,"diffs":[]}],"scenarios":[{"id":"topbar/lclick-chain-probe","name":"topbar/lclick-chain-probe","area":"topbar","covers":[],"repeat":1,"displays":["4k-dpr1","4k-dpr2"],"expectFail":null,"expectStop":null,"expect":null,"ok":true,"pageErrors":0,"consoleErrors":0,"stuckToasts":0,"failedRequests":0,"dprOk":true,"ms":29723,"engineState":"engine-idle","engineStops":0,"engineStuckRunning":false,"engineRunningMaxMs":12810,"engineStop":null,"dumpRetries":0,"beginFrames":0,"beginFrameErrors":0,"canvasPresentedFrames":69,"presentFps":2.32,"startStalls":0,"engineLateWriteLost":0,"error":null,"notes":["tquickedittoolbarpanel-7 (TQuickEditToolbarPanel #7): input: no left-button line in lift/runtime; WM_LBUTTONDOWN in 1 out 1 (own lid 75: in 1 out 1); WM_LBUTTONUP in 1 out 1 (own lid: in 1 out 1); CreateWindow 0; new windows 0 (none); lines received 70","tquickedittoolbarpanel-8 (TQuickEditToolbarPanel #8): input: no left-button line in lift/runtime; WM_LBUTTONDOWN in 1 out 1 (own lid 76: in 1 out 1); WM_LBUTTONUP in 1 out 1 (own lid: in 1 out 1); CreateWindow 0; new windows 0 (none); lines received 83","tquickedittoolbarpanel-12 (TQuickEditToolbarPanel #12): input: no left-button line in lift/runtime; WM_LBUTTONDOWN in 1 out 1 (own lid 81: in 1 out 1); WM_LBUTTONUP in 1 out 1 (own lid: in 1 out 1); CreateWindow 0; new windows 0 (none); lines received 75"],"details":[],"display":"4k-dpr2","results":[{"part":"tquickedittoolbarpanel-7","found":true,"lid":75,"cls":"TQuickEditToolbarPanel","n":7,"rect":{"x":2066,"y":0,"w":312,"h":82},"centre":{"x":2222,"y":41},"dpr":2,"counts":{"input":null,"down":{"in":1,"out":1,"partIn":1,"partOut":1},"up":{"in":1,"out":1,"partIn":1,"partOut":1},"createWindow":0},"opened":[],"leftOpen":0,"log":{"from":4232,"to":4302,"received":70,"limited":false,"lines":4},"wndproc":["wndproc: in DispatchMessageW 0x7f99012c lid=75 cls=\"TQuickEditToolbarPanel\" style=0x56000000 ex=0x10000 parent=0x7f9900d4 WM_LBUTTONDOWN wp=0x1 lp=0x29009c","wndproc: out DispatchMessageW 0x7f99012c lid=75 cls=\"TQuickEditToolbarPanel\" style=0x56000000 ex=0x10000 parent=0x7f9900d4 WM_LBUTTONDOWN wp=0x1 lp=0x29009c ret=0","wndproc: in DispatchMessageW 0x7f99012c lid=75 cls=\"TQuickEditToolbarPanel\" style=0x56000000 ex=0x10000 parent=0x7f9900d4 WM_LBUTTONUP wp=0 lp=0x29009c","wndproc: out DispatchMessageW 0x7f99012c lid=75 cls=\"TQuickEditToolbarPanel\" style=0x56000000 ex=0x10000 parent=0x7f9900d4 WM_LBUTTONUP wp=0 lp=0x29009c ret=0"],"createWindow":[]},{"part":"tquickedittoolbarpanel-8","found":true,"lid":76,"cls":"TQuickEditToolbarPanel","n":8,"rect":{"x":602,"y":0,"w":392,"h":82},"centre":{"x":798,"y":41},"dpr":2,"counts":{"input":null,"down":{"in":1,"out":1,"partIn":1,"partOut":1},"up":{"in":1,"out":1,"partIn":1,"partOut":1},"createWindow":0},"opened":[],"leftOpen":0,"log":{"from":4307,"to":4390,"received":83,"limited":false,"lines":4},"wndproc":["wndproc: in DispatchMessageW 0x7f990130 lid=76 cls=\"TQuickEditToolbarPanel\" style=0x56000000 ex=0x10000 parent=0x7f9900d4 WM_LBUTTONDOWN wp=0x1 lp=0x2900c4","wndproc: out DispatchMessageW 0x7f990130 lid=76 cls=\"TQuickEditToolbarPanel\" style=0x56000000 ex=0x10000 parent=0x7f9900d4 WM_LBUTTONDOWN wp=0x1 lp=0x2900c4 ret=0","wndproc: in DispatchMessageW 0x7f990130 lid=76 cls=\"TQuickEditToolbarPanel\" style=0x56000000 ex=0x10000 parent=0x7f9900d4 WM_LBUTTONUP wp=0 lp=0x2900c4","wndproc: out DispatchMessageW 0x7f990130 lid=76 cls=\"TQuickEditToolbarPanel\" style=0x56000000 ex=0x10000 parent=0x7f9900d4 WM_LBUTTONUP wp=0 lp=0x2900c4 ret=0"],"createWindow":[]},{"part":"tquickedittoolbarpanel-12","found":true,"lid":81,"cls":"TQuickEditToolbarPanel","n":12,"rect":{"x":1530,"y":0,"w":192,"h":80},"centre":{"x":1626,"y":40},"dpr":2,"counts":{"input":null,"down":{"in":1,"out":1,"partIn":1,"partOut":1},"up":{"in":1,"out":1,"partIn":1,"partOut":1},"createWindow":0},"opened":[],"leftOpen":0,"log":{"from":4395,"to":4470,"received":75,"limited":false,"lines":4},"wndproc":["wndproc: in DispatchMessageW 0x7f990144 lid=81 cls=\"TQuickEditToolbarPanel\" style=0x56000000 ex=0x10000 parent=0x7f9900d4 WM_LBUTTONDOWN wp=0x1 lp=0x280060","wndproc: out DispatchMessageW 0x7f990144 lid=81 cls=\"TQuickEditToolbarPanel\" style=0x56000000 ex=0x10000 parent=0x7f9900d4 WM_LBUTTONDOWN wp=0x1 lp=0x280060 ret=0","wndproc: in DispatchMessageW 0x7f990144 lid=81 cls=\"TQuickEditToolbarPanel\" style=0x56000000 ex=0x10000 parent=0x7f9900d4 WM_LBUTTONUP wp=0 lp=0x280060","wndproc: out DispatchMessageW 0x7f990144 lid=81 cls=\"TQuickEditToolbarPanel\" style=0x56000000 ex=0x10000 parent=0x7f9900d4 WM_LBUTTONUP wp=0 lp=0x280060 ret=0"],"createWindow":[]}],"stuckIds":[]}],"error":null,"expectFail":[]}
 12:31:33 rows 2, accepted true
 ```
+
+## 追記（Issue #3187）: 左ボタンの押下区間の内訳
+
+#3149 の記録では、押下後の trace が途中で切れていた（window-api の行と、UP の wndproc の中の他のメッセージの行を捨てていた）。この追記では、探針の抽出を広げ、押下の区間の行を名前ごとに数えた。判定は入れていない。`ok` の条件（3 部品の発見と `engine-idle`）、既存シナリオ、`expectFail`、`covers`、製品コード（`app/`・`lift/`）は変えていない。作業の基点の HEAD は `82e55606`。
+
+### 数え方の変更
+
+- 増分: `window.__app.engineLogSince(押下前の受信行数)` で押下後の行を読む（従来は TRACE の正規表現で行を絞っていた）。`lost` は、ログの上限で page が保持しなくなった行数（この実行ではどちらの表示も 0）。
+- 区間: 部品自身の `WM_LBUTTONDOWN` の in 行から、部品自身の `WM_LBUTTONUP` の out 行まで（両端を含む）。UP の out が増分に無ければ増分の末尾まで（この実行では 6 回とも UP の out が増分にあった）。
+- 区間の行を次の 3 つに分けて数える。window-api は行頭の `window-api: <名前>` の名前ごと。wndproc は `メッセージ名 phase lid=<lid>` ごと（名前の無いメッセージは `msg=0x...`）。その他は行頭の語ごと。
+- 区間の後の行は、行数（`after`）だけを数える。
+- 出力: 名前ごとの数を、1 行 400 文字以内の行に分けて `log` へ出す（作業者ログは 1 行 2000 文字で切られる）。
+
+### 結果（この実行の出力から）
+
+区間の wndproc の内訳（表 A）は、キーを最初に出た順に並べた。同じ行のキーの数は、区間の中で出た行の数。
+
+| 表示 | 部品（lid） | 区間の行数 | 区間の後の行数 | window-api（名前 数） | wndproc（項目） | その他 | 受信行数 |
+|---|---|---|---|---|---|---|---|
+| 4k-dpr1 | #7（75） | 19 | 1 | ReleaseCapture 2、SetCapture 1、GetPropW 2 | 11 項目（表 A-1） | hit 1 | 70 |
+| 4k-dpr1 | #8（76） | 22 | 6 | ReleaseCapture 2、SetCapture 1、GetCursorPos 1、GetPropW 2 | 13 項目（表 A-2） | hit 1 | 83 |
+| 4k-dpr1 | #12（81） | 19 | 1 | ReleaseCapture 2、SetCapture 1、GetPropW 2 | 11 項目（表 A-1 の lid を 81 に読む） | hit 1 | 75 |
+| 4k-dpr2 | #7（75） | 19 | 1 | ReleaseCapture 2、SetCapture 1、GetPropW 2 | 11 項目（表 A-1） | hit 1 | 69 |
+| 4k-dpr2 | #8（76） | 22 | 6 | ReleaseCapture 2、SetCapture 1、GetCursorPos 1、GetPropW 2 | 13 項目（表 A-2） | hit 1 | 83 |
+| 4k-dpr2 | #12（81） | 19 | 1 | ReleaseCapture 2、SetCapture 1、GetPropW 2 | 11 項目（表 A-1 の lid を 81 に読む） | hit 1 | 75 |
+
+表 A-1（#7 は lid 75、#12 は lid 81。両表示で同じ）:
+
+- `WM_LBUTTONDOWN in` 1、`msg=0xb004 in lid=17` 1、`msg=0xb004 def lid=17` 1、`msg=0xb004 out lid=17` 1、`WM_LBUTTONDOWN def` 1、`WM_LBUTTONDOWN out` 1、`WM_LBUTTONUP in` 1、`WM_CAPTURECHANGED in` 2、`WM_CAPTURECHANGED out` 2、`WM_LBUTTONUP def` 1、`WM_LBUTTONUP out` 1（いずれも部品の lid）
+
+表 A-2（#8、lid 76。両表示で同じ）:
+
+- 表 A-1 の 11 項目（lid を 76 に読む）に加え、`msg=0xb03f in lid=5` 1、`msg=0xb03f out lid=5` 1（lid 5 は部品の lid ではない）。計 13 項目。
+
+### 読み取り（判定はしない）
+
+- 両表示で、各部品の window-api と wndproc の内訳は一致した。区間の行数は 6 回とも同じ（19・22・19）。受信行数は #7 だけ表示ごとに違った（70 と 69）。
+- 区間の中に、部品自身の `WM_LBUTTONDOWN` と `WM_LBUTTONUP` の in と out がそれぞれ 1 回ずつあった（表 A の部品の lid の行）。UP の out は増分にあり、区間は閉じていた。
+- 区間の中の window-api は、`SetCapture` が 1、`ReleaseCapture` が 2。部品の wndproc には `WM_CAPTURECHANGED` が in と out で各 2 回届いた。どの呼び出しがどの行を出したかは、この数からは言わない。
+- 名前の無いメッセージ（`msg=0xb004` は 3 部品すべての区間に lid 17 で、`msg=0xb03f` は #8 だけ lid 5 で出た）。名前表に無いため、この探針は意味を付けていない。
+- 区間の後の行は 1・6・1 行で、その名前は数えていない。新しいウィンドウは 0、`CreateWindow` の行は 0（#3149 の記録と同じ）。
+- その他の行は、各部品の区間に `hit` が 1 行あるだけ。左ボタンの入力行は、この探針でも記録されない（`lift/runtime` に無い）。
+
+### 制約
+
+- 押下は部品ごと・表示ごとに 1 回だけ（#3149 と同じ）。再現の回数と押下の順序の影響は確かめていない。
+- 区間の中の行の順序は、キーの最初の出現順だけを示す。`WM_CAPTURECHANGED` が ReleaseCapture のどちらの呼び出しの後に出たかは、この数からは分からない。
+- 区間の後の行の名前、`lid 17` と `lid 5` の window の正体は、この探針では見ていない。
+
+### 実行
+
+実行の前に、作業者の環境で `npm --prefix app run build`（`app/dist`）を行った（`lift/out-app/bundle` は既存のものを使った。`lift/crates/` は変えていない）。実行は `node tools/e2e/run.mjs --only topbar/lclick-chain-probe`。
+
+#### 実行の出力（改変なし、JSON 行 2 本を除く）
+
+JSON 行（表示ごとの結果、各 9 KB 前後）は省略した。その中の `results` の数は上の表と一致する。
+
+```text
+20:16:29 seeded 626 objects, 623077604 bytes, into the local bucket
+20:16:30 delivery a: wrangler dev --local on http://127.0.0.1:45813, the page on http://127.0.0.1:38337 (Access in front)
+20:16:30 served headers {"match":true,"accessGate":true,"wireContentEncoding":"br"}
+20:16:33 4k-dpr1 (DPR 1): the page started
+20:17:02 4k-dpr1 (DPR 1): project open (state engine-idle)
+20:17:16   topbar/lclick-chain-probe: tquickedittoolbarpanel-7 (DPR 1, lid 75): interval 19 lines (UP out in the increment; 1 lines after it); lines received 70
+20:17:16   topbar/lclick-chain-probe: tquickedittoolbarpanel-7 (DPR 1, lid 75) window-api: ReleaseCapture 2, SetCapture 1, GetPropW 2
+20:17:16   topbar/lclick-chain-probe: tquickedittoolbarpanel-7 (DPR 1, lid 75) wndproc: WM_LBUTTONDOWN in lid=75 1, msg=0xb004 in lid=17 1, msg=0xb004 def lid=17 1, msg=0xb004 out lid=17 1, WM_LBUTTONDOWN def lid=75 1, WM_LBUTTONDOWN out lid=75 1, WM_LBUTTONUP in lid=75 1, WM_CAPTURECHANGED in lid=75 2, WM_CAPTURECHANGED out lid=75 2, WM_LBUTTONUP def lid=75 1, WM_LBUTTONUP out lid=75 1
+20:17:16   topbar/lclick-chain-probe: tquickedittoolbarpanel-7 (DPR 1, lid 75) other: hit 1
+20:17:21   topbar/lclick-chain-probe: tquickedittoolbarpanel-8 (DPR 1, lid 76): interval 22 lines (UP out in the increment; 6 lines after it); lines received 83
+20:17:21   topbar/lclick-chain-probe: tquickedittoolbarpanel-8 (DPR 1, lid 76) window-api: ReleaseCapture 2, SetCapture 1, GetCursorPos 1, GetPropW 2
+20:17:21   topbar/lclick-chain-probe: tquickedittoolbarpanel-8 (DPR 1, lid 76) wndproc: WM_LBUTTONDOWN in lid=76 1, msg=0xb004 in lid=17 1, msg=0xb004 def lid=17 1, msg=0xb004 out lid=17 1, WM_LBUTTONDOWN def lid=76 1, WM_LBUTTONDOWN out lid=76 1, WM_LBUTTONUP in lid=76 1, WM_CAPTURECHANGED in lid=76 2, WM_CAPTURECHANGED out lid=76 2, msg=0xb03f in lid=5 1, msg=0xb03f out lid=5 1, WM_LBUTTONUP def lid=76 1, WM_LBUTTONUP out lid=76 1
+20:17:21   topbar/lclick-chain-probe: tquickedittoolbarpanel-8 (DPR 1, lid 76) other: hit 1
+20:17:27   topbar/lclick-chain-probe: tquickedittoolbarpanel-12 (DPR 1, lid 81): interval 19 lines (UP out in the increment; 1 lines after it); lines received 75
+20:17:27   topbar/lclick-chain-probe: tquickedittoolbarpanel-12 (DPR 1, lid 81) window-api: ReleaseCapture 2, SetCapture 1, GetPropW 2
+20:17:27   topbar/lclick-chain-probe: tquickedittoolbarpanel-12 (DPR 1, lid 81) wndproc: WM_LBUTTONDOWN in lid=81 1, msg=0xb004 in lid=17 1, msg=0xb004 def lid=17 1, msg=0xb004 out lid=17 1, WM_LBUTTONDOWN def lid=81 1, WM_LBUTTONDOWN out lid=81 1, WM_LBUTTONUP in lid=81 1, WM_CAPTURECHANGED in lid=81 2, WM_CAPTURECHANGED out lid=81 2, WM_LBUTTONUP def lid=81 1, WM_LBUTTONUP out lid=81 1
+20:17:27   topbar/lclick-chain-probe: tquickedittoolbarpanel-12 (DPR 1, lid 81) other: hit 1
+20:17:27 topbar/lclick-chain-probe (4k-dpr1, DPR 1): ok true, engine engine-idle, errors 0/0/0, stuck 0, 24279 ms
+20:17:27 4k-dpr2 (DPR 2): the page started
+20:17:57 4k-dpr2 (DPR 2): project open (state engine-idle)
+20:18:10   topbar/lclick-chain-probe: tquickedittoolbarpanel-7 (DPR 2, lid 75): interval 19 lines (UP out in the increment; 1 lines after it); lines received 69
+20:18:10   topbar/lclick-chain-probe: tquickedittoolbarpanel-7 (DPR 2, lid 75) window-api: ReleaseCapture 2, SetCapture 1, GetPropW 2
+20:18:10   topbar/lclick-chain-probe: tquickedittoolbarpanel-7 (DPR 2, lid 75) wndproc: WM_LBUTTONDOWN in lid=75 1, msg=0xb004 in lid=17 1, msg=0xb004 def lid=17 1, msg=0xb004 out lid=17 1, WM_LBUTTONDOWN def lid=75 1, WM_LBUTTONDOWN out lid=75 1, WM_LBUTTONUP in lid=75 1, WM_CAPTURECHANGED in lid=75 2, WM_CAPTURECHANGED out lid=75 2, WM_LBUTTONUP def lid=75 1, WM_LBUTTONUP out lid=75 1
+20:18:10   topbar/lclick-chain-probe: tquickedittoolbarpanel-7 (DPR 2, lid 75) other: hit 1
+20:18:15   topbar/lclick-chain-probe: tquickedittoolbarpanel-8 (DPR 2, lid 76): interval 22 lines (UP out in the increment; 6 lines after it); lines received 83
+20:18:15   topbar/lclick-chain-probe: tquickedittoolbarpanel-8 (DPR 2, lid 76) window-api: ReleaseCapture 2, SetCapture 1, GetCursorPos 1, GetPropW 2
+20:18:15   topbar/lclick-chain-probe: tquickedittoolbarpanel-8 (DPR 2, lid 76) wndproc: WM_LBUTTONDOWN in lid=76 1, msg=0xb004 in lid=17 1, msg=0xb004 def lid=17 1, msg=0xb004 out lid=17 1, WM_LBUTTONDOWN def lid=76 1, WM_LBUTTONDOWN out lid=76 1, WM_LBUTTONUP in lid=76 1, WM_CAPTURECHANGED in lid=76 2, WM_CAPTURECHANGED out lid=76 2, msg=0xb03f in lid=5 1, msg=0xb03f out lid=5 1, WM_LBUTTONUP def lid=76 1, WM_LBUTTONUP out lid=76 1
+20:18:15   topbar/lclick-chain-probe: tquickedittoolbarpanel-8 (DPR 2, lid 76) other: hit 1
+20:18:21   topbar/lclick-chain-probe: tquickedittoolbarpanel-12 (DPR 2, lid 81): interval 19 lines (UP out in the increment; 1 lines after it); lines received 75
+20:18:21   topbar/lclick-chain-probe: tquickedittoolbarpanel-12 (DPR 2, lid 81) window-api: ReleaseCapture 2, SetCapture 1, GetPropW 2
+20:18:21   topbar/lclick-chain-probe: tquickedittoolbarpanel-12 (DPR 2, lid 81) wndproc: WM_LBUTTONDOWN in lid=81 1, msg=0xb004 in lid=17 1, msg=0xb004 def lid=17 1, msg=0xb004 out lid=17 1, WM_LBUTTONDOWN def lid=81 1, WM_LBUTTONDOWN out lid=81 1, WM_LBUTTONUP in lid=81 1, WM_CAPTURECHANGED in lid=81 2, WM_CAPTURECHANGED out lid=81 2, WM_LBUTTONUP def lid=81 1, WM_LBUTTONUP out lid=81 1
+20:18:21   topbar/lclick-chain-probe: tquickedittoolbarpanel-12 (DPR 2, lid 81) other: hit 1
+20:18:21 topbar/lclick-chain-probe (4k-dpr2, DPR 2): ok true, engine engine-idle, errors 0/0/0, stuck 0, 23880 ms
+20:18:21 rows 2, accepted true
+```

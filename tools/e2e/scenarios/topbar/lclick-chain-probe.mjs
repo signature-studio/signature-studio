@@ -1,9 +1,11 @@
-// topbar/lclick-chain-probe (Issue #3149): where the chain of a left click stops, at three top-bar parts on the 4k-dpr1 and 4k-dpr2 displays: TQuickEditToolbarPanel #7, #8 and #12 (the parts of Issue #3111).
+// topbar/lclick-chain-probe (Issue #3149, #3187): where the chain of a left click stops, at three top-bar parts on the 4k-dpr1 and 4k-dpr2 displays: TQuickEditToolbarPanel #7, #8 and #12 (the parts of Issue #3111).
 // Each part is probed as topbar/rclick-chain-probe does, with the left button: its centre is clicked with a real mouse (guest.click), 1200 ms are waited, and the new windows are closed.
 // The window table is read again just before the click (the baseline of the new windows). The window-API trace is on from before the click (off again at the end).
 // The chain's stages: the input (no line: lift/runtime writes an input line for the right button only, ss_input.c note_rbutton, so the left button's input is not counted), the wndproc: in and out
 // lines of WM_LBUTTONDOWN and WM_LBUTTONUP (out carries ret; the lid tells whether the part's own window procedure got the message), the window-api CreateWindow lines, and the new windows.
-// results keep the wndproc: lines of the left button (60 at most, whole lines) and the CreateWindow lines (180 characters each). At the log's limit (ENGINE_LOG_LIMIT lines) the increment is read from the last 20000 lines, as rclick-chain-probe does.
+// The interval (#3187): from the part's own WM_LBUTTONDOWN in line to its WM_LBUTTONUP out line (both included). Its lines are counted by window-api name and by wndproc: message (with phase and lid), and the other lines by their first word.
+// The increment is read by engineLogSince (the count before the click), so a trimmed log (ENGINE_LOG_LIMIT lines) keeps it right; `lost` counts the lines the page no longer keeps.
+// Results keep the left button's wndproc: lines (60 at most, whole lines) and the CreateWindow lines (180 characters each). The counts are logged in lines of at most COUNT_LINE_CHARS characters (a worker log line is cut at 2000 characters).
 // A probe: it covers no feature and judges no effect. ok needs the three parts found with an area and the engine engine-idle; the new windows do not change ok.
 import { defineScenario } from '../../lib/scenario.mjs';
 import { absoluteRect } from '../../lib/dump.mjs';
@@ -13,50 +15,97 @@ import { findPart, partOf } from '../../lib/topbar.mjs';
 
 const PARTS = ['tquickedittoolbarpanel-7', 'tquickedittoolbarpanel-8', 'tquickedittoolbarpanel-12'];
 const WAIT_MS = 1200;
-const ENGINE_LOG_LIMIT = 50000;
-const TAIL_LINES = -20000;
 const WNDPROC_MAX = 60;
 const LINE_CHARS = 180;
-/** the engine's trace lines (its stderr, kept with the `[err] ` prefix): the wndproc: lines of WM_LBUTTONDOWN and WM_LBUTTONUP (in and out) and the window-api CreateWindow lines */
-const TRACE = /^(?:\[err\] )?(?:wndproc: (?:in|out) .* WM_LBUTTON(?:DOWN|UP) wp=|window-api: CreateWindow)/;
-/** one wndproc: line of a left button message (lift/runtime/ss_win.c, ss_win_trace_wndproc): its phase, its window's lid, its message, and its ret (out lines only) */
-const LBUTTON = /^wndproc: (in|out) .* lid=(\d+) .* (WM_LBUTTON(?:DOWN|UP)) wp=\S+ lp=\S+(?: ret=(\S+))?$/;
+const COUNT_LINE_CHARS = 400;
+const LEFT_MESSAGES = ['WM_LBUTTONDOWN', 'WM_LBUTTONUP'];
+/** one window-api: line (window-api: <name> <argument> ...): its name */
+const WINDOW_API = /^window-api: (\S+)/;
+/** one wndproc: line (lift/runtime/ss_win.c, ss_win_trace_wndproc): its phase, its window's lid, and its message (msg=0x... when the message has no name); out lines carry ret, which is not read */
+const WNDPROC = /^wndproc: (in|out|def) \S+ \S+ lid=(\d+) cls=".*?" style=\S+ ex=\S+ parent=\S+ (\S+) wp=\S+ lp=\S+(?: ret=\S+)?$/;
 
 const short = (l) => String(l).slice(0, LINE_CHARS);
 
-/** the engine log's length and count (every line received) before the left click */
-const mark = (guest) => guest.ev('({ length: window.__app.engineLog().length, total: window.__app.engineCount() })');
+/** the engine's line count (every line received) before the left click */
+const mark = (guest) => guest.ev('window.__app.engineCount()').then(Number);
 
-/** the engine log's length and count now, and its trace lines from the mark: from the last 20000 lines when the log is at its limit (then, too, the lines of earlier parts can be in them) */
+/** the engine's lines received since the mark, the count now, and how many lines the page no longer keeps (lost) */
 async function increment(guest, from) {
-  const read = `(() => { const log = window.__app.engineLog(); const limited = ${from.length} >= ${ENGINE_LOG_LIMIT} || log.length >= ${ENGINE_LOG_LIMIT}; const start = limited ? ${TAIL_LINES} : ${from.length}; return { length: log.length, total: window.__app.engineCount(), limited, lines: log.slice(start).filter((l) => ${TRACE}.test(String(l))) }; })()`;
-  const r = await guest.ev(read);
-  return { length: Number(r.length), received: Number(r.total) - from.total, limited: r.limited === true, lines: r.lines.map((l) => String(l).replace(/^\[err\] /, '')) };
+  const r = await guest.ev(`(() => { const s = window.__app.engineLogSince(${from}); return { lines: s.lines, lost: s.lost, total: window.__app.engineCount() }; })()`);
+  const total = Number(r.total);
+  return { total, received: total - from, lost: Number(r.lost), lines: r.lines.map((l) => String(l).replace(/^\[err\] /, '')) };
 }
 
-/** one wndproc: line of a left button message, parsed (null for any other line) */
-function lbutton(line) {
-  const m = LBUTTON.exec(line);
-  return m === null ? null : { phase: m[1], lid: Number(m[2]), msg: m[3], ret: m[4] ?? null };
+/** one wndproc: line, parsed (null for any other line) */
+function wndproc(line) {
+  const m = WNDPROC.exec(line);
+  return m === null ? null : { phase: m[1], lid: Number(m[2]), msg: m[3] };
 }
 
-/** the counts of the increment's lines: WM_LBUTTONDOWN and WM_LBUTTONUP by phase, in all and in the part's own window (its lid), and the CreateWindow lines */
+/** the click's interval: from the part's own WM_LBUTTONDOWN in line to its WM_LBUTTONUP out line (`to` is the last line when that UP out is not in the increment); null without an own DOWN in line */
+function interval(rows, lid) {
+  const from = rows.findIndex((r) => r !== null && r.phase === 'in' && r.msg === 'WM_LBUTTONDOWN' && r.lid === lid);
+  if (from < 0) return null;
+  const up = rows.findIndex((r, i) => i > from && r !== null && r.phase === 'out' && r.msg === 'WM_LBUTTONUP' && r.lid === lid);
+  return { from, to: up < 0 ? rows.length - 1 : up, closed: up >= 0 };
+}
+
+/** the entries [key, count] of the keys, in the order of their first appearance */
+function byKey(keys) {
+  const m = new Map();
+  for (const k of keys) m.set(k, (m.get(k) ?? 0) + 1);
+  return [...m];
+}
+
+/** the counts of the increment's lines: the left button's DOWN and UP lines (in and out, all windows and the part's own), the CreateWindow lines, and the interval's lines by window-api name, by wndproc: message, phase and lid, and by the first word of the other lines */
 function tally(lines, lid) {
-  const rows = lines.map(lbutton).filter((r) => r !== null);
+  const rows = lines.map(wndproc);
   const stage = (msg) => {
-    const count = (phase, own) => rows.filter((r) => r.msg === msg && r.phase === phase && (!own || r.lid === lid)).length;
+    const count = (phase, own) => rows.filter((r) => r !== null && r.msg === msg && r.phase === phase && (!own || r.lid === lid)).length;
     return { in: count('in', false), out: count('out', false), partIn: count('in', true), partOut: count('out', true) };
   };
+  const span = interval(rows, lid);
+  const inside = span === null ? [] : lines.slice(span.from, span.to + 1);
+  const windowApi = [];
+  const wnd = [];
+  const other = [];
+  inside.forEach((line, i) => {
+    const api = WINDOW_API.exec(line);
+    const row = rows[span.from + i];
+    if (api) windowApi.push(api[1]);
+    else if (row) wnd.push(`${row.msg} ${row.phase} lid=${row.lid}`);
+    else other.push(line.split(/[:\s]/, 1)[0] || '(blank)');
+  });
   return {
-    input: null,
+    span: span === null ? null : { lines: inside.length, closed: span.closed, after: lines.length - span.to - 1 },
     down: stage('WM_LBUTTONDOWN'),
     up: stage('WM_LBUTTONUP'),
     createWindow: lines.filter((l) => l.startsWith('window-api: CreateWindow')).length,
+    windowApi: byKey(windowApi),
+    wndproc: byKey(wnd),
+    other: byKey(other),
   };
 }
 
-/** one part: its place, the left click at its centre with the trace on, the counts of the increment, and the new windows (closed after the record) */
-async function probe(guest, slug) {
+/** the entries as lines of at most COUNT_LINE_CHARS characters: `label: key n, key n`, with a continuation line for the rest */
+function packed(label, entries) {
+  if (entries.length === 0) return [`${label}: none`];
+  const out = [];
+  let cur = '';
+  for (const [k, n] of entries) {
+    const piece = `${k} ${n}`;
+    if (cur !== '' && cur.length + piece.length + 2 > COUNT_LINE_CHARS) {
+      out.push(cur);
+      cur = '';
+    }
+    cur = cur === '' ? piece : `${cur}, ${piece}`;
+  }
+  out.push(cur);
+  return out.map((l, i) => `${label}${i === 0 ? '' : ' (cont.)'}: ${l}`);
+}
+
+/** one part: its place, the left click at its centre with the trace on, the counts of the increment (logged by lines), and the new windows (closed after the record) */
+async function probe(guest, slug, log) {
   const spec = partOf(slug);
   const t = await windowTable(guest);
   const hit = findPart(t, spec);
@@ -77,13 +126,21 @@ async function probe(guest, slug) {
   const fresh = await newWindows(guest, base);
   const opened = [...fresh.pops, ...fresh.others];
   const left = await closeNew(guest, base);
-  const wnd = inc.lines.filter((l) => LBUTTON.test(l));
-  const note = `${label}: input: no left-button line in lift/runtime; WM_LBUTTONDOWN in ${counts.down.in} out ${counts.down.out} (own lid ${hit.lid}: in ${counts.down.partIn} out ${counts.down.partOut}); WM_LBUTTONUP in ${counts.up.in} out ${counts.up.out} (own lid: in ${counts.up.partIn} out ${counts.up.partOut}); CreateWindow ${counts.createWindow}; new windows ${opened.length} (${opened.map((w) => `lid ${w.lid} ${w.cls}`).join(', ') || 'none'}); lines received ${inc.received}${inc.limited ? '; engine log at its limit (last 20000 lines)' : ''}`;
+  const head = `${slug} (DPR ${dpr}, lid ${hit.lid})`;
+  const spanText = counts.span === null
+    ? 'no own WM_LBUTTONDOWN in line, so no interval'
+    : `interval ${counts.span.lines} lines (UP out ${counts.span.closed ? 'in' : 'not in'} the increment; ${counts.span.after} lines after it)`;
+  log(`${head}: ${spanText}; lines received ${inc.received}${inc.lost > 0 ? `, lost ${inc.lost}` : ''}`);
+  for (const l of packed(`${head} window-api`, counts.windowApi)) log(l);
+  for (const l of packed(`${head} wndproc`, counts.wndproc)) log(l);
+  for (const l of packed(`${head} other`, counts.other)) log(l);
+  const note = `${label}: input: no left-button line in lift/runtime; WM_LBUTTONDOWN in ${counts.down.in} out ${counts.down.out} (own lid ${hit.lid}: in ${counts.down.partIn} out ${counts.down.partOut}); WM_LBUTTONUP in ${counts.up.in} out ${counts.up.out} (own lid: in ${counts.up.partIn} out ${counts.up.partOut}); CreateWindow ${counts.createWindow}; new windows ${opened.length} (${opened.map((w) => `lid ${w.lid} ${w.cls}`).join(', ') || 'none'}); ${spanText}; lines received ${inc.received}${inc.lost > 0 ? `; lines lost ${inc.lost}` : ''}`;
+  const leftLines = inc.lines.filter((l) => LEFT_MESSAGES.includes(wndproc(l)?.msg));
   const row = {
     part: slug, found: true, lid: hit.lid, cls: spec.cls, n: spec.n, rect, centre, dpr,
     counts, opened: opened.map((w) => ({ lid: w.lid, cls: w.cls })), leftOpen: left.length,
-    log: { from: from.length, to: inc.length, received: inc.received, limited: inc.limited, lines: inc.lines.length },
-    wndproc: wnd.slice(0, WNDPROC_MAX),
+    log: { from, to: inc.total, received: inc.received, lost: inc.lost, lines: inc.lines.length },
+    wndproc: leftLines.slice(0, WNDPROC_MAX),
     createWindow: inc.lines.filter((l) => l.startsWith('window-api: CreateWindow')).map(short),
   };
   return { found: true, note, row };
@@ -93,10 +150,10 @@ export default defineScenario({
   id: 'topbar/lclick-chain-probe',
   covers: [],
   displays: ['4k-dpr1', '4k-dpr2'],
-  async run({ guest }) {
+  async run({ guest, log }) {
     const parts = [];
     try {
-      for (const slug of PARTS) parts.push(await probe(guest, slug));
+      for (const slug of PARTS) parts.push(await probe(guest, slug, log));
     } finally {
       await guest.ev('window.__app.windowApiTrace(false)');
     }
