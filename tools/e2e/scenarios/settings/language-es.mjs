@@ -6,8 +6,6 @@ export default defineScenario({
   id: 'settings/language-es',
   covers: ["settings/language/es"],
   displays: ["4k-dpr1"],
-  expectFail: "new",
-  expectStop: "new",
   ownPage: true,
   run(ctx) {
     return S.languageRun(ctx, 2);

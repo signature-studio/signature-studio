@@ -1,6 +1,7 @@
 // visual/theme-dedzii-light-edge-probe: a diagnosis, not a judgement (Issue #2423): ok is always true. The Settings window (F10) under the four light themes
 // (Dedzii Light, Light pear, Light tangerine, PPRIIME Light) and under two controls (DEDZII, the dark sibling of Dedzii Light; PPRIIME Dark, the dark sibling of PPRIIME Light). No theme's edge is recorded as passing in the repository
 // (the theme edges all carry expectFail 'new' or #2074), so the control's own sharp value in the notes shows whether it passes.
+// Issue #3236: the same reading under the languages de and es (the default theme), with English (the start language) as the control; a language starts with ensure({ language }).
 // The 12 luminances of the top side are in the notes, from the outside (index 0) to the inside (index 11): index 4-5 are the 2 device px above the top edge,
 // index 6-9 the 4 device px below it. The frame of sideReading (index 4 to 9 that differ from both plateaus by more than 8) is written by index.
 // After each run, the top-level windows (other than the Settings window) that cross the 6 device px above the top edge (index 0-5, over the window's width) are listed
@@ -13,12 +14,16 @@ import { sleep } from '../../lib/flow.mjs';
 import { EDGE_MIN_CONTRAST, THEMES, currentDpr, edgeReadings, ensure, openWindow, sideProfile } from '../../lib/visual.mjs';
 
 const TARGETS = [['dedzii-light', false], ['light-pear', false], ['light-tangerine', false], ['dedzii', true], ['ppriime-light', false], ['ppriime-dark', true]];
+// Issue #3236: the languages de and es (the default theme), with English (the start language) as the control. English comes last, so the page is left in the start language.
+const LANGUAGE_TARGETS = [['de', false], ['es', false], ['en', true]];
 const themeName = (slug) => THEMES.find(([s]) => s === slug)[1];
 const rounded = (r) => ({ x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.w), h: Math.round(r.h) });
 const roundProfile = (p) => (p ? p.map((v) => Math.round(v)) : null);
 const median = (a) => { const s = [...a].sort((p, q) => p - q); return s[Math.floor(s.length / 2)]; };
 const BAND_PX = 6;
 const DARK_STEP = 8;
+// the same value as EDGE_UNCHANGED_DELTA of lib/visual.mjs (not exported)
+const UNCHANGED_DELTA = 1;
 
 /** the outer band of a side: the BAND_PX device px outside the side, over the side's length */
 function bandOf(side, r) {
@@ -40,10 +45,15 @@ function bandCrossers(wins, w, side = 'top') {
     .map((x) => ({ ...x, samples: side === 'top' ? x.x <= mx && mx < x.x + x.w : x.y <= my && my < x.y + x.h }));
 }
 
-function frameIndices(p) {
+/** the frame's indices as sideReading counts them: an outside pixel that stayed as it was before the window opened (when the inside changed) is not a frame */
+function frameIndices(p, before) {
   const outer = median(p.slice(0, 4)), inner = median(p.slice(8, 12));
+  const hasBefore = Array.isArray(before) && before.length === p.length && p.slice(6).some((v, k) => Math.abs(v - before[6 + k]) > UNCHANGED_DELTA);
   const out = [];
-  for (let i = 4; i <= 9; i++) if (Math.abs(p[i] - outer) > 8 && Math.abs(p[i] - inner) > 8) out.push(i);
+  for (let i = 4; i <= 9; i++) {
+    if (hasBefore && i < 6 && Math.abs(p[i] - before[i]) <= UNCHANGED_DELTA) continue;
+    if (Math.abs(p[i] - outer) > 8 && Math.abs(p[i] - inner) > 8) out.push(i);
+  }
   return out;
 }
 
@@ -73,8 +83,11 @@ function ownerOf(closed, open, settingsOpen) {
   return '判定不能';
 }
 
-async function measure(ctx, theme) {
-  const did = await ensure(ctx, { theme });
+/** one measurement: `start` is the theme or the language the row is set to (ensure), then the Settings window is opened and closed.
+ * The judgement reads the picture taken before the window opened as its base (as languageEdge does), so the numbers match the scenario that fails. */
+async function measure(ctx, start) {
+  const did = await ensure(ctx, start);
+  const before = await picture(ctx.guest);
   const w = await openWindow(ctx.guest, 'tmidiform');
   let m, stillOpen;
   try {
@@ -82,10 +95,12 @@ async function measure(ctx, theme) {
     const pic = await picture(ctx.guest);
     const wins = await ctx.guest.windows();
     w.lid = wins.find((x) => isSettings(x, w))?.lid;
+    // edgeReadings reads the base only when both pictures have the same size; frameIndices follows it so the indices match the judgement
+    const sameSize = before.w === pic.w && before.h === pic.h;
     const raw = sideProfile(pic, w.rect, 'top');
     const left = sideProfile(pic, w.rect, 'left');
-    const idx = raw ? frameIndices(raw) : [];
-    const e = edgeReadings(pic, w.rect);
+    const idx = raw ? frameIndices(raw, sameSize ? sideProfile(before, w.rect, 'top') : null) : [];
+    const e = edgeReadings(pic, w.rect, before);
     m = {
       did, cls: w.cls, rect: rounded(w.rect), dpr: await currentDpr(ctx.guest),
       top: roundProfile(raw), reading: e.sides.top, frameIndices: idx, placement: raw ? placement(idx) : 'no outside to read',
@@ -152,7 +167,7 @@ function notesOf(label, name, m) {
       ? `${label} top side, 12 luminances from the outside (index 0) to the inside (index 11): [${m.top.join(', ')}]`
       : `${label} top side: no outside to read (null profile)`,
     r.measured
-      ? `${label} top judgement: contrast ${r.contrast}, frame ${r.frame}, band ${r.band}, sharp ${r.sharp} (criteria: |contrast| >= ${EDGE_MIN_CONTRAST}, frame <= 2, band <= 2)`
+      ? `${label} top judgement: contrast ${r.contrast}, frame ${r.frame}, band ${r.band}, sharp ${r.sharp} (criteria: |contrast| >= ${EDGE_MIN_CONTRAST}, frame <= 2, band <= 2; base: the picture before the window opened)`
       : `${label} top judgement: not measured`,
     `${label} top frame at index ${m.frameIndices.join(', ') || '-'}: ${m.placement}`,
     ...bandNotes(label, 'top', m.rect, m.crossers, m.windows),
@@ -161,21 +176,24 @@ function notesOf(label, name, m) {
 }
 
 async function run(ctx) {
-  const notes = [], themes = [];
-  for (const [slug, control] of TARGETS) {
-    const name = themeName(slug);
+  const notes = [], rows = [];
+  const targets = [
+    ...TARGETS.map(([slug, control]) => ({ slug, control, name: themeName(slug), start: { theme: themeName(slug) } })),
+    ...LANGUAGE_TARGETS.map(([code, control]) => ({ slug: code, control, name: `language ${code}`, start: { language: code } })),
+  ];
+  for (const { slug, control, name, start } of targets) {
     const label = control ? `control ${slug}` : slug;
     try {
-      const m = await measure(ctx, name);
-      themes.push({ theme: name, slug, control, ...m });
+      const m = await measure(ctx, start);
+      rows.push({ name, slug, control, ...m });
       notes.push(...notesOf(label, name, m));
     } catch (err) {
       const message = String(err?.message ?? err);
-      themes.push({ theme: name, slug, control, error: message });
+      rows.push({ name, slug, control, error: message });
       notes.push(`${label} (${name}): not measured: ${message.slice(0, 300)}`);
     }
   }
-  return { ok: true, engineState: (await ctx.guest.state().catch(() => null))?.state ?? null, notes, results: { themes } };
+  return { ok: true, engineState: (await ctx.guest.state().catch(() => null))?.state ?? null, notes, results: { rows } };
 }
 
 export default defineScenario({
