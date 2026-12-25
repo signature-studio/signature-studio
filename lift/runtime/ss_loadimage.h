@@ -1,18 +1,21 @@
-/* The virtual LoadImageW for the one call the guest makes: user32!LoadImageW(hInst, name, IMAGE_CURSOR, 32, 32, LR_SHARED)
+/* The virtual LoadImageW and LoadImageA: user32!LoadImageW(hInst, name, type, cx, cy, fuLoad) for the forms the guest uses
  * (docs/decisions/0061-virtual-load-image.md; the pages read and the source of every number are listed there and in
- * docs/investigations/loadimage-caller.md). Same convention as ss_imports.h: arguments in R[1] (rcx), R[2] (rdx), R[8] (r8),
+ * docs/investigations/loadimage-caller.md). LoadImageA answers an integer identifier as LoadImageW does and a name string with NULL
+ * and ERROR_CALL_NOT_IMPLEMENTED (ss_loadimage.c). Same convention as ss_imports.h: arguments in R[1] (rcx), R[2] (rdx), R[8] (r8),
  * R[9] (r9), the fifth and sixth at [rsp+0x28] and [rsp+0x30] (ss_arg, ss_env.h); the Win32 return value in R[0]; the guest
  * return address stays on the stack for the caller's ret. Stateless: a handle is a pure function of the arguments.
  *
  * Nothing is read from the host: no cursor, no theme, no mouse setting, no display. The only data read is the guest's own PE
  * resource directory, to check that an RT_GROUP_CURSOR exists (ss_res.h). No cursor image or hot spot is read.
  *
- * Two forms are answered:
- *  (a) hInst NULL, name MAKEINTRESOURCE(one of the 14 standard IDC_ identifiers the guest loads): the handle of that cursor in
+ * Answered:
+ *  (a) hInst NULL, IMAGE_CURSOR 32x32, name MAKEINTRESOURCE(one of the 18 standard IDC_ identifiers): the handle of that cursor in
  *      ss_cursor.h (the same one LoadCursorW(NULL, IDC_ARROW) gives for IDC_ARROW);
+ *  (a') hInst NULL, IMAGE_ICON 0 or 32, name MAKEINTRESOURCE(one of the 7 standard IDI_ identifiers): the handle of that icon (ss_cursor.h);
  *  (b) hInst the lifted DLL (0x400000), name MAKEINTRESOURCE(32762..32767) (RT_GROUP_CURSOR ids of the DLL): a handle in the
  *      region below.
- * Every other argument stops the run through ss_stop (ss_env.h): "fle: LoadImageW: <why>" and abort(). A value is never made up. */
+ * An identifier of (a) or (a') that is not one of those names returns NULL and ERROR_RESOURCE_TYPE_NOT_FOUND (no stop). Every other
+ * argument stops the run through ss_stop (ss_env.h): "fle: LoadImageW: <why>" and abort(). A value is never made up. */
 #ifndef SS_LOADIMAGE_H
 #define SS_LOADIMAGE_H
 
@@ -59,6 +62,8 @@
 /* user32!LoadImageW: HANDLE f(HINSTANCE hInst rcx, LPCWSTR name rdx, UINT type r8, int cx r9, int cy [rsp+0x28], UINT fuLoad
  * [rsp+0x30]). */
 void ss_imp_LoadImageW(void);
+/* user32!LoadImageA: the same arguments; an integer resource is LoadImageW's, a name string fails (ERROR_CALL_NOT_IMPLEMENTED). */
+void ss_imp_LoadImageA(void);
 
 /* Inspection (for tests and tools; pure). The handle that LoadImageW answers for a DLL cursor id (0 when that id is not
  * answered), and the id of a handle of that region that LoadImageW answers (0 when h is not such a handle). */

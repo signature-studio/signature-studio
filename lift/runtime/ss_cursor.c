@@ -1,25 +1,38 @@
-/* The virtual standard cursor (docs/decisions/0059-virtual-cursors.md; the pages read are listed there and in
- * docs/investigations/loadcursor-caller.md). Stateless. The fourteen standard identifiers are answered; every other argument stops the run
- * through ss_stop (ss_env.h). Nothing here reads the host: no cursor, no theme, no mouse setting, no display, no resource
- * file, no clock, no thread. */
+/* The virtual standard cursor and icon (docs/decisions/0059-virtual-cursors.md; the pages read are listed there and in
+ * docs/investigations/loadcursor-caller.md). Stateless. The standard identifiers are answered; an identifier that is not one of them
+ * returns NULL with ERROR_RESOURCE_TYPE_NOT_FOUND. Every other argument stops the run through ss_stop (ss_env.h). Nothing here reads the
+ * host: no cursor, no theme, no mouse setting, no display, no resource file, no clock, no thread. */
 #include <stdint.h>
-#include <stdio.h>
 
 #include "ss_runtime.h"
 #include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_res.h"
 #include "ss_cursor.h"
 #include "ss_monitor.h"
 
-/* The fourteen identifiers of the guest's LoadCursorW(NULL, ...) and LoadImageW(NULL, ...) calls (decision 0061). */
+/* The eighteen identifiers of the standard cursors (ss_cursor.h): the guest's LoadCursorW(NULL, ...) and LoadImageW(NULL, ...) calls (decision 0061). */
 static const uint32_t image_ids[] = {
     SS_CURSOR_IDC_ARROW, SS_CURSOR_IDC_IBEAM, SS_CURSOR_IDC_WAIT, SS_CURSOR_IDC_CROSS, SS_CURSOR_IDC_UPARROW,
-    SS_CURSOR_IDC_SIZENWSE, SS_CURSOR_IDC_SIZENESW, SS_CURSOR_IDC_SIZEWE, SS_CURSOR_IDC_SIZENS, SS_CURSOR_IDC_SIZEALL,
-    SS_CURSOR_IDC_NO, SS_CURSOR_IDC_HAND, SS_CURSOR_IDC_APPSTARTING, SS_CURSOR_IDC_HELP,
+    SS_CURSOR_IDC_SIZE, SS_CURSOR_IDC_ICON, SS_CURSOR_IDC_SIZENWSE, SS_CURSOR_IDC_SIZENESW, SS_CURSOR_IDC_SIZEWE,
+    SS_CURSOR_IDC_SIZENS, SS_CURSOR_IDC_SIZEALL, SS_CURSOR_IDC_NO, SS_CURSOR_IDC_HAND, SS_CURSOR_IDC_APPSTARTING,
+    SS_CURSOR_IDC_HELP, SS_CURSOR_IDC_PIN, SS_CURSOR_IDC_PERSON,
+};
+
+/* The seven standard icons (ss_cursor.h). */
+static const uint32_t icon_ids[] = {
+    SS_ICON_IDI_APPLICATION, SS_ICON_IDI_HAND, SS_ICON_IDI_QUESTION, SS_ICON_IDI_EXCLAMATION, SS_ICON_IDI_ASTERISK,
+    SS_ICON_IDI_WINLOGO, SS_ICON_IDI_SHIELD,
 };
 
 static uint64_t std_handle(uint32_t idc)
 {
     return SS_CURSOR_HANDLE_BASE + 4u * (uint64_t)(idc - SS_CURSOR_IDC_ARROW + 1u);
+}
+
+static uint64_t icon_handle(uint32_t idi)
+{
+    return SS_ICON_HANDLE_BASE + 4u * (uint64_t)(idi - SS_ICON_IDI_APPLICATION + 1u);
 }
 
 uint64_t ss_cursor_handle_of(uint32_t idc)
@@ -46,6 +59,24 @@ uint32_t ss_cursor_image_idc_of(uint64_t h)
     return 0;
 }
 
+uint64_t ss_cursor_icon_handle_of(uint32_t idi)
+{
+    size_t i;
+    for (i = 0; i < sizeof icon_ids / sizeof icon_ids[0]; i++) {
+        if (icon_ids[i] == idi) return icon_handle(idi);
+    }
+    return 0;
+}
+
+uint32_t ss_cursor_icon_idi_of(uint64_t h)
+{
+    size_t i;
+    for (i = 0; i < sizeof icon_ids / sizeof icon_ids[0]; i++) {
+        if (h == icon_handle(icon_ids[i])) return icon_ids[i];
+    }
+    return 0;
+}
+
 /* The form of the handles that LoadImageW answers for a module's cursor (decisions 0061 and 0104). This file does not use the module that makes them (the source test of tests/cursor.rs
  * forbids it), so the numbers are written here and tests/wall_c1.rs pins them to the constants of the other module's header: base 0x7FDA0000, stride 0x1000 per real module
  * (index 0 = the lifted DLL, 1..SHARED_MODULE_REALMODS = a real module), 4 * (id - 32762 + 1) with id 32762 ..= 32767. SHARED_MODULE_REALMODS is the RM_MAX of ss_realmod.c (512 since Issue #1573; 192 since Issue #1379; 16 since the G9-c step; it was 8, and the
@@ -62,7 +93,7 @@ int ss_cursor_is_shared_handle(uint64_t h)
 {
     uint64_t off, q;
 
-    if (ss_cursor_image_idc_of(h) != 0) return 1;
+    if (ss_cursor_image_idc_of(h) != 0 || ss_cursor_icon_idi_of(h) != 0) return 1;
     if (h <= SHARED_MODULE_BASE) return 0;
     off = h - SHARED_MODULE_BASE;
     if (off / SHARED_MODULE_STRIDE > SHARED_MODULE_REALMODS || off % 4u != 0) return 0;
@@ -81,11 +112,13 @@ uint32_t ss_cursor_idc_of(uint64_t h)
  * failure; "The LoadCursor function loads the cursor resource only if it has not been loaded; otherwise, it retrieves the
  * handle to the existing resource" (one handle for every call). Learn (About Cursors): IDC_ARROW is MAKEINTRESOURCE(32512);
  * LoadCursor "always uses LR_SHARED internally regardless of the instance parameter", so the handle is shared and is not
- * passed to DestroyCursor by its owner. The fourteen standard identifiers are answered (ss_cursor_image_handle_of; IDC_ARROW is
+ * passed to DestroyCursor by its owner. The eighteen standard identifiers are answered (ss_cursor_image_handle_of; IDC_ARROW is
  * the one of the first guest call sites, IDC_HAND the one of HeartCore.core_64, Issue #3077).
+ * An identifier that is not one of them returns NULL and sets ERROR_RESOURCE_TYPE_NOT_FOUND (1813, Issue #3388): the page gives no
+ * failure value for it, so the code is a choice; the run is not stopped.
  * A non-NULL hInstance needs the resources of a module (the guest's other call sites do that, with a string name); a string
- * name and another identifier are not answered: all stop. The whole 64 bits of rcx and rdx are compared (a value of rdx that
- * has bits above the low 16 is a pointer to a name, not an identifier: Learn IS_INTRESOURCE). The last error is left alone. */
+ * name is not answered: it stops. The whole 64 bits of rcx and rdx are compared (a value of rdx that
+ * has bits above the low 16 is a pointer to a name, not an identifier: Learn IS_INTRESOURCE). The last error is left alone on success. */
 /* Decision 0125 (PROVISIONAL), wall 54: a non-NULL hInstance loads the cursor of the guest's own resources by name or ordinal (ss_res.c; a weak reference: a build without it keeps the stop below). */
 extern int ss_cursor_load_named(const char *api, uint64_t inst, uint64_t name, uint64_t *handle) __attribute__((weak));
 
@@ -93,7 +126,6 @@ void ss_imp_LoadCursorW(void)
 {
     static const char api[] = "LoadCursorW";
     uint64_t inst = R[1], name = R[2], h;
-    char why[160];
 
     if (inst != 0) {
         if (ss_cursor_load_named == NULL) ss_stop(api, "hInstance is not NULL: cursor resources of a module are not implemented (decision 0059; only the standard identifiers are answered)");
@@ -104,8 +136,9 @@ void ss_imp_LoadCursorW(void)
     if ((name >> 16) != 0) ss_stop(api, "lpCursorName is a pointer to a name, not an integer identifier: not answered (decision 0059)");
     h = ss_cursor_image_handle_of((uint32_t)name);
     if (h == 0) {
-        snprintf(why, sizeof why, "lpCursorName MAKEINTRESOURCE(%u) is not one of the fourteen standard cursors (IDC_*): not answered (decision 0059)", (unsigned)name);
-        ss_stop(api, why);
+        ss_set_last_error(SS_ERROR_RESOURCE_TYPE_NOT_FOUND);
+        R[0] = 0;
+        return;
     }
     R[0] = h;
 }
