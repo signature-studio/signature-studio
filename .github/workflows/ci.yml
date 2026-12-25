@@ -3,7 +3,7 @@
 # workflow_call is used ONLY by dispatch.yml (target=dependabot-ci, L-110): github.event_name is then
 # `issue_comment` and every job runs trusted `main` code against the validated Dependabot head.
 name: ci
-run-name: "ci ${{ github.event_name }} #${{ github.event.pull_request.number || inputs.pr || 0 }} ${{ github.event.pull_request.head.sha || inputs.head_sha || github.sha }}"
+run-name: "ci ${{ github.event_name }}${{ github.event_name == 'merge_group' && format(':{0}', github.event.action) || '' }} #${{ github.event.pull_request.number || inputs.pr || 0 }} ${{ github.event.pull_request.head.sha || inputs.head_sha || github.event.merge_group.head_sha || github.sha }}"
 on:
   push:
     branches:
@@ -15,6 +15,7 @@ on:
   merge_group:
     types:
       - checks_requested
+      - destroyed
     branches:
       - main
   workflow_call:
@@ -37,12 +38,12 @@ permissions:
   contents: read
   pull-requests: read
 concurrency:
-  group: ci-${{ github.event_name == 'issue_comment' && format('dependabot-{0}', inputs.pr) || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'issue_comment' }}
+  group: ci-${{ github.event_name == 'issue_comment' && format('dependabot-{0}', inputs.pr) || (github.event_name == 'merge_group' && format('merge-group-{0}', github.event.merge_group.head_sha || github.sha)) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'issue_comment' || (github.event_name == 'merge_group' && github.event.action == 'destroyed' && github.event.reason != 'merged') }}
 jobs:
   scope:
     name: Detect Scope
-    if: github.event_name != 'issue_comment'
+    if: github.event_name != 'issue_comment' && !(github.event_name == 'merge_group' && github.event.action == 'destroyed')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -81,7 +82,7 @@ jobs:
         run: bash tools/harness/verify-push-merge-group.sh
   audit-expect-fail-scan:
     name: Scan E2E expectFail Marks (Zero-Token)
-    if: github.event_name != 'issue_comment'
+    if: github.event_name != 'issue_comment' && !(github.event_name == 'merge_group' && github.event.action == 'destroyed')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -133,7 +134,7 @@ jobs:
     name: Audit E2E expectFail (Live GitHub)
     needs:
       - audit-expect-fail-scan
-    if: github.event_name != 'issue_comment'
+    if: github.event_name != 'issue_comment' && !(github.event_name == 'merge_group' && github.event.action == 'destroyed')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -398,7 +399,7 @@ jobs:
       - build-engine
       - resolve-dependabot
       - verify-dependabot-engine
-    if: always() && !cancelled()
+    if: always() && !cancelled() && !(github.event_name == 'merge_group' && github.event.action == 'destroyed')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -433,7 +434,7 @@ jobs:
   e2e:
     name: Tier-1 E2E (${{ matrix.name }})
     needs: plan
-    if: "!cancelled() && needs.plan.outputs.mode != '' && needs.plan.outputs.mode != 'none' && needs.plan.outputs.skip_tier1 != 'true'"
+    if: "!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.mode != '' && needs.plan.outputs.mode != 'none' && needs.plan.outputs.skip_tier1 != 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -482,7 +483,7 @@ jobs:
   perf-gate:
     name: Tier-1 Perf Gate (L-105)
     needs: plan
-    if: "!cancelled() && needs.plan.outputs.mode != '' && needs.plan.outputs.mode != 'none' && needs.plan.outputs.skip_tier1 != 'true'"
+    if: "!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.mode != '' && needs.plan.outputs.mode != 'none' && needs.plan.outputs.skip_tier1 != 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -509,7 +510,7 @@ jobs:
       - tier0
       - e2e
       - perf-gate
-    if: always() && !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    if: always() && !cancelled() && (github.event_name == 'pull_request' || (github.event_name == 'merge_group' && github.event.action != 'destroyed'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -531,7 +532,7 @@ jobs:
       - verify-dependabot-engine
       - e2e
       - perf-gate
-    if: always() && !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    if: always() && !cancelled() && (github.event_name == 'pull_request' || (github.event_name == 'merge_group' && github.event.action != 'destroyed'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
