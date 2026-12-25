@@ -1,11 +1,14 @@
 #!/usr/bin/env node
-// tools/plugin-run/vital-state-null.mjs (Issue #3263): a diagnosis, not a check. The engine (real browser, real WASM bundle) opens the default project (Welcome > Default),
-// inserts Vital from the Plugin picker (F8), and saves the project to OPFS with Save As (Ctrl+Shift+S): save A. It plays for PLAY_MS, stops, and saves again under
-// another name: save B. Both .flp files are read back from OPFS (window.__app.readSaved) and not reopened (Ctrl+O shows the trial window).
-// For each save the event 213 Vital JSON (the Fruity Wrapper state, chunk 53) is read: its top-level keys, the settings values by type, the null keys (the first 20)
-// and the non-null keys (all); the audio state (quantaWhilePlaying, nonSilentQuanta); the engine log lines about Vital, and the lines with NaN, an exception or a warning.
-// Stdout is the report. ok is true only when the script runs to its end without an exception: a null value, a missing Vital or a missing save is recorded, not an error.
-// Not changed here: the engine (the NaN count is a separate Issue), the product code and the earlier verification scripts (plugin-run/flp.mjs is read only).
+// tools/plugin-run/vital-state-null.mjs (Issue #3273, the diagnosis behind Issue #3145): where the null values of the Vital state come from. A diagnosis, not a check.
+// The engine (a real browser, the ss-Oz bundle, vite preview) opens the default project (Welcome > Default). Then the scene (d) project of plugin-run (run.mjs sceneProjectFor, Vital as a
+// channel rack generator with its Fruity Wrapper preset from the bundle's seedPack; the Plugin picker is not used) is opened over it (run.mjs openProjectInDialog, waitForProjectLoad).
+// Right after the project has loaded, File > Save as (File > #5, e2e menuPath) writes save A, and the Save window must show before the next step. The play is PLAY_MS (Space starts, Space stops),
+// then save B. Both .flp files are read back from OPFS (window.__app.readSaved), and the event 213 Vital JSON (the Fruity Wrapper state) of each is analysed: per save the finite and null
+// counts of the settings and the first NULL_HEAD null keys; the difference between save A and save B; the engine log lines about Vital, the NaN/exception/warning lines, and the audio state.
+// verdict: (a) save A has null and save B has none; (b) save A has none and save B has null; (c) both have null; otherwise neither save has null.
+// ok is true only when both saves were read back and their Vital state was analysed. The null counts do not decide it. A trial window (TInAppShopForm) is recorded when it shows,
+// then closed with Escape as tools/e2e/lib/file.mjs writeAndWait does (the saved file was not listed while it stayed open).
+// Not changed here: the engine, the product code, run.mjs and flp.mjs (imported only).
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -13,6 +16,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Cdp, freePort, launchChrome, shutdown, sleep } from '../boot-check/cdp.mjs';
 import { stageAssets } from '../boot-check/stage-assets.mjs';
 import { EV_PLUGIN_PARAMS, parseFlp } from './flp.mjs';
+import { isProblemsWindow, openProjectInDialog, resolveNames, sceneProjectFor, wasmReadRe, waitForProjectLoad } from './run.mjs';
+import { menuPath } from '../e2e/lib/common.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..');
@@ -20,26 +25,24 @@ const appDir = path.join(repo, 'app');
 const BUNDLE = 'ss-Oz';
 const bundleDir = path.join(repo, 'lift', 'out-app', 'bundle', 'raw', BUNDLE);
 const brDir = path.join(repo, 'lift', 'out-app', 'bundle', 'br', BUNDLE);
+const roots = ['host-extra', 'host'].map((d) => path.join(repo, 'lift', 'out-app', d, 'resources'));
+const PLUGIN = 'Vital';
 const PLAY_MS = 3000;
 const WAIT_LIMIT_MS = 180000;
 const POLL_MS = 1000;
 const CDP_TIMEOUT_MS = 20000;
 const QUIET_MS = 4000;
-const WAIT_EACH_MS = 6000;
-const TRIES = 3;
-const PICKER_MS = 15000;
-const AFTER_INSERT_MS = 20000;
+const WASM_WAIT_MS = 60000;
+const PROJECT_LOAD_MS = 90000;
+const SAVE_DIALOG_MS = 15000;
 const SAVE_MS = 40000;
-const NULL_HEAD = 20;
+const NULL_HEAD = 10;
 const LINE_HEAD = 10;
 const LINE_MAX = 300;
-const PLUGIN_LIST = 'TPlugListForm';
 const WELCOME = 'TWelcomeWizard';
 const SHOP = 'TInAppShopForm';
-const VITAL = /Vital/i;
 const VITAL_LINE = /vital/i;
 const FAULT_LINE = /\bNaN\b|\bnan\b|exception|warning|\bwarn/i;
-const DRAW_LINE = /^(?:\[err\] )?window-api: (TextOutW|ExtTextOutW|DrawTextW) hdc=(\S+) x=(-?\d+) y=(-?\d+) c=(\d+) units=(.*)$/;
 const SCENE_ROOM_W = 1836;
 const SCENE_ROOM_H = 1056;
 const SCENE_VIEW_START = { width: 2176, height: 1092 };
@@ -59,7 +62,7 @@ const ISOLATION = [
   '--force-color-profile=srgb', '--disable-lcd-text',
 ];
 
-const SNAPSHOT = `(() => { const a = window.__app ?? null; return { state: a ? a.state : null, error: a && a.error ? a.error : null, exit: a && a.exit ? { reason: a.exit.reason, code: a.exit.code } : null }; })()`;
+const SNAPSHOT = `(() => { const a = window.__app ?? null; return { state: a ? a.state : null, error: a && a.error ? a.error : null, exit: a && a.exit ? { reason: a.exit.reason, code: a.exit.code } : null, imageReads: a ? a.imageReads : [] }; })()`;
 const AUDIO = `(() => { const a = window.__app?.audio; if (!a) return null; const d = a.detail(); return { quantaWhilePlaying: d.quantaWhilePlaying, nonSilentQuanta: d.nonSilentQuanta, ctxState: d.ctxState, status: d.status }; })()`;
 const SCENE_ROOM = `(() => { const s = document.getElementById('stage').getBoundingClientRect(); return { sw: s.width, sh: s.height, iw: window.innerWidth, ih: window.innerHeight }; })()`;
 const SCENE_GEOMETRY = `(() => { const r = document.getElementById('desktop').getBoundingClientRect(); const g = window.__app.screen.guest; return { x: r.x, y: r.y, w: r.width, h: r.height, gw: g.width, gh: g.height }; })()`;
@@ -69,10 +72,8 @@ const SAVE_DIALOG_OPEN = "Boolean(window.__app?.fileDlg?.open || document.getEle
 const FX_OK_POINT = "(() => { const e = document.getElementById('fx-ok'); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()";
 const FOCUS_DESKTOP = "document.getElementById('desktop')?.focus({ preventScroll: true }); true";
 const ENGINE_LOG = 'window.__app.engineLog()';
-const ENGINE_COUNT = 'window.__app.engineCount()';
 // the functions below take their values as arguments (Runtime.callFunctionOn), so no value is written into the text of an expression
 const SET_SAVE_NAME_FN = 'function (name) { const i = document.getElementById("fx-filename"); if (!i) return false; i.value = name; i.dispatchEvent(new Event("input")); return true; }';
-const ENGINE_LOG_SINCE_FN = 'function (since) { return window.__app.engineLogSince(since).lines; }';
 const READ_SAVED_B64_FN = 'async function (opfsPath) { const u = new Uint8Array(await window.__app.readSaved(opfsPath)); let s = ""; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); }';
 
 const log = (s) => process.stdout.write(`${s}\n`);
@@ -85,15 +86,6 @@ function parseWindows(text) {
     const title = /title "([^"]*)"/.exec(m[6]);
     return { lid: Number(m[1]), x: Number(m[2]), y: Number(m[3]), w: Number(m[4]), h: Number(m[5]), cls: names ? names[1] : '', title: title ? title[1] : '' };
   });
-}
-
-/** one drawn text of a window-API trace line: the point (x, y) of the DC and the text decoded from its UTF-16 units; null for another line */
-function drawOf(line) {
-  const m = DRAW_LINE.exec(String(line));
-  if (!m) return null;
-  const units = m[6].split(' truncated')[0].trim();
-  const text = units === '' ? '' : units.split(' ').map((u) => String.fromCharCode(parseInt(u, 16))).join('');
-  return { x: Number(m[3]), y: Number(m[4]), text };
 }
 
 /** the Vital state of one event 213 (the Fruity Wrapper state, Issue #3145's layout): its JSON text, or null when the data is not a Fruity Wrapper holding Vital; a throw when the layout is broken */
@@ -154,27 +146,77 @@ function vitalStatesOf(flp) {
   return out;
 }
 
-/** the facts of a parsed Vital state: the top-level keys, the settings values by type, the null keys (the first NULL_HEAD) and the non-null keys (all) */
+/** the first Vital state of a project that parses as JSON with a settings object: { index, state, notes } (state null when there is none); notes say why an event 213 was not used */
+function firstVitalOf(flp) {
+  const notes = [];
+  for (const v of vitalStatesOf(flp)) {
+    const at = v.index ?? '-';
+    if (v.error) {
+      notes.push(`event 213 (index ${at}): ${v.error}`);
+      continue;
+    }
+    let state = null;
+    try {
+      state = JSON.parse(v.json);
+    } catch (e) {
+      notes.push(`event 213 (index ${at}): the JSON does not parse: ${clip(e.message)}`);
+      continue;
+    }
+    if (state && typeof state === 'object' && state.settings && typeof state.settings === 'object' && !Array.isArray(state.settings)) {
+      return { index: v.index, state, notes };
+    }
+    notes.push(`event 213 (index ${at}): no settings object`);
+  }
+  if (notes.length === 0) notes.push('no event 213 Vital state');
+  return { index: null, state: null, notes };
+}
+
+/** the facts of a parsed Vital state's settings: the count of each kind of value (finite number, null, other, and the other kinds by type) and the first NULL_HEAD null keys */
 function factsOf(state) {
-  const topKeys = state && typeof state === 'object' ? Object.keys(state) : [];
-  const settings = state && typeof state.settings === 'object' && state.settings !== null && !Array.isArray(state.settings) ? state.settings : null;
-  const entries = Object.entries(settings ?? {});
-  const types = { number: 0, null: 0, string: 0, boolean: 0, other: 0 };
-  for (const [, v] of entries) {
-    if (v === null) types.null++;
-    else if (typeof v === 'number') types.number++;
-    else if (typeof v === 'string') types.string++;
-    else if (typeof v === 'boolean') types.boolean++;
-    else types.other++;
+  const entries = Object.entries(state.settings);
+  const isFiniteEntry = ([, v]) => typeof v === 'number' && Number.isFinite(v);
+  const isNullEntry = ([, v]) => v === null;
+  const nulls = entries.filter(isNullEntry).map(([k]) => k);
+  const finiteCount = entries.filter(isFiniteEntry).length;
+  const otherKinds = {};
+  for (const [, v] of entries.filter((e) => !isFiniteEntry(e) && !isNullEntry(e))) {
+    const kind = Array.isArray(v) ? 'array' : typeof v;
+    otherKinds[kind] = (otherKinds[kind] ?? 0) + 1;
   }
   return {
-    topKeys,
-    settingsPresent: settings !== null,
+    topKeys: Object.keys(state),
     settingsCount: entries.length,
-    types,
-    nullKeys: entries.filter(([, v]) => v === null).map(([k]) => k),
-    nonNullKeys: entries.filter(([, v]) => v !== null).map(([k]) => k),
+    finiteCount,
+    nullCount: nulls.length,
+    otherCount: entries.length - finiteCount - nulls.length,
+    otherKinds,
+    nullHead: nulls.slice(0, NULL_HEAD),
   };
+}
+
+/** the difference between the settings of save A and save B: the keys only in one, the keys whose values differ as JSON text (and the first NULL_HEAD of them) */
+function diffOf(a, b) {
+  const onlyA = Object.keys(a).filter((k) => !Object.hasOwn(b, k));
+  const onlyB = Object.keys(b).filter((k) => !Object.hasOwn(a, k));
+  const changed = Object.keys(a).filter((k) => Object.hasOwn(b, k) && JSON.stringify(a[k]) !== JSON.stringify(b[k]));
+  return {
+    changed: changed.length,
+    changedHead: changed.slice(0, NULL_HEAD),
+    toNull: changed.filter((k) => b[k] === null).length,
+    fromNull: changed.filter((k) => a[k] === null).length,
+    onlyA: onlyA.length,
+    onlyB: onlyB.length,
+  };
+}
+
+/** the verdict of the null values (Issue #3273): (a) save A has null and save B has none, (b) save A has none and save B has null, (c) both have null; otherwise neither has null */
+function verdictOf(a, b) {
+  const nullA = a.nullCount > 0;
+  const nullB = b.nullCount > 0;
+  if (nullA && nullB) return '(c) both saves have null';
+  if (nullA) return '(a) save A has null and save B has none (a save before the initialisation is suspected)';
+  if (nullB) return '(b) save A has none and save B has null (a non-finite value during the play is suspected)';
+  return 'neither save has null (none of (a) to (c))';
 }
 
 /** the lines of the engine log that are about Vital, and the lines with NaN, an exception or a warning (the count and the first LINE_HEAD) */
@@ -204,7 +246,7 @@ async function openDefault({ ev, click, wheel, keyPress, windows }, notes) {
   const t0 = Date.now();
   while (Date.now() - t0 < 120000 && (await wizard())) await sleep(1000);
   notes.push(`the Welcome gone after ${Date.now() - t0} ms; title ${JSON.stringify(await ev('document.title'))} (before ${JSON.stringify(titleBefore)})`);
-  // the project is loaded when the engine is idle and no Problems box shows for QUIET_MS (as run.mjs waitForProjectLoad)
+  // the project is loaded when the engine is idle and no Problems box shows for QUIET_MS
   const quietStart = Date.now();
   let quietSince = null;
   while (Date.now() - quietStart < 90000) {
@@ -227,22 +269,8 @@ async function openDefault({ ev, click, wheel, keyPress, windows }, notes) {
   await ev(FOCUS_DESKTOP);
 }
 
-/** runs `press` up to `tries` times until `done` is true (a key that the engine did not take is pressed again); each try waits WAIT_EACH_MS */
-async function retryUntil(press, done, tries, notes, what) {
-  for (let i = 1; i <= tries; i++) {
-    await press();
-    const t0 = Date.now();
-    while (Date.now() - t0 < WAIT_EACH_MS) {
-      if (await done()) return i;
-      await sleep(300);
-    }
-  }
-  notes.push(`${what}: not taken after ${tries} tries`);
-  return 0;
-}
-
 async function main() {
-  const report = { ok: false, phases: {}, saves: [], error: null };
+  const report = { ok: false, phases: {}, saves: [], diff: null, verdict: null, error: null };
   if (!fs.existsSync(bundleDir)) throw new Error(`no ${bundleDir}: run ss-build bundle first`);
   const top = fs.mkdtempSync(path.join(repo, '.tmp-vital-state-null-'));
   const assets = path.join(top, 'assets');
@@ -313,32 +341,45 @@ async function main() {
         await sleep(300);
       }
     };
+    const keyDown = (code, k, vk, modifiers) => S('Input.dispatchKeyEvent', { type: 'rawKeyDown', code, key: k, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers });
+    const keyUp = (code, k, vk, modifiers) => S('Input.dispatchKeyEvent', { type: 'keyUp', code, key: k, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers });
     const keyPress = async (code, k, vk, modifiers = 0) => {
-      await S('Input.dispatchKeyEvent', { type: 'rawKeyDown', code, key: k, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers });
+      await keyDown(code, k, vk, modifiers);
       await sleep(40);
-      await S('Input.dispatchKeyEvent', { type: 'keyUp', code, key: k, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers });
+      await keyUp(code, k, vk, modifiers);
       await sleep(60);
     };
-    const ctrlShiftS = async () => {
-      await S('Input.dispatchKeyEvent', { type: 'rawKeyDown', code: 'ControlLeft', key: 'Control', windowsVirtualKeyCode: 0xa2, nativeVirtualKeyCode: 0xa2, modifiers: 2 });
+    // Ctrl+O as run.mjs sends it: Control goes down first, then O with the Ctrl modifier
+    const ctrlO = async () => {
+      await ev(FOCUS_DESKTOP);
+      await sleep(100);
+      await keyDown('ControlLeft', 'Control', 0xa2, 2);
       await sleep(40);
-      await S('Input.dispatchKeyEvent', { type: 'rawKeyDown', code: 'ShiftLeft', key: 'Shift', windowsVirtualKeyCode: 0xa0, nativeVirtualKeyCode: 0xa0, modifiers: 10 });
+      await keyDown('KeyO', 'o', 79, 2);
       await sleep(40);
-      await S('Input.dispatchKeyEvent', { type: 'rawKeyDown', code: 'KeyS', key: 's', windowsVirtualKeyCode: 83, nativeVirtualKeyCode: 83, modifiers: 10 });
+      await keyUp('KeyO', 'o', 79, 2);
       await sleep(40);
-      await S('Input.dispatchKeyEvent', { type: 'keyUp', code: 'KeyS', key: 's', windowsVirtualKeyCode: 83, nativeVirtualKeyCode: 83, modifiers: 10 });
-      await sleep(40);
-      await S('Input.dispatchKeyEvent', { type: 'keyUp', code: 'ShiftLeft', key: 'Shift', windowsVirtualKeyCode: 0xa0, nativeVirtualKeyCode: 0xa0, modifiers: 2 });
-      await S('Input.dispatchKeyEvent', { type: 'keyUp', code: 'ControlLeft', key: 'Control', windowsVirtualKeyCode: 0xa2, nativeVirtualKeyCode: 0xa2, modifiers: 0 });
+      await keyUp('ControlLeft', 'Control', 0xa2, 0);
     };
     const windows = async () => parseWindows(await ev(SCENE_WINDOWS));
-    const closeShop = async () => {
-      if (!(await windows()).some((w) => w.cls === SHOP)) return false;
-      await ev("document.getElementById('desktop')?.focus({ preventScroll: true }); true");
-      await keyPress('Escape', 'Escape', 0x1b);
-      await sleep(500);
-      return true;
+    const hasProblems = async () => {
+      if ((await windows().catch(() => [])).some(isProblemsWindow)) return true;
+      return /Problems loading/i.test(String((await ev('document.title').catch(() => '')) ?? ''));
     };
+    // the "Problems loading the project" box is modal: Enter closes it (its default button), with Escape when it stays
+    const dismissProblems = async () => {
+      let n = 0;
+      for (let i = 0; i < 4 && (await hasProblems()); i++) {
+        await ev(FOCUS_DESKTOP);
+        if (i < 2) await keyPress('Enter', 'Enter', 0x0d);
+        else await keyPress('Escape', 'Escape', 0x1b);
+        await sleep(1000);
+        n++;
+      }
+      return n;
+    };
+    // the e2e menuPath reads the page through these four members (a person's clicks and keys, the window table)
+    const guest = { ev, click, key: keyPress, windows, dumpRetries: 0 };
 
     await S('Page.enable');
     await S('Emulation.setDeviceMetricsOverride', { width: SCENE_VIEW_START.width, height: SCENE_VIEW_START.height, deviceScaleFactor: 1, mobile: false });
@@ -365,71 +406,84 @@ async function main() {
     await openDefault({ ev, click, wheel, keyPress, windows }, openNotes);
     report.phases.open = openNotes;
 
-    // Vital: F8 opens the Plugin picker (TPlugListForm); its Vital tile is double-clicked (the drawn text is found in the window-API trace)
-    const insertNotes = [];
-    await ev('window.__app.windowApiTrace(true); true');
-    const fromInsert = await ev(ENGINE_COUNT);
-    const f8Tries = await retryUntil(
-      async () => { await ev(FOCUS_DESKTOP); await sleep(200); await keyPress('F8', 'F8', 119); },
-      async () => (await windows()).some((w) => w.cls === PLUGIN_LIST),
-      TRIES,
-      insertNotes,
-      'F8 (the Plugin picker)',
-    );
-    insertNotes.push(`F8 presses: ${f8Tries || 'none took'}`);
-    const t0 = Date.now();
-    let list = null;
-    let tile = null;
-    while (Date.now() - t0 < PICKER_MS) {
-      list = (await windows()).find((w) => w.cls === PLUGIN_LIST) ?? null;
-      const draws = (await callWith(ENGINE_LOG_SINCE_FN, Number(fromInsert))).map(drawOf).filter((d) => d && d.text !== '');
-      tile = list ? draws.find((d) => VITAL.test(d.text) && d.x >= 0 && d.y >= 0 && d.x < list.w && d.y < list.h) ?? null : null;
-      if (tile) break;
-      await sleep(500);
+    // the insertion: plugin-run's scene (d) project with Vital as its channel rack generator (the Fruity Wrapper preset of the bundle's seedPack), opened over the default project
+    const target = resolveNames([PLUGIN])[0];
+    const made = sceneProjectFor(target.name, roots, top, { kind: 'generator', isExternal: true, bundleDir, brDir });
+    if (!made) throw new Error(`no project under the host resources has a channel rack generator to replace with ${PLUGIN}`);
+    const insertNotes = [
+      `project ${path.relative(repo, made.template)} with its first channel rack generator replaced by ${PLUGIN} (preset ${made.presetSource.replace(`${repo}${path.sep}`, '')}); isolated pattern #${made.notes.pattern} (${made.notes.noteCount} notes -> channel ${made.notes.channelId})`,
+    ];
+    const titleBefore = await ev('document.title');
+    await openProjectInDialog({ S, ev, projectPath: made.project, ctrlO, dismissProblems, steps: insertNotes });
+    const wasmRe = wasmReadRe(target.stem);
+    const w0 = Date.now();
+    let loaded = null;
+    while (Date.now() - w0 < WASM_WAIT_MS) {
+      await dismissProblems();
+      loaded = await ev(SNAPSHOT).catch(() => null);
+      if (loaded && loaded.imageReads.some((r) => wasmRe.test(r.name))) break;
+      if (loaded && (loaded.state === 'error' || loaded.state === 'exited')) break;
+      await sleep(1000);
     }
-    insertNotes.push(`F8: the picker ${list ? `${list.w}x${list.h} at ${list.x},${list.y}` : 'not shown'}; the Vital tile ${tile ? `drawn as ${JSON.stringify(tile.text)} at (${tile.x}, ${tile.y})` : 'not drawn'} within ${PICKER_MS} ms`);
-    if (tile) {
-      await click(list.x + tile.x + 4, list.y + tile.y + 4, 2);
-      await sleep(AFTER_INSERT_MS);
-    }
-    const pickerOpen = async () => (await windows()).some((w) => w.cls === PLUGIN_LIST);
-    const closed = await retryUntil(
-      async () => { await ev(FOCUS_DESKTOP); await sleep(200); await keyPress('Escape', 'Escape', 0x1b); },
-      async () => !(await pickerOpen()),
-      TRIES,
-      insertNotes,
-      'Escape (the Plugin picker closed)',
+    const wasmReads = (loaded?.imageReads ?? []).filter((r) => wasmRe.test(r.name)).map((r) => `${r.name} requested=${r.requested === true}`);
+    const load = await waitForProjectLoad(
+      {
+        projectPath: made.project,
+        titleBefore,
+        readSnapshot: () => ev(SNAPSHOT),
+        readWindows: windows,
+        readTitle: () => ev('document.title'),
+        dismissProblems,
+        steps: insertNotes,
+      },
+      { timeoutMs: PROJECT_LOAD_MS },
     );
-    const sinceInsert = await callWith(ENGINE_LOG_SINCE_FN, Number(fromInsert));
-    const insertLines = sinceInsert.filter((l) => VITAL_LINE.test(l));
-    insertNotes.push(`inserted ${tile ? 'by the double-click' : 'NO (no tile)'}; the picker closed by Escape: ${closed > 0 ? `yes (press ${closed})` : 'no'}; engine lines about Vital since the picker: ${insertLines.length}`);
-    report.phases.insert = insertNotes;
+    report.phases.insert = { notes: insertNotes, wasmReads, load: load.status, title: load.title, waitedMs: load.waitedMs };
 
     const audioAt = async () => (await ev(AUDIO)) ?? null;
+    // the trial window (TInAppShopForm) is recorded when it shows, then closed with Escape as tools/e2e/lib/file.mjs writeAndWait does:
+    // in the run that made this file the saved file was not listed while the window stayed open
+    const closeShop = async () => {
+      if (!(await windows()).some((w) => w.cls === SHOP)) return false;
+      await ev(FOCUS_DESKTOP);
+      await keyPress('Escape', 'Escape', 0x1b);
+      await sleep(500);
+      return true;
+    };
+    const finish = async (row) => {
+      row.audio = await audioAt();
+      row.log = logFacts((await ev(ENGINE_LOG)) ?? []);
+      if (row.bytes) row.vital = firstVitalOf(row.bytes);
+      return row;
+    };
+    // File > Save as (File > #5) through e2e menuPath; the Save window must show before the name is set and Save is pressed
     const saveAs = async (label) => {
       const before = new Set((await ev(SAVED_LIST)).map((f) => f.opfsPath ?? f.name));
-      const saveNotes = [];
-      const tries = await retryUntil(
-        async () => { await ev(FOCUS_DESKTOP); await sleep(200); await ctrlShiftS(); },
-        async () => Boolean(await ev(SAVE_DIALOG_OPEN)),
-        TRIES,
-        saveNotes,
-        `Ctrl+Shift+S (save ${label})`,
-      );
-      const open = tries > 0;
-      const row = { label, dialog: open, tries, name: null, size: null, opfsPath: null, bytes: null, shop: false, error: null, audio: null, log: null, vital: [], notes: saveNotes };
-      if (!open) {
-        row.error = `no Save window after ${TRIES} Ctrl+Shift+S tries`;
-        return row;
+      const row = { label, menu: null, dialog: false, name: null, size: null, opfsPath: null, bytes: null, shop: false, error: null, audio: null, log: null, vital: null };
+      try {
+        row.menu = await menuPath(guest, ['File', '#5']);
+      } catch (e) {
+        row.error = `File > #5: ${String(e?.message ?? e).slice(0, 300)}`;
+        return finish(row);
       }
-      row.name = `vital-null-${label}-${Date.now() % 1000000}.flp`;
+      const d0 = Date.now();
+      while (Date.now() - d0 < SAVE_DIALOG_MS && !(await ev(SAVE_DIALOG_OPEN))) await sleep(300);
+      row.dialog = Boolean(await ev(SAVE_DIALOG_OPEN));
+      if (!row.dialog) {
+        row.error = `no Save window ${SAVE_DIALOG_MS} ms after File > #5`;
+        return finish(row);
+      }
+      row.name = `vital-save-${label}-${Date.now() % 1000000}.flp`;
       await callWith(SET_SAVE_NAME_FN, row.name);
       const okPt = await ev(FX_OK_POINT);
-      if (okPt) await clickPage(okPt);
-      else row.error = 'the Save button (#fx-ok) is not on the page';
+      if (!okPt) {
+        row.error = 'the Save button (#fx-ok) is not on the page';
+        return finish(row);
+      }
+      await clickPage(okPt);
       const s0 = Date.now();
       let written = null;
-      while (!row.error && Date.now() - s0 < SAVE_MS) {
+      while (Date.now() - s0 < SAVE_MS) {
         if (await closeShop()) row.shop = true;
         written = (await ev(SAVED_LIST)).find((f) => f.name === row.name && !before.has(f.opfsPath ?? f.name) && f.size > 0) ?? null;
         if (written) break;
@@ -437,25 +491,18 @@ async function main() {
       }
       await sleep(800);
       if (await closeShop()) row.shop = true;
-      if (!written && !row.error) row.error = `the engine did not list ${row.name} within ${SAVE_MS} ms`;
-      if (written) {
-        row.size = written.size;
-        row.opfsPath = written.opfsPath;
-        const b64 = await callWith(READ_SAVED_B64_FN, written.opfsPath, true);
-        row.bytes = Buffer.from(b64, 'base64');
+      if (!written) {
+        row.error = `the engine did not list ${row.name} within ${SAVE_MS} ms`;
+        return finish(row);
       }
-      row.audio = await audioAt();
-      const all = (await ev(ENGINE_LOG)) ?? [];
-      row.log = logFacts(all);
-      row.vitalPerSave = all.filter((l) => VITAL_LINE.test(l)).length;
-      row.vital = row.bytes ? vitalStatesOf(row.bytes) : [];
-      return row;
+      row.size = written.size;
+      row.opfsPath = written.opfsPath;
+      row.bytes = Buffer.from(await callWith(READ_SAVED_B64_FN, written.opfsPath, true), 'base64');
+      return finish(row);
     };
 
-    const saveA = await saveAs('a');
-    report.saves.push(saveA);
-    if (saveA.bytes) {
-      // the play: Space starts, PLAY_MS pass, Space stops (both are the Space key of the project)
+    report.saves.push(await saveAs('a'));
+    if (report.saves[0].bytes) {
       const before = await audioAt();
       await ev(FOCUS_DESKTOP);
       await keyPress('Space', ' ', 32);
@@ -467,13 +514,18 @@ async function main() {
     } else {
       report.phases.play = 'skipped (no save A)';
     }
-    const saveB = await saveAs('b');
-    report.saves.push(saveB);
+    report.saves.push(await saveAs('b'));
     report.phases.end = { state: (await ev(SNAPSHOT).catch(() => null))?.state ?? null };
     const finalLines = (await ev(ENGINE_LOG)) ?? [];
     report.engineLog = logFacts(finalLines);
-    report.engineLog.vitalLines = finalLines.filter((l) => VITAL_LINE.test(l)).slice(0, LINE_HEAD).map(clip);
-    report.ok = true;
+    const [a, b] = report.saves.map((s) => s.vital?.state ?? null);
+    report.ok = Boolean(a && b);
+    if (a && b) {
+      report.verdict = verdictOf(factsOf(a), factsOf(b));
+      report.diff = diffOf(a.settings, b.settings);
+    } else {
+      report.verdict = 'not decided: a save was not read back and analysed';
+    }
   } catch (e) {
     report.error = String(e?.message ?? e).slice(0, 1200);
   } finally {
@@ -487,39 +539,30 @@ async function main() {
   process.exitCode = report.ok ? 0 : 1;
 }
 
-/** the report on stdout: the phases, each save (the Vital JSON's keys, types, null and non-null keys, the audio and the log), and the engine log */
+/** the report on stdout: the phases, each save (the Save window, the trial window, the audio, the log, the Vital settings' counts and first null keys), the A-B difference, and the verdict */
 function printReport(report) {
-  log(`vital-state-null (Issue #3263): ${report.ok ? 'ran to the end' : 'an exception stopped the run'}`);
+  log(`vital-save-null-origin (Issue #3273): ${report.ok ? 'both saves read back and analysed' : 'not both saves analysed'}`);
   if (report.error) log(`exception: ${report.error}`);
   for (const [k, v] of Object.entries(report.phases)) log(`phase ${k}: ${JSON.stringify(v)}`);
   for (const s of report.saves) {
     log(`--- save ${s.label.toUpperCase()} (${s.name ?? 'no name'}) ---`);
-    log(`dialog ${s.dialog} (Ctrl+Shift+S tries ${s.tries ?? 0}); size ${s.size ?? 'none'}; opfsPath ${s.opfsPath ?? 'none'}; trial window ${s.shop}; error ${s.error ?? 'none'}`);
-    for (const n of s.notes ?? []) log(`  ${n}`);
+    log(`menu ${s.menu ?? 'none'}; Save window ${s.dialog}; size ${s.size ?? 'none'}; opfsPath ${s.opfsPath ?? 'none'}; trial window (TInAppShopForm) ${s.shop}; error ${s.error ?? 'none'}`);
     log(`audio at this save: ${JSON.stringify(s.audio)}`);
-    log(`engine lines about Vital (cumulative): ${s.vitalPerSave ?? 'none'}; log lines ${s.log?.total ?? 'none'}, with NaN/exception/warning ${s.log?.faults ?? 'none'}`);
+    log(`engine lines about Vital (cumulative): ${s.log?.vital ?? 'none'}; log lines ${s.log?.total ?? 'none'}, with NaN/exception/warning ${s.log?.faults ?? 'none'}`);
     for (const l of s.log?.faultHead ?? []) log(`  fault: ${l}`);
-    if (!s.vital) continue;
-    if (s.vital.length === 0) log('event 213 Vital state: none');
-    for (const v of s.vital) {
-      if (v.error) {
-        log(`event 213 (index ${v.index}): error ${v.error}`);
-        continue;
-      }
-      let state = null;
-      try {
-        state = JSON.parse(v.json);
-      } catch (e) {
-        log(`event 213 (index ${v.index}): the JSON does not parse: ${clip(e.message)}; head ${clip(v.json.slice(0, 200))}`);
-        continue;
-      }
-      const f = factsOf(state);
-      log(`event 213 (index ${v.index}) Vital JSON: top-level keys ${JSON.stringify(f.topKeys)}`);
-      log(`  settings present ${f.settingsPresent}, count ${f.settingsCount}; types ${JSON.stringify(f.types)}`);
-      log(`  null keys (first ${NULL_HEAD} of ${f.nullKeys.length}): ${JSON.stringify(f.nullKeys.slice(0, NULL_HEAD))}`);
-      log(`  non-null keys (all ${f.nonNullKeys.length}): ${JSON.stringify(f.nonNullKeys)}`);
+    for (const n of s.vital?.notes ?? []) log(`  ${n}`);
+    if (s.vital?.state) {
+      const f = factsOf(s.vital.state);
+      log(`event 213 (index ${s.vital.index}) Vital state: top-level keys ${JSON.stringify(f.topKeys)}`);
+      log(`  settings ${f.settingsCount}: finite ${f.finiteCount}, null ${f.nullCount}, other ${f.otherCount} ${JSON.stringify(f.otherKinds)}`);
+      log(`  null keys (first ${NULL_HEAD} of ${f.nullCount}): ${JSON.stringify(f.nullHead)}`);
     }
   }
+  if (report.diff) {
+    const d = report.diff;
+    log(`difference A -> B: changed ${d.changed} (A not null -> B null ${d.toNull}; A null -> B not null ${d.fromNull}); only in A ${d.onlyA}; only in B ${d.onlyB}; first changed ${JSON.stringify(d.changedHead)}`);
+  }
+  log(`verdict: ${report.verdict}`);
   if (report.engineLog) {
     log(`engine log at the end: lines ${report.engineLog.total}, about Vital ${report.engineLog.vital}, with NaN/exception/warning ${report.engineLog.faults}`);
     for (const l of report.engineLog.faultHead) log(`  fault: ${l}`);
