@@ -205,6 +205,9 @@ export interface SceneApi {
 
 // The backing canvas uses device pixels, independent of its CSS size. The outline replaces the guest bevel.
 const FRAME_PX = 2;
+// Accent the default Settings chrome in the outer sizing gutter (8 px at 96 DPI),
+// not the large panels inside the window that share the same guest colour.
+const SETTINGS_TRIM_PX = 8;
 const VERT = `#version 300 es
 uniform vec4 u_rect;
 uniform vec2 u_screen;
@@ -220,7 +223,7 @@ void main() {
 // mode 0: an ordinary window, opaque (the surface is B, G, R, X: the fourth byte is not an alpha); mode 3: a window with an extended frame (decision 0244): opaque inside the inner box, a premultiplied ARGB over what is below outside it;
 // mode 1: LWA_ALPHA / UpdateLayeredWindow's constant alpha and LWA_COLORKEY; mode 2: UpdateLayeredWindow with a per-pixel alpha
 // (Src = Src * SCA, Dst = Src + (1 - Src.A) * Dst, which is blendFunc(ONE, ONE_MINUS_SRC_ALPHA) on the scaled source)
-// mode 4: opaque surface with a FRAME_PX device px frame on its four sides (a selected Settings window, see the worker)
+// mode 4: opaque Settings surface with a device-pixel outline and contrast treatment for the default sizing trim
 const FRAG = `#version 300 es
 precision highp float;
 uniform sampler2D u_tex;
@@ -239,12 +242,20 @@ void main() {
   if (p.x < u_region.x || p.y < u_region.y || p.x >= u_region.z || p.y >= u_region.w) discard;
   int mode = u_mode & 7;
   bool fromGl = u_mode >= 8;
+  float edgeDistance = 0.0;
   if (mode == 4) {
     vec2 edge = min(p, u_rect.zw - 1.0 - p);
-    if (min(edge.x, edge.y) < ${FRAME_PX}.0) { o = vec4(vec3(0.04), 1.0); return; }
+    edgeDistance = min(edge.x, edge.y);
+    if (edgeDistance < ${FRAME_PX}.0) { o = vec4(vec3(0.04), 1.0); return; }
   }
   vec4 t = texture(u_tex, fromGl ? vec2(v_uv.x, 1.0 - v_uv.y) : v_uv);
   vec3 c = fromGl ? t.rgb : t.bgr;
+  if (mode == 4 && edgeDistance < ${SETTINGS_TRIM_PX}.0) {
+    // Preserve the guest's shading and seams. The default trim (luma 67) is too
+    // close to the workspace (58–64); lift this swatch without tinting other themes.
+    const vec3 defaultTrim = vec3(60.0, 69.0, 75.0);
+    if (all(lessThan(abs(c * 255.0 - defaultTrim), vec3(0.5)))) c += vec3(20.0 / 255.0);
+  }
   if (mode == 0 || mode == 4) { o = vec4(c, 1.0); return; }
   if (mode == 3) {
     if (p.x >= u_inner.x && p.y >= u_inner.y && p.x < u_inner.z && p.y < u_inner.w) { o = vec4(c, 1.0); return; }
