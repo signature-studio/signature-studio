@@ -394,16 +394,24 @@ int ss_hle_trace_plugin_database(void) {
  * Both always return 0, so the lifted bodies run, and neither writes to the guest. While the window-API trace is on, each call writes one line to stderr:
  *   picker-trace: trace_picker_label ret=<return address> rcx=.. rdx=.. r8=.. r9=..
  *   picker-trace: trace_picker_tile_blit ret=<return address> rcx=.. rdx=.. r8d=.. r9d=..
- * ret is the return address at the entry ([rsp]). The label's text argument is not identified, so its string is not read: a guest pointer that is not checked
- * faults in ss_ld. The values are the registers at the entry, as the guard sees them. */
+ * ret is the return address at the entry ([rsp]). The values are the registers at the entry, as the guard sees them. The caption in r8 is read only when it is a
+ * Delphi string (checked with addr_ok first), and then the line `picker-text: c=<count> units=<hex>` follows the trace line. */
 extern int ss_win_api_trace_on(void) __attribute__((weak));
 
 static int picker_trace_on(void) { return ss_win_api_trace_on && ss_win_api_trace_on(); }
 
 int ss_hle_trace_picker_label(void) {
-    if (picker_trace_on())
-        fprintf(stderr, "picker-trace: trace_picker_label ret=%#llx rcx=%#llx rdx=%#llx r8=%#llx r9=%#llx\n", (unsigned long long)ss_ld(R[4], 8),
-                (unsigned long long)R[1], (unsigned long long)R[2], (unsigned long long)R[8], (unsigned long long)R[9]);
+    if (!picker_trace_on()) return 0;
+    fprintf(stderr, "picker-trace: trace_picker_label ret=%#llx rcx=%#llx rdx=%#llx r8=%#llx r9=%#llx\n", (unsigned long long)ss_ld(R[4], 8),
+            (unsigned long long)R[1], (unsigned long long)R[2], (unsigned long long)R[8], (unsigned long long)R[9]);
+    /* The caption (the third argument, r8) is a Delphi string: its element size (2) at -10 and its length at -4. Read it only when that holds. */
+    const uint64_t s = R[8];
+    if (s < 12 || !addr_ok(s - 12, 12) || ss_ld(s - 10, 2) != 2) return 0;
+    const uint32_t n = ld32(s - 4);
+    if (!n || n > 256 || !addr_ok(s, 2u * n)) return 0;
+    fprintf(stderr, "picker-text: c=%u units=", (unsigned)n);
+    for (uint32_t i = 0; i < n; i++) fprintf(stderr, "%s%04x", i ? " " : "", (unsigned)ss_ld(s + 2 * i, 2));
+    fputc('\n', stderr);
     return 0;
 }
 
