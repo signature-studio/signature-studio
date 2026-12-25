@@ -75,6 +75,9 @@ export const REVIEW_GATE_FILES = new Set([
   '.github/workflows/review.yml',
   '.github/workflows/dispatch.yml',
   '.github/actions/run-e2e/action.yml',
+  '.github/actions/run-perf-gate/action.yml',
+  '.github/actions/run-perf-gate/resolve-perf-gate-mode.sh',
+  '.github/actions/run-perf-gate/run-gate.sh',
   '.github/actions/setup-external-extra/action.yml',
   '.github/actions/setup-external-extra/manifest-groups.sh',
   '.github/actions/restore-external-extra/action.yml',
@@ -93,6 +96,8 @@ export const REVIEW_GATE_FILES = new Set([
   'tools/e2e/lib/scenario.mjs',
   'tools/e2e/scenarios/smoke/index.mjs',
   'tools/e2e/scenarios/regression/index.mjs',
+  'tools/perf-gate/run.mjs',
+  'tools/perf-gate/eval.mjs',
 ]);
 
 // Strictly L-110 dependency manifest/lockfile allowlist (never includes HRN-01 locked pm-work/project-bridge/).

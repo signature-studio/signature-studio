@@ -1,7 +1,7 @@
 name: Run Tier-1 Performance Regression Gate (L-105)
 description: >-
   Restores cached engine bundle & demo projects, executes tools/perf-gate/run.mjs from detached origin/main worktree on pull_request & merge_group
-  (full C-03 transitive lock), posts Markdown summary, and uploads perf-gate JSON artifact.
+  (C-03 lock, with fail-closed trusted-operator HEAD exception), posts Markdown summary, and uploads perf-gate JSON artifact.
 inputs:
   bundle-key:
     description: Optional R2 cache key for engine bundle (defaults to complete exact engine-bundle hash)
@@ -41,14 +41,13 @@ runs:
       with:
         name: ${{ inputs.app-dist-artifact }}
         path: app/dist
-    - name: Fetch trusted origin/main for pull_request & merge_group gating (C-03)
+    - name: Fetch trusted origin/main & resolve C-03 Perf Gate mode
+      id: perf-gate-mode
       if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-      run: |
-        git -c credential.helper= -c credential.helper='!gh auth git-credential' \
-          fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+      run: bash "$GITHUB_ACTION_PATH/resolve-perf-gate-mode.sh"
     - id: lock-keys
       shell: bash
       run: |
@@ -94,6 +93,7 @@ runs:
     - name: Execute always-on L-105 performance regression gate
       shell: bash
       env:
+        PERF_GATE_USE_HEAD: ${{ steps.perf-gate-mode.outputs.use_head }}
         PW_CACHE_HIT: ${{ steps.pw-cache.outputs.cache-hit }}
       run: bash "$GITHUB_ACTION_PATH/run-gate.sh"
     - name: Upload perf-gate report artifact

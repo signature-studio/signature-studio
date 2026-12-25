@@ -192,12 +192,17 @@ describe('auto-merge-gate: HRN-01 locked paths & TST-12 anti-ratchet', () => {
       '.github/actions/setup-external-extra/manifest-groups.sh',
       '.github/actions/restore-external-extra/action.yml',
       '.github/actions/restore-external-extra/verify-restored.sh',
+      '.github/actions/run-perf-gate/action.yml',
+      '.github/actions/run-perf-gate/resolve-perf-gate-mode.sh',
+      '.github/actions/run-perf-gate/run-gate.sh',
       '.github/workflows/review.yml',
       '.github/workflows/dispatch.yml',
       'tools/harness/mint-app-token.sh',
       'tools/harness/external-extra-mode.mjs',
       'tools/e2e/run.mjs',
       'tools/e2e/judge.jq',
+      'tools/perf-gate/run.mjs',
+      'tools/perf-gate/eval.mjs',
     ]) {
       assert.equal(touchesReviewGateFiles([{ filename }]), true, `expected review-gate file: ${filename}`);
       const res = evaluateAutoMerge({
