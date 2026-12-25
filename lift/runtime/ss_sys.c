@@ -489,7 +489,9 @@ void ss_imp_EnterCriticalSection(void)
             seq = __atomic_load_n(&ss_cs_wake[stripe], __ATOMIC_ACQUIRE);
             ss_spin_unlock(&ss_cs_lock);
             if (ss_futex_wait32) {
+                if (ss_thread_os_wait_begin) ss_thread_os_wait_begin(SS_OS_WAIT_CS, a, NULL);
                 (void)ss_futex_wait32(&ss_cs_wake[stripe], seq, ss_is_os_worker ? INT64_C(2000000) : INT64_C(1000000));
+                if (ss_thread_os_wait_end) ss_thread_os_wait_end();
             }
             __atomic_fetch_sub(&ss_cs_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
             if (!ss_is_os_worker) tried_coop_futex = 1;
@@ -766,8 +768,11 @@ void ss_imp_AcquireSRWLockExclusive(void)
         __atomic_fetch_add(&ss_srw_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
         seq = __atomic_load_n(&ss_srw_wake[stripe], __ATOMIC_ACQUIRE);
         ss_spin_unlock(&ss_srw_lock);
-        if (ss_futex_wait32) (void)ss_futex_wait32(&ss_srw_wake[stripe], seq, INT64_C(2000000));
-        else if (ss_thread_sleep) ss_thread_sleep("AcquireSRWLockExclusive", 1u);
+        if (ss_futex_wait32) {
+            if (ss_thread_os_wait_begin) ss_thread_os_wait_begin(SS_OS_WAIT_SRW, a, NULL);
+            (void)ss_futex_wait32(&ss_srw_wake[stripe], seq, INT64_C(2000000));
+            if (ss_thread_os_wait_end) ss_thread_os_wait_end();
+        } else if (ss_thread_sleep) ss_thread_sleep("AcquireSRWLockExclusive", 1u);
         __atomic_fetch_sub(&ss_srw_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
     }
 }
@@ -824,8 +829,11 @@ void ss_imp_AcquireSRWLockShared(void)
         __atomic_fetch_add(&ss_srw_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
         seq = __atomic_load_n(&ss_srw_wake[stripe], __ATOMIC_ACQUIRE);
         ss_spin_unlock(&ss_srw_lock);
-        if (ss_futex_wait32) (void)ss_futex_wait32(&ss_srw_wake[stripe], seq, INT64_C(2000000));
-        else if (ss_thread_sleep) ss_thread_sleep("AcquireSRWLockShared", 1u);
+        if (ss_futex_wait32) {
+            if (ss_thread_os_wait_begin) ss_thread_os_wait_begin(SS_OS_WAIT_SRW, a, NULL);
+            (void)ss_futex_wait32(&ss_srw_wake[stripe], seq, INT64_C(2000000));
+            if (ss_thread_os_wait_end) ss_thread_os_wait_end();
+        } else if (ss_thread_sleep) ss_thread_sleep("AcquireSRWLockShared", 1u);
         __atomic_fetch_sub(&ss_srw_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
     }
 }

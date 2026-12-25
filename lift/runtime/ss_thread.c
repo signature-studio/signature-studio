@@ -1258,10 +1258,34 @@ static uint64_t boot_sched_word(unsigned i)
     return ss_ld(rsp, 8);
 }
 
+/* Issue #3219: the wait that each OS worker is in, by guest index (ss_thread_current), read by boot_sched_note only. A worker records its wait before the blocking futex call and clears it after
+ * the call, with __atomic accesses; it makes no libc call and takes no lock. */
+static uint32_t os_wait_kind[SS_THREAD_MAX];
+static uint64_t os_wait_obj[SS_THREAD_MAX];
+static const char *os_wait_api[SS_THREAD_MAX];
+
+void ss_thread_os_wait_begin(unsigned kind, uint64_t obj, const char *api)
+{
+    unsigned me = ss_thread_current();
+
+    if (!ss_is_os_worker || me >= SS_THREAD_MAX) return;
+    __atomic_store_n(&os_wait_obj[me], obj, __ATOMIC_RELAXED);
+    __atomic_store_n(&os_wait_api[me], api, __ATOMIC_RELAXED);
+    __atomic_store_n(&os_wait_kind[me], kind, __ATOMIC_RELEASE);
+}
+
+void ss_thread_os_wait_end(void)
+{
+    unsigned me = ss_thread_current();
+
+    if (!ss_is_os_worker || me >= SS_THREAD_MAX) return;
+    __atomic_store_n(&os_wait_kind[me], SS_OS_WAIT_NONE, __ATOMIC_RELEASE);
+}
+
 static void boot_sched_note(double now_ms)
 {
-    char list[2048], acct[2048], wait0[400], cs[1024], spin[512];
-    size_t k = 0, a = 0, c = 0, p = 0;
+    char list[2048], acct[2048], wait0[400], cs[1024], spin[512], osw[512];
+    size_t k = 0, a = 0, c = 0, p = 0, q = 0;
     unsigned i;
     int paced;
     uint64_t now = now_ticks();
@@ -1305,9 +1329,30 @@ static void boot_sched_note(double now_ms)
         p += (size_t)snprintf(spin + p, sizeof spin - p, " %u:0x%" PRIx64, i, boot_sched_word(i));
     }
     if (p == 0) snprintf(spin, sizeof spin, " none");
-    fprintf(stderr, "boot-sched: vclock %" PRIu64 " ms, audio %.1f ms, paced %d, running thread %u, waits %" PRIu64 " (%.1f ms real), min_dt skips %" PRIu64 ", low turns %" PRIu64 ", low gate closed %" PRIu64 "; threads index:priority:state:slices%s; acct index:wall_us:depth:loop_slices%s; T0 wait: %s; cs donee=%d ready_ret=%d waiters:%s; spin pc:%s\n",
+    osw[0] = 0;
+    for (i = 0; i < nthr && q + 96u < sizeof osw; i++) {
+        uint32_t kind = __atomic_load_n(&os_wait_kind[i], __ATOMIC_ACQUIRE);
+        uint64_t obj = __atomic_load_n(&os_wait_obj[i], __ATOMIC_RELAXED);
+        const char *api = __atomic_load_n(&os_wait_api[i], __ATOMIC_RELAXED);
+
+        if (kind == SS_OS_WAIT_NONE) continue;
+        q += (size_t)snprintf(osw + q, sizeof osw - q, " %u=", i);
+        switch (kind) {
+        case SS_OS_WAIT_CS: q += (size_t)snprintf(osw + q, sizeof osw - q, "cs:0x%" PRIx64, obj); break;
+        case SS_OS_WAIT_SRW: q += (size_t)snprintf(osw + q, sizeof osw - q, "srw:0x%" PRIx64, obj); break;
+        case SS_OS_WAIT_SENT: q += (size_t)snprintf(osw + q, sizeof osw - q, "sent:%s", api ? api : "?"); break;
+        case SS_OS_WAIT_OBJECTS: q += (size_t)snprintf(osw + q, sizeof osw - q, "objects:0x%" PRIx64, obj); break;
+        case SS_OS_WAIT_MUTEX: q += (size_t)snprintf(osw + q, sizeof osw - q, "mutex"); break;
+        case SS_OS_WAIT_EVENT: q += (size_t)snprintf(osw + q, sizeof osw - q, "event"); break;
+        case SS_OS_WAIT_LDR: q += (size_t)snprintf(osw + q, sizeof osw - q, "ldr"); break;
+        case SS_OS_WAIT_SLEEP: q += (size_t)snprintf(osw + q, sizeof osw - q, "sleep"); break;
+        default: break;
+        }
+    }
+    if (q == 0) snprintf(osw, sizeof osw, " none");
+    fprintf(stderr, "boot-sched: vclock %" PRIu64 " ms, audio %.1f ms, paced %d, running thread %u, waits %" PRIu64 " (%.1f ms real), min_dt skips %" PRIu64 ", low turns %" PRIu64 ", low gate closed %" PRIu64 "; threads index:priority:state:slices%s; acct index:wall_us:depth:loop_slices%s; T0 wait: %s; cs donee=%d ready_ret=%d waiters:%s; spin pc:%s; os_wait:%s\n",
             now / SS_TICKS_PER_MS, now_ms, paced, cur, boot_sched_waits, (double)boot_sched_wait_us / 1000.0, boot_sched_mindt_skips, boot_sched_lowprio_turns, boot_sched_lowprio_gate_closed, list, acct, wait0,
-            cs_donee, cs_holder_ready(), cs, spin);
+            cs_donee, cs_holder_ready(), cs, spin, osw);
 }
 
 static int schedule_ex(int slice)
@@ -1643,10 +1688,12 @@ void ss_thread_sleep(const char *api, uint32_t ms)
     if (ss_is_os_worker) {
         if (ms == 0) return;
         if (ss_futex_wait32) {
+            ss_thread_os_wait_begin(SS_OS_WAIT_SLEEP, 0, NULL);
             if (ms == INFINITE_) {
                 for (;;) (void)ss_futex_wait32(&os_sleep_zero, 0u, 100000000LL);
             }
             (void)ss_futex_wait32(&os_sleep_zero, 0u, (int64_t)ms * 1000000LL);
+            ss_thread_os_wait_end();
         }
         return;
     }
@@ -1997,7 +2044,11 @@ int __wrap_pthread_mutex_lock(pthread_mutex_t *m)
                 uint32_t seq = __atomic_load_n(&mutex_wake_seq, __ATOMIC_ACQUIRE);
                 __atomic_fetch_add(&mutex_waiters, 1u, __ATOMIC_SEQ_CST);
                 r = pthread_mutex_trylock(m);
-                if (r == EBUSY) (void)ss_futex_wait32(&mutex_wake_seq, seq, 500000LL);
+                if (r == EBUSY) {
+                    ss_thread_os_wait_begin(SS_OS_WAIT_MUTEX, 0, NULL);
+                    (void)ss_futex_wait32(&mutex_wake_seq, seq, 500000LL);
+                    ss_thread_os_wait_end();
+                }
                 __atomic_fetch_sub(&mutex_waiters, 1u, __ATOMIC_RELEASE);
                 if (r != EBUSY) break;
             }
@@ -2024,7 +2075,11 @@ int __wrap_pthread_mutex_lock(pthread_mutex_t *m)
                 uint32_t seq = __atomic_load_n(&mutex_wake_seq, __ATOMIC_ACQUIRE);
                 __atomic_fetch_add(&mutex_waiters, 1u, __ATOMIC_SEQ_CST);
                 r = pthread_mutex_trylock(m);
-                if (r == EBUSY) (void)ss_futex_wait32(&mutex_wake_seq, seq, 500000LL);
+                if (r == EBUSY) {
+                    ss_thread_os_wait_begin(SS_OS_WAIT_MUTEX, 0, NULL);
+                    (void)ss_futex_wait32(&mutex_wake_seq, seq, 500000LL);
+                    ss_thread_os_wait_end();
+                }
                 __atomic_fetch_sub(&mutex_waiters, 1u, __ATOMIC_RELEASE);
                 if (r != EBUSY) break;
             }
@@ -2318,7 +2373,11 @@ static void loader_lock(void)
             __atomic_fetch_add(&ldr_waiters, 1u, __ATOMIC_SEQ_CST);
             seq = __atomic_load_n(&ldr_wake_seq, __ATOMIC_ACQUIRE);
             ss_spin_unlock(&ldr_spin);
-            if (ss_futex_wait32) (void)ss_futex_wait32(&ldr_wake_seq, seq, 2000000LL);
+            if (ss_futex_wait32) {
+                ss_thread_os_wait_begin(SS_OS_WAIT_LDR, 0, NULL);
+                (void)ss_futex_wait32(&ldr_wake_seq, seq, 2000000LL);
+                ss_thread_os_wait_end();
+            }
             __atomic_fetch_sub(&ldr_waiters, 1u, __ATOMIC_SEQ_CST);
             continue;
         }
@@ -2326,7 +2385,9 @@ static void loader_lock(void)
             __atomic_fetch_add(&ldr_waiters, 1u, __ATOMIC_SEQ_CST);
             seq = __atomic_load_n(&ldr_wake_seq, __ATOMIC_ACQUIRE);
             ss_spin_unlock(&ldr_spin);
+            ss_thread_os_wait_begin(SS_OS_WAIT_LDR, 0, NULL);
             (void)ss_futex_wait32(&ldr_wake_seq, seq, 1000000LL);
+            ss_thread_os_wait_end();
             __atomic_fetch_sub(&ldr_waiters, 1u, __ATOMIC_SEQ_CST);
             ss_thread_sleep("loader_lock", 0);
             continue;
@@ -2951,7 +3012,9 @@ uint32_t ss_thread_wait_objects(const char *api, uint32_t n, const uint64_t *h, 
                     if (rem < 5.0) wait_ns = (int64_t)(rem * 1000000.0);
                     if (wait_ns < 50000LL) wait_ns = 50000LL;
                 }
+                ss_thread_os_wait_begin(SS_OS_WAIT_OBJECTS, n ? h[0] : 0, NULL);
                 if (ss_futex_wait32) (void)ss_futex_wait32(&T[single_thr].os_done_futex, seq, wait_ns);
+                ss_thread_os_wait_end();
                 continue;
             }
             __atomic_fetch_add(mwaiters, 1u, __ATOMIC_SEQ_CST);
@@ -2980,7 +3043,9 @@ uint32_t ss_thread_wait_objects(const char *api, uint32_t n, const uint64_t *h, 
                 if (rem < 5.0) wait_ns = (int64_t)(rem * 1000000.0);
                 if (wait_ns < 50000LL) wait_ns = 50000LL;
             }
+            ss_thread_os_wait_begin(SS_OS_WAIT_OBJECTS, n ? h[0] : 0, NULL);
             if (ss_futex_wait32) (void)ss_futex_wait32(mword, seq, wait_ns);
+            ss_thread_os_wait_end();
             __atomic_fetch_sub(mwaiters, 1u, __ATOMIC_RELEASE);
             if (ms != INFINITE_ && dl_ms < 0.0) return SS_WAIT_TIMEOUT_RESULT;
         }
@@ -3243,7 +3308,9 @@ void ss_thread_wait_sent(const char *api, ss_sent *s, unsigned to)
         while (!__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) {
             uint32_t seq = __atomic_load_n(&sent_wake_seq, __ATOMIC_ACQUIRE);
             if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) return;
+            ss_thread_os_wait_begin(SS_OS_WAIT_SENT, 0, api);
             if (ss_futex_wait32) (void)ss_futex_wait32(&sent_wake_seq, seq, 2000000LL);
+            ss_thread_os_wait_end();
         }
         return;
     }
