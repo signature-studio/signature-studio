@@ -1,5 +1,7 @@
 # Vital.vst3 の PE 実測と IMP-01 残件（#2894）
 
+> 注記（#3042）: `__RTDynamicCast`・`__RTtypeid`・`__RTCastToVoid` は `lift/runtime/ss_vcruntime.c` で値を返すようになった。下記の停止一覧は #2894 時点の記録であり、C++ 例外の関数（`_CxxThrowException`・`__CxxFrameHandler3`・`__current_exception` など）は依然として停止する。
+
 ## PE ヘッダー
 
 GitHub Actions のランナー（`/home/runner/work` 配下）で、復元済みインストーラを実行せずに抽出した。

@@ -1120,3 +1120,6 @@ gdiplus.dll GdipDeleteStringFormat ss_imp_GdipDeleteStringFormat
 gdiplus.dll GdipCreateMatrix ss_imp_GdipCreateMatrix
 gdiplus.dll GdipCreateMatrix2 ss_imp_GdipCreateMatrix2
 gdiplus.dll GdipDeleteMatrix ss_imp_GdipDeleteMatrix
+# Issue #3042 (Type-B B1-3, PROVISIONAL): the vcruntime140 typeid and dynamic_cast<void*> entries (runtime/ss_vcruntime.c, next to __RTDynamicCast). Appended LAST (decision 0015).
+vcruntime140.dll __RTtypeid ss_imp___RTtypeid
+vcruntime140.dll __RTCastToVoid ss_imp___RTCastToVoid
