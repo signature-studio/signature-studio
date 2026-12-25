@@ -1,3 +1,6 @@
+import type { Timeline } from '../ui/phases.ts';
+import type { FailureWatchState } from '../perf/failure-beacon.ts';
+
 // The page's state when the Worker reports the first pixel. The first pixel and the first idle both come from the Worker, and the page does not control their order: with display method D the first picture is
 // drawn by the first present of the desktop, which can run after the engine's first idle message (measured with Firefox 158 under load: idle at 9.5 s, first pixel at 9.9 s). The first pixel must not take the page
 // back from 'engine-idle' to 'running': nothing would ever set 'engine-idle' again, and the page would show 'running' for an engine that waits for input.
@@ -20,6 +23,42 @@ export function takeSessionLock(locks: LockManager): Promise<void> {
       })
       .catch(reject);
   });
+}
+
+/** The watchdog samples the actual boot stage, not merely whether the page is hidden. */
+export interface StartRecord {
+  visibilityWait: boolean;
+  timeline: Timeline;
+}
+
+export function markStart(start: StartRecord, name: string, at: number): Record<string, number> {
+  start.timeline.mark(name, at);
+  return start.timeline.toJSON();
+}
+
+export function markFirstIdle(start: StartRecord, at: number): Record<string, number> {
+  return markStart(start, 'idle', at);
+}
+
+function bootStage({ timeline, visibilityWait }: StartRecord): string {
+  if (timeline.has('main_start')) return 'engine-first-idle';
+  if (timeline.has('engine_start')) return 'engine-entry';
+  if (timeline.has('refresh_rate_ready')) return 'worker-init';
+  if (visibilityWait) return 'page-visibility';
+  if (timeline.has('startup_assets_ready')) return 'refresh-rate';
+  if (timeline.has('manifest_loaded')) return 'startup-assets';
+  if (timeline.has('storage_ready')) return 'manifest';
+  if (timeline.has('session_lock_granted')) return 'persistent-storage';
+  return 'session-lock';
+}
+
+export function startWatchState(start: StartRecord, page: { failed(): boolean; ended(): boolean }): FailureWatchState {
+  return {
+    reachedIdle: () => start.timeline.has('idle'),
+    failed: () => page.failed(),
+    ended: () => page.ended(),
+    stage: () => bootStage(start),
+  };
 }
 
 /**

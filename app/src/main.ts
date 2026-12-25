@@ -24,10 +24,14 @@ import { EngineClient, engineFaultPlan, type ExitInfo } from './engine/client.ts
 import {
   asksBeforeLeaving,
   leaveGuard,
+  markFirstIdle,
+  markStart,
   ProjectEdits,
   projectWritten,
   stateAfterFirstPixel,
+  startWatchState,
   takeSessionLock,
+  type StartRecord,
 } from './engine/start-state.ts';
 import {
   applyHz,
@@ -151,9 +155,11 @@ const startPage: StartPage = {
   hidden: () => document.hidden,
   whenVisible: () =>
     new Promise((resolve) => {
+      startRecord.visibilityWait = true;
       const shown = (): void => {
         if (document.hidden) return;
         document.removeEventListener('visibilitychange', shown);
+        startRecord.visibilityWait = false;
         resolve();
       };
       document.addEventListener('visibilitychange', shown);
@@ -340,6 +346,7 @@ const addLog = (level: string, text: string): void => {
   if (pageLogLines.length > PAGE_LOG_LIMIT) pageLogLines.splice(0, pageLogLines.length - PAGE_LOG_LIMIT);
 };
 const timeline = new Timeline();
+const startRecord: StartRecord = { visibilityWait: false, timeline };
 // Issue #1520 / Crucible M2: start-up downloads in the modal removed just before the engine starts
 const START_ASSETS = ['engine wasm', 'seed pack', 'DLL pack'];
 const loading = new LoadingModal($('loading-modal'), new ProgressView($('progress'), START_ASSETS));
@@ -533,8 +540,7 @@ function assetsNow(): AssetsReport | null {
 }
 
 function stamp(name: string, at = performance.now()): void {
-  timeline.mark(name, at);
-  app.timeline = timeline.toJSON();
+  app.timeline = markStart(startRecord, name, at);
 }
 
 /** the page stops and says why in its error note; nothing is reported (showError does that for a failure) */
@@ -1145,15 +1151,14 @@ installFailureWatch(
     report: (kind, detail) => {
       // L-129: the stall before the first idle and the leaving before it reach the bridge too (the page's own errors are reported with their stack below)
       if (kind === 'no-first-idle' || kind === 'left-before-first-idle')
-        clientErrors.report({ kind, message: detail?.message ?? kind, where: kind });
+        clientErrors.report({ kind, message: detail?.message ?? kind, where: kind, stage: detail?.stage });
       return failures.report(kind, detail);
     },
   },
-  {
-    reachedIdle: () => app.timeline.idle !== undefined,
+  startWatchState(startRecord, {
     failed: () => app.error !== null,
     ended: () => app.exit !== null,
-  },
+  }),
 );
 // L-129 (Phase 2): the page's error report to the bridge (POST /api/client-error). Every failure above is reported with its stack; the page's own uncaught errors and rejections too. Silent on failure, no option.
 function browserForReport(): ClientErrorBrowser | null {
@@ -1458,7 +1463,7 @@ const client = new EngineClient({
       clock.firstIdleAt = at;
       engineHasInput = m.caps.input;
       app.screen.engineFollows = m.caps.display ?? false;
-      stamp('idle');
+      app.timeline = markFirstIdle(startRecord, performance.now()); // Issue #3334: the `idle` mark the stall watch reads
       refreshPanels();
       setState('engine-idle', 'engine idle (waiting for input)');
       addLog(
@@ -1898,6 +1903,7 @@ async function boot(): Promise<void> {
     }
     // WEB-06: the tab that holds the session lock runs the engine; a tab opened while another one holds it waits here, before the storage is touched and before any download, and starts once that tab has closed
     await takeSessionLock(navigator.locks);
+    stamp('session_lock_granted');
 
     const gateResult = await checkPersistentStorage();
     app.storageGate = gateResult;
@@ -1999,12 +2005,14 @@ async function boot(): Promise<void> {
         vfsRef ? fetchAsset(vfsRef.index, 'vfs index', opts) : Promise.resolve(null),
       ]);
     stamp('download_done');
+    stamp('startup_assets_ready');
     if (startPage.hidden())
       addLog(
         'info',
         'the page is hidden: the engine starts once it is visible and its refresh rate is measured (Issue #1848)',
       );
     applyHzParam(manifest, await measureStartHz(hzFrames, startPage));
+    stamp('refresh_rate_ready');
     applyScreenParam(manifest);
     setState('loaded', 'starting engine');
     loading.close(); // start workers immediately without an artificial 2-rAF modal stall

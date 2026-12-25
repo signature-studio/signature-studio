@@ -210,6 +210,11 @@ export interface FailureWatchState {
   reachedIdle(): boolean;
   failed(): boolean;
   ended(): boolean;
+  stage(): string;
+}
+export interface FailureWatch {
+  /** stops the stall timer (the listeners stay: they are the page's life long) */
+  disarm(): void;
 }
 export interface FailureHost {
   setTimer(fn: () => void, ms: number): unknown;
@@ -233,23 +238,26 @@ const text = (v: unknown): string => {
 
 /**
  * Arms the three triggers the big beacon does not have: the stall timer (no first idle, no error, no end after `stallMs`), the pagehide before the first idle, and the page's uncaught errors and rejections.
- * Returns a function that disarms the timer (the listeners stay: they are the page's life long).
+ * The timer reports even while boot is deliberately waiting; the stage distinguishes a wait from a stall without postponing the deadline.
  */
 export function installFailureWatch(
   host: FailureHost,
   reporter: Pick<FailureReporter, 'report'>,
   state: FailureWatchState,
   stallMs = FAILURE_STALL_MS,
-): () => void {
+): FailureWatch {
   const timer = host.setTimer(() => {
     if (state.reachedIdle() || state.failed() || state.ended()) return;
     void reporter.report('no-first-idle', {
       message: `no first idle ${Math.round(stallMs / 1000)} s after the page started`,
+      stage: state.stage(),
     });
   }, stallMs);
   host.listen('pagehide', () => {
     if (state.reachedIdle() || state.failed() || state.ended()) return;
-    void reporter.report('left-before-first-idle', { message: 'the page was left before the first idle' });
+    const stage = state.stage();
+    if (stage === 'session-lock' || stage === 'page-visibility') return;
+    void reporter.report('left-before-first-idle', { message: 'the page was left before the first idle', stage });
   });
   host.listen('error', (ev) => {
     const m = text((ev as { message?: unknown } | null)?.message);
@@ -258,5 +266,5 @@ export function installFailureWatch(
   host.listen('unhandledrejection', (ev) => {
     void reporter.report('unhandled-rejection', { message: text((ev as { reason?: unknown } | null)?.reason) });
   });
-  return () => host.clearTimer(timer);
+  return { disarm: () => host.clearTimer(timer) };
 }

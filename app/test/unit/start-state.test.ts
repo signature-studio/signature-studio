@@ -4,12 +4,17 @@ import {
   asksBeforeLeaving,
   isProjectSave,
   leaveGuard,
+  markFirstIdle,
+  markStart,
   ProjectEdits,
   projectWritten,
   SESSION_LOCK_NAME,
   stateAfterFirstPixel,
+  startWatchState,
   takeSessionLock,
+  type StartRecord,
 } from '../../src/engine/start-state.ts';
+import { Timeline } from '../../src/ui/phases.ts';
 
 /** the Web Locks of one browser: a name is held by one page at a time; a request for a held name waits in line, and is granted when the holder's callback has settled (the holder lets go) */
 function browserLocks(): LockManager {
@@ -38,6 +43,53 @@ describe('stateAfterFirstPixel', () => {
   it('an ended or failed engine stays ended or failed', () => {
     expect(stateAfterFirstPixel('exited')).toBe('exited');
     expect(stateAfterFirstPixel('error')).toBe('error');
+  });
+});
+
+describe('startWatchState: what the stall watch reads of the start (Issue #3334)', () => {
+  const page = () => {
+    const start: StartRecord = { visibilityWait: false, timeline: new Timeline() };
+    const watch = startWatchState(start, { failed: () => false, ended: () => false });
+    return { start, watch };
+  };
+  it('reachedIdle is the first idle marked on the timeline, and nothing before it', () => {
+    const { start, watch } = page();
+    expect(watch.reachedIdle()).toBe(false);
+    markStart(start, 'engine_start', 9_000);
+    expect(watch.reachedIdle()).toBe(false);
+    expect(markFirstIdle(start, 9_500).idle).toBe(9_500);
+    expect(watch.reachedIdle()).toBe(true);
+  });
+  it('reports the current stage, including only the actual visibility wait', () => {
+    const { start, watch } = page();
+    expect(watch.stage()).toBe('session-lock');
+    markStart(start, 'session_lock_granted', 1);
+    expect(watch.stage()).toBe('persistent-storage');
+    markStart(start, 'storage_ready', 2);
+    expect(watch.stage()).toBe('manifest');
+    markStart(start, 'manifest_loaded', 3);
+    markStart(start, 'download_done', 4); // a progress notification can precede unpacking
+    expect(watch.stage()).toBe('startup-assets');
+    markStart(start, 'startup_assets_ready', 5);
+    expect(watch.stage()).toBe('refresh-rate');
+    start.visibilityWait = true;
+    expect(watch.stage()).toBe('page-visibility');
+    start.visibilityWait = false;
+    expect(watch.stage()).toBe('refresh-rate');
+    markStart(start, 'refresh_rate_ready', 6);
+    expect(watch.stage()).toBe('worker-init');
+    markStart(start, 'engine_start', 7);
+    expect(watch.stage()).toBe('engine-entry');
+    markStart(start, 'main_start', 8);
+    expect(watch.stage()).toBe('engine-first-idle');
+  });
+  it('failed and ended are the page state as passed in', () => {
+    const watch = startWatchState(
+      { visibilityWait: false, timeline: new Timeline() },
+      { failed: () => true, ended: () => false },
+    );
+    expect(watch.failed()).toBe(true);
+    expect(watch.ended()).toBe(false);
   });
 });
 
@@ -102,6 +154,39 @@ describe('boot takes the session lock before the storage and the engine, and wai
   it('a tab that waits shows no note of its own and reports nothing: the wait is not a failure (L-106, L-129)', () => {
     const waiting = boot.slice(lock, boot.indexOf('checkPersistentStorage()'));
     expect(waiting).not.toMatch(/showStopNote\(|showError\(|\.report\(|beacons\.end\(|setState\(|return;/);
+  });
+});
+
+// Narrow checks of the wiring in main.ts (the page's boot cannot run in a unit test); the behaviour of the watch itself is tested in failure-beacon.test.ts
+describe('main.ts feeds the stall watch the start record (Issue #3334)', () => {
+  const main = readFileSync(new URL('../../src/main.ts', import.meta.url), 'utf8');
+
+  it('marks the lock as granted only after the browser grants it', () => {
+    expect(main).toMatch(/await takeSessionLock\(navigator\.locks\);\s*stamp\('session_lock_granted'\);/);
+  });
+
+  it('tracks the visibility wait only until the visibility listener sees the page', () => {
+    expect(main).toMatch(
+      /startRecord\.visibilityWait = true;[\s\S]*?if \(document\.hidden\) return;[\s\S]*?startRecord\.visibilityWait = false;\s*resolve\(\);/,
+    );
+  });
+
+  it('the first idle is marked through markFirstIdle on the first idle only, which writes the mark the watch reads', () => {
+    expect(main).toMatch(
+      /function stamp\(name: string, at = performance\.now\(\)\): void \{\s*app\.timeline = markStart\(startRecord, name, at\);/,
+    );
+    expect(main).toMatch(
+      /if \(clock\.firstIdleAt === null\) \{[\s\S]*?app\.timeline = markFirstIdle\(startRecord, performance\.now\(\)\);/,
+    );
+  });
+
+  it('the watch reads the record, not the page visibility: a hidden page during the downloads is still counted', () => {
+    expect(main).toContain('startWatchState(startRecord, {');
+  });
+  it('the bridge receives the sampled stage in the existing stage field', () => {
+    expect(main).toContain(
+      'clientErrors.report({ kind, message: detail?.message ?? kind, where: kind, stage: detail?.stage });',
+    );
   });
 });
 

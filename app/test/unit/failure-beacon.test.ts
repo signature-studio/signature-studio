@@ -17,6 +17,14 @@ import {
 import { PERF_MAX_BODY, checkPerfRequest, parsePerfBody } from '../../shared/perf.ts';
 import { format, summarize } from '../../shared/perf-summary.mjs';
 import type { SendResult } from '../../src/perf/beacon.ts';
+import {
+  markFirstIdle,
+  markStart,
+  startWatchState,
+  takeSessionLock,
+  type StartRecord,
+} from '../../src/engine/start-state.ts';
+import { Timeline } from '../../src/ui/phases.ts';
 
 const browser = {
   hardwareConcurrency: 8,
@@ -276,18 +284,36 @@ function fakeHost() {
         t.fn();
       }
   };
-  return { host, timers, handlers, fire };
+  const fireOnce = (): void => {
+    const t = timers.find((x) => x.live);
+    if (t) {
+      t.live = false;
+      t.fn();
+    }
+  };
+  const fireAt = (i: number): void => {
+    const t = timers[i];
+    if (t?.live) {
+      t.live = false;
+      t.fn();
+    }
+  };
+  return { host, timers, handlers, fire, fireOnce, fireAt };
 }
 const settle = async (): Promise<void> => {
   for (let i = 0; i < 5; i++) await Promise.resolve();
 };
+/** the Web Locks of this page's browser while another tab holds the session lock (WEB-06): the request is granted once `held` has settled */
+const lockHeldUntil = (held: Promise<void>): LockManager =>
+  ({ request: (_name: string, callback: () => unknown) => held.then(() => callback()) }) as unknown as LockManager;
 
 describe('installFailureWatch', () => {
   const kinds = (posts: string[]): FailureKind[] => posts.map((p) => JSON.parse(p).failure.kind);
+  const stage = () => 'startup-assets';
   it('arms a stall timer of FAILURE_STALL_MS (60 s) and reports no-first-idle when nothing happened by then', async () => {
     const { posts, reporter } = setup();
     const h = fakeHost();
-    installFailureWatch(h.host, reporter, { reachedIdle: () => false, failed: () => false, ended: () => false });
+    installFailureWatch(h.host, reporter, { reachedIdle: () => false, failed: () => false, ended: () => false, stage });
     expect(h.timers).toHaveLength(1);
     expect(h.timers[0]?.ms).toBe(FAILURE_STALL_MS);
     expect(FAILURE_STALL_MS).toBe(60_000);
@@ -295,6 +321,94 @@ describe('installFailureWatch', () => {
     await settle();
     expect(kinds(posts)).toEqual(['no-first-idle']);
     expect(JSON.parse(posts[0] as string).failure.message).toContain('60 s');
+  });
+  it('a healthy start whose first idle comes at 20 s is not reported at the 60 s mark (the lock is held, the page is visible)', async () => {
+    const { posts, reporter } = setup();
+    const h = fakeHost();
+    const start: StartRecord = { visibilityWait: false, timeline: new Timeline() };
+    installFailureWatch(h.host, reporter, startWatchState(start, { failed: () => false, ended: () => false }));
+    markStart(start, 'engine_start', 9_000);
+    markFirstIdle(start, 20_000);
+    h.fireAt(0);
+    await settle();
+    expect(posts).toEqual([]);
+  });
+  it('a tab still waiting for another tab’s lock is reported at the original deadline with the lock stage', async () => {
+    const { posts, reporter } = setup();
+    const h = fakeHost();
+    const start: StartRecord = { visibilityWait: false, timeline: new Timeline() };
+    installFailureWatch(h.host, reporter, startWatchState(start, { failed: () => false, ended: () => false }));
+    let granted!: () => void;
+    const otherTab = new Promise<void>((resolve) => (granted = resolve));
+    const taken = takeSessionLock(lockHeldUntil(otherTab)).then(() => markStart(start, 'session_lock_granted', 61_000));
+    h.fireAt(0);
+    await settle();
+    expect(kinds(posts)).toEqual(['no-first-idle']);
+    expect(JSON.parse(posts[0]!).failure.stage).toBe('session-lock');
+    expect(h.timers).toHaveLength(1);
+    granted();
+    await taken;
+    markStart(start, 'engine_start', 62_000);
+    markFirstIdle(start, 64_000);
+    expect(h.timers).toHaveLength(1);
+  });
+  it('a lock granted shortly before the deadline does not buy another minute for a stalled engine', async () => {
+    const { posts, reporter } = setup();
+    const h = fakeHost();
+    const start: StartRecord = { visibilityWait: false, timeline: new Timeline() };
+    installFailureWatch(h.host, reporter, startWatchState(start, { failed: () => false, ended: () => false }));
+    let granted!: () => void;
+    const otherTab = new Promise<void>((resolve) => (granted = resolve));
+    const taken = takeSessionLock(lockHeldUntil(otherTab)).then(() => markStart(start, 'session_lock_granted', 55_000));
+    granted();
+    await taken;
+    markStart(start, 'engine_start', 58_000);
+    markStart(start, 'main_start', 59_000);
+    h.fireAt(0);
+    await settle();
+    expect(kinds(posts)).toEqual(['no-first-idle']);
+    expect(JSON.parse(posts[0]!).failure.stage).toBe('engine-first-idle');
+  });
+  it('reports a visibility wait that outlasts the deadline without rearming', async () => {
+    const { posts, reporter } = setup();
+    const h = fakeHost();
+    const start: StartRecord = { visibilityWait: true, timeline: new Timeline() };
+    markStart(start, 'startup_assets_ready', 5_000);
+    installFailureWatch(h.host, reporter, startWatchState(start, { failed: () => false, ended: () => false }));
+    h.fireAt(0);
+    await settle();
+    expect(kinds(posts)).toEqual(['no-first-idle']);
+    expect(JSON.parse(posts[0]!).failure.stage).toBe('page-visibility');
+    expect(h.timers).toHaveLength(1);
+  });
+  it('a visible page that holds the lock and never idles is reported at 60 s: no wait by design hides it', async () => {
+    const { posts, reporter } = setup();
+    const h = fakeHost();
+    const start: StartRecord = { visibilityWait: false, timeline: new Timeline() };
+    markStart(start, 'manifest_loaded', 3_000);
+    installFailureWatch(h.host, reporter, startWatchState(start, { failed: () => false, ended: () => false }));
+    h.fireAt(0);
+    await settle();
+    expect(kinds(posts)).toEqual(['no-first-idle']);
+    expect(JSON.parse(posts[0]!).failure.stage).toBe('startup-assets');
+  });
+  it('a tab closed while it waits by design is not reported as left before the first idle; once no wait is left, leaving is reported', async () => {
+    const { posts, reporter } = setup();
+    const h = fakeHost();
+    let waiting = true;
+    installFailureWatch(h.host, reporter, {
+      reachedIdle: () => false,
+      failed: () => false,
+      ended: () => false,
+      stage: () => (waiting ? 'session-lock' : stage()),
+    });
+    h.handlers.get('pagehide')?.({});
+    await settle();
+    expect(posts).toEqual([]);
+    waiting = false;
+    h.handlers.get('pagehide')?.({});
+    await settle();
+    expect(kinds(posts)).toEqual(['left-before-first-idle']);
   });
   it('says nothing when the first idle came, when the page already failed, or when the engine already ended', async () => {
     for (const st of [
@@ -304,7 +418,7 @@ describe('installFailureWatch', () => {
     ]) {
       const { posts, reporter } = setup();
       const h = fakeHost();
-      installFailureWatch(h.host, reporter, st);
+      installFailureWatch(h.host, reporter, { ...st, stage });
       h.fire();
       h.handlers.get('pagehide')?.({});
       await settle();
@@ -314,7 +428,7 @@ describe('installFailureWatch', () => {
   it('reports a pagehide before the first idle once, however many times the event comes', async () => {
     const { posts, reporter } = setup();
     const h = fakeHost();
-    installFailureWatch(h.host, reporter, { reachedIdle: () => false, failed: () => false, ended: () => false });
+    installFailureWatch(h.host, reporter, { reachedIdle: () => false, failed: () => false, ended: () => false, stage });
     h.handlers.get('pagehide')?.({});
     h.handlers.get('pagehide')?.({});
     await settle();
@@ -323,12 +437,13 @@ describe('installFailureWatch', () => {
   it('disarms the stall timer when asked', async () => {
     const { posts, reporter } = setup();
     const h = fakeHost();
-    const stop = installFailureWatch(h.host, reporter, {
+    const watch = installFailureWatch(h.host, reporter, {
       reachedIdle: () => false,
       failed: () => false,
       ended: () => false,
+      stage,
     });
-    stop();
+    watch.disarm();
     h.fire();
     await settle();
     expect(posts).toEqual([]);
@@ -336,7 +451,7 @@ describe('installFailureWatch', () => {
   it('reports the first uncaught error and the first unhandled rejection of the page, with the message only (no file name, line or stack), once each', async () => {
     const { posts, reporter } = setup();
     const h = fakeHost();
-    installFailureWatch(h.host, reporter, { reachedIdle: () => true, failed: () => false, ended: () => false });
+    installFailureWatch(h.host, reporter, { reachedIdle: () => true, failed: () => false, ended: () => false, stage });
     h.handlers.get('error')?.({
       message: 'ReferenceError: foo is not defined',
       filename: 'https://fl.example.net/static/index-abc.js',
@@ -363,7 +478,7 @@ describe('installFailureWatch', () => {
       post: async () => ok,
     });
     const h = fakeHost();
-    installFailureWatch(h.host, reporter, { reachedIdle: () => false, failed: () => false, ended: () => false });
+    installFailureWatch(h.host, reporter, { reachedIdle: () => false, failed: () => false, ended: () => false, stage });
     expect(() => {
       h.fire();
       h.handlers.get('pagehide')?.({});

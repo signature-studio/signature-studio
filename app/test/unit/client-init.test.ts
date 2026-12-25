@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EngineClient, engineFaultPlan, type ExitInfo, STOP_GRACE_MS } from '../../src/engine/client.ts';
 import { makeLazyShared } from '../../src/engine/lazy-file.ts';
-import type { ToRender, ToWorker } from '../../src/engine/protocol.ts';
+import { newDriverStats } from '../../src/engine/idle-driver.ts';
+import type { FromWorker, ToRender, ToWorker } from '../../src/engine/protocol.ts';
 import type { Manifest } from '../../src/bundle/manifest.ts';
 import { RingReader } from '../../src/input/ring.ts';
 import { isUnexpectedEngineStop } from '../../src/perf/client-error-reporter.ts';
@@ -54,6 +55,32 @@ const canvasOf = (transfer: () => unknown = () => ({})) => ({
 });
 
 describe('EngineClient.init message', () => {
+  it('delivers the engine’s first idle to the page after ready and start, without waiting for a frame', async () => {
+    g.Worker = FakeWorker;
+    const idle = vi.fn();
+    const client = new EngineClient({ ...events, ...canvasOf(), idle });
+    const initializing = client.init(manifest, assets);
+    const engine = made[0]!;
+    engine.onmessage?.({ data: { t: 'ready', kind: 'test' } });
+    await initializing;
+    expect(idle).not.toHaveBeenCalled();
+    client.start();
+    expect(engine.posted.at(-1)).toEqual({ cmd: 'start' });
+
+    const firstIdle = {
+      t: 'idle',
+      n: 1,
+      abs: performance.timeOrigin + 10_000,
+      now: 0,
+      next: 1,
+      busyMs: null,
+      stats: { ...newDriverStats(), idleCount: 1 },
+      queued: 0,
+      caps: { input: true, appview: true },
+    } satisfies FromWorker;
+    engine.onmessage?.({ data: firstIdle });
+    expect(idle).toHaveBeenCalledExactlyOnceWith(firstIdle);
+  });
   it('a full ring does not lose the event: it goes as a message', () => {
     g.Worker = FakeWorker;
     const c = new EngineClient({ ...events, ...canvasOf() });
