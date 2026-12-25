@@ -472,8 +472,9 @@ pub struct InlineForm {
 /// `jmp` at `va` is `jmp qword [B+I*8+d]` (any displacement, no segment override, B and I different 64-bit registers) and the 7
 /// bytes right before it are `lea B,[rip+k]`: B is then a constant, the address the `lea` loads. This is the shape of the
 /// `FillChar`/`Move` tails of the Delphi RTL, whose table of absolute code pointers follows the `jmp` in the code (FLEngine's
-/// 0x40d253 is the same idiom, annotated by hand since decision 0036). The index is not read from a guard (it is a computed
-/// value, here `size - 8` after several signed compares); `resolve_inline` takes the table from the relocations instead.
+/// 0x40d253 is the same idiom, annotated by hand since decision 0036). The index is not known from the jump (it is a computed
+/// value, here `size - 8` after several signed compares): `inline_guard` reads its range from the guard chain in front of the jump
+/// when there is one, and `resolve_inline` takes the table from the relocations instead.
 pub fn recognize_inline(va: u64, text: &Text<'_>, jmp: &Instruction) -> Option<InlineForm> {
     if jmp.mnemonic() != Mnemonic::Jmp
         || jmp.op_kind(0) != OpKind::Memory
@@ -505,22 +506,135 @@ pub fn recognize_inline(va: u64, text: &Text<'_>, jmp: &Instruction) -> Option<I
     }
 }
 
-/// Reads the table of a recognised inline-table jump. Entry `k` is the 8 bytes at `table + 8k`; the entries are the run of slots
-/// from `table` that are in `relocs` (the VAs of the DIR64 slots) and hold a VA inside the pieces of the `.pdata` function that
-/// contains the jump (a computed jump into its own function; a pointer to another function ends the run, as does a slot
-/// that is not relocated). `None` when this is not an inline table: the jump is not inside a `.pdata` function, the `lea` target is not
-/// inside that function, or the run is empty or has `STUB_MAX_ENTRIES` slots. `lea B,[rip+k]; jmp [B+I*8+d]` is a common shape (a table
-/// in `.rdata` of absolute pointers to other functions, say) that is simply not this form, so nothing is reported for it, unlike for an
+/// The index register of a `test r,r`, `cmp r,imm` or `sub r,imm` (64-bit `r`) that sets the flags a guard branch reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdxOp {
+    Test,
+    Cmp(i64),
+    Sub(i64),
+}
+
+fn idx_op(i: &Instruction, r: Register) -> Option<IdxOp> {
+    if i.op_count() != 2 || i.op0_kind() != OpKind::Register || i.op0_register() != r {
+        return None;
+    }
+    match (i.mnemonic(), i.op1_kind()) {
+        (Mnemonic::Test, OpKind::Register) if i.op1_register() == r => Some(IdxOp::Test),
+        (Mnemonic::Cmp, OpKind::Immediate8to64 | OpKind::Immediate32to64) => Some(IdxOp::Cmp(i.immediate(1) as i64)),
+        (Mnemonic::Sub, OpKind::Immediate8to64 | OpKind::Immediate32to64) => Some(IdxOp::Sub(i.immediate(1) as i64)),
+        _ => None,
+    }
+}
+
+const SIGNED_MIN: i128 = i64::MIN as i128;
+const SIGNED_MAX: i128 = i64::MAX as i128;
+
+/// The index range that the guards in front of an inline-table jump allow (issue #3368), read from the closure's instructions.
+/// The chain is walked backwards from the `lea` over signed compare-and-branch guards (`test r,r; jle`, `cmp r,imm; jg`,
+/// `sub r,imm; jg`: any of `jg jge jl jle` with its flag setter right in front of it) and over a `sub r,imm` with no branch
+/// after it; any other instruction ends the walk, so a guard with an instruction between it and its flag setter is not in the chain.
+/// Forwards from its first instruction `start`, the range of the index `r` (the jump's index register) is narrowed by each branch on
+/// its fall-through side. The range holds for every way into the jump that enters the chain at `start`. The caller checks after the
+/// closure that no other way enters `(start, jump]`: no branch lands there (`landings_in_idioms`, which sees the direct branches, the
+/// resolved indirect jumps and the table cases) and no closure function starts there (`verify_inline`, which sees the direct calls).
+/// `None` when a `sub r,imm` can wrap for an index of the range derived so far (`lo - imm` or `hi - imm` leaves the signed range; a `sub`
+/// with no lower bound in front of it always can, since `lo` is still at the minimum; the flags of a wrapped result are not those of
+/// the value the range describes, so no branch after it bounds the index), when the range is empty or has `STUB_MAX_ENTRIES` or more
+/// values, or when the chain is longer than `MSVC_IDIOM_MAX`.
+pub fn inline_guard(insns: &BTreeMap<u64, Instruction>, jmp: &Instruction) -> Option<IndexGuard> {
+    let idx = jmp.memory_index();
+    let lea = jmp.ip().checked_sub(7)?;
+    let mut chain: Vec<Instruction> = Vec::new();
+    let mut cur = lea;
+    while let Some(&p) = prev_insn(insns, cur).ok().flatten() {
+        if p.flow_control() == FlowControl::ConditionalBranch && p.condition_code() != ConditionCode::None {
+            let Some(&q) = prev_insn(insns, p.ip()).ok().flatten() else {
+                break;
+            };
+            if idx_op(&q, idx).is_none() {
+                break;
+            }
+            chain.push(p);
+            chain.push(q);
+            cur = q.ip();
+        } else if matches!(idx_op(&p, idx), Some(IdxOp::Sub(_))) {
+            chain.push(p);
+            cur = p.ip();
+        } else {
+            break;
+        }
+        // `cur` is the lowest instruction of the chain so far: the walk stops as soon as the chain is too long for an idiom
+        if jmp.ip() - cur > MSVC_IDIOM_MAX {
+            return None;
+        }
+    }
+    chain.reverse();
+    let start = chain.first()?.ip();
+    let (mut lo, mut hi) = (SIGNED_MIN, SIGNED_MAX);
+    for (k, i) in chain.iter().enumerate() {
+        if i.flow_control() == FlowControl::ConditionalBranch {
+            // the flags are those of the instruction in front of the branch: `cmp` compares the index with its immediate, the others with 0
+            let c = match k.checked_sub(1).and_then(|j| idx_op(&chain[j], idx)) {
+                Some(IdxOp::Cmp(c)) => c as i128,
+                _ => 0,
+            };
+            // the fall-through side is the negation of the condition
+            match i.condition_code() {
+                ConditionCode::g => hi = hi.min(c),
+                ConditionCode::ge => hi = hi.min(c - 1),
+                ConditionCode::l => lo = lo.max(c),
+                ConditionCode::le => lo = lo.max(c + 1),
+                _ => {}
+            }
+        } else if let Some(IdxOp::Sub(imm)) = idx_op(i, idx) {
+            let imm = imm as i128;
+            // a result that leaves the 64-bit signed range wraps: the flags of the wrapped result say nothing about the sign of
+            // the value the range describes, so no later branch is a bound (the walk gives up, not the bounds it has so far)
+            if lo - imm < SIGNED_MIN || hi - imm > SIGNED_MAX {
+                return None;
+            }
+            (lo, hi) = (lo - imm, hi - imm);
+        }
+    }
+    if lo <= SIGNED_MIN || hi >= SIGNED_MAX || lo > hi || hi - lo + 1 >= STUB_MAX_ENTRIES as i128 {
+        return None;
+    }
+    Some(IndexGuard {
+        start,
+        lo: lo as i64,
+        hi: hi as i64,
+    })
+}
+
+/// The guard that `inline_guard` derived: the first instruction of the chain and the index range `[lo, hi]` on its fall-through side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexGuard {
+    pub start: u64,
+    pub lo: i64,
+    pub hi: i64,
+}
+
+/// Reads the table of a recognised inline-table jump. Without a guard, entry `k` is the 8 bytes at `table + 8k` and the entries are the
+/// run of slots from `table` that are in `relocs` (the VAs of the DIR64 slots) and hold a VA inside the pieces of the `.pdata` function
+/// that contains the jump (a computed jump into its own function; a pointer to another function ends the run, as does a slot that is
+/// not relocated). `None` when this is not an inline table: the jump is not inside a `.pdata` function, the `lea` target is not inside
+/// that function, or the run is empty or has `STUB_MAX_ENTRIES` slots. `lea B,[rip+k]; jmp [B+I*8+d]` is a common shape (a table in
+/// `.rdata` of absolute pointers to other functions, say) that is simply not this form, so nothing is reported for it, unlike for an
 /// annotated jump or a selector stub, which name the table themselves.
-/// The lifted jump is a `switch` on the effective address (`Select::Slot`): an address outside the run stops in
-/// `ss_jumptab_miss`, so a run longer than the guards allow only adds cases that are never taken.
+/// With a guard in front of the jump (`inline_guard`, `d` the displacement of the jump) the slots are `table + d + 8I` for the derived
+/// range `[lo, hi]` of `I` instead, so the entries start at `table + d + 8lo` and no slot outside the range is read; a run that stops
+/// inside the range is `None`, since every index of the range is reachable. The second value is the guard's first instruction, for the
+/// check after the closure.
+/// The lifted jump is a `switch` on the effective address (`Select::Slot`): an address outside the entries stops in `ss_jumptab_miss`,
+/// so a run longer than the index can reach (without a guard) only adds cases that are never taken.
 pub fn resolve_inline(
     pe: &Pe<'_>,
     fm: &FuncMap,
     relocs: &HashSet<u64>,
+    insns: &BTreeMap<u64, Instruction>,
     f: &InlineForm,
     jmp_va: u64,
-) -> Option<JumpTable> {
+) -> Option<(JumpTable, Option<u64>)> {
     let jmp_rva = pe.va_to_rva(jmp_va).ok()?;
     let (_, pieces) = fm.function_at(jmp_rva)?;
     let inside = |va: u64| {
@@ -531,9 +645,20 @@ pub fn resolve_inline(
     if !inside(f.table) {
         return None;
     }
+    let jmp = insns.get(&jmp_va)?;
+    let guard = inline_guard(insns, jmp);
+    let (first, count) = match guard {
+        Some(g) => (
+            f.table
+                .wrapping_add(jmp.memory_displacement64())
+                .wrapping_add(g.lo.wrapping_mul(8) as u64),
+            (g.hi - g.lo + 1) as usize,
+        ),
+        None => (f.table, STUB_MAX_ENTRIES),
+    };
     let mut cases: Vec<(u64, u64)> = Vec::new();
-    for k in 0..STUB_MAX_ENTRIES as u64 {
-        let slot = f.table + 8 * k;
+    for k in 0..count as u64 {
+        let slot = first.wrapping_add(8 * k);
         if !relocs.contains(&slot) {
             break;
         }
@@ -550,20 +675,44 @@ pub fn resolve_inline(
     if cases.is_empty() || cases.len() == STUB_MAX_ENTRIES {
         return None;
     }
-    Some(JumpTable {
-        select: Select::Slot,
-        cases,
-        origin: Origin::Inline { table: f.table },
-    })
+    // with a guard every index of the range is reachable, so a run that stops inside it would send an index to `ss_jumptab_miss`
+    // where the native jump goes on: no table is reported then
+    if guard.is_some() && cases.len() < count {
+        return None;
+    }
+    Some((
+        JumpTable {
+            select: Select::Slot,
+            cases,
+            origin: Origin::Inline { table: f.table },
+        },
+        guard.map(|g| g.start),
+    ))
 }
 
-/// After the closure: the `lea` in front of the jump was decoded in sequence into it. A block that starts at the `jmp` is not
-/// a way to a wrong target (the switch compares the address the jump really computes), so it is not checked.
-pub fn verify_inline(jmp_va: u64, insns: &BTreeMap<u64, Instruction>) -> Result<(), String> {
+/// After the closure: the `lea` in front of the jump was decoded in sequence into it. Without a guard, a block that starts at the `jmp` is
+/// not a way to a wrong target (the switch compares the address the jump really computes), so it is not checked. With a guard (`guard`,
+/// the first instruction of its chain), no closure function starts in `(guard, jump]`: its entry would run the chain past the guard's
+/// first instruction, and a direct `call` makes such an entry without any branch to it (`functions` has it, as the MSVC idioms check).
+/// A branch that lands in `(guard, jump]` is rejected by the caller before this check (`landings_in_idioms` includes the jump itself).
+pub fn verify_inline(
+    jmp_va: u64,
+    insns: &BTreeMap<u64, Instruction>,
+    functions: &BTreeMap<u64, Vec<u64>>,
+    guard: Option<u64>,
+) -> Result<(), String> {
     match insns.get(&(jmp_va - 7)) {
-        Some(l) if l.mnemonic() == Mnemonic::Lea => Ok(()),
-        _ => Err("the lea in front of the inline-table jump was not decoded in sequence".into()),
+        Some(l) if l.mnemonic() == Mnemonic::Lea => {}
+        _ => return Err("the lea in front of the inline-table jump was not decoded in sequence".into()),
     }
+    if let Some(start) = guard {
+        if let Some((&entry, _)) = functions.range(start + 1..=jmp_va).next() {
+            return Err(format!(
+                "another closure function starts at {entry:#x}, inside the index guard in front of the inline-table jump (its entry skips the guard)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Every target is the start of a decoded instruction and no decoded instruction overlaps it.

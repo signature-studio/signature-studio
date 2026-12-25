@@ -52,6 +52,20 @@ struct Variant {
     no_lea: bool,
     /// scale 4 instead of 8
     scale4: bool,
+    /// the guard of FLEngine's 0x40d253 (issue #3368) in front of the `lea`: `test rdx,rdx; jle L; cmp rdx,0x20; jg L; sub rdx,8; jg L`
+    /// (L = 0x1070, `xor eax,eax; ret`), which bounds the index to -7..0; the `lea`, the jump and the table move 17 bytes on
+    guard: bool,
+    /// with `guard`: the `jle` lands on the `sub` inside the guard chain, so the chain is entered without its first guard
+    guard_entry: bool,
+    /// a guard whose first instruction is a `sub` that can wrap: `sub rdx,8; jg L; cmp rdx,-7; jl L` (L = 0x1070); the `lea`, the jump and the
+    /// table move 12 bytes on
+    guard_wrap: bool,
+    /// a guard with negative immediates: `cmp rdx,-7; jl L; test rdx,rdx; jg L` (L = 0x1070), which bounds the index to -7..0 as the guard
+    /// above does; the `lea`, the jump and the table move 11 bytes on
+    guard_negative: bool,
+    /// with `guard`: G (the entry of the image) is `call` to this RVA of F, then `ret` (0 = G is just `ret`); a direct call into the guard chain
+    /// (at its `cmp` 0x1005 or its `sub` 0x100b) is a closure function that enters the chain past its first guard
+    call_into: u32,
 }
 
 fn build(v: Variant) -> Vec<u8> {
@@ -91,37 +105,74 @@ fn build(v: Variant) -> Vec<u8> {
         let at = 0x400 + (rva - 0x1000) as usize;
         b[at..at + bytes.len()].copy_from_slice(bytes);
     };
-    // F
-    let lea_target = if v.table_outside { 0x1300 } else { 0x100c };
-    if v.no_lea {
-        text(&mut b, 0x1000, &[0x49, 0x89, 0xca, 0x90, 0x90, 0x90, 0x90]); // mov r10,rcx; nop x4
+    // F: the `lea` at `lea`, the jump at `jmp`, the table at `tbl` (0x100c without the guard)
+    let guard_len: u32 = if v.guard {
+        17
+    } else if v.guard_wrap {
+        12
+    } else if v.guard_negative {
+        11
     } else {
-        text(
-            &mut b,
-            0x1000,
-            &[&[0x4c, 0x8d, 0x15][..], &rel(0x1007, lea_target)].concat(),
-        );
+        0
+    };
+    let lea = 0x1000 + guard_len;
+    let (jmp, tbl) = (lea + 7, lea + 12);
+    let lea_target = if v.table_outside { 0x1300 } else { tbl };
+    if v.guard_wrap {
+        text(&mut b, 0x1000, &[0x48, 0x83, 0xea, 0x08]); // sub rdx,8
+        text(&mut b, 0x1004, &[0x7f, (0x1070 - 0x1006) as u8]); // jg L
+        text(&mut b, 0x1006, &[0x48, 0x83, 0xfa, 0xf9]); // cmp rdx,-7
+        text(&mut b, 0x100a, &[0x7c, (0x1070 - 0x100c) as u8]); // jl L
+    }
+    if v.guard_negative {
+        text(&mut b, 0x1000, &[0x48, 0x83, 0xfa, 0xf9]); // cmp rdx,-7
+        text(&mut b, 0x1004, &[0x7c, (0x1070 - 0x1006) as u8]); // jl L
+        text(&mut b, 0x1006, &[0x48, 0x85, 0xd2]); // test rdx,rdx
+        text(&mut b, 0x1009, &[0x7f, (0x1070 - 0x100b) as u8]); // jg L
+    }
+    if v.guard {
+        let l: u32 = if v.guard_entry { 0x100b } else { 0x1070 };
+        text(&mut b, 0x1000, &[0x48, 0x85, 0xd2]); // test rdx,rdx
+        text(&mut b, 0x1003, &[0x7e, (l - 0x1005) as u8]); // jle L
+        text(&mut b, 0x1005, &[0x48, 0x83, 0xfa, 0x20]); // cmp rdx,0x20
+        text(&mut b, 0x1009, &[0x7f, (0x1070 - 0x100b) as u8]); // jg L
+        text(&mut b, 0x100b, &[0x48, 0x83, 0xea, 0x08]); // sub rdx,8
+        text(&mut b, 0x100f, &[0x7f, (0x1070 - 0x1011) as u8]); // jg L
+    }
+    if v.guard || v.guard_wrap || v.guard_negative {
+        text(&mut b, 0x1070, &[0x31, 0xc0, 0xc3]); // L: xor eax,eax; ret
+    }
+    if v.no_lea {
+        text(&mut b, lea, &[0x49, 0x89, 0xca, 0x90, 0x90, 0x90, 0x90]); // mov r10,rcx; nop x4
+    } else {
+        text(&mut b, lea, &[&[0x4c, 0x8d, 0x15][..], &rel(jmp, lea_target)].concat());
     }
     if v.scale4 {
-        text(&mut b, 0x1007, &[0x41, 0xff, 0x64, 0x92, 0x40]); // jmp [r10+rdx*4+0x40]
+        text(&mut b, jmp, &[0x41, 0xff, 0x64, 0x92, 0x40]); // jmp [r10+rdx*4+0x40]
     } else {
-        text(&mut b, 0x1007, &[0x41, 0xff, 0x64, 0xd2, 0x40]); // jmp [r10+rdx*8+0x40]
+        text(&mut b, jmp, &[0x41, 0xff, 0x64, 0xd2, 0x40]); // jmp [r10+rdx*8+0x40]
     }
-    // the table: 9 slots, the tenth (0x1054) is not a pointer into F
+    // the table: 9 slots, the tenth (tbl+0x48) is not a pointer into F
     for k in 0..9u32 {
         let t = if v.foreign_slot5 && k == 5 {
             0x1200
         } else {
             0x1080 + 0x10 * k
         };
-        text(&mut b, 0x100c + 8 * k, &(IB + t as u64).to_le_bytes());
+        text(&mut b, tbl + 8 * k, &(IB + t as u64).to_le_bytes());
     }
-    text(&mut b, 0x1054, &[0x90; 8]);
+    text(&mut b, tbl + 0x48, &[0x90; 8]);
     for k in 0..9u32 {
         text(&mut b, 0x1080 + 0x10 * k, &[0xb8, k as u8, 0, 0, 0, 0xc3]); // mov eax,k; ret
     }
-    // G
-    text(&mut b, 0x1200, &[0xc3]);
+    // G: `call` into F when `call_into` is set (5 bytes, the next instruction is at 0x1205), then `ret`
+    let mut g = Vec::new();
+    if v.call_into != 0 {
+        g.push(0xe8);
+        g.extend_from_slice(&rel(0x1205, v.call_into));
+    }
+    g.push(0xc3);
+    text(&mut b, 0x1200, &g);
     // .xdata
     b[0x800] = 1;
     // .pdata: F, G
@@ -135,7 +186,7 @@ fn build(v: Variant) -> Vec<u8> {
     // .reloc: page 0x1000, DIR64 for the slots (offsets 0x0c + 8k)
     let offs: Vec<u16> = (0..9u16)
         .filter(|&k| !(v.unrelocated_first && k == 0) && !(v.unrelocated_slot7 && k == 7))
-        .map(|k| 0x0c + 8 * k)
+        .map(|k| (tbl - 0x1000) as u16 + 8 * k)
         .collect();
     let n = (offs.len() + 1) & !1;
     w32(&mut b, 0xc00, 0x1000);
@@ -273,6 +324,161 @@ fn other_shapes_are_not_recognised() {
     }
 }
 
+const GUARDED_JMP: u64 = IB + 0x1018;
+const GUARDED_TABLE: u64 = IB + 0x101d;
+const WRAP_JMP: u64 = IB + 0x1013;
+const WRAP_TABLE: u64 = IB + 0x1018;
+const NEG_JMP: u64 = IB + 0x1012;
+const NEG_TABLE: u64 = IB + 0x1017;
+
+#[test]
+fn a_signed_guard_in_front_of_the_jump_narrows_the_table_to_its_index_range() {
+    // `test rdx,rdx; jle; cmp rdx,0x20; jg; sub rdx,8; jg` leaves rdx-8 in -7..0, so the slots are table+8 .. table+0x40 (8 slots, the
+    // first is B+8); the run from B that the unguarded table reads has 9 slots, the first of them B itself (index -8)
+    let img = build(Variant {
+        guard: true,
+        ..Default::default()
+    });
+    let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+    assert_eq!(
+        (a.closure.jumptabs, a.closure.inline_tables),
+        (1, 1),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
+    let t = &a.jumptabs[&GUARDED_JMP];
+    assert_eq!(t.select, Select::Slot);
+    assert_eq!(t.origin, Origin::Inline { table: GUARDED_TABLE });
+    let want: Vec<(u64, u64)> = (1..=8u64)
+        .map(|m| (GUARDED_TABLE + 8 * m, IB + 0x1080 + 0x10 * m))
+        .collect();
+    assert_eq!(t.cases, want);
+    assert!(
+        a.closure.jumptab_rejected.is_empty(),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
+    assert_eq!(a.closure.indirect.by_kind.get("jmp:inline_table"), Some(&1));
+}
+
+#[test]
+fn a_guarded_run_that_stops_inside_its_range_is_not_a_table() {
+    // slot 7 is index -1 (`B + 0x40 - 8`), inside -7..0 and not relocated: the run from the first slot of the range stops at 6 of the 8
+    // entries, and an index that reaches slot 7 would miss the table where the jump goes on, so no table is reported
+    let img = build(Variant {
+        guard: true,
+        unrelocated_slot7: true,
+        ..Default::default()
+    });
+    let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+    assert_eq!(
+        (a.closure.jumptabs, a.closure.inline_tables),
+        (0, 0),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
+    assert!(a.jumptabs.is_empty());
+}
+
+#[test]
+fn a_branch_into_the_guard_chain_rejects_the_table() {
+    // the first guard's `jle` lands on the `sub` inside the chain, which skips the `cmp` and the `jg` in front of it: the index is then
+    // not bounded on that way in, so no table is reported (the check after the closure, as for the MSVC idioms)
+    let img = build(Variant {
+        guard: true,
+        guard_entry: true,
+        ..Default::default()
+    });
+    let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+    assert_eq!((a.closure.jumptabs, a.closure.inline_tables), (0, 0));
+    assert!(a.jumptabs.is_empty());
+    assert!(
+        a.closure
+            .jumptab_rejected
+            .iter()
+            .any(|(va, e)| *va == GUARDED_JMP && e.contains("lands at")),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
+}
+
+#[test]
+fn a_call_into_the_guard_chain_rejects_the_table() {
+    // G calls the `cmp` or the `sub` of the chain: that closure function starts inside (first guard, jump] with no branch to it, so the
+    // index is not bounded on that way in. No branch lands there (`landings_in_idioms` sees none), so the closure functions decide
+    for (label, call_into) in [("cmp", 0x1005), ("sub", 0x100b)] {
+        let img = build(Variant {
+            guard: true,
+            call_into,
+            ..Default::default()
+        });
+        let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+        assert_eq!((a.closure.jumptabs, a.closure.inline_tables), (0, 0), "{label}");
+        assert!(a.jumptabs.is_empty(), "{label}");
+        assert!(
+            a.closure
+                .jumptab_rejected
+                .iter()
+                .any(|(va, e)| *va == GUARDED_JMP && e.contains("closure function")),
+            "{label}: {:?}",
+            a.closure.jumptab_rejected
+        );
+    }
+}
+
+#[test]
+fn a_guard_whose_sub_can_wrap_derives_no_range() {
+    // `sub rdx,8` is the first instruction of the chain, so rdx is anything there: for rdx = 0x8000...0 the result wraps to 0x7fff...f8,
+    // which `jg` does not take, and the later `cmp rdx,-7; jl` would bound a value that the jump never sees. No range is derived, and the
+    // table is the unguarded run of 9 slots from the `lea` target (the first of them is B itself, index -8)
+    let img = build(Variant {
+        guard_wrap: true,
+        ..Default::default()
+    });
+    let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+    assert_eq!(
+        (a.closure.jumptabs, a.closure.inline_tables),
+        (1, 1),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
+    let t = &a.jumptabs[&WRAP_JMP];
+    assert_eq!(t.origin, Origin::Inline { table: WRAP_TABLE });
+    let want: Vec<(u64, u64)> = (0..9u64)
+        .map(|k| (WRAP_TABLE + 8 * k, IB + 0x1080 + 0x10 * k))
+        .collect();
+    assert_eq!(t.cases, want);
+}
+
+#[test]
+fn a_negative_immediate_in_the_guard_bounds_the_index_like_a_positive_one() {
+    // `cmp rdx,-7; jl; test rdx,rdx; jg` leaves rdx in -7..0 (the range of the guard above, the same 8 slots from B+8): the immediate is
+    // sign-extended, so a read of -7 as a large positive value would leave an empty range and no table
+    let img = build(Variant {
+        guard_negative: true,
+        ..Default::default()
+    });
+    let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+    assert_eq!(
+        (a.closure.jumptabs, a.closure.inline_tables),
+        (1, 1),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
+    let t = &a.jumptabs[&NEG_JMP];
+    assert_eq!(t.select, Select::Slot);
+    assert_eq!(t.origin, Origin::Inline { table: NEG_TABLE });
+    let want: Vec<(u64, u64)> = (1..=8u64)
+        .map(|m| (NEG_TABLE + 8 * m, IB + 0x1080 + 0x10 * m))
+        .collect();
+    assert_eq!(t.cases, want);
+    assert!(
+        a.closure.jumptab_rejected.is_empty(),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
+}
+
 fn real(env: &str, default: &str) -> Option<Vec<u8>> {
     let p = std::env::var_os(env)
         .map(PathBuf::from)
@@ -309,7 +515,7 @@ fn quickfontcache_has_the_idiom_at_0x40c163() {
     };
     let pe = Pe::parse(&data).unwrap();
     let a = analyze(&pe).unwrap();
-    // the table follows the jump (0x40c168) with 9 slots (index -8..0), as read from objdump: 0x40c168..0x40c1a8
+    // the origin is the `lea` target, and the run is the 9 unguarded slots from it
     let t = &a.jumptabs[&0x40c163];
     assert_eq!(t.origin, Origin::Inline { table: 0x40c168 });
     assert_eq!(t.cases.len(), 9, "{:?}", t.cases);
