@@ -12736,6 +12736,754 @@ fn real_module_whose_image_does_not_map_answers_not_found_without_stopping() {
     run_linked_c_harness("realmod_map_fail", C_REALMOD_MAP_FAIL_HARNESS, &["ss_realmod.c"], "-O0");
 }
 
+/// Issue #3284 (FLMManagedBridge): a real module whose PE headers or TLS directory cannot be read (a stop in the header reading of LoadLibrary, before its DllMain)
+/// ends that one load only. The load answers NULL with ERROR_DLL_INIT_FAILED (1114), the reason is printed by the stop line and the guard's line, the module stays not
+/// loaded and keeps no headers, a second request tries again, and a valid module after the failures loads and runs its DllMain. The images are built in the harness
+/// at the table's bases (a fixed mapping, the PE headers are written in it).
+const C_REALMOD_HEADER_FAULT_HARNESS: &str = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include "ss_runtime.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_dispatch.h"
+#include "ss_callback.h"
+#include "ss_realmod.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define TLS_BASE UINT64_C(0x10000000)
+#define PE32_BASE UINT64_C(0x20000000)
+#define OK_BASE UINT64_C(0x30000000)
+#define OK_DLLMAIN_VA (OK_BASE + 0x100)
+
+uint64_t R[16];
+ss_xmm X[16];
+ss_eflags FL;
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+static uint32_t g_last_err;
+static int g_dllmain_calls;
+
+void ss_set_last_error(uint32_t code) { g_last_err = code; }
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
+int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "fle: %s: %s\n", api, why);
+    if (ss_plugin_guard_fault) ss_plugin_guard_fault(api);
+    abort();
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)rcx; (void)rdx; (void)r8; (void)r9;
+    if (va == OK_DLLMAIN_VA) {
+        g_dllmain_calls++;
+        return 1;
+    }
+    fprintf(stderr, "UNEXPECTED ss_call_guest(%#llx)\n", (unsigned long long)va);
+    abort();
+}
+
+const ss_realmod_entry ss_realmod_table[] = { { "bridge_tls.dll", TLS_BASE }, { "bridge_pe32.dll", PE32_BASE }, { "bridge_ok.dll", OK_BASE } };
+const uint64_t ss_realmod_count = 3;
+
+static void put(uint8_t *b, size_t at, unsigned n, uint64_t v)
+{
+    memcpy(b + at, &v, n);
+}
+
+/* A DLL image of 0x10000 bytes with one executable section of 0x1000 bytes; magic is the optional header's (0x20b PE32+, 0x10b PE32). */
+static uint8_t *make_image(uint64_t base, uint64_t magic)
+{
+    uint8_t *img = mmap((void *)(uintptr_t)base, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+
+    CHECK(img == (void *)(uintptr_t)base);
+    put(img, 0, 2, 0x5a4d);
+    put(img, 0x3c, 4, 0x80);
+    memcpy(img + 0x80, "PE\0\0", 4);
+    put(img, 0x80 + 6, 2, 1);
+    put(img, 0x80 + 20, 2, 240);
+    put(img, 0x80 + 22, 2, 0x2000);
+    put(img, 0x80 + 24, 2, magic);
+    put(img, 0x80 + 24 + 16, 4, 0x100);
+    put(img, 0x80 + 24 + 56, 4, 0x1000);
+    put(img, 0x80 + 24 + 108, 4, 16);
+    memcpy(img + 0x80 + 24 + 240, ".text\0\0\0", 8);
+    put(img, 0x80 + 24 + 240 + 8, 4, 0x1000);
+    put(img, 0x80 + 24 + 240 + 36, 4, 0x60000020);
+    return img;
+}
+
+int main(void)
+{
+    uint8_t *tls = make_image(TLS_BASE, 0x20b);
+    uint8_t *pe32 = make_image(PE32_BASE, 0x10b);
+    uint8_t *ok = make_image(OK_BASE, 0x20b);
+
+    (void)pe32;
+    (void)ok;
+    /* the TLS directory (data directory 9: RVA at optional header + 184, size at + 188) lies at RVA 0x2000, outside the 0x1000-byte section */
+    put(tls, 0x80 + 24 + 184, 4, 0x2000);
+    put(tls, 0x80 + 24 + 188, 4, 0x28);
+
+    g_last_err = 0u;
+    CHECK(ss_realmod_load("LoadLibraryW", 0, NULL, 0) == 0);
+    CHECK(g_last_err == 1114u);
+    CHECK(ss_realmod_loaded(0) == 0);
+    CHECK(ss_plugin_top == NULL);
+
+    g_last_err = 0u;
+    CHECK(ss_realmod_load("LoadLibraryExW", 0, NULL, 0) == 0);
+    CHECK(g_last_err == 1114u);
+    CHECK(ss_realmod_loaded(0) == 0);
+    CHECK(ss_plugin_top == NULL);
+    printf("ok tls directory\n");
+
+    g_last_err = 0u;
+    CHECK(ss_realmod_load("LoadLibraryW", 1, NULL, 0) == 0);
+    CHECK(g_last_err == 1114u);
+    CHECK(ss_realmod_loaded(1) == 0);
+    CHECK(ss_plugin_top == NULL);
+    printf("ok not PE32+\n");
+
+    CHECK(ss_realmod_load("LoadLibraryW", 2, NULL, 0) == OK_BASE);
+    CHECK(ss_realmod_loaded(2) == 1);
+    CHECK(g_dllmain_calls == 1);
+    CHECK(ss_plugin_top == NULL);
+    printf("ok after the faults\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn real_module_whose_headers_fault_fails_its_load_with_dll_init_failed_and_the_run_goes_on() {
+    let run = run_linked_c_harness_output(
+        "realmod_header_fault",
+        C_REALMOD_HEADER_FAULT_HARNESS,
+        &["ss_realmod.c"],
+        "-O0",
+        &[],
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+
+    assert!(
+        run.status.success(),
+        "a header fault of a real module stopped the run (status {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        run.status,
+    );
+    assert!(
+        stdout.contains("ok after the faults"),
+        "the run did not reach the end:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("TLS directory lies outside its image") && stderr.contains("not a PE32+ image"),
+        "the reasons of the two load failures are not in the log:\n{stderr}"
+    );
+    assert!(
+        stderr.matches("plugin fault isolated (bridge_").count() == 3,
+        "the stops were not isolated by the guard of their load:\n{stderr}"
+    );
+}
+
+/// Issue #3284 (FLMManagedBridge): a real module whose TLS callback array cannot be read (a callback outside its image) fails its load with ERROR_DLL_INIT_FAILED
+/// (1114) and the reason in the log, as the header faults do. The check is made before TlsAlloc, so a failed load takes no TLS index, and the retries take none:
+/// the valid module after them gets the first index, its AddressOfIndex holds it, its TLS callback runs before its DllMain.
+const C_REALMOD_TLS_CALLBACK_FAULT_HARNESS: &str = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include "ss_runtime.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_dispatch.h"
+#include "ss_callback.h"
+#include "ss_realmod.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define BAD_BASE UINT64_C(0x10000000)
+#define OK_BASE UINT64_C(0x30000000)
+#define OK_DLLMAIN_VA (OK_BASE + 0x100)
+#define OK_TLS_CB_RVA 0xF00u
+#define OK_TLS_CB_VA (OK_BASE + OK_TLS_CB_RVA)
+#define TLS_DIR_RVA 0x800u
+#define TLS_TEMPLATE_RVA 0x900u
+#define TLS_INDEX_RVA 0x920u
+#define TLS_CBS_RVA 0x930u
+
+uint64_t R[16];
+ss_xmm X[16];
+ss_eflags FL;
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+static uint32_t g_last_err;
+static int g_dllmain_calls;
+static int g_tls_cb_calls;
+static int g_tls_allocs;
+static uint64_t g_next_tls_index = 1;
+uint64_t ss_tls_values[64];
+uint64_t *ss_thread_tls_values(void) { return ss_tls_values; }
+void ss_imp_TlsAlloc(void) { g_tls_allocs++; R[0] = g_next_tls_index++; }
+
+void ss_set_last_error(uint32_t code) { g_last_err = code; }
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
+int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "fle: %s: %s\n", api, why);
+    if (ss_plugin_guard_fault) ss_plugin_guard_fault(api);
+    abort();
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)rcx; (void)rdx; (void)r8; (void)r9;
+    if (va == OK_DLLMAIN_VA) {
+        g_dllmain_calls++;
+        return 1;
+    }
+    if (va == OK_TLS_CB_VA) {
+        g_tls_cb_calls++;
+        return 0;
+    }
+    fprintf(stderr, "UNEXPECTED ss_call_guest(%#llx)\n", (unsigned long long)va);
+    abort();
+}
+
+const ss_realmod_entry ss_realmod_table[] = { { "bridge_cb.dll", BAD_BASE }, { "bridge_ok.dll", OK_BASE } };
+const uint64_t ss_realmod_count = 2;
+
+static void put(uint8_t *b, size_t at, unsigned n, uint64_t v)
+{
+    memcpy(b + at, &v, n);
+}
+
+/* A DLL image of 0x10000 bytes with one executable section of 0x1000 bytes (SizeOfImage 0x1000); magic is the optional header's (0x20b PE32+). */
+static uint8_t *make_image(uint64_t base, uint64_t magic)
+{
+    uint8_t *img = mmap((void *)(uintptr_t)base, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+
+    CHECK(img == (void *)(uintptr_t)base);
+    put(img, 0, 2, 0x5a4d);
+    put(img, 0x3c, 4, 0x80);
+    memcpy(img + 0x80, "PE\0\0", 4);
+    put(img, 0x80 + 6, 2, 1);
+    put(img, 0x80 + 20, 2, 240);
+    put(img, 0x80 + 22, 2, 0x2000);
+    put(img, 0x80 + 24, 2, magic);
+    put(img, 0x80 + 24 + 16, 4, 0x100);
+    put(img, 0x80 + 24 + 56, 4, 0x1000);
+    put(img, 0x80 + 24 + 108, 4, 16);
+    memcpy(img + 0x80 + 24 + 240, ".text\0\0\0", 8);
+    put(img, 0x80 + 24 + 240 + 8, 4, 0x1000);
+    put(img, 0x80 + 24 + 240 + 36, 4, 0x60000020);
+    return img;
+}
+
+/* The TLS directory (data directory 9) at RVA 0x800: a 16-byte template at 0x900, the index at 0x920 and the callback array at cbs. */
+static void put_tls_dir(uint8_t *img, uint64_t base, uint64_t cbs)
+{
+    put(img, 0x80 + 24 + 184, 4, TLS_DIR_RVA);
+    put(img, 0x80 + 24 + 188, 4, 0x28);
+    put(img, TLS_DIR_RVA, 8, base + TLS_TEMPLATE_RVA);
+    put(img, TLS_DIR_RVA + 8, 8, base + TLS_TEMPLATE_RVA + 16);
+    put(img, TLS_DIR_RVA + 16, 8, base + TLS_INDEX_RVA);
+    put(img, TLS_DIR_RVA + 24, 8, cbs);
+    put(img, TLS_DIR_RVA + 32, 4, 0);
+    memset(img + TLS_TEMPLATE_RVA, 0x5a, 16);
+}
+
+int main(void)
+{
+    uint8_t *bad = make_image(BAD_BASE, 0x20b);
+    uint8_t *ok = make_image(OK_BASE, 0x20b);
+
+    /* the first callback is in the image, the second lies below it: the array is read to its end before the index is taken */
+    put_tls_dir(bad, BAD_BASE, BAD_BASE + TLS_CBS_RVA);
+    put(bad, TLS_CBS_RVA, 8, BAD_BASE + OK_TLS_CB_RVA);
+    put(bad, TLS_CBS_RVA + 8, 8, BAD_BASE - 0x10);
+    put_tls_dir(ok, OK_BASE, OK_BASE + TLS_CBS_RVA);
+    put(ok, TLS_CBS_RVA, 8, OK_TLS_CB_VA);
+
+    for (int k = 0; k < 3; k++) {
+        g_last_err = 0u;
+        CHECK(ss_realmod_load("LoadLibraryW", 0, NULL, 0) == 0);
+        CHECK(g_last_err == 1114u);
+        CHECK(ss_realmod_loaded(0) == 0);
+        CHECK(ss_plugin_top == NULL);
+    }
+    CHECK(g_tls_allocs == 0);
+    CHECK(g_tls_cb_calls == 0);
+    printf("ok no index taken\n");
+
+    CHECK(ss_realmod_load("LoadLibraryW", 1, NULL, 0) == OK_BASE);
+    CHECK(ss_realmod_loaded(1) == 1);
+    CHECK(g_tls_allocs == 1);
+    CHECK(*(uint32_t *)(ok + TLS_INDEX_RVA) == 1);
+    CHECK(ss_tls_values[1] != 0);
+    CHECK(g_tls_cb_calls == 1);
+    CHECK(g_dllmain_calls == 1);
+    CHECK(ss_plugin_top == NULL);
+    printf("ok after the faults\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn real_module_whose_tls_callbacks_fault_takes_no_tls_index_on_retry() {
+    let run = run_linked_c_harness_output(
+        "realmod_tls_callback_fault",
+        C_REALMOD_TLS_CALLBACK_FAULT_HARNESS,
+        &["ss_realmod.c"],
+        "-O0",
+        &[],
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+
+    assert!(
+        run.status.success(),
+        "a TLS callback fault of a real module stopped the run (status {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        run.status,
+    );
+    assert!(
+        stdout.contains("ok no index taken") && stdout.contains("ok after the faults"),
+        "the run did not reach the end, or a retry took a TLS index:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("TLS callback lies outside its image"),
+        "the reason of the load failure is not in the log:\n{stderr}"
+    );
+    assert!(
+        stderr.matches("plugin fault isolated (bridge_cb.dll)").count() == 3,
+        "the stops were not isolated by the guard of their load:\n{stderr}"
+    );
+}
+
+/// Issue #3284 (FLMManagedBridge): the link's image hook (ss_realmod_map_image) runs once per module, so a retry of a load does not map an image again or repeat its
+/// registrations. A module whose hook mapped the image and whose headers then fail keeps the image: the load answers 1114 at each request, the hook is not run again,
+/// and ss_realmod_image_mapped stays 0 (its PE headers are not read). A module whose hook stops answers 1114 at each later request without running the hook again.
+/// A valid module after them loads, and its hook ran once. Each image is mapped by the hook at the table's base (MAP_FIXED_NOREPLACE): a second run would fail there.
+const C_REALMOD_HOOK_RETRY_HARNESS: &str = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include "ss_runtime.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_dispatch.h"
+#include "ss_callback.h"
+#include "ss_realmod.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define FAULT_BASE UINT64_C(0x10000000)
+#define STOP_BASE UINT64_C(0x20000000)
+#define OK_BASE UINT64_C(0x30000000)
+#define OK_DLLMAIN_VA (OK_BASE + 0x100)
+
+uint64_t R[16];
+ss_xmm X[16];
+ss_eflags FL;
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+static uint32_t g_last_err;
+static int g_dllmain_calls;
+static int g_map_calls[3];
+
+void ss_set_last_error(uint32_t code) { g_last_err = code; }
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
+int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "fle: %s: %s\n", api, why);
+    if (ss_plugin_guard_fault) ss_plugin_guard_fault(api);
+    abort();
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)rcx; (void)rdx; (void)r8; (void)r9;
+    if (va == OK_DLLMAIN_VA) {
+        g_dllmain_calls++;
+        return 1;
+    }
+    fprintf(stderr, "UNEXPECTED ss_call_guest(%#llx)\n", (unsigned long long)va);
+    abort();
+}
+
+const ss_realmod_entry ss_realmod_table[] = { { "bridge_fault.dll", FAULT_BASE }, { "bridge_stop.dll", STOP_BASE }, { "bridge_ok.dll", OK_BASE } };
+const uint64_t ss_realmod_count = 3;
+
+static void put(uint8_t *b, size_t at, unsigned n, uint64_t v)
+{
+    memcpy(b + at, &v, n);
+}
+
+/* A DLL image of 0x10000 bytes with one executable section of 0x1000 bytes; magic is the optional header's (0x20b PE32+, 0x10b PE32). */
+static void make_image(uint64_t base, uint64_t magic)
+{
+    uint8_t *img = mmap((void *)(uintptr_t)base, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+
+    CHECK(img == (void *)(uintptr_t)base);
+    put(img, 0, 2, 0x5a4d);
+    put(img, 0x3c, 4, 0x80);
+    memcpy(img + 0x80, "PE\0\0", 4);
+    put(img, 0x80 + 6, 2, 1);
+    put(img, 0x80 + 20, 2, 240);
+    put(img, 0x80 + 22, 2, 0x2000);
+    put(img, 0x80 + 24, 2, magic);
+    put(img, 0x80 + 24 + 16, 4, 0x100);
+    put(img, 0x80 + 24 + 56, 4, 0x1000);
+    put(img, 0x80 + 24 + 108, 4, 16);
+    memcpy(img + 0x80 + 24 + 240, ".text\0\0\0", 8);
+    put(img, 0x80 + 24 + 240 + 8, 4, 0x1000);
+    put(img, 0x80 + 24 + 240 + 36, 4, 0x60000020);
+}
+
+int ss_realmod_map_image(const char *api, int idx)
+{
+    (void)api;
+    g_map_calls[idx]++;
+    if (idx == 0) {
+        make_image(FAULT_BASE, 0x10b);
+    } else if (idx == 1) {
+        ss_stop("ss_realmod_map_image", "the link's loader stopped in the hook");
+    } else {
+        make_image(OK_BASE, 0x20b);
+    }
+    return 0;
+}
+
+int main(void)
+{
+    for (int k = 0; k < 3; k++) {
+        g_last_err = 0u;
+        CHECK(ss_realmod_load("LoadLibraryW", 0, NULL, 0) == 0);
+        CHECK(g_last_err == 1114u);
+        CHECK(ss_realmod_loaded(0) == 0);
+        CHECK(ss_plugin_top == NULL);
+    }
+    CHECK(g_map_calls[0] == 1);
+    CHECK(ss_realmod_image_mapped(0) == 0);
+    printf("ok hook not run again\n");
+
+    for (int k = 0; k < 2; k++) {
+        g_last_err = 0u;
+        CHECK(ss_realmod_load("LoadLibraryExW", 1, NULL, 0) == 0);
+        CHECK(g_last_err == 1114u);
+        CHECK(ss_realmod_loaded(1) == 0);
+        CHECK(ss_plugin_top == NULL);
+    }
+    CHECK(g_map_calls[1] == 1);
+    CHECK(ss_realmod_image_mapped(1) == 0);
+    printf("ok hook stop\n");
+
+    CHECK(ss_realmod_load("LoadLibraryW", 2, NULL, 0) == OK_BASE);
+    CHECK(ss_realmod_loaded(2) == 1);
+    CHECK(g_map_calls[2] == 1);
+    CHECK(g_dllmain_calls == 1);
+    CHECK(ss_realmod_image_mapped(2) == 1);
+    CHECK(ss_plugin_top == NULL);
+    printf("ok after the faults\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn real_module_image_hook_is_not_run_again_by_a_retry_of_its_load() {
+    let run = run_linked_c_harness_output(
+        "realmod_hook_retry",
+        C_REALMOD_HOOK_RETRY_HARNESS,
+        &["ss_realmod.c"],
+        "-O0",
+        &[],
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+
+    assert!(
+        run.status.success(),
+        "a retry of a real module's load stopped the run (status {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        run.status,
+    );
+    assert!(
+        stdout.contains("ok hook not run again")
+            && stdout.contains("ok hook stop")
+            && stdout.contains("ok after the faults"),
+        "the run did not reach the end, or the hook ran again:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("not a PE32+ image") && stderr.contains("the link's loader stopped in the hook"),
+        "the reasons of the two load failures are not in the log:\n{stderr}"
+    );
+    assert!(
+        stderr.matches("plugin fault isolated (bridge_fault.dll)").count() == 3,
+        "the header faults of the mapped image were not isolated at each request:\n{stderr}"
+    );
+    assert!(
+        stderr.matches("plugin fault isolated (bridge_stop.dll)").count() == 1,
+        "the stop in the hook was not isolated once, or the hook was run again:\n{stderr}"
+    );
+}
+
+/// Issue #3284 (FLMManagedBridge): a table program that ShellExecute starts reads its headers under a guard, as a load does (read_headers_guarded). A stop in the
+/// link's image hook, under the guest call that asks for the start, ends that start only: the call returns without a fault, the hook is not run again, and the
+/// program is not started from the image that the hook part-registered (its PE headers are valid). A valid program started by the same call still starts.
+const C_REALMOD_SHELL_HOOK_STOP_HARNESS: &str = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include "ss_runtime.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_dispatch.h"
+#include "ss_callback.h"
+#include "ss_realmod.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define STOP_PROG_BASE UINT64_C(0x10000000)
+#define OK_PROG_BASE UINT64_C(0x30000000)
+#define START_VA UINT64_C(0x5a5a0000)
+
+uint64_t R[16];
+ss_xmm X[16];
+ss_eflags FL;
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+static int g_map_calls[2];
+static int g_spawn_calls;
+
+void ss_set_last_error(uint32_t code) { (void)code; }
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
+int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
+int ss_vfs_guest_is_file(const char *api, uint64_t guest) { (void)api; (void)guest; return 1; }
+uint64_t ss_thread_spawn(void (*body)(uint64_t), uint64_t arg)
+{
+    (void)body;
+    (void)arg;
+    g_spawn_calls++;
+    return 0x1000u + (uint64_t)g_spawn_calls;
+}
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "fle: %s: %s\n", api, why);
+    if (ss_plugin_guard_fault) ss_plugin_guard_fault(api);
+    abort();
+}
+
+/* START_VA is the guest call that asks for the start of the program whose path is rcx (ShellExecuteExW, verb NULL). */
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    uint64_t thread = 0;
+
+    (void)rdx; (void)r8; (void)r9;
+    if (va == START_VA) return (uint64_t)ss_realmod_shell_program("ShellExecuteExW", 0, rcx, 0, &thread);
+    fprintf(stderr, "UNEXPECTED ss_call_guest(%#llx)\n", (unsigned long long)va);
+    abort();
+}
+
+const ss_realmod_entry ss_realmod_table[] = { { "stop_fault.exe", STOP_PROG_BASE }, { "ok_prog.exe", OK_PROG_BASE } };
+const uint64_t ss_realmod_count = 2;
+const ss_realmod_path_entry ss_realmod_path_table[] = { { "stop_fault.exe", "stop_fault.exe" }, { "ok_prog.exe", "ok_prog.exe" } };
+const uint64_t ss_realmod_path_count = 2;
+
+static void put(uint8_t *b, size_t at, unsigned n, uint64_t v)
+{
+    memcpy(b + at, &v, n);
+}
+
+/* An image of 0x10000 bytes with one executable section of 0x1000 bytes; characteristics 0x0022 (no IMAGE_FILE_DLL) is an .exe, a program of the table. */
+static void make_image(uint64_t base, uint64_t magic, uint64_t characteristics)
+{
+    uint8_t *img = mmap((void *)(uintptr_t)base, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+
+    CHECK(img == (void *)(uintptr_t)base);
+    put(img, 0, 2, 0x5a4d);
+    put(img, 0x3c, 4, 0x80);
+    memcpy(img + 0x80, "PE\0\0", 4);
+    put(img, 0x80 + 6, 2, 1);
+    put(img, 0x80 + 20, 2, 240);
+    put(img, 0x80 + 22, 2, characteristics);
+    put(img, 0x80 + 24, 2, magic);
+    put(img, 0x80 + 24 + 16, 4, 0x100);
+    put(img, 0x80 + 24 + 56, 4, 0x1000);
+    put(img, 0x80 + 24 + 108, 4, 16);
+    memcpy(img + 0x80 + 24 + 240, ".text\0\0\0", 8);
+    put(img, 0x80 + 24 + 240 + 8, 4, 0x1000);
+    put(img, 0x80 + 24 + 240 + 36, 4, 0x60000020);
+}
+
+int ss_realmod_map_image(const char *api, int idx)
+{
+    (void)api;
+    g_map_calls[idx]++;
+    if (idx == 0) {
+        make_image(STOP_PROG_BASE, 0x20b, 0x0022);
+        ss_stop("ss_realmod_map_image", "the link's loader stopped in the hook");
+    }
+    make_image(OK_PROG_BASE, 0x20b, 0x0022);
+    return 0;
+}
+
+static void to_wide(uint16_t *out, const char *s)
+{
+    while ((*out++ = (uint16_t)(unsigned char)*s++) != 0) {}
+}
+
+int main(void)
+{
+    uint16_t stop_path[32], ok_path[32];
+    int faulted = 0;
+    uint64_t r;
+
+    to_wide(stop_path, "stop_fault.exe");
+    to_wide(ok_path, "ok_prog.exe");
+
+    r = ss_plugin_call("the test's guest caller", START_VA, (uint64_t)(uintptr_t)stop_path, 0, 0, 0, &faulted);
+    CHECK(r == 0 && faulted == 0);
+    CHECK(g_map_calls[0] == 1);
+    CHECK(g_spawn_calls == 0);
+    CHECK(ss_plugin_top == NULL);
+    printf("ok hook stop ends the start only\n");
+
+    for (int k = 0; k < 2; k++) {
+        r = ss_plugin_call("the test's guest caller", START_VA, (uint64_t)(uintptr_t)stop_path, 0, 0, 0, &faulted);
+        CHECK(r == 0 && faulted == 0);
+    }
+    CHECK(g_map_calls[0] == 1);
+    CHECK(g_spawn_calls == 0);
+    CHECK(ss_plugin_top == NULL);
+    printf("ok retry does not start it\n");
+
+    r = ss_plugin_call("the test's guest caller", START_VA, (uint64_t)(uintptr_t)ok_path, 0, 0, 0, &faulted);
+    CHECK(r == 1 && faulted == 0);
+    CHECK(g_map_calls[1] == 1);
+    CHECK(g_spawn_calls == 1);
+    CHECK(ss_plugin_top == NULL);
+    printf("ok valid program starts\n");
+    return 0;
+}
+"#;
+
+#[test]
+fn real_program_whose_image_hook_stops_is_not_started_by_shell_execute_or_its_retry() {
+    let run = run_linked_c_harness_output(
+        "realmod_shell_hook_stop",
+        C_REALMOD_SHELL_HOOK_STOP_HARNESS,
+        &["ss_realmod.c"],
+        "-O0",
+        &[],
+        &[],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+
+    assert!(
+        run.status.success(),
+        "a start of a program whose hook stopped ended the run (status {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        run.status,
+    );
+    assert!(
+        stdout.contains("ok hook stop ends the start only")
+            && stdout.contains("ok retry does not start it")
+            && stdout.contains("ok valid program starts"),
+        "the run did not reach the end, or the stopped program was started:\n{stdout}"
+    );
+    assert!(
+        stderr.matches("plugin fault isolated (stop_fault.exe)").count() == 1,
+        "the stop in the hook was not isolated by the guard of the start, or the hook was run again:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("plugin fault isolated (the test's guest caller)"),
+        "the stop in the hook reached the guard of the guest call, not the guard of the start:\n{stderr}"
+    );
+    assert!(
+        stderr.matches("starts the program").count() == 1 && stderr.contains("starts the program \"ok_prog.exe\""),
+        "only the valid program may start:\n{stderr}"
+    );
+}
+
 /// Issue #3008: a real module that LoadLibrary names by a path records that path (ss_realmod_load_path, '/' written as '\') before its DllMain runs.
 /// A bare-name load records nothing, and a module whose DllMain fails is unloaded with its record dropped. The DllMain stub reads the record of
 /// its module at DLL_PROCESS_ATTACH. The images are built in host memory (a PE32+ DLL header each, no sections and no data directories).
