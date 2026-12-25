@@ -25,6 +25,7 @@
 #include "ss_x87ctl.h"
 #include "ss_xmm.h"
 #include "ss_dispatch.h"
+#include "ss_realmod.h"
 #include "ss_crt_vital.h"
 
 #define CRT_EINVAL 22
@@ -650,71 +651,106 @@ void ss_imp_bsearch_s(void)
  * _copysign, the float forms of sin to log2, roundf, atan2f, powf, fmaxf, fminf and copysignf, frexp, ldexp, _finite and _dclass are there). A double is
  * in xmm0 (the second in xmm1), a float is the low lane, the result is in xmm0; an int result is in eax and a long long result in rax. The answer is the C
  * library's own function on the same arguments (-lc-mt in the wasm build, libm in the host build). */
-static void crt_vital_d1(double (*f)(double)) { X[0].f64[0] = f(X[0].f64[0]); }
-static void crt_vital_d2(double (*f)(double, double)) { X[0].f64[0] = f(X[0].f64[0], X[1].f64[0]); }
-static void crt_vital_f1(float (*f)(float)) { X[0].f32[0] = f(X[0].f32[0]); }
-static void crt_vital_f2(float (*f)(float, float)) { X[0].f32[0] = f(X[0].f32[0], X[1].f32[0]); }
+/* Issue #3294: a call with a non-finite input or result is counted for Vital.vst3 (ss_realmod_vital_nonfinite) with the return address of the call. A finite
+ * call makes only the three isfinite tests. The value is not changed. */
+static void crt_vital_nonfinite(const char *fn, double in1, double in2, double out)
+{
+    if (isfinite(in1) && isfinite(in2) && isfinite(out)) return;
+    if (SS_REALMOD_PRESENT()) ss_realmod_vital_nonfinite(fn, ss_ld(R[4], 8), in1, in2, out);
+}
 
-void ss_imp_asin(void) { crt_vital_d1(asin); }
-void ss_imp_atan(void) { crt_vital_d1(atan); }
-void ss_imp_sinh(void) { crt_vital_d1(sinh); }
-void ss_imp_cosh(void) { crt_vital_d1(cosh); }
-void ss_imp_tanh(void) { crt_vital_d1(tanh); }
-void ss_imp_asinh(void) { crt_vital_d1(asinh); }
-void ss_imp_acosh(void) { crt_vital_d1(acosh); }
-void ss_imp_atanh(void) { crt_vital_d1(atanh); }
-void ss_imp_sqrt(void) { crt_vital_d1(sqrt); }
-void ss_imp_fabs(void) { crt_vital_d1(fabs); }
-void ss_imp_floor(void) { crt_vital_d1(floor); }
-void ss_imp_ceil(void) { crt_vital_d1(ceil); }
-void ss_imp_trunc(void) { crt_vital_d1(trunc); }
-void ss_imp_rint(void) { crt_vital_d1(rint); }
-void ss_imp_nearbyint(void) { crt_vital_d1(nearbyint); }
-void ss_imp_cbrt(void) { crt_vital_d1(cbrt); }
-void ss_imp_erf(void) { crt_vital_d1(erf); }
-void ss_imp_erfc(void) { crt_vital_d1(erfc); }
-void ss_imp_lgamma(void) { crt_vital_d1(lgamma); }
-void ss_imp_tgamma(void) { crt_vital_d1(tgamma); }
-void ss_imp_exp2(void) { crt_vital_d1(exp2); }
-void ss_imp_expm1(void) { crt_vital_d1(expm1); }
-void ss_imp_log1p(void) { crt_vital_d1(log1p); }
-void ss_imp_log2(void) { crt_vital_d1(log2); }
-void ss_imp_log10(void) { crt_vital_d1(log10); }
-void ss_imp_hypot(void) { crt_vital_d2(hypot); }
-void ss_imp_fmin(void) { crt_vital_d2(fmin); }
-void ss_imp_fmax(void) { crt_vital_d2(fmax); }
-void ss_imp_remainder(void) { crt_vital_d2(remainder); }
-void ss_imp_nextafter(void) { crt_vital_d2(nextafter); }
-void ss_imp_fdim(void) { crt_vital_d2(fdim); }
-void ss_imp_copysign(void) { crt_vital_d2(copysign); }
+static void crt_vital_d1(double (*f)(double), const char *fn)
+{
+    double x = X[0].f64[0], y = f(x);
 
-void ss_imp_acosf(void) { crt_vital_f1(acosf); }
-void ss_imp_asinhf(void) { crt_vital_f1(asinhf); }
-void ss_imp_acoshf(void) { crt_vital_f1(acoshf); }
-void ss_imp_atanhf(void) { crt_vital_f1(atanhf); }
-void ss_imp_sinhf(void) { crt_vital_f1(sinhf); }
-void ss_imp_coshf(void) { crt_vital_f1(coshf); }
-void ss_imp_tanhf(void) { crt_vital_f1(tanhf); }
-void ss_imp_sqrtf(void) { crt_vital_f1(sqrtf); }
-void ss_imp_fabsf(void) { crt_vital_f1(fabsf); }
-void ss_imp_floorf(void) { crt_vital_f1(floorf); }
-void ss_imp_ceilf(void) { crt_vital_f1(ceilf); }
-void ss_imp_truncf(void) { crt_vital_f1(truncf); }
-void ss_imp_rintf(void) { crt_vital_f1(rintf); }
-void ss_imp_nearbyintf(void) { crt_vital_f1(nearbyintf); }
-void ss_imp_cbrtf(void) { crt_vital_f1(cbrtf); }
-void ss_imp_erff(void) { crt_vital_f1(erff); }
-void ss_imp_erfcf(void) { crt_vital_f1(erfcf); }
-void ss_imp_lgammaf(void) { crt_vital_f1(lgammaf); }
-void ss_imp_tgammaf(void) { crt_vital_f1(tgammaf); }
-void ss_imp_exp2f(void) { crt_vital_f1(exp2f); }
-void ss_imp_expm1f(void) { crt_vital_f1(expm1f); }
-void ss_imp_log1pf(void) { crt_vital_f1(log1pf); }
-void ss_imp_fmodf(void) { crt_vital_f2(fmodf); }
-void ss_imp_hypotf(void) { crt_vital_f2(hypotf); }
-void ss_imp_remainderf(void) { crt_vital_f2(remainderf); }
-void ss_imp_nextafterf(void) { crt_vital_f2(nextafterf); }
-void ss_imp_fdimf(void) { crt_vital_f2(fdimf); }
+    crt_vital_nonfinite(fn, x, 0, y);
+    X[0].f64[0] = y;
+}
+
+static void crt_vital_d2(double (*f)(double, double), const char *fn)
+{
+    double x = X[0].f64[0], z = X[1].f64[0], y = f(x, z);
+
+    crt_vital_nonfinite(fn, x, z, y);
+    X[0].f64[0] = y;
+}
+
+static void crt_vital_f1(float (*f)(float), const char *fn)
+{
+    float x = X[0].f32[0], y = f(x);
+
+    crt_vital_nonfinite(fn, x, 0, y);
+    X[0].f32[0] = y;
+}
+
+static void crt_vital_f2(float (*f)(float, float), const char *fn)
+{
+    float x = X[0].f32[0], z = X[1].f32[0], y = f(x, z);
+
+    crt_vital_nonfinite(fn, x, z, y);
+    X[0].f32[0] = y;
+}
+
+void ss_imp_asin(void) { crt_vital_d1(asin, "asin"); }
+void ss_imp_atan(void) { crt_vital_d1(atan, "atan"); }
+void ss_imp_sinh(void) { crt_vital_d1(sinh, "sinh"); }
+void ss_imp_cosh(void) { crt_vital_d1(cosh, "cosh"); }
+void ss_imp_tanh(void) { crt_vital_d1(tanh, "tanh"); }
+void ss_imp_asinh(void) { crt_vital_d1(asinh, "asinh"); }
+void ss_imp_acosh(void) { crt_vital_d1(acosh, "acosh"); }
+void ss_imp_atanh(void) { crt_vital_d1(atanh, "atanh"); }
+void ss_imp_sqrt(void) { crt_vital_d1(sqrt, "sqrt"); }
+void ss_imp_fabs(void) { crt_vital_d1(fabs, "fabs"); }
+void ss_imp_floor(void) { crt_vital_d1(floor, "floor"); }
+void ss_imp_ceil(void) { crt_vital_d1(ceil, "ceil"); }
+void ss_imp_trunc(void) { crt_vital_d1(trunc, "trunc"); }
+void ss_imp_rint(void) { crt_vital_d1(rint, "rint"); }
+void ss_imp_nearbyint(void) { crt_vital_d1(nearbyint, "nearbyint"); }
+void ss_imp_cbrt(void) { crt_vital_d1(cbrt, "cbrt"); }
+void ss_imp_erf(void) { crt_vital_d1(erf, "erf"); }
+void ss_imp_erfc(void) { crt_vital_d1(erfc, "erfc"); }
+void ss_imp_lgamma(void) { crt_vital_d1(lgamma, "lgamma"); }
+void ss_imp_tgamma(void) { crt_vital_d1(tgamma, "tgamma"); }
+void ss_imp_exp2(void) { crt_vital_d1(exp2, "exp2"); }
+void ss_imp_expm1(void) { crt_vital_d1(expm1, "expm1"); }
+void ss_imp_log1p(void) { crt_vital_d1(log1p, "log1p"); }
+void ss_imp_log2(void) { crt_vital_d1(log2, "log2"); }
+void ss_imp_log10(void) { crt_vital_d1(log10, "log10"); }
+void ss_imp_hypot(void) { crt_vital_d2(hypot, "hypot"); }
+void ss_imp_fmin(void) { crt_vital_d2(fmin, "fmin"); }
+void ss_imp_fmax(void) { crt_vital_d2(fmax, "fmax"); }
+void ss_imp_remainder(void) { crt_vital_d2(remainder, "remainder"); }
+void ss_imp_nextafter(void) { crt_vital_d2(nextafter, "nextafter"); }
+void ss_imp_fdim(void) { crt_vital_d2(fdim, "fdim"); }
+void ss_imp_copysign(void) { crt_vital_d2(copysign, "copysign"); }
+
+void ss_imp_acosf(void) { crt_vital_f1(acosf, "acosf"); }
+void ss_imp_asinhf(void) { crt_vital_f1(asinhf, "asinhf"); }
+void ss_imp_acoshf(void) { crt_vital_f1(acoshf, "acoshf"); }
+void ss_imp_atanhf(void) { crt_vital_f1(atanhf, "atanhf"); }
+void ss_imp_sinhf(void) { crt_vital_f1(sinhf, "sinhf"); }
+void ss_imp_coshf(void) { crt_vital_f1(coshf, "coshf"); }
+void ss_imp_tanhf(void) { crt_vital_f1(tanhf, "tanhf"); }
+void ss_imp_sqrtf(void) { crt_vital_f1(sqrtf, "sqrtf"); }
+void ss_imp_fabsf(void) { crt_vital_f1(fabsf, "fabsf"); }
+void ss_imp_floorf(void) { crt_vital_f1(floorf, "floorf"); }
+void ss_imp_ceilf(void) { crt_vital_f1(ceilf, "ceilf"); }
+void ss_imp_truncf(void) { crt_vital_f1(truncf, "truncf"); }
+void ss_imp_rintf(void) { crt_vital_f1(rintf, "rintf"); }
+void ss_imp_nearbyintf(void) { crt_vital_f1(nearbyintf, "nearbyintf"); }
+void ss_imp_cbrtf(void) { crt_vital_f1(cbrtf, "cbrtf"); }
+void ss_imp_erff(void) { crt_vital_f1(erff, "erff"); }
+void ss_imp_erfcf(void) { crt_vital_f1(erfcf, "erfcf"); }
+void ss_imp_lgammaf(void) { crt_vital_f1(lgammaf, "lgammaf"); }
+void ss_imp_tgammaf(void) { crt_vital_f1(tgammaf, "tgammaf"); }
+void ss_imp_exp2f(void) { crt_vital_f1(exp2f, "exp2f"); }
+void ss_imp_expm1f(void) { crt_vital_f1(expm1f, "expm1f"); }
+void ss_imp_log1pf(void) { crt_vital_f1(log1pf, "log1pf"); }
+void ss_imp_fmodf(void) { crt_vital_f2(fmodf, "fmodf"); }
+void ss_imp_hypotf(void) { crt_vital_f2(hypotf, "hypotf"); }
+void ss_imp_remainderf(void) { crt_vital_f2(remainderf, "remainderf"); }
+void ss_imp_nextafterf(void) { crt_vital_f2(nextafterf, "nextafterf"); }
+void ss_imp_fdimf(void) { crt_vital_f2(fdimf, "fdimf"); }
 
 /* modf and modff: the integral part is stored through the pointer in rdx (a double or a float), the fraction is the result. */
 void ss_imp_modf(void)
@@ -756,8 +792,8 @@ void ss_imp_llrint(void) { R[0] = (uint64_t)llrint(X[0].f64[0]); }
  * scalbln, and the long results of lrintf and lroundf, are 32-bit (a Windows long). */
 void ss_imp_fma(void) { X[0].f64[0] = fma(X[0].f64[0], X[1].f64[0], X[2].f64[0]); }
 void ss_imp_fmaf(void) { X[0].f32[0] = fmaf(X[0].f32[0], X[1].f32[0], X[2].f32[0]); }
-void ss_imp_logb(void) { crt_vital_d1(logb); }
-void ss_imp_logbf(void) { crt_vital_f1(logbf); }
+void ss_imp_logb(void) { crt_vital_d1(logb, "logb"); }
+void ss_imp_logbf(void) { crt_vital_f1(logbf, "logbf"); }
 void ss_imp_ilogbf(void) { R[0] = (uint32_t)(int32_t)ilogbf(X[0].f32[0]); }
 void ss_imp_scalbnf(void) { X[0].f32[0] = scalbnf(X[0].f32[0], (int)(int32_t)(uint32_t)R[2]); }
 void ss_imp_scalbln(void) { X[0].f64[0] = scalbln(X[0].f64[0], (long)(int32_t)(uint32_t)R[2]); }

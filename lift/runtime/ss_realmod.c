@@ -2,6 +2,7 @@
  * docs/investigations/stage1-two-module.md; the behaviours below that are not in the decision are marked "not decided" and stop or
  * copy that measurement. Standard C only (native and wasm). */
 #define SS_REALMOD_IMPL
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -655,20 +656,82 @@ static void vc_count_proc(const char *name, uint64_t va)
     fprintf(stderr, "fle: warn: vital.vst3 GetProcAddress %llu \"%s\" -> %#llx\n", (unsigned long long)vc_procs, name, (unsigned long long)va);
 }
 
+/* Issue #3294: the non-finite values of the math calls that Vital.vst3 makes (the functions of ss_env.c and ss_crt_vital.c call ss_realmod_vital_nonfinite
+ * with the name of the function, its two inputs (the second is 0 for a one-argument function), its result and the return address of the call). A call counts
+ * when an input or the result is NaN or infinite and its caller is in the image of Vital.vst3 (vital_contains, the test of the calls above). Without a
+ * vital.vst3 row in the table the caller cannot be told apart, so every such call counts (the totals line says so). The first counted call of a function prints
+ * one "fle: warn: vital.vst3 math ..." line; the counts are in the totals line. Count-only: no value is changed. */
+#define VNF_MAX 128u
+
+typedef struct {
+    const char *fn;
+    uint64_t in, out;
+    int printed;
+} vnf_t;
+
+static vnf_t vnf_tab[VNF_MAX];
+static unsigned vnf_n;
+static uint64_t vnf_events, vnf_other, vnf_reported_events;
+
+void ss_realmod_vital_nonfinite(const char *fn, uint64_t ra, double in1, double in2, double out)
+{
+    int in = !isfinite(in1) || !isfinite(in2), res = !isfinite(out);
+    vnf_t *e = NULL;
+    unsigned k;
+
+    if (!in && !res) return;
+    if (vital_idx() >= 0 && !vital_contains(ra)) return;
+    vnf_events++;
+    for (k = 0; k < vnf_n && !e; k++)
+        if (strcmp(vnf_tab[k].fn, fn) == 0) e = &vnf_tab[k];
+    if (!e && vnf_n < VNF_MAX) {
+        e = &vnf_tab[vnf_n++];
+        e->fn = fn;
+    }
+    if (!e) {
+        vnf_other++;
+        return;
+    }
+    e->in += (uint64_t)in;
+    e->out += (uint64_t)res;
+    if (e->printed) return;
+    e->printed = 1;
+    fprintf(stderr, "fle: warn: vital.vst3 math %s: the first non-finite value is in the %s (inputs %g and %g, result %g; caller %#llx)\n", fn,
+            in ? (res ? "input and result" : "input") : "result", in1, in2, out, (unsigned long long)ra);
+}
+
+static void vnf_totals_print(void)
+{
+    unsigned k;
+    int first = 1;
+
+    fprintf(stderr, ", math non-finite (%s):", vital_idx() >= 0 ? "calls from vital.vst3" : "all calls, no vital.vst3 row");
+    if (vnf_events == 0) fprintf(stderr, " none");
+    for (k = 0; k < vnf_n; k++) {
+        if (vnf_tab[k].in == 0 && vnf_tab[k].out == 0) continue;
+        fprintf(stderr, "%s %s in %llu out %llu", first ? "" : ",", vnf_tab[k].fn, (unsigned long long)vnf_tab[k].in, (unsigned long long)vnf_tab[k].out);
+        first = 0;
+    }
+    if (vnf_other) fprintf(stderr, "%s other %llu", first ? "" : ",", (unsigned long long)vnf_other);
+}
+
 void ss_realmod_vital_totals(void)
 {
     unsigned k;
 
-    if (vc_calls == vc_reported_calls && vc_faults == vc_reported_faults && vc_procs == vc_reported_procs) return;
+    if (vc_calls == vc_reported_calls && vc_faults == vc_reported_faults && vc_procs == vc_reported_procs && vnf_events == vnf_reported_events) return;
     vc_reported_calls = vc_calls;
     vc_reported_faults = vc_faults;
     vc_reported_procs = vc_procs;
+    vnf_reported_events = vnf_events;
     fprintf(stderr, "fle: warn: vital.vst3 totals: calls %llu (by what:", (unsigned long long)vc_calls);
     for (k = 0; k < vc_nwhat; k++)
         fprintf(stderr, "%s \"%s\" %llu", k ? "," : "", vc_what[k].what, (unsigned long long)vc_what[k].calls);
     if (vc_other) fprintf(stderr, ", other %llu", (unsigned long long)vc_other);
-    fprintf(stderr, "), guard faults %llu (last what \"%s\"), GetProcAddress %llu\n", (unsigned long long)vc_faults, vc_faults ? vc_last_fault : "-",
+    fprintf(stderr, "), guard faults %llu (last what \"%s\"), GetProcAddress %llu", (unsigned long long)vc_faults, vc_faults ? vc_last_fault : "-",
             (unsigned long long)vc_procs);
+    vnf_totals_print();
+    fprintf(stderr, "\n");
 }
 
 void ss_plugin_guard_fault(const char *api)
