@@ -3,7 +3,7 @@
 // Independent automated Diff-Reviewer Gate for Harness V3:
 // Enforces HRN-01 locked paths, C-03 gating suppression/regression safety, TST-12 perf-gate baseline anti-ratchet,
 // L-103/L-108 zero backwards-compat per commit, L-104 naming, L-106 no unauthorized custom UI / hidden DOM / offline mode,
-// L-107 zero-copy rendering, OPFS File->Open invariant, and anti-divergence substance checks.
+// L-107 zero-copy rendering, L-141 no per-target patches, OPFS File->Open invariant, and anti-divergence substance checks.
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -516,6 +516,571 @@ const LEGACY_FL_SKIP_FILES = new Set([
   'tools/harness-v2/diff-review.mjs',
   'tools/harness/diff-review.mjs',
 ]);
+
+// L-141: Added-lines-only ban on per-function, per-DLL, and per-plugin patches (ADR-018).
+const L141_BANNED_ADD_PATH_RES = [
+  /^lift\/harness\/hooks\//i,
+  /^lift\/runtime\/ss_hle\.[ch]$/i,
+  /^lift\/harness\/b2d1\//i,
+  /^lift\/data\/prune-[^/]+\.tsv$/i,
+  /^lift\/harness\/seeds\/[^/]*-seeds[^/]*\.txt$/i,
+  /^lift\/plugins\/[^/]+\/seeds\.tsv$/i,
+  /^lift\/plugins\/[^/]+\/rva-tables\.txt$/i,
+  /^lift\/plugins\/[^/]+\/data\.tsv$/i,
+  /^inputs\/plugin-hooks\.tsv$/i,
+  /^inputs\/builtin-excluded\.tsv$/i,
+  /^inputs\/plugin-options\.tsv$/i,
+];
+const L141_PLUGIN_TSV_RE = /^lift\/plugins\/[^/]+\/plugin\.tsv$/i;
+const L141_ARGS_FILE_RE = /^lift\/harness\/.+\.args$/i;
+const L141_HYB_ARGS_RE = /(?:^|\/)hyb-args\.tsv$/i;
+const L141_PATCH_FLAG_RE =
+  /(?:^|\s)(--(?:seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds))(?:(?:=| +)(?!--)([^\s#]+))?/gi;
+const L141_RVA_LIST_RE = /\brva:(0x[0-9a-f]+(?:,\s*0x[0-9a-f]+)*)/gi;
+const L141_OMIT_EQ_RE = /\bomit=(0x[0-9a-f]+(?:,\s*0x[0-9a-f]+)*)/gi;
+const L141_HEX_RE = /\b0x[0-9a-f]+\b/gi;
+const L141_DELPHI_CLASS_RE =
+  /\b(TMIDIForm|TFruityLoopsMainForm|TPlugListForm|TQuickPopupMenuWindow|TMixerThread_ASIO|TSTBThread)\b/gi;
+const L141_TARGET_CODE_RE =
+  /(vital\.vst3|ilvideo|iltools|quickfontcache|blend2d|flengine|elastique|dsp_ippv2|python312)|(?<![A-Za-z])(serum|maximus)(?![A-Za-z])|(?<![A-Za-z0-9])(khs)(?![A-Za-z])/gi;
+const L141_FRUITY_LITERAL_RE = /(?<![A-Za-z])(fruity)(?![A-Za-z])/gi;
+const L141_SS_BUILD_GENERIC_FRUITY_RE =
+  /(?:Plugins(?:\\+|\/)Fruity(?:(?:\\+|\/)(?:Effects|Generators)(?:\\+|\/)?)?|Installed(?:\\+|\/)(?:Effects|Generators)(?:\\+|\/)Fruity(?:\.nfo)?|Installed plugins\/(?:Effects|Generators)\/Fruity|^Fruity$)/g;
+const L141_CODE_OP_RE =
+  /(?:;|[!=]==?|\b(?:strcmp|stricmp|_stricmp|strcasecmp|strncmp|strncasecmp|strstr|strcasestr|wcscmp|wcsicmp|_wcsicmp|wcsstr|memcmp|atom_named)\s*\(|\.(?:includes|startsWith|endsWith|indexOf|match|matchAll|test|contains|eq_ignore_ascii_case)\s*\()/;
+
+function collapseCAdjacentStrings(src = '') {
+  let out = String(src ?? '');
+  for (let pass = 0; pass < 6; pass += 1) {
+    const next = out.replace(/"((?:[^"\\]|\\.)*)"\s+(?:L|u8|u|U)?"((?:[^"\\]|\\.)*)"/g, '"$1$2"');
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+function findRustCfgTestLineRanges(src = '') {
+  const s = String(src ?? '');
+  if (!s.includes('cfg') || !s.includes('test')) return [];
+  const tokens = [];
+  let line = 1;
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    const next = s[i + 1] ?? '';
+    if (ch === '\n') {
+      line += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      const nl = s.indexOf('\n', i + 2);
+      if (nl < 0) break;
+      i = nl;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      let depth = 1;
+      i += 2;
+      while (i < s.length && depth > 0) {
+        if (s[i] === '\n') line += 1;
+        else if (s[i] === '/' && s[i + 1] === '*') {
+          depth += 1;
+          i += 2;
+          continue;
+        } else if (s[i] === '*' && s[i + 1] === '/') {
+          depth -= 1;
+          i += 2;
+          continue;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if ((ch === 'r' || (ch === 'b' && next === 'r')) && (i === 0 || !/[A-Za-z0-9_]/.test(s[i - 1]))) {
+      let j = ch === 'b' ? i + 2 : i + 1;
+      let hashes = 0;
+      while (s[j] === '#') {
+        hashes += 1;
+        j += 1;
+      }
+      if (s[j] === '"') {
+        const closeSeq = `"${'#'.repeat(hashes)}`;
+        j += 1;
+        const end = s.indexOf(closeSeq, j);
+        const sliceEnd = end < 0 ? s.length : end + closeSeq.length;
+        for (let k = i; k < sliceEnd; k += 1) {
+          if (s[k] === '\n') line += 1;
+        }
+        i = sliceEnd;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      i += 1;
+      while (i < s.length) {
+        if (s[i] === '\n') line += 1;
+        if (s[i] === '\\' && i + 1 < s.length) {
+          if (s[i + 1] === '\n') line += 1;
+          i += 2;
+          continue;
+        }
+        if (s[i] === '"') {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      const cm = RUST_CHAR_LIT_RE.exec(s.slice(i));
+      if (cm) {
+        i += cm[0].length;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '#' && next === '[') {
+      const startLine = line;
+      let depth = 0;
+      let text = '';
+      while (i < s.length) {
+        const c = s[i];
+        if (c === '\n') line += 1;
+        text += c;
+        if (c === '[') depth += 1;
+        else if (c === ']') {
+          depth -= 1;
+          i += 1;
+          if (depth === 0) break;
+          continue;
+        }
+        i += 1;
+      }
+      tokens.push({ kind: 'attr', text, line: startLine });
+      continue;
+    }
+    if (ch === '{' || ch === '}' || ch === ';') {
+      tokens.push({ kind: ch, line, pos: i });
+    }
+    i += 1;
+  }
+
+  const ranges = [];
+  const pushSafeRange = (startLine, closeTok) => {
+    const nl = s.indexOf('\n', closeTok.pos + 1);
+    const rest = s.slice(closeTok.pos + 1, nl < 0 ? s.length : nl);
+    const safeEnd = /^\s*(?:\/\/.*)?$/.test(rest) ? closeTok.line : closeTok.line - 1;
+    if (safeEnd >= startLine) ranges.push([startLine, safeEnd]);
+  };
+  for (let t = 0; t < tokens.length; t += 1) {
+    const tok = tokens[t];
+    if (tok.kind !== 'attr' || tok.text.replace(/\s+/g, '') !== '#[cfg(test)]') continue;
+    const startLine = tok.line;
+    let k = t + 1;
+    while (k < tokens.length && tokens[k].kind === 'attr') k += 1;
+    if (k >= tokens.length) break;
+    if (tokens[k].kind === ';') {
+      pushSafeRange(startLine, tokens[k]);
+      t = k;
+    } else if (tokens[k].kind === '{') {
+      let depth = 0;
+      for (; k < tokens.length; k += 1) {
+        if (tokens[k].kind === '{') depth += 1;
+        else if (tokens[k].kind === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            pushSafeRange(startLine, tokens[k]);
+            t = k;
+            break;
+          }
+        }
+      }
+    }
+  }
+  return ranges;
+}
+
+function isLineInRanges(lineNo, ranges) {
+  return lineNo > 0 && ranges.some(([start, end]) => lineNo >= start && lineNo <= end);
+}
+
+function parsePatchHunksWithLineNums(patchText = '', prefix = '+') {
+  const byFile = new Map();
+  let current = null;
+  let inHunk = false;
+  let lineNo = 0;
+  for (const line of String(patchText).split(/\r?\n/)) {
+    if (line.startsWith('diff --git ')) {
+      current = null;
+      inHunk = false;
+      lineNo = 0;
+      continue;
+    }
+    if (line.startsWith('@@ ')) {
+      inHunk = true;
+      const hm = prefix === '+' ? /\+(\d+)/.exec(line) : /-(\d+)/.exec(line);
+      lineNo = hm ? Number(hm[1]) : 0;
+      if (current && byFile.get(current).length > 0) byFile.get(current).push(null);
+      continue;
+    }
+    if (!inHunk) {
+      const hdr = parseDiffPlusHeader(line);
+      if (hdr !== undefined) {
+        current = hdr;
+        if (current && !byFile.has(current)) byFile.set(current, []);
+        continue;
+      }
+      if (line.startsWith('--- ')) continue;
+    }
+    if (inHunk && current) {
+      if (line.startsWith(prefix)) {
+        byFile.get(current).push({ line, lineNo });
+        lineNo += 1;
+      } else if (line.startsWith(' ')) {
+        lineNo += 1;
+      }
+    }
+  }
+  return byFile;
+}
+
+function isL141BannedAddPath(file = '') {
+  return L141_BANNED_ADD_PATH_RES.some((re) => re.test(file));
+}
+
+function isL141ArgsOrPluginTsv(file = '') {
+  return L141_PLUGIN_TSV_RE.test(file) || L141_ARGS_FILE_RE.test(file) || L141_HYB_ARGS_RE.test(file);
+}
+
+function isL141CodeSourceFile(file = '') {
+  if (/^lift\/runtime\/[^/]+\.[ch]$/i.test(file)) return true;
+  if (
+    /^lift\/crates\/.+\.rs$/i.test(file) &&
+    !/^lift\/crates\/[^/]+\/tests\//i.test(file) &&
+    !/(?:^|\/)(?:tests|[^/]+_test)\.rs$/i.test(file)
+  ) {
+    return true;
+  }
+  if (
+    /^app\/src\/.+\.(?:ts|tsx|js)$/i.test(file) &&
+    !/(?:^|\/)__tests__\//i.test(file) &&
+    !/\.(?:test|spec)\.(?:ts|tsx|js)$/i.test(file)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function extractL141ArgsTokens(file, rawLine) {
+  const isTsv = L141_PLUGIN_TSV_RE.test(file) || L141_HYB_ARGS_RE.test(file);
+  const trimmed = rawLine.trim();
+  if (!trimmed || trimmed.startsWith('#')) return [];
+  if (L141_PLUGIN_TSV_RE.test(file) && /^key\tguest\t/i.test(rawLine)) return [];
+  const line = isTsv ? rawLine : rawLine.replace(/(?:^|\s)#.*$/, '');
+  const tokens = [];
+  for (const m of line.matchAll(L141_PATCH_FLAG_RE)) {
+    const flag = m[1].toLowerCase();
+    const val = m[2] ? m[2].toLowerCase() : '';
+    tokens.push(val ? `${flag}=${val}` : flag);
+  }
+  for (const m of line.matchAll(L141_RVA_LIST_RE)) {
+    for (const rva of m[1].split(',')) {
+      const clean = rva.trim().toLowerCase();
+      if (clean) tokens.push(`rva:${clean}`);
+    }
+  }
+  for (const m of line.matchAll(L141_OMIT_EQ_RE)) {
+    for (const rva of m[1].split(',')) {
+      const clean = rva.trim().toLowerCase();
+      if (clean) tokens.push(`omit:${clean}`);
+    }
+  }
+  if (L141_PLUGIN_TSV_RE.test(file)) {
+    const cols = rawLine.split('\t');
+    if (cols.length >= 6 && cols[5].trim().toLowerCase() === 'existing') {
+      tokens.push('hook:existing');
+    }
+    if (cols.length >= 8) {
+      const omitCol = cols[7].trim();
+      if (omitCol && omitCol !== '-' && !/\bomit=0x/i.test(omitCol)) {
+        const hexes = omitCol.match(L141_HEX_RE);
+        if (hexes) {
+          for (const h of hexes) tokens.push(`omit:${h.toLowerCase()}`);
+        } else {
+          tokens.push(`omit:${omitCol.toLowerCase()}`);
+        }
+      }
+    }
+  }
+  return tokens;
+}
+
+function stripAndTokenizeL141CodeLines(diffLines = [], { isRust = false, isC = false } = {}) {
+  const out = [];
+  let inBlock = false;
+  let ctx = ['code'];
+  let rawHashes = 0;
+  for (const diffLine of diffLines) {
+    if (diffLine === null) {
+      inBlock = false;
+      ctx = ['code'];
+      rawHashes = 0;
+      continue;
+    }
+    const raw = String(diffLine ?? '').slice(1);
+    if (
+      !inBlock &&
+      ctx.length === 1 &&
+      /^\s*\*(?:\s|$)/.test(raw) &&
+      !raw.includes('*/') &&
+      !L141_CODE_OP_RE.test(raw)
+    ) {
+      continue;
+    }
+    let code = '';
+    const literals = [];
+    let curLit = '';
+    let lastCode = '';
+    for (let i = 0; i < raw.length; i += 1) {
+      const ch = raw[i];
+      const next = raw[i + 1] ?? '';
+      if (inBlock) {
+        if (ch === '*' && next === '/') {
+          inBlock = false;
+          code += ' ';
+          i += 1;
+        }
+        continue;
+      }
+      const top = ctx[ctx.length - 1];
+      if (top === '"' || top === "'") {
+        code += ch;
+        if (ch === '\\' && i + 1 < raw.length) {
+          const esc = raw[++i];
+          code += esc;
+          curLit += `\\${esc}`;
+          continue;
+        }
+        if (ch === top) {
+          literals.push(curLit);
+          curLit = '';
+          ctx.pop();
+          lastCode = ch;
+        } else {
+          curLit += ch;
+        }
+        continue;
+      }
+      if (top === 'raw_rs') {
+        code += ch;
+        if (ch === '"' && raw.slice(i + 1, i + 1 + rawHashes) === '#'.repeat(rawHashes)) {
+          code += '#'.repeat(rawHashes);
+          literals.push(curLit);
+          curLit = '';
+          i += rawHashes;
+          ctx.pop();
+          lastCode = '"';
+        } else {
+          curLit += ch;
+        }
+        continue;
+      }
+      if (top === '`') {
+        code += ch;
+        if (ch === '\\' && i + 1 < raw.length) {
+          const esc = raw[++i];
+          code += esc;
+          curLit += `\\${esc}`;
+          continue;
+        }
+        if (ch === '`') {
+          literals.push(curLit);
+          curLit = '';
+          ctx.pop();
+          lastCode = '`';
+          continue;
+        }
+        if (ch === '$' && next === '{') {
+          literals.push(curLit);
+          curLit = '';
+          code += '{';
+          ctx.push('tpl');
+          i += 1;
+          lastCode = '{';
+          continue;
+        }
+        curLit += ch;
+        continue;
+      }
+      if (ch === '*' && next === '/') {
+        code = '';
+        literals.length = 0;
+        lastCode = '';
+        i += 1;
+        continue;
+      }
+      if (ch === '/' && next === '/') break;
+      if (ch === '/' && next === '*') {
+        inBlock = true;
+        code += ' ';
+        i += 1;
+        continue;
+      }
+      if (isRust && (ch === 'r' || (ch === 'b' && next === 'r')) && (i === 0 || !/[A-Za-z0-9_]/.test(raw[i - 1]))) {
+        const rm = /^b?r(#*)"/.exec(raw.slice(i));
+        if (rm) {
+          rawHashes = rm[1].length;
+          code += rm[0];
+          curLit = '';
+          ctx.push('raw_rs');
+          i += rm[0].length - 1;
+          continue;
+        }
+      }
+      if (isRust && ch === "'") {
+        const cm = RUST_CHAR_LIT_RE.exec(raw.slice(i));
+        if (cm) {
+          code += cm[0];
+          i += cm[0].length - 1;
+          lastCode = "'";
+          continue;
+        }
+        code += ch;
+        lastCode = ch;
+        continue;
+      }
+      if (!isRust && !isC && ch === '/' && (lastCode === '' || '=(,[{;:?!&|+-*%^~'.includes(lastCode))) {
+        let r = i + 1;
+        let inCls = false;
+        let closed = false;
+        for (; r < raw.length; r += 1) {
+          if (raw[r] === '\\' && r + 1 < raw.length) {
+            r += 1;
+            continue;
+          }
+          if (raw[r] === '[') inCls = true;
+          else if (raw[r] === ']') inCls = false;
+          else if (raw[r] === '/' && !inCls) {
+            closed = true;
+            break;
+          }
+        }
+        if (closed) {
+          const lit = raw.slice(i, r + 1);
+          code += lit;
+          literals.push(lit.slice(1, -1));
+          i = r;
+          lastCode = '/';
+          continue;
+        }
+      }
+      if (ch === '"' || (!isRust && ch === "'")) {
+        code += ch;
+        curLit = '';
+        ctx.push(ch);
+        continue;
+      }
+      if (!isRust && !isC && ch === '`') {
+        code += ch;
+        curLit = '';
+        ctx.push('`');
+        continue;
+      }
+      if (!isRust && !isC && ch === '{') {
+        code += ch;
+        ctx.push('{');
+        lastCode = '{';
+        continue;
+      }
+      if (!isRust && !isC && ch === '}' && (top === 'tpl' || top === '{')) {
+        code += ch;
+        ctx.pop();
+        lastCode = '}';
+        continue;
+      }
+      code += ch;
+      if (!/\s/.test(ch)) lastCode = ch;
+    }
+    const endTop = ctx[ctx.length - 1];
+    if (endTop === '`' || endTop === 'raw_rs') {
+      if (curLit) literals.push(curLit);
+    } else if (endTop === '"' || endTop === "'") {
+      if (curLit) literals.push(curLit);
+      ctx.pop();
+    }
+    const trimmed = code.trim();
+    if (trimmed) out.push({ original: diffLine, code: trimmed, literals });
+  }
+  return out;
+}
+
+function extractL141CodeTargets({ code, literals }, { isJs = false, isC = false, isSsBuild = false } = {}) {
+  const tokens = [];
+  const pushMatches = (src, re, prefix) => {
+    for (const m of src.matchAll(re)) {
+      const hit = (m[1] ?? m[2] ?? m[3] ?? '').toLowerCase();
+      if (hit) tokens.push(`${prefix}:${hit}`);
+    }
+  };
+  const scanCode = isC ? collapseCAdjacentStrings(code) : code;
+  pushMatches(scanCode, L141_DELPHI_CLASS_RE, 'delphi');
+  pushMatches(scanCode, L141_TARGET_CODE_RE, 'target');
+  const scanLits =
+    isC && scanCode !== code
+      ? (stripAndTokenizeL141CodeLines([`+${scanCode}`], { isRust: false, isC: true })[0]?.literals ?? literals)
+      : literals;
+  for (const lit of scanLits) {
+    const cleanLit = isSsBuild ? lit.replace(L141_SS_BUILD_GENERIC_FRUITY_RE, '') : lit;
+    pushMatches(cleanLit, L141_FRUITY_LITERAL_RE, 'target');
+  }
+  if (isJs) {
+    const collapsed = collapseDynamicLiterals(decodeJsEscapes(code));
+    if (collapsed !== code) {
+      const seen = new Set(tokens);
+      const pushUnique = (src, re, prefix) => {
+        for (const m of src.matchAll(re)) {
+          const hit = (m[1] ?? m[2] ?? m[3] ?? '').toLowerCase();
+          const key = hit ? `${prefix}:${hit}` : '';
+          if (key && !seen.has(key)) {
+            seen.add(key);
+            tokens.push(key);
+          }
+        }
+      };
+      pushUnique(collapsed, L141_DELPHI_CLASS_RE, 'delphi');
+      pushUnique(collapsed, L141_TARGET_CODE_RE, 'target');
+      const collapsedLits =
+        stripAndTokenizeL141CodeLines([`+${collapsed}`], { isRust: false, isC: false })[0]?.literals ?? [];
+      for (const lit of collapsedLits) {
+        pushUnique(lit, L141_FRUITY_LITERAL_RE, 'target');
+      }
+    }
+  }
+  return tokens;
+}
+
+function findNetNewTokens(removedItems, addedItems, extractFn) {
+  const removedCounts = new Map();
+  for (const item of removedItems) {
+    for (const tok of extractFn(item)) {
+      removedCounts.set(tok, (removedCounts.get(tok) ?? 0) + 1);
+    }
+  }
+  const hits = [];
+  for (const item of addedItems) {
+    const newToks = [];
+    for (const tok of extractFn(item)) {
+      const left = removedCounts.get(tok) ?? 0;
+      if (left > 0) removedCounts.set(tok, left - 1);
+      else newToks.push(tok);
+    }
+    if (newToks.length > 0) hits.push({ item, tokens: [...new Set(newToks)] });
+  }
+  return hits;
+}
 
 // Stateful per-hunk comment stripper for added code lines (resets block-comment state on `null` hunk breaks).
 // Never relies on a first-character `*` heuristic, so operator continuations (`* ctx.getImageData(...)`)
@@ -1033,6 +1598,8 @@ export function reviewDiff({
   const removedByFile = parseRemovedLinesByFile(patchText);
   const addedHunksByFile = parsePatchLinesByFile(patchText, '+', true);
   const removedHunksByFile = parsePatchLinesByFile(patchText, '-', true);
+  const addedHunksWithNumsByFile = parsePatchHunksWithLineNums(patchText, '+');
+  const removedHunksWithNumsByFile = parsePatchHunksWithLineNums(patchText, '-');
   const agentBranch = normalizeAgentIssueRef(headRef);
   const touchesProduct = entries.some((x) => x.file.startsWith('app/') || x.file.startsWith('lift/'));
 
@@ -1361,6 +1928,81 @@ export function reviewDiff({
         });
       }
     }
+
+    // 15. L-141: Ban adding new per-function, per-DLL, or per-plugin patches (added-lines-only; deletions always allowed)
+    if (e.kind !== 'D') {
+      if (isL141BannedAddPath(e.file)) {
+        const added = addedByFile.get(e.file) ?? [];
+        if (e.kind === 'A' && added.length === 0) {
+          violations.push({
+            rule: 'no-per-target-patch',
+            file: e.file,
+            message: `Added banned per-target patch file ${e.file} (L-141)`,
+          });
+        } else {
+          for (const l of added) {
+            violations.push({
+              rule: 'no-per-target-patch',
+              file: e.file,
+              message: `Added per-target patch line in ${e.file} (L-141): ${l.slice(1).trim().slice(0, 120)}`,
+            });
+          }
+        }
+      } else if (isL141ArgsOrPluginTsv(e.file)) {
+        const removed = removedByFile.get(e.file) ?? [];
+        const added = addedByFile.get(e.file) ?? [];
+        for (const { item: l, tokens } of findNetNewTokens(removed, added, (dl) =>
+          extractL141ArgsTokens(e.file, dl.slice(1)),
+        )) {
+          violations.push({
+            rule: 'no-per-target-patch',
+            file: e.file,
+            message: `Added per-target lifter patch (${tokens.join(', ')}) in ${e.file} (L-141): ${l.slice(1).trim().slice(0, 120)}`,
+          });
+        }
+      } else if (isL141CodeSourceFile(e.file)) {
+        const isRust = /\.rs$/i.test(e.file);
+        const isC = /\.[ch]$/i.test(e.file);
+        const isJs = !isRust && !isC;
+        const isSsBuild = e.file.startsWith('lift/crates/ss-build/');
+        let addedLinesForL141 = addedHunksByFile.get(e.file) ?? [];
+        let removedLinesForL141 = removedHunksByFile.get(e.file) ?? [];
+        if (isRust) {
+          const rustFc = getFileContent(e.file);
+          if (rustFc?.headText) {
+            const headCfgTestRanges = findRustCfgTestLineRanges(rustFc.headText);
+            if (headCfgTestRanges.length > 0) {
+              addedLinesForL141 = [];
+              for (const entry of addedHunksWithNumsByFile.get(e.file) ?? []) {
+                if (entry === null) addedLinesForL141.push(null);
+                else if (!isLineInRanges(entry.lineNo, headCfgTestRanges)) addedLinesForL141.push(entry.line);
+              }
+            }
+          }
+          if (rustFc?.baseText) {
+            const baseCfgTestRanges = findRustCfgTestLineRanges(rustFc.baseText);
+            if (baseCfgTestRanges.length > 0) {
+              removedLinesForL141 = [];
+              for (const entry of removedHunksWithNumsByFile.get(e.file) ?? []) {
+                if (entry === null) removedLinesForL141.push(null);
+                else if (!isLineInRanges(entry.lineNo, baseCfgTestRanges)) removedLinesForL141.push(entry.line);
+              }
+            }
+          }
+        }
+        const removedCode = stripAndTokenizeL141CodeLines(removedLinesForL141, { isRust, isC });
+        const addedCode = stripAndTokenizeL141CodeLines(addedLinesForL141, { isRust, isC });
+        for (const { item, tokens } of findNetNewTokens(removedCode, addedCode, (entry) =>
+          extractL141CodeTargets(entry, { isJs, isC, isSsBuild }),
+        )) {
+          violations.push({
+            rule: 'no-per-target-patch',
+            file: e.file,
+            message: `Added hardcoded plugin/DLL/Delphi target check (${tokens.join(', ')}) in ${e.file} (L-141): ${item.original.slice(1).trim().slice(0, 120)}`,
+          });
+        }
+      }
+    }
   }
 
   // 9. L-103 / L-108: Per-commit + PR-level zero backwards-compat enforcement
@@ -1581,7 +2223,11 @@ function main(argv) {
   const gatingFileContents = new Map();
   let baselineContents = null;
   const needBase = parsedEntries.some(
-    (e) => e.kind !== 'D' && (GATING_SCENARIO_DIRS.some((d) => e.file.startsWith(d)) || e.file === PERF_BASELINE_PATH),
+    (e) =>
+      e.kind !== 'D' &&
+      (GATING_SCENARIO_DIRS.some((d) => e.file.startsWith(d)) ||
+        e.file === PERF_BASELINE_PATH ||
+        (isL141CodeSourceFile(e.file) && /\.rs$/i.test(e.file))),
   );
   if (needBase) {
     try {
@@ -1601,6 +2247,10 @@ function main(argv) {
         const baseText = e.kind === 'A' ? '' : git('show', `${mergeBase}:${e.file}`);
         const headText = git('show', `${head}:${e.file}`);
         baselineContents = { baseText, headText };
+      } else if (isL141CodeSourceFile(e.file) && /\.rs$/i.test(e.file)) {
+        const baseText = e.kind === 'A' ? '' : git('show', `${mergeBase}:${e.file}`);
+        const headText = git('show', `${head}:${e.file}`);
+        gatingFileContents.set(e.file, { baseText, headText });
       }
     }
   }

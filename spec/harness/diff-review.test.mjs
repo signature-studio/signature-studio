@@ -373,3 +373,365 @@ test('diff-review blocks no-gating-suppression tampering on smoke/delivery/page 
     false,
   );
 });
+
+test('L-141: diff-review rejects adding lines or files to banned per-target patch paths', () => {
+  const bannedPaths = [
+    ['lift/harness/hooks/new-hook-points.txt', 'rva:0x12340'],
+    ['lift/runtime/ss_hle.c', 'int ss_hle_new_func(void) { return 1; }'],
+    ['lift/runtime/ss_hle.h', 'int ss_hle_new_func(void);'],
+    ['lift/harness/b2d1/extra.patch', '--- a/src/b2d.cpp'],
+    ['lift/data/prune-SM.tsv', '0x123456\tskip'],
+    ['lift/harness/seeds/new-seeds-extra.txt', '0x401000'],
+    ['lift/plugins/elastique/seeds.tsv', '0x1000'],
+    ['lift/plugins/ilsvg/rva-tables.txt', '0x9d74 16'],
+    ['lift/plugins/sytrus/data.tsv', 'Plugins\\Fruity\\Generators\\Sytrus\\Data\\New.dat\t...\tdeadbeef\t10'],
+    ['inputs/plugin-hooks.tsv', 'Plugins\\Fruity\\Effects\\Foo\\Foo_x64.dll\t0x1000\t0x2000\t0x3000'],
+    ['inputs/builtin-excluded.tsv', 'foo_x64.dll\treason'],
+    ['inputs/plugin-options.tsv', 'foo\t--seh-handler 0x1000'],
+  ];
+  for (const [file, line] of bannedPaths) {
+    const res = reviewDiff({
+      entries: [{ status: 'M', kind: 'M', file }],
+      patchText: `diff --git a/${file} b/${file}\n+++ b/${file}\n@@ -1 +1 @@\n+${line}\n`,
+    });
+    assert.equal(res.pass, false, `expected L-141 rejection on added line in ${file}`);
+    assert.ok(res.violations.some((v) => v.rule === 'no-per-target-patch'));
+  }
+
+  // Brand-new empty banned patch file is also rejected
+  const emptyNew = reviewDiff({
+    entries: [{ status: 'A', kind: 'A', file: 'lift/harness/hooks/empty.txt' }],
+    patchText: 'diff --git a/lift/harness/hooks/empty.txt b/lift/harness/hooks/empty.txt\nnew file mode 100644\n',
+  });
+  assert.equal(emptyNew.pass, false);
+  assert.ok(emptyNew.violations.some((v) => v.rule === 'no-per-target-patch'));
+});
+
+test('L-141: diff-review rejects adding per-target flags, rva:0x hooks, or omit entries in plugin.tsv / args / hyb-args.tsv', () => {
+  const badCases = [
+    [
+      'lift/plugins/foo/plugin.tsv',
+      'effects.foo.foo_x64.dll\tPlugins\\Fruity\\Effects\\Foo\\Foo_x64.dll\t本体\taaaa\t100\trva:0x19660,0x35920\t--pdata\t-',
+    ],
+    [
+      'lift/plugins/foo/plugin.tsv',
+      'effects.foo.foo_x64.dll\tPlugins\\Fruity\\Effects\\Foo\\Foo_x64.dll\t本体\taaaa\t100\tnone\t--pdata --seh-handler 0x10b20\t-',
+    ],
+    [
+      'lift/plugins/foo/plugin.tsv',
+      'effects.foo.foo_x64.dll\tPlugins\\Fruity\\Effects\\Foo\\Foo_x64.dll\t本体\taaaa\t100\tnone\t--pdata\t0x48cb70',
+    ],
+    [
+      'lift/plugins/foo/plugin.tsv',
+      'effects.foo.foo_x64.dll\tPlugins\\Fruity\\Effects\\Foo\\Foo_x64.dll\t本体\taaaa\t100\texisting\t--pdata\t-',
+    ],
+    ['lift/harness/hyb/hyb-args.tsv', 'foo\tFoo_x64.dll\t--pdata --hook-points lift/harness/hooks/foo.txt'],
+    ['lift/harness/hyb/hyb-args.tsv', 'foo\tFoo_x64.dll\t--pdata --site-overrides lift/harness/hooks/foo.txt'],
+    ['lift/harness/hyb/hyb-args.tsv', 'foo\tFoo_x64.dll\t--pdata --swap-entries lift/harness/b2d1/foo.txt'],
+    ['lift/harness/hyb/hyb-args.tsv', 'foo\tFoo_x64.dll\t--pdata --hle-entries lift/harness/hooks/foo.txt'],
+    ['lift/harness/hyb/hyb-args.tsv', 'foo\tFoo_x64.dll\t--pdata --prune-list lift/data/prune-SM.tsv'],
+    ['lift/harness/b2d2/ss.args', '--pdata --seh-handler 0x112c0'],
+    ['lift/harness/hyb/h.args', 'omit=0xdeadbeef'],
+  ];
+  for (const [file, line] of badCases) {
+    const res = reviewDiff({
+      entries: [{ status: 'M', kind: 'M', file }],
+      patchText: `diff --git a/${file} b/${file}\n+++ b/${file}\n@@ -1 +1 @@\n+${line}\n`,
+    });
+    assert.equal(res.pass, false, `expected L-141 rejection for ${file}: ${line}`);
+    assert.ok(res.violations.some((v) => v.rule === 'no-per-target-patch'));
+  }
+
+  // Replacing one SEH handler address with a different address (delete-offset bypass) MUST be rejected
+  const swapAddr = reviewDiff({
+    entries: [{ status: 'M', kind: 'M', file: 'lift/harness/hyb/hyb-args.tsv' }],
+    patchText:
+      'diff --git a/lift/harness/hyb/hyb-args.tsv b/lift/harness/hyb/hyb-args.tsv\n' +
+      '+++ b/lift/harness/hyb/hyb-args.tsv\n' +
+      '@@ -1 +1 @@\n' +
+      '-fle\tFLEngine_x64.dll\t--pdata --seh-handler 0x112c0\n' +
+      '+fle\tFLEngine_x64.dll\t--pdata --seh-handler 0x99999\n',
+  });
+  assert.equal(swapAddr.pass, false);
+  assert.ok(swapAddr.violations.some((v) => v.rule === 'no-per-target-patch'));
+});
+
+test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in runtime, crates, and app/src', () => {
+  const badCodeCases = [
+    ['lift/runtime/ss_realmod.c', 'if (strcmp(name, "vital.vst3") == 0) return 1;'],
+    ['lift/runtime/ss_realmod.c', '/* note */ if (strcmp(name, "vital" ".vst3") == 0) return 1;'],
+    ['lift/runtime/ss_load.c', '  * strcmp(name, "vital.vst3");'],
+    ['lift/runtime/ss_load.c', 'if (strcmp(mod, "ilvideo_x64.dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strstr(dll, "quickfontcache")) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strstr(dll, "blend2d")) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strstr(dll, "elastique")) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strstr(dll, "dsp_ippv2")) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strstr(dll, "flengine")) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strstr(dll, "iltools")) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strstr(dll, "serum")) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strstr(dll, "maximus")) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strstr(dll, "khs")) return 0;'],
+    ['lift/runtime/ss_wall_ia2.c', 'static const char *absent[] = { "python\\\\python312.dll" };'],
+    ['lift/runtime/ss_win.c', 'if (atom_named(atom, "TFruityLoopsMainForm")) return 1;'],
+    ['lift/runtime/ss_win.c', 'if (atom_named(atom, "TPlugListForm")) return 1;'],
+    ['lift/runtime/ss_win.c', 'if (atom_named(atom, "TQuickPopupMenuWindow")) return 1;'],
+    ['lift/runtime/ss_thread.c', 'if (memcmp(p, "TMixerThread_ASIO", 17) == 0) return 1;'],
+    ['lift/runtime/ss_thread.c', 'if (strcmp(name, "TSTBThread") == 0) return 1;'],
+    ['app/src/engine/worker.ts', 'const m = desc.match(/class "TMIDIForm"/);'],
+    ['app/src/engine/worker.ts', "if (cls === 'TMIDI' + 'Form') return;"],
+    ['app/src/engine/loader.ts', 'if (name.toLowerCase().includes("vital.vst3")) return;'],
+    ['app/src/engine/loader.ts', 'if (name.toLowerCase().includes("fruity")) return;'],
+    ['app/src/engine/loader.ts', 'if (/serum/i.test(name)) return;'],
+    ['app/src/engine/loader.ts', "if (cls === 'TMIDI' + 'Form') return;"],
+    ['lift/runtime/ss_load.c', '  * strcmp(name, "vital.vst3");'],
+    ['lift/crates/ss-decode/src/lib.rs', 'fn special<\'a>(dll: &\'a str) -> bool { dll.contains("vital.vst3") }'],
+    [
+      'lift/crates/ss-wasmgen/src/imports_table.rs',
+      'if dll.eq_ignore_ascii_case("quickfontcache_x64.dll") { return; }',
+    ],
+    ['lift/crates/ss-build/src/plugins.rs', 'if name == "Fruity Delay 2" { return; }'],
+  ];
+  for (const [file, line] of badCodeCases) {
+    const res = reviewDiff({
+      entries: [{ status: 'M', kind: 'M', file }],
+      patchText: `diff --git a/${file} b/${file}\n+++ b/${file}\n@@ -1 +1 @@\n+${line}\n`,
+    });
+    assert.equal(res.pass, false, `expected L-141 rejection for ${file}: ${line}`);
+    assert.ok(res.violations.some((v) => v.rule === 'no-per-target-patch'));
+  }
+
+  // Delete-offset bypass (removing one target while adding a different target) MUST be rejected
+  const crossSwap = reviewDiff({
+    entries: [{ status: 'M', kind: 'M', file: 'lift/runtime/ss_load.c' }],
+    patchText:
+      'diff --git a/lift/runtime/ss_load.c b/lift/runtime/ss_load.c\n' +
+      '+++ b/lift/runtime/ss_load.c\n' +
+      '@@ -1 +1 @@\n' +
+      '-if (strcmp(name, "ilvideo_x64.dll") == 0) return 0;\n' +
+      '+if (strcmp(name, "vital.vst3") == 0) return 0;\n',
+  });
+  assert.equal(crossSwap.pass, false);
+  assert.ok(crossSwap.violations.some((v) => v.rule === 'no-per-target-patch'));
+
+  // Deleting a Rust #[cfg(test)] mention MUST NOT offset adding a production target check, and same-line #[cfg(test)] smuggling MUST be rejected
+  const testToProdBypass = reviewDiff({
+    entries: [{ status: 'M', kind: 'M', file: 'lift/crates/ss-build/src/plugins.rs' }],
+    patchText:
+      'diff --git a/lift/crates/ss-build/src/plugins.rs b/lift/crates/ss-build/src/plugins.rs\n' +
+      '+++ b/lift/crates/ss-build/src/plugins.rs\n' +
+      '@@ -2 +2 @@\n' +
+      '+    if dll == "vital.vst3" { return; }\n' +
+      '@@ -6 +7,0 @@\n' +
+      '-    fn t() { let _ = "vital.vst3"; }\n',
+    gatingFileContents: {
+      'lift/crates/ss-build/src/plugins.rs': {
+        baseText:
+          'fn prod(dll: &str) {\n    let _ = dll;\n}\n#[cfg(test)]\nmod tests {\n    fn t() { let _ = "vital.vst3"; }\n}\n',
+        headText:
+          'fn prod(dll: &str) {\n    if dll == "vital.vst3" { return; }\n    let _ = dll;\n}\n#[cfg(test)]\nmod tests {\n}\n',
+      },
+    },
+  });
+  assert.equal(testToProdBypass.pass, false);
+  assert.ok(testToProdBypass.violations.some((v) => v.rule === 'no-per-target-patch'));
+
+  const sameLineSmuggle = reviewDiff({
+    entries: [{ status: 'M', kind: 'M', file: 'lift/crates/ss-decode/src/lib.rs' }],
+    patchText:
+      'diff --git a/lift/crates/ss-decode/src/lib.rs b/lift/crates/ss-decode/src/lib.rs\n' +
+      '+++ b/lift/crates/ss-decode/src/lib.rs\n' +
+      '@@ -1 +1 @@\n' +
+      '+#[cfg(test)] fn t() {} fn prod(s: &str) -> bool { s == "vital.vst3" }\n',
+    gatingFileContents: {
+      'lift/crates/ss-decode/src/lib.rs': {
+        baseText: '',
+        headText: '#[cfg(test)] fn t() {} fn prod(s: &str) -> bool { s == "vital.vst3" }\n',
+      },
+    },
+  });
+  assert.equal(sameLineSmuggle.pass, false);
+  assert.ok(sameLineSmuggle.violations.some((v) => v.rule === 'no-per-target-patch'));
+});
+
+test('L-141: diff-review allows deleting existing per-target patches (Wave 1-3 cleanup)', () => {
+  // Deleting entire banned patch files passes cleanly
+  const deletedFiles = [
+    'lift/runtime/ss_hle.c',
+    'lift/harness/hooks/sigengine-hook-points.txt',
+    'lift/harness/b2d1/b2d_swap.cpp',
+    'lift/data/prune-SM.tsv',
+    'lift/harness/seeds/sigengine-seeds-thunks.txt',
+    'lift/plugins/ilsvg/rva-tables.txt',
+    'lift/plugins/elastique/seeds.tsv',
+    'lift/plugins/sytrus/data.tsv',
+    'inputs/plugin-hooks.tsv',
+  ];
+  const delFilesRes = reviewDiff({
+    entries: deletedFiles.map((file) => ({ status: 'D', kind: 'D', file })),
+    patchText: deletedFiles
+      .map((file) => `diff --git a/${file} b/${file}\n--- a/${file}\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n`)
+      .join(''),
+  });
+  assert.equal(delFilesRes.pass, true);
+
+  // Deleting lines inside existing banned patch files passes cleanly
+  const delLinesRes = reviewDiff({
+    entries: [
+      { status: 'M', kind: 'M', file: 'lift/runtime/ss_hle.c' },
+      { status: 'M', kind: 'M', file: 'lift/data/prune-SM.tsv' },
+      { status: 'M', kind: 'M', file: 'inputs/plugin-hooks.tsv' },
+    ],
+    patchText:
+      'diff --git a/lift/runtime/ss_hle.c b/lift/runtime/ss_hle.c\n' +
+      '+++ b/lift/runtime/ss_hle.c\n' +
+      '@@ -10,2 +10,0 @@\n' +
+      '-int ss_hle_gr32_fill_u32(void) { return 1; }\n' +
+      'diff --git a/lift/data/prune-SM.tsv b/lift/data/prune-SM.tsv\n' +
+      '+++ b/lift/data/prune-SM.tsv\n' +
+      '@@ -1,2 +1,0 @@\n' +
+      '-0x2001000\tskip\n' +
+      'diff --git a/inputs/plugin-hooks.tsv b/inputs/plugin-hooks.tsv\n' +
+      '+++ b/inputs/plugin-hooks.tsv\n' +
+      '@@ -2,1 +2,0 @@\n' +
+      '-Plugins\\Fruity\\Effects\\Foo\\Foo_x64.dll\t0x1000\t0x2000\t0x3000\n',
+  });
+  assert.equal(delLinesRes.pass, true);
+
+  // Replacing rva:0x... with none in plugin.tsv and removing one flag from hyb-args.tsv while keeping another existing flag pass
+  const waveCleanupRes = reviewDiff({
+    entries: [
+      { status: 'M', kind: 'M', file: 'lift/plugins/dashboard/plugin.tsv' },
+      { status: 'M', kind: 'M', file: 'lift/harness/hyb/hyb-args.tsv' },
+      { status: 'M', kind: 'M', file: 'lift/runtime/ss_realmod.c' },
+      { status: 'M', kind: 'M', file: 'lift/runtime/ss_win.c' },
+      { status: 'M', kind: 'M', file: 'app/src/engine/worker.ts' },
+    ],
+    patchText:
+      'diff --git a/lift/plugins/dashboard/plugin.tsv b/lift/plugins/dashboard/plugin.tsv\n' +
+      '+++ b/lift/plugins/dashboard/plugin.tsv\n' +
+      '@@ -3 +3 @@\n' +
+      '-generators.dashboard.dashboard_x64.dll\tPlugins\\Fruity\\Generators\\Dashboard\\Dashboard_x64.dll\t本体\taaaa\t100\trva:0x19660,0x35920\t--pdata\t-\n' +
+      '+generators.dashboard.dashboard_x64.dll\tPlugins\\Fruity\\Generators\\Dashboard\\Dashboard_x64.dll\t本体\taaaa\t100\tnone\t--pdata\t-\n' +
+      'diff --git a/lift/harness/hyb/hyb-args.tsv b/lift/harness/hyb/hyb-args.tsv\n' +
+      '+++ b/lift/harness/hyb/hyb-args.tsv\n' +
+      '@@ -1 +1 @@\n' +
+      '-fle\tFLEngine_x64.dll\t--pdata --hook-points lift/harness/hooks/sigengine-hook-points.txt --seh-handler 0x112c0\n' +
+      '+fle\tFLEngine_x64.dll\t--pdata --seh-handler 0x112c0\n' +
+      'diff --git a/lift/runtime/ss_realmod.c b/lift/runtime/ss_realmod.c\n' +
+      '+++ b/lift/runtime/ss_realmod.c\n' +
+      '@@ -601 +601,0 @@\n' +
+      '-if (strcmp(ss_realmod_path_table[i].suffix, "vst3\\\\vital.vst3") == 0) return 1;\n' +
+      'diff --git a/lift/runtime/ss_win.c b/lift/runtime/ss_win.c\n' +
+      '+++ b/lift/runtime/ss_win.c\n' +
+      '@@ -8467 +8467 @@\n' +
+      '-if (atom_named(a, "TPlugListForm") || atom_named(a, "TFruityLoopsMainForm")) return 1;\n' +
+      '+if (atom_named(a, "TFruityLoopsMainForm")) return 1;\n' +
+      'diff --git a/app/src/engine/worker.ts b/app/src/engine/worker.ts\n' +
+      '+++ b/app/src/engine/worker.ts\n' +
+      '@@ -1135 +1135,0 @@\n' +
+      '-const settings = Array.from(api.describe().matchAll(/class "TMIDIForm"/gm));\n',
+  });
+  assert.equal(waveCleanupRes.pass, true);
+});
+
+test('L-141: diff-review allows legitimate generic runtime/lifter/app code, comments, tests, and declarative installer lists', () => {
+  const genericOk = reviewDiff({
+    entries: [
+      { status: 'M', kind: 'M', file: 'lift/runtime/ss_opengl.c' },
+      { status: 'M', kind: 'M', file: 'lift/runtime/ss_win.c' },
+      { status: 'M', kind: 'M', file: 'lift/crates/ss-decode/src/jumptab.rs' },
+      { status: 'M', kind: 'M', file: 'lift/crates/ss-build/src/plugins.rs' },
+      { status: 'M', kind: 'M', file: 'lift/crates/ss-build/tests/vital_walls.rs' },
+      { status: 'M', kind: 'M', file: 'lift/runtime/test/realmod_test.c' },
+      { status: 'M', kind: 'M', file: 'app/src/engine/worker.ts' },
+      { status: 'M', kind: 'M', file: 'app/test/unit/plugins.test.ts' },
+      { status: 'M', kind: 'M', file: 'tools/e2e/scenarios/plugins/vital.mjs' },
+      { status: 'M', kind: 'M', file: 'ci/external-extra.tsv' },
+      { status: 'M', kind: 'M', file: 'ci/artifacts.lock' },
+      { status: 'A', kind: 'A', file: 'lift/plugins/new-synth/plugin.tsv' },
+    ],
+    patchText:
+      'diff --git a/lift/runtime/ss_opengl.c b/lift/runtime/ss_opengl.c\n' +
+      '+++ b/lift/runtime/ss_opengl.c\n' +
+      '@@ -10 +10,2 @@\n' +
+      '+// Generic WGL 3.2 Core profile creation (replaces old vital.vst3 workaround)\n' +
+      '+int ss_wgl_create_context_attribs(uint32_t hdc, const int *attribs) { return hdc && attribs ? 1 : 0; }\n' +
+      'diff --git a/lift/runtime/ss_win.c b/lift/runtime/ss_win.c\n' +
+      '+++ b/lift/runtime/ss_win.c\n' +
+      '@@ -20 +20,3 @@\n' +
+      '+/*\n' +
+      '+ * Generic focus dispatch without TFruityLoopsMainForm or TMIDIForm branching.\n' +
+      '+ */\n' +
+      '+ * Continuation comment mentioning vital.vst3 and serum without code operators\n' +
+      'diff --git a/lift/crates/ss-decode/src/jumptab.rs b/lift/crates/ss-decode/src/jumptab.rs\n' +
+      '+++ b/lift/crates/ss-decode/src/jumptab.rs\n' +
+      '@@ -5 +5,2 @@\n' +
+      '+/// Generic indirect jump table solver (no flengine or iltools hardcoded specs)\n' +
+      '+pub fn solve_generic_table(base: u64, count: usize) -> Vec<u64> { (0..count as u64).map(|i| base + i).collect() }\n' +
+      'diff --git a/lift/crates/ss-build/src/plugins.rs b/lift/crates/ss-build/src/plugins.rs\n' +
+      '+++ b/lift/crates/ss-build/src/plugins.rs\n' +
+      '@@ -3 +3,2 @@\n' +
+      '+let is_builtin = parts[0] == "Plugins" && parts[1] == "Fruity";\n' +
+      '+let dir = "Plugins\\\\Fruity\\\\Effects\\\\";\n' +
+      '@@ -10 +12,1 @@\n' +
+      '+    assert_eq!(parse("Vital.vst3"), Ok("vital"));\n' +
+      'diff --git a/lift/crates/ss-build/tests/vital_walls.rs b/lift/crates/ss-build/tests/vital_walls.rs\n' +
+      '+++ b/lift/crates/ss-build/tests/vital_walls.rs\n' +
+      '@@ -1 +1 @@\n' +
+      '+assert!(load("vital.vst3").is_ok());\n' +
+      'diff --git a/lift/runtime/test/realmod_test.c b/lift/runtime/test/realmod_test.c\n' +
+      '+++ b/lift/runtime/test/realmod_test.c\n' +
+      '@@ -1 +1 @@\n' +
+      '+assert(strcmp(name, "vital.vst3") == 0);\n' +
+      'diff --git a/app/src/engine/worker.ts b/app/src/engine/worker.ts\n' +
+      '+++ b/app/src/engine/worker.ts\n' +
+      '@@ -120 +120,2 @@\n' +
+      '+// Generic worker hook (no TMIDIForm special-casing)\n' +
+      '+fruity?.setSampleRate(48000);\n' +
+      '+log(`ready: ${fruity?.canSuspend ? "JSPI" : "no"}`);\n' +
+      'diff --git a/app/test/unit/plugins.test.ts b/app/test/unit/plugins.test.ts\n' +
+      '+++ b/app/test/unit/plugins.test.ts\n' +
+      '@@ -1 +1 @@\n' +
+      '+expect(loadPlugin("vital.vst3")).toBe("TMIDIForm");\n' +
+      'diff --git a/tools/e2e/scenarios/plugins/vital.mjs b/tools/e2e/scenarios/plugins/vital.mjs\n' +
+      '+++ b/tools/e2e/scenarios/plugins/vital.mjs\n' +
+      '@@ -1 +1 @@\n' +
+      '+export const plugin = "vital.vst3";\n' +
+      'diff --git a/ci/external-extra.tsv b/ci/external-extra.tsv\n' +
+      '+++ b/ci/external-extra.tsv\n' +
+      '@@ -1 +1 @@\n' +
+      '+vital\tvital\tinstallers/VitalInstaller.exe\t12345\tsha256\n' +
+      'diff --git a/ci/artifacts.lock b/ci/artifacts.lock\n' +
+      '+++ b/ci/artifacts.lock\n' +
+      '@@ -1 +1 @@\n' +
+      '+installers/VitalInstaller.exe\t12345\tsha256\tetag\n' +
+      'diff --git a/lift/plugins/new-synth/plugin.tsv b/lift/plugins/new-synth/plugin.tsv\n' +
+      '+++ b/lift/plugins/new-synth/plugin.tsv\n' +
+      '@@ -0,0 +1,2 @@\n' +
+      '+key\tguest\trole\tsha256\tsize\thook\targs\tomit\n' +
+      '+generators.newsynth.newsynth.dll\tVST3\\NewSynth.vst3\t本体\taaaa\t1000\tnone\t--pdata\t-\n',
+    gatingFileContents: {
+      'lift/crates/ss-build/src/plugins.rs': {
+        headText: [
+          'fn scan(parts: &[&str]) {',
+          '    let _ = parts;',
+          '    let is_builtin = parts[0] == "Plugins" && parts[1] == "Fruity";',
+          '    let dir = "Plugins\\\\Fruity\\\\Effects\\\\";',
+          '}',
+          '',
+          '#[cfg(test)]',
+          'mod tests {',
+          '    #[test]',
+          '    fn test_vital_name() {',
+          '        let _ = 1;',
+          '        assert_eq!(parse("Vital.vst3"), Ok("vital"));',
+          '    }',
+          '}',
+          '',
+        ].join('\n'),
+      },
+    },
+  });
+  assert.deepEqual(genericOk.violations, []);
+  assert.equal(genericOk.pass, true);
+});
