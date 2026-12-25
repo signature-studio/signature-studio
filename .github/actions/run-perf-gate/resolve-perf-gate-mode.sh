@@ -11,8 +11,8 @@ git -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.renames=false -c
   diff --no-ext-diff --no-textconv --quiet origin/main HEAD -- tools/perf-gate/ || drc=$?
 if [ "$drc" -eq 1 ]; then
   tm="$RUNNER_TEMP/trusted-perf-gate-mode"
-  trap 'bash tools/harness/setup-trusted-ref.sh cleanup "$tm"' EXIT
-  bash tools/harness/setup-trusted-ref.sh create "$tm" --ref origin/main >/dev/null \
+  trap 'env -u GH_TOKEN -u GITHUB_TOKEN bash tools/harness/setup-trusted-ref.sh cleanup "$tm"' EXIT
+  env -u GH_TOKEN -u GITHUB_TOKEN bash tools/harness/setup-trusted-ref.sh create "$tm" --ref origin/main >/dev/null \
     && TRUSTED_MAIN="$tm" env -u GITHUB_OUTPUT node --input-type=module -e '
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -62,7 +62,17 @@ const norm = (s) => (typeof s === "string" ? s.trim().replace(/^\.\//, "") : "")
 const isPerfGate = (s) => norm(s).startsWith("tools/perf-gate/");
 const isPerfDep = (s) => {
   const p = norm(s);
-  return p.startsWith("tools/perf-gate/") || p.startsWith("tools/e2e/") || p.startsWith("tools/boot-check/") || p.startsWith("app/scripts/") || p === "app/package.json" || p === "app/package-lock.json";
+  return (
+    p.startsWith("tools/perf-gate/") ||
+    p.startsWith("tools/e2e/") ||
+    p.startsWith("tools/boot-check/") ||
+    p.startsWith("tools/p3-audio-probe/") ||
+    p.startsWith("app/scripts/") ||
+    p.startsWith("app/shared/") ||
+    p === "app/package.json" ||
+    p === "app/package-lock.json" ||
+    p === "tools/harness/setup-trusted-ref.sh"
+  );
 };
 let opPerf = false;
 for (const num of nums) {

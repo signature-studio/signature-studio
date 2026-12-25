@@ -1,7 +1,8 @@
 // spec/ci/run-perf-gate-mode.test.mjs
 // Behavioral & structural tests for .github/actions/run-perf-gate trusted-operator C-03 HEAD mode:
-// 1) resolve-perf-gate-mode.sh fail-closed mode resolution across pull_request, merge_group, forks, untrusted/worker/dependabot branches, stale bases, and API anomalies.
-// 2) run-gate.sh execution isolation (detached origin/main worktree in main mode; HEAD run.mjs + origin/main eval.mjs & baseline.json enforcement in head mode; direct push mode).
+// 1) action.yml wiring, script hardening, and static transitive-import closure of tools/perf-gate/run.mjs against isPerfDep.
+// 2) resolve-perf-gate-mode.sh fail-closed mode resolution across pull_request, merge_group, forks, untrusted/worker/dependabot branches, stale bases, and API anomalies.
+// 3) run-gate.sh execution isolation (detached origin/main worktree in main mode; HEAD run.mjs + independent origin/main calibrateCpu/eval.mjs/baseline.json enforcement in head mode; direct push mode).
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -9,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { parseYaml } from './workflows.test.mjs';
+import { parseYaml } from './parse-yaml.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -54,6 +55,22 @@ function copyRepoFile(root, rel) {
   fs.mkdirSync(path.dirname(dst), { recursive: true });
   fs.copyFileSync(src, dst);
   fs.chmodSync(dst, fs.statSync(src).mode);
+}
+
+function collectTransitiveRelativeImports(entryRel) {
+  const seen = new Set();
+  const walk = (rel) => {
+    if (seen.has(rel)) return;
+    seen.add(rel);
+    const full = path.join(REPO, rel);
+    if (!fs.existsSync(full)) return;
+    const src = fs.readFileSync(full, 'utf8');
+    for (const m of src.matchAll(/(?:from|import)\s+['"](\.\.?\/[^'"]+)['"]/g)) {
+      walk(path.posix.normalize(path.posix.join(path.posix.dirname(rel), m[1])));
+    }
+  };
+  walk(entryRel);
+  return [...seen].sort();
 }
 
 function makePr({
@@ -240,7 +257,7 @@ process.exit(1);
 }
 
 describe('.github/actions/run-perf-gate trusted-operator C-03 HEAD mode', () => {
-  it('wires resolve-perf-gate-mode.sh and PERF_GATE_USE_HEAD in action.yml with executable scripts and forced main fetch', () => {
+  it('wires resolve-perf-gate-mode.sh and PERF_GATE_USE_HEAD in action.yml, scrubs tokens on setup-trusted-ref.sh, and covers 100% of tools/perf-gate/run.mjs transitive imports', () => {
     const doc = parseYaml(fs.readFileSync(ACTION_YML, 'utf8'));
     const steps = doc?.runs?.steps ?? [];
     const modeStep = steps.find((s) => s.id === 'perf-gate-mode');
@@ -258,11 +275,27 @@ describe('.github/actions/run-perf-gate trusted-operator C-03 HEAD mode', () => 
       const text = fs.readFileSync(p, 'utf8');
       assert.match(text, /^set -euo pipefail$/m, `${path.basename(p)} must enable set -euo pipefail`);
     }
+    const resolveText = fs.readFileSync(RESOLVE_SH, 'utf8');
     assert.match(
-      fs.readFileSync(RESOLVE_SH, 'utf8'),
+      resolveText,
       /\+refs\/heads\/main:refs\/remotes\/origin\/main/,
       'resolve-perf-gate-mode.sh must force-update shallow origin/main refspec',
     );
+    assert.match(
+      resolveText,
+      /env -u GH_TOKEN -u GITHUB_TOKEN bash tools\/harness\/setup-trusted-ref\.sh create/,
+      'resolve-perf-gate-mode.sh must scrub GH_TOKEN/GITHUB_TOKEN before running setup-trusted-ref.sh',
+    );
+
+    // Every static relative import reachable from tools/perf-gate/run.mjs MUST be covered by isPerfDep in resolve-perf-gate-mode.sh.
+    const prefixMatches = [...resolveText.matchAll(/p\.startsWith\("([^"]+)"\)/g)].map((m) => m[1]);
+    const exactMatches = new Set([...resolveText.matchAll(/p === "([^"]+)"/g)].map((m) => m[1]));
+    const transitiveFiles = collectTransitiveRelativeImports('tools/perf-gate/run.mjs');
+    assert.ok(transitiveFiles.length >= 10, 'expected non-trivial transitive import graph for tools/perf-gate/run.mjs');
+    for (const rel of transitiveFiles) {
+      const covered = exactMatches.has(rel) || prefixMatches.some((pre) => rel.startsWith(pre));
+      assert.equal(covered, true, `resolve-perf-gate-mode.sh isPerfDep missing transitive import: ${rel}`);
+    }
   });
 
   it('resolve-perf-gate-mode.sh resolves pull_request cases fail-closed (trusted operator vs agent/issue-*, untrusted, fork, stale base, API tampering)', () => {
@@ -509,9 +542,12 @@ describe('.github/actions/run-perf-gate trusted-operator C-03 HEAD mode', () => 
         'tools/perf-gate/baseline.json',
         'tools/e2e/lib/browser.mjs',
         'tools/boot-check/cdp.mjs',
+        'tools/p3-audio-probe/waveform.mjs',
         'app/scripts/lib/chromium-rss.mjs',
+        'app/shared/headers.ts',
         'app/package.json',
         'app/package-lock.json',
+        'tools/harness/setup-trusted-ref.sh',
       ]) {
         const res = fx.runResolve({
           eventName: 'merge_group',
@@ -557,7 +593,7 @@ describe('.github/actions/run-perf-gate trusted-operator C-03 HEAD mode', () => 
     }
   });
 
-  it('run-gate.sh isolates main mode to detached origin/main worktree and enforces origin/main eval.mjs & baseline.json in head mode', () => {
+  it('run-gate.sh isolates main mode to detached origin/main worktree and enforces independent origin/main calibrateCpu, eval.mjs, and baseline.json in head mode', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-perf-run-gate-'));
     try {
       const originDir = path.join(tmp, 'origin.git');
@@ -581,7 +617,11 @@ describe('.github/actions/run-perf-gate trusted-operator C-03 HEAD mode', () => 
 
       copyRepoFile(workDir, 'tools/harness/setup-trusted-ref.sh');
       copyRepoFile(workDir, 'tools/perf-gate/eval.mjs');
-      copyRepoFile(workDir, 'tools/perf-gate/baseline.json');
+      // Pin fixture origin/main baseline calibration.refMs = 10_000 so real calibrateCpu() deterministically clamps to
+      // minScale (0.85x) on any runner speed, proving forged payload calibMs/cpuScale cannot inflate cpuScaled budgets.
+      const baseBaseline = JSON.parse(fs.readFileSync(path.join(REPO, 'tools', 'perf-gate', 'baseline.json'), 'utf8'));
+      baseBaseline.calibration = { ...baseBaseline.calibration, refMs: 10_000, minScale: 0.85, maxScale: 1.8 };
+      writeFile(workDir, 'tools/perf-gate/baseline.json', `${JSON.stringify(baseBaseline, null, 2)}\n`);
       writeFile(workDir, 'app/dist/index.html', '<html></html>\n');
       writeFile(workDir, 'app/worker/index.js', '// worker\n');
       writeFile(workDir, 'lift/out-app/bundle/manifest.json', '{}\n');
@@ -602,7 +642,7 @@ fs.writeFileSync(out, JSON.stringify({ source: 'origin-main', calibration: { cal
       runGit(workDir, ['commit', '-m', 'init main']);
       runGit(workDir, ['push', '-u', 'origin', 'main']);
 
-      // HEAD run.mjs writes configurable payload driven by fixture file in $MOCK_RUN_BEHAVIOR (and records source="head").
+      // HEAD run.mjs writes configurable payload driven by fixture file (and records source="head").
       const behaviorFile = path.join(tmp, 'run-behavior.json');
       writeFile(
         workDir,
@@ -668,7 +708,7 @@ if (!cfg.skipWrite) fs.writeFileSync(out, JSON.stringify({ source: 'head', ...cf
       });
       assert.equal(prHeadOk.status, 0, prHeadOk.stderr);
       assert.match(prHeadOk.stdout, /executing trusted-operator HEAD tools\/perf-gate/);
-      assert.match(prHeadOk.stderr, /trusted origin\/main judge PASSED/);
+      assert.match(prHeadOk.stderr, /trusted origin\/main judge PASSED.*cpuScale=0\.85x/);
       assert.equal(JSON.parse(fs.readFileSync(path.join(runnerTemp, 'perf-gate.json'), 'utf8')).source, 'head');
 
       // 4. pull_request with PERF_GATE_USE_HEAD=true when HEAD run.mjs crashes -> fails immediately (prevents C-03 deadlock)!
@@ -698,7 +738,75 @@ if (!cfg.skipWrite) fs.writeFileSync(out, JSON.stringify({ source: 'head', ...cf
       );
       assert.match(prHeadRegressed.stderr, /trusted origin\/main judge FAILED.*p1\.rssMb/);
 
-      // 6. pull_request with PERF_GATE_USE_HEAD=true when HEAD run.mjs inflates cpuScale or skips writing perf-gate.json -> origin/main judge FAILS CLOSED!
+      // 6. Forged calibMs + cpuScale tampering: firstPixelMs=8500 is below absMaxSw=9500 and would pass at forged maxScale 1.8x (6000*1.4*1.8=15120),
+      //    but trusted origin/main calibrateCpu() measures 0.85x (allowed 6000*1.4*0.85=7140ms) -> FAILS CLOSED!
+      const prHeadCalibTamper = execGate({
+        eventName: 'pull_request',
+        useHead: 'true',
+        behavior: {
+          payload: {
+            calibration: { calibMs: 999_999, cpuScale: 999 },
+            measured: healthyMeasured({ p1: { firstPixelMs: 8500 } }),
+            report: { pass: true, softwareRenderer: true },
+          },
+        },
+      });
+      assert.notEqual(
+        prHeadCalibTamper.status,
+        0,
+        'forged payload calibration.calibMs/cpuScale must not loosen origin/main cpuScaled budgets',
+      );
+      assert.match(prHeadCalibTamper.stderr, /trusted origin\/main judge FAILED.*cpuScale=0\.85x.*p1\.firstPixelMs/);
+
+      // 7. softwareRenderer tampering: non-boolean values and conflicting top-level vs report flags fail closed,
+      //    and softwareRenderer=false enforces stricter *Gpu ceilings (engineIdleMs <= 15000, asioOver100 <= 0)!
+      for (const badSw of ['true', 1, null, undefined]) {
+        const res = execGate({
+          eventName: 'pull_request',
+          useHead: 'true',
+          behavior: {
+            payload: {
+              calibration: { calibMs: 50, cpuScale: 1 },
+              measured: healthyMeasured(),
+              report: { pass: true, softwareRenderer: badSw },
+            },
+          },
+        });
+        assert.notEqual(res.status, 0, `non-boolean softwareRenderer=${String(badSw)} must fail closed`);
+        assert.match(res.stderr, /missing boolean report\.softwareRenderer/);
+      }
+
+      const prHeadConflictSw = execGate({
+        eventName: 'pull_request',
+        useHead: 'true',
+        behavior: {
+          payload: {
+            softwareRenderer: false,
+            measured: healthyMeasured(),
+            report: { pass: true, softwareRenderer: true },
+          },
+        },
+      });
+      assert.notEqual(prHeadConflictSw.status, 0, 'conflicting top-level vs report softwareRenderer must fail closed');
+      assert.match(prHeadConflictSw.stderr, /conflicting softwareRenderer flags/);
+
+      const prHeadGpuStrict = execGate({
+        eventName: 'pull_request',
+        useHead: 'true',
+        behavior: {
+          payload: {
+            calibration: { calibMs: 50, cpuScale: 1 },
+            // engineIdleMs=20_300 and asioOver100=5 pass *Sw ceilings but violate *Gpu ceilings (15000 / 0).
+            measured: healthyMeasured({ p1: { engineIdleMs: 20_300 }, p3: { asioOver100: 5 } }),
+            report: { pass: true, softwareRenderer: false },
+          },
+        },
+      });
+      assert.notEqual(prHeadGpuStrict.status, 0, 'softwareRenderer=false must enforce stricter *Gpu ceiling');
+      assert.match(prHeadGpuStrict.stderr, /trusted origin\/main judge FAILED.*p1\.engineIdleMs/);
+      assert.match(prHeadGpuStrict.stderr, /p3\.asioOver100/);
+
+      // 8. Missing perf-gate.json, missing measured, non-null error, report.pass=false, or omitted required metric -> FAIL CLOSED!
       const prHeadSkipOut = execGate({
         eventName: 'pull_request',
         useHead: 'true',
@@ -706,21 +814,47 @@ if (!cfg.skipWrite) fs.writeFileSync(out, JSON.stringify({ source: 'head', ...cf
       });
       assert.notEqual(prHeadSkipOut.status, 0, 'missing perf-gate.json must fail closed');
 
-      const prHeadBadScale = execGate({
+      const prHeadErrPayload = execGate({
         eventName: 'pull_request',
         useHead: 'true',
         behavior: {
           payload: {
-            calibration: { calibMs: 50, cpuScale: 999 },
-            measured: healthyMeasured({ p1: { engineIdleMs: 999_999 } }),
+            error: 'boot timeout',
+            measured: healthyMeasured(),
             report: { pass: true, softwareRenderer: true },
           },
         },
       });
-      assert.notEqual(prHeadBadScale.status, 0, 'inflated cpuScale must be ignored by origin/main judge');
-      assert.match(prHeadBadScale.stderr, /trusted origin\/main judge FAILED.*p1\.engineIdleMs/);
+      assert.notEqual(prHeadErrPayload.status, 0, 'non-null payload.error must fail closed');
+      assert.match(prHeadErrPayload.stderr, /rejected error payload/);
 
-      // 7. push event -> runs HEAD run.mjs directly without invoking origin/main judge.
+      const prHeadReportFalse = execGate({
+        eventName: 'pull_request',
+        useHead: 'true',
+        behavior: {
+          payload: {
+            measured: healthyMeasured(),
+            report: { pass: false, softwareRenderer: true },
+          },
+        },
+      });
+      assert.notEqual(prHeadReportFalse.status, 0, 'report.pass=false must fail closed');
+      assert.match(prHeadReportFalse.stderr, /non-passing report\.pass/);
+
+      const prHeadMissingMetric = execGate({
+        eventName: 'pull_request',
+        useHead: 'true',
+        behavior: {
+          payload: {
+            measured: healthyMeasured({ p1: { rssMb: null } }),
+            report: { pass: true, softwareRenderer: true },
+          },
+        },
+      });
+      assert.notEqual(prHeadMissingMetric.status, 0, 'missing/null p1.rssMb must fail closed');
+      assert.match(prHeadMissingMetric.stderr, /trusted origin\/main judge FAILED.*p1\.rssMb/);
+
+      // 9. push event -> runs HEAD run.mjs directly without invoking origin/main judge.
       const pushRes = execGate({
         eventName: 'push',
         useHead: '',

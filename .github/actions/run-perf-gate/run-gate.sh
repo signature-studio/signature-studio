@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # run-perf-gate: execute the always-on L-105 performance regression gate.
 # pull_request / merge_group (unless C-03 trusted-operator HEAD mode): tools/perf-gate/run.mjs + its deps run from a detached origin/main worktree.
-# Otherwise (push / trusted-operator HEAD mode): execute the checkout's tools/perf-gate/run.mjs; HEAD mode still enforces origin/main eval.mjs & baseline.json.
+# Otherwise (push / trusted-operator HEAD mode): execute the checkout's tools/perf-gate/run.mjs; HEAD mode still enforces origin/main eval.mjs (including independent calibrateCpu) & baseline.json.
 # env: PERF_GATE_USE_HEAD, PW_CACHE_HIT, GITHUB_EVENT_NAME, GITHUB_STEP_SUMMARY, RUNNER_TEMP
 set -euo pipefail
 PERF_GATE_USE_HEAD=${PERF_GATE_USE_HEAD:-}
@@ -50,35 +50,40 @@ else
       node --input-type=module -e '
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
-const { clamp, evaluatePerfReport, round2 } = await import(pathToFileURL(process.env.TRUSTED_EVAL).href);
+const { calibrateCpu, evaluatePerfReport } = await import(pathToFileURL(process.env.TRUSTED_EVAL).href);
 const baseline = JSON.parse(fs.readFileSync(process.env.TRUSTED_BASELINE, "utf8"));
 const payload = JSON.parse(fs.readFileSync(process.env.PERF_OUT, "utf8"));
 if (!payload || typeof payload.measured !== "object" || !payload.measured) {
   process.stderr.write("run-perf-gate: trusted judge rejected missing measured payload\n");
   process.exit(1);
 }
+if (payload.error != null) {
+  process.stderr.write(`run-perf-gate: trusted judge rejected error payload: ${String(payload.error)}\n`);
+  process.exit(1);
+}
 if (typeof payload.report?.softwareRenderer !== "boolean") {
   process.stderr.write("run-perf-gate: trusted judge rejected missing boolean report.softwareRenderer\n");
   process.exit(1);
 }
-const calibMs = payload.calibration?.calibMs;
-if (typeof calibMs !== "number" || !Number.isFinite(calibMs) || calibMs <= 0) {
-  process.stderr.write("run-perf-gate: trusted judge rejected invalid calibration.calibMs\n");
+if (payload.softwareRenderer !== undefined && payload.softwareRenderer !== payload.report.softwareRenderer) {
+  process.stderr.write("run-perf-gate: trusted judge rejected conflicting softwareRenderer flags\n");
   process.exit(1);
 }
-const cfg = baseline.calibration ?? { refMs: 50, minScale: 0.85, maxScale: 1.8 };
-const refMs = cfg.refMs > 0 ? cfg.refMs : 50;
-const cpuScale = round2(clamp(calibMs / refMs, cfg.minScale ?? 0.85, cfg.maxScale ?? 1.8));
+if (payload.report?.pass !== true) {
+  process.stderr.write("run-perf-gate: trusted judge rejected non-passing report.pass\n");
+  process.exit(1);
+}
+const trustedCalib = calibrateCpu(baseline.calibration);
 const report = evaluatePerfReport(payload.measured, baseline, {
   softwareRenderer: payload.report.softwareRenderer,
-  cpuScale,
+  cpuScale: trustedCalib.cpuScale,
 });
 if (!report.pass) {
   const details = report.failures.map((f) => `${f.group}.${f.name}: ${f.reason}`).join("; ");
-  process.stderr.write(`run-perf-gate: trusted origin/main judge FAILED (${report.failedChecks}/${report.totalChecks}): ${details}\n`);
+  process.stderr.write(`run-perf-gate: trusted origin/main judge FAILED (${report.failedChecks}/${report.totalChecks}, cpuScale=${trustedCalib.cpuScale}x): ${details}\n`);
   process.exit(1);
 }
-process.stderr.write(`run-perf-gate: trusted origin/main judge PASSED (${report.passedChecks}/${report.totalChecks}, cpuScale=${cpuScale}x)\n`);
+process.stderr.write(`run-perf-gate: trusted origin/main judge PASSED (${report.passedChecks}/${report.totalChecks}, cpuScale=${trustedCalib.cpuScale}x)\n`);
 '
   fi
 fi

@@ -32,16 +32,20 @@
   - `InReview`・`Backlog`・`Done`・`Halted`（`needs-owner`）・180 分以内の稼働中タスクには触れない。
 - **残余リスク**: 180 分超の極端な Actions キュー待ちでも、`dispatch.yml` の `dispatch-worker-<N>` 非キャンセル直列化と `idempotency_key` により重複実行を抑止する。
 
-## ADR-003: `C-03` Trusted-Operator HEAD E2E 検証フロー
+## ADR-003: `C-03` Trusted-Operator HEAD E2E / Perf-Gate 検証フロー
 
-- **状態**: 実装済み（PR `#2105`）
-- **背景（設計根拠）**: `C-03` により全 E2E 実行を detached `origin/main` へ固定する構成では、`main` 上の E2E が破損した際に修正 PR 自身が `origin/main` の失敗中テストで落ち続けるブートストラップデッドロックが生じ得るため、運用者 PR に限った安全な解除手段を設計した。
+- **状態**: 実装済み（`run-e2e`: PR `#2105`、`run-perf-gate`: PR `#3339`）
+- **背景（設計根拠）**: `C-03` により全 E2E・Perf Gate 実行を detached `origin/main` へ固定する構成では、`main` 上の E2E または `tools/perf-gate/run.mjs` が破損した際に修正 PR 自身が `origin/main` の失敗中ゲートで落ち続けるブートストラップデッドロックが生じ得るため、運用者 PR に限った安全な解除手段を設計した。
 - **決定（エージェント自律設計）**:
-  - `pull_request` および `merge_group` において、`run-perf-gate` および全 `agent/issue-*`・`dependabot/*`・フォーク・`tools/e2e/` 非変更実行は引き続き detached `origin/main` `$tm` へ 100% 固定する。
-  - 検証済み `TRUSTED_OPERATOR_LOGINS` 非 Bot `User` PR のみが `tools/e2e/` を変更し、スコープ内の非運用者 PR が `tools/e2e/` に一切触れていない場合に限り、`run-e2e` で PR HEAD の `tools/e2e/` を実行する（`use_head=true`）。
-  - `use_head=true` 時も `tools/e2e/judge.jq` は無条件に `origin/main:tools/e2e/judge.jq` へ fail-closed 固定する。
-  - `auto-merge-gate.mjs` で 7 ファイルの `REVIEW_GATE_FILES` および全非作業者 `tools/e2e/` PR を `auto-merge` ラベル有無にかかわらず無条件の人間マージ必須とする。
-- **残余リスク**: `judge.jq` は出力 JSONL のみを採点し必須シナリオ集合を検証しないため、`use_head=true` 時は HEAD の `tools/e2e/` が自己評価と `merge_group` 累積採点を行う。`oc-pm` LLM レビューは助言的チェックであり、機械的防御は `REVIEW_GATE_FILES` と非作業者 `tools/e2e/` の無条件人間マージ必須に依存する。
+  - `pull_request` および `merge_group` において、全 `agent/issue-*`・`dependabot/*`・フォーク・非 `main` ベース・未信頼作成者・対象ディレクトリ非変更（`tools/e2e/` または `tools/perf-gate/`）の実行は引き続き detached `origin/main` `$tm` へ 100% 固定する。
+  - `run-e2e`: 検証済み `TRUSTED_OPERATOR_LOGINS` 非 Bot `User` PR のみが `tools/e2e/` を変更し、スコープ内の非運用者 PR が `tools/e2e/` に一切触れていない場合に限り PR HEAD の `tools/e2e/` を実行する（`use_head=true`）。`use_head=true` 時も `tools/e2e/judge.jq` は無条件に `origin/main:tools/e2e/judge.jq` へ fail-closed 固定する。
+  - `run-perf-gate`: 検証済み `TRUSTED_OPERATOR_LOGINS` 非 Bot `User` PR が `tools/perf-gate/` を変更し、かつ `merge_group` 内の非運用者 PR が `tools/perf-gate/` およびその推移的実行依存（`tools/e2e/`・`tools/boot-check/`・`tools/p3-audio-probe/`・`app/scripts/`・`app/shared/`・`app/package.json`・`app/package-lock.json`・`tools/harness/setup-trusted-ref.sh`）に一切触れていない場合に限り PR HEAD の `tools/perf-gate/run.mjs` を実行する（`use_head=true`）。`use_head=true` 時も `origin/main:tools/perf-gate/eval.mjs` と `origin/main:tools/perf-gate/baseline.json` で `$RUNNER_TEMP/perf-gate.json` を無条件に再判定し、CPU キャリブレーション倍率（`cpuScale`）は PR 出力の `calibMs`/`cpuScale` を信頼せず `origin/main` の `calibrateCpu(baseline.calibration)` で独立計測する。
+  - `auto-merge-gate.mjs` で `REVIEW_GATE_FILES`・非作業者 `tools/e2e/`・`HRN-01` 保護パス（`.github/actions/run-perf-gate/*`・`tools/perf-gate/*` を含む `touchesProtectedHarness`）を `auto-merge` ラベル有無にかかわらず無条件の人間マージ必須とする。
+- **残余リスク**:
+  - `run-e2e` の `judge.jq` は出力 JSONL のみを採点し必須シナリオ集合を検証しないため、`use_head=true` 時は HEAD の `tools/e2e/` が自己評価と `merge_group` 累積採点を行う。
+  - `run-perf-gate` の `use_head=true` 時も、PR HEAD の `tools/perf-gate/run.mjs` が出力する `measured` 値および `report.softwareRenderer` フラグ自体は同スクリプトの自己申告に依存する（`eval.mjs`・`baseline.json`・`calibrateCpu` は `origin/main` へ固定済み）。
+  - `resolve-e2e-mode.sh` および `resolve-perf-gate-mode.sh` は対象ディレクトリに差分がある場合、信頼判定の前にチェックアウト側の `tools/harness/setup-trusted-ref.sh` を起動する（`resolve-perf-gate-mode.sh` では呼出時に `GH_TOKEN`/`GITHUB_TOKEN` を scrub し、ワークフロー側の権限も `contents: read`・`pull-requests: read` のみ）。
+  - `oc-pm` LLM レビューは助言的チェックであり、上記いずれの残余リスクも機械的防御は `HRN-01` 保護パス・`REVIEW_GATE_FILES`・`touchesProtectedHarness` による無条件の人間マージ必須と `verify-merge-group.mjs` に依存する。
 
 ## ADR-004: `L-132` Bitwarden Secrets Manager `OPENCODE_CONFIG_CONTENT` 境界設計
 
