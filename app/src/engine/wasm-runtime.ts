@@ -23,7 +23,7 @@ import {
 } from '../audio/transport-sab.ts';
 import { resizeHeap, WASM_PAGE_BYTES } from './heap-grow.ts';
 import { installHostFiles, type HostFiles } from './hostfiles.ts';
-import { hasJspi, wrapPromising, wrapSuspending } from './jspi.ts';
+import { directEntry, hasJspi, wrapPromising, wrapSuspending } from './jspi.ts';
 import type { SavedRecords } from './regstore.ts';
 import { isValidGuestPath, type FileDlgAnswer, type FileDlgItem } from './filedlg.ts';
 import { LongMidiMessage, shortMidiBytes } from './midi-ports.ts';
@@ -353,7 +353,7 @@ export class WasmRuntime {
   private callMalloc(size: number): number {
     const fn = this.exports().malloc as ((n: number) => number) | undefined;
     if (typeof fn !== 'function') throw new Error('wasm-runtime: export malloc is missing');
-    return fn(size >>> 0) >>> 0;
+    return directEntry('malloc', () => fn(size >>> 0) >>> 0);
   }
 
   private stackRestore(sp: number): void {

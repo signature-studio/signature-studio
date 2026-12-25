@@ -27,3 +27,21 @@ export function hasJspi(): boolean {
   const jspi = WebAssembly as unknown as JspiWebAssembly;
   return typeof jspi.Suspending === 'function' && typeof jspi.promising === 'function';
 }
+
+/**
+ * Issue #3212: a call of an engine export that the page makes directly, outside any promising frame (a JSPI suspend import throws SuspendError there).
+ * A throw is the same error, with `[direct entry: <name>]` appended to its message, so the export that was called is named in the log.
+ * The class and name of the error (e.g. SuspendError, ExitStatus) are kept; a value that is not an Error is wrapped, and the value is its cause.
+ */
+export function directEntry<T>(name: string, call: () => T): T {
+  try {
+    return call();
+  } catch (e) {
+    const tag = `[direct entry: ${name}]`;
+    if (e instanceof Error) {
+      e.message = e.message ? `${e.message} ${tag}` : tag;
+      throw e;
+    }
+    throw new Error(`${String(e)} ${tag}`, { cause: e });
+  }
+}
