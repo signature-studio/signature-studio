@@ -205,6 +205,9 @@ export interface SceneApi {
 
 // The backing canvas uses device pixels, independent of its CSS size. The outline replaces the guest bevel.
 const FRAME_PX = 2;
+// Use the 96-DPI sizing inset (frame + padding, see ss_sysmetrics.h) as the
+// trim width in device pixels. Leave the panels that share its swatch alone.
+const SETTINGS_TRIM_PX = 8;
 const VERT = `#version 300 es
 uniform vec4 u_rect;
 uniform vec2 u_screen;
@@ -239,12 +242,20 @@ void main() {
   if (p.x < u_region.x || p.y < u_region.y || p.x >= u_region.z || p.y >= u_region.w) discard;
   int mode = u_mode & 7;
   bool fromGl = u_mode >= 8;
+  bool settingsTrim = false;
   if (mode == 4) {
     vec2 edge = min(p, u_rect.zw - 1.0 - p);
-    if (min(edge.x, edge.y) < ${FRAME_PX}.0) { o = vec4(vec3(0.04), 1.0); return; }
+    float distance = min(edge.x, edge.y);
+    if (distance < ${FRAME_PX}.0) { o = vec4(vec3(0.04), 1.0); return; }
+    settingsTrim = distance < ${SETTINGS_TRIM_PX}.0;
   }
   vec4 t = texture(u_tex, fromGl ? vec2(v_uv.x, 1.0 - v_uv.y) : v_uv);
   vec3 c = fromGl ? t.rgb : t.bgr;
+  if (settingsTrim) {
+    // Separate the default trim from the similarly colored workspace without tinting other swatches.
+    const vec3 defaultTrim = vec3(60.0, 69.0, 75.0);
+    if (all(lessThan(abs(c * 255.0 - defaultTrim), vec3(0.5)))) c += vec3(20.0 / 255.0);
+  }
   if (mode == 0 || mode == 4) { o = vec4(c, 1.0); return; }
   if (mode == 3) {
     if (p.x >= u_inner.x && p.y >= u_inner.y && p.x < u_inner.z && p.y < u_inner.w) { o = vec4(c, 1.0); return; }
