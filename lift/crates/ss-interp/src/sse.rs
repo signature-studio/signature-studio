@@ -88,12 +88,18 @@ fn read_xmm_op<H: Host>(ctx: &FleCtx, host: &H, insn: &Instruction, op: u32) -> 
             let ea = calc_ea(ctx, insn);
             let sz = insn.memory_size().size();
             match sz {
-                16 => [host.read_int(ea, 8), host.read_int(ea.wrapping_add(8), 8)],
-                8 => [host.read_int(ea, 8), 0],
-                4 => [host.read_int(ea, 4), 0],
-                2 => [host.read_int(ea, 2), 0],
-                1 => [host.read_int(ea, 1), 0],
-                _ => [host.read_int(ea, 8), host.read_int(ea.wrapping_add(8), 8)],
+                16 => [
+                    host.read_int(ctx, insn.ip(), ea, 8),
+                    host.read_int(ctx, insn.ip(), ea.wrapping_add(8), 8),
+                ],
+                8 => [host.read_int(ctx, insn.ip(), ea, 8), 0],
+                4 => [host.read_int(ctx, insn.ip(), ea, 4), 0],
+                2 => [host.read_int(ctx, insn.ip(), ea, 2), 0],
+                1 => [host.read_int(ctx, insn.ip(), ea, 1), 0],
+                _ => [
+                    host.read_int(ctx, insn.ip(), ea, 8),
+                    host.read_int(ctx, insn.ip(), ea.wrapping_add(8), 8),
+                ],
             }
         }
         _ => [0, 0],
@@ -414,7 +420,7 @@ fn mm_idx(r: Register) -> Option<usize> {
 fn read_mm_op<H: Host>(ctx: &FleCtx, mm: &[u64; 8], host: &H, insn: &Instruction, op: u32) -> u64 {
     match insn.op_kind(op) {
         OpKind::Register => mm[mm_idx(insn.op_register(op)).unwrap_or(0)],
-        OpKind::Memory => host.read_int(calc_ea(ctx, insn), 8),
+        OpKind::Memory => host.read_int(ctx, insn.ip(), calc_ea(ctx, insn), 8),
         _ => insn.immediate(op),
     }
 }
@@ -560,12 +566,12 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
         }
         M::Ldmxcsr => {
             let ea = calc_ea(ctx, insn);
-            ctx.mxcsr = host.read_int(ea, 4) as u32;
+            ctx.mxcsr = host.read_int(ctx, insn.ip(), ea, 4) as u32;
             true
         }
         M::Stmxcsr => {
             let ea = calc_ea(ctx, insn);
-            host.write_int(ea, 4, ctx.mxcsr as u64);
+            host.write_int(ctx, insn.ip(), ea, 4, ctx.mxcsr as u64);
             true
         }
 
@@ -584,8 +590,8 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             if insn.op_kind(0) == OpKind::Memory {
                 let s = ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)];
                 let ea = calc_ea(ctx, insn);
-                host.write_int(ea, 8, s[0]);
-                host.write_int(ea.wrapping_add(8), 8, s[1]);
+                host.write_int(ctx, insn.ip(), ea, 8, s[0]);
+                host.write_int(ctx, insn.ip(), ea.wrapping_add(8), 8, s[1]);
             } else {
                 let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
                 ctx.x[d] = read_xmm_op(ctx, host, insn, 1);
@@ -595,11 +601,11 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
         M::Movss => {
             if insn.op_kind(0) == OpKind::Memory {
                 let s = ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)];
-                host.write_int(calc_ea(ctx, insn), 4, s[0] & 0xffff_ffff);
+                host.write_int(ctx, insn.ip(), calc_ea(ctx, insn), 4, s[0] & 0xffff_ffff);
             } else {
                 let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
                 if insn.op_kind(1) == OpKind::Memory {
-                    ctx.x[d] = [host.read_int(calc_ea(ctx, insn), 4), 0];
+                    ctx.x[d] = [host.read_int(ctx, insn.ip(), calc_ea(ctx, insn), 4), 0];
                 } else {
                     let s = ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)];
                     ctx.x[d][0] = (ctx.x[d][0] & !0xffff_ffff) | (s[0] & 0xffff_ffff);
@@ -610,11 +616,11 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
         M::Movsd => {
             if insn.op_kind(0) == OpKind::Memory {
                 let s = ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)];
-                host.write_int(calc_ea(ctx, insn), 8, s[0]);
+                host.write_int(ctx, insn.ip(), calc_ea(ctx, insn), 8, s[0]);
             } else {
                 let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
                 if insn.op_kind(1) == OpKind::Memory {
-                    ctx.x[d] = [host.read_int(calc_ea(ctx, insn), 8), 0];
+                    ctx.x[d] = [host.read_int(ctx, insn.ip(), calc_ea(ctx, insn), 8), 0];
                 } else {
                     let s = ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)];
                     ctx.x[d][0] = s[0];
@@ -650,20 +656,20 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
         M::Movlps | M::Movlpd => {
             if insn.op_kind(0) == OpKind::Memory {
                 let s = ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)];
-                host.write_int(calc_ea(ctx, insn), 8, s[0]);
+                host.write_int(ctx, insn.ip(), calc_ea(ctx, insn), 8, s[0]);
             } else {
                 let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
-                ctx.x[d][0] = host.read_int(calc_ea(ctx, insn), 8);
+                ctx.x[d][0] = host.read_int(ctx, insn.ip(), calc_ea(ctx, insn), 8);
             }
             true
         }
         M::Movhps | M::Movhpd => {
             if insn.op_kind(0) == OpKind::Memory {
                 let s = ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)];
-                host.write_int(calc_ea(ctx, insn), 8, s[1]);
+                host.write_int(ctx, insn.ip(), calc_ea(ctx, insn), 8, s[1]);
             } else {
                 let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
-                ctx.x[d][1] = host.read_int(calc_ea(ctx, insn), 8);
+                ctx.x[d][1] = host.read_int(ctx, insn.ip(), calc_ea(ctx, insn), 8);
             }
             true
         }
@@ -1882,7 +1888,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
         M::Cvtpi2ps => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s64 = if insn.op_kind(1) == OpKind::Memory {
-                host.read_int(calc_ea(ctx, insn), 8)
+                host.read_int(ctx, insn.ip(), calc_ea(ctx, insn), 8)
             } else {
                 mm[mm_idx(insn.op_register(1)).unwrap_or(0)]
             };
@@ -1894,25 +1900,26 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
         M::Fxsave | M::Fxsave64 => {
             let ea = calc_ea(ctx, insn);
             for off in (0..512u64).step_by(8) {
-                host.write_int(ea.wrapping_add(off), 8, 0);
+                host.write_int(ctx, insn.ip(), ea.wrapping_add(off), 8, 0);
             }
-            host.write_int(ea, 2, 0x037f);
-            host.write_int(ea.wrapping_add(24), 4, ctx.mxcsr as u64);
-            host.write_int(ea.wrapping_add(28), 4, 0xffff);
+            host.write_int(ctx, insn.ip(), ea, 2, 0x037f);
+            host.write_int(ctx, insn.ip(), ea.wrapping_add(24), 4, ctx.mxcsr as u64);
+            host.write_int(ctx, insn.ip(), ea.wrapping_add(28), 4, 0xffff);
             for (i, xmm) in ctx.x.iter().enumerate() {
                 let off = 160 + (i as u64) * 16;
-                host.write_int(ea.wrapping_add(off), 8, xmm[0]);
-                host.write_int(ea.wrapping_add(off + 8), 8, xmm[1]);
+                host.write_int(ctx, insn.ip(), ea.wrapping_add(off), 8, xmm[0]);
+                host.write_int(ctx, insn.ip(), ea.wrapping_add(off + 8), 8, xmm[1]);
             }
             true
         }
         M::Fxrstor | M::Fxrstor64 => {
             let ea = calc_ea(ctx, insn);
-            ctx.mxcsr = (host.read_int(ea.wrapping_add(24), 4) as u32) & 0xffff;
-            for (i, xmm) in ctx.x.iter_mut().enumerate() {
+            ctx.mxcsr = (host.read_int(ctx, insn.ip(), ea.wrapping_add(24), 4) as u32) & 0xffff;
+            for i in 0..ctx.x.len() {
                 let off = 160 + (i as u64) * 16;
-                xmm[0] = host.read_int(ea.wrapping_add(off), 8);
-                xmm[1] = host.read_int(ea.wrapping_add(off + 8), 8);
+                let lo = host.read_int(ctx, insn.ip(), ea.wrapping_add(off), 8);
+                let hi = host.read_int(ctx, insn.ip(), ea.wrapping_add(off + 8), 8);
+                ctx.x[i] = [lo, hi];
             }
             true
         }

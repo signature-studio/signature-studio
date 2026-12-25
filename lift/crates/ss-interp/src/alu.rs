@@ -175,7 +175,7 @@ pub fn read_mem<H: Host>(ctx: &mut FleCtx, host: &mut H, insn: &Instruction, siz
     if insn.memory_segment() == Register::GS {
         host.gs_ld8(ctx, ea) & mask(size * 8)
     } else {
-        host.read_int(ea, size)
+        host.read_int(ctx, insn.ip(), ea, size)
     }
 }
 
@@ -183,9 +183,9 @@ pub fn write_mem<H: Host>(ctx: &mut FleCtx, host: &mut H, insn: &Instruction, si
     let ea = calc_ea(ctx, insn);
     if insn.memory_segment() == Register::GS {
         let teb = host.gs_ld8(ctx, 0x30);
-        host.write_int(teb.wrapping_add(ea), size, val);
+        host.write_int(ctx, insn.ip(), teb.wrapping_add(ea), size, val);
     } else {
-        host.write_int(ea, size, val);
+        host.write_int(ctx, insn.ip(), ea, size, val);
     }
 }
 
@@ -276,16 +276,16 @@ fn cmov_cc(m: Mnemonic) -> Option<u8> {
     })
 }
 
-fn atomic_rmw<H, F>(ctx: &mut FleCtx, host: &mut H, ea: u64, size: u32, mut f: F)
+fn atomic_rmw<H, F>(ctx: &mut FleCtx, host: &mut H, rip: u64, ea: u64, size: u32, mut f: F)
 where
     H: Host,
     F: FnMut(&mut [u8; 6], u64) -> u64,
 {
     loop {
-        let cur = host.read_int(ea, size);
+        let cur = host.read_int(ctx, rip, ea, size);
         let mut fl = ctx.fl;
         let next = f(&mut fl, cur);
-        let old = host.atomic_cas(ea, size, cur, next);
+        let old = host.atomic_cas(ctx, rip, ea, size, cur, next);
         if old == cur {
             ctx.fl = fl;
             break;
@@ -345,18 +345,18 @@ fn exec_string<H: Host>(ctx: &mut FleCtx, host: &mut H, insn: &Instruction, df: 
         }
         match m {
             Mnemonic::Movsb | Mnemonic::Movsw | Mnemonic::Movsd | Mnemonic::Movsq => {
-                let v = host.read_int(ptr(ctx.r[RSI]), sz);
-                host.write_int(ptr(ctx.r[RDI]), sz, v);
+                let v = host.read_int(ctx, insn.ip(), ptr(ctx.r[RSI]), sz);
+                host.write_int(ctx, insn.ip(), ptr(ctx.r[RDI]), sz, v);
                 adv(&mut ctx.r[RSI]);
                 adv(&mut ctx.r[RDI]);
             }
             Mnemonic::Stosb | Mnemonic::Stosw | Mnemonic::Stosd | Mnemonic::Stosq => {
                 let v = ctx.r[RAX] & mask(sz * 8);
-                host.write_int(ptr(ctx.r[RDI]), sz, v);
+                host.write_int(ctx, insn.ip(), ptr(ctx.r[RDI]), sz, v);
                 adv(&mut ctx.r[RDI]);
             }
             Mnemonic::Lodsb | Mnemonic::Lodsw | Mnemonic::Lodsd | Mnemonic::Lodsq => {
-                let v = host.read_int(ptr(ctx.r[RSI]), sz);
+                let v = host.read_int(ctx, insn.ip(), ptr(ctx.r[RSI]), sz);
                 match sz {
                     1 => ctx.r[RAX] = (ctx.r[RAX] & !0xff) | (v & 0xff),
                     2 => ctx.r[RAX] = (ctx.r[RAX] & !0xffff) | (v & 0xffff),
@@ -367,7 +367,7 @@ fn exec_string<H: Host>(ctx: &mut FleCtx, host: &mut H, insn: &Instruction, df: 
             }
             Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq => {
                 let a = ctx.r[RAX] & mask(sz * 8);
-                let b = host.read_int(ptr(ctx.r[RDI]), sz);
+                let b = host.read_int(ctx, insn.ip(), ptr(ctx.r[RDI]), sz);
                 let _ = op_sub(&mut ctx.fl, sz * 8, a, b, 0);
                 adv(&mut ctx.r[RDI]);
                 if has_rep {
@@ -379,8 +379,8 @@ fn exec_string<H: Host>(ctx: &mut FleCtx, host: &mut H, insn: &Instruction, df: 
                 }
             }
             Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsd | Mnemonic::Cmpsq => {
-                let a = host.read_int(ptr(ctx.r[RSI]), sz);
-                let b = host.read_int(ptr(ctx.r[RDI]), sz);
+                let a = host.read_int(ctx, insn.ip(), ptr(ctx.r[RSI]), sz);
+                let b = host.read_int(ctx, insn.ip(), ptr(ctx.r[RDI]), sz);
                 let _ = op_sub(&mut ctx.fl, sz * 8, a, b, 0);
                 adv(&mut ctx.r[RSI]);
                 adv(&mut ctx.r[RDI]);
@@ -460,7 +460,7 @@ pub fn exec_alu<H: Host>(
         M::Clc => ctx.fl[CF] = 0,
         M::Stc => ctx.fl[CF] = 1,
         M::Cmc => {
-            let cf = rd_flag(&ctx.fl, CF).unwrap_or_else(|| host.trap(rip, "undef CF in cmc"));
+            let cf = rd_flag(&ctx.fl, CF).unwrap_or_else(|| host.trap(ctx, rip, "undef CF in cmc"));
             ctx.fl[CF] = cf ^ 1;
         }
         M::Cld => *df = false,
@@ -474,7 +474,7 @@ pub fn exec_alu<H: Host>(
                 ctx.r[RCX] = 0;
             }
         }
-        M::Ud2 | M::Int3 | M::Hlt => host.trap(rip, "guest trap instruction"),
+        M::Ud2 | M::Int3 | M::Hlt => host.trap(ctx, rip, "guest trap instruction"),
 
         M::Mov => {
             let sz = op_size_bytes(insn, 0);
@@ -515,12 +515,12 @@ pub fn exec_alu<H: Host>(
             if insn.op_kind(0) == OpKind::Memory {
                 let ea = calc_ea(ctx, insn);
                 let v1 = read_op(ctx, host, insn, 1, sz);
-                let old = host.atomic_xchg(ea, sz, v1);
+                let old = host.atomic_xchg(ctx, insn.ip(), ea, sz, v1);
                 write_op(ctx, host, insn, 1, sz, old);
             } else if insn.op_kind(1) == OpKind::Memory {
                 let ea = calc_ea(ctx, insn);
                 let v0 = read_op(ctx, host, insn, 0, sz);
-                let old = host.atomic_xchg(ea, sz, v0);
+                let old = host.atomic_xchg(ctx, insn.ip(), ea, sz, v0);
                 write_op(ctx, host, insn, 0, sz, old);
             } else {
                 let v0 = read_op(ctx, host, insn, 0, sz);
@@ -562,7 +562,7 @@ pub fn exec_alu<H: Host>(
         }
         M::Xlatb => {
             let addr = ctx.r[RBX].wrapping_add(ctx.r[RAX] & 0xff);
-            let b = host.read_int(addr, 1);
+            let b = host.read_int(ctx, insn.ip(), addr, 1);
             ctx.r[RAX] = (ctx.r[RAX] & !0xff) | b;
         }
 
@@ -575,18 +575,18 @@ pub fn exec_alu<H: Host>(
                 _ => insn.immediate(0),
             };
             ctx.r[RSP] = ctx.r[RSP].wrapping_sub(push_sz as u64);
-            host.write_int(ctx.r[RSP], push_sz, val);
+            host.write_int(ctx, insn.ip(), ctx.r[RSP], push_sz, val);
         }
         M::Pop => {
             let sz = op_size_bytes(insn, 0);
             let pop_sz = if sz == 2 { 2 } else { 8 };
-            let val = host.read_int(ctx.r[RSP], pop_sz);
+            let val = host.read_int(ctx, insn.ip(), ctx.r[RSP], pop_sz);
             ctx.r[RSP] = ctx.r[RSP].wrapping_add(pop_sz as u64);
             write_op(ctx, host, insn, 0, pop_sz, val);
         }
         M::Leave => {
             ctx.r[RSP] = ctx.r[RBP];
-            let bp = host.read_int(ctx.r[RSP], 8);
+            let bp = host.read_int(ctx, insn.ip(), ctx.r[RSP], 8);
             ctx.r[RSP] = ctx.r[RSP].wrapping_add(8);
             ctx.r[RBP] = bp;
         }
@@ -614,10 +614,10 @@ pub fn exec_alu<H: Host>(
                 f |= 1 << 11;
             }
             ctx.r[RSP] = ctx.r[RSP].wrapping_sub(8);
-            host.write_int(ctx.r[RSP], 8, f);
+            host.write_int(ctx, insn.ip(), ctx.r[RSP], 8, f);
         }
         M::Popfq => {
-            let f = host.read_int(ctx.r[RSP], 8);
+            let f = host.read_int(ctx, insn.ip(), ctx.r[RSP], 8);
             ctx.r[RSP] = ctx.r[RSP].wrapping_add(8);
             ctx.fl[CF] = (f & 1) as u8;
             ctx.fl[PF] = ((f >> 2) & 1) as u8;
@@ -660,7 +660,7 @@ pub fn exec_alu<H: Host>(
             let w = sz * 8;
             let b = read_op(ctx, host, insn, 1, sz);
             let cin = if matches!(m, M::Adc | M::Sbb) {
-                rd_flag(&ctx.fl, CF).unwrap_or_else(|| host.trap(rip, "undef CF in adc/sbb"))
+                rd_flag(&ctx.fl, CF).unwrap_or_else(|| host.trap(ctx, rip, "undef CF in adc/sbb"))
             } else {
                 0
             };
@@ -677,7 +677,7 @@ pub fn exec_alu<H: Host>(
             };
             if store && insn.has_lock_prefix() && insn.op_kind(0) == OpKind::Memory {
                 let ea = calc_ea(ctx, insn);
-                atomic_rmw(ctx, host, ea, sz, apply);
+                atomic_rmw(ctx, host, rip, ea, sz, apply);
             } else {
                 let a = read_op(ctx, host, insn, 0, sz);
                 let r = apply(&mut ctx.fl, a);
@@ -698,7 +698,7 @@ pub fn exec_alu<H: Host>(
             };
             if insn.has_lock_prefix() && insn.op_kind(0) == OpKind::Memory {
                 let ea = calc_ea(ctx, insn);
-                atomic_rmw(ctx, host, ea, sz, apply);
+                atomic_rmw(ctx, host, rip, ea, sz, apply);
             } else {
                 let a = read_op(ctx, host, insn, 0, sz);
                 let r = apply(&mut ctx.fl, a);
@@ -721,8 +721,8 @@ pub fn exec_alu<H: Host>(
                 M::Sar => op_sar(&mut ctx.fl, w, a, cnt),
                 M::Rol => op_rol(&mut ctx.fl, w, a, cnt),
                 M::Ror => op_ror(&mut ctx.fl, w, a, cnt),
-                M::Rcl => op_rcl(&mut ctx.fl, w, a, cnt).unwrap_or_else(|| host.trap(rip, "undef CF in rcl")),
-                M::Rcr => op_rcr(&mut ctx.fl, w, a, cnt).unwrap_or_else(|| host.trap(rip, "undef CF in rcr")),
+                M::Rcl => op_rcl(&mut ctx.fl, w, a, cnt).unwrap_or_else(|| host.trap(ctx, rip, "undef CF in rcl")),
+                M::Rcr => op_rcr(&mut ctx.fl, w, a, cnt).unwrap_or_else(|| host.trap(ctx, rip, "undef CF in rcr")),
                 _ => unreachable!(),
             };
             write_op(ctx, host, insn, 0, sz, r);
@@ -826,7 +826,7 @@ pub fn exec_alu<H: Host>(
             let sz = op_size_bytes(insn, 0);
             let d = read_op(ctx, host, insn, 0, sz);
             if d == 0 {
-                host.trap(rip, "div by zero");
+                host.trap(ctx, rip, "div by zero");
             }
             match sz {
                 1 => {
@@ -834,7 +834,7 @@ pub fn exec_alu<H: Host>(
                     let q = num / d;
                     let r = num % d;
                     if q > 0xff {
-                        host.trap(rip, "div8 overflow");
+                        host.trap(ctx, rip, "div8 overflow");
                     }
                     ctx.r[RAX] = (ctx.r[RAX] & !0xffff) | (q & 0xff) | ((r & 0xff) << 8);
                 }
@@ -843,7 +843,7 @@ pub fn exec_alu<H: Host>(
                     let q = num / d;
                     let r = num % d;
                     if q > 0xffff {
-                        host.trap(rip, "div16 overflow");
+                        host.trap(ctx, rip, "div16 overflow");
                     }
                     ctx.r[RAX] = (ctx.r[RAX] & !0xffff) | (q & 0xffff);
                     ctx.r[RDX] = (ctx.r[RDX] & !0xffff) | (r & 0xffff);
@@ -853,14 +853,14 @@ pub fn exec_alu<H: Host>(
                     let q = num / d;
                     let r = num % d;
                     if q > 0xffff_ffff {
-                        host.trap(rip, "div32 overflow");
+                        host.trap(ctx, rip, "div32 overflow");
                     }
                     ctx.r[RAX] = (q as u32) as u64;
                     ctx.r[RDX] = (r as u32) as u64;
                 }
                 _ => {
-                    let (q, r) =
-                        div_u128_u64(ctx.r[RDX], ctx.r[RAX], d).unwrap_or_else(|| host.trap(rip, "div64 overflow"));
+                    let (q, r) = div_u128_u64(ctx.r[RDX], ctx.r[RAX], d)
+                        .unwrap_or_else(|| host.trap(ctx, rip, "div64 overflow"));
                     ctx.r[RAX] = q;
                     ctx.r[RDX] = r;
                 }
@@ -871,7 +871,7 @@ pub fn exec_alu<H: Host>(
             let sz = op_size_bytes(insn, 0);
             let d = sext(sz * 8, read_op(ctx, host, insn, 0, sz));
             if d == 0 {
-                host.trap(rip, "idiv by zero");
+                host.trap(ctx, rip, "idiv by zero");
             }
             match sz {
                 1 => {
@@ -879,7 +879,7 @@ pub fn exec_alu<H: Host>(
                     let q = num / d;
                     let r = num % d;
                     if !(i8::MIN as i64..=i8::MAX as i64).contains(&q) {
-                        host.trap(rip, "idiv8 overflow");
+                        host.trap(ctx, rip, "idiv8 overflow");
                     }
                     ctx.r[RAX] = (ctx.r[RAX] & !0xffff) | ((q as u8) as u64) | (((r as u8) as u64) << 8);
                 }
@@ -888,7 +888,7 @@ pub fn exec_alu<H: Host>(
                     let q = num / d;
                     let r = num % d;
                     if !(i16::MIN as i64..=i16::MAX as i64).contains(&q) {
-                        host.trap(rip, "idiv16 overflow");
+                        host.trap(ctx, rip, "idiv16 overflow");
                     }
                     ctx.r[RAX] = (ctx.r[RAX] & !0xffff) | ((q as u16) as u64);
                     ctx.r[RDX] = (ctx.r[RDX] & !0xffff) | ((r as u16) as u64);
@@ -896,19 +896,19 @@ pub fn exec_alu<H: Host>(
                 4 => {
                     let num = (((ctx.r[RDX] & 0xffff_ffff) << 32) | (ctx.r[RAX] & 0xffff_ffff)) as i64;
                     if num == i64::MIN && d == -1 {
-                        host.trap(rip, "idiv32 overflow");
+                        host.trap(ctx, rip, "idiv32 overflow");
                     }
                     let q = num / d;
                     let r = num % d;
                     if !(i32::MIN as i64..=i32::MAX as i64).contains(&q) {
-                        host.trap(rip, "idiv32 overflow");
+                        host.trap(ctx, rip, "idiv32 overflow");
                     }
                     ctx.r[RAX] = (q as i32 as u32) as u64;
                     ctx.r[RDX] = (r as i32 as u32) as u64;
                 }
                 _ => {
-                    let (q, r) =
-                        div_i128_i64(ctx.r[RDX], ctx.r[RAX], d).unwrap_or_else(|| host.trap(rip, "idiv64 overflow"));
+                    let (q, r) = div_i128_i64(ctx.r[RDX], ctx.r[RAX], d)
+                        .unwrap_or_else(|| host.trap(ctx, rip, "idiv64 overflow"));
                     ctx.r[RAX] = q as u64;
                     ctx.r[RDX] = r as u64;
                 }
@@ -945,12 +945,12 @@ pub fn exec_alu<H: Host>(
                     }
                 };
                 if mutate && insn.has_lock_prefix() {
-                    atomic_rmw(ctx, host, ea, sz, apply);
+                    atomic_rmw(ctx, host, rip, ea, sz, apply);
                 } else {
-                    let cur = host.read_int(ea, sz);
+                    let cur = host.read_int(ctx, insn.ip(), ea, sz);
                     let next = apply(&mut ctx.fl, cur);
                     if mutate {
-                        host.write_int(ea, sz, next);
+                        host.write_int(ctx, insn.ip(), ea, sz, next);
                     }
                 }
             } else {
@@ -1040,7 +1040,7 @@ pub fn exec_alu<H: Host>(
             let src = read_op(ctx, host, insn, 1, sz);
             let old = if insn.op_kind(0) == OpKind::Memory {
                 let ea = calc_ea(ctx, insn);
-                host.atomic_cas(ea, sz, acc, src)
+                host.atomic_cas(ctx, insn.ip(), ea, sz, acc, src)
             } else {
                 let cur = read_op(ctx, host, insn, 0, sz);
                 if cur == acc {
@@ -1062,7 +1062,7 @@ pub fn exec_alu<H: Host>(
             let ea = calc_ea(ctx, insn);
             let exp = ((ctx.r[RDX] & 0xffff_ffff) << 32) | (ctx.r[RAX] & 0xffff_ffff);
             let des = ((ctx.r[RCX] & 0xffff_ffff) << 32) | (ctx.r[RBX] & 0xffff_ffff);
-            let old = host.atomic_cas(ea, 8, exp, des);
+            let old = host.atomic_cas(ctx, insn.ip(), ea, 8, exp, des);
             if old == exp {
                 ctx.fl[ZF] = 1;
             } else {
@@ -1074,15 +1074,14 @@ pub fn exec_alu<H: Host>(
         M::Cmpxchg16b => {
             let ea = calc_ea(ctx, insn);
             if (ea & 15) != 0 {
-                host.trap(rip, "misaligned cmpxchg16b");
+                host.trap(ctx, rip, "misaligned cmpxchg16b");
             }
-            let mut rax = ctx.r[RAX];
-            let mut rdx = ctx.r[RDX];
-            let eq = host.atomic_cmpxchg16b(ea, &mut rax, &mut rdx, ctx.r[RBX], ctx.r[RCX]);
+            let mut expected = [ctx.r[RAX], ctx.r[RDX]];
+            let eq = host.atomic_cmpxchg16b(ctx, insn.ip(), ea, &mut expected, [ctx.r[RBX], ctx.r[RCX]]);
             ctx.fl[ZF] = eq as u8;
             if !eq {
-                ctx.r[RAX] = rax;
-                ctx.r[RDX] = rdx;
+                ctx.r[RAX] = expected[0];
+                ctx.r[RDX] = expected[1];
             }
         }
         M::Xgetbv => {
@@ -1095,7 +1094,7 @@ pub fn exec_alu<H: Host>(
             let src = read_op(ctx, host, insn, 1, sz);
             let old = if insn.op_kind(0) == OpKind::Memory {
                 let ea = calc_ea(ctx, insn);
-                host.atomic_xadd(ea, sz, src)
+                host.atomic_xadd(ctx, insn.ip(), ea, sz, src)
             } else {
                 let cur = read_op(ctx, host, insn, 0, sz);
                 write_op(ctx, host, insn, 0, sz, cur.wrapping_add(src));
@@ -1107,12 +1106,12 @@ pub fn exec_alu<H: Host>(
 
         _ => {
             if let Some(cc) = setcc_cc(m) {
-                let cond = eval_cc(&ctx.fl, cc).unwrap_or_else(|| host.trap(rip, "undef flag in setcc"));
+                let cond = eval_cc(&ctx.fl, cc).unwrap_or_else(|| host.trap(ctx, rip, "undef flag in setcc"));
                 write_op(ctx, host, insn, 0, 1, cond as u64);
                 return true;
             }
             if let Some(cc) = cmov_cc(m) {
-                let cond = eval_cc(&ctx.fl, cc).unwrap_or_else(|| host.trap(rip, "undef flag in cmovcc"));
+                let cond = eval_cc(&ctx.fl, cc).unwrap_or_else(|| host.trap(ctx, rip, "undef flag in cmovcc"));
                 let dst = insn.op_register(0);
                 let sz = dst.size() as u32;
                 let src = read_op(ctx, host, insn, 1, sz);

@@ -46,7 +46,10 @@ __attribute__((used, noinline, noreturn)) void ss_prune_stop(uint64_t va) {
 
 extern int32_t ss_interp_exec(void *ctx, uint64_t entry_va) __attribute__((weak));
 
-__attribute__((used, noinline, noreturn)) void ss_interp_trap(uint64_t rip, const char *msg, uint32_t len) {
+/* rip is the RIP of the faulting instruction. rsp is the guest RSP at the trap: the 8 words from rsp that lie in
+ * the guest's 32-bit space are printed as return address candidates. They are read by address here, not through
+ * the Host, so a bad word cannot trap again. */
+__attribute__((used, noinline, noreturn)) void ss_interp_trap(uint64_t rip, const char *msg, uint32_t len, uint64_t rsp) {
     uint8_t b[8] = {0};
     if (rip >= 0x10000 && (rip >> 32) == 0) {
         const uint8_t *p = (const uint8_t *)(uintptr_t)rip;
@@ -54,6 +57,16 @@ __attribute__((used, noinline, noreturn)) void ss_interp_trap(uint64_t rip, cons
     }
     fprintf(stderr, "fle: ss-interp trap at %#llx (%02x %02x %02x %02x %02x %02x %02x %02x): %.*s\n",
             (unsigned long long)rip, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], (int)len, msg ? msg : "");
+    fprintf(stderr, "fle: ss-interp return candidates (rsp %#llx):", (unsigned long long)rsp);
+    if (rsp >= 0x10000 && rsp <= 0xFFFFFFC0ULL) {
+        for (int i = 0; i < 8; i++) {
+            const uint8_t *p = (const uint8_t *)(uintptr_t)(rsp + 8 * i);
+            uint64_t w = 0;
+            for (int k = 0; k < 8; k++) w |= (uint64_t)p[k] << (8 * k);
+            if (w >= 0x10000 && (w >> 32) == 0) fprintf(stderr, " [rsp+%#x]=%#llx", 8 * i, (unsigned long long)w);
+        }
+    }
+    fprintf(stderr, "\n");
     abort();
 }
 

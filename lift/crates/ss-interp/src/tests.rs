@@ -33,23 +33,31 @@ impl MockHost {
         }
     }
 
+    fn check_addr(&self, ctx: &FleCtx, rip: u64, va: u64) {
+        if va < 0x1_0000 || (va >> 32) != 0 {
+            self.trap(ctx, rip, "guest address out of 32-bit range");
+        }
+    }
+
     fn init_stack(&mut self, ctx: &mut FleCtx) -> u64 {
         let sp = STACK_BASE + 0x1000;
         ctx.r[RSP] = sp;
-        self.write_int(sp, 8, ENTRY_RET);
+        self.write_int(ctx, 0, sp, 8, ENTRY_RET);
         sp
     }
 }
 
 impl Host for MockHost {
-    fn read_code(&self, va: u64, dst: &mut [u8; 15]) -> usize {
+    fn read_code(&self, ctx: &FleCtx, va: u64, dst: &mut [u8; 15]) -> usize {
+        self.check_addr(ctx, va, va);
         for (i, byte) in dst.iter_mut().enumerate() {
             *byte = *self.mem.get(&(va + i as u64)).unwrap_or(&0);
         }
         15
     }
 
-    fn read_int(&self, va: u64, size: u32) -> u64 {
+    fn read_int(&self, ctx: &FleCtx, rip: u64, va: u64, size: u32) -> u64 {
+        self.check_addr(ctx, rip, va);
         let mut v = 0u64;
         for i in 0..size.min(8) {
             let b = *self.mem.get(&(va + i as u64)).unwrap_or(&0);
@@ -58,43 +66,50 @@ impl Host for MockHost {
         v
     }
 
-    fn write_int(&mut self, va: u64, size: u32, val: u64) {
+    fn write_int(&mut self, ctx: &FleCtx, rip: u64, va: u64, size: u32, val: u64) {
+        self.check_addr(ctx, rip, va);
         for i in 0..size.min(8) {
             self.mem.insert(va + i as u64, ((val >> (i * 8)) & 0xff) as u8);
         }
     }
 
-    fn atomic_cas(&mut self, va: u64, size: u32, expected: u64, desired: u64) -> u64 {
-        let old = self.read_int(va, size);
+    fn atomic_cas(&mut self, ctx: &FleCtx, rip: u64, va: u64, size: u32, expected: u64, desired: u64) -> u64 {
+        let old = self.read_int(ctx, rip, va, size);
         let m = crate::flags::mask(size * 8);
         if old == (expected & m) {
-            self.write_int(va, size, desired);
+            self.write_int(ctx, rip, va, size, desired);
         }
         old
     }
 
-    fn atomic_xchg(&mut self, va: u64, size: u32, val: u64) -> u64 {
-        let old = self.read_int(va, size);
-        self.write_int(va, size, val);
+    fn atomic_xchg(&mut self, ctx: &FleCtx, rip: u64, va: u64, size: u32, val: u64) -> u64 {
+        let old = self.read_int(ctx, rip, va, size);
+        self.write_int(ctx, rip, va, size, val);
         old
     }
 
-    fn atomic_xadd(&mut self, va: u64, size: u32, val: u64) -> u64 {
-        let old = self.read_int(va, size);
-        self.write_int(va, size, old.wrapping_add(val));
+    fn atomic_xadd(&mut self, ctx: &FleCtx, rip: u64, va: u64, size: u32, val: u64) -> u64 {
+        let old = self.read_int(ctx, rip, va, size);
+        self.write_int(ctx, rip, va, size, old.wrapping_add(val));
         old
     }
 
-    fn atomic_cmpxchg16b(&mut self, va: u64, rax: &mut u64, rdx: &mut u64, rbx: u64, rcx: u64) -> bool {
-        let lo = self.read_int(va, 8);
-        let hi = self.read_int(va + 8, 8);
-        if lo == *rax && hi == *rdx {
-            self.write_int(va, 8, rbx);
-            self.write_int(va + 8, 8, rcx);
+    fn atomic_cmpxchg16b(
+        &mut self,
+        ctx: &FleCtx,
+        rip: u64,
+        va: u64,
+        expected: &mut [u64; 2],
+        desired: [u64; 2],
+    ) -> bool {
+        let lo = self.read_int(ctx, rip, va, 8);
+        let hi = self.read_int(ctx, rip, va + 8, 8);
+        if lo == expected[0] && hi == expected[1] {
+            self.write_int(ctx, rip, va, 8, desired[0]);
+            self.write_int(ctx, rip, va + 8, 8, desired[1]);
             true
         } else {
-            *rax = lo;
-            *rdx = hi;
+            *expected = [lo, hi];
             false
         }
     }
@@ -131,7 +146,7 @@ impl Host for MockHost {
         }
     }
 
-    fn trap(&self, rip: u64, msg: &str) -> ! {
+    fn trap(&self, _ctx: &FleCtx, rip: u64, msg: &str) -> ! {
         panic!("trap@{rip:#x}:{msg}")
     }
 }
@@ -365,7 +380,7 @@ fn test_call_ret_ret_imm16_abi_matches_wasmgen() {
     // Register a mock compiled/WASM callee at 0x10_1000 matching ss-wasmgen ABI:
     // expects R[4] pointing at pushed return VA, returns leaving R[4] at return VA!
     host.handlers.insert(0x10_1000, |c, h| {
-        let pushed_ret = h.read_int(c.r[RSP], 8);
+        let pushed_ret = h.read_int(c, 0, c.r[RSP], 8);
         assert_eq!(pushed_ret, CODE_BASE + 5);
         c.r[RAX] = c.r[RCX] * 3;
         // NOTE: callee does NOT pop return address (ss-wasmgen / ss_dispatch ABI!)
@@ -407,7 +422,7 @@ fn test_tail_jmp_indirect_and_switch_table() {
 
     // 1) Tail indirect jmp via pseudo-VA IAT slot [rip + disp]
     let pseudo_va = 0x7ff9_0000_0040u64;
-    host.write_int(DATA_BASE, 8, pseudo_va);
+    host.write_int(&ctx, 0, DATA_BASE, 8, pseudo_va);
     host.handlers.insert(pseudo_va, |c, _| {
         c.r[RAX] = 0xbeef;
     });
@@ -424,8 +439,8 @@ fn test_tail_jmp_indirect_and_switch_table() {
     // 2) Indexed switch jump table `jmp qword ptr [rdx + rcx*8]` stays inside interpreter
     host.dispatched.clear();
     let case1_va = CODE_BASE + 0x40;
-    host.write_int(DATA_BASE + 0x100, 8, CODE_BASE + 0x30);
-    host.write_int(DATA_BASE + 0x108, 8, case1_va);
+    host.write_int(&ctx, 0, DATA_BASE + 0x100, 8, CODE_BASE + 0x30);
+    host.write_int(&ctx, 0, DATA_BASE + 0x108, 8, case1_va);
     host.load_bytes(CODE_BASE, &[0xff, 0x24, 0xca]); // jmp qword ptr [rdx + rcx*8]
     host.load_bytes(case1_va, &[0xb8, 0x77, 0x00, 0x00, 0x00, 0xc3]); // mov eax, 0x77; ret
     ctx.r[RDX] = DATA_BASE + 0x100;
@@ -467,11 +482,11 @@ fn test_unbalanced_rsp_continuations_and_pic_call() {
     );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RSP], entry_sp - 0x40);
-    assert_eq!(host.read_int(ctx.r[RSP], 8), ENTRY_RET);
+    assert_eq!(host.read_int(&ctx, 0, ctx.r[RSP], 8), ENTRY_RET);
 
     // 3) Unbalanced stack-alloc via jmp reg: pop r10; sub rsp, 0x30; jmp r10
     ctx.r[RSP] = entry_sp;
-    host.write_int(entry_sp, 8, ENTRY_RET);
+    host.write_int(&ctx, 0, entry_sp, 8, ENTRY_RET);
     host.load_bytes(
         CODE_BASE,
         &[
@@ -485,7 +500,7 @@ fn test_unbalanced_rsp_continuations_and_pic_call() {
 
     // 4) Dynamic stack alignment + leave; ret + PIC call $+5; pop rax
     ctx.r[RSP] = entry_sp;
-    host.write_int(entry_sp, 8, ENTRY_RET);
+    host.write_int(&ctx, 0, entry_sp, 8, ENTRY_RET);
     host.load_bytes(
         CODE_BASE,
         &[
@@ -510,8 +525,8 @@ fn test_cmpxchg16b_and_lock_atomics() {
     host.init_stack(&mut ctx);
 
     let addr = DATA_BASE; // 16-byte aligned
-    host.write_int(addr, 8, 0x1111_2222_3333_4444);
-    host.write_int(addr + 8, 8, 0x5555_6666_7777_8888);
+    host.write_int(&ctx, 0, addr, 8, 0x1111_2222_3333_4444);
+    host.write_int(&ctx, 0, addr + 8, 8, 0x5555_6666_7777_8888);
 
     // Mismatch case: RDX:RAX != [addr] -> ZF=0, RDX:RAX gets old value, mem unchanged
     ctx.r[RDI] = addr;
@@ -525,16 +540,16 @@ fn test_cmpxchg16b_and_lock_atomics() {
     assert_eq!(ctx.fl[ZF], 0);
     assert_eq!(ctx.r[RAX], 0x1111_2222_3333_4444);
     assert_eq!(ctx.r[RDX], 0x5555_6666_7777_8888);
-    assert_eq!(host.read_int(addr, 8), 0x1111_2222_3333_4444);
+    assert_eq!(host.read_int(&ctx, 0, addr, 8), 0x1111_2222_3333_4444);
 
     // Match case: RDX:RAX now equals [addr] -> ZF=1, [addr] gets RCX:RBX
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.fl[ZF], 1);
-    assert_eq!(host.read_int(addr, 8), 0x1234_5678_9abc_def0);
-    assert_eq!(host.read_int(addr + 8, 8), 0xfedc_ba98_7654_3210);
+    assert_eq!(host.read_int(&ctx, 0, addr, 8), 0x1234_5678_9abc_def0);
+    assert_eq!(host.read_int(&ctx, 0, addr + 8, 8), 0xfedc_ba98_7654_3210);
 
     // lock xadd + xchg [mem], reg + lock cmpxchg + lock add
-    host.write_int(DATA_BASE + 0x20, 4, 100);
+    host.write_int(&ctx, 0, DATA_BASE + 0x20, 4, 100);
     ctx.r[RDI] = DATA_BASE + 0x20;
     ctx.r[RAX] = 100;
     ctx.r[RCX] = 25;
@@ -550,7 +565,7 @@ fn test_cmpxchg16b_and_lock_atomics() {
         ],
     );
     exec(&mut ctx, CODE_BASE, &mut host);
-    assert_eq!(host.read_int(DATA_BASE + 0x20, 4), 130);
+    assert_eq!(host.read_int(&ctx, 0, DATA_BASE + 0x20, 4), 130);
     assert_eq!(ctx.r[RCX], 125);
 }
 
@@ -562,9 +577,9 @@ fn test_bt_bts_btr_btc_mem_reg_signed_offset() {
 
     // 3 dwords at DATA_BASE+0x10: [0]: 0x8000_0000, [1]: 0x0000_0000, [2]: 0x0000_0008
     let base = DATA_BASE + 0x14; // points at dword[1]
-    host.write_int(DATA_BASE + 0x10, 4, 0x8000_0000);
-    host.write_int(DATA_BASE + 0x14, 4, 0x0000_0000);
-    host.write_int(DATA_BASE + 0x18, 4, 0x0000_0008);
+    host.write_int(&ctx, 0, DATA_BASE + 0x10, 4, 0x8000_0000);
+    host.write_int(&ctx, 0, DATA_BASE + 0x14, 4, 0x0000_0000);
+    host.write_int(&ctx, 0, DATA_BASE + 0x18, 4, 0x0000_0008);
 
     ctx.r[RDI] = base;
     ctx.fl[ZF] = 1; // must stay untouched by bt/bts/btr/btc!
@@ -582,7 +597,7 @@ fn test_bt_bts_btr_btc_mem_reg_signed_offset() {
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.fl[CF], 1);
     assert_eq!(ctx.fl[ZF], 1);
-    assert_eq!(host.read_int(DATA_BASE + 0x10, 4), 0);
+    assert_eq!(host.read_int(&ctx, 0, DATA_BASE + 0x10, 4), 0);
 
     // 3) bts [rdi], eax with eax = 33 -> sets dword[2] bit 1, CF=0; then btc [rdi], 33 (imm8 -> bit 1 of dword[1]!)
     ctx.r[RAX] = 33;
@@ -595,8 +610,8 @@ fn test_bt_bts_btr_btc_mem_reg_signed_offset() {
         ],
     );
     exec(&mut ctx, CODE_BASE, &mut host);
-    assert_eq!(host.read_int(DATA_BASE + 0x18, 4), 0x0a);
-    assert_eq!(host.read_int(DATA_BASE + 0x14, 4), 0x02);
+    assert_eq!(host.read_int(&ctx, 0, DATA_BASE + 0x18, 4), 0x0a);
+    assert_eq!(host.read_int(&ctx, 0, DATA_BASE + 0x14, 4), 0x02);
 }
 
 #[test]
@@ -642,7 +657,7 @@ fn test_rep_movsb_stos_scas_cmps() {
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RCX], 0);
     for (i, &b) in b"Signature!".iter().enumerate() {
-        assert_eq!(host.read_int(dst + i as u64, 1) as u8, b);
+        assert_eq!(host.read_int(&ctx, 0, dst + i as u64, 1) as u8, b);
     }
 
     // repne scasb to find '!'
@@ -669,7 +684,7 @@ fn test_rep_movsb_stos_scas_cmps() {
     ctx.r[RCX] = 3;
     host.load_bytes(CODE_BASE, &[0xf3, 0xab, 0xc3]); // rep stosd; ret
     exec(&mut ctx, CODE_BASE, &mut host);
-    assert_eq!(host.read_int(DATA_BASE + 0x88, 4), 0xcafe_babe);
+    assert_eq!(host.read_int(&ctx, 0, DATA_BASE + 0x88, 4), 0xcafe_babe);
 }
 
 #[test]
@@ -704,7 +719,7 @@ fn test_addr32_override_and_rip_relative() {
     let mut host = MockHost::new();
     let mut ctx = FleCtx::default();
     host.init_stack(&mut ctx);
-    host.write_int(DATA_BASE + 0x10, 4, 0x1357_2468);
+    host.write_int(&ctx, 0, DATA_BASE + 0x10, 4, 0x1357_2468);
     // Upper 32 bits of RBX are garbage; 0x67 prefix must wrap [ebx + ecx*4 + 8] to 32 bits!
     ctx.r[RBX] = 0xdead_0000_0000_0000 | DATA_BASE;
     ctx.r[RCX] = 0xbeef_0000_0000_0002;
@@ -714,7 +729,7 @@ fn test_addr32_override_and_rip_relative() {
     assert_eq!(ctx.r[RAX], 0x1357_2468);
 
     // RIP-relative load: mov rdx, [rip + disp]
-    host.write_int(CODE_BASE + 0x100, 8, 0x0102_0304_0506_0708);
+    host.write_int(&ctx, 0, CODE_BASE + 0x100, 8, 0x0102_0304_0506_0708);
     let disp = (0x100i32 - 7).to_le_bytes();
     host.load_bytes(CODE_BASE, &[0x48, 0x8b, 0x15, disp[0], disp[1], disp[2], disp[3], 0xc3]);
     exec(&mut ctx, CODE_BASE, &mut host);
@@ -750,7 +765,7 @@ fn test_sse_scalar_packed_fp_cvt_and_mxcsr() {
     assert_eq!(ctx.r[RDX], 5);
 
     // ldmxcsr RC=1 (floor, bits 14:13 = 01 -> 0x3f80), stmxcsr, cvtsd2si on -1.2 -> -2
-    host.write_int(DATA_BASE, 4, 0x3f80);
+    host.write_int(&ctx, 0, DATA_BASE, 4, 0x3f80);
     ctx.r[RDI] = DATA_BASE;
     ctx.x[0][0] = (-1.2f64).to_bits();
     host.load_bytes(
@@ -764,7 +779,7 @@ fn test_sse_scalar_packed_fp_cvt_and_mxcsr() {
     );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RAX] as u32 as i32, -2);
-    assert_eq!(host.read_int(DATA_BASE + 4, 4), 0x3f80);
+    assert_eq!(host.read_int(&ctx, 0, DATA_BASE + 4, 4), 0x3f80);
 
     // UCOMISD with NaN -> CF=ZF=PF=1
     ctx.x[0][0] = f64::NAN.to_bits();
@@ -946,6 +961,20 @@ fn test_ud2_traps_with_diagnostic() {
     let mut ctx = FleCtx::default();
     host.init_stack(&mut ctx);
     host.load_bytes(CODE_BASE, &[0x0f, 0x0b]); // ud2
+    exec(&mut ctx, CODE_BASE, &mut host);
+}
+
+#[test]
+#[should_panic(expected = "trap@0x100007:guest address out of 32-bit range")]
+fn test_zero_address_read_traps_at_faulting_instruction_rip() {
+    let mut host = MockHost::new();
+    let mut ctx = FleCtx::default();
+    host.init_stack(&mut ctx);
+    // mov rcx, 5; mov rax, [rbx] (rbx = 0): the trap reports the RIP of the load, not the address 0
+    host.load_bytes(
+        CODE_BASE,
+        &[0x48, 0xc7, 0xc1, 0x05, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x03, 0xc3],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
 }
 
