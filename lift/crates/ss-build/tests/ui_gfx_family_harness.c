@@ -118,6 +118,12 @@ void ss_warn(const char *api, uint64_t value)
     (void)value;
 }
 
+void ss_warn_once(const char *api, const char *why)
+{
+    (void)api;
+    (void)why;
+}
+
 uint16_t ss_w_fold(uint16_t c)
 {
     return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;

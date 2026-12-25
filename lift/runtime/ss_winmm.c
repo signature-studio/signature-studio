@@ -118,6 +118,7 @@ static void ss_midi_in_thread_start(void)
         if (ss_midi_in_event == 0) return;
     }
     ss_midi_in_thread_on = 1;
+    /* A full thread table is a resource limit like out of memory (the runtime has no thread to answer for the input with): the run stops, as the OOM stops do */
     if (ss_thread_spawn(ss_midi_in_body, 0) == 0) ss_stop("midiInStart", "no thread could be made for the MIDI input (the thread table is full)");
 }
 
@@ -178,26 +179,27 @@ static void ss_midi_put_caps(uint64_t p, uint32_t cb, uint32_t id, uint32_t out)
 /* MSDN midiInGetDevCapsW: the identifier "varies from zero to one less than the number of devices present";
  * MMSYSERR_BADDEVICEID is "The specified device identifier is out of range"; "If cbmic is zero, nothing is copied,
  * and the function returns MMSYSERR_NOERROR"; MMSYSERR_INVALPARAM is "The specified pointer or structure is
- * invalid". The pages do not say which error wins when several apply (a zero size, a NULL pointer), so only a call with a non-NULL pointer and a non-zero size is answered.
- * The identifier may also be "a properly cast device handle"; a value that does not fit a 32-bit identifier stops, as before. */
+ * invalid". The pages do not say which error wins when a NULL pointer and an out-of-range identifier both apply, so a NULL
+ * pointer is answered first (Issue #3046). The identifier may also be "a properly cast device handle": a value above 32 bits
+ * names no device of this runtime and is out of range. A zero cb is answered after the NULL pointer and before the identifier
+ * (the page: "If cbmic is zero, nothing is copied, and the function returns MMSYSERR_NOERROR"), so an out-of-range identifier with cb 0 is NOERROR. */
 static void ss_winmm_devcaps(const char *api, int is_out)
 {
     uint64_t id = R[1], pcaps = R[2];
     uint32_t cb = (uint32_t)R[8];
     uint32_t count = ss_midi_host_count(is_out ? 1u : 0u);
 
-    if (pcaps == 0) ss_stop(api, "the caps pointer is NULL: the page does not say if INVALPARAM or BADDEVICEID wins");
-    if (cb == 0) ss_stop(api, "cb is zero: the page says NOERROR and nothing copied, but not when the identifier is out of range");
-    if (id > 0xFFFFFFFFu && id != UINT64_C(0xFFFFFFFFFFFFFFFF))
-        ss_stop(api, "identifier above 32 bits: could be a device handle, none exists");
+    if (pcaps == 0) { ss_warn_once(api, "caps pointer is NULL: MMSYSERR_INVALPARAM"); R[0] = SS_MMSYSERR_INVALPARAM; return; }
+    if (cb == 0) { R[0] = SS_MMSYSERR_NOERROR; return; }
+    if (id > 0xFFFFFFFFu && id != UINT64_C(0xFFFFFFFFFFFFFFFF)) { ss_warn_once(api, "device identifier above 32 bits names no device of this runtime: MMSYSERR_BADDEVICEID"); R[0] = SS_MMSYSERR_BADDEVICEID; return; }
     if (is_out && (uint32_t)id == SS_MIDI_MAPPER) {
         /* Decision 0126 (PROVISIONAL), wall 78 (S-midi-mapper-nodriver): MIDI_MAPPER with no output port. The page of midiOutGetDevCapsW lists MMSYSERR_NODRIVER
          * ("The driver is not installed.") and does not say which error the mapper gives when no device exists: a CHOICE WITHOUT A SOURCE. With a port present, the
          * mapper is the first port. */
-        if (count == 0) { R[0] = SS_MMSYSERR_NODRIVER; return; }
+        if (count == 0) { ss_warn_once(api, "MIDI_MAPPER with no output port: MMSYSERR_NODRIVER (decision 0126, S-midi-mapper-nodriver)"); R[0] = SS_MMSYSERR_NODRIVER; return; }
         id = 0;
     }
-    if (id >= count) { R[0] = SS_MMSYSERR_BADDEVICEID; return; }
+    if (id >= count) { ss_warn_once(api, "device identifier is out of range: MMSYSERR_BADDEVICEID"); R[0] = SS_MMSYSERR_BADDEVICEID; return; }
     ss_midi_put_caps(pcaps, cb, (uint32_t)id, is_out);
     R[0] = SS_MMSYSERR_NOERROR;
 }
@@ -206,19 +208,35 @@ void ss_imp_midiInGetDevCapsW(void) { ss_winmm_devcaps("midiInGetDevCapsW", 0); 
 void ss_imp_midiOutGetDevCapsW(void) { ss_winmm_devcaps("midiOutGetDevCapsW", 1); }
 
 /* MSDN midiOutGetErrorTextW: "If cchText is zero, nothing is copied, and the function returns
- * MMSYSERR_NOERROR." The text of an error is a system string that the page does not give, and the page does not
- * define the range for MMSYSERR_BADERRNUM, so every other call stops. */
+ * MMSYSERR_NOERROR." The text of an error is a system string that the page does not give, so every error number
+ * below SS_WINMM_ERRTEXT_LIMIT (the MMSYSERR and MIDIERR ranges, 0 to 127 here) gets the default text, and a
+ * larger number is MMSYSERR_BADERRNUM ("Error number out of range"). The page does not define the range, so both
+ * the limit and the default text are choices of this runtime (Issue #3046). */
+#define SS_WINMM_ERRTEXT_LIMIT 128u
+#define SS_WINMM_ERRTEXT_UNITS 13u
+static const uint16_t ss_winmm_errtext_default[SS_WINMM_ERRTEXT_UNITS] = { 'U', 'n', 'k', 'n', 'o', 'w', 'n', ' ', 'e', 'r', 'r', 'o', 'r' };
+
 void ss_imp_midiOutGetErrorTextW(void)
 {
-    uint32_t cch = (uint32_t)R[8];
+    uint32_t err = (uint32_t)R[1], cch = (uint32_t)R[8];
+    uint64_t dst = R[2];
+    size_t n = SS_WINMM_ERRTEXT_UNITS;
+    uint16_t text[SS_WINMM_ERRTEXT_UNITS + 1];
 
     if (cch == 0) { R[0] = SS_MMSYSERR_NOERROR; return; }
-    ss_stop("midiOutGetErrorTextW", "the error text is a system string that the page does not give, and BADERRNUM has no defined range");
+    if (dst == 0) { ss_warn_once("midiOutGetErrorTextW", "pszText is NULL: MMSYSERR_INVALPARAM"); R[0] = SS_MMSYSERR_INVALPARAM; return; }
+    if (err >= SS_WINMM_ERRTEXT_LIMIT) { ss_warn_once("midiOutGetErrorTextW", "error number is 128 or more (the page gives no range): MMSYSERR_BADERRNUM"); R[0] = SS_MMSYSERR_BADERRNUM; return; }
+    ss_warn_once("midiOutGetErrorTextW", "the page gives no text for this error number: the default text \"Unknown error\" is returned (assumption)");
+    if (n > cch - 1u) n = cch - 1u;
+    memcpy(text, ss_winmm_errtext_default, n * sizeof text[0]);
+    text[n] = 0;
+    ss_w_write(dst, text, n + 1u);
+    R[0] = SS_MMSYSERR_NOERROR;
 }
 
 /* MSDN midiInOpen, midiOutOpen: "MIDIERR_NODEVICE: No MIDI port was found. This error occurs only when the mapper is opened." "MMSYSERR_BADDEVICEID: The specified
  * device identifier is out of range." The identifier is a UINT; MIDI_MAPPER is (UINT)-1 and opens the first port. The five callback types are the only flag
- * values the page lists; anything else, or a NULL handle pointer, is not described. The handle location is left alone on failure. The callback (dwCallback, dwInstance)
+ * values the page lists; anything else is MMSYSERR_INVALFLAG, and a NULL handle pointer is MMSYSERR_INVALPARAM (Issue #3046). The handle location is left alone on failure. The callback (dwCallback, dwInstance)
  * is kept with the handle: CALLBACK_FUNCTION and CALLBACK_EVENT are delivered (MIM_OPEN here, then the messages, MIM_CLOSE on close); CALLBACK_NULL has none. The window and
  * thread callbacks are not modelled (their messages would need the window table and the thread queue of the page's threads): after the device checks, they are refused
  * with MMSYSERR_INVALFLAG (the page lists it for the open; the choice of it for these two types is this runtime's, and the run goes on). The page lists
@@ -228,17 +246,24 @@ static void ss_winmm_open(const char *api, uint32_t out)
     uint64_t phm = R[1], cb = R[8], inst = R[9];
     uint32_t id = (uint32_t)R[2], open = (uint32_t)ss_arg(5), type = open & SS_CALLBACK_TYPEMASK, count = ss_midi_host_count(out ? 1u : 0u), i;
 
-    if (phm == 0) ss_stop(api, "the handle pointer is NULL (the page does not say what is returned)");
-    if ((open & ~SS_CALLBACK_TYPEMASK) != 0) ss_stop(api, "fdwOpen has a flag other than a callback type (the page lists only those)");
+    if (phm == 0) { ss_warn_once(api, "phm is NULL: MMSYSERR_INVALPARAM"); R[0] = SS_MMSYSERR_INVALPARAM; return; }
+    if ((open & ~SS_CALLBACK_TYPEMASK) != 0) { ss_warn_once(api, "fdwOpen has a flag other than a callback type: MMSYSERR_INVALFLAG"); R[0] = SS_MMSYSERR_INVALFLAG; return; }
     if (type != SS_CALLBACK_NULL && type != SS_CALLBACK_WINDOW && type != SS_CALLBACK_THREAD &&
-        type != SS_CALLBACK_FUNCTION && type != SS_CALLBACK_EVENT)
-        ss_stop(api, "fdwOpen callback type is not one of the five on the page");
-    if (count == 0) { R[0] = id == SS_MIDI_MAPPER ? SS_MIDIERR_NODEVICE : SS_MMSYSERR_BADDEVICEID; return; }
+        type != SS_CALLBACK_FUNCTION && type != SS_CALLBACK_EVENT) {
+        ss_warn_once(api, "fdwOpen callback type is not one of the five on the page: MMSYSERR_INVALFLAG");
+        R[0] = SS_MMSYSERR_INVALFLAG;
+        return;
+    }
+    if (count == 0) {
+        ss_warn_once(api, "no device of this kind is present: MIDIERR_NODEVICE for the mapper, MMSYSERR_BADDEVICEID otherwise");
+        R[0] = id == SS_MIDI_MAPPER ? SS_MIDIERR_NODEVICE : SS_MMSYSERR_BADDEVICEID;
+        return;
+    }
     if (id == SS_MIDI_MAPPER) id = 0;
-    if (id >= count) { R[0] = SS_MMSYSERR_BADDEVICEID; return; }
-    if (type == SS_CALLBACK_WINDOW || type == SS_CALLBACK_THREAD) { R[0] = SS_MMSYSERR_INVALFLAG; return; }
+    if (id >= count) { ss_warn_once(api, "device identifier is out of range: MMSYSERR_BADDEVICEID"); R[0] = SS_MMSYSERR_BADDEVICEID; return; }
+    if (type == SS_CALLBACK_WINDOW || type == SS_CALLBACK_THREAD) { ss_warn_once(api, "window and thread callbacks are not modelled: MMSYSERR_INVALFLAG (decision of this runtime)"); R[0] = SS_MMSYSERR_INVALFLAG; return; }
     for (i = 0; i < SS_WINMM_MIDI_HANDLES && ss_midi_handles[i].used; i++) ;
-    if (i == SS_WINMM_MIDI_HANDLES) { R[0] = SS_MMSYSERR_NOMEM; return; }
+    if (i == SS_WINMM_MIDI_HANDLES) { ss_warn_once(api, "the table of open MIDI handles is full (a limit of this runtime): MMSYSERR_NOMEM"); R[0] = SS_MMSYSERR_NOMEM; return; }
     ss_midi_handles[i].used = 1;
     ss_midi_handles[i].out = out;
     ss_midi_handles[i].started = 0;
@@ -499,29 +524,29 @@ void ss_imp_timeBeginPeriod(void)
 {
     uint32_t period = (uint32_t)R[1], i, free_slot = SS_WINMM_PERIOD_SLOTS;
 
-    if (!ss_winmm_in_range(period)) { R[0] = SS_TIMERR_NOCANDO; return; }
+    if (!ss_winmm_in_range(period)) { ss_warn_once("timeBeginPeriod", "resolution is out of the range timeGetDevCaps reports: TIMERR_NOCANDO"); R[0] = SS_TIMERR_NOCANDO; return; }
     for (i = 0; i < SS_WINMM_PERIOD_SLOTS; i++) {
         if (ss_winmm_periods[i].count != 0 && ss_winmm_periods[i].period == period) {
-            if (ss_winmm_periods[i].count == UINT32_MAX) ss_stop("timeBeginPeriod", "too many unmatched calls for one period");
+            if (ss_winmm_periods[i].count == UINT32_MAX) { ss_warn_once("timeBeginPeriod", "too many unmatched calls for one period: TIMERR_NOCANDO"); R[0] = SS_TIMERR_NOCANDO; return; }
             ss_winmm_periods[i].count++;
             R[0] = SS_TIMERR_NOERROR;
             return;
         }
         if (ss_winmm_periods[i].count == 0 && free_slot == SS_WINMM_PERIOD_SLOTS) free_slot = i;
     }
-    if (free_slot == SS_WINMM_PERIOD_SLOTS) ss_stop("timeBeginPeriod", "too many different periods outstanding (limit of this runtime)");
+    if (free_slot == SS_WINMM_PERIOD_SLOTS) { ss_warn_once("timeBeginPeriod", "too many different periods outstanding (limit of this runtime): TIMERR_NOCANDO"); R[0] = SS_TIMERR_NOCANDO; return; }
     ss_winmm_periods[free_slot].period = period;
     ss_winmm_periods[free_slot].count = 1;
     R[0] = SS_TIMERR_NOERROR;
 }
 
 /* MSDN timeEndPeriod: TIMERR_NOERROR, or TIMERR_NOCANDO if uPeriod is out of range. A value in range that no
- * timeBeginPeriod call is waiting for is not described by the page, so it stops. */
+ * timeBeginPeriod call is waiting for is not described by the page: it is answered TIMERR_NOCANDO (Issue #3046). */
 void ss_imp_timeEndPeriod(void)
 {
     uint32_t period = (uint32_t)R[1], i;
 
-    if (!ss_winmm_in_range(period)) { R[0] = SS_TIMERR_NOCANDO; return; }
+    if (!ss_winmm_in_range(period)) { ss_warn_once("timeEndPeriod", "resolution is out of the range timeGetDevCaps reports: TIMERR_NOCANDO"); R[0] = SS_TIMERR_NOCANDO; return; }
     for (i = 0; i < SS_WINMM_PERIOD_SLOTS; i++) {
         if (ss_winmm_periods[i].count != 0 && ss_winmm_periods[i].period == period) {
             ss_winmm_periods[i].count--;
@@ -529,19 +554,20 @@ void ss_imp_timeEndPeriod(void)
             return;
         }
     }
-    ss_stop("timeEndPeriod", "no matching timeBeginPeriod for this period (the page does not say what is returned)");
+    ss_warn_once("timeEndPeriod", "no matching timeBeginPeriod for this period: TIMERR_NOCANDO");
+    R[0] = SS_TIMERR_NOCANDO;
 }
 
 /* MSDN timeGetDevCaps: fills a TIMECAPS (UINT wPeriodMin, UINT wPeriodMax); TIMERR_NOCANDO when ptc is NULL, "or
  * the cbtc parameter is invalid". Which sizes are invalid is not said; only the exact size of TIMECAPS (8) is
- * answered. */
+ * answered, every other size is TIMERR_NOCANDO (Issue #3046). */
 void ss_imp_timeGetDevCaps(void)
 {
     uint64_t ptc = R[1];
     uint32_t cb = (uint32_t)R[2];
 
-    if (ptc == 0) { R[0] = SS_TIMERR_NOCANDO; return; }
-    if (cb != SS_WINMM_TIMECAPS_SIZE) ss_stop("timeGetDevCaps", "cbtc is not sizeof(TIMECAPS) = 8: the page does not say which sizes are invalid");
+    if (ptc == 0) { ss_warn_once("timeGetDevCaps", "ptc is NULL: TIMERR_NOCANDO"); R[0] = SS_TIMERR_NOCANDO; return; }
+    if (cb != SS_WINMM_TIMECAPS_SIZE) { ss_warn_once("timeGetDevCaps", "cbtc is not sizeof(TIMECAPS) = 8: TIMERR_NOCANDO"); R[0] = SS_TIMERR_NOCANDO; return; }
     ss_st(ptc, 4, SS_WINMM_PERIOD_MIN_MS);
     ss_st(ptc + 4, 4, SS_WINMM_PERIOD_MAX_MS);
     R[0] = SS_TIMERR_NOERROR;
@@ -554,16 +580,17 @@ void ss_imp_timeGetDevCaps(void)
  * The guest asks (NULL, 50, &dword) and ignores the result code; it allocates the returned number of bytes for a format buffer.
  * This environment has no ACM driver of its own (the same kind of setting as "no MIDI device" above), so the largest WAVEFORMATEX is the
  * structure itself: 18 bytes. The page gives no number; the value is a choice. The other forms (another metric, a non-NULL hao, a NULL
- * pMetric) have results the page lists as errors without saying which one applies, so they stop. */
+ * pMetric) are answered with the error the page lists for them (Issue #3046): a metric other than 50 is MMSYSERR_INVALPARAM,
+ * a non-NULL hao is MMSYSERR_INVALHANDLE (no ACM object exists here), and a NULL pMetric is MMSYSERR_INVALPARAM. */
 void ss_imp_acmMetrics(void)
 {
     static const char api[] = "acmMetrics";
     uint64_t hao = R[1], p = R[8];
     uint32_t metric = (uint32_t)R[2];
 
-    if (metric != SS_ACM_METRIC_MAX_SIZE_FORMAT) ss_stop(api, "uMetric is not ACM_METRIC_MAX_SIZE_FORMAT (50): only the metric the guest asks is answered (decision 0098)");
-    if (hao != 0) ss_stop(api, "hao is not NULL: no ACM object exists (decision 0098)");
-    if (p == 0) ss_stop(api, "pMetric is NULL: the page does not say which error applies (decision 0098)");
+    if (metric != SS_ACM_METRIC_MAX_SIZE_FORMAT) { ss_warn_once(api, "uMetric is not ACM_METRIC_MAX_SIZE_FORMAT (50): MMSYSERR_INVALPARAM (decision 0098)"); R[0] = SS_MMSYSERR_INVALPARAM; return; }
+    if (hao != 0) { ss_warn_once(api, "hao is not NULL: no ACM object exists (decision 0098): MMSYSERR_INVALHANDLE"); R[0] = SS_MMSYSERR_INVALHANDLE; return; }
+    if (p == 0) { ss_warn_once(api, "pMetric is NULL: MMSYSERR_INVALPARAM (decision 0098)"); R[0] = SS_MMSYSERR_INVALPARAM; return; }
     ss_st(p, 4, SS_ACM_WAVEFORMATEX_SIZE);
     R[0] = SS_MMSYSERR_NOERROR;
 }

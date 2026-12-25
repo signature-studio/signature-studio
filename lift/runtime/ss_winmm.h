@@ -5,8 +5,11 @@
  *
  * The number of MIDI devices is the number of ports the page reports (ss_midi_host_count): zero without Web MIDI, or when the
  * person refuses it. The pages say a count of zero "means that there are no devices (not that there is no error)". A handle
- * is valid from its open until its close, and only for the direction it was opened with. A case that the pages leave open
- * stops the run through ss_stop (ss_env.h): "fle: <api>: <why>" and abort(). The calls answer on the calling guest thread;
+ * is valid from its open until its close, and only for the direction it was opened with. A request that the pages define as a
+ * failure (a NULL pointer, an invalid flag or device) returns that failure value and prints one "fle-warn: <api>: <why>" line for
+ * the first such request of each API (ss_warn_once, ss_env.h; Issue #3046): a NULL pointer, an invalid flag, device, timer resolution or ACM metric.
+ * An invalid MIDI handle or header is answered with its code without a line (those answers were not stop sites before Issue #3046). A case that the pages leave open stops the run through
+ * ss_stop (ss_env.h): "fle: <api>: <why>" and abort(). The calls answer on the calling guest thread;
  * the one exception is the MIDI input: midiInStart starts one runtime thread (ss_midi_in_body, through ss_thread_spawn) that
  * waits for the input's event and gives the page's messages to the input's callback (MIM_DATA).
  *
@@ -26,6 +29,7 @@
 #define SS_MMSYSERR_INVALHANDLE  5u
 #define SS_MMSYSERR_NODRIVER     6u   /* decision 0126: the number is from the same headers (MMSYSERR_BASE 0 + 6) */
 #define SS_MMSYSERR_NOMEM        7u
+#define SS_MMSYSERR_BADERRNUM    9u   /* MMSYSERR_BASE 0 + 9 */
 #define SS_MMSYSERR_INVALFLAG    10u  /* MMSYSERR_BASE 0 + 10 */
 #define SS_MMSYSERR_INVALPARAM   11u
 #define SS_MIDIERR_UNPREPARED    64u  /* MIDIERR_BASE 64 + 0 */
@@ -141,7 +145,8 @@ void ss_imp_timeGetDevCaps(void);
  * Only (NULL, ACM_METRIC_MAX_SIZE_FORMAT, non-NULL) is answered: this environment has no ACM driver whose WAVEFORMATEX is larger than
  * the structure itself, so the largest WAVEFORMATEX is sizeof(WAVEFORMATEX) = 18 (Learn, WAVEFORMATEX: 3 x 2 + 2 x 4 + 2 x 2 = 18).
  * The metric number 50 is from the Windows SDK header as mirrored by mingw-w64 (msacm.h; the Learn page lists names only) and is what
- * the guest passes. Every other form stops by name. */
+ * the guest passes. Every other form is answered with the error the page lists for it (ss_winmm.c): another metric and a NULL pMetric are
+ * MMSYSERR_INVALPARAM, a non-NULL hao is MMSYSERR_INVALHANDLE. */
 #define SS_ACM_METRIC_MAX_SIZE_FORMAT 50u
 #define SS_ACM_WAVEFORMATEX_SIZE      18u
 void ss_imp_acmMetrics(void);
