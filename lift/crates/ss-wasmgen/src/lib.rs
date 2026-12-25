@@ -95,8 +95,6 @@ pub struct Config {
     pub prune_vas: BTreeSet<u64>,
     /// Prune-list `U` rows: table jumps kept unresolved.
     pub prune_unresolved: BTreeSet<u64>,
-    /// Delphi SEH handler RVAs (`--seh-handler`): functions with `except` landings get `c.ss_seh_run(va)` entry wrappers + landings added to entries.
-    pub seh_handlers: Vec<u32>,
 }
 
 /// Decision 0185, 0243: the cost limit (bytes of code x locals) of the lists of the hybrid. The lists of the shipped hybrid were made with 30,000,000 and 50,000,000 is the limit of the 3,879-function list: all of its functions are below it. Decision 0264 (mt3z): 75,000,000. With the flag-definition locals shared (locshare.rs) the Liftoff memory of a large function no longer follows bytes x locals (Blend2D f_4776f60, 1.27 MB: 954 MB with 892 locals, 44 MB with 48; node, eager Liftoff compile), so the product is no longer the quantity the 50,000,000 was chosen against; the functions between 50 and 75 million after the sharing are f_4776f60 (60.4 million) and five dsp functions (68-71 million) that no run executes.
@@ -134,7 +132,6 @@ impl Default for Config {
             site_overrides: Vec::new(),
             prune_vas: BTreeSet::new(),
             prune_unresolved: BTreeSet::new(),
-            seh_handlers: Vec::new(),
         }
     }
 }
@@ -869,6 +866,22 @@ fn pdata_saved_gprs(pe: &Pe<'_>) -> HashMap<u64, u16> {
     map
 }
 
+/// The except landings of a module, read from its `.pdata` (ss_decode::seh). A separate module (`xmod_dispatch`) has no SEH body route:
+/// the C part's `ss_direct_seh_body` covers the direct modules only, so a landing there would run in the interpreter (`ss_seh_run` ->
+/// `ss_interp_call`) or stop. Its functions therefore stay on the direct dispatch path.
+fn seh_landings_of(pe: &Pe<'_>, conf: &Config) -> Result<ss_decode::seh::SehLandings, String> {
+    if conf.xmod_dispatch {
+        return Ok(ss_decode::seh::SehLandings::default());
+    }
+    let seh = ss_decode::seh::landings(pe)?;
+    for h in &seh.skipped_handlers {
+        eprintln!(
+            "warning: handler {h:#x} is neither a Delphi nor an MSVC scope table; its tables give no except landings"
+        );
+    }
+    Ok(seh)
+}
+
 pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Config) -> Result<Compiled, String> {
     let pe = Pe::parse(data).map_err(|e| e.to_string())?;
     let text = Text::from_pe(&pe)?;
@@ -878,11 +891,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     let hook_map: HashMap<u64, u64> = conf.hook_points.iter().copied().collect();
     let site_ov_map: HashMap<u64, hooks::SiteOverride> =
         conf.site_overrides.iter().map(|s| (s.va, s.clone())).collect();
-    let seh_landings = if !conf.seh_handlers.is_empty() {
-        ss_decode::seh::delphi_landings(&pe, &conf.seh_handlers)?
-    } else {
-        ss_decode::seh::SehLandings::default()
-    };
+    let seh_landings = seh_landings_of(&pe, conf)?;
     let seh_entries: BTreeSet<u64> = seh_landings.by_func.keys().copied().collect();
     let mut all_extra: Vec<u64> = extra.to_vec();
     all_extra.extend(seh_entries.iter().copied());
@@ -3985,5 +3994,69 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(pdata_saved_gprs(&pe), want);
+    }
+
+    /// A PE32+ with one function [0x1000, 0x1010) (`.pdata` at RVA 0x2000, file 0x800) whose UNWIND_INFO (RVA 0x2100) names the handler
+    /// 0x1800 and has one `__except (EXECUTE_HANDLER)` scope [0x1000, 0x1008) with the landing 0x1004.
+    fn landing_pe() -> Vec<u8> {
+        let mut b = vec![0u8; 0xc00];
+        let (lf, opt) = (0x80usize, 0x80 + 24);
+        let sec = opt + 240;
+        w16(&mut b, 0, 0x5a4d);
+        w32(&mut b, 0x3c, lf as u32);
+        w32(&mut b, lf, 0x4550);
+        let f = lf + 4;
+        w16(&mut b, f, 0x8664);
+        w16(&mut b, f + 2, 2);
+        w16(&mut b, f + 16, 240);
+        w16(&mut b, f + 18, 0x2022);
+        w16(&mut b, opt, 0x20b);
+        w32(&mut b, opt + 16, 0x1000);
+        w64(&mut b, opt + 24, IMAGE_BASE);
+        w32(&mut b, opt + 32, 0x1000);
+        w32(&mut b, opt + 36, 0x200);
+        w32(&mut b, opt + 56, 0x3000);
+        w32(&mut b, opt + 60, 0x400);
+        w16(&mut b, opt + 68, 3);
+        w32(&mut b, opt + 108, 16);
+        w32(&mut b, opt + 112 + 3 * 8, 0x2000);
+        w32(&mut b, opt + 112 + 3 * 8 + 4, 12);
+        b[sec..sec + 5].copy_from_slice(b".text");
+        w32(&mut b, sec + 8, 0x400);
+        w32(&mut b, sec + 12, 0x1000);
+        w32(&mut b, sec + 16, 0x400);
+        w32(&mut b, sec + 20, 0x400);
+        w32(&mut b, sec + 36, 0x6000_0020);
+        b[sec + 40..sec + 46].copy_from_slice(b".pdata");
+        w32(&mut b, sec + 48, 0x200);
+        w32(&mut b, sec + 52, 0x2000);
+        w32(&mut b, sec + 56, 0x400);
+        w32(&mut b, sec + 60, 0x800);
+        w32(&mut b, sec + 76, 0x4000_0040);
+        w32(&mut b, 0x800, 0x1000);
+        w32(&mut b, 0x804, 0x1010);
+        w32(&mut b, 0x808, 0x2100);
+        b[0x900] = 0x09;
+        w32(&mut b, 0x904, 0x1800);
+        w32(&mut b, 0x908, 1);
+        for (j, v) in [0x1000u32, 0x1008, 1, 0x1004].into_iter().enumerate() {
+            w32(&mut b, 0x90c + 4 * j, v);
+        }
+        b
+    }
+
+    /// Automatic detection gives a direct module its landings, but a separate module none: it has no SEH body route, so
+    /// its landing function stays on the direct path (see `seh_landings_of`).
+    #[test]
+    fn a_separate_module_gets_no_except_landings_and_a_direct_module_does() {
+        let data = landing_pe();
+        let pe = Pe::parse(&data).unwrap();
+        let direct = seh_landings_of(&pe, &Config::default()).unwrap();
+        assert_eq!(direct.by_func[&(IMAGE_BASE + 0x1000)], vec![IMAGE_BASE + 0x1004]);
+        let separate = Config {
+            xmod_dispatch: true,
+            ..Config::default()
+        };
+        assert!(seh_landings_of(&pe, &separate).unwrap().by_func.is_empty());
     }
 }

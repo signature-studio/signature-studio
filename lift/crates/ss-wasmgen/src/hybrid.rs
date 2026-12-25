@@ -803,6 +803,21 @@ fn check_separate_module(name: &str, b: &[u8], c_exports: &BTreeSet<(String, u8)
     Ok(())
 }
 
+/// Whether the image has except landings (ss_decode::seh): such a direct module exports its SEH body dispatch.
+fn has_seh_landings(path: &Path) -> Result<bool, String> {
+    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    seh_landings_in(&data, &path.display().to_string()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn seh_landings_in(data: &[u8], name: &str) -> Result<bool, String> {
+    let pe = ss_pe::Pe::parse(data).map_err(|e| e.to_string())?;
+    let seh = ss_decode::seh::landings(&pe)?;
+    for h in &seh.skipped_handlers {
+        eprintln!("warning: {name}: handler {h:#x} is neither a Delphi nor an MSVC scope table; its tables give no except landings");
+    }
+    Ok(!seh.by_func.is_empty())
+}
+
 /// The only plugin-call import is the funcref table. The C and router edges must be resolved by the merge.
 fn check_merged_imports(b: &[u8]) -> Result<(), String> {
     let mut tables = 0;
@@ -960,8 +975,8 @@ fn hybrid(args: &[String]) -> Result<(), String> {
                 mod_extra.push("--xmod-dispatch".into());
             } else {
                 mod_extra.extend(["--dispatch-export".into(), format!("direct_call_{}", m.name)]);
-                if m.name == "fle" {
-                    mod_extra.extend(["--seh-export".into(), "direct_seh_body_fle".into()]);
+                if has_seh_landings(&dll_dir.join(&m.pe))? {
+                    mod_extra.extend(["--seh-export".into(), format!("direct_seh_body_{}", m.name)]);
                 }
             }
             let (mut h1, mut h2) = (0xcbf29ce484222325u64, 0x84222325cbf29ce4u64);
@@ -1461,6 +1476,46 @@ mod tests {
         w32(&mut b, 0x808, 0x2100);
         b[0x900..0x904].copy_from_slice(&[1, 0, 0, 0]);
         b
+    }
+
+    /// `synthetic_pe` whose one function [0x1000, 0x1010) names `handler` (no RVA is given to the lift) and has the scope table `scopes`.
+    fn synthetic_pe_with_scopes(handler: u32, scopes: &[[u32; 4]]) -> Vec<u8> {
+        let mut b = synthetic_pe(&[0xcc; 16]);
+        b[0x900] = 0x09;
+        b[0x904..0x908].copy_from_slice(&handler.to_le_bytes());
+        b[0x908..0x90c].copy_from_slice(&(scopes.len() as u32).to_le_bytes());
+        for (i, s) in scopes.iter().enumerate() {
+            for (j, v) in s.iter().enumerate() {
+                let o = 0x90c + 16 * i + 4 * j;
+                b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        // a filter at RVA 0x1200 (in .text) that starts with code bytes (sub rsp, 28h)
+        b[0x600..0x604].copy_from_slice(&[0x48, 0x83, 0xec, 0x28]);
+        b
+    }
+
+    #[test]
+    fn an_msvc_except_landing_makes_the_module_export_its_seh_body() {
+        let filter = synthetic_pe_with_scopes(0x1800, &[[0x1000, 0x1008, 0x1200, 0x1004]]);
+        assert_eq!(seh_landings_in(&filter, "synthetic"), Ok(true));
+        let execute = synthetic_pe_with_scopes(0x1800, &[[0x1000, 0x1008, 1, 0x1004]]);
+        assert_eq!(seh_landings_in(&execute, "synthetic"), Ok(true));
+    }
+
+    #[test]
+    fn a_delphi_except_landing_makes_the_module_export_its_seh_body() {
+        let bare = synthetic_pe_with_scopes(0x1800, &[[0x1000, 0x1008, 2, 0x1004]]);
+        assert_eq!(seh_landings_in(&bare, "synthetic"), Ok(true));
+    }
+
+    #[test]
+    fn a_finally_only_or_non_scope_handler_gives_no_export() {
+        let finally = synthetic_pe_with_scopes(0x1800, &[[0x1000, 0x1008, 0, 0x1000]]);
+        assert_eq!(seh_landings_in(&finally, "synthetic"), Ok(false));
+        let mut cxx = synthetic_pe_with_scopes(0x1800, &[[0x1000, 0x1008, 2, 0x1004]]);
+        cxx[0x908..0x90c].copy_from_slice(&0x1993_0522u32.to_le_bytes());
+        assert_eq!(seh_landings_in(&cxx, "synthetic"), Ok(false));
     }
 
     fn count_report_ok(text: &str) -> (usize, usize) {

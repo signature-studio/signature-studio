@@ -1194,7 +1194,7 @@ void ss_seh_unwind_ex(void)
                 ss_seh_reg *q;
 
                 snprintf(why, sizeof why,
-                         "the target frame is the function at %#llx (return address at %#llx), which has no landing registration: it was not lifted with --seh-handler (its except landing %#llx cannot be entered)",
+                         "the target frame is the function at %#llx (return address at %#llx), which has no landing registration: it was not lifted with its except landings (its except landing %#llx cannot be entered)",
                          (unsigned long long)f.func, (unsigned long long)rsp_check, (unsigned long long)target_ip);
                 /* Decision 0171 (diagnostic): the registrations that exist, newest first (function, entry_sp) */
                 used = strlen(why);

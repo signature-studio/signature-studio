@@ -87,11 +87,6 @@ fn compile_cli(args: &[String]) -> ExitCode {
                 prune_files.push(args[i + 1].clone());
                 i += 1;
             }
-            "--seh-handler" if i + 1 < args.len() => {
-                let rva = parse_hex(&args[i + 1]).expect("--seh-handler RVA") as u32;
-                conf.seh_handlers.push(rva);
-                i += 1;
-            }
             "--extra-imports" if i + 1 < args.len() => {
                 // Used by gen-tables; ignored when compiling one module directly.
                 i += 1;

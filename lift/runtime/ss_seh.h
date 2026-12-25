@@ -7,7 +7,7 @@
  * that frame (callee-saved ones unwound) and rax = ReturnValue. What is not modelled: the operating system's dispatcher frames (KiUserExceptionDispatcher), vectored
  * handlers, the debugger notification, hardware exceptions, an exception that crosses a host callback (ss_call_guest), a second exception while one is dispatched.
  *
- * The C side of "continue in the frame": fe-lift (--seh-handler) emits, for every function that has an except landing, an entry wrapper
+ * The C side of "continue in the frame": ss-wasmgen emits, for every function of a direct module that has an except landing (found in the image's .pdata by ss_decode::seh), an entry wrapper
  *   void f_P(void) { ss_seh_reg sr; ss_seh_enter(&sr, P); if (SS_SEH_SETJMP(&sr) == 0) { fb_P(); } else { ss_seh_land(&sr); } ss_seh_leave(&sr); }
  * (fb_P is the body) and makes each landing L a function f_L. RtlUnwindEx finds the registration of the TargetFrame by (function, the stack address of its return
  * address), drops the registrations above it, and longjmps to it; ss_seh_land loads the registers and runs f_L inside the wrapper's C frame. */

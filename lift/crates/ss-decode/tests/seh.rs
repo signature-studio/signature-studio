@@ -1,10 +1,10 @@
-//! Decision 0132: the except landings of the Delphi exception handler (`ss_decode::seh::delphi_landings`) on the real FLEngine_x64.dll
+//! Decision 0132: the except landings of the Delphi exception handler (`ss_decode::seh::landings`) on the real FLEngine_x64.dll
 //! ($FLENGINE_DLL, else binaries/win64/FLEngine_x64.dll; skipped when absent, as pdata_seeds.rs). The expected numbers are those of the
 //! static reading of docs/investigations/seh-model.md (measured there with its own Python PE reader, capstone and `pdata_inv.py` /
 //! `scope_census.py` / `landing_class.py`, not with this crate); the wall-16 facts are those of `sim_scopes.py`. The test re-reads the scope
 //! tables of two functions with its own few lines (not through `delphi_landings`) and compares.
 
-use ss_decode::seh::delphi_landings;
+use ss_decode::seh::landings;
 use ss_pe::Pe;
 
 const HANDLER_RVA: u32 = 0x112c0; // VA 0x4112c0 at ImageBase 0x400000
@@ -56,7 +56,7 @@ fn scopes_of(pe: &Pe<'_>, fva: u64) -> Vec<(u32, u32, u32, u32)> {
 fn counts_of_the_real_tables_are_the_ones_of_the_static_reading() {
     let Some(data) = load() else { return };
     let pe = Pe::parse(&data).unwrap();
-    let l = delphi_landings(&pe, &[HANDLER_RVA]).unwrap();
+    let l = landings(&pe).unwrap();
     // seh-model.md section 2.1 and 2.2 (tsv/handler-summary.tsv, flengine-landing-kinds.tsv)
     assert_eq!(l.handler_functions, 10_837);
     assert_eq!(l.scopes, 16_940);
@@ -82,19 +82,18 @@ fn counts_of_the_real_tables_are_the_ones_of_the_static_reading() {
 }
 
 #[test]
-fn a_handler_rva_that_nothing_names_gives_nothing() {
+fn the_handler_is_read_from_the_pdata_alone() {
     let Some(data) = load() else { return };
     let pe = Pe::parse(&data).unwrap();
-    assert_eq!(delphi_landings(&pe, &[]).unwrap().by_func.len(), 0);
-    let l = delphi_landings(&pe, &[0x112c4]).unwrap();
-    assert_eq!((l.handler_functions, l.by_func.len(), l.scopes), (0, 0, 0));
+    let l = landings(&pe).unwrap();
+    assert!(l.handlers.contains(&HANDLER_RVA), "{:x?}", l.handlers);
 }
 
 #[test]
 fn wall_16_frames_have_the_landings_and_funclets_of_sim_scopes() {
     let Some(data) = load() else { return };
     let pe = Pe::parse(&data).unwrap();
-    let l = delphi_landings(&pe, &[HANDLER_RVA]).unwrap();
+    let l = landings(&pe).unwrap();
     // sim_scopes.py: raise 1 is caught by `on EOleSysError` in f_5df610 (scope [0x5df63c,0x5df672), landing 0x5df673); raise 2 is caught by `on Exception` in f_63ade0
     // (scope [0x63ae23,0x63ae4d), landing 0x63ae4e, NOT 0x63ae4c, which is a nop); f_5df610's finally funclets are 0x5df720 and 0x5df730.
     assert!(l.by_func[&0x5df610].contains(&0x5df673));
