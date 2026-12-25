@@ -3,7 +3,7 @@
 //  - pointer events: PointerEvent (pointerdown "for mouse ... fired when the device transitions from no buttons pressed to at least one button pressed", pointermove, pointerup, pointercancel);
 //  - pointer capture: Element.setPointerCapture(pointerId) - "Subsequent events for the pointer will be targeted at the capture element until capture is released (via releasePointerCapture() or the pointerup event)",
 //    so a drag that leaves the view still ends with a pointerup here;
-//  - keys: KeyboardEvent.code, the physical key (src/input/keymap.ts); the browser's own action is suppressed only while the desktop has the focus (keyPolicy);
+//  - keys: KeyboardEvent.code, the physical key (src/input/keymap.ts), and KeyboardEvent.key for the virtual key of a letter position of the layout; the browser's own action is suppressed only while the desktop has the focus (keyPolicy);
 //  - the desktop is a focusable element (tabindex 0): a pointerdown on it focuses it; losing the focus (blur), a hidden tab or a pointercancel releases every key and button the engine was told about;
 //  - decision 0260: the key listeners are on the desktop only, so when the browser moves the focus to another control of the page on its own (observed in headless Chrome, about once in 30 clicks: the "Monitor" button, no script call, no pointer press, no Tab) every key, an Escape that closes a menu included, is dropped until the next click: the focus goes back to the desktop (also when it fell to the page body) unless the user moved it (a pointer press on that control or outside the desktop, or a Tab, in the last second) or the control is a text field.
 //  - issue #1947 (IME): a composition starts only in a focused editable element, so the main desktop is one (contenteditable="plaintext-only"). It keeps the focus itself (document.activeElement is
@@ -123,9 +123,11 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
     (e: KeyboardEvent): void => {
       if (!opts.enabled()) return;
       if (down && !e.isComposing && e.keyCode !== 229) composer.noteKey();
+      // the key-up of a key the engine holds always goes through: a chord pressed while the key is down (Ctrl+W on AZERTY's Z, which types w) must not leave it down in the engine
+      const held = !down && tracker.keysDown.includes(e.code);
       const d = keyPolicy(e, { sendTab: opts.sendTab?.() ?? false });
       if (d.prevent) e.preventDefault();
-      if (!d.forward) return;
+      if (!d.forward && !held) return;
       cur(down ? 'keydown' : 'keyup');
       const typed = keyTyped(e, down, d.ime === true);
       if (down) tracker.keyDown(e.code, d.ime === true, typed);
