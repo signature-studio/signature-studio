@@ -21,6 +21,9 @@
 
 #define WIN_BUTTON 0x1000u
 #define WIN_EDIT   0x2000u
+/* a detached window (hosted) of the group 1: its root is ROOT_HOSTED, and the desktop has no window there */
+#define WIN_HOSTED 0x3000u
+#define ROOT_HOSTED (SS_WIN_HANDLE_BASE + 4u)
 #define WM_KEYDOWN_ 0x0100u
 #define WM_KEYUP_   0x0101u
 #define WM_CHAR_    0x0102u
@@ -43,14 +46,14 @@ void ss_win_input_note(const char *what, uint32_t target_lid) { (void)what; (voi
 
 int ss_win_input_view(uint64_t hwnd, ss_win_iview *v)
 {
-    if (hwnd != WIN_BUTTON && hwnd != WIN_EDIT) return 0;
+    if (hwnd != WIN_BUTTON && hwnd != WIN_EDIT && hwnd != WIN_HOSTED) return 0;
     memset(v, 0, sizeof *v);
     v->live = 1;
     v->enabled = 1;
     v->visible = 1;
     v->owner = 0;
-    v->lid = hwnd == WIN_EDIT ? 2u : 1u;
-    snprintf(v->cls, sizeof v->cls, "%s", hwnd == WIN_EDIT ? "TQuickEdit" : "TButton");
+    v->lid = hwnd == WIN_EDIT ? 2u : hwnd == WIN_HOSTED ? 3u : 1u;
+    snprintf(v->cls, sizeof v->cls, "%s", hwnd == WIN_BUTTON ? "TButton" : "TQuickEdit");
     v->cx = 100;
     v->cy = 20;
     return 1;
@@ -63,8 +66,19 @@ enum ss_f12_scope ss_win_input_f12_scope(uint64_t target, uint64_t *main, unsign
     *shown = workspace_shown;
     return f12_scope;
 }
-int ss_win_detached_view(uint64_t hwnd, int32_t *x, int32_t *y, unsigned *thread) { (void)hwnd; (void)x; (void)y; (void)thread; return 0; }
-uint32_t ss_win_detached_group(uint64_t hwnd, int *hosted) { (void)hwnd; *hosted = 0; return 0; }
+int ss_win_detached_view(uint64_t hwnd, int32_t *x, int32_t *y, unsigned *thread)
+{
+    if (hwnd != ROOT_HOSTED) return 0;
+    *x = 0;
+    *y = 0;
+    *thread = 0;
+    return 1;
+}
+uint32_t ss_win_detached_group(uint64_t hwnd, int *hosted)
+{
+    *hosted = hwnd == WIN_HOSTED;
+    return hwnd == WIN_HOSTED ? 1u : 0u;
+}
 int ss_win_detached_host(uint64_t hwnd, int hosted) { (void)hwnd; (void)hosted; return 0; }
 void ss_win_detached_resize(uint64_t hwnd, int32_t w, int32_t h) { (void)hwnd; (void)w; (void)h; }
 uint64_t ss_win_input_send(const char *api, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) { (void)api; (void)hwnd; (void)msg; (void)wp; (void)lp; return 0; }
@@ -176,7 +190,8 @@ static void composition_in(uint64_t h)
     expect_none("a cancel with no composition");
 }
 
-/* a composition that moves to another focus window: the first window keeps the units it was given (no take-away there), the second window takes the new composition */
+/* a composition that moves to another focus window: the first window takes the units it was given away (one VK_BACK each, none stays there), the second window takes the new composition.
+ * A focus change between the units of one operation does the same for the units already given to the first window */
 static void composition_follows_the_focus(void)
 {
     focus_hwnd = WIN_EDIT;
@@ -186,10 +201,70 @@ static void composition_follows_the_focus(void)
     focus_hwnd = WIN_BUTTON;
     CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x3088u, 1));
     drain();
-    CHECK(ngot == 1u && got[0].hwnd == WIN_BUTTON && got[0].msg == WM_CHAR_ && got[0].wp == 0x3088u);
+    CHECK(ngot == 2u && got[0].hwnd == WIN_EDIT && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x08u);
+    CHECK(got[1].hwnd == WIN_BUTTON && got[1].msg == WM_CHAR_ && got[1].wp == 0x3088u);
     CHECK(ss_input_host_text(SS_TXT_CANCEL, 0, 1));
     drain();
     CHECK(ngot == 1u && got[0].hwnd == WIN_BUTTON && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x08u);
+
+    focus_hwnd = WIN_EDIT;
+    CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x306Bu, 1));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == WIN_EDIT && got[0].msg == WM_CHAR_ && got[0].wp == 0x306Bu);
+    focus_hwnd = WIN_BUTTON;
+    CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x3088u, 0));
+    drain();
+    CHECK(ngot == 2u && got[0].hwnd == WIN_EDIT && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x08u);
+    CHECK(got[1].hwnd == WIN_BUTTON && got[1].msg == WM_CHAR_ && got[1].wp == 0x3088u);
+    CHECK(ss_input_host_text(SS_TXT_CANCEL, 0, 1));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == WIN_BUTTON && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x08u);
+}
+
+/* the focus moves to a detached window while the composition is open in the desktop's text field: the desktop's cancel (its canvas lost the focus) comes with no window, since key_target gives 0 for a
+ * hosted focus, and the composition is still taken away where it was typed, one VK_BACK per unit. The desktop's later units reach no window; the detached window composes on its own root */
+static void composition_leaves_for_a_detached_focus(void)
+{
+    focus_hwnd = WIN_EDIT;
+    CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x306Bu, 1));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == WIN_EDIT && got[0].msg == WM_CHAR_ && got[0].wp == 0x306Bu);
+    CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x3088u, 0));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == WIN_EDIT && got[0].msg == WM_CHAR_ && got[0].wp == 0x3088u);
+    focus_hwnd = WIN_HOSTED;
+    CHECK(ss_input_host_text(SS_TXT_CANCEL, 0, 1));
+    drain();
+    CHECK(ngot == 2u && got[0].hwnd == WIN_EDIT && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x08u);
+    CHECK(got[1].hwnd == WIN_EDIT && got[1].msg == WM_KEYDOWN_ && got[1].wp == 0x08u);
+    CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x3044u, 1));
+    expect_none("a desktop unit while a detached window has the focus");
+
+    CHECK(ss_input_host_detached(ROOT_HOSTED, SS_IN_TEXT, SS_TXT_COMPOSE, 0x3088u, 1));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == WIN_HOSTED && got[0].msg == WM_CHAR_ && got[0].wp == 0x3088u);
+    focus_hwnd = WIN_EDIT;
+    CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x3044u, 1));
+    drain();
+    CHECK(ngot == 2u && got[0].hwnd == WIN_HOSTED && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x08u);
+    CHECK(got[1].hwnd == WIN_EDIT && got[1].msg == WM_CHAR_ && got[1].wp == 0x3044u);
+    CHECK(ss_input_host_text(SS_TXT_CANCEL, 0, 1));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == WIN_EDIT && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x08u);
+}
+
+/* a detached root's unit while the desktop keeps the focus is withheld, and the desktop's composition stays where it is until its own cancel */
+static void detached_unit_keeps_the_desktop_composition(void)
+{
+    focus_hwnd = WIN_EDIT;
+    CHECK(ss_input_host_text(SS_TXT_COMPOSE, 0x306Bu, 1));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == WIN_EDIT && got[0].msg == WM_CHAR_ && got[0].wp == 0x306Bu);
+    CHECK(ss_input_host_detached(ROOT_HOSTED, SS_IN_TEXT, SS_TXT_COMPOSE, 0x3088u, 1));
+    expect_none("a detached root's unit while the desktop has the focus");
+    CHECK(ss_input_host_text(SS_TXT_CANCEL, 0, 1));
+    drain();
+    CHECK(ngot == 1u && got[0].hwnd == WIN_EDIT && got[0].msg == WM_KEYDOWN_ && got[0].wp == 0x08u);
 }
 
 /* the keys an IME took (SS_IN_KEY_IME) are withheld from the window that holds the composition only: the others get them as keys */
@@ -410,6 +485,8 @@ int main(int argc, char **argv)
     composition_in(WIN_BUTTON);
     composition_in(WIN_EDIT);
     composition_follows_the_focus();
+    composition_leaves_for_a_detached_focus();
+    detached_unit_keeps_the_desktop_composition();
     ime_keys_wait_for_the_composition();
     composition_end_releases_ime_keys();
     ime_key_types_no_letter_without_a_composition();

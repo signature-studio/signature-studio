@@ -13,7 +13,7 @@
 //    Any other text insertion (beforeinput outside a composition, paste, drop) is cancelled whether or not the engine takes input, so the desktop's DOM never keeps a text node (VISIBLE_CHECK counts one as painting).
 //    With a Japanese IME on, the letter keys are the IME's: each arrives as a keydown with keyCode 229, which keyPolicy forwards with KEY_FLAG.IME, so a window that is no text field
 //    still gets its letter shortcuts. A dead key (key 'Dead') is forwarded the same way, so the browser composes its accent. The engine withholds such a key only from the window that holds the composition (ss_input.c translate_key: its text comes as text records); any other focus window gets it as a key, and types no letter from it. With the IME off the keys are forwarded as before.
-//    The engine gives a composition's text to the focus window of any class (ss_input.c translate_text: each unit as WM_CHAR, a replaced or ended composition taken away with VK_BACK); a focus change leaves the old composition where it was typed.
+//    The engine gives a composition's text to the focus window of any class (ss_input.c translate_text: each unit as WM_CHAR, a replaced or ended composition taken away with VK_BACK); a focus change takes the composition away where it was typed, and the rest goes to the focus window.
 //    A detached window's canvas is editable the same way, so its composition and inserted text come to these listeners too; detached-window.ts sends their records to that window's root (ss_input_host_detached).
 import { IN, type RawInput } from './events.ts';
 import type { InputMeta } from '../ui/latency.ts';

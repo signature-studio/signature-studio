@@ -1018,10 +1018,32 @@ static void translate_key(const hwev *e)
     out_push(v.owner, w, msg, vk, lp, e->ticks, e->x, e->y);
 }
 
+/* The composition shown in ime_hwnd is taken away (translate_text): one Backspace press per unit, in the window it was typed in while that window is still there, and the composition is closed either way. */
+static void ime_take_away(const hwev *e)
+{
+    ss_win_iview old;
+    unsigned k;
+
+    if (ss_win_input_view(ime_hwnd, &old))
+        for (k = 0; k < ime_len; k++)
+            out_push(old.owner, ime_hwnd, SS_WM_KEYDOWN, 0x08u, 1u | (0x0Eu << 16), e->ticks, e->x, e->y);
+    ime_len = 0;
+    ime_hwnd = 0;
+}
+
+/* A text unit that no window gets (ss_input_synth drops it: ev_thread finds no window, as key_target gives 0 for a desktop unit while a detached window has the focus, or for a detached root's unit while its root is
+ * hidden or the focus is elsewhere) takes the composition away too, unless the focus window still holds it: a composition's text never stays in a window that lost the focus unfinished. */
+static void text_no_window(const hwev *e)
+{
+    unsigned tt = 0;
+
+    if (ime_hwnd != ss_win_input_key_target(&tt)) ime_take_away(e);
+}
+
 /* Issue #1947 / #2251: a text unit becomes WM_CHAR for the focus window, one per UTF-16 code unit, whatever the window's class (the two-class text field restriction of #1947 is gone: the composition
  * goes to the window that has the focus). The composition shown in the window (ime_len units) is taken away first when an operation starts (ext = first): a composition is replaced at each update and taken away by its
  * cancel or its commit. The take-away is one Backspace press per unit as the keyboard makes it: a WM_KEYDOWN VK_BACK only, whose WM_CHAR 0x08 the guest's TranslateMessage makes (translate_key does the same for a real
- * Backspace), so each unit deletes once. A focus window that changed starts a new count (the old composition is left where it was typed). */
+ * Backspace), so each unit deletes once. A focus window that changed takes the composition away where it was typed (ime_take_away), and the composition goes on in the focus window (text_no_window for a unit no window gets). */
 static void translate_text(const hwev *e)
 {
     unsigned tt = 0;
@@ -1030,9 +1052,12 @@ static void translate_text(const hwev *e)
     unsigned k;
 
     if (!w || !ss_win_input_view(w, &v)) {
-        ime_len = 0;
-        ime_hwnd = 0;
+        text_no_window(e);
         return;
+    }
+    if (ime_hwnd != 0 && ime_hwnd != w) {
+        ime_take_away(e);
+        ime_hwnd = w;
     }
     if (e->ext) {
         if (ime_hwnd == w)
@@ -1215,6 +1240,7 @@ int ss_input_synth(unsigned t, uint64_t fh, uint32_t fmin, uint32_t fmax, int re
                     if (evq[ev_head].vk == VK_F12_ && evq[ev_head].kind == SS_IN_KUP)
                         (void)translate_f12(&evq[ev_head], 0, 0);
                 }
+                if (evq[ev_head].kind == SS_IN_TEXT) text_no_window(&evq[ev_head]);
                 ev_head = (ev_head + 1u) % EV_MAX;       /* S-no-target: an event for no window is dropped */
                 ev_n--;
                 continue;
