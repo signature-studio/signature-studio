@@ -1,6 +1,6 @@
 # トップバー drop-down の Render 押下先の計測（Issue #3259、#3238 の前提）
 
-状態: **未計測**。シナリオ（`tools/e2e/scenarios/topbar/command-render-probe.mjs`）は追加したが、この作業では実行していない。結果表は、e2e の実行（GitHub Actions）の出力を転記してから埋める（L-009）。ローカルでは `run.sh` の前提（wrangler dev --local）を動かせない（L-112・L-132）。
+状態: **調査終了（以下は旧計画）**。Render はドロップダウンの項目ではなく独立したツールバーボタンだったため、旧シナリオを廃止した。確認した経路と実測は [#3238 の確認結果](topbar-command-render-3238.md) を参照。
 
 作成時の HEAD: `6de1b8f0`。
 

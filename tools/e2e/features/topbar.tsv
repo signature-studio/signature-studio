@@ -82,6 +82,6 @@ topbar/click/view-tt	click	View tt(ウィンドウの切り替え)	対応する�
 topbar/click/view-kb	click	View kb(ウィンドウの切り替え)	対応するウィンドウが開く、または閉じる	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)
 topbar/command/undo	command	Undo(直前の操作を戻す)	直前の操作が戻る(ウィンドウ一覧か画素で確かめる)	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)
 topbar/command/save-as	command	Save as(保存のウィンドウ)	保存のウィンドウが開く	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)
-topbar/command/render	command	Render(レンダリングのウィンドウ)	レンダリングのウィンドウが開く	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)
+topbar/command/render	command	Render(レンダリングのウィンドウ)	レンダリングのウィンドウが開き、その矩形内の画素が変化する	ツールバーの編集で Export > Wave file... を追加し、Render を左クリックして保存先を確定する（回帰 R26、4k-dpr1）
 topbar/command/edit-audio	command	Edit audio(音声の編集のウィンドウ)	音声の編集のウィンドウが開く	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)
 topbar/hint/tooltip	hint	ヒントバー(マウスを部品に止めた時の文字)	部品の説明がゲストのメモリの文字列として出る(OCR は使わない)	scenarios/topbar/hint-tooltip.mjs (ウィンドウ一覧のパネル #9(Song position)の中心に止める。ヒントの「Song position」をゲストのメモリの文字列として読み、表示の前後で出現箇所の数が変わることを見る(実測 10 → 14)。ヒント枠の画素の変化も確かめる)

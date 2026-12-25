@@ -29,10 +29,12 @@ import r22 from './r22-riff-notes-added.mjs';
 import r23 from './r23-mixer-fx-insert.mjs';
 import r24 from './r24-dwm-anim-pacing.mjs';
 import r25 from './r25-control-creator-animate-cadence.mjs';
+import r26 from './r26-topbar-command-render.mjs';
 
 export { OPEN_ISSUES as ALLOWED_MARKS } from './common.mjs';
 
 export default [
   r01, r02, r03, r04, r05, r06, r07, r08, r09, r10, r11, r12, r13, r14, r15, r16, r17, r18,
   r19, r20, r21, r22, r23, r24, r25,
+  r26,
 ];

@@ -353,7 +353,7 @@ topbar/click/view-tt	topbar	action	View tt(ウィンドウの切り替え)	topba
 topbar/click/view-kb	topbar	action	View kb(ウィンドウの切り替え)	topbar/click/view-kb	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
 topbar/command/undo	topbar	action	Undo(直前の操作を戻す)	topbar/command/undo	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
 topbar/command/save-as	topbar	action	Save as(保存のウィンドウ)	topbar/command/save-as	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
-topbar/command/render	topbar	action	Render(レンダリングのウィンドウ)	topbar/command/render	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
+topbar/command/render	topbar	action	Render(レンダリングのウィンドウ)	topbar/command/render	features/topbar.tsv	ツールバーの編集で Export > Wave file... を追加し、Render を左クリックして保存先を確定する（回帰 R26、4k-dpr1）	index
 topbar/command/edit-audio	topbar	action	Edit audio(音声の編集のウィンドウ)	topbar/command/edit-audio	features/topbar.tsv	未実装(この版): ウィンドウ一覧に部品の題名が無く、位置を実行時に読む方法を、まだ組んでいない(過去調査メモは git 履歴に保存)	index
 topbar/hint/tooltip	topbar	action	ヒントバー(マウスを部品に止めた時の文字)	topbar/hint/tooltip	features/topbar.tsv	scenarios/topbar/hint-tooltip.mjs (ウィンドウ一覧のパネル #9(Song position)の中心に止める。ヒントの「Song position」をゲストのメモリの文字列として読み、表示の前後で出現箇所の数が変わることを見る(実測 10 → 14)。ヒント枠の画素の変化も確かめる)	index
 context-menu/channel-rack	root	context-menu	Channel rack				index
