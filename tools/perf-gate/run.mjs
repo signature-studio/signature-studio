@@ -429,10 +429,15 @@ export function findProfileRootPid(profileDir, procRoot = '/proc', parentPid = p
   return null;
 }
 
+export const REQUIRED_MEMORY_PHASES = Object.freeze(['p1-boot', 'p2-ui', 'p3-audio']);
+
 /**
  * Issue #1819 / #3135: samples each active persistent Chromium context's resident memory (the root process matching
  * --user-data-dir=<profileDir> and every descendant under it, VmRSS) and live OS pthread workers every 500 ms until
  * stop(). Peaks across all phases (P1/P2/P3) are the p1 memory metrics (rssMb, osWorkerCount).
+ * Fail-closed: stop() reports rssMb=null unless every required phase (p1-boot, p2-ui, p3-audio) AND every launched
+ * profile context captured at least one valid RSS sample, and osWorkerCount=null unless every required phase AND every
+ * CDP-backed context captured at least one Target.getTargets sample.
  * A spike shorter than the 500 ms interval can be missed: the gate measures sustained resident memory and worker
  * counts, not transients. When a new global rssMb peak is observed, captures a read-only per-PID
  * /proc/<pid>/{cmdline,smaps_rollup} diagnostic breakdown (zero extra cost on non-peak ticks, fail-safe on
@@ -448,20 +453,20 @@ export function startMemorySampler({
   let peakRssMb = null;
   let peakBreakdown = null;
   const phasePeakRssMb = {};
+  const rssSamplesByPhase = {};
+  const workerSamplesByPhase = {};
+  const contextRuns = [];
+  let activeContext = null;
   let phase = 'init';
   let peakWorkers = null;
-  let hasActiveContext = false;
-  let contextId = null;
-  let browserCdp = null;
-  let profileDir = null;
-  let rootPid = null;
   const inFlightWorkers = new Set();
   let stopped = null;
   const sampleRss = () => {
-    if (!profileDir) return;
-    if (rootPid === null) rootPid = findRootPid(profileDir);
-    if (rootPid === null) return;
-    const pids = safeProcessTree(rootPid, procRoot);
+    const ctx = activeContext;
+    if (!ctx || !ctx.profileDir) return;
+    if (ctx.rootPid === null) ctx.rootPid = findRootPid(ctx.profileDir);
+    if (ctx.rootPid === null) return;
+    const pids = safeProcessTree(ctx.rootPid, procRoot);
     const statusByPid = new Map();
     const mb = sumRssMb(pids.map((pid) => {
       const statusText = readProcText(path.join(procRoot, String(pid), 'status'));
@@ -469,33 +474,37 @@ export function startMemorySampler({
       return parseVmRssKiB(statusText);
     }));
     if (mb === null) return;
-    if (phasePeakRssMb[phase] === undefined || mb > phasePeakRssMb[phase]) {
-      phasePeakRssMb[phase] = mb;
+    ctx.rssSamples++;
+    rssSamplesByPhase[ctx.phase] = (rssSamplesByPhase[ctx.phase] ?? 0) + 1;
+    if (phasePeakRssMb[ctx.phase] === undefined || mb > phasePeakRssMb[ctx.phase]) {
+      phasePeakRssMb[ctx.phase] = mb;
     }
     if (peakRssMb === null || mb > peakRssMb) {
       peakRssMb = mb;
       const snap = collectChromiumRssBreakdown({
-        rootPid,
+        rootPid: ctx.rootPid,
         pids,
         procRoot,
         statusByPid,
         atMs: round2(performance.now() - startedAt),
-        phase,
+        phase: ctx.phase,
       });
       if (snap !== null) peakBreakdown = snap;
     }
   };
   const sampleWorkers = async () => {
-    const cdp = browserCdp;
-    const id = contextId;
-    if (!hasActiveContext || !cdp || inFlightWorkers.has(cdp)) return;
+    const ctx = activeContext;
+    if (!ctx || !ctx.browserCdp || inFlightWorkers.has(ctx.browserCdp)) return;
+    const cdp = ctx.browserCdp;
     inFlightWorkers.add(cdp);
     try {
       const { targetInfos } = await cdp.send('Target.getTargets', {});
-      const n = countOsPthreadWorkers(targetInfos, id);
+      const n = countOsPthreadWorkers(targetInfos, ctx.contextId);
+      ctx.workerSamples++;
+      workerSamplesByPhase[ctx.phase] = (workerSamplesByPhase[ctx.phase] ?? 0) + 1;
       if (peakWorkers === null || n > peakWorkers) peakWorkers = n;
     } catch {
-      /* the next sample tries again */
+      /* the next sample tries again; stop() fails closed if any required phase or context never succeeded */
     } finally {
       inFlightWorkers.delete(cdp);
     }
@@ -508,24 +517,27 @@ export function startMemorySampler({
     : null;
   return {
     setContext: (id, cdp = null, dir = null) => {
-      hasActiveContext = true;
-      contextId = id;
-      browserCdp = cdp;
-      profileDir = dir;
-      rootPid = dir ? findRootPid(dir) : null;
+      const rootPid = dir ? findRootPid(dir) : null;
+      const ctx = {
+        phase,
+        contextId: id,
+        browserCdp: cdp,
+        profileDir: dir,
+        rootPid,
+        rssSamples: 0,
+        workerSamples: 0,
+      };
+      activeContext = ctx;
+      contextRuns.push(ctx);
       if (dir && rootPid === null) {
-        log(`memory: Chromium root process not yet found for ${path.basename(dir)}; will retry on next tick`);
+        log(`memory: Chromium root process not yet found for ${path.basename(dir)} (phase=${phase}); will retry on next tick`);
       }
       sampleRss();
       void sampleWorkers();
     },
     clearContext: () => {
       sampleRss();
-      hasActiveContext = false;
-      contextId = null;
-      browserCdp = null;
-      profileDir = null;
-      rootPid = null;
+      activeContext = null;
     },
     setPhase: (nextPhase) => {
       if (typeof nextPhase === 'string' && nextPhase) phase = nextPhase;
@@ -538,11 +550,40 @@ export function startMemorySampler({
       if (timer !== null) clearInterval(timer);
       for (let i = 0; i < 40 && inFlightWorkers.size > 0; i++) await sleep(50);
       sampleRss();
+
+      const missingRssPhases = REQUIRED_MEMORY_PHASES.filter((p) => !(rssSamplesByPhase[p] > 0));
+      const missingRssContexts = contextRuns.filter((c) => Boolean(c.profileDir) && c.rssSamples === 0);
+      const rssComplete = missingRssPhases.length === 0 && missingRssContexts.length === 0;
+      if (!rssComplete) {
+        const reasons = [];
+        if (missingRssPhases.length > 0) reasons.push(`unsampled required phase(s)=${missingRssPhases.join(',')}`);
+        if (missingRssContexts.length > 0) {
+          reasons.push(
+            `unsampled context(s)=${missingRssContexts.map((c) => `${c.phase}:${path.basename(c.profileDir)}`).join(',')}`,
+          );
+        }
+        log(`memory: incomplete RSS coverage (${reasons.join('; ')}); reporting rssMb=null (fail-closed)`);
+      }
+
+      const missingWorkerPhases = REQUIRED_MEMORY_PHASES.filter((p) => !(workerSamplesByPhase[p] > 0));
+      const missingWorkerContexts = contextRuns.filter((c) => Boolean(c.browserCdp) && c.workerSamples === 0);
+      const workersComplete = missingWorkerPhases.length === 0 && missingWorkerContexts.length === 0;
+      if (!workersComplete) {
+        const reasons = [];
+        if (missingWorkerPhases.length > 0) reasons.push(`unsampled required phase(s)=${missingWorkerPhases.join(',')}`);
+        if (missingWorkerContexts.length > 0) {
+          reasons.push(`unsampled context(s)=${missingWorkerContexts.map((c) => c.phase).join(',')}`);
+        }
+        log(`memory: incomplete worker coverage (${reasons.join('; ')}); reporting osWorkerCount=null (fail-closed)`);
+      }
+
       stopped = {
-        rssMb: peakRssMb,
-        osWorkerCount: peakWorkers,
+        rssMb: rssComplete ? peakRssMb : null,
+        osWorkerCount: workersComplete ? peakWorkers : null,
         rssBreakdown: peakBreakdown,
         phasePeakRssMb: { ...phasePeakRssMb },
+        rssSamplesByPhase: { ...rssSamplesByPhase },
+        workerSamplesByPhase: { ...workerSamplesByPhase },
       };
       return stopped;
     },

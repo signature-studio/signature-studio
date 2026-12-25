@@ -1030,19 +1030,102 @@ test('perf-gate (#3135/#3142): startMemorySampler tracks persistent profile root
   assert.equal(peak.rssBreakdown.byType.renderer.rssMb, 2400);
   assert.deepEqual(peak.phasePeakRssMb, { 'p1-boot': 1100, 'p2-ui': 2500, 'p3-audio': 1500 });
 
-  // Retries rootPid resolution on next sample if Chromium root is not yet visible on initial setContext
+  // Retries rootPid resolution on next sample if Chromium root is not yet visible on initial setContext (across all 3 required phases)
   const delayedProf = '/work/.tmp-e2e-profile-delayed';
   const delayedSampler = startMemorySampler({ procRoot, parentPid: 600, intervalMs: 0 });
   delayedSampler.setPhase('p1-boot');
-  delayedSampler.setContext('ctx-delayed', null, delayedProf);
+  delayedSampler.setContext('ctx-delayed', makeCdp('ctx-delayed', 2), delayedProf);
   writeProc(950, 600, `chrome\0--remote-debugging-pipe\0--user-data-dir=${delayedProf}\0`, 204800, 102400);
   delayedSampler.sampleNow();
   delayedSampler.clearContext();
+  delayedSampler.setPhase('p2-ui');
+  delayedSampler.setContext('ctx-p2d', makeCdp('ctx-p2d', 3), prof2);
+  delayedSampler.clearContext();
+  delayedSampler.setPhase('p3-audio');
+  delayedSampler.setContext('ctx-p3d', makeCdp('ctx-p3d', 2), prof3);
+  delayedSampler.clearContext();
   const delayedPeak = await delayedSampler.stop();
-  assert.equal(delayedPeak.rssMb, 200);
-  assert.equal(delayedPeak.rssBreakdown.rootPid, 950);
+  assert.equal(delayedPeak.rssMb, 2500);
+  assert.equal(delayedPeak.osWorkerCount, 3);
+  assert.equal(delayedPeak.phasePeakRssMb['p1-boot'], 200);
+  assert.equal(delayedPeak.rssBreakdown.rootPid, 800);
 
-  // Non-Linux / missing /proc sampler never throws and preserves fail-closed rssMb=null
+  // Fail-closed: if only p1-boot ran (p2-ui / p3-audio missing), both rssMb and osWorkerCount return null
+  const partialPhaseSampler = startMemorySampler({ procRoot, parentPid: 600, intervalMs: 0 });
+  partialPhaseSampler.setPhase('p1-boot');
+  partialPhaseSampler.setContext('ctx-p1-only', makeCdp('ctx-p1-only', 2), prof1);
+  partialPhaseSampler.clearContext();
+  const partialPhasePeak = await partialPhaseSampler.stop();
+  assert.equal(partialPhasePeak.rssMb, null, 'missing required phases p2-ui/p3-audio must fail closed with rssMb=null');
+  assert.equal(partialPhasePeak.osWorkerCount, null, 'missing required phases p2-ui/p3-audio must fail closed with osWorkerCount=null');
+
+  // Fail-closed: if one required phase (p2-ui) never resolves its profile rootPid, rssMb MUST be null even when p1-boot and p3-audio succeed
+  const missingP2RootSampler = startMemorySampler({ procRoot, parentPid: 600, intervalMs: 0 });
+  missingP2RootSampler.setPhase('p1-boot');
+  missingP2RootSampler.setContext('ctx-p1', makeCdp('ctx-p1', 2), prof1);
+  missingP2RootSampler.clearContext();
+  missingP2RootSampler.setPhase('p2-ui');
+  missingP2RootSampler.setContext('ctx-p2-missing-root', makeCdp('ctx-p2-missing-root', 4), '/work/.tmp-e2e-profile-never-found');
+  missingP2RootSampler.clearContext();
+  missingP2RootSampler.setPhase('p3-audio');
+  missingP2RootSampler.setContext('ctx-p3', makeCdp('ctx-p3', 3), prof3);
+  missingP2RootSampler.clearContext();
+  const missingP2RootPeak = await missingP2RootSampler.stop();
+  assert.equal(missingP2RootPeak.rssMb, null, 'unresolved rootPid in p2-ui must fail closed with rssMb=null');
+  assert.equal(missingP2RootPeak.osWorkerCount, 4, 'worker coverage still succeeded across all 3 phases');
+  const missingP2Eval = evaluatePerfReport(
+    { ...healthyMeasured(true), p1: { ...healthyMeasured(true).p1, rssMb: missingP2RootPeak.rssMb } },
+    baseline,
+    { softwareRenderer: true, cpuScale: 1.0 },
+  );
+  assert.equal(missingP2Eval.pass, false);
+  assert.ok(missingP2Eval.failures.some((f) => f.group === 'p1' && f.name === 'rssMb' && /missing\/NaN/.test(f.reason)));
+
+  // Fail-closed: if one boot inside p1-boot never resolves its profile rootPid (while another p1 boot, p2-ui, and p3-audio succeed), rssMb MUST still be null
+  const missingBoot2Sampler = startMemorySampler({ procRoot, parentPid: 600, intervalMs: 0 });
+  missingBoot2Sampler.setPhase('p1-boot');
+  missingBoot2Sampler.setContext('ctx-b1', makeCdp('ctx-b1', 2), prof1);
+  missingBoot2Sampler.clearContext();
+  missingBoot2Sampler.setContext('ctx-b2-unfound', makeCdp('ctx-b2-unfound', 2), '/work/.tmp-e2e-profile-boot2-missing');
+  missingBoot2Sampler.clearContext();
+  missingBoot2Sampler.setPhase('p2-ui');
+  missingBoot2Sampler.setContext('ctx-p2', makeCdp('ctx-p2', 4), prof2);
+  missingBoot2Sampler.clearContext();
+  missingBoot2Sampler.setPhase('p3-audio');
+  missingBoot2Sampler.setContext('ctx-p3', makeCdp('ctx-p3', 3), prof3);
+  missingBoot2Sampler.clearContext();
+  const missingBoot2Peak = await missingBoot2Sampler.stop();
+  assert.equal(missingBoot2Peak.rssMb, null, 'unresolved rootPid in any individual boot context must fail closed with rssMb=null');
+  assert.equal(missingBoot2Peak.osWorkerCount, 4);
+
+  // Fail-closed: if Target.getTargets always fails in one required phase (p3-audio), osWorkerCount MUST be null even when p1-boot and p2-ui succeed
+  const failingCdp = {
+    async send() {
+      throw new Error('CDP Target.getTargets failed');
+    },
+  };
+  const missingP3WorkersSampler = startMemorySampler({ procRoot, parentPid: 600, intervalMs: 0 });
+  missingP3WorkersSampler.setPhase('p1-boot');
+  missingP3WorkersSampler.setContext('ctx-p1', makeCdp('ctx-p1', 2), prof1);
+  missingP3WorkersSampler.clearContext();
+  missingP3WorkersSampler.setPhase('p2-ui');
+  missingP3WorkersSampler.setContext('ctx-p2', makeCdp('ctx-p2', 4), prof2);
+  missingP3WorkersSampler.clearContext();
+  missingP3WorkersSampler.setPhase('p3-audio');
+  missingP3WorkersSampler.setContext('ctx-p3-cdp-err', failingCdp, prof3);
+  missingP3WorkersSampler.clearContext();
+  const missingP3WorkersPeak = await missingP3WorkersSampler.stop();
+  assert.equal(missingP3WorkersPeak.rssMb, 2500, 'RSS coverage succeeded across all 3 phases');
+  assert.equal(missingP3WorkersPeak.osWorkerCount, null, 'CDP worker failure in p3-audio must fail closed with osWorkerCount=null');
+  const missingWorkersEval = evaluatePerfReport(
+    { ...healthyMeasured(true), p1: { ...healthyMeasured(true).p1, osWorkerCount: missingP3WorkersPeak.osWorkerCount } },
+    baseline,
+    { softwareRenderer: true, cpuScale: 1.0 },
+  );
+  assert.equal(missingWorkersEval.pass, false);
+  assert.ok(missingWorkersEval.failures.some((f) => f.group === 'p1' && f.name === 'osWorkerCount' && /missing\/NaN/.test(f.reason)));
+
+  // Non-Linux / missing /proc sampler never throws and preserves fail-closed rssMb=null & osWorkerCount=null
   const missingSampler = startMemorySampler({
     procRoot: path.join(procRoot, 'missing'),
     parentPid: 600,
@@ -1053,6 +1136,7 @@ test('perf-gate (#3135/#3142): startMemorySampler tracks persistent profile root
   missingSampler.clearContext();
   const missingPeak = await missingSampler.stop();
   assert.equal(missingPeak.rssMb, null);
+  assert.equal(missingPeak.osWorkerCount, null);
   assert.equal(missingPeak.rssBreakdown, null);
 
   // Confirm eval.mjs ignores extra diagnostic fields and keeps rssMb gating 100% unchanged
