@@ -26,7 +26,10 @@ export interface OpfsStreamStore {
 
 export interface OpfsUserFileStore extends OpfsStreamStore {
   stage(path: string, empty: boolean): Promise<string>;
-  publish(stage: string, path: string): Promise<void>;
+  /** makes the stage the file at `path`. true: the stage was renamed onto the file, so it is gone; false: its bytes were copied, and the stage is still there */
+  publish(stage: string, path: string): Promise<boolean>;
+  /** drops the cached directory handles at and under `path`: call it after a directory there was moved or removed */
+  forget(path: string): void;
 }
 
 export class OpfsStreamError extends Error {
@@ -79,6 +82,8 @@ export class OpfsStreamPool {
   private readonly inflight = new Map<string, Promise<OpfsSyncHandle>>();
   /** the opens in flight that a close is waiting out: the handle they bring is closed when it lands, and is not kept */
   private readonly dropping = new Set<string>();
+  /** the open handles with bytes written (or cut) since their last flush */
+  private readonly unflushed = new Set<string>();
   private readonly store: OpfsStreamStore;
   private readonly maxHandles: number;
   private readonly onFault: ((message: string, path: string) => void) | undefined;
@@ -101,6 +106,11 @@ export class OpfsStreamPool {
   /** whether `path` has an open handle */
   isOpen(path: string): boolean {
     return this.handles.has(path);
+  }
+
+  /** whether `path` has bytes written since its last flush (a handle that was only read, or flushed since its last write, has none) */
+  isUnflushed(path: string): boolean {
+    return this.unflushed.has(path);
   }
 
   /** opens `path` (an open handle is reused and becomes the most recently used one) */
@@ -183,6 +193,7 @@ export class OpfsStreamPool {
   /** writes buf at byte `at` of an open file; a failure of the file system is thrown to the caller as it is, and no byte count is reported for a partial write */
   write(path: string, at: number, buf: Uint8Array): void {
     const h = this.use(path);
+    this.unflushed.add(path);
     for (let done = 0; done < buf.length;) {
       const n = h.write(buf.subarray(done), { at: at + done });
       if (n <= 0) throw new OpfsStreamError(`${path}: no bytes written at ${at + done} (${buf.length - done} to go)`);
@@ -195,11 +206,14 @@ export class OpfsStreamPool {
   }
 
   truncate(path: string, size: number): void {
-    this.use(path).truncate(size);
+    const h = this.use(path);
+    this.unflushed.add(path);
+    h.truncate(size);
   }
 
   flush(path: string): void {
     this.use(path).flush();
+    this.unflushed.delete(path);
   }
 
   /** closes the file's handle and drops its pins; a failing close (the file system's commit) is thrown to this caller, and the handle leaves the pool either way.
@@ -212,6 +226,7 @@ export class OpfsStreamPool {
     }
     this.handles.delete(path);
     this.pins.delete(path);
+    this.unflushed.delete(path);
     closeHandle(path, h);
   }
 
@@ -295,13 +310,66 @@ export function opfsStreamStore(
   root: () => Promise<OpfsDirLike>,
   onCleanupFault?: (message: string) => void,
 ): OpfsUserFileStore & { sweepStages(): Promise<void> } {
+  /** the directory handles walked to, by their path below root: a walk costs a round trip per component, so a handle is kept until it is dropped. A kept handle is checked against its path (resolve) before a walk starts from it: a folder moved or removed outside this store (the file manager, another tab) leaves its handle on the old path */
+  const dirs = new Map<string, OpfsDirLike>();
+  /** bumped on every drop: a walk that a drop overtook keeps none of its handles */
+  let drops = 0;
+  /** drops the cached handles at and under `path` ('' drops all of them) */
+  const dropDirs = (path: string): void => {
+    drops++;
+    for (const key of dirs.keys()) if (path === '' || key === path || key.startsWith(path + '/')) dirs.delete(key);
+  };
   const dirOf = async (parts: readonly string[], create: boolean): Promise<OpfsDirLike> => {
-    let d = await root();
-    for (const p of parts) d = await d.getDirectoryHandle(p, { create });
+    const top = await root();
+    // a browser that cannot resolve a handle has no check for a kept one, so no handle is kept there
+    const resolve = typeof top.resolve === 'function' ? top.resolve.bind(top) : undefined;
+    let at = drops;
+    let d = top;
+    let from = 0;
+    if (resolve) {
+      // the deepest kept handle on the path is walked from, when the browser still resolves it to that path; otherwise every kept handle is dropped and the walk starts at the root
+      for (let n = parts.length; n > 0; n--) {
+        const known = dirs.get(parts.slice(0, n).join('/'));
+        if (known === undefined) continue;
+        const names = await resolve(known);
+        if (names !== null && names.length === n && names.every((name, i) => name === parts[i])) {
+          d = known;
+          from = n;
+        } else {
+          dropDirs('');
+          at = drops;
+        }
+        break;
+      }
+    }
+    for (let i = from; i < parts.length; i++) {
+      d = await d.getDirectoryHandle(parts[i]!, { create });
+      if (resolve && at === drops) dirs.set(parts.slice(0, i + 1).join('/'), d);
+    }
     return d;
   };
+  /** runs `use` in the directory `parts` (made when `create`). A NotFound while handles are cached means one of them is stale (its directory was removed or moved outside this store): the cache is dropped, and the call is made again from the root.
+   * The retry also follows a NotFound for a file that is simply absent (a removal of a file already gone): the directories are walked again then. That costs round trips only on this rare path, and a stale handle is not told apart from an absent file. */
+  const inDir = async <T>(
+    parts: readonly string[],
+    create: boolean,
+    use: (dir: OpfsDirLike) => Promise<T>,
+  ): Promise<T> => {
+    const cached = dirs.size > 0;
+    try {
+      return await use(await dirOf(parts, create));
+    } catch (e) {
+      if (!cached || (e as { name?: string })?.name !== 'NotFoundError') throw e;
+      dropDirs('');
+      return use(await dirOf(parts, create));
+    }
+  };
+  const split = (path: string): { parts: string[]; name: string } => {
+    const parts = path.split('/');
+    return { parts, name: parts.pop() as string };
+  };
   const locks = (): StageLocks | undefined => (globalThis as { navigator?: { locks?: StageLocks } }).navigator?.locks;
-  /** the release of each stage this store holds: a stage is held from its creation until removePath */
+  /** the release of each stage this store holds: a stage is held from its creation until it is removed or renamed onto its file */
   const holds = new Map<string, () => void>();
   const holdStage = (stage: string): Promise<void> => {
     const manager = locks();
@@ -319,30 +387,65 @@ export function opfsStreamStore(
         .catch(refused);
     });
   };
+  const releaseHold = (path: string): void => {
+    holds.get(path)?.();
+    holds.delete(path);
+  };
   const removePath = async (path: string): Promise<void> => {
-    const parts = path.split('/');
-    const name = parts.pop() as string;
+    const { parts, name } = split(path);
     try {
-      const dir = await dirOf(parts, false);
-      await dir.removeEntry(name);
+      await inDir(parts, false, (dir) => dir.removeEntry(name));
     } catch (e) {
       // A file removed outside the engine is already gone: the removal is done.
       if ((e as { name?: string })?.name !== 'NotFoundError') throw e;
     } finally {
-      holds.get(path)?.();
-      holds.delete(path);
+      releaseHold(path);
     }
+  };
+  /** a file's bytes as a File (read by the caller in chunks, not here) */
+  const readFile = (path: string): Promise<File> => {
+    const { parts, name } = split(path);
+    return inDir(parts, false, (dir) => new OpfsFs(dir as unknown as FileSystemDirectoryHandle).read('/' + name));
+  };
+  /** writes the whole of `data` to the file at `path`: a writable publishes it on close, so a failed write leaves the file as it was */
+  const writeFile = (path: string, data: Blob): Promise<void> => {
+    const { parts, name } = split(path);
+    return inDir(parts, true, (dir) => new OpfsFs(dir as unknown as FileSystemDirectoryHandle).write('/' + name, data));
+  };
+  /** renames the stage onto the file at `path` (the rename replaces the file there). false when the browser has no rename for a file, or its rename fails (Chrome's rename is partial, as OpfsFs.move notes): the caller copies the bytes. A rename the browser refuses because a Worker still holds the file is asked again, as a writable is (whileHeld); when that runs out it is thrown: the save fails as a refused write does */
+  const renameStage = async (stage: string, path: string): Promise<boolean> => {
+    const from = split(stage);
+    const to = split(path);
+    return inDir(from.parts, false, async (dir) => {
+      const file = await dir.getFileHandle(from.name);
+      if (typeof file.move !== 'function') return false;
+      const move = file.move.bind(file);
+      const target = await dirOf(to.parts, true);
+      return whileHeld(async () => {
+        try {
+          await move(target, to.name);
+          return true;
+        } catch (e) {
+          if ((e as { name?: string })?.name === 'NoModificationAllowedError') throw e;
+          return false;
+        }
+      });
+    });
   };
   return {
     async stage(path, empty) {
-      const fs = new OpfsFs((await root()) as unknown as FileSystemDirectoryHandle);
       // Internal, outside the mounted user profile. Unique across Workers/tabs.
       const stage = `${STAGE_DIR}/${crypto.randomUUID()}`;
-      const source = empty ? new Uint8Array() : await fs.read('/' + path);
+      const source = empty ? null : await readFile(path);
       // the lock is taken before the file is made, so a sweep never finds an unlocked stage that is being made
       await holdStage(stage);
       try {
-        await fs.write('/' + stage, source);
+        if (source) await writeFile(stage, source);
+        else {
+          // an empty stage is a new empty file: no writable is opened for it
+          const { parts, name } = split(stage);
+          await inDir(parts, true, (dir) => dir.getFileHandle(name, { create: true }));
+        }
         return stage;
       } catch (e) {
         // the write's error is the one thrown: a stage that stays behind is swept by the next session
@@ -353,20 +456,26 @@ export function opfsStreamStore(
       }
     },
     async publish(stage, path) {
-      const fs = new OpfsFs((await root()) as unknown as FileSystemDirectoryHandle);
-      // createWritable publishes on close, and abort leaves the destination intact.
-      // OpfsFs.write streams the Blob in bounded chunks, including on browsers without move().
-      await fs.write('/' + path, await fs.read('/' + stage));
+      // a rename replaces the file in one step and moves no bytes; the copy below is the fallback for a browser that has no file rename
+      if (await renameStage(stage, path)) {
+        releaseHold(stage);
+        return true;
+      }
+      await writeFile(path, await readFile(stage));
+      return false;
     },
     async open(path, create) {
-      const parts = path.split('/');
-      const name = parts.pop() as string;
-      const dir = await dirOf(parts, create);
-      const file = await dir.getFileHandle(name, { create });
-      return whileHeld(() => file.createSyncAccessHandle());
+      const { parts, name } = split(path);
+      return inDir(parts, create, async (dir) => {
+        const file = await dir.getFileHandle(name, { create });
+        return whileHeld(() => file.createSyncAccessHandle());
+      });
     },
     async remove(path) {
       await removePath(path);
+    },
+    forget(path) {
+      dropDirs(path);
     },
     /** removes the stages that no lock holds: the saves of a session that ended before its stage was published or discarded (a stage another tab or Worker holds is kept) */
     async sweepStages() {
@@ -393,12 +502,19 @@ export function opfsStreamStore(
   };
 }
 
-/** the part of an OPFS directory handle the store uses */
+/** the part of an OPFS directory handle the store uses; `resolve` is the browser's FileSystemDirectoryHandle.resolve: the names from this directory down to `descendant` as they are now (null when it is not below this directory) */
 export interface OpfsDirLike {
   getDirectoryHandle(name: string, o?: { create?: boolean }): Promise<OpfsDirLike>;
-  getFileHandle(name: string, o?: { create?: boolean }): Promise<{ createSyncAccessHandle(): Promise<OpfsSyncHandle> }>;
+  getFileHandle(name: string, o?: { create?: boolean }): Promise<OpfsFileLike>;
   removeEntry(name: string): Promise<void>;
   entries?(): AsyncIterable<[string, unknown]>;
+  resolve?(descendant: OpfsDirLike): Promise<string[] | null>;
+}
+
+/** the part of an OPFS file handle the store uses; `move` is the browser's rename of a file (FileSystemHandle.move), where the browser has it */
+export interface OpfsFileLike {
+  createSyncAccessHandle(): Promise<OpfsSyncHandle>;
+  move?(dir: OpfsDirLike, name: string): Promise<void>;
 }
 
 export interface OpfsEntry {
@@ -563,12 +679,16 @@ export class OpfsUserFiles {
     this.entries[id] = undefined;
   }
 
-  /** a file or directory tree removed by a profile change: the open handles under it are closed (a handle refuses the removal), `removeOpfs` removes it, and then its entries are forgotten */
-  async removeTree(guestPath: string, removeOpfs: () => Promise<void>): Promise<void> {
+  /** a file or directory tree removed by a profile change: the open handles under it are closed (a handle refuses the removal), `removeOpfs` removes it (the store's directory handles at and under `path` are dropped after it, even when it fails), and then its entries are forgotten */
+  async removeTree(guestPath: string, path: string, removeOpfs: () => Promise<void>): Promise<void> {
     const key = guestPath.toLowerCase();
     const mounted = [...this.ids].filter(([k]) => k === key || k.startsWith(key + '\\'));
     for (const [, id] of mounted) this.pool.close(this.entries[id]!.path);
-    await removeOpfs();
+    try {
+      await removeOpfs();
+    } finally {
+      this.store.forget(path);
+    }
     for (const [, id] of mounted) {
       const entry = this.entries[id]!;
       await this.discardStage(entry.path);
@@ -603,6 +723,8 @@ export class OpfsUserFiles {
       }
       return false;
     }
+    // the directory handles cached under the old path would reach the moved directory
+    this.store.forget(old.path);
     for (const [id, entry] of updates) {
       this.ids.delete(entry.guestPath.toLowerCase());
       const next = {
@@ -693,29 +815,41 @@ export class OpfsUserFiles {
     const stage = this.staged.get(path);
     if (stage === undefined) return;
     let size: number;
+    let renamed: boolean;
     try {
+      // the stage is flushed only when bytes were written since its last flush (the guest's flush, op 3, is one): the rename must not publish bytes that are not on disk.
+      // A stage the cap evicted was closed by the eviction, which commits it: it is reopened here for its size alone
       size = await this.pool.using(stage, () => {
-        this.pool.flush(stage);
+        if (this.pool.isUnflushed(stage)) this.pool.flush(stage);
         return this.pool.size(stage);
       });
       this.pool.close(stage);
-      await this.store.publish(stage, path);
+      renamed = await this.store.publish(stage, path);
     } catch (e) {
       this.failed.add(path);
       this.unpublishable.add(path);
       throw e;
     }
     this.touch(path, size);
-    await this.discardStage(path);
+    // a renamed stage is no longer at its path: there is nothing to remove
+    if (renamed) this.dropStage(path);
+    else await this.discardStage(path);
   }
 
-  private async discardStage(path: string): Promise<void> {
+  /** forgets the save of `path` and returns its stage: the caller removes the stage, or knows it is gone */
+  private dropStage(path: string): string | undefined {
     this.refusedSaves.delete(path);
     const stage = this.staged.get(path);
-    if (stage === undefined) return;
+    if (stage === undefined) return undefined;
     this.staged.delete(path);
     this.failed.delete(path);
     this.unpublishable.delete(path);
+    return stage;
+  }
+
+  private async discardStage(path: string): Promise<void> {
+    const stage = this.dropStage(path);
+    if (stage === undefined) return;
     // Cleanup cannot turn a successfully published save into a failed one.
     await this.pool.remove(stage).catch((e: unknown) => this.cleanupFailed(stage, e));
   }
