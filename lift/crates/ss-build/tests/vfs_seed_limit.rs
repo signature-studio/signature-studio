@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The start-up of the seeding neither reads nor hashes a file of the list (#1345), so the SHA-256 field is all zeros here and is never checked.
 const SHA256_UNCHECKED: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -189,5 +189,47 @@ fn a_seed_file_with_a_modification_time_keeps_it() {
     assert!(
         stdout.contains("wt 133444736000000000"),
         "a seed file with mtime 1700000000 must keep it (133444736000000000):\n{stdout}",
+    );
+}
+
+/// Issue #3295: 30,000 seed rows in one directory are all put. The time of the seeding is printed for the report and is not checked.
+#[test]
+fn thirty_thousand_seed_rows_in_one_directory_are_all_put() {
+    const ROWS: usize = 30_000;
+    let dir = scratch("thirty-thousand");
+    let root = fs::canonicalize(&dir.0).expect("canonicalize the scratch directory");
+    let bin = compile_harness(&root);
+
+    let mut rows = String::new();
+    for i in 0..ROWS {
+        let name = format!("part-{i:05}.bin");
+        fs::write(root.join(&name), [0u8]).expect("create the host file");
+        rows.push_str(&format!(
+            "C:\\Program Files\\Shared\\{name}\t{name}\t{SHA256_UNCHECKED}\n"
+        ));
+    }
+    let list = root.join("seed.tsv");
+    fs::write(&list, rows).expect("write the seed list");
+
+    let started = Instant::now();
+    let run = Command::new(&bin)
+        .env("SS_VFS_SEED", &list)
+        .env("SS_VFS_SEED_ROOT", &root)
+        .output()
+        .expect("run the vfs_seed harness");
+    eprintln!(
+        "vfs seed of {ROWS} rows in one directory: {:.3} s",
+        started.elapsed().as_secs_f64()
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "the seeding of {ROWS} rows must finish (status {:?}):\nstderr:\n{stderr}",
+        run.status,
+    );
+    assert!(
+        stdout.contains("vfs seed: done, 30000 files"),
+        "the seeding must put all {ROWS} rows:\nstderr:\n{stderr}",
     );
 }

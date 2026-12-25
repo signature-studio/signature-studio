@@ -19,7 +19,7 @@
  *               by name before the guest runs; a mismatch stops the run by name at that read.
  * Decision 0129 (PROVISIONAL, an extension of this mechanism): a line whose guest path ends with a backslash and whose two other fields are both the single character '-' makes the directory (and the
  * directories above it) without any file in it: the installed product has directories that hold files this list does not give, and the guest looks at the directory itself (GetFileAttributesW,
- * FindFirstFileW). The limit of entries is VS_MAX_ENTRIES (4,096 since #1605; 2,048 since decision 0129; it was 256).
+ * FindFirstFileW). The limit of entries is VS_MAX_ENTRIES (32,768 since #3295; 4,096 since #1605; 2,048 since decision 0129; it was 256).
  * Success prints "vfs seed:" lines on stdout. Any failure prints "vfs-seed: ..." on stderr and vfs_seed_from_env() returns -1 (the
  * caller exits 2 before the guest runs).
  *
@@ -43,7 +43,7 @@
 #define VFS_SEED_ENV "SS_VFS_SEED"
 #define VFS_SEED_ROOT_ENV "SS_VFS_SEED_ROOT"
 
-#define VS_MAX_ENTRIES 4096   /* #1605: was 2048 (the second wave's Data makes about 2,190 rows); decision 0129: was 256 */
+#define VS_MAX_ENTRIES 32768   /* #3295: was 4096 (the entries are held at the number of rows of the list, vs_count_rows); #1605: was 2048 (the second wave's Data makes about 2,190 rows); decision 0129: was 256 */
 #define VS_MAX_FILE_BYTES (UINT64_C(128) << 20)   /* #2893: was 64 MiB; the shared core of an external plugin (HeartCore.core_64) is 76,642,304 B */
 #define VS_GUEST_MAX 259        /* UTF-16 code units of a guest path (decision 0178: the list is UTF-8, so a path of up to 259 units can take 3 bytes per unit) */
 #define VS_GUEST_BYTES (VS_GUEST_MAX * 3 + 1)
@@ -272,7 +272,23 @@ static int vs_read_host(const char *list, unsigned line, vs_entry *e)
     return 0;
 }
 
-static int vs_parse(const char *list, vs_entry *ent, size_t *count)
+/* The rows of the list, counted as vs_parse counts them (0 when the list cannot be read: vs_parse then fails). */
+static size_t vs_count_rows(const char *list)
+{
+    FILE *f = fopen(list, "r");
+    char buf[VS_LINE_MAX];
+    size_t rows = 0;
+    if (!f) return 0;
+    while (fgets(buf, sizeof buf, f)) {
+        size_t len = strlen(buf);
+        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) len--;
+        if (len > 0 && buf[0] != '#') rows++;
+    }
+    fclose(f);
+    return rows;
+}
+
+static int vs_parse(const char *list, vs_entry *ent, size_t cap, size_t *count)
 {
     FILE *f = fopen(list, "r");
     char buf[VS_LINE_MAX];
@@ -291,9 +307,9 @@ static int vs_parse(const char *list, vs_entry *ent, size_t *count)
         }
         while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = 0;
         if (len == 0 || buf[0] == '#') continue;
-        if (n == VS_MAX_ENTRIES) {
+        if (n == cap) {
             fclose(f);
-            return vs_fail(list, line, "more than %d entries", VS_MAX_ENTRIES);
+            return vs_fail(list, line, "more than %zu entries", cap);
         }
         t1 = strchr(buf, '\t');
         t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
@@ -500,11 +516,13 @@ static int vs_put_lazy_file(const char *list, vs_entry *e, size_t *ndirs)
 
 static int vs_run(const char *list)
 {
-    vs_entry *ent = calloc(VS_MAX_ENTRIES, sizeof *ent);
-    size_t n = 0, i, ndirs = 0;
+    size_t cap = vs_count_rows(list), n = 0, i, ndirs = 0;
+    vs_entry *ent;
     int rc = -1;
+    if (cap > VS_MAX_ENTRIES) cap = VS_MAX_ENTRIES;
+    ent = calloc(cap ? cap : 1, sizeof *ent);
     if (!ent) return vs_fail(list, 0, "out of memory");
-    if (vs_parse(list, ent, &n) != 0) goto done;
+    if (vs_parse(list, ent, cap, &n) != 0) goto done;
     for (i = 0; i < n; i++)   /* #1345: every host file is looked at before the first file is put, so a refused list writes nothing */
         if (!ent[i].is_dir && !ent[i].is_lazy && vs_host_check(list, &ent[i]) != 0) goto done;
     for (i = 0; i < n; i++) {
@@ -543,7 +561,7 @@ static int vs_run(const char *list)
     printf("vfs seed: done, %zu files, %zu directories created\n", n, ndirs);
     rc = 0;
 done:
-    for (i = 0; i < VS_MAX_ENTRIES; i++) free(ent[i].data);
+    for (i = 0; i < cap; i++) free(ent[i].data);
     free(ent);
     return rc;
 }

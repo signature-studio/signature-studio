@@ -16,7 +16,7 @@
 #include <unistd.h>
 
 #define VL_MAX_STREAMS 16u   /* streams one index may have */
-#define VL_REG_MAX 4096u     /* streams the volume holds (ss_vfs.c LAZY_MAX_STREAMS): the index streams and one per file row of the seed list (#1345; 472 rows before the 109 of Sytrus's Data, #1414; #1605: about 2,120 file rows with the second wave's Data) */
+#define VL_REG_MAX 32768u     /* streams the volume holds (ss_vfs.c LAZY_MAX_STREAMS): the index streams and one per file row of the seed list (#3295: was 4096, the test of vfs_seed_limit.rs seeds 30,000 file rows; #1345; 472 rows before the 109 of Sytrus's Data, #1414; #1605: about 2,120 file rows with the second wave's Data) */
 #define VL_MAX_ENTRIES 65536u
 #define VL_MAX_CHUNK (UINT64_C(8) << 20)
 #define VL_MAX_INDEX_BYTES (UINT64_C(16) << 20)
