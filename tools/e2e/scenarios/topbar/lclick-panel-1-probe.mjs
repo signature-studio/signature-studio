@@ -5,6 +5,11 @@
 // After 1200 ms the picture is taken again (the new windows are still open): the part's changed pixels (and those that do not count as self-moving), and the whole picture's changed pixels. Then the new windows are closed.
 // The left button's input is not counted: lift/runtime writes an input line for the right button only (ss_input.c note_rbutton), so the press has no input line in the increment.
 // ok needs the part found with an area and the engine engine-idle; the result does not change ok.
+// Issue #3319 (DPR 2 only, after the centre click): a grid of left clicks over the part's rectangle, every GRID_STEP guest px from GRID_EDGE px inside its edges (344x82: 34 x 8 = 272 points).
+// Each point: the part's picture before the press, guest.click, WAIT_MS, the increment (received: the part's own WM_LBUTTONDOWN in line), the picture (the part's changed pixels that do not move by themselves)
+// and the new windows, which are closed after the point (a window that stays open is taken into the base, so it is not new again at the next point). The grid is a diagnosis: ok does not take it,
+// and a throw ends the grid at that point and is recorded. The grid needs GRID_NEED_MS (2404 s measured for 272 points, with a margin): it runs only when the row's budget (--budget) has that much left,
+// and is noted as not run (skipped: true, no point pressed) otherwise; without --budget it always runs. ok is read from the engine state before the grid, so the grid does not change it.
 import { defineScenario } from '../../lib/scenario.mjs';
 import { absoluteRect } from '../../lib/dump.mjs';
 import { MAIN_FORM, closeNew, newWindows, openLids, picture, windowTable } from '../../lib/common.mjs';
@@ -15,6 +20,9 @@ import { changedCount, clipRect } from '../../lib/picture.mjs';
 const SLUG = 'tquickedittoolbarpanel';
 const SELF_GAP_MS = 1000;
 const WAIT_MS = 1200;
+const GRID_STEP = 10;
+const GRID_EDGE = 5;
+const GRID_NEED_MS = 2700000;
 const WNDPROC_MAX = 60;
 const LINE_CHARS = 180;
 const COUNT_LINE_CHARS = 400;
@@ -147,8 +155,98 @@ function pixelReport(idle1, idle2, before, after, r) {
   return { self: selfCount, changed, notSelf, whole: changedCount(before, after, { x: 0, y: 0, w: before.w, h: before.h }) };
 }
 
-/** one display: the part's place, the holders of its centre, the two idle pictures and the baseline, the left click with the trace on, the counts of the increment, the new windows (closed after the record) */
-async function probe(guest, log) {
+/** the grid offsets along one side (guest px): 5, 15, 25, ... while below size - GRID_EDGE (344 wide: 5..335, 34 columns; 82 high: 5..75, 8 rows); none when the side is 10 px or less */
+function gridOffsets(size) {
+  const out = [];
+  for (let o = GRID_EDGE; o < size - GRID_EDGE; o += GRID_STEP) out.push(o);
+  return out;
+}
+
+/** the grid points of a rectangle (guest px), row by row; none when a side has no offset */
+function gridPoints(r) {
+  const xs = gridOffsets(r.w), ys = gridOffsets(r.h);
+  return ys.flatMap((dy) => xs.map((dx) => ({ x: r.x + dx, y: r.y + dy })));
+}
+
+/** one grid point: the part's picture before the press, a left click there (guest.click), WAIT_MS after it the increment and the picture; then the new windows, closed when there are any */
+async function gridPoint(guest, hit, rect, idle1, idle2, base, p) {
+  const before = await picture(guest);
+  const from = await mark(guest);
+  await guest.click(p.x, p.y);
+  await sleep(WAIT_MS);
+  const inc = await increment(guest, from);
+  const counts = tally(inc.lines, hit.lid);
+  const after = await picture(guest);
+  const pixels = pixelReport(idle1, idle2, before, after, rect);
+  const fresh = await newWindows(guest, base);
+  const opened = [...fresh.pops, ...fresh.others];
+  if (opened.length > 0) {
+    for (const w of await closeNew(guest, base)) base.add(w.lid);
+  }
+  return {
+    x: p.x, y: p.y,
+    received: counts.down.partIn > 0,
+    changed: pixels === null ? null : pixels.notSelf,
+    windows: opened.map((w) => w.lid),
+    lines: inc.received,
+    lost: inc.lost,
+  };
+}
+
+/** the grid scan (DPR 2 only; it runs when the row's budget has GRID_NEED_MS left, and always without --budget): one gridPoint per point, row by row; the scan's note and row (a row per scan, not judged). A throw ends the scan at that point and is recorded; a scan that does not run is noted (skipped: true) */
+async function scanGrid(guest, hit, rect, idle1, idle2, log, budget) {
+  const points = gridPoints(rect);
+  const head = `${SLUG} (DPR 2, lid ${hit.lid})`;
+  if (!budget.canStart(GRID_NEED_MS)) {
+    const leftMs = Math.max(0, Math.round(budget.remainingMs()));
+    const note = `${head} grid (rect ${rect.x},${rect.y} ${rect.w}x${rect.h}): not run (the row's budget has ${leftMs} ms left, the grid needs ${GRID_NEED_MS} ms); points ${points.length}, none pressed`;
+    log(note);
+    return { note, row: { part: SLUG, grid: true, dpr: 2, lid: hit.lid, rect, step: GRID_STEP, edge: GRID_EDGE, points: points.length, scanned: 0, skipped: true, leftMs, needMs: GRID_NEED_MS } };
+  }
+  const cols = gridOffsets(rect.w).length;
+  const t0 = Date.now();
+  const done = [];
+  let base = null;
+  let threw = null;
+  try {
+    base = await openLids(guest);
+    log(`${head} grid: ${points.length} points, every ${GRID_STEP} px from ${GRID_EDGE} px inside the edges of ${rect.x},${rect.y} ${rect.w}x${rect.h}`);
+    for (const p of points) {
+      const r = await gridPoint(guest, hit, rect, idle1, idle2, base, p);
+      done.push(r);
+      if ((r.changed ?? 0) > 0 || r.windows.length > 0) {
+        log(`${head} grid ${r.x},${r.y}: picture changed ${r.changed ?? 'no count (size changed)'}, windows opened ${r.windows.join(', ') || 'none'}`);
+      }
+      if (done.length % cols === 0) {
+        log(`${head} grid: ${done.length}/${points.length} points, received ${done.filter((q) => q.received).length}, ${Date.now() - t0} ms`);
+      }
+    }
+  } catch (e) {
+    threw = String(e?.message ?? e).slice(0, 200);
+  }
+  const left = base === null ? [] : await closeNew(guest, base).catch(() => []);
+  const ms = Date.now() - t0;
+  const received = done.filter((r) => r.received).length;
+  const pictureAt = done.filter((r) => (r.changed ?? 0) > 0).length;
+  const windowAt = done.filter((r) => r.windows.length > 0).length;
+  const changed = done.filter((r) => (r.changed ?? 0) > 0 || r.windows.length > 0);
+  const noCount = done.filter((r) => r.changed === null).length;
+  const note = `${head} grid (rect ${rect.x},${rect.y} ${rect.w}x${rect.h}, every ${GRID_STEP} px, ${GRID_EDGE} px inside the edges): points ${points.length}, scanned ${done.length}, received ${received} (own WM_LBUTTONDOWN in line); `
+    + `picture changed at ${pictureAt} points, window opened at ${windowAt} points, changed at ${changed.length} points`
+    + `${noCount > 0 ? `; picture size changed at ${noCount} points (no pixel count)` : ''}; `
+    + `${threw ? `threw at point ${done.length + 1} (${threw}); ` : ''}`
+    + `new windows open after the scan: ${left.map((w) => `lid ${w.lid} ${w.cls} "${w.title}"`).join(', ') || 'none'}; elapsed ${ms} ms`;
+  const row = {
+    part: SLUG, grid: true, dpr: 2, lid: hit.lid, rect, step: GRID_STEP, edge: GRID_EDGE,
+    points: points.length, scanned: done.length, received, threw, ms,
+    changed: changed.map((r) => ({ x: r.x, y: r.y, changed: r.changed, windows: r.windows })),
+    detail: done,
+  };
+  return { note, row };
+}
+
+/** one display: the part's place, the holders of its centre, the two idle pictures and the baseline, the left click with the trace on, the counts of the increment, the new windows (closed after the record), the engine state (read before the grid scan), and at DPR 2 the grid scan */
+async function probe(guest, log, budget) {
   const spec = partOf(SLUG);
   const t = await windowTable(guest);
   const hit = findPart(t, spec);
@@ -159,7 +257,7 @@ async function probe(guest, log) {
     const why = !hit ? 'not in the window table' : rect === null ? 'no absolute rectangle' : `面積なし (${rect.w}x${rect.h})`;
     const note = `${label} (DPR ${dpr}): ${why}; no left click is made`;
     log(note);
-    return { found: false, note, row: { part: SLUG, found: false, lid: hit ? hit.lid : null, cls: spec.cls, n: spec.n, rect, dpr } };
+    return { found: false, note, row: { part: SLUG, found: false, lid: hit ? hit.lid : null, cls: spec.cls, n: spec.n, rect, dpr }, engineState: (await guest.state())?.state ?? null };
   }
   const c = { x: Math.floor(rect.x + rect.w / 2), y: Math.floor(rect.y + rect.h / 2) };
   const holders = holdersOf(t, c);
@@ -183,6 +281,7 @@ async function probe(guest, log) {
   const fresh = await newWindows(guest, base);
   const opened = [...fresh.pops, ...fresh.others];
   const left = await closeNew(guest, base);
+  const engineState = (await guest.state())?.state ?? null;
 
   const head = `${SLUG} (DPR ${dpr}, lid ${hit.lid})`;
   const spanText = counts.span === null
@@ -208,21 +307,27 @@ async function probe(guest, log) {
     wndproc: leftLines.slice(0, WNDPROC_MAX),
     createWindow: inc.lines.filter((l) => l.startsWith('window-api: CreateWindow')).map(short),
   };
-  return { found: true, note, row };
+  const grid = dpr === 2 ? await scanGrid(guest, hit, rect, idle1, idle2, log, budget) : null;
+  return { found: true, note, row, grid, engineState };
 }
 
 export default defineScenario({
   id: 'topbar/lclick-panel-1-probe',
   covers: [],
   displays: ['4k-dpr1', '4k-dpr2'],
-  async run({ guest, log }) {
+  async run({ guest, log, budget }) {
     let res;
     try {
-      res = await probe(guest, log);
+      res = await probe(guest, log, budget);
     } finally {
       await guest.ev('window.__app.windowApiTrace(false)');
     }
-    const engineState = (await guest.state())?.state ?? null;
-    return { ok: res.found && engineState === 'engine-idle', engineState, notes: [res.note], results: [res.row] };
+    const grid = res.grid ?? null;
+    return {
+      ok: res.found && res.engineState === 'engine-idle',
+      engineState: res.engineState,
+      notes: [res.note, ...(grid ? [grid.note] : [])],
+      results: [res.row, ...(grid ? [grid.row] : [])],
+    };
   },
 });
