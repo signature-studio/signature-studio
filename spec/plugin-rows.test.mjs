@@ -278,6 +278,14 @@ try {
     [`ildsp_x64.dll\tlift/out-plugins/ildsp_x64.dll\t${ildsp?.[2]}`]);
   ok('共有 DLL: ildsp_x64.dll の抽出プレフィックスを維持する', prefixes.includes('Shared\\ildsp_x64.dll'), true);
   ok('共有 DLL: ILVideo_x64.dll は合成モジュール(ss_modules.c の配列)に載る', synthetic.has('ilvideo_x64.dll'), true);
+  // ILVideo_x64.dll(Issue #3218): 内蔵の取り出し一覧の完全なパスの行。大きさと SHA-256 は、インストーラの表と寸法の表で同じ値(取り出し木の実物は作業枝では確かめない)
+  const ILVIDEO_GUEST = 'Shared\\ffmpeg\\x64\\ILVideo_x64.dll';
+  const ILVIDEO_SHA = '82ab852157998e8809633c8f8997c398a34acf6dfdacc4c483852acbee719c55';
+  const ilvideoInstaller = inventory.find(([guest]) => guest === ILVIDEO_GUEST);
+  const ilvideoImage = readRepo('inputs/plugin-image-sizes.tsv').split(/\r?\n/).map((l) => l.split('\t')).find((c) => c[3] === ILVIDEO_GUEST);
+  ok('ILVideo_x64.dll(#3218): 内蔵の取り出し一覧に、完全なパスの行が在る', prefixes.includes(ILVIDEO_GUEST), true);
+  ok('ILVideo_x64.dll(#3218): インストーラの表の大きさ・SHA-256 は 1329152 B・82ab8521...', [Number(ilvideoInstaller?.[1]), ilvideoInstaller?.[2]], [1329152, ILVIDEO_SHA]);
+  ok('ILVideo_x64.dll(#3218): 寸法の表の SHA-256・大きさは、インストーラの表と一致する', [ilvideoImage?.[0], Number(ilvideoImage?.[1])], [ILVIDEO_SHA, 1329152]);
   // beat_tracker・DelZip64・REX は lift しない(lift/plugins の行は無い)。固定 seed 行は @lazy-file: で、起動の seed パックには入らず、pack.args の --lazy-file が配信する。
   // 抽出は --seed(固定行の guest 路を install tree から引く)の 1 回だけで、ci/extract-dlls.tsv には重複させない。
   // 要求表に無く、配置されると VFS に実物として見える。フルパスの LoadLibrary は lift されない実物として ss_stop で止まる(ss_load.c の境界 (b))。到達は計測していない
