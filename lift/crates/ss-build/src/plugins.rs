@@ -35,10 +35,11 @@ const EXTRA_IMPORTS: &str = "lift/harness/seeds/ship6-imports.txt";
 const HOOK_EXISTING: &str = "lift/harness/hooks/sigengine-delphi-effect-hook-points.txt";
 const XMOD_DIR: &str = "lift/out-app/xmod";
 const ALIGN: u64 = 0x1_0000;
-/// The end of the image area (Issue #1573, from 0x3AFD_0000 of Issue #1379): 0x48000000 (1,207,959,552 B). The images are at the bases of BASES_TABLE
-/// (Issue #2244), and a new image is appended after its end (the room for the external DLLs of Issue #1573: image area B1). Must be the --global-base
-/// of link.rsp (the test the_global_base_is_the_one_of_the_link).
-const GLOBAL_BASE: u64 = 0x4800_0000;
+/// The end of the image area (Issue #1573, from 0x3AFD_0000 of Issue #1379): 0x48500000 (1,213,202,432 B). Issue #3376 widened it from 0x48000000 by
+/// 5 MiB, the room of the built-in DLLs that the table does not have (the test the_built_in_dlls_outside_the_table_fit_the_image_area). The images are
+/// at the bases of BASES_TABLE (Issue #2244), and a new image is appended after its end (the room for the external DLLs of Issue #1573: image area B1).
+/// Must be the --global-base of link.rsp (the test the_global_base_is_the_one_of_the_link).
+const GLOBAL_BASE: u64 = 0x4850_0000;
 const FLENGINE_PE: &str = "binaries/win64/FLEngine_x64.dll";
 /// The sizes that bound the number of modules (realmods): the runtime's table, the handles of the cursor, and the harness's arrays.
 const LIMITS: [(&str, &str); 3] = [
@@ -2606,7 +2607,7 @@ mod tests {
             row("a.a", "0xc1e0000", "65536")
         ))
         .is_err());
-        assert!(parse_bases(&format!("{head}{}", row("a.a", "0x47ff0000", "131072"))).is_err());
+        assert!(parse_bases(&format!("{head}{}", row("a.a", "0x484f0000", "131072"))).is_err());
         assert!(parse_bases(&format!("{head}{}", row("a.a", "0xc1d0000", "0"))).is_err());
     }
 
@@ -2921,6 +2922,61 @@ mod tests {
                 .any(|l| l == format!("--initial-memory={}", GLOBAL_BASE + 128 * 1024 * 1024)),
             "link.rsp must have --initial-memory = GLOBAL_BASE + 128 MiB"
         );
+    }
+
+    /// Issue #3376: the built-in DLLs that the table does not have are the installer's DLL rows less Data, the first wave, the folders of
+    /// inputs/vfx-deferred.tsv, the table's own DLLs and their aliases (the same SHA-256 as a table image, so they share its image). Each is packed
+    /// after the table's end at its SizeOfImage (inputs/plugin-image-sizes.tsv, by SHA-256) aligned up, and the packed images end below GLOBAL_BASE.
+    /// The list is read from the inputs, so no DLL is named here, and an exclusion list is not needed. The image area grows by 80 MiB at most.
+    #[test]
+    fn the_built_in_dlls_outside_the_table_fit_the_image_area() {
+        const {
+            assert!(
+                GLOBAL_BASE <= 0x4800_0000 + 0x0500_0000,
+                "the image area grows by 80 MiB at most"
+            );
+        }
+        assert_eq!(GLOBAL_BASE % ALIGN, 0);
+        let table = parse_bases(include_str!("../../../../inputs/plugin-bases.tsv")).unwrap();
+        let classes = installer_classes();
+        let deferred = deferred_folders();
+        let table_guests: BTreeSet<String> = table.iter().map(|r| r.guest.to_lowercase()).collect();
+        let table_shas: BTreeSet<String> = classes
+            .iter()
+            .filter(|(g, _, _)| table_guests.contains(&g.to_lowercase()))
+            .map(|(_, _, sha)| sha.clone())
+            .collect();
+        let sizes_text = include_str!("../../../../inputs/plugin-image-sizes.tsv");
+        let mut seen = BTreeSet::new();
+        let mut named: Vec<(String, u64)> = Vec::new();
+        for (guest, _, sha) in &classes {
+            let lower = guest.to_lowercase();
+            if !lower.ends_with(".dll")
+                || lower.split('\\').nth(4) == Some("data")
+                || first_wave_folder(guest)
+                || deferred.contains(&folder_of(guest).to_lowercase())
+                || table_guests.contains(&lower)
+                || table_shas.contains(sha)
+                || !seen.insert(sha.clone())
+            {
+                continue;
+            }
+            let line = sizes_text
+                .lines()
+                .find(|l| l.split('\t').next() == Some(sha.as_str()))
+                .unwrap_or_else(|| panic!("{guest}: no SizeOfImage row"));
+            named.push((lower, line.split('\t').nth(2).unwrap().parse().unwrap()));
+        }
+        assert!(!named.is_empty());
+        let end = table.last().map(|r| r.base + r.aligned_size).unwrap();
+        let bases = assign_bases(0xC1CF000, &table, &named)
+            .expect("the built-in DLLs outside the table fit the image area after the table's end");
+        for (base, (key, size)) in bases.iter().zip(&named) {
+            assert!(
+                *base >= end && base + align_up(*size, ALIGN) <= GLOBAL_BASE,
+                "{key} is outside the image area after the table's end"
+            );
+        }
     }
 
     /// Issue #1573: the rows of modules.tsv may be 512 (the realmod table, the cursor handles, the main's arrays). The VirtualQuery table (VQ_MAX_IMAGES) is
