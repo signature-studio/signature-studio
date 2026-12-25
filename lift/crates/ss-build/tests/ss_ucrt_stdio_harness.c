@@ -814,6 +814,24 @@ static void check_seek_and_narrow_fopen(void)
     CHECK(ss_ucrt_errno() == 0);
 }
 
+/* _fdopen (python312.dll imports it from api-ms-win-crt-math-l1-1-0.dll): the FILE of a descriptor is its stream, so the FILE of the descriptor of an
+ * open file is that file. A descriptor that is not open is EBADF (9); a null mode and a mode that fopen rejects are EINVAL (22). */
+static void check_fdopen(void)
+{
+    uint64_t f, g;
+    int fd;
+
+    f = call4(ss_imp_fopen, A("C:\\fd.txt"), A("wb"), 0, 0);
+    CHECK(f != 0);
+    fd = (int)call4(ss_imp__fileno, f, 0, 0, 0);
+    g = call4(ss_imp__fdopen, (uint64_t)fd, A("wb"), 0, 0);
+    CHECK(g == f);
+    CHECK(call4(ss_imp__fdopen, 0x7f, A("rb"), 0, 0) == 0 && ss_ucrt_errno() == 9);
+    CHECK(call4(ss_imp__fdopen, (uint64_t)fd, 0, 0, 0) == 0 && ss_ucrt_errno() == 22);
+    CHECK(call4(ss_imp__fdopen, (uint64_t)fd, A("x"), 0, 0) == 0 && ss_ucrt_errno() == 22);
+    CHECK(call4(ss_imp_fclose, f, 0, 0, 0) == 0);
+}
+
 /* A file handle opened through the volume (the handle kernel32 and the CRT layer share). */
 static uint64_t open_handle(const char *path, unsigned rd, unsigned wr, unsigned disp)
 {
@@ -943,6 +961,7 @@ int main(void)
     check_narrow_open_and_stream_calls();
     check_temporary_removed_at_close();
     check_seek_and_narrow_fopen();
+    check_fdopen();
     check_umask_and_stat();
     check_profile_journal();
     check_descriptor_interop();

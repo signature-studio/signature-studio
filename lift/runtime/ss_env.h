@@ -119,6 +119,9 @@ uint16_t *ss_w_from_ascii(const char *s);
 
 /* The value of an environment variable, or NULL. `name` is NUL-terminated; names are compared without case. */
 const uint16_t *ss_env_get(const uint16_t *name);
+/* The generation of the block: it changes at each store and each deletion (SetEnvironmentVariableW, _wputenv, _wputenv_s), so a copy of the block
+ * taken at one generation is stale when the generation differs. */
+uint64_t ss_env_generation(void);
 
 /* kernel32!GetEnvironmentVariableW: DWORD GetEnvironmentVariableW(LPCWSTR lpName, LPWSTR lpBuffer, DWORD nSize). */
 void ss_imp_GetEnvironmentVariableW(void);

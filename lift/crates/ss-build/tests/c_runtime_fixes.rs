@@ -19529,7 +19529,10 @@ int main(void)
     R[1] = (uint64_t)(uintptr_t)table; R[2] = (uint64_t)(uintptr_t)(table + 3); ss_imp__initterm();
     CHECK(init_count == 11);
 
+    R[1] = 0; ss_imp__initialize_onexit_table(); CHECK((int32_t)R[0] == -1);
+    onexit[0] = onexit[1] = onexit[2] = UINT64_MAX;
     R[1] = (uint64_t)(uintptr_t)onexit; ss_imp__initialize_onexit_table(); CHECK(R[0] == 0);
+    CHECK(onexit[0] == 0 && onexit[1] == 0 && onexit[2] == 0);
     R[1] = (uint64_t)(uintptr_t)onexit; R[2] = (uint64_t)(uintptr_t)mark1; ss_imp__register_onexit_function(); CHECK(R[0] == 0);
     R[1] = (uint64_t)(uintptr_t)onexit; R[2] = (uint64_t)(uintptr_t)mark2; ss_imp__register_onexit_function(); CHECK(R[0] == 0);
     R[1] = (uint64_t)(uintptr_t)onexit; R[2] = (uint64_t)(uintptr_t)mark3; ss_imp__register_onexit_function(); CHECK(R[0] == 0);
@@ -19839,6 +19842,10 @@ int main(void)
     table[2] = (uint64_t)(uintptr_t)init_never;
     R[1] = (uint64_t)(uintptr_t)table; R[2] = (uint64_t)(uintptr_t)(table + 3); ss_imp__initterm_e();
     CHECK(R[0] == 7 && init_calls == 2);
+
+    R[1] = R[2] = (uint64_t)(uintptr_t)table;
+    ss_imp__initterm(); CHECK(init_calls == 2);
+    ss_imp__initterm_e(); CHECK(R[0] == 0 && init_calls == 2);
 
     /* The guest function leaves R[2] at 0 after each call: the table is still walked to its end (the end is read before the first call). */
     init_calls = 0;

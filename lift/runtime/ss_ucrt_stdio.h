@@ -72,6 +72,7 @@ void ss_imp___stdio_common_vsscanf(void);
 void ss_imp___stdio_common_vswscanf(void);
 void ss_imp__errno(void);
 void ss_imp_fopen(void);
+void ss_imp__fdopen(void);
 void ss_imp_fseek(void);
 void ss_imp__fseeki64(void);
 void ss_imp__ftelli64(void);

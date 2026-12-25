@@ -1438,6 +1438,46 @@ void ss_imp_fopen(void)
     R[0] = i < 0 ? 0 : file_token(i);
 }
 
+/* _fdopen(int fd rcx, const char *mode rdx) (python312.dll imports it from api-ms-win-crt-math-l1-1-0.dll): the FILE of a descriptor is its
+ * stream, the token that _fileno reads back. The page gives EBADF for a descriptor that is not open and EINVAL for a null mode; a mode that
+ * fopen rejects is EINVAL too. The page states no rule that the mode's access must match the one the descriptor was opened with, so none is
+ * checked. The stream is shared, so fclose on the FILE closes the descriptor, as the page says. */
+void ss_imp__fdopen(void)
+{
+    static const char api[] = "_fdopen";
+    int i = index_of_fd((int32_t)R[1]);
+    size_t ml = 0;
+    char *mode;
+    uint16_t *wm;
+    unsigned rd, wr, app, disp, temp;
+    int fmode, bom;
+
+    if (i < 0) {
+        last_errno = E_BADF;
+        R[0] = 0;
+        return;
+    }
+    if (R[2] == 0) {
+        last_errno = E_INVAL;
+        R[0] = 0;
+        return;
+    }
+    mode = guest_narrow(api, R[2], PATH_MAX_UNITS, &ml);
+    if (!mode) {
+        last_errno = E_INVAL;
+        i = -1;
+    } else {
+        wm = narrow_to_wide(api, mode, ml);
+        if (!fopen_access(wm, &rd, &wr, &app, &disp, &fmode, &temp, &bom)) {
+            last_errno = E_INVAL;
+            i = -1;
+        }
+        free(wm);
+        free(mode);
+    }
+    R[0] = i < 0 ? 0 : file_token(i);
+}
+
 /* setvbuf answers 0 and keeps no buffer: the writes reach the volume (or the engine's stderr) at once. */
 void ss_imp_setvbuf(void)
 {

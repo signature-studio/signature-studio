@@ -176,6 +176,8 @@ typedef struct {
 static ss_env_entry *env_v;
 static size_t env_n, env_cap;
 static int env_booted;
+/* Counts each store and each deletion, so that a copy of the block (the wide environment of ss_ucrt.c) can tell that it is stale. */
+static uint64_t env_gen;
 
 /* The standard variables of the session (the names of the Windows environment). The values are the virtual paths and the SHGetFolderPathW
  * answers of ss_env.h; the Windows values of OS, PATHEXT, NUMBER_OF_PROCESSORS and PROCESSOR_ARCHITECTURE are written here. */
@@ -235,6 +237,7 @@ static long env_find(const uint16_t *name, size_t nlen)
 static void env_store(uint16_t *name, size_t nl, uint16_t *value)
 {
     long i = env_find(name, nl);
+    env_gen++;
     if (i >= 0) {
         free(env_v[i].value);
         env_v[i].value = value;
@@ -324,6 +327,12 @@ const uint16_t *ss_env_get(const uint16_t *name)
     return i < 0 ? NULL : env_v[i].value;
 }
 
+uint64_t ss_env_generation(void)
+{
+    if (!env_booted) env_boot();
+    return env_gen;
+}
+
 /* The name rules come from MSDN (Environment Variables: the name cannot include '='). A NULL, empty or
  * '='-containing name is not defined by the GetEnvironmentVariableW / SetEnvironmentVariable pages and stops
  * the run. */
@@ -392,6 +401,7 @@ void ss_imp_SetEnvironmentVariableW(void)
         free(env_v[i].value);
         memmove(&env_v[i], &env_v[i + 1], (env_n - (size_t)i - 1) * sizeof env_v[0]);
         env_n--;
+        env_gen++;
         free(name);
         R[0] = 1;
         return;
