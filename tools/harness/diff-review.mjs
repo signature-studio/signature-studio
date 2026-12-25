@@ -524,6 +524,8 @@ const L141_BANNED_ADD_PATH_RES = [
   /^lift\/harness\/b2d1\//i,
   /^lift\/data\/prune-[^/]+\.tsv$/i,
   /^lift\/harness\/seeds\/[^/]*-seeds[^/]*\.txt$/i,
+  /^lift\/harness\/seeds\/hyb-U-[^/]+\.txt$/i,
+  /^lift\/harness\/seeds\/mt4-hyb-U-filter\.tsv$/i,
   /^lift\/plugins\/[^/]+\/seeds\.tsv$/i,
   /^lift\/plugins\/[^/]+\/rva-tables\.txt$/i,
   /^lift\/plugins\/[^/]+\/data\.tsv$/i,
@@ -533,21 +535,73 @@ const L141_BANNED_ADD_PATH_RES = [
 ];
 const L141_PLUGIN_TSV_RE = /^lift\/plugins\/[^/]+\/plugin\.tsv$/i;
 const L141_ARGS_FILE_RE = /^lift\/harness\/.+\.args$/i;
-const L141_HYB_ARGS_RE = /(?:^|\/)hyb-args\.tsv$/i;
+const L141_HARNESS_TSV_RE = /^lift\/harness\/(?:.+\/)?(?:hyb-args|modules)\.tsv$/i;
 const L141_PATCH_FLAG_RE =
-  /(?:^|\s)(--(?:seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds))(?:(?:=| +)(?!--)([^\s#]+))?/gi;
+  /(?:^|\s)(--(?:seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds|roots|select-file|rel-sites|hybrid-only))(?:(?:=| +)(?!--)([^\s#]+))?/gi;
 const L141_RVA_LIST_RE = /\brva:(0x[0-9a-f]+(?:,\s*0x[0-9a-f]+)*)/gi;
 const L141_OMIT_EQ_RE = /\bomit=(0x[0-9a-f]+(?:,\s*0x[0-9a-f]+)*)/gi;
 const L141_HEX_RE = /\b0x[0-9a-f]+\b/gi;
 const L141_DELPHI_CLASS_RE =
   /\b(TMIDIForm|TFruityLoopsMainForm|TPlugListForm|TQuickPopupMenuWindow|TMixerThread_ASIO|TSTBThread)\b/gi;
 const L141_TARGET_CODE_RE =
-  /(vital\.vst3|ilvideo|iltools|quickfontcache|blend2d|flengine|elastique|dsp_ippv2|python312)|(?<![A-Za-z])(serum|maximus)(?![A-Za-z])|(?<![A-Za-z0-9])(khs)(?![A-Za-z])/gi;
-const L141_FRUITY_LITERAL_RE = /(?<![A-Za-z])(fruity)(?![A-Za-z])/gi;
+  /(vital\.vst3|ilvideo|iltools|quickfontcache|blend2d|flengine|elastique|dsp_ippv2|python312)|(?<![A-Za-z0-9])(serum|maximus|khs|vocodex|lameenc|ilsvg|sytrus|luxeverb)(?![A-Za-z])/gi;
+const L141_FRUITY_LITERAL_RE = /(?<![A-Za-z0-9])(fruity)(?![A-Za-z])/gi;
+const L141_DLL_OR_VST3_LITERAL_RE =
+  /(?<![A-Za-z0-9_{}%$])([A-Za-z0-9][A-Za-z0-9._+-]*\.(?:dll|vst3))(?![A-Za-z0-9_])/gi;
+const L141_WINDOWS_SYSTEM_DLL_FAMILIES_RE =
+  /^(?:api-ms-win-[a-z0-9-]+|ext-ms-win-[a-z0-9-]+|windows\.[a-z0-9._-]+|(?:msvcr|msvcp|msvcm|vcruntime|vcomp|concrt|atl|mfc)\d+[a-z0-9_]*|d3d(?:x|compiler)?[0-9_a-z]*|xaudio[0-9_]+|xinput[0-9_a-z]*|x3daudio[0-9_]+|xapofx[0-9_]+|xactengine[0-9_]+|msxml[0-9]?)\.dll$/;
+const L141_WINDOWS_SYSTEM_DLLS = new Set(
+  [
+    'acledit aclui activeds actxprxy adsldp adsldpc advapi32 advpack amsi amstream apisetschema apphelp',
+    'appxdeploymentclient atl atlthunk atmlib authz avicap32 avifil32 avrt bcp47langs bcrypt bcryptprimitives',
+    'bluetoothapis browcli browseui cabinet cabview capi2032 cards cdosys cfgmgr32 clusapi colorcnv combase',
+    'comcat comctl32 comdlg32 coml2 compstui comsvcs connect coremessaging credui crtdll crypt32 cryptdlg',
+    'cryptdll cryptext cryptnet cryptowinrt cryptsp cryptui ctapi32 ctl3d32 d2d1 d3dim d3dim700 d3drm d3dxof',
+    'dataexchange davclnt dbgeng dbghelp dciman32 dcomp ddraw ddrawex devenum dhcpcsvc dhcpcsvc6 diasymreader',
+    'difxapi dinput dinput8 directmanipulation directml dispex dmband dmcompos dmime dmloader dmscript dmstyle',
+    'dmsynth dmusic dmusic32 dnsapi dplay dplayx dpnaddr dpnet dpnhpast dpnhupnp dpnlobby dpvoice dpwsockx',
+    'drmclien dsdmo dsound dsquery dssenh dsuiext dswave dwmapi dwrite dx8vb dxcore dxdiagn dxgi dxtrans dxva2',
+    'esent evr explorerframe faultrep fci fdi feclient fltlib fntcache fontsub fusion fwpuclnt gameux gamingtcui',
+    'gdi32 gdi32full gdiplus geolocation glu32 gpkcsp graphicscapture hal hid hlink hnetcfg hrtfapo httpapi',
+    'hvsimanagementapi ia2comproxy iccvid icm32 icmp icmui idndl ieframe ieproxy iertutil imagehlp imm32',
+    'inetcomm inetmib1 infosoft initpki inkobj inseng iphlpapi iprop ir50_32 itircl itss jscript jsproxy',
+    'kerberos kernel.appcore kernel32 kernelbase ksuser ktmw32 loadperf localspl localui logoncli lz32',
+    'magnification mapi32 mapistub mciavi32 mcicda mciqtz32 mciseq mciwave mf mf3216 mfasfsrcsnk mferror',
+    'mfh264enc mfmediaengine mfmp4srcsnk mfplat mfplay mfreadwrite mfsrcsnk mgmtapi midimap mlang mmcndmgr',
+    'mmdevapi mp3dmod mpr mprapi msacm32 msado15 msasn1 msauddecmft mscat32 mscms mscoree mscorwks msctf',
+    'msctfmonitor msctfp msdaps msdasql msdelta msdmo msdrm msftedit mshtml msi msident msimg32 msimsg msimtf',
+    'msisip msls31 msmpeg2vdec msnet32 mspatcha msports msrle32 mssign32 mssip32 mstask msttsengine msv1_0',
+    'msvcirt msvcp_win msvcrt msvcrt20 msvcrt40 msvcrtd msvfw32 msvidc32 msvproc mswsock mtxdm ncrypt nddeapi',
+    'netapi32 netcfgx netprofm netutils newdev ninput normaliz npmshtml npptools nsi ntdll ntdsapi ntprint',
+    'objsel odbc32 odbcbcp odbccp32 odbccu32 ole32 oleacc oleaut32 olecli32 oledb32 oledlg olepro32 olesvr32',
+    'olethk32 opcservices opencl opengl32 packager pdh photometadatahandler pidgen powrprof printui prntvpt',
+    'profapi propsys psapi pstorec pwrshplugin qasf qcap qdvd qedit qmgr qmgrprxy quartz query qwave rasapi32',
+    'rasdlg regapi resampledmo resutils riched20 riched32 rometadata rpcrt4 rsabase rsaenh rstrtmgr rtutils',
+    'rtworkq samlib sapi sas scarddlg scardsvr sccbase schannel schedsvc scrobj scrrun sechost secur32 security',
+    'sensapi serialui setupapi sfc sfc_os shcore shdoclc shdocvw shell32 shfolder shlwapi slbcsp slc snmpapi',
+    'softpub spoolss sppc srclient srvcli srvsvc sspicli sti strmdll svrapi sxs t2embed tapi32 taskschd tbs tdh',
+    'threadpoolwinrt traffic twain_32 twinapi.appcore tzres ucrtbase ucrtbased uianimation uiautomationcore',
+    'uiribbon unicows updspapi url urlmon user32 userenv usp10 utildll uxtheme vbscript vcomp vdmdbg version',
+    'vga virtdisk vssapi vulkan-1 w32skrnl wbemdisp wbemprox wdscore webservices websocket webview2loader wer',
+    'wevtapi wevtsvc wiaservc wimgapi win32u winbio winbrand windowscodecs windowscodecsext winfax wing32',
+    'winhttp wininet winmm winmmbase winnls32 winprint winrnr winscard winsta wintab32 wintrust wintypes winusb',
+    'wkscli wlanapi wlanui wldap32 wldp wmadmod wmasf wmi wmiutils wmp wmphoto wmvcore wmvdecod wnaspi32',
+    'wofutil wow32 wow64 wow64cpu wow64win wpc wpcap ws2_32 wsdapi wshbth wship6 wsnmp32 wsock32 wtsapi32 wuapi',
+    'wuaueng xmllite xolehlp xpsprint xpssvcs xtajit64',
+  ]
+    .join(' ')
+    .split(/\s+/)
+    .map((stem) => `${stem}.dll`),
+);
 const L141_SS_BUILD_GENERIC_FRUITY_RE =
   /(?:Plugins(?:\\+|\/)Fruity(?:(?:\\+|\/)(?:Effects|Generators)(?:\\+|\/)?)?|Installed(?:\\+|\/)(?:Effects|Generators)(?:\\+|\/)Fruity(?:\.nfo)?|Installed plugins\/(?:Effects|Generators)\/Fruity|^Fruity$)/g;
 const L141_CODE_OP_RE =
   /(?:;|[!=]==?|\b(?:strcmp|stricmp|_stricmp|strcasecmp|strncmp|strncasecmp|strstr|strcasestr|wcscmp|wcsicmp|_wcsicmp|wcsstr|memcmp|atom_named)\s*\(|\.(?:includes|startsWith|endsWith|indexOf|match|matchAll|test|contains|eq_ignore_ascii_case)\s*\()/;
+
+function isAllowedWindowsSystemDll(dllName = '') {
+  const lower = String(dllName ?? '').toLowerCase();
+  return L141_WINDOWS_SYSTEM_DLLS.has(lower) || L141_WINDOWS_SYSTEM_DLL_FAMILIES_RE.test(lower);
+}
 
 function collapseCAdjacentStrings(src = '') {
   let out = String(src ?? '');
@@ -752,11 +806,11 @@ function isL141BannedAddPath(file = '') {
 }
 
 function isL141ArgsOrPluginTsv(file = '') {
-  return L141_PLUGIN_TSV_RE.test(file) || L141_ARGS_FILE_RE.test(file) || L141_HYB_ARGS_RE.test(file);
+  return L141_PLUGIN_TSV_RE.test(file) || L141_ARGS_FILE_RE.test(file) || L141_HARNESS_TSV_RE.test(file);
 }
 
 function isL141CodeSourceFile(file = '') {
-  if (/^lift\/runtime\/[^/]+\.[ch]$/i.test(file)) return true;
+  if (/^lift\/runtime\/[^/]+\.(?:c|h|inc)$/i.test(file)) return true;
   if (
     /^lift\/crates\/.+\.rs$/i.test(file) &&
     !/^lift\/crates\/[^/]+\/tests\//i.test(file) &&
@@ -775,42 +829,44 @@ function isL141CodeSourceFile(file = '') {
 }
 
 function extractL141ArgsTokens(file, rawLine) {
-  const isTsv = L141_PLUGIN_TSV_RE.test(file) || L141_HYB_ARGS_RE.test(file);
+  const isPluginTsv = L141_PLUGIN_TSV_RE.test(file);
+  const isTsv = isPluginTsv || L141_HARNESS_TSV_RE.test(file);
   const trimmed = rawLine.trim();
   if (!trimmed || trimmed.startsWith('#')) return [];
-  if (L141_PLUGIN_TSV_RE.test(file) && /^key\tguest\t/i.test(rawLine)) return [];
+  if (isPluginTsv && trimmed.toLowerCase() === 'key\tguest\trole\tsha256\tsize\thook\targs\tomit') return [];
   const line = isTsv ? rawLine : rawLine.replace(/(?:^|\s)#.*$/, '');
+  const rowPrefix = isTsv ? `@${(rawLine.split('\t')[0] ?? '').trim().toLowerCase()}:` : '';
   const tokens = [];
   for (const m of line.matchAll(L141_PATCH_FLAG_RE)) {
     const flag = m[1].toLowerCase();
     const val = m[2] ? m[2].toLowerCase() : '';
-    tokens.push(val ? `${flag}=${val}` : flag);
+    tokens.push(`${rowPrefix}${val ? `${flag}=${val}` : flag}`);
   }
   for (const m of line.matchAll(L141_RVA_LIST_RE)) {
     for (const rva of m[1].split(',')) {
       const clean = rva.trim().toLowerCase();
-      if (clean) tokens.push(`rva:${clean}`);
+      if (clean) tokens.push(`${rowPrefix}rva:${clean}`);
     }
   }
   for (const m of line.matchAll(L141_OMIT_EQ_RE)) {
     for (const rva of m[1].split(',')) {
       const clean = rva.trim().toLowerCase();
-      if (clean) tokens.push(`omit:${clean}`);
+      if (clean) tokens.push(`${rowPrefix}omit:${clean}`);
     }
   }
-  if (L141_PLUGIN_TSV_RE.test(file)) {
+  if (isPluginTsv) {
     const cols = rawLine.split('\t');
     if (cols.length >= 6 && cols[5].trim().toLowerCase() === 'existing') {
-      tokens.push('hook:existing');
+      tokens.push(`${rowPrefix}hook:existing`);
     }
     if (cols.length >= 8) {
       const omitCol = cols[7].trim();
       if (omitCol && omitCol !== '-' && !/\bomit=0x/i.test(omitCol)) {
         const hexes = omitCol.match(L141_HEX_RE);
         if (hexes) {
-          for (const h of hexes) tokens.push(`omit:${h.toLowerCase()}`);
+          for (const h of hexes) tokens.push(`${rowPrefix}omit:${h.toLowerCase()}`);
         } else {
-          tokens.push(`omit:${omitCol.toLowerCase()}`);
+          tokens.push(`${rowPrefix}omit:${omitCol.toLowerCase()}`);
         }
       }
     }
@@ -1021,8 +1077,24 @@ function extractL141CodeTargets({ code, literals }, { isJs = false, isC = false,
   const tokens = [];
   const pushMatches = (src, re, prefix) => {
     for (const m of src.matchAll(re)) {
-      const hit = (m[1] ?? m[2] ?? m[3] ?? '').toLowerCase();
+      const hit = (m[1] ?? m[2] ?? '').toLowerCase();
       if (hit) tokens.push(`${prefix}:${hit}`);
+    }
+  };
+  const pushNonSystemDllOrVst3 = (lit, dedupSet = null) => {
+    for (const m of lit.matchAll(L141_DLL_OR_VST3_LITERAL_RE)) {
+      if (m.index > 0 && lit[m.index - 1] === '%') continue;
+      const name = m[1].toLowerCase();
+      if (name.endsWith('.dll') && isAllowedWindowsSystemDll(name)) continue;
+      const key = name.endsWith('.vst3') ? `vst3:${name}` : `dll:${name}`;
+      if (dedupSet) {
+        if (!dedupSet.has(key)) {
+          dedupSet.add(key);
+          tokens.push(key);
+        }
+      } else {
+        tokens.push(key);
+      }
     }
   };
   const scanCode = isC ? collapseCAdjacentStrings(code) : code;
@@ -1035,6 +1107,7 @@ function extractL141CodeTargets({ code, literals }, { isJs = false, isC = false,
   for (const lit of scanLits) {
     const cleanLit = isSsBuild ? lit.replace(L141_SS_BUILD_GENERIC_FRUITY_RE, '') : lit;
     pushMatches(cleanLit, L141_FRUITY_LITERAL_RE, 'target');
+    pushNonSystemDllOrVst3(cleanLit);
   }
   if (isJs) {
     const collapsed = collapseDynamicLiterals(decodeJsEscapes(code));
@@ -1042,7 +1115,7 @@ function extractL141CodeTargets({ code, literals }, { isJs = false, isC = false,
       const seen = new Set(tokens);
       const pushUnique = (src, re, prefix) => {
         for (const m of src.matchAll(re)) {
-          const hit = (m[1] ?? m[2] ?? m[3] ?? '').toLowerCase();
+          const hit = (m[1] ?? m[2] ?? '').toLowerCase();
           const key = hit ? `${prefix}:${hit}` : '';
           if (key && !seen.has(key)) {
             seen.add(key);
@@ -1056,6 +1129,7 @@ function extractL141CodeTargets({ code, literals }, { isJs = false, isC = false,
         stripAndTokenizeL141CodeLines([`+${collapsed}`], { isRust: false, isC: false })[0]?.literals ?? [];
       for (const lit of collapsedLits) {
         pushUnique(lit, L141_FRUITY_LITERAL_RE, 'target');
+        pushNonSystemDllOrVst3(lit, seen);
       }
     }
   }
@@ -1962,7 +2036,7 @@ export function reviewDiff({
         }
       } else if (isL141CodeSourceFile(e.file)) {
         const isRust = /\.rs$/i.test(e.file);
-        const isC = /\.[ch]$/i.test(e.file);
+        const isC = /\.(?:c|h|inc)$/i.test(e.file);
         const isJs = !isRust && !isC;
         const isSsBuild = e.file.startsWith('lift/crates/ss-build/');
         let addedLinesForL141 = addedHunksByFile.get(e.file) ?? [];

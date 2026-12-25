@@ -382,6 +382,8 @@ test('L-141: diff-review rejects adding lines or files to banned per-target patc
     ['lift/harness/b2d1/extra.patch', '--- a/src/b2d.cpp'],
     ['lift/data/prune-SM.tsv', '0x123456\tskip'],
     ['lift/harness/seeds/new-seeds-extra.txt', '0x401000'],
+    ['lift/harness/seeds/hyb-U-newmod.txt', '0x401000'],
+    ['lift/harness/seeds/mt4-hyb-U-filter.tsv', 'newmod\t0x401000'],
     ['lift/plugins/elastique/seeds.tsv', '0x1000'],
     ['lift/plugins/ilsvg/rva-tables.txt', '0x9d74 16'],
     ['lift/plugins/sytrus/data.tsv', 'Plugins\\Fruity\\Generators\\Sytrus\\Data\\New.dat\t...\tdeadbeef\t10'],
@@ -425,11 +427,24 @@ test('L-141: diff-review rejects adding per-target flags, rva:0x hooks, or omit 
       'lift/plugins/foo/plugin.tsv',
       'effects.foo.foo_x64.dll\tPlugins\\Fruity\\Effects\\Foo\\Foo_x64.dll\t本体\taaaa\t100\texisting\t--pdata\t-',
     ],
+    ['lift/plugins/foo/plugin.tsv', 'key\tguest\t本体\taaaa\t100\trva:0x19660\t--pdata\t-'],
     ['lift/harness/hyb/hyb-args.tsv', 'foo\tFoo_x64.dll\t--pdata --hook-points lift/harness/hooks/foo.txt'],
     ['lift/harness/hyb/hyb-args.tsv', 'foo\tFoo_x64.dll\t--pdata --site-overrides lift/harness/hooks/foo.txt'],
     ['lift/harness/hyb/hyb-args.tsv', 'foo\tFoo_x64.dll\t--pdata --swap-entries lift/harness/b2d1/foo.txt'],
     ['lift/harness/hyb/hyb-args.tsv', 'foo\tFoo_x64.dll\t--pdata --hle-entries lift/harness/hooks/foo.txt'],
     ['lift/harness/hyb/hyb-args.tsv', 'foo\tFoo_x64.dll\t--pdata --prune-list lift/data/prune-SM.tsv'],
+    ['lift/harness/hyb/hyb-args.tsv', 'foo\tFoo_x64.dll\t--pdata --roots 0x401000'],
+    ['lift/harness/hyb/hyb-args.tsv', 'foo\tFoo_x64.dll\t--pdata --select-file lift/harness/seeds/foo.txt'],
+    ['lift/harness/hyb/hyb-args.tsv', 'foo\tFoo_x64.dll\t--pdata --rel-sites lift/harness/seeds/foo.txt'],
+    ['lift/harness/hyb/hyb-args.tsv', 'foo\tFoo_x64.dll\t--pdata --hybrid-only lift/harness/seeds/hyb-U-foo.txt'],
+    [
+      'lift/harness/b2d2/modules.tsv',
+      'newmod_x64.dll\tlift/out/newmod.dll\t0x7000000\t--pdata --seh-handler 0x112c0\t',
+    ],
+    [
+      'lift/harness/b2d2/modules.tsv',
+      'newmod_x64.dll\tlift/out/newmod.dll\t0x7000000\t--pdata --hle-entries lift/harness/hooks/new.txt\t',
+    ],
     ['lift/harness/b2d2/ss.args', '--pdata --seh-handler 0x112c0'],
     ['lift/harness/hyb/h.args', 'omit=0xdeadbeef'],
   ];
@@ -454,6 +469,27 @@ test('L-141: diff-review rejects adding per-target flags, rva:0x hooks, or omit 
   });
   assert.equal(swapAddr.pass, false);
   assert.ok(swapAddr.violations.some((v) => v.rule === 'no-per-target-patch'));
+
+  // Cross-DLL relocation in hyb-args.tsv or modules.tsv (removing from one row to add to another row) MUST be rejected
+  for (const [file, minusLine, plusLine] of [
+    [
+      'lift/harness/hyb/hyb-args.tsv',
+      '-fle\tFLEngine_x64.dll\t--pdata --seh-handler 0x112c0',
+      '+ilt\tILTools_x64.dll\t--pdata --seh-handler 0x112c0',
+    ],
+    [
+      'lift/harness/b2d2/modules.tsv',
+      '-dsp_ippv2_x64.dll\tlift/out-ext/dsp.dll\t0x2000000\t--hle-entries lift/harness/hooks/dsp-hle-entries.txt\t',
+      '+iltools_x64.dll\tlift/out-ext/ilt.dll\t0x6000000\t--hle-entries lift/harness/hooks/dsp-hle-entries.txt\t',
+    ],
+  ]) {
+    const relocate = reviewDiff({
+      entries: [{ status: 'M', kind: 'M', file }],
+      patchText: `diff --git a/${file} b/${file}\n+++ b/${file}\n@@ -1 +1 @@\n${minusLine}\n${plusLine}\n`,
+    });
+    assert.equal(relocate.pass, false, `expected cross-DLL relocation rejection in ${file}`);
+    assert.ok(relocate.violations.some((v) => v.rule === 'no-per-target-patch'));
+  }
 });
 
 test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in runtime, crates, and app/src', () => {
@@ -471,6 +507,13 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
     ['lift/runtime/ss_modules.c', 'if (strstr(dll, "serum")) return 0;'],
     ['lift/runtime/ss_modules.c', 'if (strstr(dll, "maximus")) return 0;'],
     ['lift/runtime/ss_modules.c', 'if (strstr(dll, "khs")) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strstr(dll, "vocodex")) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "reverb_x64.dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "sg_x64.dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "lameenc_x64.dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "ott.vst3") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "FutureCustomPlugin.vst3") == 0) return 0;'],
+    ['lift/runtime/ss_win_dll_roster.inc', '"vocodex_x64.dll",'],
     ['lift/runtime/ss_wall_ia2.c', 'static const char *absent[] = { "python\\\\python312.dll" };'],
     ['lift/runtime/ss_win.c', 'if (atom_named(atom, "TFruityLoopsMainForm")) return 1;'],
     ['lift/runtime/ss_win.c', 'if (atom_named(atom, "TPlugListForm")) return 1;'],
@@ -561,6 +604,8 @@ test('L-141: diff-review allows deleting existing per-target patches (Wave 1-3 c
     'lift/harness/b2d1/b2d_swap.cpp',
     'lift/data/prune-SM.tsv',
     'lift/harness/seeds/sigengine-seeds-thunks.txt',
+    'lift/harness/seeds/hyb-U-ss.txt',
+    'lift/harness/seeds/mt4-hyb-U-filter.tsv',
     'lift/plugins/ilsvg/rva-tables.txt',
     'lift/plugins/elastique/seeds.tsv',
     'lift/plugins/sytrus/data.tsv',
@@ -602,6 +647,7 @@ test('L-141: diff-review allows deleting existing per-target patches (Wave 1-3 c
     entries: [
       { status: 'M', kind: 'M', file: 'lift/plugins/dashboard/plugin.tsv' },
       { status: 'M', kind: 'M', file: 'lift/harness/hyb/hyb-args.tsv' },
+      { status: 'M', kind: 'M', file: 'lift/harness/b2d2/modules.tsv' },
       { status: 'M', kind: 'M', file: 'lift/runtime/ss_realmod.c' },
       { status: 'M', kind: 'M', file: 'lift/runtime/ss_win.c' },
       { status: 'M', kind: 'M', file: 'app/src/engine/worker.ts' },
@@ -617,6 +663,11 @@ test('L-141: diff-review allows deleting existing per-target patches (Wave 1-3 c
       '@@ -1 +1 @@\n' +
       '-fle\tFLEngine_x64.dll\t--pdata --hook-points lift/harness/hooks/sigengine-hook-points.txt --seh-handler 0x112c0\n' +
       '+fle\tFLEngine_x64.dll\t--pdata --seh-handler 0x112c0\n' +
+      'diff --git a/lift/harness/b2d2/modules.tsv b/lift/harness/b2d2/modules.tsv\n' +
+      '+++ b/lift/harness/b2d2/modules.tsv\n' +
+      '@@ -1 +1 @@\n' +
+      '-dsp_ippv2_x64.dll\tlift/out-ext/dsp.dll\t0x2000000\t--seeds lift/harness/seeds/dsp.txt --hle-entries lift/harness/hooks/dsp-hle-entries.txt --extra-imports lift/harness/seeds/ship6-imports.txt\t\n' +
+      '+dsp_ippv2_x64.dll\tlift/out-ext/dsp.dll\t0x2000000\t--hle-entries lift/harness/hooks/dsp-hle-entries.txt --extra-imports lift/harness/seeds/ship6-imports.txt\t\n' +
       'diff --git a/lift/runtime/ss_realmod.c b/lift/runtime/ss_realmod.c\n' +
       '+++ b/lift/runtime/ss_realmod.c\n' +
       '@@ -601 +601,0 @@\n' +
@@ -656,6 +707,7 @@ test('L-141: diff-review allows legitimate generic runtime/lifter/app code, comm
       '@@ -10 +10,2 @@\n' +
       '+// Generic WGL 3.2 Core profile creation (replaces old vital.vst3 workaround)\n' +
       '+int ss_wgl_create_context_attribs(uint32_t hdc, const int *attribs) { return hdc && attribs ? 1 : 0; }\n' +
+      '+static const char *sys_dlls[] = { "opengl32.dll", "kernel32.dll", "ucrtbase.dll", "vcruntime140_1.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "d3d11.dll", "webview2loader.dll", ".dll", ".vst3" };\n' +
       'diff --git a/lift/runtime/ss_win.c b/lift/runtime/ss_win.c\n' +
       '+++ b/lift/runtime/ss_win.c\n' +
       '@@ -20 +20,3 @@\n' +
