@@ -3590,4 +3590,554 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     assert.equal(noPrDeq.reason, 'pr-dequeued-without-live-pr');
     assert.deepEqual(noPrDeq.effects, []);
   });
+
+  it('guards blocked parents with open PRs from dispatch/halt across all PR-retry paths and auto-dispatches on unblock', () => {
+    const crPr = makePr({
+      prNumber: 3220,
+      headRef: 'agent/issue-3114',
+      headSha: SHA(31),
+      reviews: Array.from({ length: 10 }, (_, idx) => ({
+        authorLogin: BOT_LOGINS.review,
+        state: 'CHANGES_REQUESTED',
+        commitOid: SHA(idx === 9 ? 31 : idx + 1),
+        submittedAtMs: T0 - (10 - idx) * 60_000,
+      })),
+    });
+    const failingCiPr = makePr({
+      prNumber: 3170,
+      headRef: 'agent/issue-2020',
+      headSha: SHA(20),
+      checkRuns: [{ id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'failure' }],
+    });
+    const conflictingPr = makePr({
+      prNumber: 3085,
+      headRef: 'agent/issue-3085',
+      headSha: SHA(30),
+      mergeable: 'CONFLICTING',
+    });
+    const approvedGreenPr = makePr({
+      prNumber: 3090,
+      headRef: 'agent/issue-3090',
+      headSha: SHA(32),
+      reviews: [{ authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA(32), submittedAtMs: T0 - 30_000 }],
+      checkRuns: [{ id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' }],
+    });
+    const fourIdenticalWithSlowComments = [1, 2, 3, 4].flatMap((i) => [
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 3114,
+          attempt: i,
+          model_tier: i === 4 ? 'slow' : 'primary',
+          reason: `review-sendback:${SHA(31)}`,
+          idempotency_key: `worker:3114:${i}`,
+        },
+        T0 - (20 - i) * 60_000,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 3114,
+          attempt: i,
+          stage: 'agent',
+          signature: '96ce7f02cc0f70e5',
+          idempotency_key: `worker:3114:${i}`,
+        },
+        T0 - (20 - i) * 60_000 + 5_000,
+      ),
+    ]);
+    const pmNoopComments = [
+      dispatchComment(
+        { target: 'worker', issue: 3224, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:3224:1' },
+        T0 - 600_000,
+      ),
+      reportComment(
+        { event: 'worker.pr_opened', issue: 3224, attempt: 1, pr: 3225, idempotency_key: 'worker:3224:1' },
+        T0 - 540_000,
+      ),
+      dispatchComment(
+        { target: 'pm', issue: 3224, mode: 'decompose', idempotency_key: 'pm:decompose:3224:1:1' },
+        T0 - 300_000,
+      ),
+      reportComment(
+        { event: 'pm.done', issue: 3224, prereqs: [], idempotency_key: 'pm:decompose:3224:1:1' },
+        T0 - 10_000,
+      ),
+    ];
+    const pmFailedComments = [
+      ...pmNoopComments.slice(0, 3),
+      reportComment(
+        { event: 'pm.failed', issue: 3224, signature: 'pm-err', idempotency_key: 'pm:decompose:3224:1:1' },
+        T0 - 10_000,
+      ),
+    ];
+    const restackComments = [
+      dispatchComment(
+        { target: 'worker', issue: 3085, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:3085:1' },
+        T0 - 300_000,
+      ),
+      reportComment(
+        { event: 'worker.pr_opened', issue: 3085, attempt: 1, pr: 3085, idempotency_key: 'worker:3085:1' },
+        T0 - 240_000,
+      ),
+      {
+        authorLogin: BOT_LOGINS.worker,
+        body: '<!-- harness-v3:restack-conflict pr=#3085 -->\nRestack conflict',
+        createdAtMs: T0 - 5_000,
+      },
+    ];
+    const staleWorkerComments = [
+      dispatchComment(
+        { target: 'worker', issue: 3114, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:3114:1' },
+        T0 - FSM_THRESHOLDS.staleRecoveryMs - 1_000,
+      ),
+    ];
+
+    // 1. Blocked parent WITH open PR must NEVER dispatch worker/PM/auto-merge and NEVER halt (needs-owner)
+    //    across review-sendback, ci-failure, codeql.blocked, restack-conflict, worker.failed, pm.done,
+    //    pm.failed, pr.dequeued, operator.sendback, stale worker, and cron!
+    const blockedCases = [
+      [
+        'review-sendback (even at 10 CR SHAs + 4 identical + slowUsed)',
+        {
+          issueNumber: 3114,
+          projectStatus: 'In review',
+          openBlockedBy: [3235],
+          openPr: crPr,
+          comments: fourIdenticalWithSlowComments,
+        },
+        'review.changes_requested',
+      ],
+      [
+        'ci-failure (check_suite)',
+        {
+          issueNumber: 2020,
+          projectStatus: 'In review',
+          openBlockedBy: [3257],
+          openPr: failingCiPr,
+          comments: fourIdenticalWithSlowComments,
+        },
+        'check_suite',
+      ],
+      [
+        'codeql.blocked',
+        { issueNumber: 2020, projectStatus: 'In review', openBlockedBy: [3257], openPr: failingCiPr },
+        'codeql.blocked',
+      ],
+      [
+        'restack-conflict (pr.conflict)',
+        {
+          issueNumber: 3085,
+          projectStatus: 'In review',
+          openBlockedBy: [3250],
+          openPr: conflictingPr,
+          comments: restackComments,
+        },
+        'pr.conflict',
+      ],
+      [
+        'pr.dequeued needing fix',
+        { issueNumber: 3085, projectStatus: 'In review', openBlockedBy: [3250], openPr: conflictingPr },
+        'pr.dequeued',
+      ],
+      [
+        'worker.failed (4x identical + slowUsed, must NOT halt!)',
+        {
+          issueNumber: 3114,
+          projectStatus: 'In progress',
+          openBlockedBy: [3235],
+          openPr: crPr,
+          comments: fourIdenticalWithSlowComments,
+        },
+        'worker.failed',
+      ],
+      [
+        'pm.done noop (pm-noop-retry)',
+        {
+          issueNumber: 3224,
+          projectStatus: 'In progress',
+          openBlockedBy: [3254],
+          openPr: makePr({ prNumber: 3225, headRef: 'agent/issue-3224' }),
+          comments: pmNoopComments,
+        },
+        'pm.done',
+      ],
+      [
+        'pm.failed (pm-failed-retry)',
+        {
+          issueNumber: 3224,
+          projectStatus: 'In progress',
+          openBlockedBy: [3254],
+          openPr: makePr({ prNumber: 3225, headRef: 'agent/issue-3224' }),
+          comments: pmFailedComments,
+        },
+        'pm.failed',
+      ],
+      [
+        'cron with pm-noop-retry / ci-failure / restack',
+        {
+          issueNumber: 3224,
+          projectStatus: 'In review',
+          openBlockedBy: [3254],
+          openPr: failingCiPr,
+          comments: pmNoopComments,
+        },
+        'cron',
+      ],
+      [
+        'cron with stale worker >180m',
+        {
+          issueNumber: 3114,
+          projectStatus: 'In progress',
+          openBlockedBy: [3235],
+          openPr: crPr,
+          comments: staleWorkerComments,
+        },
+        'cron',
+      ],
+      [
+        'operator.sendback while blocked',
+        { issueNumber: 3114, projectStatus: 'In review', openBlockedBy: [3235], openPr: crPr },
+        'operator.sendback',
+      ],
+      [
+        'approved green PR while blocked (must NOT auto-merge)',
+        { issueNumber: 3090, projectStatus: 'In review', openBlockedBy: [3257], openPr: approvedGreenPr },
+        'review.approved',
+      ],
+      [
+        'partial unblock (2nd blocker still open)',
+        { issueNumber: 3114, projectStatus: 'Backlog', openBlockedBy: [3257], openPr: crPr },
+        'blocker.closed',
+      ],
+    ];
+    for (const [label, snapOverrides, trigger] of blockedCases) {
+      const res = reconcileIssue(makeSnap(snapOverrides), {
+        trigger,
+        senderTrusted: true,
+        killSwitch: false,
+        nowMs: T0,
+        ...(trigger === 'codeql.blocked' ? { prNumber: 3170, headSha: SHA(20) } : {}),
+      });
+      assert.equal(res.desiredStatus, 'Backlog', `${label}: must park in Backlog`);
+      assert.equal(res.reason, 'blocked-with-open-pr', `${label}: expected blocked-with-open-pr`);
+      assert.equal(res.haltedReason, undefined, `${label}: must NEVER halt while blocked`);
+      assert.equal(
+        res.effects.some(
+          (e) =>
+            e.kind === 'dispatch-worker' ||
+            e.kind === 'dispatch-pm' ||
+            e.kind === 'dispatch-review' ||
+            e.kind === 'add-label' ||
+            e.kind === 'post-comment',
+        ),
+        false,
+        `${label}: must emit zero dispatch/label/halt effects while blocked`,
+      );
+    }
+
+    // Already-parked Backlog blocked parent emits 0 effects on cron (idempotent, 0 API writes).
+    const blockedIdempotent = reconcileIssue(
+      makeSnap({ issueNumber: 3114, projectStatus: 'Backlog', openBlockedBy: [3235], openPr: crPr }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
+    );
+    assert.deepEqual(blockedIdempotent.effects, []);
+
+    // Merge Queue & active in-flight run still take precedence over openBlockedBy.
+    const mqWhileBlocked = reconcileIssue(
+      makeSnap({
+        issueNumber: 3114,
+        projectStatus: 'In progress',
+        openBlockedBy: [3235],
+        openPr: makePr({ inMergeQueue: true }),
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(mqWhileBlocked.desiredStatus, 'In review');
+    assert.equal(mqWhileBlocked.reason, 'pr-in-merge-queue');
+
+    const activeWhileBlocked = reconcileIssue(
+      makeSnap({
+        issueNumber: 3114,
+        projectStatus: 'In progress',
+        openBlockedBy: [3235],
+        openPr: crPr,
+        comments: [
+          dispatchComment(
+            { target: 'worker', issue: 3114, attempt: 1, model_tier: 'primary', idempotency_key: 'worker:3114:1' },
+            T0 - 60_000,
+          ),
+        ],
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(activeWhileBlocked.desiredStatus, 'In progress');
+    assert.equal(activeWhileBlocked.reason, 'active-run-in-flight');
+    assert.deepEqual(activeWhileBlocked.effects, []);
+
+    // 2. CRUCIAL PAIR CHECK: when the last open blocker closes (openBlockedBy: []), parents WITH an open PR
+    //    auto-dispatch cleanly with reason='unblocked' across CR, failing CI, conflict (ignoring 5m cooldown),
+    //    clean/pending PR after pm.done(prereqs), AND even with pre-blocker failures at cap (preserving slowUsed!).
+    const unblockCases = [
+      [
+        'CR open PR in In review + prior 4x identical + slowUsed',
+        {
+          issueNumber: 3114,
+          projectStatus: 'In review',
+          openBlockedBy: [],
+          openPr: crPr,
+          comments: fourIdenticalWithSlowComments,
+        },
+      ],
+      [
+        'CI-failing open PR parked in Backlog',
+        {
+          issueNumber: 2020,
+          projectStatus: 'Backlog',
+          openBlockedBy: [],
+          openPr: failingCiPr,
+          comments: fourIdenticalWithSlowComments,
+        },
+      ],
+      [
+        'CONFLICTING open PR within 5m conflict cooldown',
+        {
+          issueNumber: 3085,
+          projectStatus: 'Backlog',
+          openBlockedBy: [],
+          openPr: conflictingPr,
+          comments: [
+            dispatchComment(
+              {
+                target: 'worker',
+                issue: 3085,
+                attempt: 1,
+                model_tier: 'primary',
+                reason: 'merge-conflict',
+                idempotency_key: 'worker:3085:1',
+              },
+              T0 - 60_000,
+            ),
+            reportComment(
+              { event: 'worker.pr_opened', issue: 3085, attempt: 1, pr: 3085, idempotency_key: 'worker:3085:1' },
+              T0 - 30_000,
+            ),
+          ],
+        },
+      ],
+      [
+        'Clean/pending open PR after pm.done(prereqs:[3257])',
+        {
+          issueNumber: 2020,
+          projectStatus: 'Backlog',
+          openBlockedBy: [],
+          openPr: makePr({ prNumber: 3170, headRef: 'agent/issue-2020', headSha: SHA(20) }),
+          comments: [
+            dispatchComment(
+              { target: 'pm', issue: 2020, mode: 'decompose', idempotency_key: 'pm:decompose:2020:3:1' },
+              T0 - 600_000,
+            ),
+            reportComment(
+              { event: 'pm.done', issue: 2020, prereqs: [3257], idempotency_key: 'pm:decompose:2020:3:1' },
+              T0 - 540_000,
+            ),
+          ],
+        },
+      ],
+    ];
+    for (const [label, snapOverrides] of unblockCases) {
+      const res = reconcileIssue(makeSnap(snapOverrides), {
+        trigger: 'blocker.closed',
+        killSwitch: false,
+        nowMs: T0,
+      });
+      assert.equal(res.desiredStatus, 'In progress', `${label}: must move to In progress on unblock`);
+      assert.equal(res.haltedReason, undefined, `${label}: must NOT halt on unblock`);
+      const wFx = res.effects.find((e) => e.kind === 'dispatch-worker');
+      assert.ok(wFx, `${label}: must dispatch worker on unblock`);
+      assert.equal(wFx.modelTier, 'primary', `${label}: unblock must launch primary tier`);
+      assert.equal(wFx.reason, 'unblocked', `${label}: unblock must tag reason='unblocked'`);
+    }
+
+    // Verify fresh-cycle reset + L-113 slowUsed preservation after unblocked dispatch on open PR!
+    const afterUnblockPrComments = [
+      ...fourIdenticalWithSlowComments,
+      dispatchComment(
+        {
+          target: 'worker',
+          issue: 3114,
+          attempt: 5,
+          model_tier: 'primary',
+          reason: 'unblocked',
+          idempotency_key: 'worker:3114:5',
+        },
+        T0,
+      ),
+      reportComment(
+        {
+          event: 'worker.failed',
+          issue: 3114,
+          attempt: 5,
+          stage: 'agent',
+          signature: 'new-post-unblock-sig',
+          idempotency_key: 'worker:3114:5',
+        },
+        T0 + 10_000,
+      ),
+    ];
+    const tlAfterUnblock = parseIssueTimeline(afterUnblockPrComments, crPr.reviews, T0 + 20_000);
+    assert.equal(tlAfterUnblock.slowUsed, true, 'L-113: slowUsed must persist across unblocked open-PR cycle');
+    assert.equal(tlAfterUnblock.substantiveFailures, 1, 'unblocked dispatch must start fresh substantive counter');
+    assert.equal(tlAfterUnblock.consecutiveIdenticalFailures, 1);
+    assert.equal(tlAfterUnblock.changesRequestedShas.length, 0, 'unblocked dispatch must advance CR cutoff');
+
+    // Cron fallback: parked Backlog open-PR parent after pm.done(prereqs) whose blocker was removed (no blocker.closed)
+    const cronUnblockedPmPr = reconcileIssue(
+      makeSnap({
+        issueNumber: 2020,
+        projectStatus: 'Backlog',
+        openBlockedBy: [],
+        openPr: makePr({ prNumber: 3170, headRef: 'agent/issue-2020', headSha: SHA(20) }),
+        comments: [
+          dispatchComment(
+            { target: 'pm', issue: 2020, mode: 'decompose', idempotency_key: 'pm:decompose:2020:3:1' },
+            T0 - 600_000,
+          ),
+          reportComment(
+            { event: 'pm.done', issue: 2020, prereqs: [3257], idempotency_key: 'pm:decompose:2020:3:1' },
+            T0 - 540_000,
+          ),
+        ],
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(cronUnblockedPmPr.desiredStatus, 'In progress');
+    assert.equal(
+      cronUnblockedPmPr.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'unblocked'),
+      true,
+      'cron must wake parked Backlog open-PR parent after pm.done(prereqs) once blockers clear',
+    );
+
+    // Already-approved green clean PR unblocks directly to In review + dispatch-review (auto-merge) (not worker)!
+    const approvedUnblocked = reconcileIssue(
+      makeSnap({ issueNumber: 3090, projectStatus: 'Backlog', openBlockedBy: [], openPr: approvedGreenPr }),
+      { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(approvedUnblocked.desiredStatus, 'In review');
+    assert.equal(
+      approvedUnblocked.effects.some((e) => e.kind === 'dispatch-review' && e.mode === 'auto-merge'),
+      true,
+      'approved green unblocked PR must dispatch auto-merge review-recheck',
+    );
+    assert.equal(
+      approvedUnblocked.effects.some((e) => e.kind === 'dispatch-worker'),
+      false,
+    );
+
+    // Kill-switch ON during blocker.closed on open PR defers via deferred-pr-fix(unblocked) + Ready,
+    // stays Ready on intervening killSwitch=true cron, and dispatches unblocked on first killSwitch=false cron!
+    const ksUnblockOnPr = reconcileIssue(
+      makeSnap({ issueNumber: 3114, projectStatus: 'Backlog', openBlockedBy: [], openPr: makePr() }),
+      { trigger: 'blocker.closed', killSwitch: true, nowMs: T0 },
+    );
+    assert.equal(ksUnblockOnPr.desiredStatus, 'Ready');
+    assert.equal(ksUnblockOnPr.reason, 'unblocked-kill-switch');
+    const ksMarkerFx = ksUnblockOnPr.effects.find((e) => e.kind === 'post-comment');
+    assert.ok(ksMarkerFx && ksMarkerFx.body.includes('"reason":"unblocked"'));
+    const ksComments = [{ authorLogin: BOT_LOGINS.bridge, body: ksMarkerFx.body, createdAtMs: T0 }];
+    assert.deepEqual(
+      reconcileIssue(
+        makeSnap({
+          issueNumber: 3114,
+          projectStatus: 'Ready',
+          openBlockedBy: [],
+          openPr: makePr(),
+          comments: ksComments,
+        }),
+        { trigger: 'cron', killSwitch: true, nowMs: T0 + 60_000 },
+      ).effects,
+      [],
+    );
+    const ksResumedOnPr = reconcileIssue(
+      makeSnap({
+        issueNumber: 3114,
+        projectStatus: 'Ready',
+        openBlockedBy: [],
+        openPr: makePr(),
+        comments: ksComments,
+      }),
+      { trigger: 'cron', killSwitch: false, nowMs: T0 + 120_000 },
+    );
+    assert.equal(ksResumedOnPr.desiredStatus, 'In progress');
+    assert.equal(
+      ksResumedOnPr.effects.some((e) => e.kind === 'dispatch-worker' && e.reason === 'unblocked'),
+      true,
+    );
+
+    // Anti-duplicate guard: retried blocker.closed AFTER unblocked worker already pushed worker.pr_opened
+    // and moved to In review (with clean pending checks) emits 0 duplicate worker dispatches!
+    const retryAfterUnblockPrOpened = reconcileIssue(
+      makeSnap({
+        issueNumber: 3114,
+        projectStatus: 'In review',
+        openBlockedBy: [],
+        openPr: makePr({
+          checkRuns: [{ id: 1, name: BRIDGE_CONFIG.llmReviewCheckName, status: 'in_progress', conclusion: null }],
+        }),
+        comments: [
+          dispatchComment(
+            {
+              target: 'worker',
+              issue: 3114,
+              attempt: 5,
+              model_tier: 'primary',
+              reason: 'unblocked',
+              idempotency_key: 'worker:3114:5',
+            },
+            T0 - 60_000,
+          ),
+          reportComment(
+            { event: 'worker.pr_opened', issue: 3114, attempt: 5, pr: 501, idempotency_key: 'worker:3114:5' },
+            T0 - 10_000,
+          ),
+        ],
+      }),
+      { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(retryAfterUnblockPrOpened.desiredStatus, 'In review');
+    assert.deepEqual(retryAfterUnblockPrOpened.effects, []);
+
+    // Halted needs-owner parent with open PR stays halted on blocker.closed!
+    const haltedPrUnblock = reconcileIssue(
+      makeSnap({
+        issueNumber: 3114,
+        projectStatus: 'Backlog',
+        hasNeedsOwnerLabel: true,
+        openBlockedBy: [],
+        openPr: crPr,
+      }),
+      { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(haltedPrUnblock.desiredStatus, 'Backlog');
+    assert.deepEqual(haltedPrUnblock.effects, []);
+
+    // No-PR blocked parent with pre-blocker failures at cap also auto-resumes on blocker.closed (primary, unblocked).
+    const noPrPriorCapUnblock = reconcileIssue(
+      makeSnap({
+        issueNumber: 3115,
+        projectStatus: 'Backlog',
+        openBlockedBy: [],
+        openPr: null,
+        comments: fourIdenticalWithSlowComments,
+      }),
+      { trigger: 'blocker.closed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(noPrPriorCapUnblock.desiredStatus, 'In progress');
+    assert.equal(
+      noPrPriorCapUnblock.effects.some(
+        (e) => e.kind === 'dispatch-worker' && e.modelTier === 'primary' && e.reason === 'unblocked',
+      ),
+      true,
+    );
+  });
 });

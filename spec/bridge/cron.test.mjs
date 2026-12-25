@@ -2312,4 +2312,358 @@ describe('cron.ts (L-140 pure stateless live-GitHub reconciler, <= 40 subrequest
       clearTokenCache();
     }
   });
+
+  it('parks blocked open-PR parents without dispatching/halting and auto-dispatches In-review open-PR dependents when their last blocker closes', async () => {
+    const ksKv = createMemoryKv({ agent_kill_switch: 'off' });
+    const env = {
+      GITHUB_APP_ID: '123',
+      GITHUB_APP_INSTALLATION_ID: '456',
+      GITHUB_APP_PRIVATE_KEY: TEST_PEM,
+      GITHUB_WEBHOOK_SECRET: 'wh-blocked-pr',
+      KILL_SWITCH_KV: ksKv,
+    };
+    const sign = (body) => `sha256=${createHmac('sha256', 'wh-blocked-pr').update(body).digest('hex')}`;
+    const postedComments = [];
+    const statusUpdates = [];
+    let blocker3235Open = true;
+    const prevFetch = globalThis.fetch;
+    clearTokenCache();
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      if (u.includes('/access_tokens')) {
+        return Response.json({ token: 'ghs_bpr', expires_at: new Date(T0 + 3600_000).toISOString() });
+      }
+      if (u.includes('/graphql')) {
+        const q = String(body?.query ?? '');
+        if (q.includes('updateProjectV2ItemFieldValue')) {
+          statusUpdates.push({ item: body.variables.item, option: body.variables.option });
+          return Response.json({
+            data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: body.variables.item } } },
+          });
+        }
+        if (q.includes('comments(last: 100)')) {
+          return Response.json({ data: { repository: { issue: { comments: { nodes: [] } } } } });
+        }
+        if (q.includes('blocking(first: 50')) {
+          const nodes =
+            body.variables.num === 3235
+              ? [
+                  {
+                    number: 3114,
+                    state: 'OPEN',
+                    issueType: { name: 'Task' },
+                    author: { __typename: 'User', login: 'pycabbage' },
+                  },
+                  {
+                    number: 3116,
+                    state: 'OPEN',
+                    issueType: { name: 'Task' },
+                    author: { __typename: 'User', login: 'pycabbage' },
+                  },
+                ]
+              : [];
+          return Response.json({
+            data: {
+              repository: { issue: { blocking: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } },
+            },
+          });
+        }
+        if (q.includes('issue(number: $num)')) {
+          const num = body.variables.num;
+          if (num === 3235) {
+            return Response.json({
+              data: {
+                repository: {
+                  issue: {
+                    id: 'I_3235',
+                    number: 3235,
+                    state: blocker3235Open ? 'OPEN' : 'CLOSED',
+                    stateReason: blocker3235Open ? null : 'COMPLETED',
+                    body: 'Prereq task',
+                    author: { __typename: 'User', login: 'pycabbage' },
+                    issueType: { name: 'Task' },
+                    labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                    blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                    projectItems: {
+                      nodes: [
+                        {
+                          id: 'PVTI_3235',
+                          project: { id: BRIDGE_CONFIG.projectId },
+                          fieldValueByName: { name: 'In review' },
+                        },
+                      ],
+                    },
+                    comments: { totalCount: 0, nodes: [] },
+                  },
+                  pullRequests: { nodes: [] },
+                },
+              },
+            });
+          }
+          if (num === 3114 || num === 3116) {
+            const isApproved = num === 3116;
+            const prNum = isApproved ? 3221 : 3220;
+            return Response.json({
+              data: {
+                repository: {
+                  issue: {
+                    id: `I_${num}`,
+                    number: num,
+                    state: 'OPEN',
+                    stateReason: null,
+                    body: 'Parent task',
+                    author: { __typename: 'User', login: 'pycabbage' },
+                    issueType: { name: 'Task' },
+                    labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                    blockedBy: {
+                      pageInfo: { hasNextPage: false },
+                      nodes: [{ number: 3235, state: blocker3235Open ? 'OPEN' : 'CLOSED' }],
+                    },
+                    projectItems: {
+                      nodes: [
+                        {
+                          id: `PVTI_${num}`,
+                          project: { id: BRIDGE_CONFIG.projectId },
+                          fieldValueByName: { name: 'In review' },
+                        },
+                      ],
+                    },
+                    comments: { totalCount: 0, nodes: [] },
+                  },
+                  pullRequests: {
+                    nodes: [
+                      {
+                        number: prNum,
+                        isDraft: false,
+                        headRefName: `agent/issue-${num}`,
+                        headRefOid: SHA,
+                        baseRefName: 'main',
+                        mergeable: 'MERGEABLE',
+                        updatedAt: new Date(T0 - 60_000).toISOString(),
+                        changedFiles: 1,
+                        isCrossRepository: false,
+                        headRepository: { nameWithOwner: BRIDGE_CONFIG.repoFull },
+                        author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                        autoMergeRequest: null,
+                        mergeQueueEntry: null,
+                        reviews: {
+                          pageInfo: { hasPreviousPage: false },
+                          nodes: [
+                            {
+                              author: { __typename: 'Bot', login: 'oc-pm-for-signature-studio' },
+                              state: isApproved ? 'APPROVED' : 'CHANGES_REQUESTED',
+                              commit: { oid: SHA },
+                              submittedAt: new Date(T0 - 30_000).toISOString(),
+                            },
+                          ],
+                        },
+                        comments: { totalCount: 0, nodes: [] },
+                        commits: {
+                          nodes: [
+                            {
+                              commit: {
+                                statusCheckRollup: {
+                                  contexts: {
+                                    pageInfo: { hasNextPage: false },
+                                    nodes: [
+                                      {
+                                        databaseId: 1,
+                                        name: BRIDGE_CONFIG.requiredTier0CheckName,
+                                        status: 'COMPLETED',
+                                        conclusion: 'SUCCESS',
+                                        checkSuite: { app: { slug: 'github-actions' } },
+                                        annotations: { totalCount: 0 },
+                                      },
+                                    ],
+                                  },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            });
+          }
+        }
+        return Response.json({ data: { repository: { pullRequests: { nodes: [] } } } });
+      }
+      if (method === 'GET' && u.includes('/search/issues')) return Response.json({ total_count: 0, items: [] });
+      if (method === 'POST' && u.includes('/comments')) {
+        postedComments.push({ u, body: body.body });
+        return Response.json({ id: postedComments.length });
+      }
+      return Response.json({});
+    };
+
+    try {
+      const blockedPr3220 = {
+        prNumber: 3220,
+        headRef: 'agent/issue-3114',
+        headSha: SHA,
+        baseRef: 'main',
+        isDraft: false,
+        mergeable: 'MERGEABLE',
+        autoMergeEnabled: false,
+        inMergeQueue: false,
+        updatedAtMs: T0 - 60_000,
+        reviews: [
+          { authorLogin: BOT_LOGINS.review, state: 'CHANGES_REQUESTED', commitOid: SHA, submittedAtMs: T0 - 30_000 },
+        ],
+        reviewsTruncated: false,
+        checkRuns: [{ id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'failure' }],
+        checkRunsTruncated: false,
+        comments: [],
+        commentsTruncated: false,
+        hasCodeQlAnnotations: false,
+      };
+      const approvedPr3221 = {
+        ...blockedPr3220,
+        prNumber: 3221,
+        headRef: 'agent/issue-3116',
+        reviews: [{ authorLogin: BOT_LOGINS.review, state: 'APPROVED', commitOid: SHA, submittedAtMs: T0 - 30_000 }],
+        checkRuns: [{ id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' }],
+      };
+
+      // 1. While #3235 is OPEN: cron parks #3114 (CR + CI fail) & #3116 (approved green) in Backlog
+      //    with ZERO worker dispatches, ZERO review dispatches, and ZERO halts!
+      const blockedTick = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+        nowMs: T0,
+        fetchSnapshot: async (_t, b) => {
+          b.used += 2;
+          return {
+            openIssuesTruncated: false,
+            openPrsTruncated: false,
+            closedIssuesTruncated: false,
+            closedNeedsDone: [],
+            orphanAgentPrs: [],
+            openIssues: [
+              makeIssue({
+                issueNumber: 3114,
+                projectItemId: 'PVTI_3114',
+                projectStatus: 'In review',
+                openBlockedBy: [3235],
+                openPr: blockedPr3220,
+              }),
+              makeIssue({
+                issueNumber: 3116,
+                projectItemId: 'PVTI_3116',
+                projectStatus: 'In review',
+                openBlockedBy: [3235],
+                openPr: approvedPr3221,
+              }),
+            ],
+            dependabotPrs: [],
+          };
+        },
+      });
+      assert.deepEqual(blockedTick.reconciled.workersDispatched, []);
+      assert.deepEqual(blockedTick.reconciled.reviewsDispatched, []);
+      assert.deepEqual(blockedTick.reconciled.halted, []);
+      assert.deepEqual(
+        [...blockedTick.reconciled.statusSynced].sort((a, b) => a - b),
+        [3114, 3116],
+      );
+      assert.equal(postedComments.length, 0, 'blocked open-PR parents must produce 0 dispatch/halt comments');
+
+      // 2. When #3235 closes: cron Step 1 MUST NOT skip In-review open-PR dependents #3114 and #3116!
+      //    #3114 dispatches worker (reason='unblocked') and #3116 dispatches auto-merge review-recheck!
+      blocker3235Open = false;
+      const unblockCronTick = await handleScheduled({ cron: '*/2 * * * *' }, env, {
+        nowMs: T0 + 120_000,
+        fetchSnapshot: async (_t, b) => {
+          b.used += 2;
+          return {
+            openIssuesTruncated: false,
+            openPrsTruncated: false,
+            closedIssuesTruncated: false,
+            closedNeedsDone: [{ issueNumber: 3235, nodeId: 'I_3235', projectItemId: 'PVTI_3235' }],
+            orphanAgentPrs: [],
+            openIssues: [
+              makeIssue({
+                issueNumber: 3114,
+                projectItemId: 'PVTI_3114',
+                projectStatus: 'In review',
+                openBlockedBy: [3235],
+                openPr: blockedPr3220,
+              }),
+              makeIssue({
+                issueNumber: 3116,
+                projectItemId: 'PVTI_3116',
+                projectStatus: 'In review',
+                openBlockedBy: [3235],
+                openPr: approvedPr3221,
+              }),
+            ],
+            dependabotPrs: [],
+          };
+        },
+      });
+      assert.deepEqual(unblockCronTick.reconciled.doneSynced, [3235]);
+      assert.deepEqual(
+        unblockCronTick.reconciled.workersDispatched,
+        [3114],
+        'cron Step 1 must auto-dispatch In-review open-PR parent #3114 when its blocker #3235 closes',
+      );
+      assert.deepEqual(
+        unblockCronTick.reconciled.reviewsDispatched,
+        [3221],
+        'cron Step 1 must dispatch auto-merge review-recheck for approved green open-PR parent #3116 on unblock',
+      );
+      assert.equal(
+        postedComments.some(
+          (c) =>
+            c.u.endsWith('/issues/3114/comments') &&
+            c.body.includes('"target":"worker"') &&
+            c.body.includes('"reason":"unblocked"'),
+        ),
+        true,
+      );
+
+      // 3. Same unblock via issues.closed webhook on #3235 directly dispatches #3114 and #3116 cleanly!
+      postedComments.length = 0;
+      const closePayload = JSON.stringify({
+        action: 'closed',
+        repository: { full_name: BRIDGE_CONFIG.repoFull },
+        issue: { number: 3235, state: 'closed', state_reason: 'completed' },
+      });
+      const whResp = await app.fetch(
+        new Request('https://bridge/webhook', {
+          method: 'POST',
+          headers: { 'x-hub-signature-256': sign(closePayload), 'x-github-event': 'issues' },
+          body: closePayload,
+        }),
+        env,
+      );
+      assert.equal(whResp.status, 200);
+      const whJson = await whResp.json();
+      assert.deepEqual(whJson.unblocked, [3114, 3116]);
+      assert.equal(
+        postedComments.some(
+          (c) =>
+            c.u.endsWith('/issues/3114/comments') &&
+            c.body.includes('"target":"worker"') &&
+            c.body.includes('"reason":"unblocked"'),
+        ),
+        true,
+      );
+      assert.equal(
+        postedComments.some(
+          (c) =>
+            c.u.endsWith('/issues/3221/comments') &&
+            c.body.includes('"target":"review-recheck"') &&
+            c.body.includes('"mode":"auto-merge"'),
+        ),
+        true,
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearTokenCache();
+    }
+  });
 });

@@ -53,7 +53,11 @@ const normalizeOrKeepHash = (signatureInput: string): string =>
     ? signatureInput.toLowerCase()
     : normalizeFailureSignature(signatureInput);
 
-export type DeferredPrFixReason = "operator-sendback" | "worker-failed" | "merge-conflict";
+export type DeferredPrFixReason =
+  | "operator-sendback"
+  | "worker-failed"
+  | "merge-conflict"
+  | "unblocked";
 
 const DEFERRED_PR_FIX_RE = /^<!--\s*harness-v3:deferred-pr-fix\s+(\{[^\n\r]*\})\s*-->/;
 
@@ -66,7 +70,8 @@ const parseDeferredPrFixMarker = (body: string): DeferredPrFixReason | null => {
     if (
       raw.reason === "operator-sendback" ||
       raw.reason === "worker-failed" ||
-      raw.reason === "merge-conflict"
+      raw.reason === "merge-conflict" ||
+      raw.reason === "unblocked"
     ) {
       return raw.reason;
     }
@@ -187,6 +192,7 @@ export interface IssueTimeline {
   lastPmDecomposeReportEvent: "pm.done" | "pm.failed" | null;
   lastReportWasSubstantiveFailure: boolean;
   decomposedSinceLastFailure: boolean;
+  pmDecomposedAfterLastWorkerDispatch: boolean;
   changesRequestedShas: string[];
   lastWorkerDispatch: {
     attempt: number;
@@ -242,6 +248,7 @@ export const parseIssueTimeline = (
   let lastPmDecomposeReportEvent: "pm.done" | "pm.failed" | null = null;
   let lastReportWasSubstantiveFailure = false;
   let decomposedSinceLastFailure = false;
+  let pmDecomposedAfterLastWorkerDispatch = false;
   let lastWorkerDispatch: IssueTimeline["lastWorkerDispatch"] = null;
   let lastPmDecomposeDispatch: IssueTimeline["lastPmDecomposeDispatch"] = null;
   let lastConflictDispatchAt: number | null = null;
@@ -276,6 +283,7 @@ export const parseIssueTimeline = (
     lastPmDecomposeReportEvent = null;
     lastReportWasSubstantiveFailure = false;
     decomposedSinceLastFailure = false;
+    pmDecomposedAfterLastWorkerDispatch = false;
     hasHaltComment = false;
     pendingDeferredPrFixReason = null;
     workerDispatchesByReason.clear();
@@ -314,6 +322,7 @@ export const parseIssueTimeline = (
       if (trimmed.startsWith(BRIDGE_CONFIG.haltMarkerPrefix)) {
         hasHaltComment = true;
         pendingDeferredPrFixReason = null;
+        pmDecomposedAfterLastWorkerDispatch = false;
         if (lastWorkerDispatch) lastWorkerDispatch.completed = true;
         if (lastPmDecomposeDispatch) lastPmDecomposeDispatch.completed = true;
         continue;
@@ -337,6 +346,7 @@ export const parseIssueTimeline = (
           continue;
         }
         pendingDeferredPrFixReason = null;
+        pmDecomposedAfterLastWorkerDispatch = false;
         const attempt = d.attempt ?? maxAttempt + 1;
         if (attempt > maxAttempt) maxAttempt = attempt;
         const tier = d.model_tier ?? "primary";
@@ -345,9 +355,9 @@ export const parseIssueTimeline = (
         if (reason === "reopened") {
           // Reopened from Done starts a clean full cycle (including primary modelTier).
           resetCycle(false, c.createdAtMs);
-        } else if (hasHaltComment && reason === "unblocked") {
-          // #1453 / L-113: blocker.closed auto-resumed a former-Halted task -> start a fresh
-          // failure cycle & CR cutoff while strictly preserving slowUsed = true.
+        } else if (reason === "unblocked") {
+          // #1453 / L-113: blocker.closed auto-resumed a blocked/former-Halted task -> start a
+          // fresh failure cycle & CR cutoff while strictly preserving slowUsed = true.
           resetCycle(true, c.createdAtMs);
         }
         if (reason) {
@@ -448,6 +458,7 @@ export const parseIssueTimeline = (
       if (r.event === "worker.pr_opened") {
         lastWorkerReportEvent = "pr_opened";
         lastPmDecomposeReportEvent = null;
+        pmDecomposedAfterLastWorkerDispatch = false;
         consecutiveInfraFailures = 0;
         lastInfraSignature = null;
         lastInfraFailureAt = null;
@@ -492,6 +503,7 @@ export const parseIssueTimeline = (
       } else if (r.event === "pm.done" && (r.prereqs?.length ?? 0) > 0) {
         pmDecomposedCount++;
         resetCycle(true, c.createdAtMs);
+        pmDecomposedAfterLastWorkerDispatch = true;
       }
     }
   }
@@ -564,6 +576,7 @@ export const parseIssueTimeline = (
     lastPmDecomposeReportEvent,
     lastReportWasSubstantiveFailure,
     decomposedSinceLastFailure,
+    pmDecomposedAfterLastWorkerDispatch,
     changesRequestedShas: [...crShaSet],
     lastWorkerDispatch,
     lastPmDecomposeDispatch,
@@ -816,10 +829,10 @@ const isLatestOcPmChangesRequested = (
  * Pure stateless live-GitHub truth reconciler (L-140: ZERO DO, ZERO shadow state).
  * Enforces the owner's invariant on both webhooks and 2m cron ticks:
  *   1. Closed -> Done (+ close orphan PR; replenish on completed trusted Task).
- *   2. Open trusted Task + openBlockers > 0 (no open PR) -> Backlog (never Ready).
+ *   2. Open trusted Task + openBlockers > 0 (not in Merge Queue) -> Backlog (never Ready / never dispatch worker or halt).
  *   3. Open trusted Task + openBlockers == 0 + no open PR -> Ready -> fire worker -> In progress.
- *   4. Open agent/issue-* PR -> In review (+ ensure review/auto-merge), or In progress + fix worker
- *      on conflict / CHANGES_REQUESTED / failing required checks (never touching MQ PRs).
+ *   4. Open agent/issue-* PR (unblocked) -> In review (+ ensure review/auto-merge), or In progress + fix worker
+ *      on conflict / CHANGES_REQUESTED / failing required checks / unblock (never touching MQ PRs).
  */
 export const reconcileIssue = (
   snap: LiveIssueSnapshot,
@@ -970,6 +983,16 @@ export const reconcileIssue = (
         reason: "active-run-in-flight",
       };
     }
+    // Blocked parent with an open PR (e.g., decomposed or linked blockedBy after opening PR):
+    // park in Backlog with ZERO worker/PM/auto-merge dispatches and ZERO halt escalation
+    // until all open blockers close.
+    if (snap.openBlockedBy.length > 0) {
+      return {
+        desiredStatus: "Backlog",
+        effects: statusFxIfNeeded(snap, "Backlog"),
+        reason: "blocked-with-open-pr",
+      };
+    }
     const reviewsForGate = pr.reviews.map((r, i) => ({
       id: r.id ?? (r.submittedAtMs > 0 ? r.submittedAtMs : i + 1),
       state: r.state,
@@ -1090,6 +1113,53 @@ export const reconcileIssue = (
       isPmDecomposeRetryOnPr ||
       isStaleWorkerOnPr ||
       isStalePmDecomposeOnPr;
+
+    // Auto-resume an unblocked parent WITH an open PR the instant its last blocker closes
+    // (or on cron after a parked Backlog parent's blocker is cleared), starting a fresh primary
+    // cycle while preserving slowUsed (L-113) — unless the PR is already approved + green/auto-merge
+    // with no fix needed (falls through to auto-merge/In review) or already cleanly pushed
+    // worker.pr_opened for this unblock.
+    const isPrReadyToMerge =
+      pmApproved && !needsWorkerFix && (checks.state === "ready" || pr.autoMergeEnabled);
+    const isDeferredUnblockOnPr = deferredPrFix === "unblocked";
+    const recentlyUnblockedPrOpened =
+      trigger === "blocker.closed" &&
+      snap.projectStatus === "In review" &&
+      !needsWorkerFix &&
+      timeline.lastWorkerDispatch?.reason === "unblocked" &&
+      timeline.lastWorkerReportEvent === "pr_opened" &&
+      !timeline.pmDecomposedAfterLastWorkerDispatch;
+    const isUnblockedOnPr =
+      !timeline.activeRun &&
+      !isPrReadyToMerge &&
+      !recentlyUnblockedPrOpened &&
+      (trigger === "blocker.closed" ||
+        isDeferredUnblockOnPr ||
+        (trigger === "cron" &&
+          snap.projectStatus === "Backlog" &&
+          !timeline.hasHaltComment &&
+          (timeline.pmDecomposedAfterLastWorkerDispatch ||
+            timeline.lastWorkerReportEvent === "failed")));
+
+    if (isUnblockedOnPr) {
+      if (killSwitch) {
+        const effects: BridgeEffect[] = [...statusFxIfNeeded(snap, "Ready")];
+        if (timeline.pendingDeferredPrFixReason !== "unblocked") {
+          effects.push({
+            kind: "post-comment",
+            issueNumber: snap.issueNumber,
+            body: `${BRIDGE_CONFIG.deferredPrFixMarkerPrefix}${JSON.stringify({ reason: "unblocked" })} -->\nDeferred PR fix (\`unblocked\`) while kill-switch is enabled; cron will resume automatically once disabled.`,
+            idempotencyKey: `deferred-pr-fix:${snap.issueNumber}:unblocked:${timeline.maxAttempt}`,
+          });
+        }
+        return {
+          desiredStatus: "Ready",
+          effects,
+          reason: "unblocked-kill-switch",
+        };
+      }
+      return launchOrReady(snap, timeline, "primary", "unblocked", false, nowMs);
+    }
 
     if (needsWorkerFix) {
       if (timeline.activeRun) {
@@ -1538,9 +1608,9 @@ export const reconcileIssue = (
     return launchOrReady(snap, timeline, "primary", "reopened", killSwitch, nowMs, reopenPrefix);
   }
 
-  // Former Halted issue whose needs-owner label was cleared and whose last blocker just closed:
-  // auto-resume directly with next attempt (preserving slowUsed in comment history).
-  if (trigger === "blocker.closed" && timeline.hasHaltComment) {
+  // Unblocked issue (last blocker just closed): auto-resume directly on primary (starting a fresh
+  // failure cycle & CR cutoff while strictly preserving slowUsed in comment history per L-113).
+  if (trigger === "blocker.closed") {
     return launchOrReady(snap, timeline, "primary", "unblocked", killSwitch, nowMs);
   }
 
@@ -1636,17 +1706,15 @@ export const reconcileIssue = (
       ? "opened"
       : trigger === "issue.typed"
         ? "typed"
-        : trigger === "blocker.closed"
-          ? "unblocked"
-          : trigger === "pr.closed_unmerged"
-            ? "pr-closed-unmerged"
-            : timeline.staleWorkerDispatch
-              ? "stale-recovery"
-              : timeline.lastInfraFailureAt !== null
-                ? "infra-retry"
-                : timeline.maxAttempt === 0
-                  ? "ready-launch"
-                  : "retry";
+        : trigger === "pr.closed_unmerged"
+          ? "pr-closed-unmerged"
+          : timeline.staleWorkerDispatch
+            ? "stale-recovery"
+            : timeline.lastInfraFailureAt !== null
+              ? "infra-retry"
+              : timeline.maxAttempt === 0
+                ? "ready-launch"
+                : "retry";
 
   return launchOrReady(snap, timeline, "primary", launchReason, killSwitch, nowMs);
 };
