@@ -18,6 +18,7 @@
 
 #include "ss_raster.h"
 #include "ss_cursor.h"
+#include "ss_visrgn.h"
 
 /* Handles of the virtual GDI objects (decision 0054): SS_GDI_HANDLE_BASE + 4 * (slot + 1). The pages give no value for a GDI
  * handle. The Learn page "Interprocess communication" (64-bit Windows programming) says that only the lower 32 bits of a handle
@@ -260,6 +261,43 @@ int ss_gdi_bitmap_format(uint64_t h);
 int ss_gdi_dib_info(uint64_t h, uint64_t *bits, uint32_t out[6]);
 /* Decision 0140: the pixel view of the bitmap selected into the memory DC `h` (1 and *out), or 0 (not a live memory DC with a bitmap). */
 int ss_gdi_memdc_surface(uint64_t h, ss_rsurf *out);
+
+/* Device-pixel drawing targets for the modern graphics APIs. Coordinates of
+ * clip and pieces are in the backing surface; x/y are its client/DC origin. The clip is the set of the pieces when
+ * has_pieces (the visible region of a window, decision 0142, and an application-defined region, decision 0126), else the
+ * rectangle clip. Every write must stay inside it (ss_gdi_gfx_clip / ss_gdi_gfx_inside). */
+typedef struct {
+    ss_rsurf surf;
+    ss_rrect clip;
+    int64_t x, y;
+    uint32_t width, height;
+    uint32_t lid;
+    int window;
+    int has_pieces;
+    uint32_t npieces;
+    ss_rrect pieces[SS_VISRGN_MAX];
+} ss_gfx_target;
+int ss_gdi_gfx_target(uint64_t h, int hwnd, ss_gfx_target *out);
+void ss_gdi_gfx_wrote(const ss_gfx_target *t, ss_rrect r, const char *api);
+uint32_t ss_gdi_gfx_clip(const ss_gfx_target *t, const ss_rrect **list);
+int ss_gdi_gfx_inside(const ss_gfx_target *t, int64_t x, int64_t y);
+
+/* Shared substitute-font lookup, measurement and glyph coverage. The text
+ * is UTF-16 in guest memory; the coverage callback receives surface pixels. */
+typedef void (*ss_gfx_glyph)(void *, int64_t, int64_t, uint32_t, uint32_t, const uint8_t *);
+typedef struct {
+    float max_width;
+    unsigned wrap, align; /* word wrapping; 0 = leading, 1 = trailing, 2 = center */
+} ss_gfx_text_flow;
+typedef struct {
+    float width, width_trailing, height, left;
+    uint32_t lines;
+} ss_gfx_text_metrics;
+const char *ss_gdi_gfx_font_name(unsigned index);
+int ss_gdi_gfx_find_font(const uint16_t *name);
+int ss_gdi_gfx_text(unsigned face, unsigned weight, float size, uint64_t text, uint32_t len,
+                    ss_gfx_text_flow flow, ss_gfx_text_metrics *metrics,
+                    int64_t x, int64_t y, ss_gfx_glyph glyph, void *ctx);
 uint32_t ss_gdi_dib_color(uint64_t h, uint32_t i);
 int ss_gdi_brush_info(uint64_t h, uint32_t out[2]);
 int ss_gdi_iconcur_info(uint64_t h, uint32_t out[6]);
