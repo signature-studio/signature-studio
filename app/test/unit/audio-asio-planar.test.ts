@@ -13,6 +13,7 @@ import {
   inputRingBytes,
   makeInputRingBuffer,
   makeRingBuffer,
+  noteInputDriverState,
   STATE_OPEN,
   STATE_PLAYING,
   W,
@@ -432,7 +433,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
       expect(env.ss_js_init!()).toBe(1);
 
       env.ss_js_asio_input!(1);
-      expect(Atomics.load(w.ih, IN_W.DRIVER_RUNNING)).toBe(1);
+      expect(Atomics.load(w.ih, IN_W.DRIVER_STOP_EPOCH)).toBe(0);
       expect(getUserMedia).not.toHaveBeenCalled();
       expect(env.ss_js_record_input!(1)).toBe(MIC_REPLY.pending);
       await vi.waitFor(() => expect(Atomics.load(w.ih, IN_W.RECORD_REPLY)).toBe(MIC_REPLY.ready));
@@ -468,7 +469,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
       expect(Atomics.load(w.ih, IN_W.RD)).toBe(128);
 
       env.ss_js_asio_input!(0);
-      expect(Atomics.load(w.ih, IN_W.DRIVER_RUNNING)).toBe(0);
+      expect(Atomics.load(w.ih, IN_W.DRIVER_STOP_EPOCH)).toBe(1);
       env.ss_js_record_input!(0);
       expect(Atomics.load(w.ih, IN_W.ACTIVE)).toBe(0);
       expect(track.stop).toHaveBeenCalledTimes(1);
@@ -600,7 +601,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
     }
   });
 
-  it('ASIO startup does not prompt, and stopping the driver releases an open recording stream', async () => {
+  it.each([false, true])('ASIO stop releases an open recording stream (restarted before poll: %s)', async (restart) => {
     const tracks = [{ stop: vi.fn() }];
     const getUserMedia = vi.fn(() => Promise.resolve({ getTracks: () => tracks } as unknown as MediaStream));
     vi.stubGlobal('navigator', { mediaDevices: { getUserMedia }, userActivation: { isActive: true } });
@@ -613,7 +614,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
       pollDriver();
       expect(getUserMedia).not.toHaveBeenCalled();
 
-      Atomics.store(a.inHeader, IN_W.DRIVER_RUNNING, 1);
+      noteInputDriverState(a.inHeader, 1);
       pollDriver();
       expect(getUserMedia).not.toHaveBeenCalled();
       arm();
@@ -625,85 +626,98 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
       pollDriver();
       expect(getUserMedia).toHaveBeenCalledTimes(1);
 
-      Atomics.store(a.inHeader, IN_W.DRIVER_RUNNING, 0);
+      noteInputDriverState(a.inHeader, 0);
+      if (restart) noteInputDriverState(a.inHeader, 1);
       pollDriver();
       expect(a.micActive).toBe(false);
       expect(src.disconnect).toHaveBeenCalledTimes(1);
       expect(tracks[0]!.stop).toHaveBeenCalledTimes(1);
       expect(Atomics.load(a.inHeader, IN_W.ACTIVE)).toBe(0);
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it('cancels a pending Record request when ASIO stops and discards its late permission result after re-arm', async () => {
-    const stoppedTrack = { stop: vi.fn() };
-    const liveTrack = { stop: vi.fn() };
-    let grantPrevious!: (stream: MediaStream) => void;
-    const getUserMedia = vi
-      .fn<() => Promise<MediaStream>>()
-      .mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            grantPrevious = resolve;
-          }),
-      )
-      .mockResolvedValueOnce({ getTracks: () => [liveTrack] } as unknown as MediaStream);
-    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia }, userActivation: { isActive: true } });
-    const audio = new PageAudio({ capFrames: 4096, workletUrl: '/w.js' });
-    const createMediaStreamSource = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() }));
-    audio.ctx = { createMediaStreamSource, close: vi.fn() } as unknown as AudioContext;
-    audio.node = {} as AudioWorkletNode;
-    try {
-      const { arm, reply, pollDriver } = recordControls(audio);
-      Atomics.store(audio.inHeader, IN_W.DRIVER_RUNNING, 1);
-      arm();
-      expect(reply()).toBe(MIC_REPLY.pending);
       expect(getUserMedia).toHaveBeenCalledTimes(1);
-
-      Atomics.store(audio.inHeader, IN_W.DRIVER_RUNNING, 0);
-      pollDriver();
-      expect(reply()).toBe(MIC_REPLY.unavailable);
-      expect(Atomics.load(audio.inHeader, IN_W.ACTIVE)).toBe(0);
-
-      Atomics.store(audio.inHeader, IN_W.DRIVER_RUNNING, 1);
-      Atomics.store(audio.inHeader, IN_W.RECORD_REPLY, MIC_REPLY.pending);
-      arm();
-      await vi.waitFor(() => expect(reply()).toBe(MIC_REPLY.ready));
-      grantPrevious({ getTracks: () => [stoppedTrack] } as unknown as MediaStream);
-      await vi.waitFor(() => expect(stoppedTrack.stop).toHaveBeenCalledTimes(1));
-      expect(createMediaStreamSource).toHaveBeenCalledTimes(1);
-      expect(reply()).toBe(MIC_REPLY.ready);
-      expect(Atomics.load(audio.inHeader, IN_W.ACTIVE)).toBe(1);
     } finally {
-      audio.close();
       vi.unstubAllGlobals();
     }
   });
 
-  it('does not connect a granted microphone if ASIO stopped before the next driver poll', async () => {
-    const track = { stop: vi.fn() };
-    const getUserMedia = vi.fn().mockResolvedValue({ getTracks: () => [track] });
-    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia }, userActivation: { isActive: true } });
-    const audio = new PageAudio({ capFrames: 4096, workletUrl: '/w.js' });
-    const createMediaStreamSource = vi.fn();
-    audio.ctx = { createMediaStreamSource, close: vi.fn() } as unknown as AudioContext;
-    audio.node = {} as AudioWorkletNode;
-    try {
-      const { arm, reply } = recordControls(audio);
-      Atomics.store(audio.inHeader, IN_W.DRIVER_RUNNING, 1);
-      arm();
-      expect(getUserMedia).toHaveBeenCalledTimes(1);
-      Atomics.store(audio.inHeader, IN_W.DRIVER_RUNNING, 0);
-      await vi.waitFor(() => expect(reply()).toBe(MIC_REPLY.unavailable));
-      expect(createMediaStreamSource).not.toHaveBeenCalled();
-      expect(track.stop).toHaveBeenCalledTimes(1);
-      expect(Atomics.load(audio.inHeader, IN_W.ACTIVE)).toBe(0);
-    } finally {
-      audio.close();
-      vi.unstubAllGlobals();
-    }
-  });
+  it.each([false, true])(
+    'discards a stopped driver’s pending permission after re-arm (polled before re-arm: %s)',
+    async (pollBeforeRearm) => {
+      const stoppedTrack = { stop: vi.fn() };
+      const liveTrack = { stop: vi.fn() };
+      let grantPrevious!: (stream: MediaStream) => void;
+      const getUserMedia = vi
+        .fn<() => Promise<MediaStream>>()
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              grantPrevious = resolve;
+            }),
+        )
+        .mockResolvedValueOnce({ getTracks: () => [liveTrack] } as unknown as MediaStream);
+      vi.stubGlobal('navigator', { mediaDevices: { getUserMedia }, userActivation: { isActive: true } });
+      const audio = new PageAudio({ capFrames: 4096, workletUrl: '/w.js' });
+      const createMediaStreamSource = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() }));
+      audio.ctx = { createMediaStreamSource, close: vi.fn() } as unknown as AudioContext;
+      audio.node = {} as AudioWorkletNode;
+      try {
+        const { arm, reply, pollDriver } = recordControls(audio);
+        noteInputDriverState(audio.inHeader, 1);
+        arm();
+        expect(reply()).toBe(MIC_REPLY.pending);
+        expect(getUserMedia).toHaveBeenCalledTimes(1);
+
+        noteInputDriverState(audio.inHeader, 0);
+        if (pollBeforeRearm) {
+          pollDriver();
+          expect(reply()).toBe(MIC_REPLY.unavailable);
+          expect(Atomics.load(audio.inHeader, IN_W.ACTIVE)).toBe(0);
+        }
+
+        noteInputDriverState(audio.inHeader, 1);
+        Atomics.store(audio.inHeader, IN_W.RECORD_REPLY, MIC_REPLY.pending);
+        arm();
+        pollDriver();
+        expect(reply()).toBe(MIC_REPLY.pending);
+        await vi.waitFor(() => expect(reply()).toBe(MIC_REPLY.ready));
+        grantPrevious({ getTracks: () => [stoppedTrack] } as unknown as MediaStream);
+        await vi.waitFor(() => expect(stoppedTrack.stop).toHaveBeenCalledTimes(1));
+        expect(createMediaStreamSource).toHaveBeenCalledTimes(1);
+        expect(reply()).toBe(MIC_REPLY.ready);
+        expect(Atomics.load(audio.inHeader, IN_W.ACTIVE)).toBe(1);
+      } finally {
+        audio.close();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'rejects a late microphone grant after ASIO stop (restarted before poll: %s)',
+    async (restart) => {
+      const track = { stop: vi.fn() };
+      const getUserMedia = vi.fn().mockResolvedValue({ getTracks: () => [track] });
+      vi.stubGlobal('navigator', { mediaDevices: { getUserMedia }, userActivation: { isActive: true } });
+      const audio = new PageAudio({ capFrames: 4096, workletUrl: '/w.js' });
+      const createMediaStreamSource = vi.fn();
+      audio.ctx = { createMediaStreamSource, close: vi.fn() } as unknown as AudioContext;
+      audio.node = {} as AudioWorkletNode;
+      try {
+        const { arm, reply } = recordControls(audio);
+        noteInputDriverState(audio.inHeader, 1);
+        arm();
+        expect(getUserMedia).toHaveBeenCalledTimes(1);
+        noteInputDriverState(audio.inHeader, 0);
+        if (restart) noteInputDriverState(audio.inHeader, 1);
+        await vi.waitFor(() => expect(reply()).toBe(MIC_REPLY.unavailable));
+        expect(createMediaStreamSource).not.toHaveBeenCalled();
+        expect(track.stop).toHaveBeenCalledTimes(1);
+        expect(Atomics.load(audio.inHeader, IN_W.ACTIVE)).toBe(0);
+      } finally {
+        audio.close();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 
   it('a request without transient activation never prompts, even after a subsequent unrelated gesture', async () => {
     const tracks = [{ stop: vi.fn() }];
@@ -717,7 +731,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
       a.node = { connect: vi.fn() } as unknown as AudioWorkletNode;
       const { arm, reply, pollDriver } = recordControls(a);
 
-      Atomics.store(a.inHeader, IN_W.DRIVER_RUNNING, 1);
+      noteInputDriverState(a.inHeader, 1);
       arm();
       pollDriver();
       expect(reply()).toBe(MIC_REPLY.unavailable);
@@ -780,7 +794,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
       a.ctx = { createMediaStreamSource: vi.fn() } as unknown as AudioContext;
       a.node = { connect: vi.fn() } as unknown as AudioWorkletNode;
       const { arm, reply, pollDriver } = recordControls(a);
-      Atomics.store(a.inHeader, IN_W.DRIVER_RUNNING, 1);
+      noteInputDriverState(a.inHeader, 1);
       arm();
       await vi.waitFor(() => expect(reply()).toBe(failure));
       expect(a.micError).toBe(message);

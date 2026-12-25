@@ -171,8 +171,8 @@ export const IN_W = {
   CHANNELS: 5,
   MAGIC: 6,
   OVERRUNS: 7,
-  /** 1 while the guest's ASIO input stream runs. This is not permission to open the microphone. */
-  DRIVER_RUNNING: 8,
+  /** Advances on every ASIO input stop, including stops followed immediately by a restart. */
+  DRIVER_STOP_EPOCH: 8,
   /** Page's response to the guest's recording action, independent of the ASIO lifecycle. */
   RECORD_REPLY: 9,
   /** The write position at which this microphone session started. */
@@ -185,6 +185,10 @@ export const IN_MAGIC_VALUE = 0x49414c46; // "FLAI"
 export const IN_WORDS = 16;
 export const IN_DATA_OFFSET = 64;
 export const IN_DEFAULT_CAP = 8192;
+
+export function noteInputDriverState(header: Int32Array | null | undefined, on: number): void {
+  if (header && !on) Atomics.add(header, IN_W.DRIVER_STOP_EPOCH, 1);
+}
 
 export const inputRingBytes = (capFrames: number): number => IN_DATA_OFFSET + capFrames * 2 * 4;
 

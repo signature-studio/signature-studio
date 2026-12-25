@@ -205,7 +205,7 @@ export class PageAudio {
   micActive = false;
   micError: string | null = null;
   private micPending: Promise<MicReply> | null = null;
-  private micDriverRunning = false;
+  private micDriverEpoch = 0;
   /** Last trusted activation event, for browsers without navigator.userActivation. */
   private lastGestureAt: number | null = null;
   /** bumped by disableMicInput: a getUserMedia that resolves after that is let go at once */
@@ -733,15 +733,16 @@ export class PageAudio {
 
   /** A driver stop cancels capture, even while permission is pending. A start never opens a stream. */
   private pollInputDriver(): void {
-    const running = Atomics.load(this.inHeader, IN_W.DRIVER_RUNNING) !== 0;
-    const stopped = this.micDriverRunning && !running;
-    this.micDriverRunning = running;
-    if (stopped && (this.micActive || this.micPending)) {
+    if ((this.micActive || this.micPending) && this.driverStopEpoch() !== this.micDriverEpoch) {
       const pending = this.micPending;
       this.micPending = null;
       this.disableMicInput();
       if (pending) Atomics.store(this.inHeader, IN_W.RECORD_REPLY, MIC_REPLY.unavailable);
     }
+  }
+
+  private driverStopEpoch(): number {
+    return Atomics.load(this.inHeader, IN_W.DRIVER_STOP_EPOCH);
   }
 
   /** Handle the guest's native Record action once, never on an unrelated later gesture. */
@@ -754,8 +755,14 @@ export class PageAudio {
       Atomics.store(this.inHeader, IN_W.RECORD_REPLY, MIC_REPLY.unavailable);
       return;
     }
-    this.micDriverRunning = Atomics.load(this.inHeader, IN_W.DRIVER_RUNNING) !== 0;
-    const pending = this.enableMicInput();
+    const driverEpoch = this.driverStopEpoch();
+    if ((this.micActive || this.micPending) && driverEpoch !== this.micDriverEpoch) {
+      // A new Record can arrive before the next poll. Retire the old capture
+      // without writing its cancellation into the new request's reply slot.
+      this.micPending = null;
+      this.disableMicInput();
+    }
+    const pending = this.enableMicInput(driverEpoch);
     this.micPending = pending;
     const reply = await pending;
     // A cancelled prompt can still resolve after the guest receives its reply and re-arms.
@@ -774,8 +781,9 @@ export class PageAudio {
   }
 
   /** Connect a live microphone to the worklet; failures never activate the input ring. */
-  async enableMicInput(): Promise<MicReply> {
+  async enableMicInput(driverEpoch = this.driverStopEpoch()): Promise<MicReply> {
     if (this.micActive) return MIC_REPLY.ready;
+    this.micDriverEpoch = driverEpoch;
     const ctx = this.ctx;
     const node = this.node;
     if (!ctx || ctx.state === 'closed' || !node) {
@@ -793,8 +801,7 @@ export class PageAudio {
       stream = await md.getUserMedia({
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 } },
       });
-      const driverRunning = Atomics.load(this.inHeader, IN_W.DRIVER_RUNNING) !== 0;
-      if (epoch !== this.micEpoch || (this.micPending && this.micDriverRunning && !driverRunning)) {
+      if (epoch !== this.micEpoch || driverEpoch !== this.driverStopEpoch()) {
         for (const tr of stream.getTracks()) tr.stop();
         return MIC_REPLY.unavailable;
       }
@@ -804,14 +811,13 @@ export class PageAudio {
       this.micSource = src;
       this.micActive = true;
       this.micError = null;
-      this.micDriverRunning = driverRunning;
       Atomics.store(this.inHeader, IN_W.CAPTURE_START, Atomics.load(this.inHeader, IN_W.WR));
       Atomics.store(this.inHeader, IN_W.ACTIVE, 1);
       this.changed();
       return MIC_REPLY.ready;
     } catch (e) {
       for (const tr of stream?.getTracks() ?? []) tr.stop();
-      if (epoch !== this.micEpoch) return MIC_REPLY.unavailable;
+      if (epoch !== this.micEpoch || driverEpoch !== this.driverStopEpoch()) return MIC_REPLY.unavailable;
       this.micError = String((e as Error)?.message ?? e).slice(0, 120);
       this.changed();
       const name = (e as { name?: string } | null)?.name;
