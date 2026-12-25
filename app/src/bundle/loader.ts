@@ -347,12 +347,14 @@ export async function fetchAssetToStore(ref: AssetRef, label: string, opts: Lazy
   if (!writer) throw new LoadError('fetch', url, 'another page did not finish writing this file');
   const sha = new Sha256();
   let loaded = 0;
+  let response: Response | undefined;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   const tStore = now();
   // the writer is open from here on: a failure of the request, the decoding, the write or the commit aborts it too (the file and its write lock are released)
   try {
-    const res = await fetchChecked(url, 'fetch', opts);
+    response = await fetchChecked(url, 'fetch', opts);
     tr.headersMs = now() - t0;
-    const reader = decodedBody(res, ref, url).getReader();
+    reader = decodedBody(response, ref, url).getReader();
     for (;;) {
       const r = await reader.read();
       if (r.done) break;
@@ -378,6 +380,8 @@ export async function fetchAssetToStore(ref: AssetRef, label: string, opts: Lazy
       throw storeFailed(e, 'the stored copy could not be committed');
     });
   } catch (e) {
+    // Drop queued network/decoder chunks when verification or the OPFS write fails.
+    void (reader ?? response?.body)?.cancel(e).catch(() => {});
     await writer.abort().catch(() => {});
     if (e instanceof LoadError) {
       if (e.stage === 'verify') {
@@ -395,6 +399,8 @@ export async function fetchAssetToStore(ref: AssetRef, label: string, opts: Lazy
     tr.fail = 'fetch';
     emit();
     throw new LoadError('fetch', url, `the transfer broke after ${loaded} bytes: ${String(e)}`, { cause: e });
+  } finally {
+    reader?.releaseLock();
   }
   tr.storeMs = now() - tStore;
   tr.store = 'stored';
@@ -707,10 +713,11 @@ async function fromNetwork(
       tr.fail = failCode(e);
     }
   }
-  const flush = (upTo: number): void => {
+  // `source` is a parameter, not a captured `buf`: a closure over `buf` would keep the whole asset alive while the background commit runs
+  const flush = (source: Uint8Array, upTo: number): void => {
     if (!writer || writeFailed !== null || upTo <= flushed) return;
     // a COPY, not a view: the caller may transfer the asset's buffer to a Worker (postMessage with a transfer list) before the queued write runs, and a detached view writes nothing
-    const part = buf.slice(flushed, upTo);
+    const part = source.slice(flushed, upTo);
     flushed = upTo;
     const w = writer;
     writeChain = writeChain
@@ -761,7 +768,7 @@ async function fromNetwork(
       tr.hashMs += now() - th;
     }
     compileCtl?.enqueue(c);
-    if (writer && at - flushed >= STORE_BLOCK) flush(at);
+    if (writer && at - flushed >= STORE_BLOCK) flush(buf, at);
     opts.onProgress?.({ label, url, loaded, total: ref.size, done: false, at: now() });
   }
   // the read loop's wall time without the JS hashing and the copying done inside it, so that read + hash + copy do not count a millisecond twice
@@ -803,7 +810,7 @@ async function fromNetwork(
   let committed: Promise<boolean> | null = null;
   if (writer) {
     // verified: the rest of the bytes are written and the file is committed in the background (the caller does not wait for the disk)
-    flush(at);
+    flush(buf, at);
     const w = writer;
     committed = (async (): Promise<boolean> => {
       let ok = false;
