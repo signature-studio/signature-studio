@@ -772,13 +772,24 @@ static int cxx_what(uint64_t obj, char *what, size_t cap)
     return cxx_read_cstr(ss_ld(obj + 8u, 8), what, cap);
 }
 
+/* nlohmann::detail::exception (Issue #3232): the bundled nlohmann keeps the std::exception base's _What at obj + 8 NULL, `const int id` at obj + 0x18
+ * and a std::runtime_error m at obj + 0x20, read from the constructor of out_of_range in generators.vital.vital.dll. The message is the _What of m, so
+ * the probe reads it only when m's own type name is .?AVruntime_error@std@@; any other layout gives no message. */
+static int cxx_nlohmann_what(uint64_t obj, char *what, size_t cap)
+{
+    char inner[CXX_TYPE_NAME_MAX];
+
+    if (!cxx_type_name(obj + 0x20u, inner, sizeof inner) || strcmp(inner, ".?AVruntime_error@std@@") != 0) return 0;
+    return cxx_what(obj + 0x20u, what, cap);
+}
+
 void ss_imp__CxxThrowException(void)
 {
     char name[CXX_TYPE_NAME_MAX], what[CXX_WHAT_MAX], why[CXX_WHY_MAX];
 
     if (!cxx_type_name(R[1], name, sizeof name))
         ss_stop("_CxxThrowException", "a C++ exception is thrown (型名不明): C++ exception unwinding is not modelled, the run stops here");
-    if (strstr(name, "std@@") != NULL && cxx_what(R[1], what, sizeof what))
+    if (cxx_what(R[1], what, sizeof what) || (strstr(name, "@detail@nlohmann@@") != NULL && cxx_nlohmann_what(R[1], what, sizeof what)))
         snprintf(why, sizeof why, "a C++ exception is thrown (type %s, what \"%s\"): C++ exception unwinding is not modelled, the run stops here", name, what);
     else
         snprintf(why, sizeof why, "a C++ exception is thrown (type %s): C++ exception unwinding is not modelled, the run stops here", name);
