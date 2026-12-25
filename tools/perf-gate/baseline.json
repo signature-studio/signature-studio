@@ -3,7 +3,7 @@
   "policy": "L-105",
   "provenance": {
     "memory": {
-      "status": "暫定固定。p1.rssMb と p1.engineMemoryBytes の上限は、前提 #1818 を含まない PR head の CI 実測 2 回（run 48774465332・48777629373）から固定した。#1818 が main にマージされた後に再固定する（手順は pm-work/perf-gate/memory-baseline.md）。osWorkerCount の上限 4 は Issue #1819 の要件。",
+      "status": "暫定固定（計測基盤変更後・未検証）。p1.rssMb と p1.engineMemoryBytes の数値上限は、旧シークレット（OTR）コンテキスト構成の CI 実測 2 回（run 48774465332・48777629373）を緩和せずそのまま維持している。Refs #3135 で tools/perf-gate/run.mjs を単一ブラウザのディスク永続プロファイル（launchPersistentContext + フェーズ間 Storage.clearDataForOrigin）へ変更し、シークレット OPFS RAM ディスク膨張を除去したため、マージ後の main CI 初回実測以降で上限を再導出・再固定する（手順は pm-work/perf-gate/memory-baseline.md）。osWorkerCount の上限 4 は Issue #1819 の要件。",
       "document": "pm-work/perf-gate/memory-baseline.md"
     }
   },
@@ -68,7 +68,7 @@
       "unit": "B"
     },
     "rssMb": {
-      "method": "ルートと全子孫プロセスの VmRSS（KiB を 1024 で割った MiB）の合計のピーク。共有ページはプロセスごとに二重計上されるため、実際の常駐量より大きく出る。baseline は CI 実測 2 回（2762.15・2628.32 MiB）の中央値。上限は baseline × maxRatio（pm-work/perf-gate/memory-baseline.md）。",
+      "method": "単一ディスク永続プロファイル（launchPersistentContext）の Chromium ルートと全子孫プロセスの VmRSS（KiB を 1024 で割った MiB）の合計のピーク。共有ページはプロセスごとに二重計上されるため、実際の常駐量より大きく出る。現在の数値（baseline 2695.24 MiB・上限 baseline × maxRatio = 3099.53 MiB）は旧シークレット（OTR）構成での CI 実測 2 回（2762.15・2628.32 MiB）の中央値を緩和せず維持しており、ディスク永続構成での実測は未検証。マージ後の main CI 初回実測以降で再導出する（pm-work/perf-gate/memory-baseline.md）。",
       "baseline": 2695.24,
       "maxRatio": 1.15,
       "unit": "MiB"

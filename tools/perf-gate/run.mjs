@@ -2,7 +2,7 @@
 // tools/perf-gate/run.mjs — Always-On GitHub Actions Performance Regression Gate (L-105).
 // Runs 3 suites against local production delivery (wrangler dev --local + Access proxy) in headless Chromium:
 //   1. P1 Boot & Size: build-stats.json / manifest .br sizes, AOT coverage, 3x cold-profile first_pixel & engine_idle, boot ss-interp budget, engine wasm memory (engineMemoryBytes),
-//      peak browser resident memory over the run (rssMb, VmRSS of the Chromium tree) and peak live OS pthread workers (osWorkerCount, Issue #1819).
+//      peak browser resident memory over the run (rssMb, VmRSS of the single disk-backed Chromium tree) and peak live OS pthread workers (osWorkerCount, Issue #1819).
 //   2. P2 Interactive UI & Drag: Playlist drag, Piano Roll drag, Channel Rack Mute/Solo LED fade, menu latency, tear/edge checks, ss-interp delta.
 //   3. P3 Real-Time Audio: Basic 808 with limiter 4-channel drum beat (Kick/Clap/Hat/Snare + Limiter) 15s playback (5s steady + 10s 200Hz mouse/UI load) — 0 underruns, 0 gaps, 0 skipped, 0 lateWriteLost, ASIO CPU %.
 // Usage: node tools/perf-gate/run.mjs [--baseline FILE] [--summary FILE] [--out FILE] [--runs N]
@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { browserArgs, grantPersistentStorage, loadChromium } from '../e2e/lib/browser.mjs';
+import { browserArgs, createProfileDir, grantPersistentStorage, loadChromium } from '../e2e/lib/browser.mjs';
 import { startProxy } from '../e2e/lib/proxy.mjs';
 import { Guest } from '../e2e/lib/guest.mjs';
 import { bundleObjects, startDelivery } from '../e2e/lib/delivery.mjs';
@@ -22,7 +22,6 @@ import { RACK, RACK_LAYOUT, rackPoint } from '../e2e/lib/windows.mjs';
 import { blankShare, changedIn, geometry, kOf, PIANO_ROLL, picture, startDefault, table, waitRow } from '../e2e/scenarios/regression/common.mjs';
 import {
   chromiumProcessType,
-  chromiumRootPid,
   listProcessTree,
   parseSmapsRollup,
   summarizeSamples,
@@ -83,25 +82,155 @@ function readBuildStats() {
   return extractBuildStatsMetrics(bs, manifestSizes);
 }
 
-/** Launches perf-gate's single-browser topology pinned to tools/perf-gate/baseline.json (one Chromium root + browser-level CDP session). */
-async function launchPerfBrowser(clock = 'raf', proxyPort) {
-  const chromium = await loadChromium();
-  return chromium.launch({ headless: true, args: browserArgs(clock, proxyPort) });
+const OPFS_CLEAR_RETRIES = 5;
+const OPFS_CLEAR_RETRY_DELAY_MS = 100;
+const OPFS_CLEAR_MAX_RESIDUAL_BYTES = 1024 * 1024;
+
+function readFileSystemsUsageBytes(quotaInfo) {
+  if (!quotaInfo || typeof quotaInfo !== 'object') return 0;
+  if (Array.isArray(quotaInfo.usageBreakdown)) {
+    const fsEntry = quotaInfo.usageBreakdown.find((e) => e?.storageType === 'file_systems');
+    if (fsEntry && typeof fsEntry.usage === 'number' && Number.isFinite(fsEntry.usage)) {
+      return fsEntry.usage;
+    }
+    return 0;
+  }
+  return typeof quotaInfo.usage === 'number' && Number.isFinite(quotaInfo.usage) ? quotaInfo.usage : 0;
 }
 
-/** Opens an isolated page inside perf-gate's shared browser process using the persistent browser-level CDP session. */
-async function newPerfPage(browser, { cssWidth, cssHeight, dpr, origin, token, browserCdp }) {
-  const context = await browser.newContext({
+/**
+ * Clears all origin storage (including disk-backed OPFS file_systems, CacheStorage, IndexedDB, localStorage, cookies)
+ * and browser HTTP cache on the shared persistent context so each perf-gate phase/boot starts completely cold.
+ * Retries briefly if a just-closed tab's worker is still releasing OPFS sync handles, and fails closed if >1 MiB remains.
+ */
+export async function clearOriginState(
+  browserCdp,
+  origin,
+  { maxRetries = OPFS_CLEAR_RETRIES, retryDelayMs = OPFS_CLEAR_RETRY_DELAY_MS } = {},
+) {
+  let fsUsage = 0;
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    await browserCdp.send('Storage.clearDataForOrigin', { origin, storageTypes: 'all' });
+    await browserCdp.send('Network.clearBrowserCache');
+    await browserCdp.send('Network.clearBrowserCookies');
+    const quota = await browserCdp.send('Storage.getUsageAndQuota', { origin });
+    fsUsage = readFileSystemsUsageBytes(quota);
+    if (fsUsage === 0) return { cleared: true, fileSystemsBytes: 0, attempts: attempt };
+    if (attempt < maxRetries) await sleep(retryDelayMs);
+  }
+  if (fsUsage > OPFS_CLEAR_MAX_RESIDUAL_BYTES) {
+    throw new Error(`OPFS not cleared for ${origin} after ${maxRetries} attempts (file_systems=${fsUsage} B)`);
+  }
+  log(`clearOriginState: residual OPFS metadata ${fsUsage} B for ${origin} after ${maxRetries} attempts`);
+  return { cleared: true, fileSystemsBytes: fsUsage, attempts: maxRetries };
+}
+
+/**
+ * Launches perf-gate's single-browser topology backed by one throwaway in-repo disk profile
+ * (chromium.launchPersistentContext) so OPFS writes hit real disk rather than Chromium's incognito
+ * RAM-disk (ObfuscatedFileUtilMemoryDelegate), while preserving one shared Chromium root process,
+ * warm GPU process, and persistent browser-level CDP session (pinned to tools/perf-gate/baseline.json).
+ */
+export async function launchPerfBrowser(
+  clock = 'raf',
+  proxyPort,
+  {
+    cssWidth = 1920,
+    cssHeight = 1080,
+    dpr = 1,
+    origin = null,
+    token = null,
+    chromium: chromiumOverride = null,
+    repoDir = repo,
+    rmDir = (dir) => fs.rmSync(dir, { recursive: true, force: true }),
+  } = {},
+) {
+  const chromium = await loadChromium(chromiumOverride);
+  const profileDir = createProfileDir(repoDir);
+  const launchOpts = {
+    headless: true,
+    args: browserArgs(clock, proxyPort),
     viewport: { width: cssWidth, height: cssHeight },
     deviceScaleFactor: dpr,
     screen: { width: cssWidth, height: cssHeight },
-    extraHTTPHeaders: { 'Cf-Access-Jwt-Assertion': token },
-  });
-  const page = await context.newPage();
-  const cdp = await context.newCDPSession(page);
-  const { targetInfo } = await cdp.send('Target.getTargetInfo');
-  await grantPersistentStorage(browserCdp, targetInfo.browserContextId, origin);
-  return { context, page, cdp, browserContextId: targetInfo.browserContextId, origin };
+  };
+  if (token) launchOpts.extraHTTPHeaders = { 'Cf-Access-Jwt-Assertion': token };
+
+  let context = null;
+  let profileRemoved = false;
+  const removeProfile = () => {
+    if (profileRemoved) return;
+    try {
+      rmDir(profileDir);
+      profileRemoved = true;
+    } catch {
+      /* retried on close() once Chromium releases profile file locks */
+    }
+  };
+  try {
+    context = await chromium.launchPersistentContext(profileDir, launchOpts);
+    if (typeof context.once === 'function') {
+      context.once('close', removeProfile);
+    }
+    const existingPages = typeof context.pages === 'function' ? context.pages() : [];
+    const controlPage = existingPages[0] ?? await context.newPage();
+    // Anchor persistent CDP session on controlPage (kept on about:blank and never detached) so
+    // Browser.setPermission, Target.getTargets, Storage.clearDataForOrigin, and Network.clearBrowserCache
+    // stay live across all phase tabs without depending on context.browser() (null for persistent contexts).
+    const browserCdp = await context.newCDPSession(controlPage);
+    const { targetInfo } = await browserCdp.send('Target.getTargetInfo');
+    const browserContextId = targetInfo.browserContextId;
+    if (origin) {
+      await grantPersistentStorage(browserCdp, browserContextId, origin);
+    }
+    let closePromise = null;
+    const close = () => {
+      if (!closePromise) {
+        closePromise = (async () => {
+          try {
+            await context.close();
+          } finally {
+            removeProfile();
+          }
+        })();
+      }
+      return closePromise;
+    };
+    return { context, controlPage, browserCdp, browserContextId, profileDir, close };
+  } catch (err) {
+    if (context) await context.close().catch(() => {});
+    removeProfile();
+    throw err;
+  }
+}
+
+/**
+ * Runs one isolated perf-gate phase in a fresh tab inside the shared disk-backed persistent browser:
+ * clears disk OPFS + HTTP cache + cookies before opening, refreshes the Access JWT header and
+ * persistent-storage grant, closes the tab in finally (releasing all workers/OPFS handles while keeping
+ * controlPage and the single Chromium root alive), and clears origin storage again right after close.
+ */
+export async function withPerfPage(browser, { origin, token }, fn) {
+  await clearOriginState(browser.browserCdp, origin);
+  if (token && typeof browser.context.setExtraHTTPHeaders === 'function') {
+    await browser.context.setExtraHTTPHeaders({ 'Cf-Access-Jwt-Assertion': token });
+  }
+  await grantPersistentStorage(browser.browserCdp, browser.browserContextId, origin);
+  const page = await browser.context.newPage();
+  try {
+    if (typeof page.bringToFront === 'function') await page.bringToFront();
+    const cdp = await browser.context.newCDPSession(page);
+    return await fn({
+      page,
+      cdp,
+      browserCdp: browser.browserCdp,
+      browserContextId: browser.browserContextId,
+      origin,
+    });
+  } finally {
+    await page.close().catch(() => {});
+    await clearOriginState(browser.browserCdp, origin).catch(() => {});
+  }
 }
 
 const KIB_PER_MIB = 1024;
@@ -401,37 +530,78 @@ export function formatRssBreakdownTable(diag) {
 }
 
 /**
- * Issue #1819: the Chromium root process of the Playwright launch: a descendant of this process started with --remote-debugging-pipe
- * (Playwright adds it to the root only; --type= marks the renderer, GPU and utility processes). chromium.launch() returns a Browser without
- * process() (only launchServer's BrowserServer has it), so the root is found in /proc.
+ * Matches a NUL-delimited Linux /proc/<pid>/cmdline strictly to the active persistent context's
+ * --user-data-dir=<profileDir> Chromium browser root (with --remote-debugging-pipe and no --type=*)
+ * so unrelated browsers or lingering processes from previous phases never skew rssMb.
  */
-function browserRootPid(procRoot = '/proc') {
-  return chromiumRootPid(safeProcessTree(process.pid, procRoot), procRoot);
+export function matchesProfileRoot(cmdline, profileDir) {
+  const raw = String(cmdline ?? '');
+  if (!profileDir || !raw) return false;
+  const argv = raw.split('\0').filter((a) => a.length > 0);
+  if (argv.some((a) => a.startsWith('--type='))) return false;
+  if (!argv.includes('--remote-debugging-pipe')) return false;
+  const eqArg = `--user-data-dir=${profileDir}`;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === eqArg) return true;
+    if (argv[i] === '--user-data-dir' && argv[i + 1] === profileDir) return true;
+  }
+  return false;
 }
 
 /**
- * Issue #1819: samples the browser's resident memory (the root process and every process under it, VmRSS) and the live OS pthread workers of the
- * active page's browser context every 500 ms, from the browser's launch until stop(). The peaks are the p1 memory metrics (rssMb, osWorkerCount).
- * A spike shorter than the 500 ms interval can be missed: the gate measures sustained resident memory and worker counts, not transients.
- * When a new rssMb peak is observed, captures a read-only per-PID /proc/<pid>/{cmdline,smaps_rollup} diagnostic breakdown (zero extra cost on
- * non-peak ticks, fail-safe on non-Linux or missing /proc entries).
+ * Issue #1819 / #3135: finds the Chromium root process PID of a Playwright persistent context: a descendant of
+ * parentPid started with --remote-debugging-pipe (without --type=) and matching --user-data-dir=<profileDir>.
+ * Playwright's launchPersistentContext() documents BrowserContext.browser() === null and Browser has no process()
+ * handle (only launchServer's BrowserServer does), so the root PID is resolved from /proc.
+ */
+export function findProfileRootPid(profileDir, procRoot = '/proc', parentPid = process.pid) {
+  if (!profileDir) return null;
+  for (const pid of safeProcessTree(parentPid, procRoot)) {
+    const cmdline = readProcText(path.join(procRoot, String(pid), 'cmdline'));
+    if (cmdline !== null && matchesProfileRoot(cmdline, profileDir)) return pid;
+  }
+  return null;
+}
+
+/**
+ * Issue #1819 / #3135: samples the single disk-backed Chromium browser's resident memory (the root process matching
+ * --user-data-dir=<profileDir> and every descendant under it, VmRSS) and the live OS pthread workers of its browser
+ * context every 500 ms, from browser launch until stop(). The peaks across all phases (P1/P2/P3) are the p1 memory
+ * metrics (rssMb, osWorkerCount), preserving full cross-phase memory visibility pinned to tools/perf-gate/baseline.json.
+ * A spike shorter than the 500 ms interval can be missed: the gate measures sustained resident memory and worker
+ * counts, not transients. When a new global rssMb peak is observed, captures a read-only per-PID
+ * /proc/<pid>/{cmdline,smaps_rollup} diagnostic breakdown (zero extra cost on non-peak ticks, fail-safe on
+ * non-Linux or missing /proc entries).
  */
 export function startMemorySampler(
   browserCdp,
-  { procRoot = '/proc', rootPid: explicitRootPid = undefined, intervalMs = 500 } = {},
+  {
+    procRoot = '/proc',
+    parentPid = process.pid,
+    profileDir = null,
+    rootPid: explicitRootPid = undefined,
+    findRootPid = (dir) => findProfileRootPid(dir, procRoot, parentPid),
+    intervalMs = 500,
+  } = {},
 ) {
-  const rootPid = explicitRootPid !== undefined ? explicitRootPid : browserRootPid(procRoot);
-  if (rootPid === null) log('memory: the Chromium root process (--remote-debugging-pipe) was not found; rssMb is reported as missing');
+  let rootPid = explicitRootPid !== undefined ? explicitRootPid : (profileDir ? findRootPid(profileDir) : null);
+  if (rootPid === null) {
+    log('memory: the Chromium root process (--remote-debugging-pipe) was not found; will retry or report rssMb as missing');
+  }
   const startedAt = performance.now();
   let peakRssMb = null;
   let peakBreakdown = null;
   const phasePeakRssMb = {};
   let phase = 'init';
   let peakWorkers = null;
+  let hasActiveContext = false;
   let contextId = null;
   let busy = false;
   let stopped = null;
   const sampleRss = () => {
+    if (rootPid === null && explicitRootPid === undefined && profileDir) {
+      rootPid = findRootPid(profileDir);
+    }
     if (rootPid === null) return;
     const pids = safeProcessTree(rootPid, procRoot);
     const statusByPid = new Map();
@@ -458,7 +628,7 @@ export function startMemorySampler(
     }
   };
   const sampleWorkers = async () => {
-    if (busy || contextId === null || !browserCdp) return;
+    if (busy || !hasActiveContext || !browserCdp) return;
     busy = true;
     try {
       const { targetInfos } = await browserCdp.send('Target.getTargets', {});
@@ -473,18 +643,22 @@ export function startMemorySampler(
   const timer = intervalMs > 0
     ? setInterval(() => {
         sampleRss();
-        sampleWorkers();
+        void sampleWorkers();
       }, intervalMs)
     : null;
   return {
     setContext: (id) => {
+      hasActiveContext = true;
       contextId = id;
+      sampleRss();
+      void sampleWorkers();
     },
     setPhase: (nextPhase) => {
       if (typeof nextPhase === 'string' && nextPhase) phase = nextPhase;
     },
     sampleNow: () => {
       sampleRss();
+      void sampleWorkers();
     },
     stop: async () => {
       if (stopped) return stopped;
@@ -502,78 +676,74 @@ export function startMemorySampler(
   };
 }
 
-async function runBootProbe(browser, browserCdp, delivery, runs, mem) {
+async function runBootProbe(browser, delivery, runs) {
   const bootSamples = [];
   let topInterp = [];
 
   for (let i = 0; i < runs; i++) {
-    const pg = await newPerfPage(browser, {
-      cssWidth: 1920,
-      cssHeight: 1080,
-      dpr: 1,
-      origin: delivery.origin,
-      token: delivery.newToken(),
-      browserCdp,
-    });
-    mem.setContext(pg.browserContextId);
-    try {
-      const { tel, elapsedMs: elapsed, stalledAttempts } = await runBootAttempts({
-        maxTries: BOOT_START_TRIES,
-        stallLimitMs: BOOT_STALL_LIMIT_MS,
-        finalLimitMs: BOOT_FINAL_LIMIT_MS,
-        attemptFn: async ({ limitMs }) => {
-          const t0 = Date.now();
-          await pg.page.goto(`${delivery.origin}/`, { waitUntil: 'commit', timeout: 120000 });
-          let cur = null;
-          while (Date.now() - t0 < limitMs) {
-            cur = await pg.page.evaluate(READ_TELEMETRY).catch(() => null);
-            if (cur && (cur.state === 'engine-idle' || cur.state === 'error' || cur.state === 'exited')) break;
-            await sleep(100);
+    await withPerfPage(
+      browser,
+      {
+        origin: delivery.origin,
+        token: delivery.newToken(),
+      },
+      async (pg) => {
+        const { tel, elapsedMs: elapsed, stalledAttempts } = await runBootAttempts({
+          maxTries: BOOT_START_TRIES,
+          stallLimitMs: BOOT_STALL_LIMIT_MS,
+          finalLimitMs: BOOT_FINAL_LIMIT_MS,
+          attemptFn: async ({ limitMs }) => {
+            const t0 = Date.now();
+            await pg.page.goto(`${delivery.origin}/`, { waitUntil: 'commit', timeout: 120000 });
+            let cur = null;
+            while (Date.now() - t0 < limitMs) {
+              cur = await pg.page.evaluate(READ_TELEMETRY).catch(() => null);
+              if (cur && (cur.state === 'engine-idle' || cur.state === 'error' || cur.state === 'exited')) break;
+              await sleep(100);
+            }
+            return { tel: cur, elapsedMs: Date.now() - t0 };
+          },
+          onStall: ({ attempt, maxTries, limitMs, elapsedMs: stallMs, tel: stallTel }) => {
+            log(`P1 boot ${i + 1}/${runs} attempt ${attempt}/${maxTries} stalled (state=${stallTel?.state ?? 'null'}, elapsed=${stallMs}ms > ${limitMs}ms); reloading`);
+          },
+        });
+        if (!tel || tel.state !== 'engine-idle') {
+          const rawDiag = await pg.page.evaluate(() => {
+            const a = window.__app;
+            if (!a) return { appMissing: true, readyState: document.readyState, title: document.title };
+            const pageLines = typeof a.pageLog === 'function' ? a.pageLog() : [];
+            const engineLines = typeof a.engineLog === 'function' ? a.engineLog() : [];
+            return {
+              appMissing: false,
+              state: a.state ?? null,
+              timeline: a.timeline ?? {},
+              error: a.error ? String(a.error.what ?? a.error.message ?? a.error).slice(0, 600) : null,
+              exit: a.exit ? { reason: a.exit.reason ?? null, code: a.exit.code ?? null, message: String(a.exit.message ?? '').slice(0, 400) } : null,
+              pageLog: Array.isArray(pageLines) ? pageLines.slice(-20).map((l) => String(l).slice(0, 240)) : [],
+              engineLog: Array.isArray(engineLines) ? engineLines.slice(-20).map((l) => String(l).slice(0, 240)) : [],
+            };
+          }).catch((e) => ({ evalError: String(e?.message ?? e) }));
+          const info = formatBootTimeoutDiagnostic({ run: i + 1, elapsedMs: elapsed, tel, diag: rawDiag });
+          log(`P1 boot ${i + 1}/${runs} FAILED: ${info.message}`);
+          if (info.diagnostics.pageLog.length > 0) {
+            log(`P1 boot ${i + 1} pageLog tail:\n${info.diagnostics.pageLog.map((l) => `  [page] ${l}`).join('\n')}`);
           }
-          return { tel: cur, elapsedMs: Date.now() - t0 };
-        },
-        onStall: ({ attempt, maxTries, limitMs, elapsedMs: stallMs, tel: stallTel }) => {
-          log(`P1 boot ${i + 1}/${runs} attempt ${attempt}/${maxTries} stalled (state=${stallTel?.state ?? 'null'}, elapsed=${stallMs}ms > ${limitMs}ms); reloading`);
-        },
-      });
-      if (!tel || tel.state !== 'engine-idle') {
-        const rawDiag = await pg.page.evaluate(() => {
-          const a = window.__app;
-          if (!a) return { appMissing: true, readyState: document.readyState, title: document.title };
-          const pageLines = typeof a.pageLog === 'function' ? a.pageLog() : [];
-          const engineLines = typeof a.engineLog === 'function' ? a.engineLog() : [];
-          return {
-            appMissing: false,
-            state: a.state ?? null,
-            timeline: a.timeline ?? {},
-            error: a.error ? String(a.error.what ?? a.error.message ?? a.error).slice(0, 600) : null,
-            exit: a.exit ? { reason: a.exit.reason ?? null, code: a.exit.code ?? null, message: String(a.exit.message ?? '').slice(0, 400) } : null,
-            pageLog: Array.isArray(pageLines) ? pageLines.slice(-20).map((l) => String(l).slice(0, 240)) : [],
-            engineLog: Array.isArray(engineLines) ? engineLines.slice(-20).map((l) => String(l).slice(0, 240)) : [],
-          };
-        }).catch((e) => ({ evalError: String(e?.message ?? e) }));
-        const info = formatBootTimeoutDiagnostic({ run: i + 1, elapsedMs: elapsed, tel, diag: rawDiag });
-        log(`P1 boot ${i + 1}/${runs} FAILED: ${info.message}`);
-        if (info.diagnostics.pageLog.length > 0) {
-          log(`P1 boot ${i + 1} pageLog tail:\n${info.diagnostics.pageLog.map((l) => `  [page] ${l}`).join('\n')}`);
+          if (info.diagnostics.engineLog.length > 0) {
+            log(`P1 boot ${i + 1} engineLog tail:\n${info.diagnostics.engineLog.map((l) => `  [engine] ${l}`).join('\n')}`);
+          }
+          const err = new Error(info.message);
+          err.diagnostics = info.diagnostics;
+          err.summaryLines = info.summaryLines;
+          throw err;
         }
-        if (info.diagnostics.engineLog.length > 0) {
-          log(`P1 boot ${i + 1} engineLog tail:\n${info.diagnostics.engineLog.map((l) => `  [engine] ${l}`).join('\n')}`);
+        if (finiteNum(tel.interp?.insns) !== null && Array.isArray(tel.interp?.top)) {
+          topInterp = tel.interp.top;
         }
-        const err = new Error(info.message);
-        err.diagnostics = info.diagnostics;
-        err.summaryLines = info.summaryLines;
-        throw err;
-      }
-      if (finiteNum(tel.interp?.insns) !== null && Array.isArray(tel.interp?.top)) {
-        topInterp = tel.interp.top;
-      }
-      const sample = classifyBootAttempt({ tel, stalledAttempts });
-      bootSamples.push(sample);
-      log(`P1 boot ${i + 1}/${runs}: first_pixel=${round2(sample.firstPixelMs) ?? 'null'}ms engine_idle=${round2(sample.engineIdleMs) ?? 'null'}ms stalls=${sample.startStalls ?? 'null'} interpInsns=${sample.interpInsns ?? 'null'} engineMemoryBytes=${sample.engineMemoryBytes ?? 'null'}`);
-    } finally {
-      await pg.context.close().catch(() => {});
-    }
+        const sample = classifyBootAttempt({ tel, stalledAttempts });
+        bootSamples.push(sample);
+        log(`P1 boot ${i + 1}/${runs}: first_pixel=${round2(sample.firstPixelMs) ?? 'null'}ms engine_idle=${round2(sample.engineIdleMs) ?? 'null'}ms stalls=${sample.startStalls ?? 'null'} interpInsns=${sample.interpInsns ?? 'null'} engineMemoryBytes=${sample.engineMemoryBytes ?? 'null'}`);
+      },
+    );
   }
   const agg = extractBootMetrics(bootSamples);
   return {
@@ -845,7 +1015,7 @@ async function main() {
   log(`Runner CPU calibration: calibMs=${calib.calibMs}ms cpuScale=${calib.cpuScale}x`);
 
   const workDir = fs.mkdtempSync(path.join(repo, '.tmp-perf-gate-'));
-  let delivery = null, proxy = null, browser = null, browserCdp = null, mem = null;
+  let delivery = null, proxy = null, browser = null, mem = null;
   let software = true;
   let p1 = null;
   let p2 = null;
@@ -917,14 +1087,20 @@ async function main() {
     const objects = bundleObjects(bundleDir, brDir, BUNDLE);
     delivery = await startDelivery({ appDir, workDir, objects, log });
     proxy = await startProxy({ origin: delivery.origin, token: delivery.newToken() });
-    browser = await launchPerfBrowser('raf', proxy.port);
-    browserCdp = await browser.newBrowserCDPSession();
-    mem = startMemorySampler(browserCdp);
+    browser = await launchPerfBrowser('raf', proxy.port, {
+      cssWidth: 1920,
+      cssHeight: 1080,
+      dpr: 1,
+      origin: delivery.origin,
+      token: delivery.newToken(),
+    });
+    mem = startMemorySampler(browser.browserCdp, { profileDir: browser.profileDir });
+    mem.setContext(browser.browserContextId);
 
     // Suite 1: P1 Boot & Size
     mem.setPhase('p1-boot');
     const buildStats = readBuildStats();
-    const boot = await runBootProbe(browser, browserCdp, delivery, args.runs, mem);
+    const boot = await runBootProbe(browser, delivery, args.runs);
     allHot.push(...(boot.topInterp ?? []));
     p1 = {
       wasmBrBytes: buildStats.wasmBrBytes,
@@ -942,116 +1118,108 @@ async function main() {
 
     // Suite 2: P2 Interactive UI & Drag on a clean 1920x1080 dpr1 page
     mem.setPhase('p2-ui');
-    const pg2 = await newPerfPage(browser, {
-      cssWidth: 1920,
-      cssHeight: 1080,
-      dpr: 1,
-      origin: delivery.origin,
-      token: delivery.newToken(),
-      browserCdp,
-    });
-    mem.setContext(pg2.browserContextId);
-    try {
-      await pg2.page.goto(`${delivery.origin}/`, { waitUntil: 'load', timeout: 120000 });
-      const guest = new Guest(pg2.page, pg2.cdp, delivery.origin);
-      const start = await startDefault(guest, log);
-      if (!start.ok) throw new Error(`startDefault (P2) failed: ${start.notes.join(' | ')}`);
-      software = await isSoftwareRenderer(guest);
-      log(`Renderer detected: ${software ? 'software-2d' : 'webgl2-gpu'}`);
+    await withPerfPage(
+      browser,
+      {
+        origin: delivery.origin,
+        token: delivery.newToken(),
+      },
+      async (pg2) => {
+        await pg2.page.goto(`${delivery.origin}/`, { waitUntil: 'load', timeout: 120000 });
+        const guest = new Guest(pg2.page, pg2.cdp, delivery.origin);
+        const start = await startDefault(guest, log);
+        if (!start.ok) throw new Error(`startDefault (P2) failed: ${start.notes.join(' | ')}`);
+        software = await isSoftwareRenderer(guest);
+        log(`Renderer detected: ${software ? 'software-2d' : 'webgl2-gpu'}`);
 
-      // Playlist drag
-      await guest.key('F5', 'F5', 0x74);
-      const plWait = await waitRow(guest, (w) => w.cls === PIANO_ROLL && String(w.text ?? '').startsWith('Playlist') && w.vis, 10000);
-      const pl = plWait.row ?? (await table(guest)).find((w) => w.cls === PIANO_ROLL && w.vis);
-      if (!pl) throw new Error('Playlist window not found after F5');
-      const plDrag = await measureWindowDrag(guest, pg2.page, pl, 110, 70, software, 30);
-      allHot.push(...plDrag.topInterp);
-      log(`P2 Playlist drag: presentFps=${plDrag.presentFps ?? 'null'} uniqueFps=${plDrag.uniqueVisualFps ?? 'null'} uniqueHashes=${plDrag.visualHashesCount}/${plDrag.visualSamplesCount} cpuMs=${plDrag.frameCpuMs ?? 'null'} latP95=${plDrag.latencyP95Ms ?? 'null'}ms tail=${plDrag.tailMotionMs ?? 'null'}ms uploads=${plDrag.uploadsPerPresent ?? 'null'} gl=${plDrag.glCallsPerPresent ?? 'null'} bytes=${plDrag.uploadBytesPerPresent ?? 'null'} edge=${round2(plDrag.edgeDiffShare) ?? 'null'} blank=${round2(plDrag.exposedBlank) ?? 'null'}`);
+        // Playlist drag
+        await guest.key('F5', 'F5', 0x74);
+        const plWait = await waitRow(guest, (w) => w.cls === PIANO_ROLL && String(w.text ?? '').startsWith('Playlist') && w.vis, 10000);
+        const pl = plWait.row ?? (await table(guest)).find((w) => w.cls === PIANO_ROLL && w.vis);
+        if (!pl) throw new Error('Playlist window not found after F5');
+        const plDrag = await measureWindowDrag(guest, pg2.page, pl, 110, 70, software, 30);
+        allHot.push(...plDrag.topInterp);
+        log(`P2 Playlist drag: presentFps=${plDrag.presentFps ?? 'null'} uniqueFps=${plDrag.uniqueVisualFps ?? 'null'} uniqueHashes=${plDrag.visualHashesCount}/${plDrag.visualSamplesCount} cpuMs=${plDrag.frameCpuMs ?? 'null'} latP95=${plDrag.latencyP95Ms ?? 'null'}ms tail=${plDrag.tailMotionMs ?? 'null'}ms uploads=${plDrag.uploadsPerPresent ?? 'null'} gl=${plDrag.glCallsPerPresent ?? 'null'} bytes=${plDrag.uploadBytesPerPresent ?? 'null'} edge=${round2(plDrag.edgeDiffShare) ?? 'null'} blank=${round2(plDrag.exposedBlank) ?? 'null'}`);
 
-      // Piano Roll drag
-      await guest.focusDesktop();
-      await guest.key('F7', 'F7', 118);
-      const prWait = await waitRow(guest, (w) => w.cls === PIANO_ROLL && String(w.text ?? '').startsWith('Piano roll') && w.vis, 10000);
-      if (!prWait.row) throw new Error('Piano roll window not found after F7');
-      const prDrag = await measureWindowDrag(guest, pg2.page, prWait.row, 110, 70, software, 30);
-      allHot.push(...prDrag.topInterp);
-      log(`P2 Piano Roll drag: presentFps=${prDrag.presentFps ?? 'null'} uniqueFps=${prDrag.uniqueVisualFps ?? 'null'} uniqueHashes=${prDrag.visualHashesCount}/${prDrag.visualSamplesCount} cpuMs=${prDrag.frameCpuMs ?? 'null'} tail=${prDrag.tailMotionMs ?? 'null'}ms uploads=${prDrag.uploadsPerPresent ?? 'null'} gl=${prDrag.glCallsPerPresent ?? 'null'} bytes=${prDrag.uploadBytesPerPresent ?? 'null'} edge=${round2(prDrag.edgeDiffShare) ?? 'null'}`);
+        // Piano Roll drag
+        await guest.focusDesktop();
+        await guest.key('F7', 'F7', 118);
+        const prWait = await waitRow(guest, (w) => w.cls === PIANO_ROLL && String(w.text ?? '').startsWith('Piano roll') && w.vis, 10000);
+        if (!prWait.row) throw new Error('Piano roll window not found after F7');
+        const prDrag = await measureWindowDrag(guest, pg2.page, prWait.row, 110, 70, software, 30);
+        allHot.push(...prDrag.topInterp);
+        log(`P2 Piano Roll drag: presentFps=${prDrag.presentFps ?? 'null'} uniqueFps=${prDrag.uniqueVisualFps ?? 'null'} uniqueHashes=${prDrag.visualHashesCount}/${prDrag.visualSamplesCount} cpuMs=${prDrag.frameCpuMs ?? 'null'} tail=${prDrag.tailMotionMs ?? 'null'}ms uploads=${prDrag.uploadsPerPresent ?? 'null'} gl=${prDrag.glCallsPerPresent ?? 'null'} bytes=${prDrag.uploadBytesPerPresent ?? 'null'} edge=${round2(prDrag.edgeDiffShare) ?? 'null'}`);
 
-      // Mute/Solo LED fade
-      const led = await measureLedFade(guest, pg2.page, software);
-      allHot.push(...led.topInterp);
-      log(`P2 LED fade: out=${led.ledFadeOutMs ?? 'null'}ms in=${led.ledFadeInMs ?? 'null'}ms interp=${led.ledInterpInsns ?? 'null'}`);
+        // Mute/Solo LED fade
+        const led = await measureLedFade(guest, pg2.page, software);
+        allHot.push(...led.topInterp);
+        log(`P2 LED fade: out=${led.ledFadeOutMs ?? 'null'}ms in=${led.ledFadeInMs ?? 'null'}ms interp=${led.ledInterpInsns ?? 'null'}`);
 
-      // Menu click latency (reset focus cleanly before measuring File dropdown)
-      await guest.focusDesktop();
-      await guest.escape();
-      await sleep(250);
-      const telMenu0 = await pg2.page.evaluate(READ_TELEMETRY);
-      let menu = await menuLatency(guest, 'File', 6);
-      if (menu.median === null) {
+        // Menu click latency (reset focus cleanly before measuring File dropdown)
         await guest.focusDesktop();
         await guest.escape();
-        await sleep(300);
-        menu = await menuLatency(guest, 'File', 6);
-      }
-      const telMenu1 = await pg2.page.evaluate(READ_TELEMETRY);
-      const menuInterp = deltaInterpStats(telMenu0?.interp, telMenu1?.interp);
-      allHot.push(...menuInterp.top);
-      log(`P2 Menu latency: median=${round2(menu.median) ?? 'null'}ms interp=${menuInterp.available ? menuInterp.insns : 'null'}`);
+        await sleep(250);
+        const telMenu0 = await pg2.page.evaluate(READ_TELEMETRY);
+        let menu = await menuLatency(guest, 'File', 6);
+        if (menu.median === null) {
+          await guest.focusDesktop();
+          await guest.escape();
+          await sleep(300);
+          menu = await menuLatency(guest, 'File', 6);
+        }
+        const telMenu1 = await pg2.page.evaluate(READ_TELEMETRY);
+        const menuInterp = deltaInterpStats(telMenu0?.interp, telMenu1?.interp);
+        allHot.push(...menuInterp.top);
+        log(`P2 Menu latency: median=${round2(menu.median) ?? 'null'}ms interp=${menuInterp.available ? menuInterp.insns : 'null'}`);
 
-      p2 = {
-        playlistPresentFps: plDrag.presentFps,
-        playlistUniqueVisualFps: plDrag.uniqueVisualFps,
-        playlistFrameCpuMs: plDrag.frameCpuMs,
-        playlistLatencyP95Ms: plDrag.latencyP95Ms,
-        playlistTailMotionMs: plDrag.tailMotionMs,
-        playlistEdgeDiffShare: plDrag.edgeDiffShare,
-        playlistExposedBlank: plDrag.exposedBlank,
-        playlistUploadsPerPresent: plDrag.uploadsPerPresent,
-        playlistUploadBytesPerPresent: plDrag.uploadBytesPerPresent,
-        playlistGlCallsPerPresent: plDrag.glCallsPerPresent,
-        playlistInterpInsns: plDrag.interpInsns,
-        pianoRollPresentFps: prDrag.presentFps,
-        pianoRollUniqueVisualFps: prDrag.uniqueVisualFps,
-        pianoRollFrameCpuMs: prDrag.frameCpuMs,
-        pianoRollTailMotionMs: prDrag.tailMotionMs,
-        pianoRollEdgeDiffShare: prDrag.edgeDiffShare,
-        pianoRollUploadsPerPresent: prDrag.uploadsPerPresent,
-        pianoRollUploadBytesPerPresent: prDrag.uploadBytesPerPresent,
-        pianoRollGlCallsPerPresent: prDrag.glCallsPerPresent,
-        pianoRollInterpInsns: prDrag.interpInsns,
-        ledFadeOutMs: led.ledFadeOutMs,
-        ledFadeInMs: led.ledFadeInMs,
-        ledInterpInsns: led.ledInterpInsns,
-        menuLatencyMedianMs: finiteNum(menu.median),
-        menuInterpInsns: menuInterp.available ? menuInterp.insns : null,
-      };
-    } finally {
-      await pg2.context.close().catch(() => {});
-    }
+        p2 = {
+          playlistPresentFps: plDrag.presentFps,
+          playlistUniqueVisualFps: plDrag.uniqueVisualFps,
+          playlistFrameCpuMs: plDrag.frameCpuMs,
+          playlistLatencyP95Ms: plDrag.latencyP95Ms,
+          playlistTailMotionMs: plDrag.tailMotionMs,
+          playlistEdgeDiffShare: plDrag.edgeDiffShare,
+          playlistExposedBlank: plDrag.exposedBlank,
+          playlistUploadsPerPresent: plDrag.uploadsPerPresent,
+          playlistUploadBytesPerPresent: plDrag.uploadBytesPerPresent,
+          playlistGlCallsPerPresent: plDrag.glCallsPerPresent,
+          playlistInterpInsns: plDrag.interpInsns,
+          pianoRollPresentFps: prDrag.presentFps,
+          pianoRollUniqueVisualFps: prDrag.uniqueVisualFps,
+          pianoRollFrameCpuMs: prDrag.frameCpuMs,
+          pianoRollTailMotionMs: prDrag.tailMotionMs,
+          pianoRollEdgeDiffShare: prDrag.edgeDiffShare,
+          pianoRollUploadsPerPresent: prDrag.uploadsPerPresent,
+          pianoRollUploadBytesPerPresent: prDrag.uploadBytesPerPresent,
+          pianoRollGlCallsPerPresent: prDrag.glCallsPerPresent,
+          pianoRollInterpInsns: prDrag.interpInsns,
+          ledFadeOutMs: led.ledFadeOutMs,
+          ledFadeInMs: led.ledFadeInMs,
+          ledInterpInsns: led.ledInterpInsns,
+          menuLatencyMedianMs: finiteNum(menu.median),
+          menuInterpInsns: menuInterp.available ? menuInterp.insns : null,
+        };
+      },
+    );
 
     // Suite 3: P3 Song Mode Audio on a fresh clean post-startDefault page (zero P2 focus/menu carryover)
     mem.setPhase('p3-audio');
-    const pg3 = await newPerfPage(browser, {
-      cssWidth: 1920,
-      cssHeight: 1080,
-      dpr: 1,
-      origin: delivery.origin,
-      token: delivery.newToken(),
-      browserCdp,
-    });
-    mem.setContext(pg3.browserContextId);
-    try {
-      await pg3.page.goto(`${delivery.origin}/`, { waitUntil: 'load', timeout: 120000 });
-      const guest3 = new Guest(pg3.page, pg3.cdp, delivery.origin);
-      const start3 = await startDefault(guest3, log);
-      if (!start3.ok) throw new Error(`startDefault (P3) failed: ${start3.notes.join(' | ')}`);
-      p3Out = await measureSongModeAudio(guest3, pg3.page);
-      allHot.push(...p3Out.topInterp);
-      log(`P3 Audio (${p3Out.projectName}): UR=${p3Out.p3.underrunQuanta} gap=${p3Out.p3.gapFrames} skipped=${p3Out.p3.engineSkippedFrames} lateLost=${p3Out.p3.engineLateWriteLost} nonSilent=${p3Out.p3.nonSilentQuanta} asioAvg=${round2(p3Out.p3.asioCpuPctAvg)}% asioP95=${round2(p3Out.p3.asioCpuPctP95)}% over100=${p3Out.p3.asioOver100} uiBusy=${round2(p3Out.p3.uiBusyPct)}% interp=${p3Out.p3.audioInterpInsns}`);
-    } finally {
-      await pg3.context.close().catch(() => {});
-    }
+    await withPerfPage(
+      browser,
+      {
+        origin: delivery.origin,
+        token: delivery.newToken(),
+      },
+      async (pg3) => {
+        await pg3.page.goto(`${delivery.origin}/`, { waitUntil: 'load', timeout: 120000 });
+        const guest3 = new Guest(pg3.page, pg3.cdp, delivery.origin);
+        const start3 = await startDefault(guest3, log);
+        if (!start3.ok) throw new Error(`startDefault (P3) failed: ${start3.notes.join(' | ')}`);
+        p3Out = await measureSongModeAudio(guest3, pg3.page);
+        allHot.push(...p3Out.topInterp);
+        log(`P3 Audio (${p3Out.projectName}): UR=${p3Out.p3.underrunQuanta} gap=${p3Out.p3.gapFrames} skipped=${p3Out.p3.engineSkippedFrames} lateLost=${p3Out.p3.engineLateWriteLost} nonSilent=${p3Out.p3.nonSilentQuanta} asioAvg=${round2(p3Out.p3.asioCpuPctAvg)}% asioP95=${round2(p3Out.p3.asioCpuPctP95)}% over100=${p3Out.p3.asioOver100} uiBusy=${round2(p3Out.p3.uiBusyPct)}% interp=${p3Out.p3.audioInterpInsns}`);
+      },
+    );
 
     await finishMemory();
     const measured = { p1, p2, p3: p3Out.p3, hotInterpTop: allHot };
