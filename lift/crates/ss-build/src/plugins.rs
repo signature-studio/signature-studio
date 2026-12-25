@@ -3414,7 +3414,7 @@ mod tests {
     /// Fruity Slicer 2 (Issue #2971) is too: its helper engine_x64.dll is deferred (opengl32.dll), so the table leaves the folder out.
     /// The seven FFmpeg DLLs of Shared\ffmpeg\x64\ (Issue #2649: lift/plugins/ffmpeg has them, and the second wave's check stops without them) are too, except ILVideo_x64.dll, which #2195 registers when its synthesized module replaces it.
     fn first_wave_folder(guest: &str) -> bool {
-        const FIRST_WAVE: [&str; 25] = [
+        const FIRST_WAVE: &[&str] = &[
             r"Plugins\Fruity\Effects\Fruity Balance",
             r"Plugins\Fruity\Effects\Fruity Filter",
             r"Plugins\Fruity\Effects\Fruity Delay 2",
