@@ -182,7 +182,7 @@ describe('attachDesktopInput', () => {
     a.el.dispatchEvent(e1);
     expect(e1.defaultPrevented).toBe(false);
   });
-  it('a disabled desktop (engine starting or stopped) sends nothing and keeps every key and click for the browser', () => {
+  it('a disabled desktop (engine failed or stopped) sends nothing and keeps every key and click for the browser', () => {
     const { el, raws } = make(false);
     el.dispatchEvent(ptr('pointerdown', { clientX: 200, clientY: 100, buttons: 1 }));
     const k = key('keydown', 'Space');

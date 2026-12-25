@@ -24,6 +24,11 @@ export interface EngineStateText {
 
 const secs = (ms: number): string => `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)} s`;
 
+/** WEB-10: whether the page gives the person's input to the engine. From the page's load on, not only from the engine's start: the EngineClient keeps what comes before the engine's ring exists, and the Worker keeps the rest until the engine's driver exists. Refused only once the engine has ended, failed, or takes no input */
+export function acceptsInput(c: EngineClockState, engineHasInput: boolean): boolean {
+  return engineHasInput && c.ended === null && !c.error;
+}
+
 export function engineState(c: EngineClockState, now: number): EngineStateText {
   if (c.error) return { state: 'error', text: 'Engine: failed (see the error above)', inputAccepted: false };
   if (c.ended)
@@ -32,7 +37,8 @@ export function engineState(c: EngineClockState, now: number): EngineStateText {
       text: `Engine: stopped (${c.ended.reason}${c.ended.code >= 0 ? `, exit code ${c.ended.code}` : ''}) - it no longer takes input`,
       inputAccepted: false,
     };
-  if (c.startedAt === null) return { state: 'not-started', text: 'Engine: not started', inputAccepted: false };
+  if (c.startedAt === null)
+    return { state: 'not-started', text: 'Engine: not started - input waits for it', inputAccepted: true };
   if (c.firstIdleAt === null)
     return {
       state: 'starting',

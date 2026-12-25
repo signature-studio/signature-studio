@@ -21,7 +21,7 @@ import { ImeComposer, keyPolicy, keyTyped, type CompositionOp } from './keymap.t
 import { clientToScreen, InputTracker, WheelAccumulator, type ViewRect } from './tracker.ts';
 
 export interface DesktopInputOptions {
-  /** false while the engine cannot take input (not started, stopped): the listeners then do nothing and the browser keeps every key */
+  /** false while the engine cannot take input (failed, stopped, or its build has no input): the listeners then do nothing and the browser keeps every key. Before the engine starts the input is kept for it */
   enabled(): boolean;
   /** Tab goes to the engine (default: Tab leaves the desktop) */
   sendTab?(): boolean;

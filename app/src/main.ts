@@ -54,7 +54,7 @@ import type { FromWorker, GuestTextBest, GuestTextNear } from './engine/protocol
 import { type CursorChoice, type CursorPictureState, cursorCss, receiveCursorPicture } from './ui/cursor.ts';
 import { base64Of, pngDataUrl } from './ui/png.ts';
 import { DesktopView } from './ui/desktop.ts';
-import { engineState, type EngineClockState } from './ui/engine-status.ts';
+import { acceptsInput, engineState, type EngineClockState } from './ui/engine-status.ts';
 import { LatencyTracker, type InputMeta } from './ui/latency.ts';
 import { stopLines } from './ui/stop-message.ts';
 import { Timeline, type StageId } from './ui/phases.ts';
@@ -595,12 +595,17 @@ function measureRoom(): Room {
 function applyDisplay(): void {
   const dpr = window.devicePixelRatio || 1;
   // the desktop fills the stage: the scale is the room over the guest's screen (1 / device pixel ratio when the guest has exactly the device pixels of the room, C-1)
-  const room = measureRoom(),
-    g = app.screen.guest;
+  const room = measureRoom();
+  const asked = app.screen.asked;
+  // Use the same screen sizing as boot for pointer coordinates while the assets load.
+  if (asked === null) {
+    const { width, height } = chooseGuestScreen(room);
+    app.screen.guest = { width, height };
+  }
+  const g = app.screen.guest;
   app.screen.room = room;
   // when the engine uses the size the page asked for, a guest pixel is exactly one device pixel; else the screen is fitted into the room
-  const asked = app.screen.asked,
-    honoured = asked !== null && asked.width === g.width && asked.height === g.height;
+  const honoured = asked === null || (asked.width === g.width && asked.height === g.height);
   const d = drawScale(g, room, honoured);
   const scale = Math.max(0.05, d.scale);
   app.screen.scale = scale;
@@ -850,14 +855,13 @@ const clock: EngineClockState = {
   error: false,
   cycles: [],
 };
-// whether the engine build takes input: known at its first idle (caps.input). Until then the input is sent on: the engine Worker keeps it for the engine (worker.ts EarlyInputs, idle-driver.ts)
+// whether the engine build takes input: known at its first idle (caps.input). Until then the input is sent on: the engine keeps it for the engine (client.ts early, worker.ts EarlyInputs, idle-driver.ts)
 let engineHasInput = true;
 /** WEB-05: a key, a button or typed text in the engine is treated as a possible project edit */
 const projectEdits = new ProjectEdits();
 const TIME_ORIGIN = performance.timeOrigin; // constant for the document: read once (see input/pointer.ts)
 const nowAbs = (): number => TIME_ORIGIN + performance.now();
-const inputEnabled = (): boolean =>
-  clock.startedAt !== null && engineHasInput && clock.ended === null && app.error === null;
+const inputEnabled = (): boolean => acceptsInput(clock, engineHasInput) && app.error === null;
 
 let inputSeq = 0;
 let lastInput: { desc: string; at: number; screen: { x: number; y: number } | null } | null = null;
@@ -870,6 +874,7 @@ function sendRaw(ev: RawInput, from: string, meta?: InputMeta, user = true): voi
     return;
   } // decision 0212: a display change is not a person's input: it is not counted and its answer is not a latency sample
   app.inputEvents++;
+  // WEB-10: a press the engine gets before it starts counts as an edit too (the WEB-05 rule in asksBeforeLeaving), so a click made while the engine loads can arm the leave prompt
   if ((ev.k === 'key' && ev.kind === IN.KDOWN) || (ev.k === 'mouse' && ev.kind === IN.BDOWN) || ev.k === 'text') {
     projectEdits.edited();
     syncLeaveGuard();
@@ -1896,6 +1901,9 @@ async function boot(): Promise<void> {
       );
       return;
     }
+    // The desktop already takes input during downloads, including typing without a preceding click.
+    applyDisplay();
+    if (document.activeElement === document.body) view.root.focus({ preventScroll: true });
     // WEB-06: the tab that holds the session lock runs the engine; a tab opened while another one holds it waits here, before the storage is touched and before any download, and starts once that tab has closed
     await takeSessionLock(navigator.locks);
 

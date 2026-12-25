@@ -16,6 +16,7 @@ import type {
   ToWorker,
 } from './protocol.ts';
 import { newRingBuffer, RingWriter } from '../input/ring.ts';
+import { EarlyInputs } from './input-order.ts';
 import { newDeskControl } from './desk-link.ts';
 import type { MidiPortName } from './midi-ports.ts';
 
@@ -181,6 +182,8 @@ export class EngineClient {
   }
   /** decision 0223: the page's end of the input ring */
   private ring: RingWriter | null = null;
+  /** WEB-10: the page's input sent before init has made the ring (the engine is still loading): kept in the order sent, and given to the ring by init */
+  private readonly early = new EarlyInputs((seq, reason) => this.events.inputDropped?.(seq, reason));
   /** events that did not fit in the ring and went as messages, and the Workers woken on the ring (a parked Worker waits for a notify) */
   ringStats = { viaMessage: 0, wakes: 0 };
   private wakePending = false;
@@ -253,6 +256,8 @@ export class EngineClient {
     this.send(msg, transfer);
     // AUD-01: the MIDI ports known before the Worker existed (the page asks for them when the client is made)
     this.send({ cmd: 'midi-ports', inputs: this.midi.inputs, outputs: this.midi.outputs } satisfies ToWorker);
+    // WEB-10: the input the page took while the engine was loading goes into the ring first, in the order it was sent; the Worker reads the ring from its first idle
+    for (const x of this.early.take()) this.sendInput(x.seq, x.tPage, x.ev);
     await ready;
   }
 
@@ -331,17 +336,20 @@ export class EngineClient {
   }
   /** a raw input event for the engine (decision 0141); `tPage` is the instant the DOM event was handled */
   sendInput(seq: number, tPage: number, ev: RawInput): void {
+    // WEB-10: from the page's load on the input is the engine's. Before init has made the ring it waits in `early`; init sends it on in order (below)
+    if (!this.ring) {
+      this.early.hold(ev, seq, tPage);
+      return;
+    }
     // decision 0223: with display method D the event goes into the shared ring; the Worker waits on the ring while it is idle, and is woken once per frame (wakeOnFrame).
     // An event the ring refuses goes by message, and so does each event after it until the Worker has handled that message (RingWriter.push): the order of the page's input is kept (#2040)
-    if (this.ring) {
-      if (this.ring.push(seq, tPage, ev)) {
-        if (ev.k !== 'mouse' || ev.kind !== IN.MOVE) this.ringStats.wakes += this.ring.notify();
-        else this.wakeOnFrame();
-        return;
-      }
-      this.ring.noteMessage();
-      this.ringStats.viaMessage++;
+    if (this.ring.push(seq, tPage, ev)) {
+      if (ev.k !== 'mouse' || ev.kind !== IN.MOVE) this.ringStats.wakes += this.ring.notify();
+      else this.wakeOnFrame();
+      return;
     }
+    this.ring.noteMessage();
+    this.ringStats.viaMessage++;
     this.worker?.postMessage({ cmd: 'input', seq, tPage, ev } satisfies ToWorker);
   }
 

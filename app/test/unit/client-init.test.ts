@@ -3,6 +3,7 @@ import { EngineClient, engineFaultPlan, type ExitInfo, STOP_GRACE_MS } from '../
 import { makeLazyShared } from '../../src/engine/lazy-file.ts';
 import type { ToRender, ToWorker } from '../../src/engine/protocol.ts';
 import type { Manifest } from '../../src/bundle/manifest.ts';
+import { BTN, IN } from '../../src/input/events.ts';
 import { RingReader } from '../../src/input/ring.ts';
 import { isUnexpectedEngineStop } from '../../src/perf/client-error-reporter.ts';
 
@@ -90,6 +91,37 @@ describe('EngineClient.init message', () => {
     expect(sent.length).toBe(2);
     reader.drain((r) => taken.push(r.seq));
     expect(taken).toEqual(Array.from({ length: 1027 }, (_, i) => i));
+  });
+  it('WEB-10: init writes startup keys and clicks to the ring in order, merging only consecutive pointer moves', () => {
+    g.Worker = FakeWorker;
+    const dropped: [number, string][] = [];
+    const c = new EngineClient({
+      ...events,
+      ...canvasOf(),
+      inputDropped: (seq, reason) => dropped.push([seq, reason]),
+    });
+    const key = { k: 'key', kind: IN.KDOWN, vk: 0x41, scan: 0x1e, ext: 0 } as const;
+    const move = { k: 'mouse', kind: IN.MOVE, x: 5, y: 6, data: 0 } as const;
+    const down = { ...move, kind: IN.BDOWN, x: 7, data: BTN.L } as const;
+    const up = { ...down, kind: IN.BUP } as const;
+    c.sendInput(1, 10, key);
+    c.sendInput(2, 11, move);
+    c.sendInput(3, 12, { ...move, x: 7 });
+    c.sendInput(4, 13, down);
+    c.sendInput(5, 14, up);
+    expect(sent.length).toBe(0);
+    void c.init(manifest, assets);
+    const reader = new RingReader((sent[1] as Extract<ToWorker, { cmd: 'init' }>).desk.ring);
+    const taken: [number, number, unknown][] = [];
+    reader.drain((r) => taken.push([r.seq, r.tPage, r.ev]));
+    expect(taken).toEqual([
+      [1, 10, key],
+      [3, 12, { ...move, x: 7 }],
+      [4, 13, down],
+      [5, 14, up],
+    ]);
+    expect(dropped).toEqual([[2, 'merged into a later move']]);
+    expect(sent.some((m) => m.cmd === 'input')).toBe(false);
   });
   it('the render Worker is handed the desktop canvas (transferred); the engine Worker gets the input ring and the link to the render Worker (C-2)', () => {
     g.Worker = FakeWorker;

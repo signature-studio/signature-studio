@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { IN, type RawInput } from '../../src/input/events.ts';
-import { engineState, meanCycle, type EngineClockState } from '../../src/ui/engine-status.ts';
+import { acceptsInput, engineState, meanCycle, type EngineClockState } from '../../src/ui/engine-status.ts';
 import {
   EVENT_STAMP_MAX_AGE_MS,
   framesAreChangesFor,
@@ -546,8 +546,9 @@ const clock = (o: Partial<EngineClockState> = {}): EngineClockState => ({
 });
 
 describe('engineState: waiting / computing / starting / stopped', () => {
-  it('not started, then starting: input is accepted from the start, and waits for the first idle', () => {
-    expect(engineState(clock(), 0)).toMatchObject({ state: 'not-started', inputAccepted: false });
+  it('WEB-10: not started, then starting: input is accepted from the page load on, and waits for the first idle', () => {
+    expect(engineState(clock(), 0)).toMatchObject({ state: 'not-started', inputAccepted: true });
+    expect(acceptsInput(clock(), true)).toBe(true);
     const s = engineState(clock({ startedAt: 1000 }), 13_000);
     expect(s).toMatchObject({ state: 'starting', inputAccepted: true });
     expect(s.text).toContain('12 s');
@@ -582,6 +583,12 @@ describe('engineState: waiting / computing / starting / stopped', () => {
       state: 'error',
       inputAccepted: false,
     });
+  });
+  it('WEB-10: the page refuses input only once the engine has ended, failed, or its build takes no input', () => {
+    expect(acceptsInput(clock({ startedAt: 0, firstIdleAt: 1 }), true)).toBe(true);
+    expect(acceptsInput(clock({ error: true }), true)).toBe(false);
+    expect(acceptsInput(clock({ startedAt: 0, ended: { reason: 'stopped', code: 1 } }), true)).toBe(false);
+    expect(acceptsInput(clock({ startedAt: 0, firstIdleAt: 1 }), false)).toBe(false);
   });
   it('meanCycle averages the last cycles', () => {
     expect(meanCycle([])).toBeNull();

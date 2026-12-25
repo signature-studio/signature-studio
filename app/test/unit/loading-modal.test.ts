@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Progress } from '../../src/bundle/loader.ts';
 import { fractionOf, ProgressView } from '../../src/ui/progress.ts';
@@ -83,6 +84,15 @@ function modalInPage(): { root: FakeEl; list: FakeEl; modal: LoadingModal } {
 }
 
 describe('the start-up modal (Issue #1520)', () => {
+  it('WEB-10: the start-up progress display does not block input to the desktop behind it', () => {
+    const html = readFileSync(new URL('../../index.html', import.meta.url), 'utf8');
+    const css = readFileSync(new URL('../../src/style.css', import.meta.url), 'utf8');
+    const progress = html.match(/<div\b[^>]*\bid="loading-modal"[^>]*>/)?.[0];
+    expect(progress).toContain('role="region"');
+    expect(progress).not.toContain('aria-modal');
+    expect(css).toMatch(/#loading-modal\s*\{[^}]*\bpointer-events:\s*none;/);
+  });
+
   it('gives the share of an asset that has arrived, from 0 to 1', () => {
     expect(fractionOf(p('engine wasm', 0, 200))).toBe(0);
     expect(fractionOf(p('engine wasm', 50, 200))).toBe(0.25);
