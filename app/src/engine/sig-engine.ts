@@ -26,7 +26,7 @@ import type { ChunkClient } from './chunk-io.ts';
 import type { DetachedWindowInfo } from './detached-report.ts';
 import type { SavedRecords } from './regstore.ts';
 import type { OpfsUserFiles } from './opfs-stream.ts';
-import { hasJspi } from './jspi.ts';
+import { directEntry, hasJspi } from './jspi.ts';
 import { WasmRuntime, type WasmMemoryOptions } from './wasm-runtime.ts';
 import { XmodLoader } from './xmod.ts';
 
@@ -245,14 +245,16 @@ export class SigEngine {
     const hz = typeof ex.ss_g3_hz === 'function' ? (ex.ss_g3_hz as (hz: number) => number) : null;
     const detached = ex.ss_g3_detached_input as (hwnd: number, kind: number, a: number, b: number, c: number) => number;
     return {
-      mouse: (k, x, y, d) => mouse(k, x, y, d),
-      key: (k, vk, sc, e) => key(k, vk, sc, e),
-      detached: (ev) => detached(ev.hwnd, ev.kind, ev.a, ev.b, ev.c),
-      clockTo: (t) => clk(t),
-      ...(display ? { display: (w: number, h: number) => display(w, h) } : {}),
-      ...(syscmd ? { syscommand: (lid: number, cmd: number) => syscmd(lid, cmd) } : {}),
-      ...(hz ? { hz: (v: number) => hz(v) } : {}),
-      text: (ev) => text(ev.op, ev.unit, ev.first ? 1 : 0),
+      mouse: (k, x, y, d) => directEntry('ss_g3_mouse', () => mouse(k, x, y, d)),
+      key: (k, vk, sc, e) => directEntry('ss_g3_key', () => key(k, vk, sc, e)),
+      detached: (ev) => directEntry('ss_g3_detached_input', () => detached(ev.hwnd, ev.kind, ev.a, ev.b, ev.c)),
+      clockTo: (t) => directEntry('ss_g3_clock_to', () => clk(t)),
+      ...(display ? { display: (w: number, h: number) => directEntry('ss_g3_display', () => display(w, h)) } : {}),
+      ...(syscmd
+        ? { syscommand: (lid: number, cmd: number) => directEntry('ss_g3_taskbar_syscommand', () => syscmd(lid, cmd)) }
+        : {}),
+      ...(hz ? { hz: (v: number) => directEntry('ss_g3_hz', () => hz(v)) } : {}),
+      text: (ev) => directEntry('ss_g3_text', () => text(ev.op, ev.unit, ev.first ? 1 : 0)),
     };
   }
 
@@ -360,14 +362,14 @@ export class SigEngine {
       return false;
     const list = dropFileList(names);
     if (!list) return false;
-    const ptr = (ex.malloc as (n: number) => number)(list.byteLength) >>> 0;
+    const ptr = directEntry('malloc', () => (ex.malloc as (n: number) => number)(list.byteLength) >>> 0);
     if (ptr === 0) return false;
     const drop = ex.ss_g3_drop_files as (x: number, y: number, list: number, units: number) => number;
     try {
       new Uint16Array(this.memory.buffer, ptr, list.length).set(list); // after malloc: the memory may have grown
-      return drop(x, y, ptr, list.length) === 1;
+      return directEntry('ss_g3_drop_files', () => drop(x, y, ptr, list.length)) === 1;
     } finally {
-      (ex.free as (p: number) => void)(ptr);
+      directEntry('free', () => (ex.free as (p: number) => void)(ptr));
     }
   }
 
@@ -447,14 +449,19 @@ export class SigEngine {
     const mem = this.memory;
     const decoder = new TextDecoder('latin1');
     return {
-      compose: () => compose() >>> 0,
-      resync: () => resync(),
-      ...(scene && sceneMode ? { scene: () => scene() >>> 0, sceneMode: (on: number) => sceneMode(on) } : {}),
-      ...(sceneDirty ? { sceneDirty: () => sceneDirty() } : {}),
-      ...(frontOf ? { frontOf: (id: number) => frontOf(id) >>> 0 } : {}),
+      compose: () => directEntry('ss_desk_compose', () => compose() >>> 0),
+      resync: () => directEntry('ss_desk_resync', () => resync()),
+      ...(scene && sceneMode
+        ? {
+            scene: () => directEntry('ss_desk_scene', () => scene() >>> 0),
+            sceneMode: (on: number) => directEntry('ss_desk_scene_mode', () => sceneMode(on)),
+          }
+        : {}),
+      ...(sceneDirty ? { sceneDirty: () => directEntry('ss_desk_scene_dirty', () => sceneDirty()) } : {}),
+      ...(frontOf ? { frontOf: (id: number) => directEntry('ss_webview2_front_of', () => frontOf(id) >>> 0) } : {}),
       describe: () => {
         if (!describe) return '';
-        const p = describe() >>> 0,
+        const p = directEntry('ss_desk_describe', () => describe() >>> 0),
           heap = new Uint8Array(mem.buffer);
         let e = p;
         while (e < heap.length && heap[e] !== 0) e++;
@@ -472,7 +479,7 @@ export class SigEngine {
   readAppView(sinceSeq?: number): AppView | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
     if (!ex || typeof ex.ss_av_poll !== 'function' || !this.memory) return null;
-    const ptr = (ex.ss_av_poll as () => number)() >>> 0;
+    const ptr = directEntry('ss_av_poll', () => (ex.ss_av_poll as () => number)() >>> 0);
     return readAppView(this.memory.buffer, ptr, sinceSeq);
   }
 
