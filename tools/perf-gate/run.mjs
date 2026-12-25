@@ -2,7 +2,7 @@
 // tools/perf-gate/run.mjs — Always-On GitHub Actions Performance Regression Gate (L-105).
 // Runs 3 suites against local production delivery (wrangler dev --local + Access proxy) in headless Chromium:
 //   1. P1 Boot & Size: build-stats.json / manifest .br sizes, AOT coverage, 3x cold-profile first_pixel & engine_idle, boot ss-interp budget, engine wasm memory (engineMemoryBytes),
-//      peak browser resident memory across per-phase disk-backed persistent Chromium contexts (rssMb, VmRSS of each active Chromium tree) and peak live OS pthread workers (osWorkerCount, Issue #1819).
+//      peak browser resident memory over the run (rssMb, VmRSS of the single disk-backed Chromium tree) and peak live OS pthread workers (osWorkerCount, Issue #1819).
 //   2. P2 Interactive UI & Drag: Playlist drag, Piano Roll drag, Channel Rack Mute/Solo LED fade, menu latency, tear/edge checks, ss-interp delta.
 //   3. P3 Real-Time Audio: Basic 808 with limiter 4-channel drum beat (Kick/Clap/Hat/Snare + Limiter) 15s playback (5s steady + 10s 200Hz mouse/UI load) — 0 underruns, 0 gaps, 0 skipped, 0 lateWriteLost, ASIO CPU %.
 // Usage: node tools/perf-gate/run.mjs [--baseline FILE] [--summary FILE] [--out FILE] [--runs N]
@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { launchBrowser, newPage } from '../e2e/lib/browser.mjs';
+import { browserArgs, createProfileDir, grantPersistentStorage, loadChromium } from '../e2e/lib/browser.mjs';
 import { startProxy } from '../e2e/lib/proxy.mjs';
 import { Guest } from '../e2e/lib/guest.mjs';
 import { bundleObjects, startDelivery } from '../e2e/lib/delivery.mjs';
@@ -82,19 +82,154 @@ function readBuildStats() {
   return extractBuildStatsMetrics(bs, manifestSizes);
 }
 
+const OPFS_CLEAR_RETRIES = 5;
+const OPFS_CLEAR_RETRY_DELAY_MS = 100;
+const OPFS_CLEAR_MAX_RESIDUAL_BYTES = 1024 * 1024;
+
+function readFileSystemsUsageBytes(quotaInfo) {
+  if (!quotaInfo || typeof quotaInfo !== 'object') return 0;
+  if (Array.isArray(quotaInfo.usageBreakdown)) {
+    const fsEntry = quotaInfo.usageBreakdown.find((e) => e?.storageType === 'file_systems');
+    if (fsEntry && typeof fsEntry.usage === 'number' && Number.isFinite(fsEntry.usage)) {
+      return fsEntry.usage;
+    }
+    return 0;
+  }
+  return typeof quotaInfo.usage === 'number' && Number.isFinite(quotaInfo.usage) ? quotaInfo.usage : 0;
+}
+
 /**
- * Opens a fresh throwaway disk-backed persistent Chromium context (via tools/e2e/lib/browser.mjs launchPersistentContext)
- * so OPFS writes hit disk rather than Chromium's incognito RAM-disk (ObfuscatedFileUtilMemoryDelegate), binds memory
- * sampling to its profile rootPid, and unconditionally clears the sampler and closes the context (deleting its profileDir).
+ * Clears all origin storage (including disk-backed OPFS file_systems, CacheStorage, IndexedDB, localStorage, cookies)
+ * and browser HTTP cache on the shared persistent context so each perf-gate phase/boot starts completely cold.
+ * Retries briefly if a just-closed tab's worker is still releasing OPFS sync handles, and fails closed if >1 MiB remains.
  */
-export async function withPerfPage(browser, mem, { cssWidth = 1920, cssHeight = 1080, dpr = 1, origin, token }, fn) {
-  const pg = await newPage(browser, { cssWidth, cssHeight, dpr, origin, token });
+export async function clearOriginState(
+  browserCdp,
+  origin,
+  { maxRetries = OPFS_CLEAR_RETRIES, retryDelayMs = OPFS_CLEAR_RETRY_DELAY_MS } = {},
+) {
+  let fsUsage = 0;
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    await browserCdp.send('Storage.clearDataForOrigin', { origin, storageTypes: 'all' });
+    await browserCdp.send('Network.clearBrowserCache');
+    await browserCdp.send('Network.clearBrowserCookies');
+    const quota = await browserCdp.send('Storage.getUsageAndQuota', { origin });
+    fsUsage = readFileSystemsUsageBytes(quota);
+    if (fsUsage === 0) return { cleared: true, fileSystemsBytes: 0, attempts: attempt };
+    if (attempt < maxRetries) await sleep(retryDelayMs);
+  }
+  if (fsUsage > OPFS_CLEAR_MAX_RESIDUAL_BYTES) {
+    throw new Error(`OPFS not cleared for ${origin} after ${maxRetries} attempts (file_systems=${fsUsage} B)`);
+  }
+  log(`clearOriginState: residual OPFS metadata ${fsUsage} B for ${origin} after ${maxRetries} attempts`);
+  return { cleared: true, fileSystemsBytes: fsUsage, attempts: maxRetries };
+}
+
+/**
+ * Launches perf-gate's single-browser topology backed by one throwaway in-repo disk profile
+ * (chromium.launchPersistentContext) so OPFS writes hit real disk rather than Chromium's incognito
+ * RAM-disk (ObfuscatedFileUtilMemoryDelegate), while preserving one shared Chromium root process,
+ * warm GPU process, and persistent browser-level CDP session (pinned to tools/perf-gate/baseline.json).
+ */
+export async function launchPerfBrowser(
+  clock = 'raf',
+  proxyPort,
+  {
+    cssWidth = 1920,
+    cssHeight = 1080,
+    dpr = 1,
+    origin = null,
+    token = null,
+    chromium: chromiumOverride = null,
+    repoDir = repo,
+    rmDir = (dir) => fs.rmSync(dir, { recursive: true, force: true }),
+  } = {},
+) {
+  const chromium = await loadChromium(chromiumOverride);
+  const profileDir = createProfileDir(repoDir);
+  const launchOpts = {
+    headless: true,
+    args: browserArgs(clock, proxyPort),
+    viewport: { width: cssWidth, height: cssHeight },
+    deviceScaleFactor: dpr,
+    screen: { width: cssWidth, height: cssHeight },
+  };
+  if (token) launchOpts.extraHTTPHeaders = { 'Cf-Access-Jwt-Assertion': token };
+
+  let context = null;
+  let profileRemoved = false;
+  const removeProfile = () => {
+    if (profileRemoved) return;
+    try {
+      rmDir(profileDir);
+      profileRemoved = true;
+    } catch {
+      /* retried on close() once Chromium releases profile file locks */
+    }
+  };
   try {
-    mem.setContext(pg.browserContextId, pg.browserCdp, pg.profileDir);
-    return await fn(pg);
+    context = await chromium.launchPersistentContext(profileDir, launchOpts);
+    if (typeof context.once === 'function') {
+      context.once('close', removeProfile);
+    }
+    const existingPages = typeof context.pages === 'function' ? context.pages() : [];
+    const controlPage = existingPages[0] ?? await context.newPage();
+    // Anchor persistent CDP session on controlPage (kept on about:blank and never detached) so
+    // Browser.setPermission, Target.getTargets, Storage.clearDataForOrigin, and Network.clearBrowserCache
+    // stay live across all phase tabs without depending on context.browser() (null for persistent contexts).
+    const browserCdp = await context.newCDPSession(controlPage);
+    const { targetInfo } = await browserCdp.send('Target.getTargetInfo');
+    const browserContextId = targetInfo.browserContextId;
+    if (origin) {
+      await grantPersistentStorage(browserCdp, browserContextId, origin);
+    }
+    let closePromise = null;
+    const close = () => {
+      if (!closePromise) {
+        closePromise = (async () => {
+          try {
+            await context.close();
+          } finally {
+            removeProfile();
+          }
+        })();
+      }
+      return closePromise;
+    };
+    return { context, controlPage, browserCdp, browserContextId, profileDir, close };
+  } catch (err) {
+    if (context) await context.close().catch(() => {});
+    removeProfile();
+    throw err;
+  }
+}
+
+/**
+ * Runs one isolated perf-gate phase in a fresh tab inside the shared disk-backed persistent browser:
+ * clears disk OPFS + HTTP cache + cookies before opening, refreshes the Access JWT header and
+ * persistent-storage grant, closes the tab in finally (releasing all workers/OPFS handles while keeping
+ * controlPage and the single Chromium root alive), and clears origin storage again right after close.
+ */
+export async function withPerfPage(browser, { origin, token }, fn) {
+  await clearOriginState(browser.browserCdp, origin);
+  if (token && typeof browser.context.setExtraHTTPHeaders === 'function') {
+    await browser.context.setExtraHTTPHeaders({ 'Cf-Access-Jwt-Assertion': token });
+  }
+  await grantPersistentStorage(browser.browserCdp, browser.browserContextId, origin);
+  const page = await browser.context.newPage();
+  try {
+    if (typeof page.bringToFront === 'function') await page.bringToFront();
+    const cdp = await browser.context.newCDPSession(page);
+    return await fn({
+      page,
+      cdp,
+      browserCdp: browser.browserCdp,
+      browserContextId: browser.browserContextId,
+      origin,
+    });
   } finally {
-    mem.clearContext();
-    await pg.context.close().catch(() => {});
+    await page.close().catch(() => {});
+    await clearOriginState(browser.browserCdp, origin).catch(() => {});
   }
 }
 
@@ -429,20 +564,30 @@ export function findProfileRootPid(profileDir, procRoot = '/proc', parentPid = p
 }
 
 /**
- * Issue #1819 / #3135: samples each active persistent Chromium context's resident memory (the root process matching
- * --user-data-dir=<profileDir> and every descendant under it, VmRSS) and live OS pthread workers every 500 ms until
- * stop(). Peaks across all phases (P1/P2/P3) are the p1 memory metrics (rssMb, osWorkerCount).
+ * Issue #1819 / #3135: samples the single disk-backed Chromium browser's resident memory (the root process matching
+ * --user-data-dir=<profileDir> and every descendant under it, VmRSS) and the live OS pthread workers of its browser
+ * context every 500 ms, from browser launch until stop(). The peaks across all phases (P1/P2/P3) are the p1 memory
+ * metrics (rssMb, osWorkerCount), preserving full cross-phase memory visibility pinned to tools/perf-gate/baseline.json.
  * A spike shorter than the 500 ms interval can be missed: the gate measures sustained resident memory and worker
  * counts, not transients. When a new global rssMb peak is observed, captures a read-only per-PID
  * /proc/<pid>/{cmdline,smaps_rollup} diagnostic breakdown (zero extra cost on non-peak ticks, fail-safe on
  * non-Linux or missing /proc entries).
  */
-export function startMemorySampler({
-  procRoot = '/proc',
-  parentPid = process.pid,
-  findRootPid = (dir) => findProfileRootPid(dir, procRoot, parentPid),
-  intervalMs = 500,
-} = {}) {
+export function startMemorySampler(
+  browserCdp,
+  {
+    procRoot = '/proc',
+    parentPid = process.pid,
+    profileDir = null,
+    rootPid: explicitRootPid = undefined,
+    findRootPid = (dir) => findProfileRootPid(dir, procRoot, parentPid),
+    intervalMs = 500,
+  } = {},
+) {
+  let rootPid = explicitRootPid !== undefined ? explicitRootPid : (profileDir ? findRootPid(profileDir) : null);
+  if (rootPid === null) {
+    log('memory: the Chromium root process (--remote-debugging-pipe) was not found; will retry or report rssMb as missing');
+  }
   const startedAt = performance.now();
   let peakRssMb = null;
   let peakBreakdown = null;
@@ -451,14 +596,12 @@ export function startMemorySampler({
   let peakWorkers = null;
   let hasActiveContext = false;
   let contextId = null;
-  let browserCdp = null;
-  let profileDir = null;
-  let rootPid = null;
-  const inFlightWorkers = new Set();
+  let busy = false;
   let stopped = null;
   const sampleRss = () => {
-    if (!profileDir) return;
-    if (rootPid === null) rootPid = findRootPid(profileDir);
+    if (rootPid === null && explicitRootPid === undefined && profileDir) {
+      rootPid = findRootPid(profileDir);
+    }
     if (rootPid === null) return;
     const pids = safeProcessTree(rootPid, procRoot);
     const statusByPid = new Map();
@@ -485,18 +628,16 @@ export function startMemorySampler({
     }
   };
   const sampleWorkers = async () => {
-    const cdp = browserCdp;
-    const id = contextId;
-    if (!hasActiveContext || !cdp || inFlightWorkers.has(cdp)) return;
-    inFlightWorkers.add(cdp);
+    if (busy || !hasActiveContext || !browserCdp) return;
+    busy = true;
     try {
-      const { targetInfos } = await cdp.send('Target.getTargets', {});
-      const n = countOsPthreadWorkers(targetInfos, id);
+      const { targetInfos } = await browserCdp.send('Target.getTargets', {});
+      const n = countOsPthreadWorkers(targetInfos, contextId);
       if (peakWorkers === null || n > peakWorkers) peakWorkers = n;
     } catch {
       /* the next sample tries again */
     } finally {
-      inFlightWorkers.delete(cdp);
+      busy = false;
     }
   };
   const timer = intervalMs > 0
@@ -506,36 +647,23 @@ export function startMemorySampler({
       }, intervalMs)
     : null;
   return {
-    setContext: (id, cdp = null, dir = null) => {
+    setContext: (id) => {
       hasActiveContext = true;
       contextId = id;
-      browserCdp = cdp;
-      profileDir = dir;
-      rootPid = dir ? findRootPid(dir) : null;
-      if (dir && rootPid === null) {
-        log(`memory: Chromium root process not yet found for ${path.basename(dir)}; will retry on next tick`);
-      }
       sampleRss();
       void sampleWorkers();
-    },
-    clearContext: () => {
-      sampleRss();
-      hasActiveContext = false;
-      contextId = null;
-      browserCdp = null;
-      profileDir = null;
-      rootPid = null;
     },
     setPhase: (nextPhase) => {
       if (typeof nextPhase === 'string' && nextPhase) phase = nextPhase;
     },
     sampleNow: () => {
       sampleRss();
+      void sampleWorkers();
     },
     stop: async () => {
       if (stopped) return stopped;
       if (timer !== null) clearInterval(timer);
-      for (let i = 0; i < 40 && inFlightWorkers.size > 0; i++) await sleep(50);
+      for (let i = 0; i < 40 && busy; i++) await sleep(50);
       sampleRss();
       stopped = {
         rssMb: peakRssMb,
@@ -548,18 +676,14 @@ export function startMemorySampler({
   };
 }
 
-async function runBootProbe(browser, delivery, runs, mem) {
+async function runBootProbe(browser, delivery, runs) {
   const bootSamples = [];
   let topInterp = [];
 
   for (let i = 0; i < runs; i++) {
     await withPerfPage(
       browser,
-      mem,
       {
-        cssWidth: 1920,
-        cssHeight: 1080,
-        dpr: 1,
         origin: delivery.origin,
         token: delivery.newToken(),
       },
@@ -963,13 +1087,20 @@ async function main() {
     const objects = bundleObjects(bundleDir, brDir, BUNDLE);
     delivery = await startDelivery({ appDir, workDir, objects, log });
     proxy = await startProxy({ origin: delivery.origin, token: delivery.newToken() });
-    browser = await launchBrowser('raf', proxy.port);
-    mem = startMemorySampler();
+    browser = await launchPerfBrowser('raf', proxy.port, {
+      cssWidth: 1920,
+      cssHeight: 1080,
+      dpr: 1,
+      origin: delivery.origin,
+      token: delivery.newToken(),
+    });
+    mem = startMemorySampler(browser.browserCdp, { profileDir: browser.profileDir });
+    mem.setContext(browser.browserContextId);
 
     // Suite 1: P1 Boot & Size
     mem.setPhase('p1-boot');
     const buildStats = readBuildStats();
-    const boot = await runBootProbe(browser, delivery, args.runs, mem);
+    const boot = await runBootProbe(browser, delivery, args.runs);
     allHot.push(...(boot.topInterp ?? []));
     p1 = {
       wasmBrBytes: buildStats.wasmBrBytes,
@@ -989,11 +1120,7 @@ async function main() {
     mem.setPhase('p2-ui');
     await withPerfPage(
       browser,
-      mem,
       {
-        cssWidth: 1920,
-        cssHeight: 1080,
-        dpr: 1,
         origin: delivery.origin,
         token: delivery.newToken(),
       },
@@ -1079,11 +1206,7 @@ async function main() {
     mem.setPhase('p3-audio');
     await withPerfPage(
       browser,
-      mem,
       {
-        cssWidth: 1920,
-        cssHeight: 1080,
-        dpr: 1,
         origin: delivery.origin,
         token: delivery.newToken(),
       },
