@@ -44,6 +44,11 @@ int ss_win_api_trace_on(void)
     return 0;
 }
 
+void ss_warn_once(const char *api, const char *why)
+{
+    (void)api;
+    (void)why;
+}
 uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
 {
     (void)va;
@@ -386,7 +391,7 @@ static void check_csidl_create_flag_makes_the_folder(void)
     g_make_ret = 0;
 }
 
-/* The answers that Win32 gives without a stop: an undefined csidl (the virtual CSIDL_DESKTOP, 0, included), a dwFlags other than 0 and 1, and a NULL buffer. */
+/* The answers that Win32 gives without a stop: an undefined csidl (the virtual CSIDL_DESKTOP, 0, included), a dwFlags other than 0 and 1, a non-NULL hToken, and a NULL buffer (Issue #3046). */
 static void check_csidl_errors_answer_without_a_stop(void)
 {
     uint16_t buf[260];
@@ -400,7 +405,7 @@ static void check_csidl_errors_answer_without_a_stop(void)
     CHECK(call_folder(1, 0x1a, 0, 0, 0) == 0x80070057u);
     CHECK(buf[0] == 0xDEAD);
     CHECK(call_folder(1, 0x1a, 0, 1, out) == 0);
-    CHECK(call_folder(1, 0x1a, 1, 0, out) == UINT64_MAX);
+    CHECK(call_folder(1, 0x1a, 1, 0, out) == 0x80070057u);
 }
 
 static void check_csidl_ansi_writes_bytes(void)

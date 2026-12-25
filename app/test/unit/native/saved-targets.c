@@ -30,6 +30,12 @@ void ss_warn(const char *api, uint64_t value)
     (void)value;
 }
 
+void ss_warn_once(const char *api, const char *why)
+{
+    (void)api;
+    (void)why;
+}
+
 uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
 {
     (void)va;

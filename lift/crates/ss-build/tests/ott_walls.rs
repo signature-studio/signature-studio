@@ -1267,7 +1267,8 @@ fn ott_set_menu_info_stores_the_fields_of_the_menu() {
 /// gdi32!AddFontResourceExW and RemoveFontResourceExW (ss_gdi.c included). The harness has its own virtual volume of six files: a TrueType face,
 /// an OpenType face, a collection of 3 fonts, a collection of 0, a text file and a file of 4 bytes. The guest's names are host buffers (the native
 /// build maps a guest address to itself). The count, the removal by name (case folded) and fl, the missing file, every stop by name, and the stop of
-/// EnumFontFamiliesExW while a registered font is enumerable are checked; the harness catches a stop with longjmp, as the other OTT harnesses do.
+/// EnumFontFamiliesExW while a registered font is enumerable are checked. A NULL name, an fl bit other than FR_PRIVATE and FR_NOT_ENUM and a non-zero pdv
+/// fail with 0 and ERROR_INVALID_PARAMETER (Issue #3046); the harness catches a stop with longjmp, as the other OTT harnesses do.
 const C_OTT_FONT_RESOURCE_HARNESS: &str = r#"
 #include <setjmp.h>
 #include <stdint.h>
@@ -1296,6 +1297,7 @@ void ss_stop(const char *api, const char *why)
     hf_stopped_in = api;
     longjmp(hf_at_stop, 1);
 }
+void ss_warn_once(const char *api, const char *why) { (void)api; (void)why; }
 
 static const uint8_t hf_face[16] = { 0x00, 0x01, 0x00, 0x00 };
 static const uint8_t hf_otto[16] = { 'O', 'T', 'T', 'O' };
@@ -1373,6 +1375,20 @@ static void hf_expect_stop(const char *api, uint64_t name, uint64_t fl, uint64_t
     CHECK(strcmp(hf_stopped_in, api) == 0);
 }
 
+/* Runs one call that the page does not define (a NULL name, an fl bit other than FR_PRIVATE and FR_NOT_ENUM, a non-zero pdv): 0 and ERROR_INVALID_PARAMETER, no stop. */
+static void hf_expect_fail(uint64_t name, uint64_t fl, uint64_t pdv, int remove)
+{
+    R[0] = 1;
+    hf_last_error = 0;
+    R[1] = name;
+    R[2] = fl;
+    R[8] = pdv;
+    if (remove) ss_imp_RemoveFontResourceExW();
+    else ss_imp_AddFontResourceExW();
+    CHECK(R[0] == 0);
+    CHECK(hf_last_error == 87);
+}
+
 int main(void)
 {
     uint16_t w[64];
@@ -1392,14 +1408,15 @@ int main(void)
     CHECK(hf_remove("C:\\fonts\\otto.otf", SS_GDI_FR_NOT_ENUM) == 1);
     CHECK(hf_remove("C:\\fonts\\otto.otf", SS_GDI_FR_NOT_ENUM) == 0);
 
-    hf_expect_stop("AddFontResourceExW", 0, 0, 0, 0);
-    hf_expect_stop("AddFontResourceExW", hf_wide(w, "C:\\fonts\\face.ttf"), 0x40, 0, 0);
-    hf_expect_stop("AddFontResourceExW", hf_wide(w, "C:\\fonts\\face.ttf"), 0, 1, 0);
+    hf_expect_fail(0, 0, 0, 0);
+    hf_expect_fail(hf_wide(w, "C:\\fonts\\face.ttf"), 0x40, 0, 0);
+    hf_expect_fail(hf_wide(w, "C:\\fonts\\face.ttf"), 0, 1, 0);
+    hf_expect_fail(0, 0, 0, 1);
+    hf_expect_fail(hf_wide(w, "C:\\fonts\\face.ttf"), 0x80, 0, 1);
+    hf_expect_fail(hf_wide(w, "C:\\fonts\\face.ttf"), 0, 1, 1);
     hf_expect_stop("AddFontResourceExW", hf_wide(w, "C:\\fonts\\note.txt"), 0, 0, 0);
     hf_expect_stop("AddFontResourceExW", hf_wide(w, "C:\\fonts\\set0.ttc"), 0, 0, 0);
     hf_expect_stop("AddFontResourceExW", hf_wide(w, "C:\\fonts\\short.ttf"), 0, 0, 0);
-    hf_expect_stop("RemoveFontResourceExW", 0, 0, 0, 1);
-    hf_expect_stop("RemoveFontResourceExW", hf_wide(w, "C:\\fonts\\face.ttf"), 0x80, 0, 1);
 
     CHECK(hf_add("C:\\fonts\\face.ttf", 0) == 1);
     if (setjmp(hf_at_stop) == 0) {

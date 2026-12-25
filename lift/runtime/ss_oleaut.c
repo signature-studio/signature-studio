@@ -1,8 +1,11 @@
 /* oleaut32 answers: BSTR, VARIANT, SAFEARRAY, GetErrorInfo (docs/decisions/0037-apis-oleaut-ole.md; the pages read are
  * listed in docs/investigations/apis-oleaut-ole-run.md). Single guest thread. There is no guest-function call-back
- * mechanism, so every input that would call IUnknown::AddRef/Release or IRecordInfo stops the run through ss_stop
- * (ss_env.h); so does every input the Microsoft pages leave open. Where a page says only "fails" or names no value,
- * the choice made here is marked "setting" or "inference". Nothing is read from the host. */
+ * mechanism, so every input that would call IUnknown::AddRef/Release stops the run through ss_stop (ss_env.h). A VT_RECORD
+ * input (IRecordInfo call-backs) answers DISP_E_BADVARTYPE, or NULL for a safe array (ss_warn_once). The inputs the
+ * Microsoft pages leave open (a NULL where the page names no result, dest == src, an invalid VARTYPE) answer with the
+ * failure value of the page's error column, or the value marked "assumption", and ss_warn_once records the answer.
+ * Where a page says only "fails" or names no value, the choice made here is marked "setting" or "inference". Nothing is
+ * read from the host. */
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <math.h>
@@ -176,7 +179,7 @@ void ss_imp_SysFreeString(void)
 /* oleaut32!SysReAllocStringLen: INT f(BSTR *pbstr rcx, const OLECHAR *psz rdx, unsigned int len r8d). Page: allocates a
  * new BSTR of len characters copied from psz (NULL: allocated, not initialized; zero here), frees the BSTR *pbstr
  * referred to, stores the new one in *pbstr, returns TRUE; FALSE when memory is insufficient. pbstr NULL is an access
- * violation on the page, so it stops. *pbstr NULL is the "null pointer is a valid BSTR" convention (String Manipulation
+ * violation on the page: FALSE (ss_warn_once, assumption). *pbstr NULL is the "null pointer is a valid BSTR" convention (String Manipulation
  * Functions page): nothing is freed. The copy is made before the old string is freed, so psz inside the old BSTR is
  * safe; a read past the old BSTR's terminator stops. On FALSE *pbstr is unchanged (inference: the page does not say). */
 void ss_imp_SysReAllocStringLen(void)
@@ -186,7 +189,11 @@ void ss_imp_SysReAllocStringLen(void)
     uint32_t len = (uint32_t)R[8];
 
     check_thread(api);
-    if (pb == 0) ss_stop(api, "pbstr is NULL (the page: access violation)");
+    if (pb == 0) {
+        ss_warn_once(api, "pbstr is NULL (the page: access violation): FALSE (assumption)");
+        R[0] = 0;
+        return;
+    }
     old = ss_ld(pb, 8);
     if (old != 0) {
         uint64_t on = bstr_len(api, old);
@@ -208,7 +215,8 @@ void ss_imp_SysReAllocStringLen(void)
  * VARENUM page, "where used" table (VARIANT column): VT_BOOL VT_BSTR VT_CY VT_DATE VT_DECIMAL VT_DISPATCH VT_EMPTY
  * VT_ERROR VT_I1 VT_I2 VT_I4 VT_INT VT_NULL VT_R4 VT_R8 VT_RECORD VT_UI1 VT_UI2 VT_UI4 VT_UINT VT_UNKNOWN VT_VARIANT,
  * and the flags VT_ARRAY, VT_BYREF. VT_VECTOR and VT_RESERVED are not VARIANT flags; every other value is not a VARIANT
- * type. VT_I8 and VT_UI8 are not in that column but the VARIANT struct has llVal/ullVal: undecided, so they stop. */
+ * type. VT_I8 and VT_UI8 are not in that column but the VARIANT struct has llVal/ullVal: undecided, so they are
+ * DISP_E_BADVARTYPE (ss_warn_once). */
 enum { K_BAD = 1, K_PLAIN, K_BSTR, K_UNK, K_ARRAY, K_BYREF };
 
 static int byref_base_ok(unsigned b)
@@ -228,15 +236,24 @@ static int classify(const char *api, uint16_t vt)
     unsigned base = vt & VT_TYPEMASK, flags = vt & ~VT_TYPEMASK;
 
     if (flags & (VT_VECTOR | VT_RESERVED)) return K_BAD;
-    if (base == VT_RECORD) ss_stop(api, "VT_RECORD needs IRecordInfo call-backs into guest code");
-    if (base == VT_I8 || base == VT_UI8) ss_stop(api, "VT_I8/VT_UI8 in a VARIANT: the VARENUM page does not list them for VARIANT, the VARIANT page has llVal/ullVal");
+    if (base == VT_RECORD) {
+        ss_warn_once(api, "VT_RECORD needs IRecordInfo call-backs into guest code: DISP_E_BADVARTYPE (assumption)");
+        return K_BAD;
+    }
+    if (base == VT_I8 || base == VT_UI8) {
+        ss_warn_once(api, "VT_I8/VT_UI8 in a VARIANT: the VARENUM page does not list them for VARIANT, the VARIANT page has llVal/ullVal: DISP_E_BADVARTYPE (assumption)");
+        return K_BAD;
+    }
     if (flags & VT_ARRAY) {
         /* safe-array element types (VARENUM table, "Safe array" column) */
         if (!byref_base_ok(base)) return K_BAD;
         return (flags & VT_BYREF) ? K_BYREF : K_ARRAY;
     }
     if (flags & VT_BYREF) {
-        if (base == VT_EMPTY || base == VT_NULL) ss_stop(api, "VT_BYREF with VT_EMPTY/VT_NULL is not defined by the pages");
+        if (base == VT_EMPTY || base == VT_NULL) {
+            ss_warn_once(api, "VT_BYREF with VT_EMPTY/VT_NULL is not defined by the pages: DISP_E_BADVARTYPE (assumption)");
+            return K_BAD;
+        }
         return byref_base_ok(base) ? K_BYREF : K_BAD;
     }
     switch (base) {
@@ -249,7 +266,8 @@ static int classify(const char *api, uint16_t vt)
     case VT_DISPATCH: case VT_UNKNOWN:
         return K_UNK;
     case VT_VARIANT:
-        ss_stop(api, "VT_VARIANT without VT_BYREF: the pages only describe VT_VARIANT | VT_BYREF");
+        ss_warn_once(api, "VT_VARIANT without VT_BYREF: the pages only describe VT_VARIANT | VT_BYREF: DISP_E_BADVARTYPE (assumption)");
+        return K_BAD;
     default:
         return K_BAD;
     }
@@ -279,9 +297,15 @@ static uint32_t sa_elem(const char *api, uint16_t vt, uint16_t *feat)
     case VT_UNKNOWN: *feat = FADF_UNKNOWN; return 8;
     case VT_DISPATCH: *feat = FADF_DISPATCH; return 8;
     case VT_VARIANT: *feat = FADF_VARIANT; return VAR_SIZE;
-    case VT_RECORD: ss_stop(api, "VT_RECORD arrays need IRecordInfo call-backs into guest code");
-    case VT_I8: case VT_UI8: ss_stop(api, "VT_I8/VT_UI8 element type: the page calls all other types legal but the VARENUM table does not list them for safe arrays");
-    default: ss_stop(api, "element VARTYPE is not in the VARENUM Safe array column and the page's \"all other types are legal\" does not say what it means");
+    case VT_RECORD:
+        ss_warn_once(api, "VT_RECORD arrays need IRecordInfo call-backs into guest code: NULL (the invalid-type answer of SafeArrayCreate, assumption)");
+        return 0;
+    case VT_I8: case VT_UI8:
+        ss_warn_once(api, "VT_I8/VT_UI8 element type: the VARENUM table does not list them for safe arrays: NULL (the invalid-type answer of SafeArrayCreate, assumption)");
+        return 0;
+    default:
+        ss_warn_once(api, "element VARTYPE is not in the VARENUM Safe array column: NULL (the invalid-type answer of SafeArrayCreate, assumption)");
+        return 0;
     }
 }
 
@@ -315,7 +339,10 @@ static uint32_t array_release(const char *api, uint64_t psa)
     uint64_t n, i, data;
     uint32_t es;
 
-    if (psa == 0) ss_stop(api, "VT_ARRAY variant with a NULL parray is not defined");
+    if (psa == 0) {
+        ss_warn_once(api, "VT_ARRAY variant with a NULL parray is not defined: E_INVALIDARG (assumption)");
+        return SS_HR_E_INVALIDARG;
+    }
     vt = sa_vt(api, psa);
     if ((uint32_t)ss_ld(psa + SA_CLOCKS, 4) != 0) return SS_HR_DISP_E_ARRAYISLOCKED;
     n = sa_count(psa);
@@ -342,14 +369,20 @@ static uint32_t array_release(const char *api, uint64_t psa)
 
 /* SafeArrayCopy semantics (page): a new descriptor with the same shape; strings and variants are copied with the string
  * and variant functions; objects would be AddRef'd (call-back: stops if any is set). cLocks of the copy is 0 and
- * fFeatures is the source's (inference). */
+ * fFeatures is the source's (inference). An element VARIANT that cannot be copied (an invalid VARTYPE, or a nested array
+ * that is NULL) fails the copy with its HRESULT (assumption: the page names no result for a failed element copy). The
+ * descriptor is registered first so that array_release frees the partial copy: the elements not copied yet are zero
+ * (VT_EMPTY, which releases as nothing), and *out is not set. */
 static uint32_t array_copy(const char *api, uint64_t src, uint64_t *out)
 {
     uint16_t vt;
     uint32_t dims, es;
     uint64_t n, i, dst, ddata, sdata;
 
-    if (src == 0) ss_stop(api, "VT_ARRAY variant with a NULL parray is not defined");
+    if (src == 0) {
+        ss_warn_once(api, "VT_ARRAY variant with a NULL parray is not defined: E_INVALIDARG (assumption)");
+        return SS_HR_E_INVALIDARG;
+    }
     vt = sa_vt(api, src);
     dims = (uint32_t)ss_ld(src + SA_CDIMS, 2);
     es = (uint32_t)ss_ld(src + SA_CBELEM, 4);
@@ -360,6 +393,7 @@ static uint32_t array_copy(const char *api, uint64_t src, uint64_t *out)
     memcpy((void *)(uintptr_t)dst, (const void *)ss_addr(src, (unsigned)(SA_BOUNDS + (size_t)SA_BOUND_SIZE * dims), 0), SA_BOUNDS + (size_t)SA_BOUND_SIZE * dims);
     ss_st(dst + SA_CLOCKS, 4, 0);
     ss_st(dst + SA_PVDATA, 8, ddata);
+    ss_pm_put(&arrays, api, dst, vt);
     sdata = ss_ld(src + SA_PVDATA, 8);
     for (i = 0; i < n; i++) {
         uint64_t s = sdata + i * es, d = ddata + i * es;
@@ -369,12 +403,17 @@ static uint32_t array_copy(const char *api, uint64_t src, uint64_t *out)
         } else if (vt == VT_UNKNOWN || vt == VT_DISPATCH) {
             if (ss_ld(s, 8) != 0) ss_stop(api, "copying an object in a safe array needs IUnknown::AddRef (guest call-back)");
         } else if (vt == VT_VARIANT) {
-            if (var_copy_val(api, d, s) != SS_HR_S_OK) ss_stop(api, "an element VARIANT of the array is invalid");
+            uint32_t hr = var_copy_val(api, d, s);
+
+            if (hr != SS_HR_S_OK) {
+                ss_warn_once(api, "an element VARIANT of the safe array cannot be copied (its VARTYPE is invalid, or a nested array is NULL): the partial copy is released and the element's HRESULT is returned (assumption)");
+                (void)array_release(api, dst);
+                return hr;
+            }
         } else {
             memcpy((void *)(uintptr_t)d, (const void *)ss_addr(s, es, 0), es);
         }
     }
-    ss_pm_put(&arrays, api, dst, vt);
     *out = dst;
     return SS_HR_S_OK;
 }
@@ -475,7 +514,7 @@ static uint32_t deref_size(unsigned base)
 /* VariantCopyInd semantics (page): a copy of the value, "performing the necessary indirection if the source is
  * VT_BYREF"; the destination is by value ((VT_BYREF | VT_I2) gives VT_I2). For (VT_BYREF | VT_VARIANT) the contained
  * variant is copied, and dereferenced too when it is by reference; the VARIANT page forbids a contained
- * VT_VARIANT | VT_BYREF, which stops. The unused bytes of the by-value result are zero (setting). */
+ * VT_VARIANT | VT_BYREF, which is DISP_E_BADVARTYPE (ss_warn_once). The unused bytes of the by-value result are zero (setting). */
 static uint32_t var_deref_into(const char *api, uint64_t dst, uint64_t src, int depth)
 {
     uint16_t vt = (uint16_t)ss_ld(src + VAR_VT, 2);
@@ -492,7 +531,10 @@ static uint32_t var_deref_into(const char *api, uint64_t dst, uint64_t src, int 
         return var_copy_val(api, dst, src);
     }
     ptr = ss_ld(src + VAR_VAL, 8);
-    if (ptr == 0) ss_stop(api, "a by-reference VARIANT with a NULL pointer is not defined by the pages");
+    if (ptr == 0) {
+        ss_warn_once(api, "a by-reference VARIANT with a NULL pointer is not defined by the pages: E_INVALIDARG (assumption)");
+        return SS_HR_E_INVALIDARG;
+    }
     memset(tmp, 0, sizeof tmp);
     if (vt & VT_ARRAY) {
         uint64_t q = 0;
@@ -502,7 +544,10 @@ static uint32_t var_deref_into(const char *api, uint64_t dst, uint64_t src, int 
         ss_st((uint64_t)(uintptr_t)tmp + VAR_VT, 2, VT_ARRAY | base);
         ss_st((uint64_t)(uintptr_t)tmp + VAR_VAL, 8, q);
     } else if (base == VT_VARIANT) {
-        if (depth > 0) ss_stop(api, "a contained VT_VARIANT | VT_BYREF variant (the VARIANT page forbids it)");
+        if (depth > 0) {
+            ss_warn_once(api, "a contained VT_VARIANT | VT_BYREF variant (the VARIANT page forbids it): DISP_E_BADVARTYPE (assumption)");
+            return SS_HR_DISP_E_BADVARTYPE;
+        }
         return var_deref_into(api, dst, ptr, depth + 1);
     } else if (base == VT_BSTR) {
         ss_st((uint64_t)(uintptr_t)tmp + VAR_VT, 2, VT_BSTR);
@@ -524,11 +569,14 @@ static uint32_t var_deref_into(const char *api, uint64_t dst, uint64_t src, int 
 }
 
 /* oleaut32!VariantInit: void f(VARIANTARG *rcx). Page: sets the vt field to VT_EMPTY and does not interpret the current
- * contents; nothing else is written. NULL stops (the page names no behavior). */
+ * contents; nothing else is written. NULL writes nothing and returns (the page names no behavior: ss_warn_once). */
 void ss_imp_VariantInit(void)
 {
     check_thread("VariantInit");
-    if (R[1] == 0) ss_stop("VariantInit", "pvarg is NULL");
+    if (R[1] == 0) {
+        ss_warn_once("VariantInit", "pvarg is NULL: the page names no behaviour: nothing is written (assumption)");
+        return;
+    }
     ss_st(R[1] + VAR_VT, 2, VT_EMPTY);
 }
 
@@ -547,7 +595,7 @@ void ss_imp_VariantClear(void)
 /* oleaut32!VariantCopy: HRESULT f(VARIANTARG *dest rcx, const VARIANTARG *src rdx). Page: dest (a valid initialized
  * variant) is cleared as VariantClear does, then receives an exact copy of src. The order here: src is checked first
  * (DISP_E_BADVARTYPE, dest untouched), then dest is cleared (its error is returned and src is not copied), then the
- * copy is made. dest == src is not defined by the page and stops. NULL is E_INVALIDARG. */
+ * copy is made. dest == src is not defined by the page: E_INVALIDARG (ss_warn_once). NULL is E_INVALIDARG. */
 void ss_imp_VariantCopy(void)
 {
     static const char api[] = "VariantCopy";
@@ -559,7 +607,11 @@ void ss_imp_VariantCopy(void)
         R[0] = SS_HR_E_INVALIDARG;
         return;
     }
-    if (dst == src) ss_stop(api, "dest equals src (the page does not define it)");
+    if (dst == src) {
+        ss_warn_once(api, "dest equals src (the page does not define it): E_INVALIDARG (assumption)");
+        R[0] = SS_HR_E_INVALIDARG;
+        return;
+    }
     if (classify(api, (uint16_t)ss_ld(src + VAR_VT, 2)) == K_BAD) {
         R[0] = SS_HR_DISP_E_BADVARTYPE;
         return;
@@ -573,7 +625,7 @@ void ss_imp_VariantCopy(void)
 }
 
 /* oleaut32!VariantCopyInd: HRESULT f(VARIANT *dest rcx, const VARIANTARG *src rdx). See var_deref_into. dest is cleared
- * first as in VariantCopy ("frees any existing contents of pvarDest"); dest == src stops; NULL is E_INVALIDARG. */
+ * first as in VariantCopy ("frees any existing contents of pvarDest"); dest == src is E_INVALIDARG (ss_warn_once); NULL is E_INVALIDARG. */
 void ss_imp_VariantCopyInd(void)
 {
     static const char api[] = "VariantCopyInd";
@@ -585,7 +637,11 @@ void ss_imp_VariantCopyInd(void)
         R[0] = SS_HR_E_INVALIDARG;
         return;
     }
-    if (dst == src) ss_stop(api, "dest equals src (the page does not define it)");
+    if (dst == src) {
+        ss_warn_once(api, "dest equals src (the page does not define it): E_INVALIDARG (assumption)");
+        R[0] = SS_HR_E_INVALIDARG;
+        return;
+    }
     if (classify(api, (uint16_t)ss_ld(src + VAR_VT, 2)) == K_BAD) {
         R[0] = SS_HR_DISP_E_BADVARTYPE;
         return;
@@ -907,7 +963,7 @@ void ss_imp_VariantChangeType(void)
  * created; VT_ARRAY/VT_BYREF/VT_EMPTY/VT_NULL are not valid base types (NULL). Only cDims 1 is implemented: the pages are
  * not consistent about the order of several dimensions (the SAFEARRAY page puts the left-most bound in rgsabound[0] while
  * SafeArrayGetElement puts the right-most index in rgIndices[0], and the array functions page says the data is
- * column-major), so any other count stops. cElements 0 is not defined by the page and stops; a request above
+ * column-major), so any other count is NULL. cElements 0 is not defined by the page: NULL too (assumption). A request above
  * SS_SA_MAX_BYTES is NULL. */
 void ss_imp_SafeArrayCreate(void)
 {
@@ -922,13 +978,21 @@ void ss_imp_SafeArrayCreate(void)
         R[0] = 0;
         return;
     }
-    if (dims != 1) ss_stop(api, "cDims is not 1: the order of several dimensions is not settled by the pages");
+    if (dims != 1) {
+        ss_warn_once(api, "cDims is not 1: the order of several dimensions is not settled by the pages: NULL (assumption)");
+        R[0] = 0;
+        return;
+    }
     if (bounds == 0) {
         R[0] = 0;
         return;
     }
     cel = (uint32_t)ss_ld(bounds, 4);
-    if (cel == 0) ss_stop(api, "cElements 0 is not defined by the page");
+    if (cel == 0) {
+        ss_warn_once(api, "cElements 0 is not defined by the page: NULL (assumption)");
+        R[0] = 0;
+        return;
+    }
     total = (uint64_t)cel * es;
     if (total > SS_SA_MAX_BYTES) {
         R[0] = 0;
@@ -1164,13 +1228,17 @@ void ss_imp_SafeArrayPtrOfIndex(void)
 }
 
 /* oleaut32!SafeArrayGetElemsize: UINT f(SAFEARRAY *psa rcx). Page: the size of an element in bytes. The page names no
- * result for NULL, so NULL stops. */
+ * result for NULL, so NULL is 0 (ss_warn_once, assumption). */
 void ss_imp_SafeArrayGetElemsize(void)
 {
     static const char api[] = "SafeArrayGetElemsize";
 
     check_thread(api);
-    if (R[1] == 0) ss_stop(api, "psa is NULL (the page names no result)");
+    if (R[1] == 0) {
+        ss_warn_once(api, "psa is NULL (the page names no result): 0 (assumption)");
+        R[0] = 0;
+        return;
+    }
     (void)sa_vt(api, R[1]);
     R[0] = (uint32_t)ss_ld(R[1] + SA_CBELEM, 4);
 }
@@ -1180,14 +1248,22 @@ void ss_imp_SafeArrayGetElemsize(void)
  * no COM object that could call SetErrorInfo (the closure does not import it), so there is never an error object: S_FALSE.
  * *pperrinfo is set to NULL (setting: the page does not say what an [out] pointer holds with S_FALSE; a caller that
  * tests only the result is unaffected). dwReserved must be zero on the page: other values, and a NULL pperrinfo, are
- * not defined and stop. */
+ * not defined: E_INVALIDARG (ss_warn_once, assumption). */
 void ss_imp_GetErrorInfo(void)
 {
     static const char api[] = "GetErrorInfo";
 
     check_thread(api);
-    if ((uint32_t)R[1] != 0) ss_stop(api, "dwReserved is not zero (the page: must be zero)");
-    if (R[2] == 0) ss_stop(api, "pperrinfo is NULL");
+    if ((uint32_t)R[1] != 0) {
+        ss_warn_once(api, "dwReserved is not zero (the page: must be zero): E_INVALIDARG (assumption)");
+        R[0] = SS_HR_E_INVALIDARG;
+        return;
+    }
+    if (R[2] == 0) {
+        ss_warn_once(api, "pperrinfo is NULL: E_INVALIDARG (assumption)");
+        R[0] = SS_HR_E_INVALIDARG;
+        return;
+    }
     ss_st(R[2], 8, 0);
     R[0] = SS_HR_S_FALSE;
 }

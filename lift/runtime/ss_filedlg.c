@@ -1789,16 +1789,13 @@ const char *ss_known_folder_csidl_path(uint32_t csidl)
 }
 
 /* The path of a csidl with its flags, as UTF-16 in *path (the caller frees it); *path is NULL unless the result is S_OK. */
-static uint32_t csidl_folder_path(uint32_t csidl, uint32_t flags, uint16_t **path)
+static uint32_t csidl_folder_path(uint32_t csidl, uint16_t **path)
 {
-    const known_folder *kf;
+    const known_folder *kf = known_folder_by_csidl(csidl & ~CSIDL_FLAG_MASK);
     uint16_t *w;
     int made;
 
     *path = NULL;
-    if (flags > SHGFP_TYPE_DEFAULT) return HR_E_INVALIDARG;
-    kf = known_folder_by_csidl(csidl & ~CSIDL_FLAG_MASK);
-    if (kf == NULL) return HR_E_INVALIDARG;
     w = ss_w_from_ascii(kf->path);
     if (csidl & CSIDL_FLAG_CREATE) {
         made = ss_vfs_make_dirs(w);
@@ -1819,13 +1816,31 @@ static void folder_path_call(const char *api, int wide)
     unsigned unit = wide ? 2u : 1u;
     uint16_t *w;
     size_t i, n;
+    char why[160];
 
-    if (token != 0) ss_stop(api, "hToken is not NULL: access tokens are not modelled");
-    if (dst == 0) {
+    if (token != 0) {
+        ss_warn_once(api, "hToken is not NULL: access tokens are not modelled: E_INVALIDARG (assumption)");
         R[0] = HR_E_INVALIDARG;
         return;
     }
-    R[0] = csidl_folder_path(csidl, flags, &w);
+    if (dst == 0) {
+        ss_warn_once(api, "pszPath is NULL: the page does not define it: E_INVALIDARG (assumption)");
+        R[0] = HR_E_INVALIDARG;
+        return;
+    }
+    if (flags > SHGFP_TYPE_DEFAULT) {
+        snprintf(why, sizeof why, "dwFlags %#x is neither SHGFP_TYPE_CURRENT (0) nor SHGFP_TYPE_DEFAULT (1): E_INVALIDARG (assumption)", flags);
+        ss_warn_once(api, why);
+        R[0] = HR_E_INVALIDARG;
+        return;
+    }
+    if (known_folder_by_csidl(csidl & ~CSIDL_FLAG_MASK) == NULL) {
+        snprintf(why, sizeof why, "csidl %#x is not answered (the known-folder table has no row for it): E_INVALIDARG (assumption)", csidl);
+        ss_warn_once(api, why);
+        R[0] = HR_E_INVALIDARG;
+        return;
+    }
+    R[0] = csidl_folder_path(csidl, &w);
     if (w == NULL) return;
     n = ss_w_len(w);
     for (i = 0; i <= n; i++) ss_st(dst + (uint64_t)i * unit, unit, w[i]);
