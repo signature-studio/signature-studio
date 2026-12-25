@@ -8410,6 +8410,141 @@ fn boot_sched_line_gives_the_pc_of_each_spinning_thread() {
     );
 }
 
+/// Issue #3219: an OS worker that waits in a futex for a critical section (the real EnterCriticalSection of ss_sys.c is linked). Thread 0 holds the section, and the OS worker
+/// (thread 1) waits in the futex. The stub of the futex writes the boot-sched line during that wait, then the holder leaves the section, so the wait ends and the worker takes it.
+const C_OS_WAIT_HARNESS: &str = r#"
+#include "ss_thread.c"
+#include <stdio.h>
+#include <stdlib.h>
+
+uint64_t R[16];
+ss_eflags FL;
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87;
+
+void ss_imp_InitializeCriticalSection(void);
+void ss_imp_EnterCriticalSection(void);
+void ss_imp_LeaveCriticalSection(void);
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); abort(); } } while (0)
+#define OW_SECTION 0x16b6aa8u
+
+static unsigned g_cb_depth = 1u;
+static unsigned futex_waits;
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+void ss_set_last_error(uint32_t code) { (void)code; }
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) { (void)va; (void)rcx; (void)rdx; (void)r8; (void)r9; return 0; }
+unsigned ss_callback_depth(void) { return g_cb_depth; }
+int ss_audio_paced(void) { return 0; }
+
+/* The OS worker's wait: the line is written while the worker waits, then the holder (thread 0) leaves the section, and the wait returns. */
+int ss_futex_wait32(uint32_t *addr, uint32_t expected, int64_t timeout_ns)
+{
+    (void)addr; (void)expected; (void)timeout_ns;
+    if (!ss_is_os_worker) return 0;
+    futex_waits++;
+    boot_sched_lines = 0;
+    boot_sched_note(100.0);
+    ss_is_os_worker = 0;
+    cur = 0;
+    R[1] = OW_SECTION;
+    ss_imp_LeaveCriticalSection();
+    cur = 1;
+    ss_is_os_worker = 1;
+    return 0;
+}
+
+int main(void)
+{
+    nthr = 2;
+    T[1].is_os = 1;
+    T[1].state = T_RUNNING;
+    cur = 0;
+    R[1] = OW_SECTION;
+    ss_imp_InitializeCriticalSection();
+    ss_imp_EnterCriticalSection();
+    cur = 1;
+    ss_is_os_worker = 1;
+    R[1] = OW_SECTION;
+    ss_imp_EnterCriticalSection();
+    ss_is_os_worker = 0;
+    cur = 0;
+    CHECK(futex_waits == 1);
+    boot_sched_lines = 0;
+    boot_sched_note(100.0);
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+/// Issue #3219: a boot-sched line names the critical section that an OS worker waits for (os_wait, cs:0x), and the line names no OS wait once the worker has taken the section.
+#[test]
+fn boot_sched_line_names_the_critical_section_an_os_worker_waits_for() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_os_wait_cs_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_OS_WAIT_HARNESS).expect("write C OS wait harness");
+
+    let compile = Command::new("cc")
+        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-clobbered"])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_sys.c"))
+        // The harness calls only the critical section functions of ss_sys.c and the scheduler's line; the rest of the runtime that they reference is never reached.
+        .args([
+            "-no-pie",
+            "-Wl,--unresolved-symbols=ignore-all",
+            "-Wl,--wrap=pthread_mutex_lock",
+            "-Wl,--wrap=pthread_mutex_unlock",
+            "-lpthread",
+            "-lm",
+        ])
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile the OS worker wait test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("run compiled OS worker wait test");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the OS worker wait test failed (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+    );
+    let lines = boot_sched_lines(&stderr);
+    assert!(
+        lines.iter().any(|l| l.contains("; os_wait: 1=cs:0x16b6aa8")),
+        "no boot-sched line names the section that the OS worker waits for:\n{stderr}",
+    );
+    assert!(
+        lines.last().is_some_and(|l| l.ends_with("; os_wait: none")),
+        "the boot-sched line still names an OS wait after the section was taken:\n{stderr}",
+    );
+}
+
 /// Issue #2970: a thread that waits for a critical section gets it within a bounded share of the holder's processor time, while ready threads spin without progress.
 #[test]
 fn critical_section_holder_keeps_its_share_while_a_thread_waits_for_it() {

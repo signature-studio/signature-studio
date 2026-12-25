@@ -661,7 +661,11 @@ int ss_event_wait_os(uint64_t h, uint32_t ms)
             if (rem < 5.0) slice_ns = (int64_t)(rem * 1000000.0);
             if (slice_ns < INT64_C(100000)) slice_ns = INT64_C(100000);
         }
-        if (ss_futex_wait32) (void)ss_futex_wait32(&ss_ev_wake[stripe], seq, slice_ns);
+        if (ss_futex_wait32) {
+            if (ss_thread_os_wait_begin) ss_thread_os_wait_begin(SS_OS_WAIT_EVENT, 0, NULL);
+            (void)ss_futex_wait32(&ss_ev_wake[stripe], seq, slice_ns);
+            if (ss_thread_os_wait_end) ss_thread_os_wait_end();
+        }
         __atomic_fetch_sub(&ss_ev_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
         if (end_ms < 0.0 && ms != SS_WAIT_INFINITE) return 0;
     }
