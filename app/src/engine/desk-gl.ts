@@ -266,17 +266,60 @@ void main() {
  * The platform decides; no person, URL or setting does.
  */
 export const GL_MIN_TEXTURE_SIZE = 8192;
+/** asked for by default: a software renderer (SwiftShader, llvmpipe) answers with a context too, and it is used with partial redraw (SOFTWARE_GL_RE) */
+const PROBE_ATTRS: WebGLContextAttributes = { failIfMajorPerformanceCaveat: false };
 const SOFTWARE_GL_RE = /swiftshader|llvmpipe|softpipe|software rasterizer|microsoft basic render|lavapipe/i;
 
-export function webgl2Probe(make: () => { getContext(kind: 'webgl2', attrs?: WebGLContextAttributes): Gl | null }): {
+/** the part of a canvas or an OffscreenCanvas the probe asks for a WebGL2 context */
+export interface GlProbeSurface {
+  getContext(kind: 'webgl2', attrs?: WebGLContextAttributes): Gl | null;
+  addEventListener?(type: 'webglcontextcreationerror', listener: (ev: Event) => void): void;
+}
+/** the answer of one probe. `context`: true, a context was given; false, the request gave null; null, the request threw */
+export interface GlProbe {
+  context: boolean | null;
   usable: boolean;
   software: boolean;
-} {
+  /** the largest texture the context reports, or null when it was not read */
+  maxTexture: number | null;
+  /** what decided it, for the feature report: the status of a refused context, the texture limit read, or the exception */
+  reason: string;
+}
+
+/** Asks one surface for a WebGL2 context and reads its largest texture. The context is released at the end, whatever the answer: a failure to release it never changes the answer. */
+export function webgl2Probe(make: () => GlProbeSurface, attrs: WebGLContextAttributes = PROBE_ATTRS): GlProbe {
+  let gl: Gl | null;
+  let status = '';
   try {
-    const gl = make().getContext('webgl2', { failIfMajorPerformanceCaveat: false });
-    if (!gl) return { usable: false, software: false };
-    const ok = (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) >= GL_MIN_TEXTURE_SIZE;
-    let renderer = '';
+    const surface = make();
+    surface.addEventListener?.('webglcontextcreationerror', (ev) => {
+      const s = (ev as { statusMessage?: unknown }).statusMessage;
+      status = typeof s === 'string' ? s : '';
+    });
+    gl = surface.getContext('webgl2', attrs);
+  } catch (e) {
+    return {
+      context: null,
+      usable: false,
+      software: false,
+      maxTexture: null,
+      reason: `the request for a WebGL2 context threw: ${String(e)}`,
+    };
+  }
+  if (!gl) {
+    return {
+      context: false,
+      usable: false,
+      software: false,
+      maxTexture: null,
+      reason: status ? `getContext returned null (statusMessage: ${status})` : 'getContext returned null',
+    };
+  }
+  let maxTexture: number | null = null;
+  let renderer = '';
+  let readError = '';
+  try {
+    maxTexture = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
     try {
       const dbg = gl.getExtension('WEBGL_debug_renderer_info') as { UNMASKED_RENDERER_WEBGL?: number } | null;
       if (dbg && typeof dbg.UNMASKED_RENDERER_WEBGL === 'number') {
@@ -288,13 +331,24 @@ export function webgl2Probe(make: () => { getContext(kind: 'webgl2', attrs?: Web
         if (typeof r === 'string') renderer = r;
       }
     } catch {
-      /* probe best-effort */
+      /* the renderer name is best-effort */
     }
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return { usable: ok, software: SOFTWARE_GL_RE.test(renderer) };
-  } catch {
-    return { usable: false, software: false };
+  } catch (e) {
+    readError = String(e);
   }
+  try {
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+  } catch {
+    /* the probe is over and its answer is already read */
+  }
+  const usable = maxTexture !== null && maxTexture >= GL_MIN_TEXTURE_SIZE;
+  return {
+    context: true,
+    usable,
+    software: SOFTWARE_GL_RE.test(renderer),
+    maxTexture,
+    reason: readError !== '' ? `the context could not be read: ${readError}` : `largest texture ${maxTexture} texels`,
+  };
 }
 
 /** the part of the WebGL2 API this file calls: WebGL2RenderingContext satisfies it; a test passes a recorder */

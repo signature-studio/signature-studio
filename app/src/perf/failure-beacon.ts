@@ -9,7 +9,8 @@
 import type { BrowserInfo, ClientInfo } from './browser-info.ts';
 import { postBeacon, type SendResult } from './beacon.ts';
 import { sanitizeEngineText } from './exit-message.ts';
-import { detectFeatures, type FeatureEnv } from '../engine/features.ts';
+import { detectFeatures, probeWebgl2Canvas, probeWebgl2Offscreen, type FeatureEnv } from '../engine/features.ts';
+import type { GlProbe } from '../engine/desk-gl.ts';
 
 export type FailureKind =
   | 'feature-missing' // the feature check named something the browser lacks (JSPI, exception handling, Worker, OffscreenCanvas ...)
@@ -32,9 +33,9 @@ export interface Capabilities {
   crossOriginIsolated: boolean | null;
   secureContext: boolean | null;
   sharedArrayBuffer: boolean;
-  /** a WebGL2 context on a canvas of the page; null: no document, or the probe threw */
+  /** a WebGL2 context on a canvas of the page, asked for as the feature check asks; null: no document, or the request threw */
   webgl2: boolean | null;
-  /** a WebGL2 context on an OffscreenCanvas (what the engine Worker uses); null: no OffscreenCanvas, or the probe threw */
+  /** a WebGL2 context on an OffscreenCanvas (what the engine Worker uses); null: no OffscreenCanvas, or the request threw */
   offscreenWebgl2: boolean | null;
   /** navigator.storage.getDirectory exists (the stored copy of the assets lives in OPFS; Firefox has a different path) */
   opfs: boolean;
@@ -45,7 +46,6 @@ export interface Capabilities {
   offscreenCanvas: boolean;
 }
 
-type GlContextLike = { getExtension?(n: string): unknown } | null | undefined;
 export interface CapabilityEnv extends FeatureEnv {
   crossOriginIsolated?: boolean;
   isSecureContext?: boolean;
@@ -57,14 +57,6 @@ export interface CapabilityEnv extends FeatureEnv {
 
 const flag = (v: unknown): boolean | null => (typeof v === 'boolean' ? v : null);
 
-function releaseGl(gl: GlContextLike): void {
-  try {
-    (gl?.getExtension?.('WEBGL_lose_context') as { loseContext?: () => void } | null | undefined)?.loseContext?.();
-  } catch {
-    /* the probe is over */
-  }
-}
-
 /** the booleans of the capabilities the engine's start depends on; never throws */
 export function detectCapabilities(env: CapabilityEnv = globalThis as unknown as CapabilityEnv): Capabilities {
   let f: ReturnType<typeof detectFeatures> | null = null;
@@ -74,35 +66,21 @@ export function detectCapabilities(env: CapabilityEnv = globalThis as unknown as
     /* every feature below is then false */
   }
   const ok = (prefix: string): boolean => f?.features.find((x) => x.name.startsWith(prefix))?.ok === true;
-  let webgl2: boolean | null = null;
+  // The WebGL2 probes the feature check made are read, not made again (a context is costly at start-up); only the OffscreenCanvas it did not reach is made here.
+  let canvas: GlProbe | null = null;
+  let offscreen: GlProbe | null = null;
   try {
-    if (env.document) {
-      const gl = env.document.createElement('canvas').getContext('webgl2') as GlContextLike;
-      webgl2 = !!gl;
-      releaseGl(gl);
-    }
+    canvas = f ? f.webgl2.canvas : probeWebgl2Canvas(env);
+    offscreen = f?.webgl2.offscreen ?? probeWebgl2Offscreen(env);
   } catch {
-    webgl2 = null;
-  }
-  let offscreenWebgl2: boolean | null = null;
-  try {
-    if (typeof env.OffscreenCanvas === 'function') {
-      const gl = new (env.OffscreenCanvas as new (w: number, h: number) => { getContext(id: string): unknown })(
-        1,
-        1,
-      ).getContext('webgl2') as GlContextLike;
-      offscreenWebgl2 = !!gl;
-      releaseGl(gl);
-    }
-  } catch {
-    offscreenWebgl2 = null;
+    /* the page's own reads may throw; then the probes say null */
   }
   return {
     crossOriginIsolated: flag(env.crossOriginIsolated),
     secureContext: flag(env.isSecureContext),
     sharedArrayBuffer: typeof env.SharedArrayBuffer !== 'undefined',
-    webgl2,
-    offscreenWebgl2,
+    webgl2: canvas ? canvas.context : null,
+    offscreenWebgl2: offscreen ? offscreen.context : null,
     opfs: typeof env.navigator?.storage?.getDirectory === 'function',
     jspi: ok('JSPI'),
     wasmStreaming: ok('WebAssembly.compileStreaming'),

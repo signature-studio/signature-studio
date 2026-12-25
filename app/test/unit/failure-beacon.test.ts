@@ -375,7 +375,7 @@ describe('installFailureWatch', () => {
 });
 
 describe('detectCapabilities', () => {
-  const gl = () => ({ getExtension: () => ({ loseContext: () => {} }) });
+  const gl = () => ({ getParameter: () => 16384, getExtension: () => ({ loseContext: () => {} }) });
   const full = (): CapabilityEnv => ({
     crossOriginIsolated: true,
     isSecureContext: true,
@@ -474,6 +474,7 @@ describe('detectCapabilities', () => {
   it('releases the contexts it made for the probe', () => {
     let lost = 0;
     const lose = {
+      getParameter: () => 16384,
       getExtension: () => ({
         loseContext: () => {
           lost++;
@@ -490,5 +491,43 @@ describe('detectCapabilities', () => {
       },
     });
     expect(lost).toBe(2);
+  });
+  it('asks the canvas and the OffscreenCanvas with failIfMajorPerformanceCaveat false, and makes each context once: the canvas the feature check read is not asked again (#3331)', () => {
+    const asked: string[] = [];
+    class Offscreen {
+      getContext(_id: string, attrs?: WebGLContextAttributes) {
+        asked.push(`offscreen ${JSON.stringify(attrs)}`);
+        return gl();
+      }
+    }
+    const cap = detectCapabilities({
+      ...full(),
+      document: {
+        createElement: () => ({
+          getContext: (_id: string, attrs?: WebGLContextAttributes) => {
+            asked.push(`canvas ${JSON.stringify(attrs)}`);
+            return gl();
+          },
+        }),
+      },
+      OffscreenCanvas: Offscreen,
+    });
+    expect(cap).toMatchObject({ webgl2: true, offscreenWebgl2: true });
+    expect(asked).toEqual([
+      'canvas {"failIfMajorPerformanceCaveat":false}',
+      'offscreen {"failIfMajorPerformanceCaveat":false}',
+    ]);
+  });
+  it('a canvas that refuses the probe attributes but gives a context with the default ones is a WebGL2 canvas', () => {
+    const cap = detectCapabilities({
+      ...full(),
+      document: {
+        createElement: () => ({
+          getContext: (_id: string, attrs?: WebGLContextAttributes) =>
+            attrs?.failIfMajorPerformanceCaveat === false ? null : gl(),
+        }),
+      },
+    });
+    expect(cap.webgl2).toBe(true);
   });
 });

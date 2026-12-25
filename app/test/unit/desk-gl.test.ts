@@ -1001,15 +1001,87 @@ describe('webgl2Probe (the condition for showing the desktop with WebGL2)', () =
       webgl2Probe(() => ({
         getContext: () => mk('ANGLE (NVIDIA, NVIDIA GeForce RTX 5080 Direct3D11 vs_5_0 ps_5_0)') as never,
       })),
-    ).toEqual({ usable: true, software: false });
+    ).toMatchObject({ usable: true, software: false });
     expect(
       webgl2Probe(() => ({
         getContext: () => mk('ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)))') as never,
       })),
-    ).toEqual({ usable: true, software: true });
-    expect(webgl2Probe(() => ({ getContext: () => mk('llvmpipe (LLVM 19.1.0, 256 bits)') as never }))).toEqual({
+    ).toMatchObject({ usable: true, software: true });
+    expect(webgl2Probe(() => ({ getContext: () => mk('llvmpipe (LLVM 19.1.0, 256 bits)') as never }))).toMatchObject({
       usable: true,
       software: true,
     });
+  });
+  it('a failure to give up the scratch context (loseContext throws) does not change a largest texture that holds the biggest screen', () => {
+    const r = webgl2Probe(() => ({
+      getContext: () =>
+        ctx(16384, () => {
+          throw new Error('context already lost');
+        }) as never,
+    }));
+    expect(r).toMatchObject({ context: true, usable: true, maxTexture: 16384 });
+  });
+  it('a context that cannot be read is not usable, says so, and still gives up the scratch context', () => {
+    let lost = 0;
+    const r = webgl2Probe(() => ({
+      getContext: () =>
+        ({
+          getParameter: () => {
+            throw new Error('GL_INVALID_ENUM');
+          },
+          getExtension: (n: string) => (n === 'WEBGL_lose_context' ? { loseContext: () => lost++ } : null),
+        }) as never,
+    }));
+    expect(r).toMatchObject({ context: true, usable: false, maxTexture: null });
+    expect(r.reason).toContain('could not be read');
+    expect(r.reason).toContain('GL_INVALID_ENUM');
+    expect(lost).toBe(1);
+  });
+  it('a largest texture under the floor is not usable, and the detail names the value that was measured', () => {
+    expect(webgl2Probe(() => ({ getContext: () => ctx(4096) as never }))).toMatchObject({
+      context: true,
+      usable: false,
+      maxTexture: 4096,
+      reason: 'largest texture 4096 texels',
+    });
+  });
+  it('a refused context says so with the status the browser gave, and a request that throws says that it threw', () => {
+    const refused = webgl2Probe(() => {
+      let listener: ((ev: Event) => void) | undefined;
+      return {
+        addEventListener: (_t: string, fn: (ev: Event) => void) => {
+          listener = fn;
+        },
+        getContext: () => {
+          listener?.({ statusMessage: 'GPU process was killed' } as unknown as Event);
+          return null;
+        },
+      };
+    });
+    expect(refused).toMatchObject({ context: false, usable: false, maxTexture: null });
+    expect(refused.reason).toBe('getContext returned null (statusMessage: GPU process was killed)');
+    expect(webgl2Probe(() => ({ getContext: () => null })).reason).toBe('getContext returned null');
+    expect(
+      webgl2Probe(() => {
+        throw new Error('no canvas');
+      }),
+    ).toMatchObject({ context: null, usable: false });
+    expect(
+      webgl2Probe(() => {
+        throw new Error('no canvas');
+      }).reason,
+    ).toContain('threw: Error: no canvas');
+  });
+  it('asks with the attributes it is given: the probe default allows a software renderer, and an empty set asks for the defaults', () => {
+    const seen: unknown[] = [];
+    const surface = {
+      getContext: (_k: string, a?: unknown) => {
+        seen.push(a);
+        return null;
+      },
+    };
+    webgl2Probe(() => surface);
+    webgl2Probe(() => surface, {});
+    expect(seen).toEqual([{ failIfMajorPerformanceCaveat: false }, {}]);
   });
 });
