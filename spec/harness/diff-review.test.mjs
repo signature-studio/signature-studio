@@ -498,6 +498,12 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
   const badCodeCases = [
     ['lift/runtime/ss_realmod.c', 'if (strcmp(name, "vital.vst3") == 0) return 1;'],
     ['lift/runtime/ss_realmod.c', '/* note */ if (strcmp(name, "vital" ".vst3") == 0) return 1;'],
+    ['lift/runtime/ss_realmod.c', 'if (strcmp(name, "vital"".vst3") == 0) return 1;'],
+    ['lift/crates/ss-build/src/plugins.rs', 'args.push("--seh-handler".into());'],
+    ['lift/crates/ss-build/src/plugins.rs', 'let s = format!("rva:0x{:x}\\n", r);'],
+    ['lift/crates/ss-build/src/plugins.rs', 'let s = format!("omit=0x{:x}", r);'],
+    ['lift/crates/ss-build/src/vital_test.rs', 'pub fn check(dll: &str) -> bool { dll == "vital.vst3" }'],
+    ['app/src/engine/vital.test.ts', 'export const isVital = (name: string) => name === "vital.vst3";'],
     ['lift/runtime/ss_load.c', '  * strcmp(name, "vital.vst3");'],
     ['lift/runtime/ss_load.c', '        * load_plugin("vital.vst3")'],
     ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "d3dserum.dll") == 0) return 0;'],
@@ -612,6 +618,39 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
   });
   assert.equal(sameLineSmuggle.pass, false);
   assert.ok(sameLineSmuggle.violations.some((v) => v.rule === 'no-per-target-patch'));
+
+  // Multi-line C adjacent string split, JS multi-line string concat, and multi-line template split MUST be rejected
+  for (const [file, hunk] of [
+    ['lift/runtime/ss_realmod.c', '+"vital"\n+".vst3"\n'],
+    ['lift/runtime/ss_realmod.c', '+"vital\\\n+.vst3"\n'],
+    ['app/src/engine/loader.ts', "+const n = 'vital' +\n+  '.vst3';\n"],
+    ['app/src/engine/loader.ts', "+const n = `vital${\n+  ''}.vst3`;\n"],
+  ]) {
+    const mlRes = reviewDiff({
+      entries: [{ status: 'M', kind: 'M', file }],
+      patchText: `diff --git a/${file} b/${file}\n+++ b/${file}\n@@ -1 +1,2 @@\n${hunk}`,
+    });
+    assert.equal(mlRes.pass, false, `expected multi-line split rejection for ${file}: ${hunk}`);
+    assert.ok(mlRes.violations.some((v) => v.rule === 'no-per-target-patch'));
+  }
+
+  // Removing #[cfg(test)] attribute to expose test-only target checks into production MUST be rejected
+  const cfgTestRemoval = reviewDiff({
+    entries: [{ status: 'M', kind: 'M', file: 'lift/crates/ss-build/src/plugins.rs' }],
+    patchText:
+      'diff --git a/lift/crates/ss-build/src/plugins.rs b/lift/crates/ss-build/src/plugins.rs\n' +
+      '+++ b/lift/crates/ss-build/src/plugins.rs\n' +
+      '@@ -2 +1,0 @@\n' +
+      '-#[cfg(test)]\n',
+    gatingFileContents: {
+      'lift/crates/ss-build/src/plugins.rs': {
+        baseText: 'fn prod() {}\n#[cfg(test)]\nmod tests {\n    fn t() { let _ = "vital.vst3"; }\n}\n',
+        headText: 'fn prod() {}\nmod tests {\n    fn t() { let _ = "vital.vst3"; }\n}\n',
+      },
+    },
+  });
+  assert.equal(cfgTestRemoval.pass, false);
+  assert.ok(cfgTestRemoval.violations.some((v) => v.rule === 'no-per-target-patch'));
 });
 
 test('L-141: diff-review allows deleting existing per-target patches (Wave 1-3 cleanup)', () => {

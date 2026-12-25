@@ -542,6 +542,9 @@ const L141_PATCH_FLAG_RE =
   /(?:^|\s)(--(?:seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds|roots|select-file|rel-sites|hybrid-only))(?:(?:=| +)(?!--)([^\s#]+))?/gi;
 const L141_CODE_PATCH_FLAG_VAL_RE =
   /(?:^|\s)(--(?:seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds|roots|select-file|rel-sites|hybrid-only))(?:=| +)(?!--)(0x[0-9a-f]+|[^\s"'`#]*(?:[/\\][^\s"'`#]+|\.(?:txt|tsv|patch)))/gi;
+const L141_CODE_PATCH_FLAG_BARE_RE =
+  /^--(seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds|roots|select-file|rel-sites|hybrid-only)$/i;
+const L141_CODE_RVA_OR_OMIT_FMT_RE = /\b(rva:0x|omit=0x)/gi;
 const L141_CODE_PATCH_FLAG_PAIR_RE =
   /["'](--(?:seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds|roots|select-file|rel-sites|hybrid-only))["']\s*,\s*["'](?!--)(0x[0-9a-f]+|[^"'\s#]*(?:[/\\][^"'\s#]+|\.(?:txt|tsv|patch)))["']/gi;
 const L141_CODE_PATCH_PATH_RE =
@@ -619,9 +622,9 @@ function isAllowedWindowsSystemDll(dllName = '') {
 }
 
 function collapseCAdjacentStrings(src = '') {
-  let out = String(src ?? '');
+  let out = String(src ?? '').replace(/\\\r?\n/g, '');
   for (let pass = 0; pass < 6; pass += 1) {
-    const next = out.replace(/"((?:[^"\\]|\\.)*)"\s+(?:L|u8|u|U)?"((?:[^"\\]|\\.)*)"/g, '"$1$2"');
+    const next = out.replace(/"((?:[^"\\]|\\.)*)"\s*(?:L|u8|u|U)?"((?:[^"\\]|\\.)*)"/g, '"$1$2"');
     if (next === out) break;
     out = next;
   }
@@ -824,20 +827,82 @@ function isL141ArgsOrPluginTsv(file = '') {
   return L141_PLUGIN_TSV_RE.test(file) || L141_ARGS_FILE_RE.test(file) || L141_HARNESS_TSV_RE.test(file);
 }
 
+function parsePatchHunkHeadersByFile(patchText = '') {
+  const byFile = new Map();
+  let current = null;
+  let inHunk = false;
+  for (const line of String(patchText).split(/\r?\n/)) {
+    if (line.startsWith('diff --git ')) {
+      current = null;
+      inHunk = false;
+      continue;
+    }
+    if (line.startsWith('@@ ')) {
+      inHunk = true;
+      const hm = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+      if (hm && current) {
+        byFile.get(current).push({
+          bStart: Number(hm[1]),
+          bCount: hm[2] === undefined ? 1 : Number(hm[2]),
+          hStart: Number(hm[3]),
+          hCount: hm[4] === undefined ? 1 : Number(hm[4]),
+        });
+      }
+      continue;
+    }
+    if (!inHunk) {
+      const hdr = parseDiffPlusHeader(line);
+      if (hdr !== undefined) {
+        current = hdr;
+        if (current && !byFile.has(current)) byFile.set(current, []);
+        continue;
+      }
+    }
+  }
+  return byFile;
+}
+
+function collectPromotedRustCfgTestLines(
+  baseText,
+  headText,
+  hunks = [],
+  baseCfgTestRanges = [],
+  headCfgTestRanges = [],
+) {
+  if (!baseText || !headText || baseCfgTestRanges.length === 0) return [];
+  const headLines = String(headText).split(/\r?\n/);
+  const sortedHunks = [...hunks].sort((a, b) => a.bStart - b.bStart);
+  const promoted = [];
+  for (const [lo, hi] of baseCfgTestRanges) {
+    for (let bLine = lo; bLine <= hi; bLine += 1) {
+      let delta = 0;
+      let touched = false;
+      for (const h of sortedHunks) {
+        if (h.bCount === 0) {
+          if (h.bStart < bLine) delta += h.hCount;
+        } else if (bLine >= h.bStart && bLine < h.bStart + h.bCount) {
+          touched = true;
+          break;
+        } else if (h.bStart < bLine) {
+          delta += h.hCount - h.bCount;
+        }
+      }
+      if (touched) continue;
+      const hLine = bLine + delta;
+      if (hLine >= 1 && hLine <= headLines.length && !isLineInRanges(hLine, headCfgTestRanges)) {
+        promoted.push(`+${headLines[hLine - 1]}`);
+      }
+    }
+  }
+  return promoted;
+}
+
 function isL141CodeSourceFile(file = '') {
   if (/^lift\/runtime\/[^/]+\.(?:c|h|inc)$/i.test(file)) return true;
-  if (
-    /^lift\/crates\/.+\.rs$/i.test(file) &&
-    !/^lift\/crates\/[^/]+\/tests\//i.test(file) &&
-    !/(?:^|\/)(?:tests|[^/]+_test)\.rs$/i.test(file)
-  ) {
+  if (/^lift\/crates\/.+\.rs$/i.test(file) && !/^lift\/crates\/[^/]+\/tests\//i.test(file)) {
     return true;
   }
-  if (
-    /^app\/src\/.+\.(?:ts|tsx|js)$/i.test(file) &&
-    !/(?:^|\/)__tests__\//i.test(file) &&
-    !/\.(?:test|spec)\.(?:ts|tsx|js)$/i.test(file)
-  ) {
+  if (/^app\/src\/.+\.(?:ts|tsx|js)$/i.test(file)) {
     return true;
   }
   return false;
@@ -894,11 +959,13 @@ function stripAndTokenizeL141CodeLines(diffLines = [], { isRust = false, isC = f
   let inBlock = false;
   let ctx = ['code'];
   let rawHashes = 0;
+  let hunkId = 0;
   for (const diffLine of diffLines) {
     if (diffLine === null) {
       inBlock = false;
       ctx = ['code'];
       rawHashes = 0;
+      hunkId += 1;
       continue;
     }
     const raw = String(diffLine ?? '').slice(1);
@@ -1084,7 +1151,7 @@ function stripAndTokenizeL141CodeLines(diffLines = [], { isRust = false, isC = f
       ctx.pop();
     }
     const trimmed = code.trim();
-    if (trimmed) out.push({ original: diffLine, code: trimmed, literals });
+    if (trimmed) out.push({ original: diffLine, code: trimmed, literals, hunkId });
   }
   return out;
 }
@@ -1121,6 +1188,14 @@ function extractL141CodeTargets({ code, literals }, { isJs = false, isC = false,
         tokens.push(key);
       }
     };
+    if (isSsBuild) {
+      const trimmedLit = lit.trim();
+      const bareFlag = L141_CODE_PATCH_FLAG_BARE_RE.exec(trimmedLit);
+      if (bareFlag) emit(`flag:--${bareFlag[1].toLowerCase()}`);
+      for (const m of lit.matchAll(L141_CODE_RVA_OR_OMIT_FMT_RE)) {
+        emit(`fmt:${m[1].toLowerCase()}`);
+      }
+    }
     for (const m of lit.matchAll(L141_CODE_PATCH_FLAG_VAL_RE)) {
       emit(`flag:${m[1].toLowerCase()}=${m[2].toLowerCase()}`);
     }
@@ -1182,6 +1257,37 @@ function extractL141CodeTargets({ code, literals }, { isJs = false, isC = false,
     }
   }
   return tokens;
+}
+
+function extractL141TokensWithMultilineHunks(codeEntries = [], opts = {}) {
+  const byHunk = new Map();
+  const out = [];
+  for (const entry of codeEntries) {
+    const toks = extractL141CodeTargets(entry, opts);
+    out.push({ entry, tokens: toks });
+    const hid = entry.hunkId ?? 0;
+    if (!byHunk.has(hid)) byHunk.set(hid, { entries: [], lineTokenCounts: new Map() });
+    const bucket = byHunk.get(hid);
+    bucket.entries.push(entry);
+    for (const t of toks) bucket.lineTokenCounts.set(t, (bucket.lineTokenCounts.get(t) ?? 0) + 1);
+  }
+  for (const bucket of byHunk.values()) {
+    if (bucket.entries.length < 2) continue;
+    const joinedCode = bucket.entries.map((e) => e.code).join('\n');
+    const joinedLits = bucket.entries.flatMap((e) => e.literals);
+    const joinedToks = extractL141CodeTargets({ code: joinedCode, literals: joinedLits }, opts);
+    const remCounts = new Map(bucket.lineTokenCounts);
+    const extraToks = [];
+    for (const t of joinedToks) {
+      const left = remCounts.get(t) ?? 0;
+      if (left > 0) remCounts.set(t, left - 1);
+      else extraToks.push(t);
+    }
+    if (extraToks.length > 0) {
+      out.push({ entry: bucket.entries[0], tokens: extraToks });
+    }
+  }
+  return out;
 }
 
 function findNetNewTokens(removedItems, addedItems, extractFn) {
@@ -1722,6 +1828,7 @@ export function reviewDiff({
   const removedHunksByFile = parsePatchLinesByFile(patchText, '-', true);
   const addedHunksWithNumsByFile = parsePatchHunksWithLineNums(patchText, '+');
   const removedHunksWithNumsByFile = parsePatchHunksWithLineNums(patchText, '-');
+  const hunkHeadersByFile = parsePatchHunkHeadersByFile(patchText);
   const agentBranch = normalizeAgentIssueRef(headRef);
   const touchesProduct = entries.some((x) => x.file.startsWith('app/') || x.file.startsWith('lift/'));
 
@@ -2091,36 +2198,44 @@ export function reviewDiff({
         let removedLinesForL141 = removedHunksByFile.get(e.file) ?? [];
         if (isRust) {
           const rustFc = getFileContent(e.file);
-          if (rustFc?.headText) {
-            const headCfgTestRanges = findRustCfgTestLineRanges(rustFc.headText);
-            if (headCfgTestRanges.length > 0) {
-              addedLinesForL141 = [];
-              for (const entry of addedHunksWithNumsByFile.get(e.file) ?? []) {
-                if (entry === null) addedLinesForL141.push(null);
-                else if (!isLineInRanges(entry.lineNo, headCfgTestRanges)) addedLinesForL141.push(entry.line);
-              }
+          const headCfgTestRanges = rustFc?.headText ? findRustCfgTestLineRanges(rustFc.headText) : [];
+          const baseCfgTestRanges = rustFc?.baseText ? findRustCfgTestLineRanges(rustFc.baseText) : [];
+          if (headCfgTestRanges.length > 0) {
+            addedLinesForL141 = [];
+            for (const entry of addedHunksWithNumsByFile.get(e.file) ?? []) {
+              if (entry === null) addedLinesForL141.push(null);
+              else if (!isLineInRanges(entry.lineNo, headCfgTestRanges)) addedLinesForL141.push(entry.line);
             }
           }
-          if (rustFc?.baseText) {
-            const baseCfgTestRanges = findRustCfgTestLineRanges(rustFc.baseText);
-            if (baseCfgTestRanges.length > 0) {
-              removedLinesForL141 = [];
-              for (const entry of removedHunksWithNumsByFile.get(e.file) ?? []) {
-                if (entry === null) removedLinesForL141.push(null);
-                else if (!isLineInRanges(entry.lineNo, baseCfgTestRanges)) removedLinesForL141.push(entry.line);
+          if (baseCfgTestRanges.length > 0) {
+            removedLinesForL141 = [];
+            for (const entry of removedHunksWithNumsByFile.get(e.file) ?? []) {
+              if (entry === null) removedLinesForL141.push(null);
+              else if (!isLineInRanges(entry.lineNo, baseCfgTestRanges)) removedLinesForL141.push(entry.line);
+            }
+            if (rustFc?.headText) {
+              const promoted = collectPromotedRustCfgTestLines(
+                rustFc.baseText,
+                rustFc.headText,
+                hunkHeadersByFile.get(e.file) ?? [],
+                baseCfgTestRanges,
+                headCfgTestRanges,
+              );
+              if (promoted.length > 0) {
+                addedLinesForL141 = [...addedLinesForL141, null, ...promoted];
               }
             }
           }
         }
         const removedCode = stripAndTokenizeL141CodeLines(removedLinesForL141, { isRust, isC });
         const addedCode = stripAndTokenizeL141CodeLines(addedLinesForL141, { isRust, isC });
-        for (const { item, tokens } of findNetNewTokens(removedCode, addedCode, (entry) =>
-          extractL141CodeTargets(entry, { isJs, isC, isSsBuild }),
-        )) {
+        const removedTokenized = extractL141TokensWithMultilineHunks(removedCode, { isJs, isC, isSsBuild });
+        const addedTokenized = extractL141TokensWithMultilineHunks(addedCode, { isJs, isC, isSsBuild });
+        for (const { item, tokens } of findNetNewTokens(removedTokenized, addedTokenized, (x) => x.tokens)) {
           violations.push({
             rule: 'no-per-target-patch',
             file: e.file,
-            message: `Added hardcoded plugin/DLL/Delphi target check (${tokens.join(', ')}) in ${e.file} (L-141): ${item.original.slice(1).trim().slice(0, 120)}`,
+            message: `Added hardcoded plugin/DLL/Delphi target check (${tokens.join(', ')}) in ${e.file} (L-141): ${item.entry.original.slice(1).trim().slice(0, 120)}`,
           });
         }
       }
