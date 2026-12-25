@@ -759,6 +759,37 @@ function isAllowedWindowsSystemDll(dllName = '') {
   return apiset !== null && L141_WINDOWS_APISET_STEMS.has(apiset[1]);
 }
 
+function decodeCLiteralEscapes(src = '') {
+  return String(src ?? '').replace(
+    /\\(\\|x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|([0-7]{1,3}))/g,
+    (m, _, hex, u4, u8, oct) => {
+      if (hex) return String.fromCharCode(Number.parseInt(hex, 16));
+      if (u4) return String.fromCharCode(Number.parseInt(u4, 16));
+      if (u8) {
+        const cp = Number.parseInt(u8, 16);
+        return cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+      }
+      if (oct) return String.fromCharCode(Number.parseInt(oct, 8) & 0xff);
+      return m;
+    },
+  );
+}
+
+function decodeRustLiteralEscapes(src = '') {
+  return String(src ?? '').replace(
+    /\\(\\|\r?\n[ \t]*|x([0-9a-fA-F]{2})|u\{([0-9a-fA-F_]{1,6})\})/g,
+    (m, whole, hex, uBrace) => {
+      if (whole === '\\') return m;
+      if (hex) return String.fromCharCode(Number.parseInt(hex, 16));
+      if (uBrace) {
+        const cp = Number.parseInt(uBrace.replace(/_/g, ''), 16);
+        return cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+      }
+      return '';
+    },
+  );
+}
+
 function collapseCAdjacentStrings(src = '') {
   let out = String(src ?? '').replace(/\\\r?\n/g, '');
   for (let pass = 0; pass < 6; pass += 1) {
@@ -771,8 +802,12 @@ function collapseCAdjacentStrings(src = '') {
 
 function collapseRustStaticStrings(src = '') {
   let out = String(src ?? '');
-  for (let pass = 0; pass < 4; pass += 1) {
+  for (let pass = 0; pass < 6; pass += 1) {
     const next = out
+      .replace(/\b(?:String|Box)::from\s*\(\s*"((?:[^"\\]|\\.)*)"\s*\)/g, '"$1"')
+      .replace(/\bCow::(?:Borrowed|Owned)\s*\(\s*"((?:[^"\\]|\\.)*)"\s*\)/g, '"$1"')
+      .replace(/"((?:[^"\\]|\\.)*)"\s*\.\s*(?:to_owned|to_string|as_str|into)\s*\(\s*\)/g, '"$1"')
+      .replace(/"((?:[^"\\]|\\.)*)"\s*\+\s*&?\s*"((?:[^"\\]|\\.)*)"/g, '"$1$2"')
       .replace(
         /\bconcat!\s*\(\s*((?:"(?:[^"\\]|\\.)*"\s*(?:,\s*"(?:[^"\\]|\\.)*"\s*)*,?\s*))\)/g,
         (_, list) => `"${[...list.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((x) => x[1]).join('')}"`,
@@ -786,12 +821,39 @@ function collapseRustStaticStrings(src = '') {
         (_, list, sep) => `"${[...list.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((x) => x[1]).join(sep)}"`,
       )
       .replace(
-        /\bformat!\s*\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*((?:"(?:[^"\\]|\\.)*"\s*(?:,\s*"(?:[^"\\]|\\.)*"\s*)*,?\s*))\)/g,
+        /\bformat!\s*\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*((?:(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?"(?:[^"\\]|\\.)*"\s*(?:,\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?"(?:[^"\\]|\\.)*"\s*)*,?\s*))\)/g,
         (full, fmt, list) => {
-          const args = [...list.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((x) => x[1]);
-          let idx = 0;
-          const replaced = fmt.replace(/\{\}/g, () => (idx < args.length ? args[idx++] : '{}'));
-          return idx > 0 ? `"${replaced}"` : full;
+          const posArgs = [];
+          const namedArgs = new Map();
+          for (const am of list.matchAll(/(?:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*)?"((?:[^"\\]|\\.)*)"/g)) {
+            if (am[1]) namedArgs.set(am[1], am[2]);
+            else posArgs.push(am[2]);
+          }
+          let nextIdx = 0;
+          let changed = false;
+          const replaced = fmt.replace(/\{([A-Za-z0-9_]*)\}/g, (ph, key) => {
+            if (key === '') {
+              if (nextIdx < posArgs.length) {
+                changed = true;
+                return posArgs[nextIdx++];
+              }
+              return ph;
+            }
+            if (/^\d+$/.test(key)) {
+              const idx = Number(key);
+              if (idx < posArgs.length) {
+                changed = true;
+                return posArgs[idx];
+              }
+              return ph;
+            }
+            if (namedArgs.has(key)) {
+              changed = true;
+              return namedArgs.get(key);
+            }
+            return ph;
+          });
+          return changed ? `"${replaced}"` : full;
         },
       );
     if (next === out) break;
@@ -1144,7 +1206,7 @@ function isL141CodeSourceFile(file = '') {
   if (/^lift\/crates\/.+\.rs$/i.test(file) && !/^lift\/crates\/[^/]+\/tests\//i.test(file)) {
     return true;
   }
-  if (/^app\/src\/.+\.(?:ts|tsx|js)$/i.test(file)) {
+  if (/^app\/src\/.+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(file)) {
     return true;
   }
   return false;
@@ -1408,138 +1470,103 @@ function extractL141CodeTargets(
   { code, literals },
   { isJs = false, isC = false, isRust = false, isSsBuild = false } = {},
 ) {
-  const tokens = [];
-  const pushMatches = (src, re, prefix) => {
-    for (const m of src.matchAll(re)) {
-      const hit = (m[1] ?? m[2] ?? '').toLowerCase();
-      if (hit) tokens.push(`${prefix}:${hit}`);
-    }
-  };
-  const pushNonSystemDllOrVst3 = (lit, dedupSet = null) => {
-    for (const m of lit.matchAll(L141_DLL_OR_VST3_LITERAL_RE)) {
-      if (m.index > 0 && lit[m.index - 1] === '%') continue;
-      const name = m[1].toLowerCase();
-      if (name.endsWith('.dll') && isAllowedWindowsSystemDll(name)) continue;
-      const key = name.endsWith('.vst3') ? `vst3:${name}` : `dll:${name}`;
-      if (dedupSet) {
-        if (!dedupSet.has(key)) {
-          dedupSet.add(key);
-          tokens.push(key);
-        }
-      } else {
-        tokens.push(key);
-      }
-    }
-  };
-  const pushCodeLiteralPatches = (lit, dedupSet = null) => {
-    const emit = (key) => {
-      if (!dedupSet) tokens.push(key);
-      else if (!dedupSet.has(key)) {
-        dedupSet.add(key);
-        tokens.push(key);
+  const decodeLit = (lit) => (isC ? decodeCLiteralEscapes(lit) : isRust ? decodeRustLiteralEscapes(lit) : lit);
+  const scanLiteralsFromCode = (src, tokOpts) =>
+    stripAndTokenizeL141CodeLines(
+      src.split('\n').map((l) => `+${l}`),
+      tokOpts,
+    ).flatMap((e) => e.literals);
+  const scanSinglePass = (srcCode, srcLits) => {
+    const out = [];
+    const emit = (tok) => out.push(tok);
+    const pushM = (s, re, prefix) => {
+      for (const m of s.matchAll(re)) {
+        const hit = (m[1] ?? m[2] ?? '').toLowerCase();
+        if (hit) emit(`${prefix}:${hit}`);
       }
     };
-    if (isSsBuild) {
-      for (const m of lit.matchAll(L141_SS_BUILD_PATCH_FLAG_RE)) {
-        emit(`flag:${m[1].toLowerCase()}`);
+    const pushDll = (lit) => {
+      for (const m of lit.matchAll(L141_DLL_OR_VST3_LITERAL_RE)) {
+        if (m.index > 0 && lit[m.index - 1] === '%') continue;
+        const name = m[1].toLowerCase();
+        if (name.endsWith('.dll') && isAllowedWindowsSystemDll(name)) continue;
+        emit(name.endsWith('.vst3') ? `vst3:${name}` : `dll:${name}`);
       }
-      for (const m of lit.matchAll(L141_CODE_RVA_OR_OMIT_FMT_RE)) {
-        emit(`fmt:${m[1].toLowerCase()}`);
+    };
+    const pushPatches = (lit) => {
+      if (isSsBuild) {
+        for (const m of lit.matchAll(L141_SS_BUILD_PATCH_FLAG_RE)) {
+          emit(`flag:${m[1].toLowerCase()}`);
+        }
+        for (const m of lit.matchAll(L141_CODE_RVA_OR_OMIT_FMT_RE)) {
+          emit(`fmt:${m[1].toLowerCase()}`);
+        }
       }
-    }
-    for (const m of lit.matchAll(L141_CODE_PATCH_FLAG_VAL_RE)) {
+      for (const m of lit.matchAll(L141_CODE_PATCH_FLAG_VAL_RE)) {
+        emit(`flag:${m[1].toLowerCase()}=${m[2].toLowerCase()}`);
+      }
+      for (const m of lit.matchAll(L141_CODE_PATCH_PATH_RE)) {
+        emit(`patchpath:${m[0].toLowerCase()}`);
+      }
+      for (const m of lit.matchAll(L141_RVA_LIST_RE)) {
+        for (const rva of m[1].split(',')) {
+          const clean = rva.trim().toLowerCase();
+          if (clean) emit(`rva:${clean}`);
+        }
+      }
+      for (const m of lit.matchAll(L141_OMIT_EQ_RE)) {
+        for (const rva of m[1].split(',')) {
+          const clean = rva.trim().toLowerCase();
+          if (clean) emit(`omit:${clean}`);
+        }
+      }
+    };
+    pushM(srcCode, L141_DELPHI_CLASS_RE, 'delphi');
+    pushM(srcCode, L141_TARGET_CODE_RE, 'target');
+    for (const m of srcCode.matchAll(L141_CODE_PATCH_FLAG_PAIR_RE)) {
       emit(`flag:${m[1].toLowerCase()}=${m[2].toLowerCase()}`);
     }
-    for (const m of lit.matchAll(L141_CODE_PATCH_PATH_RE)) {
-      emit(`patchpath:${m[0].toLowerCase()}`);
+    if (isRust) {
+      out.push(...extractRustTestIncludes(srcCode));
     }
-    for (const m of lit.matchAll(L141_RVA_LIST_RE)) {
-      for (const rva of m[1].split(',')) {
-        const clean = rva.trim().toLowerCase();
-        if (clean) emit(`rva:${clean}`);
+    for (const rawLit of srcLits) {
+      const lit = decodeLit(rawLit);
+      if (lit !== rawLit) {
+        pushM(lit, L141_DELPHI_CLASS_RE, 'delphi');
+        pushM(lit, L141_TARGET_CODE_RE, 'target');
       }
+      const cleanLit = isSsBuild ? lit.replace(L141_SS_BUILD_GENERIC_FRUITY_RE, '') : lit;
+      pushM(cleanLit, L141_FRUITY_LITERAL_RE, 'target');
+      pushDll(cleanLit);
+      pushPatches(cleanLit);
     }
-    for (const m of lit.matchAll(L141_OMIT_EQ_RE)) {
-      for (const rva of m[1].split(',')) {
-        const clean = rva.trim().toLowerCase();
-        if (clean) emit(`omit:${clean}`);
-      }
+    return out;
+  };
+  const mergeMaxTokens = (baseToks, extraToks) => {
+    const counts = new Map();
+    for (const t of baseToks) counts.set(t, (counts.get(t) ?? 0) + 1);
+    for (const t of extraToks) {
+      const left = counts.get(t) ?? 0;
+      if (left > 0) counts.set(t, left - 1);
+      else baseToks.push(t);
     }
+    return baseToks;
   };
   const scanCode = isC ? collapseCAdjacentStrings(code) : code;
-  pushMatches(scanCode, L141_DELPHI_CLASS_RE, 'delphi');
-  pushMatches(scanCode, L141_TARGET_CODE_RE, 'target');
-  for (const m of scanCode.matchAll(L141_CODE_PATCH_FLAG_PAIR_RE)) {
-    tokens.push(`flag:${m[1].toLowerCase()}=${m[2].toLowerCase()}`);
-  }
-  if (isRust) {
-    tokens.push(...extractRustTestIncludes(scanCode));
-  }
-  const scanLits =
-    isC && scanCode !== code
-      ? (stripAndTokenizeL141CodeLines([`+${scanCode}`], { isRust: false, isC: true })[0]?.literals ?? literals)
-      : literals;
-  for (const lit of scanLits) {
-    const cleanLit = isSsBuild ? lit.replace(L141_SS_BUILD_GENERIC_FRUITY_RE, '') : lit;
-    pushMatches(cleanLit, L141_FRUITY_LITERAL_RE, 'target');
-    pushNonSystemDllOrVst3(cleanLit);
-    pushCodeLiteralPatches(cleanLit);
-  }
+  const scanLits = isC && scanCode !== code ? scanLiteralsFromCode(scanCode, { isRust: false, isC: true }) : literals;
+  const tokens = scanSinglePass(scanCode, scanLits);
   if (isRust) {
     const collapsed = collapseRustStaticStrings(code);
     if (collapsed !== code) {
-      const seen = new Set(tokens);
-      const pushUnique = (src, re, prefix) => {
-        for (const m of src.matchAll(re)) {
-          const hit = (m[1] ?? m[2] ?? '').toLowerCase();
-          const key = hit ? `${prefix}:${hit}` : '';
-          if (key && !seen.has(key)) {
-            seen.add(key);
-            tokens.push(key);
-          }
-        }
-      };
-      pushUnique(collapsed, L141_DELPHI_CLASS_RE, 'delphi');
-      pushUnique(collapsed, L141_TARGET_CODE_RE, 'target');
-      const collapsedLits =
-        stripAndTokenizeL141CodeLines([`+${collapsed}`], { isRust: true, isC: false })[0]?.literals ?? [];
-      for (const lit of collapsedLits) {
-        const cleanLit = isSsBuild ? lit.replace(L141_SS_BUILD_GENERIC_FRUITY_RE, '') : lit;
-        pushUnique(cleanLit, L141_FRUITY_LITERAL_RE, 'target');
-        pushNonSystemDllOrVst3(cleanLit, seen);
-        pushCodeLiteralPatches(cleanLit, seen);
-      }
-      for (const incTok of extractRustTestIncludes(collapsed)) {
-        if (!seen.has(incTok)) {
-          seen.add(incTok);
-          tokens.push(incTok);
-        }
-      }
+      const collapsedLits = scanLiteralsFromCode(collapsed, { isRust: true, isC: false });
+      mergeMaxTokens(tokens, scanSinglePass(collapsed, collapsedLits));
     }
   }
   if (isJs) {
     const collapsed = collapseDynamicLiterals(decodeJsEscapes(code));
     if (collapsed !== code) {
-      const seen = new Set(tokens);
-      const pushUnique = (src, re, prefix) => {
-        for (const m of src.matchAll(re)) {
-          const hit = (m[1] ?? m[2] ?? '').toLowerCase();
-          const key = hit ? `${prefix}:${hit}` : '';
-          if (key && !seen.has(key)) {
-            seen.add(key);
-            tokens.push(key);
-          }
-        }
-      };
-      pushUnique(collapsed, L141_DELPHI_CLASS_RE, 'delphi');
-      pushUnique(collapsed, L141_TARGET_CODE_RE, 'target');
-      const collapsedLits =
-        stripAndTokenizeL141CodeLines([`+${collapsed}`], { isRust: false, isC: false })[0]?.literals ?? [];
-      for (const lit of collapsedLits) {
-        pushUnique(lit, L141_FRUITY_LITERAL_RE, 'target');
-        pushNonSystemDllOrVst3(lit, seen);
-        pushCodeLiteralPatches(lit, seen);
-      }
+      const collapsedLits = scanLiteralsFromCode(collapsed, { isRust: false, isC: false });
+      mergeMaxTokens(tokens, scanSinglePass(collapsed, collapsedLits));
     }
   }
   return tokens;
