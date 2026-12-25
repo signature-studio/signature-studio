@@ -4141,68 +4141,66 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     );
   });
 
-  it('resets consecutiveIdenticalFailures and lastFailureSignature on worker.pr_opened without weakening post-PR halt protection (#3254 / #3173)', () => {
-    // Reproduce #3254 / PR #3264: 4 pre-PR identical failures (+ pm:decompose noop at #3) ->
-    // worker-slow (attempt 5) opens PR -> worker.pr_opened clears pre-PR identical streak
-    // while preserving substantiveFailures (4) and slowUsed (true).
-    const prePrAndSlowOpenComments = [
-      ...[1, 2, 3].flatMap((i) => [
-        dispatchComment(
-          { target: 'worker', issue: 3254, attempt: i, model_tier: 'primary', idempotency_key: `worker:3254:${i}` },
-          T0 - (40 - i) * 60_000,
-        ),
-        reportComment(
-          {
-            event: 'worker.failed',
-            issue: 3254,
-            attempt: i,
-            stage: 'judge',
-            signature: '65d03e6609342f42',
-            idempotency_key: `worker:3254:${i}`,
-          },
-          T0 - (40 - i) * 60_000 + 5_000,
-        ),
-      ]),
+  const makePrePrSlowOpenComments = () => [
+    ...[1, 2, 3].flatMap((i) => [
       dispatchComment(
-        { target: 'pm', issue: 3254, mode: 'decompose', idempotency_key: 'pm:decompose:3254:3:1' },
-        T0 - 35 * 60_000,
-      ),
-      reportComment(
-        { event: 'pm.done', issue: 3254, prereqs: [], idempotency_key: 'pm:decompose:3254:3:1' },
-        T0 - 34 * 60_000,
-      ),
-      dispatchComment(
-        { target: 'worker', issue: 3254, attempt: 4, model_tier: 'primary', idempotency_key: 'worker:3254:4' },
-        T0 - 30 * 60_000,
+        { target: 'worker', issue: 3254, attempt: i, model_tier: 'primary', idempotency_key: `worker:3254:${i}` },
+        T0 - (40 - i) * 60_000,
       ),
       reportComment(
         {
           event: 'worker.failed',
           issue: 3254,
-          attempt: 4,
+          attempt: i,
           stage: 'judge',
           signature: '65d03e6609342f42',
-          idempotency_key: 'worker:3254:4',
+          idempotency_key: `worker:3254:${i}`,
         },
-        T0 - 29 * 60_000,
+        T0 - (40 - i) * 60_000 + 5_000,
       ),
-      dispatchComment(
-        {
-          target: 'worker',
-          issue: 3254,
-          attempt: 5,
-          model_tier: 'slow',
-          reason: 'worker-slow',
-          idempotency_key: 'worker:3254:5',
-        },
-        T0 - 25 * 60_000,
-      ),
-      reportComment(
-        { event: 'worker.pr_opened', issue: 3254, attempt: 5, pr: 3264, idempotency_key: 'worker:3254:5' },
-        T0 - 20 * 60_000,
-      ),
-    ];
+    ]),
+    dispatchComment(
+      { target: 'pm', issue: 3254, mode: 'decompose', idempotency_key: 'pm:decompose:3254:3:1' },
+      T0 - 35 * 60_000,
+    ),
+    reportComment(
+      { event: 'pm.done', issue: 3254, prereqs: [], idempotency_key: 'pm:decompose:3254:3:1' },
+      T0 - 34 * 60_000,
+    ),
+    dispatchComment(
+      { target: 'worker', issue: 3254, attempt: 4, model_tier: 'primary', idempotency_key: 'worker:3254:4' },
+      T0 - 30 * 60_000,
+    ),
+    reportComment(
+      {
+        event: 'worker.failed',
+        issue: 3254,
+        attempt: 4,
+        stage: 'judge',
+        signature: '65d03e6609342f42',
+        idempotency_key: 'worker:3254:4',
+      },
+      T0 - 29 * 60_000,
+    ),
+    dispatchComment(
+      {
+        target: 'worker',
+        issue: 3254,
+        attempt: 5,
+        model_tier: 'slow',
+        reason: 'worker-slow',
+        idempotency_key: 'worker:3254:5',
+      },
+      T0 - 25 * 60_000,
+    ),
+    reportComment(
+      { event: 'worker.pr_opened', issue: 3254, attempt: 5, pr: 3264, idempotency_key: 'worker:3254:5' },
+      T0 - 20 * 60_000,
+    ),
+  ];
 
+  it('resets consecutiveIdenticalFailures and lastFailureSignature on worker.pr_opened so first CI flake (#3254) or first CR (#3173) dispatches instead of insta-halting', () => {
+    const prePrAndSlowOpenComments = makePrePrSlowOpenComments();
     const tl = parseIssueTimeline(prePrAndSlowOpenComments, [], T0);
     assert.equal(tl.consecutiveIdenticalFailures, 0, 'worker.pr_opened must reset consecutiveIdenticalFailures');
     assert.equal(tl.lastFailureSignature, null, 'worker.pr_opened must clear stale lastFailureSignature');
@@ -4270,53 +4268,157 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     assert.equal(crFixFx.attempt, 6);
     assert.equal(crFixFx.modelTier, 'primary');
     assert.equal(crFixFx.reason, `review-sendback:${SHA(62)}`);
+  });
 
-    // 3. A single post-PR failure with the same pre-PR signature starts fresh at 1 (does not combine with pre-PR 4x).
-    const singlePostPrSameSigComments = [
-      ...prePrAndSlowOpenComments,
+  it('breaks consecutive identical streaks on interleaved worker.failed -> worker.pr_opened -> worker.failed while still enforcing substantive_cap (12)', () => {
+    const interleavedComments = [];
+    let attempt = 0;
+    // 4 cycles of [worker.failed(same sig), worker.pr_opened]: each successful PR update breaks the
+    // consecutive streak so consecutiveIdenticalFailures never reaches 4 (max 1), while cumulative
+    // substantiveFailures accumulates accurately.
+    for (let cycle = 1; cycle <= 4; cycle++) {
+      attempt++;
+      interleavedComments.push(
+        dispatchComment(
+          { target: 'worker', issue: 3254, attempt, model_tier: 'primary', idempotency_key: `worker:3254:${attempt}` },
+          T0 - (80 - attempt) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 3254,
+            attempt,
+            stage: 'judge',
+            signature: 'interleaved-same-sig',
+            idempotency_key: `worker:3254:${attempt}`,
+          },
+          T0 - (80 - attempt) * 60_000 + 5_000,
+        ),
+      );
+      if (cycle < 4) {
+        attempt++;
+        interleavedComments.push(
+          dispatchComment(
+            { target: 'worker', issue: 3254, attempt, model_tier: 'primary', idempotency_key: `worker:3254:${attempt}` },
+            T0 - (80 - attempt) * 60_000,
+          ),
+          reportComment(
+            { event: 'worker.pr_opened', issue: 3254, attempt, pr: 3264, idempotency_key: `worker:3254:${attempt}` },
+            T0 - (80 - attempt) * 60_000 + 5_000,
+          ),
+        );
+      }
+    }
+    const midTl = parseIssueTimeline(interleavedComments, [], T0);
+    assert.equal(midTl.consecutiveIdenticalFailures, 1, 'interleaved worker.pr_opened must reset consecutive streak');
+    assert.equal(midTl.substantiveFailures, 4, 'cumulative substantiveFailures must still increment on every failure');
+    const midRes = reconcileIssue(
+      makeSnap({
+        issueNumber: 3254,
+        projectStatus: 'In progress',
+        openPr: makePr({ prNumber: 3264, headRef: 'agent/issue-3254', headSha: SHA(70) }),
+        comments: interleavedComments,
+      }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(midRes.haltedReason, undefined, 'interleaved failures with intervening worker.pr_opened must not halt at 4');
+    assert.equal(
+      midRes.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'primary'),
+      true,
+      'interleaved failures must continue on primary rather than escalating identical_failure',
+    );
+
+    // Extending the interleaved pattern to maxSubstantiveFailures (12) still escalates to slow, then halts substantive_cap!
+    const capComments = [...interleavedComments];
+    for (let cycle = 5; cycle <= FSM_THRESHOLDS.maxSubstantiveFailures; cycle++) {
+      attempt++;
+      capComments.push(
+        dispatchComment(
+          { target: 'worker', issue: 3254, attempt, model_tier: 'primary', idempotency_key: `worker:3254:${attempt}` },
+          T0 - (80 - attempt) * 60_000,
+        ),
+        reportComment(
+          { event: 'worker.pr_opened', issue: 3254, attempt, pr: 3264, idempotency_key: `worker:3254:${attempt}` },
+          T0 - (80 - attempt) * 60_000 + 5_000,
+        ),
+      );
+      attempt++;
+      capComments.push(
+        dispatchComment(
+          { target: 'worker', issue: 3254, attempt, model_tier: 'primary', idempotency_key: `worker:3254:${attempt}` },
+          T0 - (80 - attempt) * 60_000,
+        ),
+        reportComment(
+          {
+            event: 'worker.failed',
+            issue: 3254,
+            attempt,
+            stage: 'judge',
+            signature: 'interleaved-same-sig',
+            idempotency_key: `worker:3254:${attempt}`,
+          },
+          T0 - (80 - attempt) * 60_000 + 5_000,
+        ),
+      );
+    }
+    const slowCapRes = reconcileIssue(
+      makeSnap({
+        issueNumber: 3254,
+        projectStatus: 'In progress',
+        openPr: makePr({ prNumber: 3264, headRef: 'agent/issue-3254', headSha: SHA(71) }),
+        comments: capComments,
+      }),
+      { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
+    );
+    assert.equal(
+      slowCapRes.effects.some((e) => e.kind === 'dispatch-worker' && e.modelTier === 'slow'),
+      true,
+      'interleaved pattern must still escalate to slow at maxSubstantiveFailures (12)',
+    );
+    attempt++;
+    const haltedCapComments = [
+      ...capComments,
       dispatchComment(
-        {
-          target: 'worker',
-          issue: 3254,
-          attempt: 6,
-          model_tier: 'primary',
-          reason: `ci-failure:${SHA(64).slice(0, 12)}`,
-          idempotency_key: 'worker:3254:6',
-        },
-        T0 - 15 * 60_000,
+        { target: 'worker', issue: 3254, attempt, model_tier: 'slow', idempotency_key: `worker:3254:${attempt}` },
+        T0 - 60_000,
       ),
       reportComment(
         {
           event: 'worker.failed',
           issue: 3254,
-          attempt: 6,
+          attempt,
           stage: 'judge',
-          signature: '65d03e6609342f42',
-          idempotency_key: 'worker:3254:6',
+          signature: 'interleaved-same-sig',
+          idempotency_key: `worker:3254:${attempt}`,
         },
-        T0 - 14 * 60_000,
+        T0 - 5_000,
       ),
     ];
-    const singlePostPrTl = parseIssueTimeline(singlePostPrSameSigComments, [], T0);
-    assert.equal(singlePostPrTl.consecutiveIdenticalFailures, 1);
-    assert.equal(singlePostPrTl.substantiveFailures, 5);
-    const singlePostPrRes = reconcileIssue(
+    const capHaltRes = reconcileIssue(
       makeSnap({
         issueNumber: 3254,
         projectStatus: 'In progress',
-        openPr: ciFlakePr,
-        comments: singlePostPrSameSigComments,
+        openPr: makePr({ prNumber: 3264, headRef: 'agent/issue-3254', headSha: SHA(71) }),
+        comments: haltedCapComments,
       }),
       { trigger: 'worker.failed', killSwitch: false, nowMs: T0 },
     );
-    assert.equal(singlePostPrRes.haltedReason, undefined);
-    assert.equal(
-      singlePostPrRes.effects.some((e) => e.kind === 'dispatch-worker' && e.attempt === 7),
-      true,
-    );
+    assertFullHaltEffects(capHaltRes, 'substantive_cap');
+  });
 
-    // 4. Genuine post-PR identical_failure loop (4 consecutive identical worker.failed reports AFTER worker.pr_opened)
-    //    MUST still halt with identical_failure (since slowUsed is already true).
+  it('still halts genuine post-PR identical failure loops (4x consecutive worker.failed and 4x same-SHA ci-failure)', () => {
+    const prePrAndSlowOpenComments = makePrePrSlowOpenComments();
+    const ciFlakePr = makePr({
+      prNumber: 3264,
+      headRef: 'agent/issue-3254',
+      headSha: SHA(64),
+      checkRuns: [
+        { id: 1, name: BRIDGE_CONFIG.requiredTier0CheckName, status: 'completed', conclusion: 'success' },
+        { id: 2, name: 'E2E Flake Suite', status: 'completed', conclusion: 'failure' },
+      ],
+    });
+
+    // 1. 4 genuine consecutive identical worker.failed reports AFTER worker.pr_opened MUST halt identical_failure.
     const fourPostPrIdenticalComments = [
       ...prePrAndSlowOpenComments,
       ...[6, 7, 8, 9].flatMap((a) => [
@@ -4355,8 +4457,8 @@ describe('policy.ts (pure stateless GitHub-truth reconciliation)', () => {
     );
     assertFullHaltEffects(postPrLoopHalt, 'identical_failure');
 
-    // 5. Genuine same-SHA CI failure loop (4x ci-failure:<sha12> dispatches with worker.pr_opened on the same SHA)
-    //    MUST still halt on identical_failure via ciSameShaAttempts (reporting ciReasonKey, not stale pre-PR sig).
+    // 2. 4x same-SHA ci-failure:<sha12> dispatches (even with worker.pr_opened on the same SHA) MUST halt
+    //    identical_failure via ciSameShaAttempts and report ciReasonKey (not stale pre-PR signature).
     const fourSameShaCiComments = [
       ...prePrAndSlowOpenComments,
       ...[6, 7, 8, 9].flatMap((a) => [
