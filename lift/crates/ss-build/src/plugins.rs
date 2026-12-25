@@ -2052,6 +2052,70 @@ mod tests {
         }
     }
 
+    /// The checks of a fixed seed row that the page serves after the start (Issue #3235): the row of `guest` in the seed table has the host field
+    /// `@lazy-file:<host>` and the installer's SHA-256 `sha`; ci/extract-dlls.tsv extracts `host` with that SHA-256; pack.args has the `--lazy-file`
+    /// line of `host`. The error is the first check that fails.
+    fn check_fixed_lazy_row(seed: &str, pack: &str, extract: &str, guest: &str, sha: &str) -> Result<(), String> {
+        let rows: Vec<Vec<&str>> = seed
+            .lines()
+            .map(|l| l.split('\t').collect::<Vec<&str>>())
+            .filter(|f| f[0] == guest)
+            .collect();
+        let [row] = rows.as_slice() else {
+            return Err(format!("{guest}: {} seed rows, want one", rows.len()));
+        };
+        let [_, host, row_sha] = row.as_slice() else {
+            return Err(format!("{guest}: a seed row of {} fields, want 3", row.len()));
+        };
+        let Some(host) = host.strip_prefix(LAZY_FILE) else {
+            return Err(format!("{guest}: the host {host} is not a {LAZY_FILE} host"));
+        };
+        if *row_sha != sha {
+            return Err(format!(
+                "{guest}: the seed row has SHA-256 {row_sha}, the installer list has {sha}"
+            ));
+        }
+        let extracted = extract.lines().any(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            f.len() == 3 && f[1] == host && f[2] == sha
+        });
+        if !extracted {
+            return Err(format!(
+                "{host}: ci/extract-dlls.tsv has no row of it with SHA-256 {sha}"
+            ));
+        }
+        let serve = format!("{HOST_DIR}/{host}=seed/{host}");
+        let lines: Vec<&str> = pack.lines().collect();
+        if !lines.windows(2).any(|w| w[0] == "--lazy-file" && w[1] == serve) {
+            return Err(format!("pack.args has no --lazy-file line {serve}"));
+        }
+        Ok(())
+    }
+
+    /// Issue #3235 (the stop of #3114): ILTools_x64.dll is requested at start/boot and is the lifted module iltools_x64.dll, but no file of it is on the
+    /// volume. Its fixed seed row is served after the start from its extraction (ci/extract-dlls.tsv), and pack.args has the `--lazy-file` line of it.
+    /// Taking out the seed row or that line fails the check.
+    #[test]
+    fn the_iltools_seed_row_is_a_lazy_file_of_its_extraction_and_pack_args_serves_it() {
+        let guest = r"C:\Program Files\Image-Line\FL Studio 21\Shared\ILTools_x64.dll";
+        let sha = installer()[r"Shared\ILTools_x64.dll"].1.clone();
+        let seed = include_str!("../../../harness/seeds/vfs-seed-idle1.tsv");
+        let pack = include_str!("../../../harness/web/pack.args");
+        let extract = include_str!("../../../../ci/extract-dlls.tsv");
+        assert_eq!(check_fixed_lazy_row(seed, pack, extract, guest, &sha), Ok(()));
+        let row = seed.lines().find(|l| l.starts_with(guest)).unwrap();
+        assert!(
+            check_fixed_lazy_row(&seed.replace(&format!("{row}\n"), ""), pack, extract, guest, &sha).is_err(),
+            "without the seed row"
+        );
+        let host = "lift/out-inventory/extracted/ILTools_x64.dll";
+        let serve = format!("--lazy-file\n{HOST_DIR}/{host}=seed/{host}\n");
+        assert!(
+            check_fixed_lazy_row(seed, &pack.replace(&serve, ""), extract, guest, &sha).is_err(),
+            "without the --lazy-file line"
+        );
+    }
+
     /// The key is 255 characters at most (Issue #1523): main_two.c holds the real module's name with its NUL in a 256 byte buffer, and a 100
     /// character key is a name the engine has (the Formula Controller's stem is 63 characters, the Multiband Compressor's 67).
     #[test]
