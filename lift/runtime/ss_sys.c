@@ -30,9 +30,10 @@
 
 #define SS_INFINITE 0xFFFFFFFFu
 
+/* Issue #3266: an OS worker notes each sys import call that it enters (ss_thread_host_note, for the boot-sched line only; no scheduling decision reads it). */
 static void ss_sys_check_thread(const char *api)
 {
-    (void)api;
+    if (ss_is_os_worker && ss_thread_host_note) ss_thread_host_note(api);
 }
 
 double ss_audio_now_ms(void) __attribute__((weak));
@@ -228,6 +229,7 @@ typedef struct {
     uint32_t state;
     uint32_t owner;       /* decision 0122: the index of the guest thread that holds the section (meaningful while recursion > 0) */
     uint32_t owner_os;    /* 1 when owned by a dedicated OS Web Worker thread */
+    uint64_t acq_pc;      /* Issue #3266: the return address of the call that took the section, when an OS worker took it (0 otherwise); read by boot_sched_note only */
 } ss_cs_slot;
 
 /* The sections are the guest's objects, and the page names no limit on how many sections a process holds, so the table grows instead of stopping at a count (the stop "more than
@@ -309,6 +311,7 @@ static void ss_cs_init(const char *api)
             ss_cs_table[i].recursion = 0;
             ss_cs_table[i].owner = 0;
             ss_cs_table[i].owner_os = 0;
+            ss_cs_table[i].acq_pc = 0;
             ss_cs_table[i].state = SS_CS_LIVE;
             ss_cs_live++;
             ss_spin_unlock(&ss_cs_lock);
@@ -455,6 +458,12 @@ void ss_imp_InterlockedPopEntrySList(void)
     R[0] = e;
 }
 
+/* Issue #3266: the return address of the call that takes a section, kept for an OS worker only (the boot-sched line names it); the scheduler does not use it. */
+static uint64_t ss_cs_acq_pc(void)
+{
+    return ss_is_os_worker && ss_thread_call_pc ? ss_thread_call_pc() : 0;
+}
+
 void ss_imp_EnterCriticalSection(void)
 {
     uint64_t a = ss_cs_arg("EnterCriticalSection");
@@ -477,6 +486,7 @@ void ss_imp_EnterCriticalSection(void)
             STOP("EnterCriticalSection recursion overflow\n");
         }
         if (s->recursion == 0 || s->owner == me) {
+            if (s->recursion == 0) s->acq_pc = ss_cs_acq_pc();
             s->owner = me;
             s->owner_os = ss_is_os_worker ? 1u : 0u;
             s->recursion++;
@@ -525,6 +535,7 @@ void ss_imp_TryEnterCriticalSection(void)
         R[0] = 0;
         return;
     }
+    if (s->recursion == 0) s->acq_pc = ss_cs_acq_pc();
     s->owner = me;
     s->owner_os = ss_is_os_worker ? 1u : 0u;
     s->recursion++;
@@ -543,6 +554,7 @@ int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
     if (s && s->recursion == 0) {
         s->owner = thread;
         s->owner_os = 0u;
+        s->acq_pc = 0;
         s->recursion = 1;
         taken = 1;
     }
@@ -563,19 +575,22 @@ int ss_sys_cs_owner(uint64_t addr)
     return owner;
 }
 
-/* Issue #3194: the holder of the section at `addr` for the boot-sched diagnosis (ss_thread.c), read only: its guest thread index (-1 when the section is free or unknown), and in
- * *os_held whether an OS worker holds it. Unlike ss_sys_cs_owner it reports an OS worker's index too; the scheduler keeps using ss_sys_cs_owner. */
-int ss_sys_cs_holder(uint64_t addr, int *os_held)
+/* Issue #3194: the holder of the section at `addr` for the boot-sched diagnosis (ss_thread.c), read only: its guest thread index (-1 when the section is free or unknown), in
+ * *os_held whether an OS worker holds it, and in *acq_pc the return address of the call that took it (Issue #3266, 0 unless an OS worker took it). Unlike ss_sys_cs_owner it reports an OS
+ * worker's index too; the scheduler keeps using ss_sys_cs_owner. */
+int ss_sys_cs_holder(uint64_t addr, int *os_held, uint64_t *acq_pc)
 {
     ss_cs_slot *s;
     int owner = -1;
 
     *os_held = 0;
+    *acq_pc = 0;
     ss_spin_lock(&ss_cs_lock);
     s = ss_cs_find(addr);
     if (s && s->recursion > 0) {
         owner = (int)s->owner;
         *os_held = s->owner_os != 0;
+        *acq_pc = s->acq_pc;
     }
     ss_spin_unlock(&ss_cs_lock);
     return owner;
