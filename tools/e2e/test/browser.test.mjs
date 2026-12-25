@@ -92,14 +92,13 @@ function makeMockChromium({
   return { chromium, launches, cdpCalls };
 }
 
-test('zero OTR browser.newContext() calls remain across tools/e2e/ and tools/perf-gate/run.mjs and browser.mjs uses launchPersistentContext', () => {
+test('zero OTR browser.newContext() calls remain across tools/e2e/ and browser.mjs uses launchPersistentContext', () => {
   const files = [
     'tools/e2e/lib/browser.mjs',
     'tools/e2e/lib/delivery-tests.mjs',
     'tools/e2e/lib/perf.mjs',
     'tools/e2e/run.mjs',
     'tools/e2e/inventory.mjs',
-    'tools/perf-gate/run.mjs',
   ];
   for (const rel of files) {
     const src = fs.readFileSync(path.join(repo, rel), 'utf8');
@@ -318,14 +317,10 @@ test('LazyFileError diagnostics: detects LazyFileError and formats capped failed
   assert.deepEqual(formatLazyFailureDiagnostics({ lazy: [{ name: 'a.wasm', ok: true, message: null }], pageLog: ['[info] boot ok'] }), []);
 });
 
-test('perf-gate/run.mjs preserves baseline-pinned single-browser topology with disk-backed persistent context and persistent CDP session', () => {
+test('perf-gate/run.mjs preserves baseline-pinned single-browser topology and browser-level CDP session', () => {
   const src = fs.readFileSync(path.join(repo, 'tools/perf-gate/run.mjs'), 'utf8');
   assert.match(src, /import\s*\{[^}]*\bloadChromium\b[^}]*\}\s*from\s*'\.\.\/e2e\/lib\/browser\.mjs'/);
-  assert.match(src, /chromium\.launchPersistentContext\s*\(/);
-  assert.match(src, /startMemorySampler\s*\(\s*browser\.browserCdp\b/);
-  assert.match(src, /Storage\.clearDataForOrigin/);
-  assert.equal(/\bchromium\.launch\s*\(/.test(src), false, 'perf-gate must not call incognito chromium.launch()');
-  assert.equal(/\.newContext\s*\(/.test(src), false, 'perf-gate must not call incognito browser.newContext()');
-  assert.equal(/\.newBrowserCDPSession\s*\(/.test(src), false, 'perf-gate must use persistent context CDP session');
-  assert.equal(/(?:browserCdp|cdp)\.detach\s*\(/.test(src), false, 'perf-gate must never detach persistent CDP');
+  assert.match(src, /browser\.newBrowserCDPSession\s*\(\)/);
+  assert.match(src, /startMemorySampler\s*\(\s*browserCdp\s*\)/);
+  assert.equal(/browserCdp\.detach\s*\(/.test(src), false, 'perf-gate must never detach browserCdp');
 });

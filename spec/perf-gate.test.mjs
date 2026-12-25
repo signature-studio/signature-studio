@@ -1,7 +1,6 @@
 // spec/perf-gate.test.mjs — Unit tests for the L-105 Always-On Performance Regression Gate.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -30,18 +29,12 @@ import {
   runBootAttempts,
   sumRssMb,
 } from '../tools/perf-gate/eval.mjs';
-import { browserArgs } from '../tools/e2e/lib/browser.mjs';
 import { ABS_LIMIT, Judge, LIMIT, PRODUCT_TARGET, sameRunBase } from '../tools/e2e/lib/perf.mjs';
 import {
   buildRssBreakdownDiagnostics,
-  clearOriginState,
   collectChromiumRssBreakdown,
-  findProfileRootPid,
   formatRssBreakdownTable,
-  launchPerfBrowser,
-  matchesProfileRoot,
   startMemorySampler,
-  withPerfPage,
 } from '../tools/perf-gate/run.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -960,87 +953,50 @@ test('perf-gate (#3135/#3142): handles exited PIDs, unreadable smaps_rollup, and
   }
 });
 
-test('perf-gate (#3135/#3142): startMemorySampler tracks single disk-backed rootPid across phases and keeps rssMb gate unchanged', async (t) => {
+test('perf-gate (#3135/#3142): startMemorySampler locks breakdown to global rssMb peak and keeps rssMb gate unchanged', async (t) => {
   const procRoot = fs.mkdtempSync(path.join(repo, '.tmp-perf-rss-sampler-'));
   t.after(() => fs.rmSync(procRoot, { recursive: true, force: true }));
 
-  const writeProc = (pid, ppid, cmdline, vmRssKiB, pssKiB) => {
+  const setRss = (pid, ppid, cmdline, vmRssKiB, pssKiB) => {
     const dir = path.join(procRoot, String(pid));
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'stat'), `${pid} (chrome) S ${ppid} ${pid} ${pid} 0 -1\n`);
     fs.writeFileSync(path.join(dir, 'cmdline'), cmdline);
-    if (vmRssKiB !== null) {
-      fs.writeFileSync(path.join(dir, 'status'), `Name:\tchrome\nVmRSS:\t${vmRssKiB} kB\nRssFile:\t1024 kB\n`);
-      fs.writeFileSync(
-        path.join(dir, 'smaps_rollup'),
-        `Rss: ${vmRssKiB} kB\nPss: ${pssKiB} kB\nPrivate_Dirty: ${pssKiB} kB\nAnonymous: ${pssKiB} kB\nShared_Clean: 0 kB\n`,
-      );
-    }
+    fs.writeFileSync(path.join(dir, 'status'), `Name:\tchrome\nVmRSS:\t${vmRssKiB} kB\nRssFile:\t1024 kB\n`);
+    fs.writeFileSync(
+      path.join(dir, 'smaps_rollup'),
+      `Rss: ${vmRssKiB} kB\nPss: ${pssKiB} kB\nPrivate_Dirty: ${pssKiB} kB\nAnonymous: ${pssKiB} kB\nShared_Clean: 0 kB\n`,
+    );
   };
-  let workerCount = 2;
-  const makeCdp = (ctxId) => ({
-    async send(method) {
-      assert.equal(method, 'Target.getTargets');
-      return {
-        targetInfos: Array.from({ length: workerCount }, (_, idx) => ({
-          type: 'worker',
-          browserContextId: ctxId,
-          url: `http://127.0.0.1:8787/static/pthread-worker-${idx}.js`,
-          title: '',
-        })),
-      };
-    },
-  });
 
-  // Synthetic Node parent (pid=600) spawning ONE persistent Chromium root (pid=700) + unrelated host browser (pid=999).
-  const prof = '/work/.tmp-e2e-profile-single';
-  writeProc(600, 1, 'node\0tools/perf-gate/run.mjs\0', null, null);
-  writeProc(999, 1, 'chrome\0--remote-debugging-pipe\0--user-data-dir=/unrelated\0', 4096000, 4096000);
-  writeProc(700, 600, `chrome\0--remote-debugging-pipe\0--user-data-dir=${prof}\0`, 102400, 51200);
-  writeProc(701, 700, 'chrome\0--type=renderer\0', 1024000, 921600);
+  setRss(700, 1, 'chrome\0--remote-debugging-pipe\0', 102400, 51200);
+  setRss(701, 700, 'chrome\0--type=renderer\0', 1024000, 921600);
 
-  // Supports default persistent context (undefined browserContextId) as well as string context IDs
-  const sampler = startMemorySampler(makeCdp(undefined), { procRoot, parentPid: 600, profileDir: prof, intervalMs: 0 });
+  const sampler = startMemorySampler(null, { procRoot, rootPid: 700, intervalMs: 0 });
   sampler.setPhase('p1-boot');
-  sampler.setContext(undefined); // 1100 MiB, 2 workers
-  await new Promise((r) => setImmediate(r));
+  sampler.sampleNow(); // 1100 MiB
 
-  // Peak during p2-ui in the same single browser tree: 2500 MiB total, 4 workers
+  // Peak during p2-ui: 2500 MiB total
   sampler.setPhase('p2-ui');
-  workerCount = 4;
-  writeProc(701, 700, 'chrome\0--type=renderer\0', 2457600, 2048000);
+  setRss(701, 700, 'chrome\0--type=renderer\0', 2457600, 2048000);
   sampler.sampleNow();
-  await new Promise((r) => setImmediate(r));
 
-  // Drop during p3-audio in the same single browser tree: 1500 MiB total (must NOT overwrite peakBreakdown!)
+  // Drop during p3-audio: 1500 MiB total (must NOT overwrite peakBreakdown!)
   sampler.setPhase('p3-audio');
-  writeProc(701, 700, 'chrome\0--type=renderer\0', 1433600, 1228800);
+  setRss(701, 700, 'chrome\0--type=renderer\0', 1433600, 1228800);
   sampler.sampleNow();
 
   const peak = await sampler.stop();
   assert.equal(peak.rssMb, 2500);
-  assert.equal(peak.osWorkerCount, 4, 'tracks peak pthread workers across persistent context including default undefined browserContextId');
-  assert.equal(peak.rssBreakdown.rootPid, 700);
   assert.equal(peak.rssBreakdown.phase, 'p2-ui');
   assert.equal(peak.rssBreakdown.rssMb, 2500);
   assert.equal(peak.rssBreakdown.byType.renderer.rssMb, 2400);
   assert.deepEqual(peak.phasePeakRssMb, { 'p1-boot': 1100, 'p2-ui': 2500, 'p3-audio': 1500 });
 
-  // Retries rootPid resolution on next sample if Chromium root is not yet visible at startMemorySampler()
-  const delayedProf = '/work/.tmp-e2e-profile-delayed';
-  const delayedSampler = startMemorySampler(null, { procRoot, parentPid: 600, profileDir: delayedProf, intervalMs: 0 });
-  delayedSampler.setPhase('p1-boot');
-  writeProc(950, 600, `chrome\0--remote-debugging-pipe\0--user-data-dir=${delayedProf}\0`, 204800, 102400);
-  delayedSampler.sampleNow();
-  const delayedPeak = await delayedSampler.stop();
-  assert.equal(delayedPeak.rssMb, 200);
-  assert.equal(delayedPeak.rssBreakdown.rootPid, 950);
-
   // Non-Linux / missing /proc sampler never throws and preserves fail-closed rssMb=null
   const missingSampler = startMemorySampler(null, {
     procRoot: path.join(procRoot, 'missing'),
-    parentPid: 600,
-    profileDir: prof,
+    rootPid: null,
     intervalMs: 0,
   });
   const missingPeak = await missingSampler.stop();
@@ -1063,251 +1019,4 @@ test('perf-gate (#3135/#3142): startMemorySampler tracks single disk-backed root
   const missingRes = evaluatePerfReport(missingWithDiag, baseline, { softwareRenderer: true, cpuScale: 1.0 });
   assert.equal(missingRes.pass, false);
   assert.ok(missingRes.failures.some((f) => f.group === 'p1' && f.name === 'rssMb' && /missing\/NaN/.test(f.reason)));
-});
-
-test('perf-gate (#3135): matchesProfileRoot and findProfileRootPid strictly resolve persistent context rootPid from /proc', (t) => {
-  const dir = '/runner/work/.tmp-e2e-profile-abc123';
-  const spaceDir = '/runner/my work/.tmp-e2e-profile-xyz';
-
-  // Positive cases: NUL-delimited /proc/<pid>/cmdline (standard, space-in-path, separate --user-data-dir arg)
-  assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--headless\0--user-data-dir=${dir}\0--remote-debugging-pipe\0`, dir), true);
-  assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--headless\0--user-data-dir=${spaceDir}\0--remote-debugging-pipe\0`, spaceDir), true);
-  assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--headless\0--user-data-dir\0${dir}\0--remote-debugging-pipe\0`, dir), true);
-
-  // Negative cases: sibling prefix, child --type=*, missing pipe, wrong profile, empty profile
-  assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--user-data-dir=${dir}999\0--remote-debugging-pipe\0`, dir), false);
-  assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--type=renderer\0--user-data-dir=${dir}\0--remote-debugging-pipe\0`, dir), false);
-  assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--type=gpu-process\0--user-data-dir=${dir}\0--remote-debugging-pipe\0`, dir), false);
-  assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--user-data-dir=${dir}\0`, dir), false);
-  assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--user-data-dir=/other/prof\0--remote-debugging-pipe\0`, dir), false);
-  assert.equal(matchesProfileRoot(`/usr/bin/chrome\0--user-data-dir=${dir}\0--remote-debugging-pipe\0`, ''), false);
-  assert.equal(matchesProfileRoot('', dir), false);
-
-  // End-to-end /proc tree lookup ignores unrelated host browser and sibling profile
-  const procRoot = fs.mkdtempSync(path.join(repo, '.tmp-perf-rootpid-'));
-  t.after(() => fs.rmSync(procRoot, { recursive: true, force: true }));
-  const writeProc = (pid, ppid, cmdline) => {
-    const d = path.join(procRoot, String(pid));
-    fs.mkdirSync(d, { recursive: true });
-    fs.writeFileSync(path.join(d, 'stat'), `${pid} (chrome) S ${ppid} ${pid} ${pid} 0 -1\n`);
-    fs.writeFileSync(path.join(d, 'cmdline'), cmdline);
-  };
-  writeProc(100, 1, 'node\0tools/perf-gate/run.mjs\0');
-  writeProc(101, 100, `chrome\0--remote-debugging-pipe\0--user-data-dir=${dir}999\0`);
-  writeProc(102, 100, `chrome\0--type=renderer\0--remote-debugging-pipe\0--user-data-dir=${dir}\0`);
-  writeProc(103, 100, `chrome\0--remote-debugging-pipe\0--user-data-dir=${dir}\0`);
-  writeProc(200, 1, `chrome\0--remote-debugging-pipe\0--user-data-dir=${dir}\0`);
-
-  assert.equal(findProfileRootPid(dir, procRoot, 100), 103);
-  assert.equal(findProfileRootPid('/nonexistent', procRoot, 100), null);
-  assert.equal(findProfileRootPid('', procRoot, 100), null);
-});
-
-test('perf-gate (#3135): clearOriginState clears disk OPFS/cache/cookies, retries on closing handle, and fails closed if >1 MiB remains', async () => {
-  const calls = [];
-  let quotaResponses = [
-    { usage: 50_000_000, usageBreakdown: [{ storageType: 'file_systems', usage: 50_000_000 }] },
-    { usage: 0, usageBreakdown: [{ storageType: 'file_systems', usage: 0 }] },
-  ];
-  const cdp = {
-    async send(method, params) {
-      calls.push({ method, params });
-      if (method === 'Storage.getUsageAndQuota') return quotaResponses.shift() ?? { usage: 0, usageBreakdown: [] };
-      return {};
-    },
-  };
-
-  const res = await clearOriginState(cdp, 'http://127.0.0.1:4173', { maxRetries: 3, retryDelayMs: 1 });
-  assert.deepEqual(res, { cleared: true, fileSystemsBytes: 0, attempts: 2 });
-  assert.equal(calls.filter((c) => c.method === 'Storage.clearDataForOrigin' && c.params.storageTypes === 'all').length, 2);
-  assert.equal(calls.filter((c) => c.method === 'Network.clearBrowserCache').length, 2);
-  assert.equal(calls.filter((c) => c.method === 'Network.clearBrowserCookies').length, 2);
-
-  // Fails closed if >1 MiB OPFS survives after all retries (prevents warm-OPFS boot masquerading as cold boot)
-  quotaResponses = [
-    { usage: 10_000_000, usageBreakdown: [{ storageType: 'file_systems', usage: 10_000_000 }] },
-    { usage: 10_000_000, usageBreakdown: [{ storageType: 'file_systems', usage: 10_000_000 }] },
-  ];
-  await assert.rejects(
-    () => clearOriginState(cdp, 'http://127.0.0.1:4173', { maxRetries: 2, retryDelayMs: 1 }),
-    /OPFS not cleared.*10000000 B/,
-  );
-});
-
-test('perf-gate (#3135): single disk-backed launchPerfBrowser + withPerfPage isolates tabs via clearOriginState and cleans profileDir on exit and error', async (t) => {
-  const sandbox = fs.mkdtempSync(path.join(repo, '.tmp-perf-disk-profile-'));
-  t.after(() => fs.rmSync(sandbox, { recursive: true, force: true }));
-
-  const launches = [];
-  const cdpCalls = [];
-  const headerUpdates = [];
-  let openedTabs = 0;
-  let closedTabs = 0;
-  let broughtToFront = 0;
-  let controlClosed = false;
-  let cdpDetached = 0;
-  let failNextLaunch = null;
-  let failGrant = null;
-  let failClose = null;
-
-  const mockChromium = {
-    async launchPersistentContext(profileDir, options) {
-      launches.push({ profileDir, options });
-      if (failNextLaunch) {
-        const err = failNextLaunch;
-        failNextLaunch = null;
-        throw err;
-      }
-      const emitter = new EventEmitter();
-      const makePage = (isControl) => ({
-        isControl,
-        async bringToFront() {
-          broughtToFront++;
-        },
-        async close() {
-          if (isControl) controlClosed = true;
-          else closedTabs++;
-        },
-      });
-      const controlPage = makePage(true);
-      const context = Object.assign(emitter, {
-        pages: () => [controlPage],
-        browser: () => null,
-        async newPage() {
-          openedTabs++;
-          return makePage(false);
-        },
-        async setExtraHTTPHeaders(headers) {
-          headerUpdates.push(headers);
-        },
-        async newCDPSession(pg) {
-          return {
-            async send(method, params) {
-              cdpCalls.push({ isControl: pg.isControl, method, params });
-              if (method === 'Target.getTargetInfo') return { targetInfo: { browserContextId: 'ctx-disk-1' } };
-              if (failGrant && method === 'Browser.setPermission') throw failGrant;
-              if (method === 'Storage.getUsageAndQuota') return { usage: 0, usageBreakdown: [] };
-              return {};
-            },
-            async detach() {
-              cdpDetached++;
-            },
-          };
-        },
-        async close() {
-          emitter.emit('close');
-          if (failClose) throw failClose;
-        },
-      });
-      // Simulate disk-backed OPFS writes inside the throwaway profile directory.
-      fs.mkdirSync(path.join(profileDir, 'Default', 'File System'), { recursive: true });
-      fs.writeFileSync(path.join(profileDir, 'Default', 'File System', 'lazy.bin'), 'disk-opfs');
-      return context;
-    },
-    launch() {
-      throw new Error('incognito chromium.launch() must never be called by perf-gate');
-    },
-  };
-
-  // 1. Single persistent browser across 2 phases (normal + error): exact options, OPFS cleared before/after each tab, controlPage never closed, profileDir deleted on close()
-  const browser = await launchPerfBrowser('raf', 43210, {
-    cssWidth: 1920,
-    cssHeight: 1080,
-    dpr: 1,
-    origin: 'http://127.0.0.1:4173',
-    token: 'tok-init',
-    chromium: mockChromium,
-    repoDir: sandbox,
-  });
-  assert.equal(launches.length, 1);
-  assert.equal(path.dirname(browser.profileDir), sandbox);
-  assert.equal(fs.existsSync(browser.profileDir), true);
-  assert.deepEqual(launches[0].options.args, browserArgs('raf', 43210));
-  assert.equal(launches[0].options.headless, true);
-  assert.deepEqual(launches[0].options.viewport, { width: 1920, height: 1080 });
-  assert.deepEqual(launches[0].options.screen, { width: 1920, height: 1080 });
-  assert.equal(launches[0].options.deviceScaleFactor, 1);
-  assert.deepEqual(launches[0].options.extraHTTPHeaders, { 'Cf-Access-Jwt-Assertion': 'tok-init' });
-
-  const phaseRes = await withPerfPage(browser, { origin: 'http://127.0.0.1:4173', token: 'tok-p1' }, async (pg) => {
-    assert.equal(pg.browserContextId, 'ctx-disk-1');
-    assert.equal(pg.browserCdp, browser.browserCdp);
-    return 'p1-ok';
-  });
-  assert.equal(phaseRes, 'p1-ok');
-
-  await assert.rejects(
-    () =>
-      withPerfPage(browser, { origin: 'http://127.0.0.1:4173', token: 'tok-p2' }, async () => {
-        throw new Error('simulated P2 failure');
-      }),
-    /simulated P2 failure/,
-  );
-
-  // Only ONE Chromium browser launched for both phases; both phase tabs opened/closed cleanly; controlPage & browserCdp untouched
-  assert.equal(launches.length, 1);
-  assert.equal(openedTabs, 2);
-  assert.equal(closedTabs, 2);
-  assert.equal(broughtToFront, 2);
-  assert.equal(controlClosed, false);
-  assert.equal(cdpDetached, 0);
-  assert.deepEqual(headerUpdates, [
-    { 'Cf-Access-Jwt-Assertion': 'tok-p1' },
-    { 'Cf-Access-Jwt-Assertion': 'tok-p2' },
-  ]);
-  assert.equal(cdpCalls.filter((c) => c.isControl && c.method === 'Storage.clearDataForOrigin').length, 4, 'clears disk OPFS before and after each phase');
-  assert.equal(cdpCalls.filter((c) => c.isControl && c.method === 'Network.clearBrowserCache').length, 4);
-  assert.equal(cdpCalls.filter((c) => c.isControl && c.method === 'Browser.setPermission').length, 3);
-  assert.equal(fs.existsSync(browser.profileDir), true, 'shared profileDir stays live while browser is open');
-
-  await browser.close();
-  assert.equal(fs.existsSync(browser.profileDir), false, 'profileDir must be deleted when browser closes');
-  await browser.close(); // idempotent
-
-  // 2. Launch failure cleans up profileDir
-  failNextLaunch = new Error('persistent launch failed');
-  await assert.rejects(
-    () => launchPerfBrowser('raf', 43210, { origin: 'http://127.0.0.1:4173', chromium: mockChromium, repoDir: sandbox }),
-    /persistent launch failed/,
-  );
-  assert.equal(fs.existsSync(launches[1].profileDir), false);
-
-  // 3. Setup failure (grantPersistentStorage throws) closes context AND deletes profileDir
-  failGrant = new Error('permission denied');
-  await assert.rejects(
-    () => launchPerfBrowser('raf', 43210, { origin: 'http://127.0.0.1:4173', chromium: mockChromium, repoDir: sandbox }),
-    /permission denied/,
-  );
-  failGrant = null;
-  assert.equal(fs.existsSync(launches[2].profileDir), false);
-
-  // 4. context.close() error + transient EBUSY on 'close' event still retries and deletes profileDir in finally
-  let rmAttempts = 0;
-  failClose = new Error('target already closed');
-  const b4 = await launchPerfBrowser('raf', 43210, {
-    origin: 'http://127.0.0.1:4173',
-    chromium: mockChromium,
-    repoDir: sandbox,
-    rmDir: (dir) => {
-      rmAttempts++;
-      if (rmAttempts === 1) throw new Error('EBUSY');
-      fs.rmSync(dir, { recursive: true, force: true });
-    },
-  });
-  await assert.rejects(() => b4.close(), /target already closed/);
-  failClose = null;
-  assert.equal(rmAttempts, 2);
-  assert.equal(fs.existsSync(b4.profileDir), false);
-  assert.deepEqual(fs.readdirSync(sandbox), [], 'zero leftover profile directories remain in sandbox');
-});
-
-test('perf-gate (#3135): zero incognito browser.newContext() or chromium.launch() regressions in tools/perf-gate/run.mjs', () => {
-  const src = fs.readFileSync(path.join(repo, 'tools', 'perf-gate', 'run.mjs'), 'utf8');
-  assert.equal(/\.newContext\s*\(/.test(src), false, 'tools/perf-gate/run.mjs must never call incognito browser.newContext()');
-  assert.equal(/\bchromium\.launch\s*\(/.test(src), false, 'tools/perf-gate/run.mjs must never call incognito chromium.launch()');
-  assert.equal(/\.newBrowserCDPSession\s*\(/.test(src), false, 'tools/perf-gate/run.mjs must use persistent context CDP session');
-  assert.equal(/(?:browserCdp|cdp)\.detach\s*\(/.test(src), false, 'tools/perf-gate/run.mjs must never detach persistent CDP session');
-  assert.match(src, /chromium\.launchPersistentContext\s*\(/);
-  assert.match(src, /Storage\.clearDataForOrigin/);
-  assert.match(src, /startMemorySampler\s*\(\s*browser\.browserCdp\b/);
 });
