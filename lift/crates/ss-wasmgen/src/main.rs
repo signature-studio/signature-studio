@@ -220,6 +220,16 @@ fn compile_cli(args: &[String]) -> ExitCode {
                 conf.hook_points.push((hp.va, hp.orig5));
             }
         }
+        if !hook_files.is_empty() {
+            let explicit: Vec<u64> = conf.hook_points.iter().map(|&(v, _)| v).collect();
+            let candidates: Vec<(u64, u64)> =
+                ss_wasmgen::hooks::generic_hook_candidates(pe, &explicit, conf.guard_mode())
+                    .unwrap_or_else(|e| panic!("hook candidates: {e}"))
+                    .into_iter()
+                    .map(|hp| (hp.va, hp.orig5))
+                    .collect();
+            conf.hook_candidates = candidates;
+        }
         for p in &override_files {
             let t = std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p}: {e}"));
             conf.site_overrides
@@ -374,6 +384,13 @@ fn compile_cli(args: &[String]) -> ExitCode {
     match r {
         Ok(c) => {
             std::fs::write(&args[2], &c.wasm).expect("write");
+            if c.guarded_hook_candidates.len() != conf.hook_candidates.len() {
+                eprintln!(
+                    "hook candidates: {} of {} have an entry guard in this module; the others are left out",
+                    c.guarded_hook_candidates.len(),
+                    conf.hook_candidates.len()
+                );
+            }
             let rep = &c.report;
             let total_insns: usize = rep.rows.iter().map(|r| r.insns).sum();
             let ok_rows: Vec<_> = rep.rows.iter().filter(|r| r.status == "ok").collect();

@@ -1,8 +1,9 @@
 //! Parsers for module annotations previously handled by fe-lift:
 //! `--hook-points`, `--hle-entries`, `--swap-entries`, `--site-overrides`, `--prune-list`.
 
+use iced_x86::{Decoder, DecoderOptions};
 use ss_pe::Pe;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub const HOOK_LEN: usize = 5;
 const SCN_EXECUTE: u32 = 0x2000_0000;
@@ -68,32 +69,13 @@ pub fn parse_hook_points(text: &str, pe: &Pe<'_>) -> Result<Vec<HookPoint>, Stri
     vas.dedup();
     let mut out = Vec::with_capacity(vas.len());
     for va in vas {
-        let rva = pe.va_to_rva(va).map_err(|e| format!("hook {va:#x}: {e}"))?;
-        let sec = pe
-            .sections
-            .iter()
-            .find(|s| {
-                rva >= s.virtual_address
-                    && rva < s.virtual_address.saturating_add(s.virtual_size.max(s.size_of_raw_data))
-            })
-            .ok_or_else(|| format!("hook {va:#x}: not in any section"))?;
-        let ch = sec.characteristics;
-        if (ch & (SCN_EXECUTE | SCN_READ | SCN_WRITE)) != (SCN_EXECUTE | SCN_READ) {
-            return Err(format!("hook {va:#x}: section characteristics {ch:#x} not RX"));
-        }
-        let code = pe
-            .slice_at_rva(rva, HOOK_LEN)
-            .map_err(|e| format!("hook {va:#x}: {e}"))?;
+        let code = code_at(pe, va)?;
         if code[0] == 0xe9 {
             return Err(format!("hook {va:#x} already starts with 0xe9"));
         }
-        let mut orig5 = 0u64;
-        for (k, &b) in code.iter().take(HOOK_LEN).enumerate() {
-            orig5 |= (b as u64) << (8 * k);
-        }
         out.push(HookPoint {
             va,
-            orig5,
+            orig5: orig5_of(code),
             prot: PAGE_EXECUTE_READ,
         });
     }
@@ -103,6 +85,102 @@ pub fn parse_hook_points(text: &str, pe: &Pe<'_>) -> Result<Vec<HookPoint>, Stri
         }
     }
     Ok(out)
+}
+
+/// The hook configuration of a module, as far as it decides which of its entries carry the entry guard (Issue #3365).
+#[derive(Debug, Clone, Copy)]
+pub struct GuardMode<'a> {
+    /// The module is hybrid with C imports (`--hybrid-r` and `--c-imports`): the guard calls `ss_hook_target`.
+    pub hybrid: bool,
+    /// `--interp-fallback`: every entry that is not lifted gets an interpreter stub.
+    pub interp_fallback: bool,
+    /// `--hybrid-only` list: without the fallback, only the listed functions are lifted.
+    pub hybrid_only: Option<&'a HashSet<u64>>,
+}
+
+/// The mode of the engine build (`lift/harness/hyb/hybrid.cmd`: `--interp-fallback`, no list). gen-tables emits the table of `ss_hook_register` for it.
+pub const SHIPPING: GuardMode<'static> = GuardMode {
+    hybrid: true,
+    interp_fallback: true,
+    hybrid_only: None,
+};
+
+/// Issue #3365: the generic hook candidates of `pe` for a module in `mode`, for a PE that has `--hook-points`. `explicit` is the VAs of its hook points.
+/// A candidate is a function start of `.pdata` (`ss_decode::pdata_seeds`) that is not an explicit hook point and that the module generates with its
+/// entry guard. It is left out, without an error, when its first byte is 0xe9, when its 5 bytes are not readable code (`code_at`), when the next hook
+/// point (explicit or candidate) lies within its 5 bytes, when the explicit hook point before it does, or when the module does not generate it: without
+/// the interpreter fallback, the start must be in `--hybrid-only` and decode. A module without hybrid mode has no candidates. The table of
+/// `ss_hook_register` (gen-tables, `SHIPPING`) and the candidates that `compile` gets (`Config::guard_mode`) are both made here.
+pub fn generic_hook_candidates(pe: &Pe<'_>, explicit: &[u64], mode: GuardMode<'_>) -> Result<Vec<HookPoint>, String> {
+    if !mode.hybrid {
+        return Ok(Vec::new());
+    }
+    let starts = ss_decode::pdata_seeds(pe)?;
+    let explicit: BTreeSet<u64> = explicit.iter().copied().collect();
+    let all: BTreeSet<u64> = starts.iter().copied().chain(explicit.iter().copied()).collect();
+    let mut out = Vec::new();
+    for va in starts {
+        if explicit.contains(&va) {
+            continue;
+        }
+        let next_overlaps = all.range(va + 1..).next().is_some_and(|&n| n - va < HOOK_LEN as u64);
+        let prev_explicit_overlaps = explicit
+            .range(..va)
+            .next_back()
+            .is_some_and(|&e| va - e < HOOK_LEN as u64);
+        if next_overlaps || prev_explicit_overlaps {
+            continue;
+        }
+        let Ok(code) = code_at(pe, va) else { continue };
+        if code[0] == 0xe9 {
+            continue;
+        }
+        if !mode.interp_fallback && !(mode.hybrid_only.is_none_or(|l| l.contains(&va)) && decodes_at(pe, va)) {
+            continue;
+        }
+        out.push(HookPoint {
+            va,
+            orig5: orig5_of(code),
+            prot: PAGE_EXECUTE_READ,
+        });
+    }
+    Ok(out)
+}
+
+/// Whether the instruction at `va` is valid in 64-bit mode. Up to 15 bytes are read, since an instruction can be longer than the 5 bytes of a hook.
+fn decodes_at(pe: &Pe<'_>, va: u64) -> bool {
+    let long = pe.va_to_rva(va).ok().and_then(|rva| pe.slice_at_rva(rva, 15).ok());
+    let Some(code) = long.or_else(|| code_at(pe, va).ok()) else {
+        return false;
+    };
+    !Decoder::with_ip(64, code, va, DecoderOptions::NONE)
+        .decode()
+        .is_invalid()
+}
+
+/// The first 5 bytes of the code at `va`: the bytes that a hook point replaces. The address must lie in a section that is executable and readable, not writable.
+fn code_at<'a>(pe: &Pe<'a>, va: u64) -> Result<&'a [u8], String> {
+    let rva = pe.va_to_rva(va).map_err(|e| format!("hook {va:#x}: {e}"))?;
+    let sec = pe
+        .sections
+        .iter()
+        .find(|s| {
+            rva >= s.virtual_address && rva < s.virtual_address.saturating_add(s.virtual_size.max(s.size_of_raw_data))
+        })
+        .ok_or_else(|| format!("hook {va:#x}: not in any section"))?;
+    let ch = sec.characteristics;
+    if (ch & (SCN_EXECUTE | SCN_READ | SCN_WRITE)) != (SCN_EXECUTE | SCN_READ) {
+        return Err(format!("hook {va:#x}: section characteristics {ch:#x} not RX"));
+    }
+    pe.slice_at_rva(rva, HOOK_LEN).map_err(|e| format!("hook {va:#x}: {e}"))
+}
+
+fn orig5_of(code: &[u8]) -> u64 {
+    let mut orig5 = 0u64;
+    for (k, &b) in code.iter().take(HOOK_LEN).enumerate() {
+        orig5 |= (b as u64) << (8 * k);
+    }
+    orig5
 }
 
 /// Parses `--swap-entries FILE` or `--hle-entries FILE`: `ADDR NAME`.
