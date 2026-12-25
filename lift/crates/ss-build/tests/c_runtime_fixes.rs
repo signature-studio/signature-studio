@@ -1609,10 +1609,11 @@ int ss_sys_cs_owner(uint64_t addr)
     (void)addr;
     return -1;
 }
-int ss_sys_cs_holder(uint64_t addr, int *os_held)
+int ss_sys_cs_holder(uint64_t addr, int *os_held, uint64_t *acq_pc)
 {
     (void)addr;
     *os_held = 0;
+    *acq_pc = 0;
     return -1;
 }
 
@@ -7268,7 +7269,7 @@ int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
     return 1;
 }
 int ss_sys_cs_owner(uint64_t addr) { (void)addr; return cs_owner_os ? -1 : cs_owner; }
-int ss_sys_cs_holder(uint64_t addr, int *os_held) { (void)addr; *os_held = cs_owner_os; return cs_owner; }
+int ss_sys_cs_holder(uint64_t addr, int *os_held, uint64_t *acq_pc) { (void)addr; *os_held = cs_owner_os; *acq_pc = 0; return cs_owner; }
 void ss_vfs_add_close_hook(int (*hook)(uint64_t h)) { (void)hook; }
 int ss_event_wait_state(uint64_t h, int consume) { (void)h; (void)consume; return -1; }
 int ss_event_wait_os(uint64_t h, uint32_t ms) { (void)h; (void)ms; return -1; }
@@ -8484,17 +8485,16 @@ int main(void)
 }
 "#;
 
-/// Issue #3219: a boot-sched line names the critical section that an OS worker waits for (os_wait, cs:0x), and the line names no OS wait once the worker has taken the section.
-#[test]
-fn boot_sched_line_names_the_critical_section_an_os_worker_waits_for() {
+/// Compiles a C harness that includes ss_thread.c and links the real ss_sys.c, runs it, and returns its output (the OS worker tests of Issues #3219 and #3266).
+fn compile_and_run_os_worker_harness(tag: &str, source: &str) -> std::process::Output {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
     let pid = std::process::id();
-    let base = env::temp_dir().join(format!("ss_os_wait_cs_{pid}"));
+    let base = env::temp_dir().join(format!("ss_{tag}_{pid}"));
     let c_path = base.with_extension("c");
     let bin_path = base.with_extension("bin");
     let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
 
-    fs::write(&c_path, C_OS_WAIT_HARNESS).expect("write C OS wait harness");
+    fs::write(&c_path, source).expect("write C OS worker harness");
 
     let compile = Command::new("cc")
         .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-clobbered"])
@@ -8513,7 +8513,7 @@ fn boot_sched_line_names_the_critical_section_an_os_worker_waits_for() {
         .arg("-o")
         .arg(&bin_path)
         .output()
-        .expect("invoke cc to compile the OS worker wait test");
+        .expect("invoke cc to compile the OS worker harness");
 
     assert!(
         compile.status.success(),
@@ -8523,9 +8523,15 @@ fn boot_sched_line_names_the_critical_section_an_os_worker_waits_for() {
         String::from_utf8_lossy(&compile.stderr),
     );
 
-    let run = Command::new(&bin_path)
+    Command::new(&bin_path)
         .output()
-        .expect("run compiled OS worker wait test");
+        .expect("run compiled OS worker harness")
+}
+
+/// Issue #3219: a boot-sched line names the critical section that an OS worker waits for (os_wait, cs:0x), and the line names no OS wait once the worker has taken the section.
+#[test]
+fn boot_sched_line_names_the_critical_section_an_os_worker_waits_for() {
+    let run = compile_and_run_os_worker_harness("os_wait_cs", C_OS_WAIT_HARNESS);
     let stderr = String::from_utf8_lossy(&run.stderr);
     eprint!("{stderr}");
     assert!(
@@ -8542,6 +8548,222 @@ fn boot_sched_line_names_the_critical_section_an_os_worker_waits_for() {
     assert!(
         lines.last().is_some_and(|l| l.ends_with("; os_wait: none")),
         "the boot-sched line still names an OS wait after the section was taken:\n{stderr}",
+    );
+}
+
+/// Issue #3266: an OS worker (thread 1) takes a section from a call at OH_ACQ_PC and then makes a wait from a call at OH_WAIT_PC (the wait ends at once). Thread 0 waits for the
+/// section, so the boot-sched line names the OS holder. The second line is printed after the holder has ended (exited=1).
+/// The same holder is printed without any OS wait by C_OS_HOLDER_NO_WAIT_HARNESS.
+const C_OS_HOLDER_HARNESS: &str = r#"
+#include "ss_thread.c"
+#include <stdio.h>
+#include <stdlib.h>
+
+uint64_t R[16];
+ss_eflags FL;
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87;
+
+void ss_imp_InitializeCriticalSection(void);
+void ss_imp_EnterCriticalSection(void);
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); abort(); } } while (0)
+#define OH_SECTION 0x16b6aa8u
+#define OH_START 0x140005000u
+#define OH_ACQ_PC 0x140001234u
+#define OH_WAIT_PC 0x140001456u
+
+static unsigned g_cb_depth = 1u;
+static uint64_t oh_stack[16];
+static uint8_t oh_teb[SS_TEB_SIZE];
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+void ss_set_last_error(uint32_t code) { (void)code; }
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) { (void)va; (void)rcx; (void)rdx; (void)r8; (void)r9; return 0; }
+unsigned ss_callback_depth(void) { return g_cb_depth; }
+int ss_audio_paced(void) { return 0; }
+
+int main(void)
+{
+    uint64_t lo = (uint64_t)(uintptr_t)oh_stack, hi = lo + sizeof oh_stack;
+
+    memcpy(oh_teb + SS_TEB_STACKLIMIT, &lo, sizeof lo);
+    memcpy(oh_teb + SS_TEB_STACKBASE, &hi, sizeof hi);
+    nthr = 2;
+    T[0].state = T_WAITING;
+    T[0].w.kind = W_CS;
+    T[0].w.api = "EnterCriticalSection";
+    T[0].w.cs_addr = OH_SECTION;
+    T[1].is_os = 1;
+    T[1].state = T_RUNNING;
+    T[1].start = OH_START;
+    T[1].teb = oh_teb;
+    cur = 0;
+    R[1] = OH_SECTION;
+    ss_imp_InitializeCriticalSection();
+    cur = 1;
+    ss_is_os_worker = 1;
+    R[1] = OH_SECTION;
+    oh_stack[8] = OH_ACQ_PC;
+    R[4] = (uint64_t)(uintptr_t)&oh_stack[8];
+    ss_imp_EnterCriticalSection();
+    oh_stack[9] = OH_WAIT_PC;
+    R[4] = (uint64_t)(uintptr_t)&oh_stack[9];
+    ss_thread_os_wait_begin(SS_OS_WAIT_CS, OH_SECTION, NULL);
+    ss_thread_os_wait_end();
+    ss_is_os_worker = 0;
+    cur = 0;
+    boot_sched_lines = 0;
+    boot_sched_note(100.0);
+    T[1].state = T_DONE;
+    boot_sched_lines = 0;
+    boot_sched_note(100.0);
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+/// Issue #3266: an OS worker (thread 1) takes a section from a call at OH_ACQ_PC and never waits for an OS object. Threads 0 and 2 wait for the section, so the boot-sched line names the
+/// OS holder once with no OS wait of its own (last_wait=none, last_wait_pc=0x0). The second line is printed after the holder has ended (exited=1).
+const C_OS_HOLDER_NO_WAIT_HARNESS: &str = r#"
+#include "ss_thread.c"
+#include <stdio.h>
+#include <stdlib.h>
+
+uint64_t R[16];
+ss_eflags FL;
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87;
+
+void ss_imp_InitializeCriticalSection(void);
+void ss_imp_EnterCriticalSection(void);
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); abort(); } } while (0)
+#define OH_SECTION 0x16b6aa8u
+#define OH_START 0x140005000u
+#define OH_ACQ_PC 0x140001234u
+
+static unsigned g_cb_depth = 1u;
+static uint64_t oh_stack[16];
+static uint8_t oh_teb[SS_TEB_SIZE];
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+void ss_set_last_error(uint32_t code) { (void)code; }
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) { (void)va; (void)rcx; (void)rdx; (void)r8; (void)r9; return 0; }
+unsigned ss_callback_depth(void) { return g_cb_depth; }
+int ss_audio_paced(void) { return 0; }
+
+int main(void)
+{
+    uint64_t lo = (uint64_t)(uintptr_t)oh_stack, hi = lo + sizeof oh_stack;
+
+    memcpy(oh_teb + SS_TEB_STACKLIMIT, &lo, sizeof lo);
+    memcpy(oh_teb + SS_TEB_STACKBASE, &hi, sizeof hi);
+    nthr = 2;
+    T[0].state = T_WAITING;
+    T[0].w.kind = W_CS;
+    T[0].w.api = "EnterCriticalSection";
+    T[0].w.cs_addr = OH_SECTION;
+    T[1].is_os = 1;
+    T[1].state = T_RUNNING;
+    T[1].start = OH_START;
+    T[1].teb = oh_teb;
+    cur = 0;
+    R[1] = OH_SECTION;
+    ss_imp_InitializeCriticalSection();
+    cur = 1;
+    ss_is_os_worker = 1;
+    R[1] = OH_SECTION;
+    oh_stack[8] = OH_ACQ_PC;
+    R[4] = (uint64_t)(uintptr_t)&oh_stack[8];
+    ss_imp_EnterCriticalSection();
+    ss_is_os_worker = 0;
+    nthr = 3;
+    T[2].state = T_WAITING;
+    T[2].w.kind = W_CS;
+    T[2].w.api = "EnterCriticalSection";
+    T[2].w.cs_addr = OH_SECTION;
+    cur = 0;
+    boot_sched_lines = 0;
+    boot_sched_note(100.0);
+    T[1].state = T_DONE;
+    boot_sched_lines = 0;
+    boot_sched_note(100.0);
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+/// Issue #3266: an OS holder that never made an OS wait has no last wait in the boot-sched line (last_wait_pc=0x0, last_wait=none), its last sys import is the call that took the
+/// section (last_pc=acq_pc, last_import=EnterCriticalSection), and its start pc and alive, exited and state flags are given, the line after the end included. The holder is named once
+/// although two threads wait for the section.
+#[test]
+fn boot_sched_line_gives_no_os_wait_for_an_os_holder_that_never_waits() {
+    let run = compile_and_run_os_worker_harness("os_holder_no_wait", C_OS_HOLDER_NO_WAIT_HARNESS);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the OS worker holder without a wait test failed (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+    );
+    let lines = boot_sched_lines(&stderr);
+    assert!(
+        lines.iter().any(|l| l.contains(
+            "waiters: 0:cs=0x16b6aa8,owner_tid=1,owner_os=1 2:cs=0x16b6aa8,owner_tid=1,owner_os=1; spin pc: none; os_wait: none; os_holder: 1:start_pc=0x140005000,last_pc=0x140001234,last_import=EnterCriticalSection,last_wait_pc=0x0,last_wait=none,alive=1,exited=0,state=running,acq_pc=0x140001234"
+        )),
+        "no boot-sched line gives the live OS holder without a wait:\n{stderr}",
+    );
+    assert!(
+        lines.last().is_some_and(|l| l.contains(
+            "waiters: 0:cs=0x16b6aa8,owner_tid=1,owner_os=1 2:cs=0x16b6aa8,owner_tid=1,owner_os=1; spin pc: none; os_wait: none; os_holder: 1:start_pc=0x140005000,last_pc=0x140001234,last_import=EnterCriticalSection,last_wait_pc=0x0,last_wait=none,alive=0,exited=1,state=done,acq_pc=0x140001234"
+        )),
+        "the line after the holder ended does not mark it as exited without a wait:\n{stderr}",
+    );
+    assert!(
+        lines.iter().all(|l| l.matches("1:start_pc=").count() <= 1),
+        "a boot-sched line names the same OS holder more than once:\n{stderr}",
+    );
+}
+
+/// Issue #3266: the boot-sched line names the OS worker that holds a section (owner_os=1) with its start pc, its last sys import (the pc and name), the pc and kind of its last OS wait,
+/// its alive and exited flags and the return address of the call that took the section, and the line keeps the owner_os=1 and os_wait forms.
+#[test]
+fn boot_sched_line_names_the_os_worker_holder_of_a_section() {
+    let run = compile_and_run_os_worker_harness("os_holder", C_OS_HOLDER_HARNESS);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the OS worker holder test failed (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+    );
+    let lines = boot_sched_lines(&stderr);
+    assert!(
+        lines.iter().any(|l| l.contains(
+            "waiters: 0:cs=0x16b6aa8,owner_tid=1,owner_os=1; spin pc: none; os_wait: none; os_holder: 1:start_pc=0x140005000,last_pc=0x140001234,last_import=EnterCriticalSection,last_wait_pc=0x140001456,last_wait=cs:0x16b6aa8,alive=1,exited=0,state=running,acq_pc=0x140001234"
+        )),
+        "no boot-sched line names the live OS holder with its pcs and flags:\n{stderr}",
+    );
+    assert!(
+        lines.last().is_some_and(|l| l.contains(
+            "waiters: 0:cs=0x16b6aa8,owner_tid=1,owner_os=1; spin pc: none; os_wait: none; os_holder: 1:start_pc=0x140005000,last_pc=0x140001234,last_import=EnterCriticalSection,last_wait_pc=0x140001456,last_wait=cs:0x16b6aa8,alive=0,exited=1,state=done,acq_pc=0x140001234"
+        )),
+        "the line after the holder ended does not mark it as exited:\n{stderr}",
     );
 }
 

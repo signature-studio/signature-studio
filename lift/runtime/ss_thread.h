@@ -236,6 +236,10 @@ void ss_thread_wait_sent(const char *api, ss_sent *s, unsigned to) SS_THREAD_REF
 enum { SS_OS_WAIT_NONE = 0, SS_OS_WAIT_CS, SS_OS_WAIT_SRW, SS_OS_WAIT_SENT, SS_OS_WAIT_OBJECTS, SS_OS_WAIT_MUTEX, SS_OS_WAIT_EVENT, SS_OS_WAIT_LDR, SS_OS_WAIT_SLEEP };
 void ss_thread_os_wait_begin(unsigned kind, uint64_t obj, const char *api) SS_THREAD_REF;
 void ss_thread_os_wait_end(void) SS_THREAD_REF;
+/* Issue #3266: the return address of the host call that the running thread is in (0 when it is not known), read only; ss_sys.c takes it for the section that an OS worker takes. */
+uint64_t ss_thread_call_pc(void) SS_THREAD_REF;
+/* Issue #3266: an OS worker notes the sys import call that it enters (its name and the return address), for the boot-sched line only; ss_sys.c calls it at the start of each sys import. */
+void ss_thread_host_note(const char *api) SS_THREAD_REF;
 /* Number of threads in the table (0 until the first CreateThread: the first thread is entered then); the virtual id and the index of a thread (-1 when no thread has that id). */
 unsigned ss_thread_count(void) SS_THREAD_REF;
 unsigned ss_thread_vid(unsigned idx) SS_THREAD_REF;

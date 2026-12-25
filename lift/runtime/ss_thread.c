@@ -105,8 +105,8 @@ int ss_sys_cs_try_take(uint64_t addr, unsigned thread);
 void ss_sys_clock_advance_to(uint64_t ticks);
 /* Issue #2970: the index of the thread that holds the section at addr, -1 when it is free (ss_sys.c). Strong, like ss_sys_cs_try_take: every link has both. */
 int ss_sys_cs_owner(uint64_t addr);
-/* Issue #3194: the holder of the section at addr, with its OS worker flag, for boot_sched_note only (ss_sys.c). */
-int ss_sys_cs_holder(uint64_t addr, int *os_held);
+/* Issue #3194: the holder of the section at addr, with its OS worker flag and the return address of the call that took it (Issue #3266), for boot_sched_note only (ss_sys.c). */
+int ss_sys_cs_holder(uint64_t addr, int *os_held, uint64_t *acq_pc);
 
 #define MEM_COMMIT_RESERVE 0x3000u
 #define MEM_RELEASE_       0x8000u
@@ -1192,14 +1192,19 @@ static uint64_t boot_sched_next;
 static uint64_t boot_sched_waits, boot_sched_wait_us, boot_sched_mindt_skips;
 static uint64_t boot_sched_lowprio_turns, boot_sched_lowprio_gate_closed;
 
-static const char *boot_sched_state(const thr *t)
+static const char *boot_sched_state_of(int state, const thr *t)
 {
-    switch (t->state) {
+    switch (state) {
     case T_READY: return t->suspend ? "suspended" : t->started ? "ready" : "new";
     case T_RUNNING: return "running";
     case T_WAITING: return "waiting";
     default: return "done";
     }
+}
+
+static const char *boot_sched_state(const thr *t)
+{
+    return boot_sched_state_of(t->state, t);
 }
 
 /* Issue #3030: the accounting behind the acct and T0 wait fields of boot_sched_note. While no idle has been seen, each scheduler point charges the whole microseconds of the wall clock (ss_audio_now_ms)
@@ -1242,20 +1247,31 @@ static uint64_t boot_sched_wobj(const twait *w)
     return 0;
 }
 
-/* Issue #3194: the guest word at the stack pointer of thread i (its saved rsp, or R[4] for the running thread), read only inside its own stack. The lifted code keeps no pc: at a call
- * into the runtime this word is the return address of that call, in a loop it is a word of the frame. 0 when the thread is done or the word is not known. */
-static uint64_t boot_sched_word(unsigned i)
+/* Issue #3194: the guest word at rsp, read only inside the stack of the thread whose TEB is teb (0 when that is not known). The lifted code keeps no pc: at a call into the runtime
+ * this word is the return address of that call, in a loop it is a word of the frame. */
+static uint64_t boot_stack_word(const uint8_t *teb, uint64_t rsp)
 {
-    const uint8_t *teb = i ? T[i].teb : ss_teb;
-    uint64_t rsp, limit = 0, base = 0;
+    uint64_t limit = 0, base = 0;
 
-    if (T[i].state == T_DONE || !teb) return 0;
-    rsp = i == cur ? R[4] : T[i].g.r[4];
-    if (rsp < 0x10000u) return 0;
+    if (!teb || rsp < 0x10000u) return 0;
     memcpy(&limit, teb + SS_TEB_STACKLIMIT, sizeof limit);
     memcpy(&base, teb + SS_TEB_STACKBASE, sizeof base);
     if (!limit || rsp < limit || rsp >= base || base - rsp < 8u) return 0;
     return ss_ld(rsp, 8);
+}
+
+/* Issue #3194: the guest word at the stack pointer of thread i (its saved rsp, or R[4] for the running thread). 0 when the thread is done or the word is not known. */
+static uint64_t boot_sched_word(unsigned i)
+{
+    if (T[i].state == T_DONE) return 0;
+    return boot_stack_word(i ? T[i].teb : ss_teb, i == cur ? R[4] : T[i].g.r[4]);
+}
+
+/* Issue #3266: the return address of the host call that the running thread is in (boot_stack_word of its R[4]), 0 when it is not known. ss_sys.c takes it for the section that an OS
+ * worker takes; it only reads. */
+uint64_t ss_thread_call_pc(void)
+{
+    return boot_stack_word(cur ? T[cur].teb : ss_teb, R[4]);
 }
 
 /* Issue #3219: the wait that each OS worker is in, by guest index (ss_thread_current), read by boot_sched_note only. A worker records its wait before the blocking futex call and clears it after
@@ -1263,12 +1279,31 @@ static uint64_t boot_sched_word(unsigned i)
 static uint32_t os_wait_kind[SS_THREAD_MAX];
 static uint64_t os_wait_obj[SS_THREAD_MAX];
 static const char *os_wait_api[SS_THREAD_MAX];
+/* Issue #3266: the return address and the kind of the latest OS wait that each OS worker entered. The end clears os_wait_kind only, so these keep the last wait for the boot-sched line;
+ * a worker that never waited has 0 and SS_OS_WAIT_NONE. They describe the wait only: the latest sys import call is os_host_pc / os_host_api. */
+static uint64_t os_wait_pc[SS_THREAD_MAX];
+static uint32_t os_wait_last[SS_THREAD_MAX];
+/* Issue #3266: the return address and the name of the latest sys import call (ss_sys.c, ss_sys_check_thread) that each OS worker made. The pc is stored before the name, so a read
+ * during a call can pair the pc of that call with the name of the call before it; this is diagnostic only. A worker that made no such call has 0 and NULL. */
+static uint64_t os_host_pc[SS_THREAD_MAX];
+static const char *os_host_api[SS_THREAD_MAX];
+
+void ss_thread_host_note(const char *api)
+{
+    unsigned me = ss_thread_current();
+
+    if (!ss_is_os_worker || me >= SS_THREAD_MAX) return;
+    __atomic_store_n(&os_host_pc[me], ss_thread_call_pc(), __ATOMIC_RELAXED);
+    __atomic_store_n(&os_host_api[me], api, __ATOMIC_RELAXED);
+}
 
 void ss_thread_os_wait_begin(unsigned kind, uint64_t obj, const char *api)
 {
     unsigned me = ss_thread_current();
 
     if (!ss_is_os_worker || me >= SS_THREAD_MAX) return;
+    __atomic_store_n(&os_wait_pc[me], ss_thread_call_pc(), __ATOMIC_RELAXED);
+    __atomic_store_n(&os_wait_last[me], kind, __ATOMIC_RELAXED);
     __atomic_store_n(&os_wait_obj[me], obj, __ATOMIC_RELAXED);
     __atomic_store_n(&os_wait_api[me], api, __ATOMIC_RELAXED);
     __atomic_store_n(&os_wait_kind[me], kind, __ATOMIC_RELEASE);
@@ -1282,10 +1317,27 @@ void ss_thread_os_wait_end(void)
     __atomic_store_n(&os_wait_kind[me], SS_OS_WAIT_NONE, __ATOMIC_RELEASE);
 }
 
+/* Issue #3219: the name of an OS wait in the boot-sched line (its kind and object; for a sent message the API name). Returns the length written, 0 for no wait. */
+static size_t os_wait_label(char *buf, size_t n, uint32_t kind, uint64_t obj, const char *api)
+{
+    switch (kind) {
+    case SS_OS_WAIT_CS: return (size_t)snprintf(buf, n, "cs:0x%" PRIx64, obj);
+    case SS_OS_WAIT_SRW: return (size_t)snprintf(buf, n, "srw:0x%" PRIx64, obj);
+    case SS_OS_WAIT_SENT: return (size_t)snprintf(buf, n, "sent:%s", api ? api : "?");
+    case SS_OS_WAIT_OBJECTS: return (size_t)snprintf(buf, n, "objects:0x%" PRIx64, obj);
+    case SS_OS_WAIT_MUTEX: return (size_t)snprintf(buf, n, "mutex");
+    case SS_OS_WAIT_EVENT: return (size_t)snprintf(buf, n, "event");
+    case SS_OS_WAIT_LDR: return (size_t)snprintf(buf, n, "ldr");
+    case SS_OS_WAIT_SLEEP: return (size_t)snprintf(buf, n, "sleep");
+    default: return 0;
+    }
+}
+
 static void boot_sched_note(double now_ms)
 {
-    char list[2048], acct[2048], wait0[400], cs[1024], spin[512], osw[512];
-    size_t k = 0, a = 0, c = 0, p = 0, q = 0;
+    char list[2048], acct[2048], wait0[400], cs[1024], spin[512], osw[512], oh[1024];
+    size_t k = 0, a = 0, c = 0, p = 0, q = 0, ohn = 0;
+    unsigned char oh_seen[SS_THREAD_MAX] = { 0 };
     unsigned i;
     int paced;
     uint64_t now = now_ticks();
@@ -1307,12 +1359,14 @@ static void boot_sched_note(double now_ms)
     if (T[0].state == T_WAITING) describe_wait(&T[0], wait0, sizeof wait0);
     else snprintf(wait0, sizeof wait0, "none (%s)", boot_sched_state(&T[0]));
     cs[0] = 0;
+    oh[0] = 0;
     for (i = 0; i < nthr && c + 200u < sizeof cs; i++) {
         const thr *w = &T[i];
         int os_held = 0, owner;
+        uint64_t acq_pc = 0;
 
         if (w->is_os || w->state != T_WAITING || w->w.kind != W_CS) continue;
-        owner = ss_sys_cs_holder(w->w.cs_addr, &os_held);
+        owner = ss_sys_cs_holder(w->w.cs_addr, &os_held, &acq_pc);
         c += (size_t)snprintf(cs + c, sizeof cs - c, " %u:cs=0x%" PRIx64 ",owner_tid=%d,owner_os=%d", i, w->w.cs_addr, owner, os_held);
         if (owner >= 0 && (unsigned)owner < nthr && !os_held) {
             const thr *h = &T[owner];
@@ -1320,6 +1374,25 @@ static void boot_sched_note(double now_ms)
 
             c += (size_t)snprintf(cs + c, sizeof cs - c, ",h_state=%s,h_wkind=%s,h_wobj=0x%" PRIx64 ",h_pc=0x%" PRIx64, boot_sched_state(h),
                                   boot_sched_wkind(waiting ? h->w.kind : W_NONE), waiting ? boot_sched_wobj(&h->w) : (uint64_t)0, boot_sched_word((unsigned)owner));
+        }
+        if (owner >= 0 && (unsigned)owner < nthr && os_held && !oh_seen[owner] && ohn + 400u < sizeof oh) {
+            const thr *h = &T[owner];
+            /* one read of the state, so that alive, exited and state agree when the OS worker ends meanwhile */
+            int st = __atomic_load_n(&h->state, __ATOMIC_ACQUIRE);
+            uint32_t kind = __atomic_load_n(&os_wait_last[owner], __ATOMIC_RELAXED);
+            uint64_t opc = __atomic_load_n(&os_wait_pc[owner], __ATOMIC_RELAXED);
+            uint64_t obj = __atomic_load_n(&os_wait_obj[owner], __ATOMIC_RELAXED);
+            const char *api = __atomic_load_n(&os_wait_api[owner], __ATOMIC_RELAXED);
+            uint64_t hpc = __atomic_load_n(&os_host_pc[owner], __ATOMIC_RELAXED);
+            const char *hapi = __atomic_load_n(&os_host_api[owner], __ATOMIC_RELAXED);
+            char last[96];
+
+            oh_seen[owner] = 1;
+            if (ohn == 0) ohn = (size_t)snprintf(oh, sizeof oh, "; os_holder:");
+            if (os_wait_label(last, sizeof last, kind, obj, api) == 0) snprintf(last, sizeof last, "none");
+            ohn += (size_t)snprintf(oh + ohn, sizeof oh - ohn,
+                                    " %d:start_pc=0x%" PRIx64 ",last_pc=0x%" PRIx64 ",last_import=%s,last_wait_pc=0x%" PRIx64 ",last_wait=%s,alive=%d,exited=%d,state=%s,acq_pc=0x%" PRIx64,
+                                    owner, h->start, hpc, hapi ? hapi : "none", opc, last, st != T_DONE, st == T_DONE, boot_sched_state_of(st, h), acq_pc);
         }
     }
     if (c == 0) snprintf(cs, sizeof cs, " none");
@@ -1337,22 +1410,12 @@ static void boot_sched_note(double now_ms)
 
         if (kind == SS_OS_WAIT_NONE) continue;
         q += (size_t)snprintf(osw + q, sizeof osw - q, " %u=", i);
-        switch (kind) {
-        case SS_OS_WAIT_CS: q += (size_t)snprintf(osw + q, sizeof osw - q, "cs:0x%" PRIx64, obj); break;
-        case SS_OS_WAIT_SRW: q += (size_t)snprintf(osw + q, sizeof osw - q, "srw:0x%" PRIx64, obj); break;
-        case SS_OS_WAIT_SENT: q += (size_t)snprintf(osw + q, sizeof osw - q, "sent:%s", api ? api : "?"); break;
-        case SS_OS_WAIT_OBJECTS: q += (size_t)snprintf(osw + q, sizeof osw - q, "objects:0x%" PRIx64, obj); break;
-        case SS_OS_WAIT_MUTEX: q += (size_t)snprintf(osw + q, sizeof osw - q, "mutex"); break;
-        case SS_OS_WAIT_EVENT: q += (size_t)snprintf(osw + q, sizeof osw - q, "event"); break;
-        case SS_OS_WAIT_LDR: q += (size_t)snprintf(osw + q, sizeof osw - q, "ldr"); break;
-        case SS_OS_WAIT_SLEEP: q += (size_t)snprintf(osw + q, sizeof osw - q, "sleep"); break;
-        default: break;
-        }
+        q += os_wait_label(osw + q, sizeof osw - q, kind, obj, api);
     }
     if (q == 0) snprintf(osw, sizeof osw, " none");
-    fprintf(stderr, "boot-sched: vclock %" PRIu64 " ms, audio %.1f ms, paced %d, running thread %u, waits %" PRIu64 " (%.1f ms real), min_dt skips %" PRIu64 ", low turns %" PRIu64 ", low gate closed %" PRIu64 "; threads index:priority:state:slices%s; acct index:wall_us:depth:loop_slices%s; T0 wait: %s; cs donee=%d ready_ret=%d waiters:%s; spin pc:%s; os_wait:%s\n",
+    fprintf(stderr, "boot-sched: vclock %" PRIu64 " ms, audio %.1f ms, paced %d, running thread %u, waits %" PRIu64 " (%.1f ms real), min_dt skips %" PRIu64 ", low turns %" PRIu64 ", low gate closed %" PRIu64 "; threads index:priority:state:slices%s; acct index:wall_us:depth:loop_slices%s; T0 wait: %s; cs donee=%d ready_ret=%d waiters:%s; spin pc:%s; os_wait:%s%s\n",
             now / SS_TICKS_PER_MS, now_ms, paced, cur, boot_sched_waits, (double)boot_sched_wait_us / 1000.0, boot_sched_mindt_skips, boot_sched_lowprio_turns, boot_sched_lowprio_gate_closed, list, acct, wait0,
-            cs_donee, cs_holder_ready(), cs, spin, osw);
+            cs_donee, cs_holder_ready(), cs, spin, osw, oh);
 }
 
 static int schedule_ex(int slice)
