@@ -390,30 +390,6 @@ int ss_hle_trace_plugin_database(void) {
     return 0;
 }
 
-/* Picker trace (Issue #3265): read-only taps of the label drawing (rva:0x2c99c0) and the tile blit (rva:0x2c01a0) of TPlugListForm (the Plugin picker).
- * Both always return 0, so the lifted bodies run, and neither writes to the guest. While the window-API trace is on, each call writes one line to stderr:
- *   picker-trace: trace_picker_label ret=<return address> rcx=.. rdx=.. r8=.. r9=..
- *   picker-trace: trace_picker_tile_blit ret=<return address> rcx=.. rdx=.. r8d=.. r9d=..
- * ret is the return address at the entry ([rsp]). The label's text argument is not identified, so its string is not read: a guest pointer that is not checked
- * faults in ss_ld. The values are the registers at the entry, as the guard sees them. */
-extern int ss_win_api_trace_on(void) __attribute__((weak));
-
-static int picker_trace_on(void) { return ss_win_api_trace_on && ss_win_api_trace_on(); }
-
-int ss_hle_trace_picker_label(void) {
-    if (picker_trace_on())
-        fprintf(stderr, "picker-trace: trace_picker_label ret=%#llx rcx=%#llx rdx=%#llx r8=%#llx r9=%#llx\n", (unsigned long long)ss_ld(R[4], 8),
-                (unsigned long long)R[1], (unsigned long long)R[2], (unsigned long long)R[8], (unsigned long long)R[9]);
-    return 0;
-}
-
-int ss_hle_trace_picker_tile_blit(void) {
-    if (picker_trace_on())
-        fprintf(stderr, "picker-trace: trace_picker_tile_blit ret=%#llx rcx=%#llx rdx=%#llx r8d=%d r9d=%d\n", (unsigned long long)ss_ld(R[4], 8),
-                (unsigned long long)R[1], (unsigned long long)R[2], (int)(int32_t)R[8], (int)(int32_t)R[9]);
-    return 0;
-}
-
 /* The caption strings of ss_hle_cpu_load_caption: a Delphi UnicodeString header (codepage, element size, refcount -1, length) and the text,
  * one for each percentage 0..100. They are static, so they outlive the call; the guest never frees them (refcount -1) and the gauge may keep the pointer. */
 typedef struct {
