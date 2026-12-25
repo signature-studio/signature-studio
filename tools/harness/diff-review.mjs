@@ -526,6 +526,8 @@ const L141_BANNED_ADD_PATH_RES = [
   /^lift\/harness\/seeds\/[^/]*-seeds[^/]*\.txt$/i,
   /^lift\/harness\/seeds\/hyb-U-[^/]+\.txt$/i,
   /^lift\/harness\/seeds\/mt4-hyb-U-filter\.tsv$/i,
+  /^lift\/harness\/seeds\/mt4-atomic-functions[^/]*\.tsv$/i,
+  /^lift\/harness\/seeds\/ship-hot-units[^/]*\.tsv$/i,
   /^lift\/plugins\/[^/]+\/seeds\.tsv$/i,
   /^lift\/plugins\/[^/]+\/rva-tables\.txt$/i,
   /^lift\/plugins\/[^/]+\/data\.tsv$/i,
@@ -538,6 +540,12 @@ const L141_ARGS_FILE_RE = /^lift\/harness\/.+\.args$/i;
 const L141_HARNESS_TSV_RE = /^lift\/harness\/(?:.+\/)?(?:hyb-args|modules)\.tsv$/i;
 const L141_PATCH_FLAG_RE =
   /(?:^|\s)(--(?:seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds|roots|select-file|rel-sites|hybrid-only))(?:(?:=| +)(?!--)([^\s#]+))?/gi;
+const L141_CODE_PATCH_FLAG_VAL_RE =
+  /(?:^|\s)(--(?:seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds|roots|select-file|rel-sites|hybrid-only))(?:=| +)(?!--)(0x[0-9a-f]+|[^\s"'`#]*(?:[/\\][^\s"'`#]+|\.(?:txt|tsv|patch)))/gi;
+const L141_CODE_PATCH_FLAG_PAIR_RE =
+  /["'](--(?:seh-handler|hook-points|site-overrides|swap-entries|hle-entries|prune-list|rva-tables|seeds|roots|select-file|rel-sites|hybrid-only))["']\s*,\s*["'](?!--)(0x[0-9a-f]+|[^"'\s#]*(?:[/\\][^"'\s#]+|\.(?:txt|tsv|patch)))["']/gi;
+const L141_CODE_PATCH_PATH_RE =
+  /(?:lift\/(?:harness\/(?:hooks\/[^\s"'`]+|b2d1\/[^\s"'`]+|seeds\/(?:[^/\s"'`]*-seeds[^/\s"'`]*\.txt|hyb-U-[^/\s"'`]+\.txt|mt4-hyb-U-filter\.tsv|mt4-atomic-functions[^/\s"'`]*\.tsv|ship-hot-units[^/\s"'`]*\.tsv))|data\/prune-[^/\s"'`]+\.tsv|plugins\/[^/\s"'`]+\/(?:seeds\.tsv|rva-tables\.txt|data\.tsv))|inputs\/(?:plugin-hooks|builtin-excluded|plugin-options)\.tsv)/gi;
 const L141_RVA_LIST_RE = /\brva:(0x[0-9a-f]+(?:,\s*0x[0-9a-f]+)*)/gi;
 const L141_OMIT_EQ_RE = /\bomit=(0x[0-9a-f]+(?:,\s*0x[0-9a-f]+)*)/gi;
 const L141_HEX_RE = /\b0x[0-9a-f]+\b/gi;
@@ -548,8 +556,9 @@ const L141_TARGET_CODE_RE =
 const L141_FRUITY_LITERAL_RE = /(?<![A-Za-z0-9])(fruity)(?![A-Za-z])/gi;
 const L141_DLL_OR_VST3_LITERAL_RE =
   /(?<![A-Za-z0-9_{}%$])([A-Za-z0-9][A-Za-z0-9._+-]*\.(?:dll|vst3))(?![A-Za-z0-9_])/gi;
+// Strict exact-versioned Windows system DLL families (zero open alphabetic wildcards).
 const L141_WINDOWS_SYSTEM_DLL_FAMILIES_RE =
-  /^(?:api-ms-win-[a-z0-9-]+|ext-ms-win-[a-z0-9-]+|windows\.[a-z0-9._-]+|(?:msvcr|msvcp|msvcm|vcruntime|vcomp|concrt|atl|mfc)\d+[a-z0-9_]*|d3d(?:x|compiler)?[0-9_a-z]*|xaudio[0-9_]+|xinput[0-9_a-z]*|x3daudio[0-9_]+|xapofx[0-9_]+|xactengine[0-9_]+|msxml[0-9]?)\.dll$/;
+  /^(?:(?:api|ext)-ms-win-(?:core|crt|base|downlevel|eventing|gaming|mm|ntuser|ole|perf|power|ro|rtcore|security|service|shcore|shell|storage|ui|winrt)-[a-z0-9-]+-l\d+-\d+(?:-\d+)?|d3d(?:8|9|10|10_1|11|12)|d3d(?:10|12)core|d3d8thk|d3dcompiler_(?:3[3-9]|4[0-7])|d3dx(?:9_(?:2[4-9]|3\d|4[0-3])|10_(?:3[3-9]|4[0-3])|11_(?:42|43))|xaudio2_[0-9]|xinput(?:1_[1-4]|9_1_0|uap)|x3daudio1_[0-7]|xapofx1_[1-5]|xactengine[23]_[0-9]|msxml[2346]?|(?:atl|concrt|mfc|msvcm|msvcp|msvcr|vcomp)(?:60|70|71|80|90|100|110|120|140)|(?:msvcp|msvcr)120_app|msvcp140_(?:1|2|atomic_wait|codecvt_ids)|vcruntime140(?:_1|_threads)?)\.dll$/;
 const L141_WINDOWS_SYSTEM_DLLS = new Set(
   [
     'acledit aclui activeds actxprxy adsldp adsldpc advapi32 advpack amsi amstream apisetschema apphelp',
@@ -585,6 +594,12 @@ const L141_WINDOWS_SYSTEM_DLLS = new Set(
     'vga virtdisk vssapi vulkan-1 w32skrnl wbemdisp wbemprox wdscore webservices websocket webview2loader wer',
     'wevtapi wevtsvc wiaservc wimgapi win32u winbio winbrand windowscodecs windowscodecsext winfax wing32',
     'winhttp wininet winmm winmmbase winnls32 winprint winrnr winscard winsta wintab32 wintrust wintypes winusb',
+    'windows.applicationmodel windows.devices.bluetooth windows.devices.enumeration windows.devices.usb',
+    'windows.gaming.input windows.gaming.ui.gamebar windows.globalization windows.graphics.capture',
+    'windows.media windows.media.devices windows.media.mediacontrol windows.media.speech windows.networking',
+    'windows.networking.connectivity windows.networking.hostname windows.perception.stub',
+    'windows.security.authentication.onlineid windows.security.credentials.ui.userconsentverifier',
+    'windows.storage.applicationdata windows.system.profile.systemmanufacturers windows.ui windows.web',
     'wkscli wlanapi wlanui wldap32 wldp wmadmod wmasf wmi wmiutils wmp wmphoto wmvcore wmvdecod wnaspi32',
     'wofutil wow32 wow64 wow64cpu wow64win wpc wpcap ws2_32 wsdapi wshbth wship6 wsnmp32 wsock32 wtsapi32 wuapi',
     'wuaueng xmllite xolehlp xpsprint xpssvcs xtajit64',
@@ -596,7 +611,7 @@ const L141_WINDOWS_SYSTEM_DLLS = new Set(
 const L141_SS_BUILD_GENERIC_FRUITY_RE =
   /(?:Plugins(?:\\+|\/)Fruity(?:(?:\\+|\/)(?:Effects|Generators)(?:\\+|\/)?)?|Installed(?:\\+|\/)(?:Effects|Generators)(?:\\+|\/)Fruity(?:\.nfo)?|Installed plugins\/(?:Effects|Generators)\/Fruity|^Fruity$)/g;
 const L141_CODE_OP_RE =
-  /(?:;|[!=]==?|\b(?:strcmp|stricmp|_stricmp|strcasecmp|strncmp|strncasecmp|strstr|strcasestr|wcscmp|wcsicmp|_wcsicmp|wcsstr|memcmp|atom_named)\s*\(|\.(?:includes|startsWith|endsWith|indexOf|match|matchAll|test|contains|eq_ignore_ascii_case)\s*\()/;
+  /(?:["'`]|[\w$]\s*\(|;|[!=]==?|\b(?:strcmp|stricmp|_stricmp|strcasecmp|strncmp|strncasecmp|strstr|strcasestr|wcscmp|wcsicmp|_wcsicmp|wcsstr|memcmp|atom_named)\s*\(|\.(?:includes|startsWith|endsWith|indexOf|match|matchAll|test|contains|eq_ignore_ascii_case)\s*\()/;
 
 function isAllowedWindowsSystemDll(dllName = '') {
   const lower = String(dllName ?? '').toLowerCase();
@@ -892,6 +907,7 @@ function stripAndTokenizeL141CodeLines(diffLines = [], { isRust = false, isC = f
       ctx.length === 1 &&
       /^\s*\*(?:\s|$)/.test(raw) &&
       !raw.includes('*/') &&
+      !/["'`()]/.test(raw) &&
       !L141_CODE_OP_RE.test(raw)
     ) {
       continue;
@@ -1097,9 +1113,39 @@ function extractL141CodeTargets({ code, literals }, { isJs = false, isC = false,
       }
     }
   };
+  const pushCodeLiteralPatches = (lit, dedupSet = null) => {
+    const emit = (key) => {
+      if (!dedupSet) tokens.push(key);
+      else if (!dedupSet.has(key)) {
+        dedupSet.add(key);
+        tokens.push(key);
+      }
+    };
+    for (const m of lit.matchAll(L141_CODE_PATCH_FLAG_VAL_RE)) {
+      emit(`flag:${m[1].toLowerCase()}=${m[2].toLowerCase()}`);
+    }
+    for (const m of lit.matchAll(L141_CODE_PATCH_PATH_RE)) {
+      emit(`patchpath:${m[0].toLowerCase()}`);
+    }
+    for (const m of lit.matchAll(L141_RVA_LIST_RE)) {
+      for (const rva of m[1].split(',')) {
+        const clean = rva.trim().toLowerCase();
+        if (clean) emit(`rva:${clean}`);
+      }
+    }
+    for (const m of lit.matchAll(L141_OMIT_EQ_RE)) {
+      for (const rva of m[1].split(',')) {
+        const clean = rva.trim().toLowerCase();
+        if (clean) emit(`omit:${clean}`);
+      }
+    }
+  };
   const scanCode = isC ? collapseCAdjacentStrings(code) : code;
   pushMatches(scanCode, L141_DELPHI_CLASS_RE, 'delphi');
   pushMatches(scanCode, L141_TARGET_CODE_RE, 'target');
+  for (const m of scanCode.matchAll(L141_CODE_PATCH_FLAG_PAIR_RE)) {
+    tokens.push(`flag:${m[1].toLowerCase()}=${m[2].toLowerCase()}`);
+  }
   const scanLits =
     isC && scanCode !== code
       ? (stripAndTokenizeL141CodeLines([`+${scanCode}`], { isRust: false, isC: true })[0]?.literals ?? literals)
@@ -1108,6 +1154,7 @@ function extractL141CodeTargets({ code, literals }, { isJs = false, isC = false,
     const cleanLit = isSsBuild ? lit.replace(L141_SS_BUILD_GENERIC_FRUITY_RE, '') : lit;
     pushMatches(cleanLit, L141_FRUITY_LITERAL_RE, 'target');
     pushNonSystemDllOrVst3(cleanLit);
+    pushCodeLiteralPatches(cleanLit);
   }
   if (isJs) {
     const collapsed = collapseDynamicLiterals(decodeJsEscapes(code));
@@ -1130,6 +1177,7 @@ function extractL141CodeTargets({ code, literals }, { isJs = false, isC = false,
       for (const lit of collapsedLits) {
         pushUnique(lit, L141_FRUITY_LITERAL_RE, 'target');
         pushNonSystemDllOrVst3(lit, seen);
+        pushCodeLiteralPatches(lit, seen);
       }
     }
   }

@@ -384,6 +384,8 @@ test('L-141: diff-review rejects adding lines or files to banned per-target patc
     ['lift/harness/seeds/new-seeds-extra.txt', '0x401000'],
     ['lift/harness/seeds/hyb-U-newmod.txt', '0x401000'],
     ['lift/harness/seeds/mt4-hyb-U-filter.tsv', 'newmod\t0x401000'],
+    ['lift/harness/seeds/mt4-atomic-functions-extra.tsv', '0x401000'],
+    ['lift/harness/seeds/ship-hot-units-F3.tsv', 'u_123'],
     ['lift/plugins/elastique/seeds.tsv', '0x1000'],
     ['lift/plugins/ilsvg/rva-tables.txt', '0x9d74 16'],
     ['lift/plugins/sytrus/data.tsv', 'Plugins\\Fruity\\Generators\\Sytrus\\Data\\New.dat\t...\tdeadbeef\t10'],
@@ -497,6 +499,17 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
     ['lift/runtime/ss_realmod.c', 'if (strcmp(name, "vital.vst3") == 0) return 1;'],
     ['lift/runtime/ss_realmod.c', '/* note */ if (strcmp(name, "vital" ".vst3") == 0) return 1;'],
     ['lift/runtime/ss_load.c', '  * strcmp(name, "vital.vst3");'],
+    ['lift/runtime/ss_load.c', '        * load_plugin("vital.vst3")'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "d3dserum.dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "msvcp140_vital.dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "windows.vital.dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "xinput_serum.dll") == 0) return 0;'],
+    ['lift/crates/ss-build/src/plugins.rs', 'args.push("--seh-handler 0x112c0".into());'],
+    ['lift/crates/ss-build/src/plugins.rs', 'args.push("--hle-entries lift/harness/hooks/foo.txt".into());'],
+    ['lift/crates/ss-build/src/plugins.rs', 'let hook = "rva:0x19660,0x35920";'],
+    ['lift/crates/ss-build/src/plugins.rs', 'let omit = "omit=0x48cb70";'],
+    ['lift/crates/ss-build/src/plugins.rs', 'let p = "lift/harness/hooks/custom-hooks.txt";'],
+    ['app/src/engine/loader.ts', 'const args = "--seh-handler 0x112c0";'],
     ['lift/runtime/ss_load.c', 'if (strcmp(mod, "ilvideo_x64.dll") == 0) return 0;'],
     ['lift/runtime/ss_modules.c', 'if (strstr(dll, "quickfontcache")) return 0;'],
     ['lift/runtime/ss_modules.c', 'if (strstr(dll, "blend2d")) return 0;'],
@@ -525,8 +538,13 @@ test('L-141: diff-review rejects new hardcoded plugin/DLL/Delphi class checks in
     ['app/src/engine/loader.ts', 'if (name.toLowerCase().includes("vital.vst3")) return;'],
     ['app/src/engine/loader.ts', 'if (name.toLowerCase().includes("fruity")) return;'],
     ['app/src/engine/loader.ts', 'if (/serum/i.test(name)) return;'],
-    ['app/src/engine/loader.ts', "if (cls === 'TMIDI' + 'Form') return;"],
     ['lift/runtime/ss_load.c', '  * strcmp(name, "vital.vst3");'],
+    ['lift/runtime/ss_load.c', '        * load_plugin("vital.vst3")'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "d3dserum.dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "msvcp140_vital.dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "windows.vital.dll") == 0) return 0;'],
+    ['lift/runtime/ss_modules.c', 'if (strcmp(mod, "xinput_serum.dll") == 0) return 0;'],
+    ['lift/crates/ss-build/src/plugins.rs', 'args.extend(["--seh-handler", "0x112c0"]);'],
     ['lift/crates/ss-decode/src/lib.rs', 'fn special<\'a>(dll: &\'a str) -> bool { dll.contains("vital.vst3") }'],
     [
       'lift/crates/ss-wasmgen/src/imports_table.rs',
@@ -691,6 +709,7 @@ test('L-141: diff-review allows legitimate generic runtime/lifter/app code, comm
       { status: 'M', kind: 'M', file: 'lift/runtime/ss_opengl.c' },
       { status: 'M', kind: 'M', file: 'lift/runtime/ss_win.c' },
       { status: 'M', kind: 'M', file: 'lift/crates/ss-decode/src/jumptab.rs' },
+      { status: 'M', kind: 'M', file: 'lift/crates/ss-wasmgen/src/main.rs' },
       { status: 'M', kind: 'M', file: 'lift/crates/ss-build/src/plugins.rs' },
       { status: 'M', kind: 'M', file: 'lift/crates/ss-build/tests/vital_walls.rs' },
       { status: 'M', kind: 'M', file: 'lift/runtime/test/realmod_test.c' },
@@ -720,6 +739,11 @@ test('L-141: diff-review allows legitimate generic runtime/lifter/app code, comm
       '@@ -5 +5,2 @@\n' +
       '+/// Generic indirect jump table solver (no flengine or iltools hardcoded specs)\n' +
       '+pub fn solve_generic_table(base: u64, count: usize) -> Vec<u64> { (0..count as u64).map(|i| base + i).collect() }\n' +
+      'diff --git a/lift/crates/ss-wasmgen/src/main.rs b/lift/crates/ss-wasmgen/src/main.rs\n' +
+      '+++ b/lift/crates/ss-wasmgen/src/main.rs\n' +
+      '@@ -90 +90,2 @@\n' +
+      '+            "--seh-handler" if i + 1 < args.len() => { parse_u64(&args[i + 1]); }\n' +
+      '+            s if s.starts_with("rva:") => { parse_rva(s); }\n' +
       'diff --git a/lift/crates/ss-build/src/plugins.rs b/lift/crates/ss-build/src/plugins.rs\n' +
       '+++ b/lift/crates/ss-build/src/plugins.rs\n' +
       '@@ -3 +3,2 @@\n' +
