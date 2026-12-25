@@ -28,7 +28,7 @@ try {
   console.log(`FAIL 道具が読めない: ${e.message.split('\n')[0]}`);
   process.exit(1);
 }
-const { keyOf, externalVst3Stem, isExternalVst3Guest, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, pluginKindOf, isSilentUtilityPlugin, isSilenceOnlyFailure, requiresAudioFor, parseCliArgs, readExternalPresetFromBundle, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, emitFailCapture, selectTargetAttempt, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
+const { keyOf, externalVst3Stem, isExternalVst3Guest, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, pluginKindOf, isSilentUtilityPlugin, isSilenceOnlyFailure, requiresAudioFor, parseCliArgs, readExternalPresetFromBundle, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, emitFailCapture, selectTargetAttempt, openProjectInDialog, isProblemsWindow, isProjectTitleLoaded, waitForProjectLoad, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
 const flp = await import(pathToFileURL(path.join(ROOT, 'tools/plugin-run/flp.mjs')).href);
 
 // 1) 存在しない名前は 1 で止まる(標準出力は空。バンドルの場所は読まれないので、在るディレクトリを渡す)
@@ -2055,6 +2055,209 @@ try {
     } finally {
       fs.rmSync(tmpQ, { recursive: true, force: true });
     }
+  }
+}
+
+// (s) Post-WASM project-load completion & Problems-dialog dismissal wait (replaces fixed 3 s sleep race before Space)
+{
+  // s1: isProblemsWindow detects TMissingPluginsForm class and "Problems loading" titles while ignoring normal windows
+  ok('waitForProjectLoad (s1): isProblemsWindow detects TMissingPluginsForm and Problems loading titles only',
+    isProblemsWindow({ cls: 'TMissingPluginsForm', title: '' }) === true &&
+    isProblemsWindow({ cls: 'TForm', title: 'Problems loading the project' }) === true &&
+    isProblemsWindow({ cls: 'TFruityLoopsMainForm', title: 'demo.flp - FL Studio 2026' }) === false &&
+    isProblemsWindow(null) === false);
+
+  // s2: isProjectTitleLoaded accepts opened filename or changed non-transient main form title, rejecting bare host titles, Problems dialogs, and foreground plugin popups
+  ok('waitForProjectLoad (s2): isProjectTitleLoaded rejects bare host titles, Problems dialogs, Song info, and bare plugin titles while accepting loaded project titles',
+    isProjectTitleLoaded({ projectPath: '/tmp/synth.flp', mainTitle: 'FL Studio 2026', pageTitle: 'FL Studio 2026', titleBefore: 'FL Studio 2026' }) === false &&
+    isProjectTitleLoaded({ projectPath: '/tmp/synth.flp', mainTitle: 'FL Studio 2026', pageTitle: 'FL Studio 2026', titleBefore: 'Basic with limiter.flp - FL Studio 2026' }) === false &&
+    isProjectTitleLoaded({ projectPath: '/tmp/synth.flp', mainTitle: 'FL Studio 2026', pageTitle: 'Synth', titleBefore: 'FL Studio 2026' }) === false &&
+    isProjectTitleLoaded({ projectPath: '/tmp/synth.flp', mainTitle: '', pageTitle: 'Synth', titleBefore: 'FL Studio 2026' }) === false &&
+    isProjectTitleLoaded({ projectPath: '/tmp/synth.flp', mainTitle: 'synth.flp - FL Studio 2026', pageTitle: 'Problems loading the project', titleBefore: 'FL Studio 2026' }) === false &&
+    isProjectTitleLoaded({ projectPath: '/tmp/synth.flp', mainTitle: 'synth.flp - FL Studio 2026', pageTitle: 'Synth', titleBefore: 'FL Studio 2026' }) === true &&
+    isProjectTitleLoaded({ projectPath: '/tmp/3x-osc.flp', mainTitle: '3x-osc.flp - FL Studio 2026', pageTitle: '3x-osc.flp - FL Studio 2026', titleBefore: 'FL Studio 2026' }) === true &&
+    isProjectTitleLoaded({ projectPath: '/demo/track.flp', mainTitle: 'Electric Loop - FL Studio 2026', pageTitle: 'Song info', titleBefore: 'FL Studio 2026' }) === true &&
+    isProjectTitleLoaded({ projectPath: '/tmp/synth.flp', mainTitle: '', pageTitle: 'synth.flp - FL Studio 2026', titleBefore: 'FL Studio 2026' }) === true);
+
+  // s3: Delayed Problems dialog after WASM load -> continues dismissing until modal closes and opened .flp title settles in engine-idle
+  {
+    let tick = 0;
+    let problemsUp = false;
+    let dismissedCount = 0;
+    let mainTitle = 'FL Studio 2026';
+    const steps = [];
+    const res = await waitForProjectLoad(
+      {
+        projectPath: '/tmp/synth.flp',
+        titleBefore: 'FL Studio 2026',
+        readSnapshot: async () => {
+          tick++;
+          if (tick === 1) return { state: 'running' };
+          if (tick === 2) {
+            problemsUp = true;
+            return { state: 'engine-idle' };
+          }
+          return { state: 'engine-idle' };
+        },
+        dismissProblems: async () => {
+          if (!problemsUp) return 0;
+          problemsUp = false;
+          dismissedCount++;
+          mainTitle = 'synth.flp - FL Studio 2026';
+          return 1;
+        },
+        readWindows: async () => {
+          const wins = [{ cls: 'TFruityLoopsMainForm', title: mainTitle }];
+          if (problemsUp) wins.push({ cls: 'TMissingPluginsForm', title: 'Problems loading the project' });
+          return wins;
+        },
+        readTitle: async () => (problemsUp ? 'Problems loading the project' : mainTitle),
+        steps,
+      },
+      { timeoutMs: 500, pollMs: 5, settleMs: 20 },
+    );
+    ok('waitForProjectLoad (s3): dismisses delayed Problems dialog and waits for opened .flp title to settle before playback',
+      res.ready === true &&
+      res.status === 'ready' &&
+      res.dismissed === 1 &&
+      dismissedCount === 1 &&
+      res.title === 'synth.flp - FL Studio 2026' &&
+      steps.some((s) => s.includes('Problems box closed 1 time(s) during project load')) &&
+      steps.some((s) => s.includes('project loaded ("synth.flp - FL Studio 2026"')),
+      JSON.stringify({ res, steps }));
+  }
+
+  // s4: Late Problems dialog appearing AFTER title update resets quiet settle and is dismissed before returning ready
+  {
+    let polls = 0;
+    let problemsUp = false;
+    let lateInjected = false;
+    const res = await waitForProjectLoad(
+      {
+        projectPath: '/tmp/demo.flp',
+        titleBefore: 'FL Studio 2026',
+        readSnapshot: async () => {
+          polls++;
+          if (!lateInjected && polls === 2) {
+            lateInjected = true;
+            problemsUp = true;
+          }
+          return { state: 'engine-idle' };
+        },
+        dismissProblems: async () => {
+          if (!problemsUp) return 0;
+          problemsUp = false;
+          return 1;
+        },
+        readWindows: async () => [
+          { cls: 'TFruityLoopsMainForm', title: 'demo.flp - FL Studio 2026' },
+          ...(problemsUp ? [{ cls: 'TMissingPluginsForm', title: 'Problems loading the project' }] : []),
+        ],
+        readTitle: async () => (problemsUp ? 'Problems loading the project' : 'demo.flp - FL Studio 2026'),
+        steps: [],
+      },
+      { timeoutMs: 500, pollMs: 5, settleMs: 25 },
+    );
+    ok('waitForProjectLoad (s4): catches late Problems dialog during settle window, resets settle, and finishes ready',
+      res.ready === true && res.dismissed === 1 && polls >= 4,
+      JSON.stringify({ res, polls }));
+  }
+
+  // s5: Transient running dip during quiet settle resets settle timer until engine-idle holds continuously
+  {
+    let polls = 0;
+    const res = await waitForProjectLoad(
+      {
+        projectPath: '/tmp/3x-osc.flp',
+        titleBefore: 'FL Studio 2026',
+        readSnapshot: async () => {
+          polls++;
+          return { state: polls === 2 ? 'running' : 'engine-idle' };
+        },
+        dismissProblems: async () => 0,
+        readWindows: async () => [{ cls: 'TFruityLoopsMainForm', title: '3x-osc.flp - FL Studio 2026' }],
+        readTitle: async () => '3x-osc.flp - FL Studio 2026',
+        steps: [],
+      },
+      { timeoutMs: 500, pollMs: 5, settleMs: 20 },
+    );
+    ok('waitForProjectLoad (s5): resets settle across transient running dip and succeeds once engine-idle stabilizes',
+      res.ready === true && res.dismissed === 0 && polls >= 4,
+      JSON.stringify({ res, polls }));
+  }
+
+  // s6: Fast clean project load (no Problems dialog) finishes promptly once title & idle settle
+  {
+    const t0 = Date.now();
+    const res = await waitForProjectLoad(
+      {
+        projectPath: '/tmp/khs-filter.flp',
+        titleBefore: 'FL Studio 2026',
+        readSnapshot: async () => ({ state: 'engine-idle' }),
+        dismissProblems: async () => 0,
+        readWindows: async () => [{ cls: 'TFruityLoopsMainForm', title: 'khs-filter.flp - FL Studio 2026' }],
+        readTitle: async () => 'khs-filter.flp - FL Studio 2026',
+        steps: [],
+      },
+      { timeoutMs: 500, pollMs: 5, settleMs: 15 },
+    );
+    ok('waitForProjectLoad (s6): fast clean load returns ready promptly with zero dialogs',
+      res.ready === true && res.dismissed === 0 && Date.now() - t0 < 250,
+      JSON.stringify({ res, elapsed: Date.now() - t0 }));
+  }
+
+  // s7: Engine stop (error/exited) exits immediately without waiting for timeout or dismissing dialogs
+  {
+    let dismissCalls = 0;
+    const t0 = Date.now();
+    const res = await waitForProjectLoad(
+      {
+        projectPath: '/tmp/crash.flp',
+        titleBefore: 'FL Studio 2026',
+        readSnapshot: async () => ({ state: 'exited' }),
+        dismissProblems: async () => { dismissCalls++; return 0; },
+        readWindows: async () => [],
+        readTitle: async () => '',
+        steps: [],
+      },
+      { timeoutMs: 500, pollMs: 10, settleMs: 50 },
+    );
+    ok('waitForProjectLoad (s7): returns stopped immediately on exited/error engine state',
+      res.ready === false && res.status === 'stopped' && dismissCalls === 0 && Date.now() - t0 < 100,
+      JSON.stringify({ res, dismissCalls, elapsed: Date.now() - t0 }));
+  }
+
+  // s8: Bounded timeout returns cleanly with diagnostic step when project title never updates
+  {
+    const steps = [];
+    const res = await waitForProjectLoad(
+      {
+        projectPath: '/tmp/stuck.flp',
+        titleBefore: 'FL Studio 2026',
+        readSnapshot: async () => ({ state: 'engine-idle' }),
+        dismissProblems: async () => 0,
+        readWindows: async () => [{ cls: 'TFruityLoopsMainForm', title: 'FL Studio 2026' }],
+        readTitle: async () => 'FL Studio 2026',
+        steps,
+      },
+      { timeoutMs: 30, pollMs: 5, settleMs: 10 },
+    );
+    ok('waitForProjectLoad (s8): times out cleanly within budget and logs diagnostic step without throwing',
+      res.ready === false && res.status === 'timeout' && steps.some((s) => s.includes('project load wait timed out')),
+      JSON.stringify({ res, steps }));
+  }
+
+  // s9: run.mjs wires waitForProjectLoad after WASM read (no blind 3 s sleep) and stays 100% generic (no Vital hardcoding in wait logic)
+  {
+    const runSrc = fs.readFileSync(path.join(ROOT, 'tools/plugin-run/run.mjs'), 'utf8');
+    const waitBlockStart = runSrc.indexOf('export async function waitForProjectLoad');
+    const runSceneEnd = runSrc.indexOf('async function engineStopNow');
+    const waitRegion = waitBlockStart >= 0 && runSceneEnd > waitBlockStart ? runSrc.slice(waitBlockStart, runSceneEnd) : '';
+    ok('waitForProjectLoad (s9): runScene calls waitForProjectLoad with no fixed post-WASM sleep(3000) and zero plugin-specific hardcoding',
+      waitRegion.includes('await waitForProjectLoad(') &&
+      !waitRegion.includes('await sleep(3000)') &&
+      !/\bvital\b/i.test(waitRegion),
+      JSON.stringify({ hasWait: waitRegion.includes('await waitForProjectLoad('), hasSleep3000: waitRegion.includes('await sleep(3000)'), hasVital: /\bvital\b/i.test(waitRegion) }));
   }
 }
 
