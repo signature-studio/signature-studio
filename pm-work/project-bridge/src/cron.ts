@@ -165,6 +165,7 @@ export const reconcileClosedIssueWithDependents = async (
   unblocked: number[];
   reconciledDependents: number[];
   unblockedWorkers: number[];
+  unblockedReviews: number[];
   closedResult: Awaited<ReturnType<typeof reconcileLiveIssue>> | null;
 }> => {
   const { closedTrigger, killSwitch, nowMs, budget, reconciledSet, shouldSkipDependent } = options;
@@ -172,6 +173,7 @@ export const reconcileClosedIssueWithDependents = async (
   const unblocked: number[] = [];
   const reconciledDependents: number[] = [];
   const unblockedWorkers: number[] = [];
+  const unblockedReviews: number[] = [];
   let dependentUnblockDeferred = false;
   let depOutageDetail: string | null = null;
 
@@ -217,7 +219,9 @@ export const reconcileClosedIssueWithDependents = async (
           reconciledDependents.push(depNum);
           if (
             depRes.plan &&
-            (depRes.plan.desiredStatus === "Ready" || depRes.plan.desiredStatus === "In progress")
+            (depRes.plan.desiredStatus === "Ready" ||
+              depRes.plan.desiredStatus === "In progress" ||
+              depRes.plan.effects.some((e) => e.kind === "dispatch-review"))
           ) {
             unblocked.push(depNum);
           }
@@ -227,6 +231,13 @@ export const reconcileClosedIssueWithDependents = async (
             depRes.plan?.effects.some((e) => e.kind === "dispatch-worker")
           ) {
             unblockedWorkers.push(depNum);
+          }
+          if (
+            depRes.completedCount > 0 &&
+            depRes.plan?.effects.some((e) => e.kind === "dispatch-review")
+          ) {
+            const prNum = depRes.plan.effects.find((e) => e.kind === "dispatch-review")?.prNumber;
+            if (prNum) unblockedReviews.push(prNum);
           }
         } catch (err) {
           if (err instanceof SubrequestBudgetError) {
@@ -271,6 +282,7 @@ export const reconcileClosedIssueWithDependents = async (
         unblocked,
         reconciledDependents,
         unblockedWorkers,
+        unblockedReviews,
         closedResult: null,
       };
     }
@@ -287,6 +299,7 @@ export const reconcileClosedIssueWithDependents = async (
     unblocked,
     reconciledDependents,
     unblockedWorkers,
+    unblockedReviews,
     closedResult,
   };
 };
@@ -453,18 +466,24 @@ export const handleScheduled = async (
         shouldSkipDependent: (depNum) => {
           const openSnap = openIssueByNum.get(depNum);
           if (!openSnap) return false;
-          // Skip dependents already active, halted, or still blocked by another open issue at 0 cost
+          // Skip dependents already halted, still blocked by another open issue, holding a draft
+          // or Merge Queue PR, or already active without an open PR at 0 cost
           // (fetchBlockingDependentNumbers already filters strictly to OPEN trusted Tasks).
-          return (
-            openSnap.projectStatus === "In progress" ||
-            openSnap.projectStatus === "In review" ||
-            openSnap.hasNeedsOwnerLabel ||
-            openSnap.openBlockedBy.some((b) => b !== closed.issueNumber)
-          );
+          if (openSnap.hasNeedsOwnerLabel) return true;
+          if (openSnap.openBlockedBy.some((b) => b !== closed.issueNumber)) return true;
+          if (openSnap.openPr) {
+            return openSnap.openPr.isDraft || openSnap.openPr.inMergeQueue;
+          }
+          if (openSnap.openPrUnknown) return false;
+          return openSnap.projectStatus === "In progress" || openSnap.projectStatus === "In review";
         },
       });
       for (const depNum of stepRes.unblockedWorkers) {
         workersDispatched.push(depNum);
+        actionsTaken++;
+      }
+      for (const prNum of stepRes.unblockedReviews) {
+        reviewsDispatched.push(prNum);
         actionsTaken++;
       }
       const res = stepRes.closedResult;
@@ -553,6 +572,8 @@ export const handleScheduled = async (
     const prNeedsTruncatedRefresh = Boolean(
       snap.isTask &&
       snap.authorTrusted &&
+      !snap.hasNeedsOwnerLabel &&
+      snap.openBlockedBy.length === 0 &&
       snap.openPr &&
       !snap.openPr.isDraft &&
       !snap.openPr.inMergeQueue &&
