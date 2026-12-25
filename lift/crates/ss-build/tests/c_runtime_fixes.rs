@@ -22375,7 +22375,7 @@ int main(void)
     CHECK(h != 0u);
 
     R[1] = h;
-    R[2] = (uint64_t)(uintptr_t)"IsTouchWindow";
+    R[2] = (uint64_t)(uintptr_t)"NoSuchUser32Export";
     ss_imp_GetProcAddress();
     CHECK(R[0] == 0u);
     CHECK(g_last_err == 127u);
@@ -22410,8 +22410,113 @@ fn exit_process_stop_line_carries_the_last_file_attribute_and_proc_address_resul
         concat!(
             r#"STOP ExitProcess: the program asked to end the process (exit code 3); stopped here, not exited; "#,
             r#"GetFileAttributesW("C:\Missing\absent.dll") returned 0xffffffff, GetLastError 3; "#,
-            r#"GetProcAddress("user32.dll", "IsTouchWindow") returned 0x0, GetLastError 127"#,
+            r#"GetProcAddress("user32.dll", "NoSuchUser32Export") returned 0x0, GetLastError 127"#,
         ),
+    );
+}
+
+const C_ISTOUCHWINDOW_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_modules.h"
+#include "ss_load.h"
+#include "ss_proc.h"
+#include "ss_vfs.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+static uint32_t g_last_err;
+static uint16_t g_wbuf[256];
+
+int ss_modules_try_proc(uint64_t va);
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_err = code;
+}
+
+uint32_t ss_get_last_error(void)
+{
+    return g_last_err;
+}
+
+static uint64_t wstr(const char *s)
+{
+    size_t n = strlen(s), i;
+
+    for (i = 0; i <= n; i++) g_wbuf[i] = (uint16_t)s[i];
+    return (uint64_t)(uintptr_t)g_wbuf;
+}
+
+int main(void)
+{
+    uint64_t h, proc;
+
+    R[1] = wstr("user32.dll");
+    ss_imp_LoadLibraryW();
+    h = R[0];
+    CHECK(h != 0u);
+
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)"IsTouchWindow";
+    ss_imp_GetProcAddress();
+    proc = R[0];
+    CHECK(proc != 0u);
+    CHECK(ss_modules_try_proc(proc) == 1);
+    CHECK(R[0] == 0u);
+
+    printf("IsTouchWindow resolved (0x%llx) and answered FALSE\n", (unsigned long long)proc);
+    return 0;
+}
+"#;
+
+#[test]
+fn is_touch_window_resolves_in_user32_and_answers_false_as_no_window_is_touch_registered() {
+    let run = run_linked_c_harness_output(
+        "istouchwindow",
+        C_ISTOUCHWINDOW_HARNESS,
+        &["ss_load.c", "ss_modules.c", "ss_vfs.c", "ss_proc.c"],
+        "-O1",
+        &[],
+        &["-Wl,--unresolved-symbols=ignore-all"],
+        &[],
+    );
+
+    assert!(
+        run.status.success(),
+        "C harness `istouchwindow` failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&run.stdout).starts_with("IsTouchWindow resolved (0x"),
+        "stdout:\n{}",
+        String::from_utf8_lossy(&run.stdout),
     );
 }
 

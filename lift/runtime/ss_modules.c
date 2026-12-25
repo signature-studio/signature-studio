@@ -478,7 +478,8 @@ static uint64_t ss_rt_proc_lookup(const char *mod, const char *name)
         if (strcmp(name, "SetThreadDpiHostingBehavior") == 0 || strcmp(name, "RegisterTouchWindow") == 0 ||
             strcmp(name, "SetGestureConfig") == 0 || strcmp(name, "GetGestureInfo") == 0 ||
             strcmp(name, "CloseGestureInfoHandle") == 0 || strcmp(name, "RegisterTouchHitTestingWindow") == 0 ||
-            strcmp(name, "EvaluateProximityToRect") == 0 || strcmp(name, "PackTouchHitTestingProximityEvaluation") == 0)
+            strcmp(name, "EvaluateProximityToRect") == 0 || strcmp(name, "PackTouchHitTestingProximityEvaluation") == 0 ||
+            strcmp(name, "IsTouchWindow") == 0)
             return SS_RT_PROC_BASE + (uint64_t)RT_PROC_RET_ZERO * SS_RT_PROC_STEP;
     }
     if (strcmp(mod, "shell32.dll") == 0 && strcmp(name, "SHOpenFolderAndSelectItems") == 0)
