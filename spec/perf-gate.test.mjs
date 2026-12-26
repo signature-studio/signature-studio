@@ -45,9 +45,9 @@ import {
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..');
 const baseline = JSON.parse(fs.readFileSync(path.join(repo, 'tools', 'perf-gate', 'baseline.json'), 'utf8'));
-// The worst CI run recorded for the rssMb / engineMemoryBytes ceilings (run 48774465332; pm-work/perf-gate/memory-baseline.md).
-const MEASURED_RSS_MIB = 2762.15;
-const MEASURED_ENGINE_BYTES = 2_057_830_400;
+// Worst observed values across the 5 post-PR #3377 main CI runs pinned for rssMb / engineMemoryBytes (runs 51887267862..51897520505; pm-work/perf-gate/memory-baseline.md).
+const MEASURED_RSS_MIB = 2469.85;
+const MEASURED_ENGINE_BYTES = 1_649_410_048;
 
 const healthyMeasured = (sw = false) => ({
   p1: {
@@ -149,11 +149,11 @@ test('perf-gate: healthy GPU & software-CI reports pass all checks and render su
 
 test('perf-gate: rssMb and engineMemoryBytes overruns fail the memory ceilings', () => {
   const cases = [
-    ['rssMb', (m) => { m.p1.rssMb = 3_300; }],
-    ['rssMb', (m) => { m.p1.rssMb = 3_600; }],
+    ['rssMb', (m) => { m.p1.rssMb = 2_760; }],
+    ['rssMb', (m) => { m.p1.rssMb = 3_100; }],
     ['rssMb', (m) => { m.p1.rssMb = 6_000; }],
-    ['engineMemoryBytes', (m) => { m.p1.engineMemoryBytes = 2_200_000_000; }],
-    ['engineMemoryBytes', (m) => { m.p1.engineMemoryBytes = 2_500_000_000; }],
+    ['engineMemoryBytes', (m) => { m.p1.engineMemoryBytes = 1_740_000_000; }],
+    ['engineMemoryBytes', (m) => { m.p1.engineMemoryBytes = 2_057_830_400; }],
     ['engineMemoryBytes', (m) => { m.p1.engineMemoryBytes = 3_800_000_000; }],
   ];
   for (const sw of [false, true]) {
@@ -213,10 +213,10 @@ test('perf-gate: missing rssMb, engineMemoryBytes and osWorkerCount fail the pro
 
 test('perf-gate: rssMb fails on a relative regression against its baseline', () => {
   const measured = healthyMeasured(false);
-  measured.p1.rssMb = 3_300;
+  measured.p1.rssMb = 2_760;
   const res = evaluatePerfReport(measured, baseline, { softwareRenderer: false, cpuScale: 1.0 });
   const f = res.failures.find((x) => x.name === 'rssMb' && x.group === 'p1');
-  assert.ok(f, 'rssMb 3300 MiB must fail against the shipped 2695.24 MiB baseline (1.15x = 3099.53 MiB)');
+  assert.ok(f, 'rssMb 2760 MiB must fail against the shipped 2393.57 MiB baseline (1.15x = 2752.61 MiB)');
   assert.match(f.reason, /regressed vs baseline/);
   assert.ok(!/hard ceiling/.test(f.reason), 'rssMb has no absolute ceiling, so the failure must be the relative one');
 });
@@ -248,7 +248,12 @@ test('perf-gate: the shipped baseline pins a ceiling for rssMb and engineMemoryB
 
 test('perf-gate: the shipped baseline fails rssMb and engineMemoryBytes overruns', () => {
   for (const sw of [false, true]) {
-    for (const [name, value] of [['rssMb', 6_000], ['engineMemoryBytes', 3_800_000_000]]) {
+    for (const [name, value] of [
+      ['rssMb', 2_760],
+      ['rssMb', 6_000],
+      ['engineMemoryBytes', 1_740_000_000],
+      ['engineMemoryBytes', 3_800_000_000],
+    ]) {
       const measured = healthyMeasured(sw);
       measured.p1[name] = value;
       const res = evaluatePerfReport(measured, baseline, { softwareRenderer: sw, cpuScale: 1.0 });
@@ -880,18 +885,18 @@ test('perf-gate (#3135/#3142): collects and formats per-PID Chromium RSS breakdo
     engineMemoryBytes: MEASURED_ENGINE_BYTES,
     phasePeakRssMb: { 'p1-boot': 2410.5, 'p2-ui': 2629, 'p3-audio': 2580.25 },
   });
-  assert.equal(diag.engineComparison.engineMemoryMb, 1962.5);
-  assert.equal(diag.engineComparison.rssMinusEngineMb, 666.5);
-  assert.equal(diag.engineComparison.pssMinusEngineMb, -133.5);
-  assert.equal(diag.engineComparison.rssToEngineRatio, 1.34);
-  assert.equal(diag.engineComparison.rendererMinusEngineMb, 137.5);
+  assert.equal(diag.engineComparison.engineMemoryMb, 1573);
+  assert.equal(diag.engineComparison.rssMinusEngineMb, 1056);
+  assert.equal(diag.engineComparison.pssMinusEngineMb, 256);
+  assert.equal(diag.engineComparison.rssToEngineRatio, 1.67);
+  assert.equal(diag.engineComparison.rendererMinusEngineMb, 527);
   assert.deepEqual(diag.phasePeakRssMb, { 'p1-boot': 2410.5, 'p2-ui': 2629, 'p3-audio': 2580.25 });
 
   const table = formatRssBreakdownTable(diag);
   assert.match(table, /Chromium peak RSS breakdown \(rootPid=1000, phase=p2-ui, atMs=12346ms, procs=5\)/);
   assert.match(table, /VmRSS=2629\.00 \| Pss=1829\.00 \(sharedDoubleCount=800\.00\)/);
   assert.match(table, /Private_Dirty=1659\.00 \| Anonymous=1689\.00 \| Shared_Clean=784\.00 \| File=790\.00 \| Shmem=150\.00/);
-  assert.match(table, /engineMemory=1962\.50 MiB \(2057830400 B\) \| VmRSS-engine=\+666\.50 MiB \(1\.34x\)/);
+  assert.match(table, /engineMemory=1573\.00 MiB \(1649410048 B\) \| VmRSS-engine=\+1056\.00 MiB \(1\.67x\)/);
   assert.match(table, /Phase peaks \(MiB\): p1-boot=2410\.50, p2-ui=2629\.00, p3-audio=2580\.25/);
   assert.match(table, /Top contributors: #1 renderer pid=1003 VmRSS=2100\.00 MiB \(79\.9%/);
   assert.match(table, /utility \(NetworkService\)/);
@@ -1145,7 +1150,7 @@ test('perf-gate (#3135/#3142): startMemorySampler tracks persistent profile root
   assert.equal(evaluatePerfReport(withDiag, baseline, { softwareRenderer: true, cpuScale: 1.0 }).pass, true);
 
   const overrunWithDiag = { ...healthyMeasured(true), diagnostics: { rssBreakdown: peak.rssBreakdown } };
-  overrunWithDiag.p1.rssMb = 3_300;
+  overrunWithDiag.p1.rssMb = 2_760;
   const overrunRes = evaluatePerfReport(overrunWithDiag, baseline, { softwareRenderer: true, cpuScale: 1.0 });
   assert.equal(overrunRes.pass, false);
   assert.ok(overrunRes.failures.some((f) => f.group === 'p1' && f.name === 'rssMb'));
