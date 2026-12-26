@@ -4,7 +4,7 @@
 //   Save  -> the guest writes the chosen OPFS path directly.
 // A transient user activation is not needed anywhere here: nothing opens a browser chooser.
 import './files.css';
-import { OpfsFs, describeError } from './opfs.ts';
+import { freeRoom, OpfsFs, describeError, refusedByBrowser } from './opfs.ts';
 import { baseName, joinPath, normalizePath, parentOf, uniqueName } from './paths.ts';
 import { Explorer } from './explorer.ts';
 import { filesUsage } from './usage.ts';
@@ -17,7 +17,7 @@ import {
   planOpen,
   type SiblingFile,
 } from './select.ts';
-import { extractZip, planZip, scanFolder } from './ops.ts';
+import { extractZip, planZip, roomProblem, scanFolder } from './ops.ts';
 import type { FileDlgAnswer, FileDlgItem, FileDlgRequest } from '../engine/filedlg.ts';
 
 export interface EngineDialogRecord {
@@ -29,6 +29,9 @@ export interface EngineDialogRecord {
   unpackedZip: string | null;
   at: number;
 }
+
+/** the browser refused a write the answer needed: the engine is answered with a failure, and the person is told through the engine's notice (WEB-07, storage-notice.ts) */
+const refusal = (reason: string): FileDlgAnswer => ({ ok: false, reason, storage: true });
 
 export class EngineFiles {
   private fsP: Promise<OpfsFs> | null = null;
@@ -99,8 +102,10 @@ export class EngineFiles {
             void this.answer(id, ex, fs, config.mode, r.paths, r.filterIndex + 1, r.replace).then((a) => {
               if (!disposed) {
                 if (a) {
-                  filesUsage.c.engine.answered++;
-                  if (a.ok) filesUsage.engineAnswer(a.items);
+                  if (a.ok) {
+                    filesUsage.c.engine.answered++;
+                    filesUsage.engineAnswer(a.items);
+                  } else filesUsage.fail(a.reason ?? '');
                   answered = true;
                   done(a);
                 } else {
@@ -140,7 +145,7 @@ export class EngineFiles {
     this.pendingSaves.clear();
   }
 
-  /** the paths the person chose -> the answer, or null when it cannot be given (the window then says why and stays open) */
+  /** the paths the person chose -> the answer, or null when it cannot be given (the window then says why and stays open); a write the browser refuses is a failure answer (refusal) */
   private async answer(
     id: number,
     ex: Explorer,
@@ -231,13 +236,27 @@ export class EngineFiles {
         const stem = baseName(zipPath).replace(/\.zip$/i, '');
         const dest = joinPath(dir, uniqueName(stem, await fs.names(dir)));
         const plan = await planZip(blob);
-        const res = await ex.withProgress((ctx) => extractZip(ctx, dest, blob, plan), 'unpack zip');
+        const short = roomProblem(plan.totalBytes, await freeRoom());
+        if (short) return refusal(short);
+        // a write the browser refuses is the answer's failure, whether it is thrown (the folder) or reported for an entry (extractZip's refused)
+        let refused = null as string | null;
+        const res = await ex.withProgress(async (ctx) => {
+          try {
+            return await extractZip(ctx, dest, blob, plan);
+          } catch (err) {
+            if (!refusedByBrowser(err)) throw err;
+            refused = describeError(err);
+            return undefined;
+          }
+        }, 'unpack zip');
+        if (refused !== null) return refusal(refused);
         // undefined: the unpack failed and the window's status line already says why (a refused zip is not a cancel)
         if (res === undefined) return null;
         if (res.cancelled) {
           ex.say('Unpacking was cancelled.', true);
           return null;
         }
+        if (res.refused !== undefined) return refusal(res.refused);
         if (res.failed.length > 0)
           this.log(
             'warn',

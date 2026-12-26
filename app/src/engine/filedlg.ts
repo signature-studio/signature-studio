@@ -31,8 +31,11 @@ export interface FileDlgItem {
   /** The OPFS picker selected an existing file as the Save target. */
   replace?: true;
 }
-/** typeIndex (decision 0216): the file type the person picked in the page's window, 1-based; an older bundle ignores it */
-export type FileDlgAnswer = { ok: false; reason?: string } | { ok: true; items: FileDlgItem[]; typeIndex?: number };
+/** typeIndex (decision 0216): the file type the person picked in the page's window, 1-based; an older bundle ignores it.
+ * storage (WEB-07): the browser refused a write the answer needed (no room, no permission): the Worker tells the person through the engine's notice (storage-notice.ts); the engine is cancelled as for any refusal */
+export type FileDlgAnswer =
+  | { ok: false; reason?: string; storage?: true }
+  | { ok: true; items: FileDlgItem[]; typeIndex?: number };
 
 export const FOS_PICKFOLDERS = 0x20;
 export const FOS_ALLOWMULTISELECT = 0x200;

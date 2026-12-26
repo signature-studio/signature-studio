@@ -2,7 +2,7 @@
 // cancel, and one question per operation when a name is already taken. The browser APIs are only used through OpfsFs and the Blob / stream types, so a test in Chrome drives these functions directly.
 import { Zip, ZipDeflate, ZipPassThrough } from 'fflate';
 import { baseName, extOf, formatBytes, joinPath, normalizePath, safeRelative, uniqueName } from './paths.ts';
-import { freeRoom, type FsEntry, OpfsFs } from './opfs.ts';
+import { freeRoom, type FsEntry, OpfsFs, refusedByBrowser } from './opfs.ts';
 import { FolderFit } from './select.ts';
 import {
   crc32Update,
@@ -42,6 +42,8 @@ export interface OpResult {
   renamed: [string, string][];
   bytes: number;
   cancelled: boolean;
+  /** set only when the browser refused a write (refusedByBrowser): the first such reason. The engine's answer is a failure for it (WEB-07) */
+  refused?: string;
 }
 
 export const newResult = (): OpResult => ({
@@ -239,6 +241,8 @@ export async function extractZip(
   const made: string[] = [];
   /** a removal that fails leaves its part of the unpack in the folder: it is kept here and reported, never dropped (a file that was never written has nothing to remove) */
   const stuck: { path: string; reason: string }[] = [];
+  /** the first write the browser refused (no room, no permission); it is the result's `refused` */
+  let refused: string | undefined;
   /** a stuck path is reported as the other failures are: relative to the unpack's folder, as the archive names it */
   const within = (p: string): string => (p.startsWith(destDir + '/') ? p.slice(destDir.length + 1) : p);
   const tidy = (p: string): Promise<void> =>
@@ -316,6 +320,7 @@ export async function extractZip(
       } catch (err) {
         if (err instanceof Cancelled || err instanceof ZipLimitError) throw err;
         result.failed.push({ path: e.name, reason: describe(err) });
+        if (refused === undefined && refusedByBrowser(err)) refused = describe(err);
       }
       done++;
       ctx.progress({ label: e.name, done, total, bytes, totalBytes: p.totalBytes });
@@ -337,6 +342,7 @@ export async function extractZip(
     }
   }
   result.failed.push(...stuck);
+  if (refused !== undefined) result.refused = refused;
   result.bytes = bytes;
   return result;
 }

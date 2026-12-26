@@ -891,6 +891,8 @@ function armInputWait(): void {
 // The engine is suspended in Show() while the page asks the person; only OPFS metadata is passed back to the guest.
 function onFileDlgAnswer(id: number, answer: FileDlgAnswer): void {
   if (!fruity) return;
+  // WEB-07: a write the browser refused while the page answered is the person's notice too (the engine shows it at its next idle); the engine gets the cancel either way
+  if (!answer.ok && answer.storage) storageFault(answer.reason ?? 'the browser refused a write');
   const taken = fruity.answerFileDlg(id, answer);
   mark('filedlg_answer', { id, taken, ok: answer.ok });
   if (!taken) log('warn', `the page answered file dialog ${id}, which the engine is not waiting for`);
