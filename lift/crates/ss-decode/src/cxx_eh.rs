@@ -18,8 +18,10 @@
 //!
 //! Only the reads of `.pdata` and of the UNWIND_INFO are errors. A handler is a C++ handler when some function of it has a FuncInfo
 //! magic at its handler data; the handler data of any other handler (the scope tables of `seh`, for example) is not read here. A
-//! function of a C++ handler whose FuncInfo is unreadable is listed in `unresolved`. EH4 (`__CxxFrameHandler4`) is not read, and
-//! nothing here is connected to `seh::landings` or to the code generator (that is #3042).
+//! function of a C++ handler whose FuncInfo cannot be read (its handler data is outside the image, or the RVA it holds is not a
+//! FuncInfo) is listed in `unresolved`. EH4 (`__CxxFrameHandler4`) is not read. `seh::landings` takes the continuations of the C++
+//! handlers into its `by_func` and lists `unresolved` in `cxx_unresolved`; catch execution and destructor unwinding are not done here
+//! (#3042).
 
 use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
@@ -51,10 +53,15 @@ pub struct CxxCatches {
     pub by_func: BTreeMap<u64, Vec<u64>>,
     /// The FuncInfos and catches that were not resolved, in `.pdata` order.
     pub unresolved: Vec<Unresolved>,
+    /// The RVAs of the C++ handlers: some function of each has a FuncInfo magic at its handler data.
+    pub handlers: BTreeSet<u32>,
 }
 
 /// The continuations of each catch funclet (by its RVA), read once: the VAs, or the reason there are none.
 type Memo = BTreeMap<u32, Result<Vec<u64>, String>>;
+
+/// The functions that name one handler, each with the FuncInfo RVA its handler data holds (or the reason it holds none).
+type HandlerGroup = Vec<(RuntimeFunction, Result<u32, String>)>;
 
 /// The catch continuations of every function whose UNWIND_INFO names a C++ FuncInfo handler. Only the reads of `.pdata` and of the
 /// UNWIND_INFO are errors; every FuncInfo or catch that cannot be read is listed in `unresolved`.
@@ -64,9 +71,9 @@ pub fn catch_landings(pe: &Pe<'_>) -> Result<CxxCatches, String> {
     for rf in &rfs {
         funcs.entry(rf.begin_rva).or_insert(*rf);
     }
-    // The functions that name a handler, grouped by the handler RVA, with the RVA that their handler data holds. A chained piece
-    // has no handler (the handler is in its primary entry).
-    let mut by_handler: BTreeMap<u32, Vec<(RuntimeFunction, u32)>> = BTreeMap::new();
+    // The functions that name a handler, grouped by the handler RVA, with their FuncInfo (the RVA their handler data holds, when it
+    // is a FuncInfo). A chained piece has no handler (the handler is in its primary entry).
+    let mut by_handler: BTreeMap<u32, HandlerGroup> = BTreeMap::new();
     for rf in &rfs {
         let ui = pe
             .unwind_info(rf.unwind_rva)
@@ -84,22 +91,25 @@ pub fn catch_landings(pe: &Pe<'_>) -> Result<CxxCatches, String> {
             })?;
         let fi = pe
             .slice_at_rva(data, 4)
-            .map_err(|e| format!("unwind info {:#x}: handler data: {e}", rf.unwind_rva))?;
-        by_handler.entry(h).or_default().push((*rf, le32(fi, 0)));
+            .map(|b| le32(b, 0))
+            .map_err(|e| format!("unwind info {:#x}: handler data: {e}", rf.unwind_rva))
+            .and_then(|fi| funcinfo_magic(pe, fi).map(|_| fi));
+        by_handler.entry(h).or_default().push((*rf, fi));
     }
     let mut out = CxxCatches::default();
     let mut memo = Memo::new();
-    for group in by_handler.values() {
+    for (&h, group) in &by_handler {
         // a handler that no function gives a FuncInfo magic is not a C++ handler: nothing of it is read here
-        if !group.iter().any(|&(_, fi)| funcinfo_magic(pe, fi).is_ok()) {
+        if group.iter().all(|(_, fi)| fi.is_err()) {
             continue;
         }
-        for &(rf, fi) in group {
-            match funcinfo_magic(pe, fi) {
-                Ok(_) => read_function(pe, &funcs, &mut memo, rf, fi, &mut out),
+        out.handlers.insert(h);
+        for (rf, fi) in group {
+            match fi {
+                Ok(fi) => read_function(pe, &funcs, &mut memo, *rf, *fi, &mut out),
                 Err(reason) => out
                     .unresolved
-                    .push(unresolved(pe.rva_to_va(rf.begin_rva), None, reason)),
+                    .push(unresolved(pe.rva_to_va(rf.begin_rva), None, reason.clone())),
             }
         }
     }

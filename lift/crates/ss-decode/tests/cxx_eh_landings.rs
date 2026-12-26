@@ -1,10 +1,12 @@
 //! `ss_decode::cxx_eh::catch_landings` on synthetic PE images: the layout of `msvc_common` with the FuncInfo, the try-block map and the
-//! handler types written into `.rdata`. The funclets are hand-made code; the shapes of real MSVC funclets are not checked here.
+//! handler types written into `.rdata`. The funclets are hand-made code; the shapes of real MSVC funclets are not checked here. The
+//! tests at the end read the same images through `ss_decode::seh::landings`, which takes the catch continuations as landings.
 
 mod msvc_common;
 
 use msvc_common::{Img, IB, UNW_PLAIN};
 use ss_decode::cxx_eh::{catch_landings, CxxCatches};
+use ss_decode::seh::landings;
 use ss_pe::Pe;
 
 const MAGIC: u32 = 0x1993_0522;
@@ -19,6 +21,11 @@ const TRYMAP: u32 = 0x2040;
 const HANDLERS: u32 = 0x2080;
 const UNWIND: u32 = 0x2100;
 const UNWIND2: u32 = 0x2110;
+const UNWIND3: u32 = 0x2140;
+/// A Delphi or MSVC scope-table handler, and the functions that name it (see `with_cxx_parent`).
+const HANDLER2: u32 = 0x1600;
+const SECOND: u32 = 0x1020;
+const THIRD: u32 = 0x1060;
 
 fn va(rva: u32) -> u64 {
     IB + rva as u64
@@ -34,6 +41,16 @@ fn lea_ret(at: u32, target: u32) -> Vec<u8> {
 
 fn words(ws: &[u32]) -> Vec<u8> {
     ws.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// An UNWIND_INFO (version 1, UNW_FLAG_EHANDLER, no codes) whose handler is `handler` and whose handler data is the scope table `scopes`.
+fn unwind_with_scopes(handler: u32, scopes: &[[u32; 4]]) -> Vec<u8> {
+    let mut v = vec![0x09, 0, 0, 0];
+    v.extend(words(&[handler, scopes.len() as u32]));
+    for s in scopes {
+        v.extend(words(s));
+    }
+    v
 }
 
 /// The FuncInfo at `FUNCINFO` (one try block at `TRYMAP`), the try block (`catches` handlers at `HANDLERS`, each one's `dispOfHandler`
@@ -252,4 +269,137 @@ fn an_unreadable_unwind_info_is_an_error() {
         vec![],
     );
     assert!(read(&img).is_err());
+}
+
+/// A function of a mixed image (see `with_cxx_parent`): its RUNTIME_FUNCTION [begin, begin + code.len()), its UNWIND_INFO `unwind_bytes`
+/// at the RVA `unwind` in `.rdata`, and its code.
+struct Extra {
+    begin: u32,
+    unwind: u32,
+    unwind_bytes: Vec<u8>,
+    code: Vec<u8>,
+}
+
+/// The C++ parent of `one_parent` (its catch funclet FUNCLET continues at PARENT + 8), beside the functions `extra`.
+fn with_cxx_parent(extra: &[Extra]) -> Vec<u8> {
+    let mut pdata = vec![(PARENT, PARENT + 0x20, UNWIND), (FUNCLET, FUNCLET + 8, UNW_PLAIN)];
+    let mut text = vec![(PARENT, vec![0x90; 0x20]), (FUNCLET, lea_ret(FUNCLET, PARENT + 8))];
+    let mut rdata = cxx_tables(MAGIC, &[FUNCLET]);
+    rdata.push((UNWIND, unwind_with_handler(FUNCINFO)));
+    for e in extra {
+        pdata.push((e.begin, e.begin + e.code.len() as u32, e.unwind));
+        text.push((e.begin, e.code.clone()));
+        rdata.push((e.unwind, e.unwind_bytes.clone()));
+    }
+    image(&pdata, text, rdata)
+}
+
+#[test]
+fn a_catch_continuation_is_an_except_landing_of_seh_landings() {
+    let img = one_parent(MAGIC, &[FUNCLET], &[(FUNCLET, lea_ret(FUNCLET, PARENT + 8))]);
+    let pe = Pe::parse(&img).unwrap();
+    let l = landings(&pe).unwrap();
+    assert_eq!(l.by_func[&va(PARENT)], vec![va(PARENT + 8)]);
+    assert_eq!(l.handlers.iter().copied().collect::<Vec<_>>(), vec![HANDLER]);
+    assert!(l.skipped_handlers.is_empty());
+    assert!(l.cxx_unresolved.is_empty());
+}
+
+/// The catch that continues outside the parent is unresolved: it gives no landing, and its reason is kept in `cxx_unresolved`. The
+/// other catch of the same function keeps its landing.
+#[test]
+fn an_unresolved_catch_gives_no_seh_landing_and_keeps_its_reason() {
+    let img = one_parent(
+        MAGIC,
+        &[FUNCLET, FUNCLET2],
+        &[
+            (FUNCLET, lea_ret(FUNCLET, PARENT + 8)),
+            (FUNCLET2, lea_ret(FUNCLET2, OTHER)),
+        ],
+    );
+    let pe = Pe::parse(&img).unwrap();
+    let l = landings(&pe).unwrap();
+    assert_eq!(l.by_func[&va(PARENT)], vec![va(PARENT + 8)]);
+    assert_eq!(l.landing_vas().len(), 1);
+    assert_eq!(l.cxx_unresolved.len(), 1, "{:?}", l.cxx_unresolved);
+    assert_eq!(l.cxx_unresolved[0].func, va(PARENT));
+    assert_eq!(l.cxx_unresolved[0].handler, Some(va(FUNCLET2)));
+    assert!(l.skipped_handlers.is_empty());
+}
+
+#[test]
+fn a_cxx_handler_beside_a_delphi_handler_keeps_both_landings() {
+    let img = with_cxx_parent(&[Extra {
+        begin: SECOND,
+        unwind: UNWIND2,
+        unwind_bytes: unwind_with_scopes(HANDLER2, &[[SECOND, SECOND + 8, 2, SECOND + 4]]),
+        code: vec![0x90; 0x10],
+    }]);
+    let pe = Pe::parse(&img).unwrap();
+    let l = landings(&pe).unwrap();
+    assert_eq!(l.by_func[&va(PARENT)], vec![va(PARENT + 8)]);
+    assert_eq!(l.by_func[&va(SECOND)], vec![va(SECOND + 4)]);
+    assert_eq!(l.handlers.iter().copied().collect::<Vec<_>>(), vec![HANDLER, HANDLER2]);
+    assert!(l.skipped_handlers.is_empty());
+    assert!(l.cxx_unresolved.is_empty());
+}
+
+/// A handler that neither reading takes (its handler data is a count far beyond any scope table and an RVA outside the image) is
+/// skipped beside a C++ handler, and the C++ landing is kept.
+#[test]
+fn a_handler_that_no_reading_takes_is_skipped_beside_a_cxx_handler() {
+    let mut unwind = vec![0x09, 0, 0, 0];
+    unwind.extend(words(&[HANDLER2, 0x7000_0000]));
+    let img = with_cxx_parent(&[Extra {
+        begin: SECOND,
+        unwind: UNWIND2,
+        unwind_bytes: unwind,
+        code: vec![0x90; 0x10],
+    }]);
+    let pe = Pe::parse(&img).unwrap();
+    let l = landings(&pe).unwrap();
+    assert_eq!(l.by_func.keys().copied().collect::<Vec<_>>(), vec![va(PARENT)]);
+    assert_eq!(l.handlers.iter().copied().collect::<Vec<_>>(), vec![HANDLER]);
+    assert_eq!(l.skipped_handlers.iter().copied().collect::<Vec<_>>(), vec![HANDLER2]);
+}
+
+/// The Delphi reading of SECOND's scope takes f2 = SECOND + 8 (a zero dword in its own code) as an `on` table with no entries, and
+/// the MSVC reading takes it as a filter with the landing SECOND + 4. The two readings differ, which is still an error beside a C++
+/// handler.
+#[test]
+fn a_delphi_and_msvc_disagreement_is_still_an_error_beside_a_cxx_handler() {
+    let mut code = vec![0x90; 8];
+    code.extend([0, 0, 0, 0]);
+    let img = with_cxx_parent(&[Extra {
+        begin: SECOND,
+        unwind: UNWIND2,
+        unwind_bytes: unwind_with_scopes(HANDLER2, &[[SECOND, SECOND + 8, SECOND + 8, SECOND + 4]]),
+        code,
+    }]);
+    let pe = Pe::parse(&img).unwrap();
+    let e = landings(&pe).unwrap_err();
+    assert!(e.contains("different landings"), "{e}");
+}
+
+/// Two functions under HANDLER2: SECOND reads, and THIRD's scope has an `on` table offset past the 32-bit space, which no reading takes.
+/// A recognized handler with a failing function is an error, beside a C++ handler too.
+#[test]
+fn a_corrupt_delphi_table_is_still_an_error_beside_a_cxx_handler() {
+    let img = with_cxx_parent(&[
+        Extra {
+            begin: SECOND,
+            unwind: UNWIND2,
+            unwind_bytes: unwind_with_scopes(HANDLER2, &[[SECOND, SECOND + 8, 2, SECOND + 4]]),
+            code: vec![0x90; 0x10],
+        },
+        Extra {
+            begin: THIRD,
+            unwind: UNWIND3,
+            unwind_bytes: unwind_with_scopes(HANDLER2, &[[THIRD, THIRD + 8, 0xffff_ffff, 0]]),
+            code: vec![0x90; 0x10],
+        },
+    ]);
+    let pe = Pe::parse(&img).unwrap();
+    let e = landings(&pe).unwrap_err();
+    assert!(e.contains("handler 0x1600"), "{e}");
 }
