@@ -405,11 +405,12 @@ try {
   //     実物の DLL は置けないので、表の綴りと一時の PE(SizeOfImage は 0x10000 × (i + 1))で作る
   const SLICER = 'Plugins\\Fruity\\Generators\\Fruity Slicer 2\\engine_x64.dll';
   const slicerPe = pe(FFMPEG.length + 2);
-  const slicerLine = `${createHash('sha256').update(slicerPe).digest('hex')}\t${slicerPe.length}\t${0x10000 * (FFMPEG.length + 3)}\t${SLICER}`;
+  const slicerLine = `${createHash('sha256').update(slicerPe).digest('hex')}\t${slicerPe.length}\t${0x10000 * (FFMPEG.length + 3)}\t${SLICER}\t0x20b`;
   const slicerRun = sizeRun(null, { plugin: { guest: SLICER, bytes: slicerPe } });
   ok('image-sizes(#3139): host に無く host-extra/plugins に在る plugin-classes の行は、標準出力に実測の行として出る。木に無い行は従来どおり left out',
     [slicerRun.status, slicerRun.out.split('\n').includes(slicerLine), slicerRun.err.includes(`left out (no DLL of the tree): ${SLICER}`), slicerRun.err.includes(`left out (no DLL of the tree): ${ABSENT}`)],
     [0, true, false, true]);
+  ok('image-sizes(#3048): 見出しは magic 列を持つ(ss-build の内蔵の行は magic 0x20b の PE32+ だけを取る)', full.out.split('\n')[0], 'sha256\tsize\tSizeOfImage\tguest\tmagic');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
@@ -482,6 +483,97 @@ ok(
   [...shaOfKey].filter(([key, sha]) => !baseRows.some((r) => r.key === key) && !tableShas.has(sha)).map(([key]) => key),
   [],
 );
+
+// 12. 内蔵 DLL の自動発見(Issue #3048, B3-1): lift/plugins の行が無い Plugins\Fruity の DLL は、ss-build(plugins.rs の builtin_rows)が行にする。
+//     ここでは同じ規則で候補を数え、キーを lift/crates/ss-build/tests/builtin_keys.txt(Rust の試験も読む)と照らす。各候補は SizeOfImage の行を持ち、lift/plugins の行と guest が重ならず、キーは一意。
+//     realmods.list: plugins.rs は引数 @/data/seed/realmods.list を入れ、lift/harness/two/main_two.c は @ の項目をレスポンスファイルとして読む。
+{
+  const table = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8').split('\n').filter((l) => l.trim() && !l.startsWith('#')).slice(1).map((l) => l.split('\t'));
+  const folderGuests = new Set();
+  for (const folder of fs.readdirSync(path.join(ROOT, 'lift/plugins'))) {
+    const tsv = path.join(ROOT, 'lift/plugins', folder, 'plugin.tsv');
+    if (!fs.existsSync(tsv)) continue;
+    for (const l of fs.readFileSync(tsv, 'utf8').split('\n').filter((x) => x.trim() && !x.startsWith('#')).slice(1)) folderGuests.add(l.split('\t')[1].toLowerCase());
+  }
+  const deferred = new Set(table('inputs/vfx-deferred.tsv').map((f) => f[0].toLowerCase()));
+  const fixedExtracted = new Set(
+    fs.readFileSync(path.join(ROOT, 'ci/extract-dlls.tsv'), 'utf8').split('\n').filter((l) => l && !l.startsWith('#')).map((l) => l.split('\t'))
+      .filter((f) => f.length >= 2 && !f[1].startsWith('plugins/')).map((f) => f[0].toLowerCase()),
+  );
+  const sizeShas = new Set(table('inputs/plugin-image-sizes.tsv').map((f) => f[0]));
+  const magicOf = new Map(table('inputs/plugin-image-sizes.tsv').map((f) => [f[0], f[4]]));
+  const dirOf = (guest) => guest.slice(0, guest.lastIndexOf('\\')).toLowerCase();
+  const classes = table('inputs/plugin-classes.tsv');
+  const unitLeftOut = new Set(classes.filter((f) => f[7] === '要' || f[7] === '既存' || magicOf.get(f[2]) === '0x10b').map((f) => dirOf(f[0])));
+  const candidates = classes.filter((f) => {
+    const low = f[0].toLowerCase();
+    const parts = f[0].split('\\');
+    if (!low.startsWith('plugins\\fruity\\') || parts.length !== 5) return false;
+    if (deferred.has(low) || folderGuests.has(low) || fixedExtracted.has(parts[4].toLowerCase()) || unitLeftOut.has(dirOf(f[0]))) return false;
+    return f[7] === '不要';
+  });
+  const keyOf = (f) => {
+    const parts = f[0].split('\\');
+    return `${parts[2].toLowerCase()}.${parts[3].toLowerCase().replace(/ /g, '-')}.${parts[4].toLowerCase().replace(/[^a-z0-9._-]/g, '_')}`;
+  };
+  const golden = fs.readFileSync(path.join(ROOT, 'lift/crates/ss-build/tests/builtin_keys.txt'), 'utf8').split('\n').filter(Boolean);
+  ok('自動発見: 候補のキーは builtin_keys.txt と一致する(Rust の builtin_rows と同じ規則)', candidates.map(keyOf).sort(), golden);
+  ok('自動発見: 既存 と 要 の DLL は候補に入らない(hook の行は plugin.tsv の行: ADR-018、L-141)', candidates.filter((f) => f[7] !== '不要').map((f) => f[0]), []);
+  ok('自動発見: 候補の PE は 0x20b(PE32+)で、そのフォルダに 要 や PE32 の DLL は無い', candidates.filter((f) => magicOf.get(f[2]) !== '0x20b' || unitLeftOut.has(dirOf(f[0]))).map((f) => f[0]), []);
+  ok('自動発見: 候補の SizeOfImage は inputs/plugin-image-sizes.tsv に在る', candidates.filter((f) => !sizeShas.has(f[2])).map((f) => f[0]), []);
+  ok('自動発見: 候補の guest は lift/plugins の行と重ならない(上書きが優先)', candidates.filter((f) => folderGuests.has(f[0].toLowerCase())).map((f) => f[0]), []);
+  ok('自動発見: 候補のキーは一意', candidates.length - new Set(candidates.map(keyOf)).size, 0);
+  // 非重複ベース(#3048): inputs/plugin-bases.tsv の既存行(固定)は 64 KiB 境界で、前の行と重ならない。候補の base は ss-build が表の末尾の後に決める(その試験は Rust 側)
+  const ALIGN = 0x10000n;
+  const recorded = table('inputs/plugin-bases.tsv').map((f) => ({ key: f[0], base: BigInt(f[1]), size: BigInt(f[2]) })).sort((a, b) => (a.base < b.base ? -1 : a.base > b.base ? 1 : 0));
+  ok('非重複ベース: 既存行の base は 64 KiB 境界', recorded.filter((r) => r.base % ALIGN !== 0n).map((r) => r.key), []);
+  ok('非重複ベース: 既存行の aligned_size は 64 KiB の倍数', recorded.filter((r) => r.size % ALIGN !== 0n).map((r) => r.key), []);
+  ok('非重複ベース: 既存行は前の行と重ならない(base + aligned_size <= 次の base)', recorded.filter((r, i) => i > 0 && recorded[i - 1].base + recorded[i - 1].size > r.base).map((r) => r.key), []);
+  ok('非重複ベース: 既存行の content_key は一意', recorded.length - new Set(recorded.map((r) => r.key)).size, 0);
+  const builtinPrefixes = fs.readFileSync(path.join(ROOT, 'ci/plugin-builtin-prefixes.txt'), 'utf8').split(/\r?\n/).filter(Boolean).map((p) => p.toLowerCase());
+  const inBuiltin = (guest) => builtinPrefixes.some((p) => (p.endsWith('\\') ? guest.toLowerCase().startsWith(p) : guest.toLowerCase() === p));
+  ok('自動発見: 候補の guest は ci/plugin-builtin-prefixes.txt の内に在る(抽出の接頭辞に入り、host-extra/plugins に取り出される)', candidates.filter((f) => !inBuiltin(f[0])).map((f) => f[0]), []);
+  // realmods.list(#3048): seed pack に格納し、main_two.c は response_file_add で @ の項目を読む。
+  const rsText = fs.readFileSync(path.join(ROOT, 'lift/crates/ss-build/src/plugins.rs'), 'utf8');
+  const mainTwo = fs.readFileSync(path.join(ROOT, 'lift/harness/two/main_two.c'), 'utf8');
+  const responseFile = fs.readFileSync(path.join(ROOT, 'lift/harness/two/response_file.h'), 'utf8');
+  ok('realmods.list: plugins.rs の定数は realmods.list で、引数は :@/data/seed/ の形', [rsText.includes('const REALMODS_LIST: &str = "realmods.list";'), rsText.includes('":@/data/seed/{REALMODS_LIST}"')], [true, true]);
+  ok('realmods.list: generate が OUT_DIR へ書き、seed.args の --extra で seed pack に入れる', [rsText.includes('write(&format!("{OUT_DIR}/{REALMODS_LIST}"), &realmods_list(&pairs))'), rsText.includes('"--extra\\n{OUT_DIR}/{REALMODS_LIST}\\n"'), /--lazy-file[^\n]*REALMODS_LIST/.test(rsText)], [true, true, false]);
+  ok('realmods.list: main_two.c は response_file_add で @ の項目を読み、response_file.h は入れ子の @ を拒む', [mainTwo.includes('response_file_add(tok + 1, rpath, &nreal, MAIN_REAL_MAX)'), responseFile.includes('names another response file')], [true, true]);
+
+  // (C) 実行: response_file_add(lift/harness/two/response_file.h)を、自己検査(response_file_selftest.c)を cc で作って走らせる。全 13 件が ok で終了コードは 0
+  const rfTmp = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-pr-rf-'));
+  try {
+    const list = '/data/foo.12340000.dll\n/data/bar.12350000.dll\n';
+    const listPath = path.join(rfTmp, 'realmods.list');
+    const seedTsv = path.join(rfTmp, 'seed.tsv');
+    const seedPath = path.join(rfTmp, 'seed.bin');
+    fs.writeFileSync(listPath, list);
+    fs.writeFileSync(seedTsv, '');
+    const seedRun = spawnSync(process.execPath, [path.join(ROOT, 'app/scripts/pack-seed.mjs'), '--root', rfTmp, '--tsv', seedTsv, '--extra', listPath, '--out', seedPath], { encoding: 'utf8' });
+    ok('realmods.list: seed pack の作成が成功する', seedRun.status, 0);
+    if (seedRun.status === 0) {
+      const pack = fs.readFileSync(seedPath);
+      const dataStart = 12 + pack.readUInt32LE(8);
+      const { files } = JSON.parse(pack.toString('utf8', 12, dataStart));
+      const entry = files.find((file) => file.path === 'seed/realmods.list');
+      ok('realmods.list: seed pack 内のパスと内容がレスポンスファイルに一致する',
+        entry && pack.toString('utf8', dataStart + entry.offset, dataStart + entry.offset + entry.size), list);
+    }
+    const rfBin = path.join(rfTmp, 'response_file_selftest');
+    const rfBuild = spawnSync('cc', ['-std=c11', '-Wall', '-Wextra', '-Werror', '-I', path.join(ROOT, 'lift/harness/two'), path.join(ROOT, 'lift/harness/two/response_file_selftest.c'), '-o', rfBin], { encoding: 'utf8' });
+    ok('realmods.list (C): 自己検査は cc で作れる(警告も誤り)', rfBuild.status, 0);
+    const rfDir = path.join(rfTmp, 'files');
+    fs.mkdirSync(rfDir);
+    const rfRun = rfBuild.status === 0 ? spawnSync(rfBin, [rfDir], { encoding: 'utf8' }) : { status: -1, stdout: '' };
+    const rfLines = rfRun.stdout.split('\n').filter(Boolean);
+    ok('realmods.list (C): 自己検査の全件が ok で、終了コードは 0(LF・CRLF・末尾の改行無し・空行・入れ子の @・512 件・513 件・4 KiB 超・追記・無い file・読めない file)',
+      [rfRun.status, rfLines.filter((l) => !l.startsWith('ok'))], [0, []]);
+    ok('realmods.list (C): 自己検査は 13 件を走らせた(件数が減れば試験が消えたことになる)', rfLines.length, 13);
+  } finally {
+    fs.rmSync(rfTmp, { recursive: true, force: true });
+  }
+}
 
 if (failed) {
   console.log(`FAIL ${failed} 件`);

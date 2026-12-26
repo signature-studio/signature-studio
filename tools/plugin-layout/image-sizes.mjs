@@ -15,7 +15,8 @@
 // Issue #2894: first extract the locked external installers with
 //   node tools/external-inputs/extract.mjs lift/out-app/external lift/out-app/external-vst3
 // Vital and OTT (Issue #2949) are measured from that staging tree, with the file size, SHA-256 and SizeOfImage from inputs/external-plugins.tsv.
-// Output (stdout): one row per matched DLL: SHA-256, file size, SizeOfImage (the PE optional header), and the installer path.
+// Output (stdout): one row per matched DLL: SHA-256, file size, SizeOfImage (the PE optional header), the installer path, and the optional
+// header magic (0x20b PE32+, 0x10b PE32: ss-build's built-in rows take the PE32+ ones only, plugins.rs).
 // Nothing is written except stdout. Exit code 0 on success, 1 when a matched file is not a PE or a required DLL is not in the tree, 2 on a usage error.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -63,6 +64,11 @@ function sizeOfImage(data) {
   return data.readUInt32LE(opt + 56);
 }
 
+/** the optional header magic of a PE file whose SizeOfImage sizeOfImage read: 0x20b (PE32+) or 0x10b (PE32), as the table writes it */
+function magicOf(data) {
+  return `0x${data.readUInt16LE(data.readUInt32LE(0x3c) + 24).toString(16)}`;
+}
+
 function* files(dir) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, e.name);
@@ -87,7 +93,7 @@ for (const [dir, wanted] of [[host, () => true], [hostExtra, (r) => r.required],
       process.stderr.write(`image-sizes: ${hit.guest}: ${image}\n`);
       process.exit(1);
     }
-    found.set(sha, { size, image, guest: hit.guest });
+    found.set(sha, { size, image, magic: magicOf(data), guest: hit.guest });
   }
 }
 
@@ -102,7 +108,7 @@ for (const e of externals) {
     throw new Error(`image-sizes: ${e.row.guest}: PE SizeOfImage ${measured}; inventory ${e.image}`);
   }
   rows.push(e.row);
-  found.set(e.row.sha, { size: e.row.size, image: measured, guest: e.row.guest });
+  found.set(e.row.sha, { size: e.row.size, image: measured, magic: magicOf(data), guest: e.row.guest });
 }
 
 const missing = rows.filter((r) => !found.has(r.sha));
@@ -112,9 +118,9 @@ if (absent.length) {
   process.exit(1);
 }
 for (const r of missing) process.stderr.write(`image-sizes: left out (no DLL of the tree): ${r.guest}\n`);
-process.stdout.write('sha256\tsize\tSizeOfImage\tguest\n');
+process.stdout.write('sha256\tsize\tSizeOfImage\tguest\tmagic\n');
 for (const r of rows) {
   const f = found.get(r.sha);
   if (!f) continue;
-  process.stdout.write(`${r.sha}\t${f.size}\t${f.image}\t${r.guest}\n`);
+  process.stdout.write(`${r.sha}\t${f.size}\t${f.image}\t${r.guest}\t${f.magic}\n`);
 }
