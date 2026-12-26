@@ -54,8 +54,8 @@ import { reloadStopNote } from './stop-note.ts';
 import { MidiDevices } from './midi-devices.ts';
 import { recentAfterOpen, recentListOf } from './recent.ts';
 import { readGuestText } from './guest-text.ts';
-import { frameRateLabel, putGuestFrameRate, readFrameRateCaption } from './guest-frame-rate.ts';
-import { cpuLoadCaption } from './guest-cpu-load.ts';
+import { frameRateLabel, putGuestFrameRate, readFrameRateCaption, readFrameRateView } from './guest-frame-rate.ts';
+import { cpuLoadCaption, readCpuLoadHistory } from './guest-cpu-load.ts';
 import { setAsioStatsReader, stopAudioReport, type AsioStatsSnapshot } from '../audio/worker-hook.ts'; // decision 0175: listens for { cmd: 'audio-init' } (the page sends it)
 
 declare const self: DedicatedWorkerGlobalScope;
@@ -790,6 +790,7 @@ function answerInline(): void {
 function reportIdle(n: number, nowTicks: number, nextTicks: number, busyMs: number | null, abs: number): void {
   if (!reports.idle(n, abs)) return;
   const caps = { input: driver !== null, appview: fruity?.hasAppView ?? false, display: fruity?.hasDisplay ?? false };
+  const memory = frameRateMemory();
   post({
     t: 'idle',
     n,
@@ -804,6 +805,7 @@ function reportIdle(n: number, nowTicks: number, nextTicks: number, busyMs: numb
     memBytes: curMemory()?.buffer.byteLength,
     dwm: fruity?.dwmFlushes() ?? null,
     ...(fruity?.hostFileStats ? { hostFiles: fruity.hostFileStats } : {}),
+    ...(memory ? { view: { frameRate: readFrameRateView(memory), cpuLoad: readCpuLoadHistory(memory) } } : {}),
   });
 }
 

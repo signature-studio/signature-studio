@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { cpuLoadCaption } from '../../src/engine/guest-cpu-load.ts';
+import { cpuLoadCaption, readCpuLoadHistory } from '../../src/engine/guest-cpu-load.ts';
 
 const TOOLBAR_SLOT = 0x15e2eb8;
 const HOLDER = 0x16ba6d0;
 const TOOLBAR = 0x20000;
 const GAUGE = 0x30000;
 const TEXT = 0x40020;
-const SIZE = 0x1800000;
+const HISTORY_SLOT = 0x193fbb0;
+const HISTORY_NEXT = 0x193fb78;
+const HISTORY = 0x50000;
+const SIZE = 0x1940000;
 
 function put64(mem: DataView, at: number, value: number): void {
   mem.setUint32(at, value, true);
@@ -54,5 +57,66 @@ describe('the CPU Load caption (the gauge ValueText of the top bar)', () => {
 
   it('gives null when the toolbar slot is empty', () => {
     expect(cpuLoadCaption(new DataView(new ArrayBuffer(SIZE)))).toBeNull();
+  });
+});
+
+// the memoryWith toolbar, and a CPU Load History of the samples (f32) with its count before it and its write position
+function historyMemory(samples: number[], next: number): DataView {
+  const mem = memoryWith('38%');
+  put64(mem, HISTORY_SLOT, HISTORY);
+  put64(mem, HISTORY - 8, samples.length);
+  mem.setUint32(HISTORY_NEXT, next, true);
+  samples.forEach((v, i) => mem.setFloat32(HISTORY + 4 * i, v, true));
+  return mem;
+}
+
+describe('the CPU Load History reading for the idle report', () => {
+  it('reads the count, the write position, the newest sample before the position and the caption', () => {
+    expect(readCpuLoadHistory(historyMemory([10, 20, 30, 40], 2))).toEqual({
+      count: 4,
+      next: 2,
+      sample: 20,
+      caption: '38%',
+    });
+  });
+
+  it('takes the last sample when the write position is 0', () => {
+    expect(readCpuLoadHistory(historyMemory([10, 20, 30, 40], 0))).toMatchObject({ next: 0, sample: 40 });
+  });
+
+  it('gives null for the sample when the count is 0, the position is not below the count, or the sample is not a number', () => {
+    expect(readCpuLoadHistory(historyMemory([], 0))).toMatchObject({ count: 0, next: 0, sample: null });
+    expect(readCpuLoadHistory(historyMemory([10, 20], 2))).toMatchObject({ count: 2, next: 2, sample: null });
+    expect(readCpuLoadHistory(historyMemory([NaN, 20], 1))).toMatchObject({ count: 2, next: 1, sample: null });
+  });
+
+  it('gives null for the count and the sample when the history pointer is empty or the array does not fit the memory', () => {
+    const empty = historyMemory([10, 20], 1);
+    put64(empty, HISTORY_SLOT, 0);
+    expect(readCpuLoadHistory(empty)).toMatchObject({ count: null, next: 1, sample: null, caption: '38%' });
+
+    const high = historyMemory([10, 20], 1);
+    high.setUint32(HISTORY - 4, 1, true);
+    expect(readCpuLoadHistory(high)).toMatchObject({ count: null, sample: null });
+
+    const long = historyMemory([10, 20], 1);
+    put64(long, HISTORY - 8, 0x1000000);
+    expect(readCpuLoadHistory(long)).toMatchObject({ count: 0x1000000, sample: null });
+  });
+
+  it('gives null for everything when the memory is too small', () => {
+    expect(readCpuLoadHistory(new DataView(new ArrayBuffer(16)))).toEqual({
+      count: null,
+      next: null,
+      sample: null,
+      caption: null,
+    });
+  });
+
+  it('does not change the memory', () => {
+    const mem = historyMemory([10, 20, 30, 40], 2);
+    const before = mem.buffer.slice(0);
+    readCpuLoadHistory(mem);
+    expect(Buffer.from(mem.buffer).equals(Buffer.from(before))).toBe(true);
   });
 });
