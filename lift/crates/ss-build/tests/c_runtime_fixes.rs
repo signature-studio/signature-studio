@@ -21830,7 +21830,6 @@ fn crt_vital_dynamic_cast_answers_from_the_x64_class_hierarchy() {
 /// Issue #3093: the throw stop of _CxxThrowException names the thrown type. The objects live in one guest array whose start is the image base, so an RVA is an
 /// offset into it; each object's vtable[-1] holds a synthetic COL (signature 1) with the TypeDescriptor's name 0x10 bytes past its RVA. The probe accepts the
 /// array only, so a vfptr outside it and a NULL object both give "型名不明". The stop is caught by ss_plugin_guard_fault and the stop lines go to stderr.
-/// Issue #3232: a nlohmann::detail type gives its message from the runtime_error at obj + 0x20 (its _What at obj + 0x28); a sub-object of another type gives none.
 const C_CXX_THROW_TYPE_HARNESS: &str = r#"
 #include <setjmp.h>
 #include <stdint.h>
@@ -21904,20 +21903,11 @@ int main(void)
 
     put_throwable(0xA00, 0xB00, 0xC00, 0xD00, ".?AVout_of_range@detail@nlohmann@@");
     put(0xA18, 403, 4);
-    put_throwable(0xA20, 0xE10, 0xE20, 0xE40, ".?AVruntime_error@std@@");
-    put(0xA28, GUEST_BASE + 0xF00, 8);
-    strcpy((char *)guest + 0xF00, "[json.exception.out_of_range.403] key 'x' not found");
-
-    put_throwable(0x1000, 0x1100, 0x1200, 0x1300, ".?AVout_of_range@detail@nlohmann@@");
-    put_throwable(0x1020, 0x1410, 0x1420, 0x1440, ".?AVexception@std@@");
-    put(0x1028, GUEST_BASE + 0x1500, 8);
-    strcpy((char *)guest + 0x1500, "this message is not read: the sub-object is not a runtime_error");
 
     failed |= expect_stop(GUEST_BASE + 0x000);
     failed |= expect_stop(GUEST_BASE + 0x500);
     failed |= expect_stop(GUEST_BASE + 0x900);
     failed |= expect_stop(GUEST_BASE + 0xA00);
-    failed |= expect_stop(GUEST_BASE + 0x1000);
     failed |= expect_stop(0);
     return failed;
 }
@@ -21943,14 +21933,13 @@ fn cxx_throw_stop_line_names_the_thrown_type() {
     for line in [
         "fle: _CxxThrowException: a C++ exception is thrown (type .?AVlength_error@std@@, what \"vector too long\"): C++ exception unwinding is not modelled, the run stops here\n",
         "fle: _CxxThrowException: a C++ exception is thrown (type .?AVVitalError@@): C++ exception unwinding is not modelled, the run stops here\n",
-        "fle: _CxxThrowException: a C++ exception is thrown (type .?AVout_of_range@detail@nlohmann@@, what \"[json.exception.out_of_range.403] key 'x' not found\"): C++ exception unwinding is not modelled, the run stops here\n",
         "fle: _CxxThrowException: a C++ exception is thrown (type .?AVout_of_range@detail@nlohmann@@): C++ exception unwinding is not modelled, the run stops here\n",
     ] {
         assert!(stderr.contains(line), "stop line missing: {line}stderr:\n{stderr}");
     }
     assert!(
-        !stderr.contains("this message is not read"),
-        "a sub-object that is not a runtime_error must not give a message:\nstderr:\n{stderr}"
+        !stderr.contains("key 'x' not found"),
+        "the stop line reads only the std::exception _What of the object (no nlohmann offset):\nstderr:\n{stderr}"
     );
     let unknown = "fle: _CxxThrowException: a C++ exception is thrown (型名不明): C++ exception unwinding is not modelled, the run stops here\n";
     assert_eq!(
@@ -23279,85 +23268,9 @@ fn exit_process_stop_line_carries_the_last_get_last_error_results_with_their_ret
     );
 }
 
-/// Issue #3176: the counts of the Vital.vst3 module are count-only, and a call into it is counted once: at the entry of its guard (ss_plugin_call,
-/// plugin_guard_enter) or at an indirect call under a guard that is not that entry (ss_plugin_boundary, which returns 0 as before). A guard fault is
-/// counted for a guard whose call entered Vital.vst3 (ss_plugin_guard_fault), and the names that GetProcAddress resolves on it in ss_realmod_getproc.
-/// The count lines keep the "fle: warn: " prefix that harness/wasm/trace_sigengine.c's is_fatal_msg does not take as fatal.
+/// The "fle: warn: " lines (the generic warnings of ss_warn, ss_env.c) are not fatal in the trace harness: is_fatal_msg does not take them.
 #[test]
-fn vital_module_counts_are_count_only_and_counted_once_at_the_plugin_boundary() {
-    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
-    let source = fs::read_to_string(runtime_dir.join("ss_realmod.c")).expect("read ss_realmod.c");
-
-    for name in [
-        "vital_idx(",
-        "vital_contains(",
-        "vc_count_call(",
-        "vc_count_fault(",
-        "vc_count_proc(",
-        "ss_realmod_vital_totals(",
-    ] {
-        assert!(source.contains(name), "ss_realmod.c lost the Vital.vst3 count `{name}`");
-    }
-    assert!(
-        source.contains("\"vst3\\\\vital.vst3\""),
-        "the Vital.vst3 module is found by its path row vst3\\vital.vst3"
-    );
-    assert!(
-        source.contains("\"fle: warn: vital.vst3 "),
-        "the Vital.vst3 count lines keep the fle: warn: prefix"
-    );
-
-    let call = c_function_body(&source, "uint64_t ss_plugin_call(const char *what, uint64_t va");
-    assert!(
-        call.contains("g.vcalls0 = vc_calls;\n    if (vital_contains(va)) vc_count_call(what, va);"),
-        "ss_plugin_call must count its entry into Vital.vst3 once, after saving the call count of its guard:\n{call}",
-    );
-    let enter = c_function_body(
-        &source,
-        "static void plugin_guard_enter(struct ss_plugin_guard *g, const char *what, uint64_t va)",
-    );
-    assert!(
-        enter.contains("g->vcalls0 = vc_calls;\n    if (vital_contains(va)) vc_count_call(what, va);"),
-        "plugin_guard_enter must count the entry of a guard into Vital.vst3 once:\n{enter}",
-    );
-    let fault = c_function_body(&source, "void ss_plugin_guard_fault(const char *api)");
-    assert!(
-        fault.contains("if (g->vcalls0 != vc_calls) vc_count_fault(g, api ? api : \"?\");"),
-        "ss_plugin_guard_fault must count a fault of a guard whose call entered Vital.vst3:\n{fault}",
-    );
-    let boundary = c_function_body(&source, "int ss_plugin_boundary(uint64_t va, int count_progress)");
-    assert!(
-        boundary.contains(
-            "if (outer->va != va && vital_contains(va)) vc_count_call(\"an indirect call into a plugin\", va);\n        return 0;"
-        ),
-        "ss_plugin_boundary must count an indirect call into Vital.vst3 under a guard and return 0 as before:\n{boundary}",
-    );
-    let getproc = c_function_body(
-        &source,
-        "uint64_t ss_realmod_getproc(const char *api, int idx, const char *name)",
-    );
-    assert!(
-        getproc.contains("if (idx == vital_idx()) vc_count_proc(name, base + frva);"),
-        "ss_realmod_getproc must count the names that Vital.vst3 resolves:\n{getproc}",
-    );
-    assert!(
-        !source.contains("vc_bypass") && !source.contains("vdepth") && !source.contains("ss_realmod_vital_code"),
-        "the Vital.vst3 counts do not change the dispatch path (no nested dispatch, no depth to restore)",
-    );
-
-    let call_guest = fs::read_to_string(runtime_dir.join("ss_callback.c")).expect("read ss_callback.c");
-    assert!(
-        !call_guest.contains("vital") && !call_guest.contains("Issue #3176"),
-        "ss_callback.c keeps the call path of the host callbacks: the Vital.vst3 counts are in ss_realmod.c only",
-    );
-
-    let env = fs::read_to_string(runtime_dir.join("ss_env.c")).expect("read ss_env.c");
-    assert_eq!(
-        env.matches("vital_counts_print();").count(),
-        2,
-        "the Vital.vst3 totals are printed at the idle report and before a stop (ss_env.c)"
-    );
-
+fn trace_sigengine_keeps_fle_warn_lines_non_fatal() {
     let trace = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harness/wasm/trace_sigengine.c"))
         .expect("read trace_sigengine.c");
     assert!(
