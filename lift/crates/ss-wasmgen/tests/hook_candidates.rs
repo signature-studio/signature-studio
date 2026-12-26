@@ -1,7 +1,7 @@
-//! Issue #3365: the generic hook candidates of a PE with `--hook-points` (`hooks::generic_hook_candidates`). The PE is synthetic: a .text (RVA 0x1000,
-//! file 0x400) whose function starts are the RUNTIME_FUNCTIONs of a .pdata (RVA 0x2000, file 0x800).
+//! Issue #3365 and #3428: the generic hook candidates of a PE (`hooks::generic_hook_candidates`), with or without `--hook-points`. The PE is synthetic: a .text
+//! (RVA 0x1000, file 0x400) whose function starts are the RUNTIME_FUNCTIONs of a .pdata (RVA 0x2000, file 0x800).
 
-use ss_wasmgen::hooks::{generic_hook_candidates, SHIPPING};
+use ss_wasmgen::hooks::{engine_mode, generic_hook_candidates, SiteOverride};
 use ss_wasmgen::{compile, Compiled, Config};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -100,7 +100,7 @@ fn orig5_in(data: &[u8], va: u64) -> u64 {
 fn a_start_that_no_table_names_is_a_candidate_and_the_explicit_one_is_not() {
     let data = synthetic_pe();
     let pe = ss_pe::Pe::parse(&data).unwrap();
-    let vas: Vec<u64> = generic_hook_candidates(&pe, &[TABLE], SHIPPING)
+    let vas: Vec<u64> = generic_hook_candidates(&pe, &[TABLE], engine_mode(true))
         .unwrap()
         .iter()
         .map(|h| h.va)
@@ -120,7 +120,7 @@ fn a_start_that_no_table_names_is_a_candidate_and_the_explicit_one_is_not() {
 fn a_start_with_e9_and_a_function_that_the_next_start_overlaps_are_no_candidates() {
     let data = synthetic_pe();
     let pe = ss_pe::Pe::parse(&data).unwrap();
-    let vas: Vec<u64> = generic_hook_candidates(&pe, &[TABLE], SHIPPING)
+    let vas: Vec<u64> = generic_hook_candidates(&pe, &[TABLE], engine_mode(true))
         .unwrap()
         .iter()
         .map(|h| h.va)
@@ -136,7 +136,7 @@ fn a_start_with_e9_and_a_function_that_the_next_start_overlaps_are_no_candidates
 fn the_orig5_of_a_candidate_is_the_five_bytes_of_the_pe() {
     let data = synthetic_pe();
     let pe = ss_pe::Pe::parse(&data).unwrap();
-    let c = generic_hook_candidates(&pe, &[TABLE], SHIPPING).unwrap();
+    let c = generic_hook_candidates(&pe, &[TABLE], engine_mode(true)).unwrap();
     assert!(!c.is_empty());
     for h in &c {
         assert_eq!(h.orig5, orig5_in(&data, h.va), "orig5 of {:#x}", h.va);
@@ -145,7 +145,7 @@ fn the_orig5_of_a_candidate_is_the_five_bytes_of_the_pe() {
     assert_eq!(mov.orig5, 0x1b8, "b8 01 00 00 00 read little-endian");
 }
 
-/// The candidates (`va -> orig5`) of the synthetic PE in the mode of `conf`: the table that gen-tables (`SHIPPING`) or compile gets.
+/// The candidates (`va -> orig5`) of the synthetic PE in the mode of `conf`: the table that main.rs (compile) gets.
 fn table(data: &[u8], conf: &Config) -> Vec<(u64, u64)> {
     let pe = ss_pe::Pe::parse(data).unwrap();
     generic_hook_candidates(&pe, &[TABLE], conf.guard_mode())
@@ -344,16 +344,98 @@ fn guarded_set(c: &Compiled) -> BTreeSet<u64> {
     c.guarded_hook_candidates.iter().copied().collect()
 }
 
-/// The table of gen-tables (`SHIPPING`) is the set that the engine build's configuration guards.
+/// The table of gen-tables for a hybrid module (`engine_mode(true)`) is the set that its compile guards.
 #[test]
-fn the_shipping_configuration_guards_every_candidate_of_the_table() {
+fn the_engine_table_of_a_hybrid_module_is_the_set_that_its_compile_guards() {
     let data = synthetic_pe();
-    let shipping_table: BTreeSet<u64> = generic_hook_candidates(&ss_pe::Pe::parse(&data).unwrap(), &[TABLE], SHIPPING)
+    let engine_table: BTreeSet<u64> =
+        generic_hook_candidates(&ss_pe::Pe::parse(&data).unwrap(), &[TABLE], engine_mode(true))
+            .unwrap()
+            .iter()
+            .map(|h| h.va)
+            .collect();
+    assert_eq!(guarded_set(&compiled(&data, hybrid_config(&data))), engine_table);
+}
+
+/// gen-tables judges a module by its row in hyb-args.tsv (`engine_mode`), and compile by its arguments (`Config::guard_mode`). The row's arguments are
+/// the engine build's (`--hybrid-r`, `--c-imports`, `--interp-fallback`, no list): the mode that compile gets is the one gen-tables uses.
+#[test]
+fn the_mode_of_a_hyb_args_row_is_the_mode_that_its_compile_gets() {
+    let conf = base();
+    let (compile, table) = (conf.guard_mode(), engine_mode(true));
+    assert_eq!(compile.hybrid, table.hybrid);
+    assert_eq!(compile.interp_fallback, table.interp_fallback);
+    assert_eq!(compile.hybrid_only.is_none(), table.hybrid_only.is_none());
+    let outside = Config {
+        hybrid_r: None,
+        ..base()
+    };
+    assert_eq!(outside.guard_mode().hybrid, engine_mode(false).hybrid);
+}
+
+/// Without `--hook-points`, a hybrid module still has its candidates: they come from the PE alone (the `.pdata` starts), not from a hook file.
+#[test]
+fn a_hybrid_module_without_hook_points_has_candidates_and_its_compile_guards_them() {
+    let data = synthetic_pe();
+    let pe = ss_pe::Pe::parse(&data).unwrap();
+    let conf = base();
+    let cands = generic_hook_candidates(&pe, &[], conf.guard_mode()).unwrap();
+    let want: BTreeSet<u64> = cands.iter().map(|h| h.va).collect();
+    assert_eq!(
+        want,
+        BTreeSet::from([MOV, NEXT, TABLE, OPAQUE]),
+        "every start of the module is a candidate: there is no explicit hook point"
+    );
+    let conf = Config {
+        hook_candidates: cands.iter().map(|h| (h.va, h.orig5)).collect(),
+        ..base()
+    };
+    let c = compiled(&data, conf);
+    assert_eq!(guarded_set(&c), want);
+    for &va in &want {
+        assert!(
+            calls_import(&c.wasm, c.fidx[&va], "ss_hook_target"),
+            "{va:#x} goes through the guard without a hook file"
+        );
+    }
+}
+
+/// A module outside hyb-args.tsv (not hybrid) has no candidate in gen-tables and none in its compile, with or without `--hook-points`.
+#[test]
+fn a_module_outside_hyb_args_has_no_candidates_in_its_table_or_its_compile() {
+    let data = synthetic_pe();
+    let pe = ss_pe::Pe::parse(&data).unwrap();
+    assert!(generic_hook_candidates(&pe, &[], engine_mode(false))
         .unwrap()
-        .iter()
-        .map(|h| h.va)
-        .collect();
-    assert_eq!(guarded_set(&compiled(&data, hybrid_config(&data))), shipping_table);
+        .is_empty());
+    assert!(generic_hook_candidates(&pe, &[TABLE], engine_mode(false))
+        .unwrap()
+        .is_empty());
+    let c = compiled(
+        &data,
+        Config {
+            hybrid_r: None,
+            ..base()
+        },
+    );
+    assert!(guarded_set(&c).is_empty());
+}
+
+/// A candidate on the entry of an HLE entry is guarded in front of the HLE check, and compiles (dsp, Blend2D: their lists overlap the candidates).
+#[test]
+fn a_candidate_on_an_hle_entry_is_guarded_in_front_of_the_hle_check() {
+    let data = synthetic_pe();
+    let mut conf = hybrid_config(&data);
+    conf.hle_entries = vec![(NEXT, "probe".into())];
+    let c = compiled(&data, conf);
+    assert!(
+        calls_import(&c.wasm, c.fidx[&NEXT], "ss_hle_probe"),
+        "NEXT keeps its HLE check"
+    );
+    assert!(
+        calls_import(&c.wasm, c.fidx[&NEXT], "ss_hook_target"),
+        "the entry of the HLE candidate is guarded"
+    );
 }
 
 #[test]
@@ -410,6 +492,50 @@ fn each_configuration_guards_exactly_the_candidates_it_can_guard() {
             );
         }
     }
+}
+
+/// A candidate that `--prune-list` names and that no kept code reaches (NEXT is a `.pdata` start only) gets its prune stub with the guard, and the table
+/// names it: the guarded set is the table (Issue #3428: the overlap of the candidates and the prune list).
+#[test]
+fn a_pruned_candidate_that_no_kept_code_reaches_is_guarded_by_its_prune_stub() {
+    let data = synthetic_pe();
+    let mut conf = hybrid_config(&data);
+    conf.prune_vas = BTreeSet::from([NEXT]);
+    let table_set: BTreeSet<u64> = conf.hook_candidates.iter().map(|&(va, _)| va).collect();
+    assert!(table_set.contains(&NEXT), "the table names the pruned start");
+    let c = compiled(&data, conf);
+    assert_eq!(guarded_set(&c), table_set, "the guarded candidates are the table");
+    assert!(
+        functions(&c.wasm).0.iter().any(|n| n == "c.ss_prune_stop"),
+        "the prune stub of NEXT calls ss_prune_stop"
+    );
+    assert!(
+        calls_import(&c.wasm, c.fidx[&NEXT], "ss_hook_target"),
+        "the entry of NEXT is guarded in front of its prune stub"
+    );
+}
+
+/// A site override (`--site-overrides`) in a candidate: the override is in the body of the candidate, and the entry is still guarded (Issue #3428).
+#[test]
+fn a_candidate_with_a_site_override_compiles_and_is_guarded() {
+    let data = synthetic_pe();
+    let mut conf = hybrid_config(&data);
+    conf.site_overrides = vec![SiteOverride {
+        va: NEXT,
+        reg: 0,
+        disp: 0,
+        expect: 0,
+        new: 1,
+    }];
+    let c = compiled(&data, conf);
+    assert!(
+        functions(&c.wasm).0.iter().any(|n| n == "c.ss_site_store32"),
+        "the override of NEXT is applied in its body"
+    );
+    assert!(
+        calls_import(&c.wasm, c.fidx[&NEXT], "ss_hook_target"),
+        "the entry of NEXT is guarded with the override"
+    );
 }
 
 #[test]

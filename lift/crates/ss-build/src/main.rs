@@ -439,6 +439,8 @@ fn plan_with(bin: &str, _keys: &[String]) -> Result<Vec<Stage>, String> {
         format!("{HARNESS_DIR}/b2d2/ss.args"),
         "--core-hyb".into(),
         format!("{HARNESS_DIR}/hyb/hyb-args.tsv"),
+        "--hybrid-rows".into(),
+        format!("{}/hyb-args.tsv", plugins::OUT_DIR),
         "--host".into(),
         format!("{OUT_APP_DIR}/host"),
         "--out".into(),

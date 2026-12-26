@@ -92,6 +92,7 @@ pub struct Config {
     pub hook_points: Vec<(u64, u64)>,
     /// Generic hook candidates (issue #3365, `hooks::generic_hook_candidates` with `guard_mode`): `va -> orig5` of the `.pdata` function starts that this module
     /// generates. Each one is an entry of its own and gets the entry guard of `hook_points`. They force nothing (no keep-stack, no external ABI, no C entry).
+    /// A candidate that `prune_vas` names gets its prune stub with the guard even when no kept code reaches it (Issue #3428).
     pub hook_candidates: Vec<(u64, u64)>,
     /// Call-site memory overrides (`va -> SiteOverride`): emits `c.ss_site_store32(...)` immediately before the instruction.
     pub site_overrides: Vec<hooks::SiteOverride>,
@@ -954,6 +955,18 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     let mut entries: BTreeSet<u64> = a.functions.keys().copied().collect();
     entries.extend(setjmp_landings.iter().copied());
     let prune_entries: BTreeSet<u64> = conf.prune_vas.intersection(&entries).copied().collect();
+    // Issue #3428: ss-decode drops a pruned seed, so a pruned candidate that no kept code reaches is in no `entries`. It still gets a prune stub with its
+    // guard, since the table of `ss_hook_register` names it and the guarded candidates must be that table.
+    let prune_stubs: BTreeSet<u64> = prune_entries
+        .iter()
+        .copied()
+        .chain(
+            candidates
+                .iter()
+                .map(|&(va, _)| va)
+                .filter(|va| conf.prune_vas.contains(va) && !entries.contains(va)),
+        )
+        .collect();
     let mut rep = Report::default();
     INDIRECT_READS_RAX.with(|x| x.set(conf.c_imports.is_some()));
     xabi::XMEM.with(|x| x.set(conf.hybrid_x.is_some()));
@@ -2105,7 +2118,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
                 },
             );
         }
-        if !prune_entries.is_empty() {
+        if !prune_stubs.is_empty() {
             prune_stop = module.import_func(
                 "c",
                 "ss_prune_stop",
@@ -2334,7 +2347,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     };
     let mut interp_stubs: HashMap<u64, u32> = HashMap::new();
     if hybrid {
-        for &k in &prune_entries {
+        for &k in &prune_stubs {
             let mut c = Code::new();
             c.i64_const(k as i64);
             c.call(prune_stop);

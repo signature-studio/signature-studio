@@ -10,7 +10,10 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-const USAGE: &str = "usage: ss-wasmgen gen-tables --modules TSV --ss-args FILE --core-hyb TSV --host DIR --out DIR --extra-rows FILE --c-imports FILE --out-rsp FILE";
+/// The file name of the engine's PE in the host tree and in the hyb-args rows (its `fle` row).
+const ENGINE_PE: &str = "FLEngine_x64.dll";
+
+const USAGE: &str = "usage: ss-wasmgen gen-tables --modules TSV --ss-args FILE --core-hyb TSV --hybrid-rows TSV --host DIR --out DIR --extra-rows FILE --c-imports FILE --out-rsp FILE";
 
 struct ModRow {
     name: String,
@@ -61,7 +64,7 @@ fn read_modules(path: &str) -> Result<Vec<ModRow>, String> {
     Ok(mods)
 }
 
-/// Reads `lift/harness/hyb/hyb-args.tsv`: returns `(module_name, rebased_pe_filename)` for the core modules merged into `engine.wasm`.
+/// Reads a hyb-args TSV (`lift/harness/hyb/hyb-args.tsv`, or the generated `plugins/hyb-args.tsv` of the hybrid stage): returns `(module_name, rebased_pe_filename)` per row.
 fn read_core_hyb(path: &str) -> Result<Vec<(String, String)>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let mut out = Vec::new();
@@ -114,24 +117,21 @@ struct ModMeta {
     seh_landings: bool,
 }
 
-fn inspect_pe(pe_filename: String, bytes: &[u8], args: &[String]) -> Result<ModMeta, String> {
+fn inspect_pe(pe_filename: String, bytes: &[u8], args: &[String], hybrid: bool) -> Result<ModMeta, String> {
     let pe = Pe::parse(bytes).map_err(|e| format!("{pe_filename}: {e}"))?;
     let base = pe.optional.image_base;
     let size_of_image = pe.optional.size_of_image as u64;
     let mut hooks = Vec::new();
-    let hook_files = flag_values(args, "--hook-points");
-    for p in &hook_files {
-        let t = fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
+    for p in flag_values(args, "--hook-points") {
+        let t = fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?;
         hooks.extend(ss_wasmgen::hooks::parse_hook_points(&t, &pe).map_err(|e| format!("{pe_filename} ({p}): {e}"))?);
     }
-    if !hook_files.is_empty() {
-        let explicit: Vec<u64> = hooks.iter().map(|h: &ss_wasmgen::hooks::HookPoint| h.va).collect();
-        // The table names the candidates that the engine build guards (`SHIPPING`, the mode of hybrid.cmd): the same set as its compile gets.
-        hooks.extend(
-            ss_wasmgen::hooks::generic_hook_candidates(&pe, &explicit, ss_wasmgen::hooks::SHIPPING)
-                .map_err(|e| format!("{pe_filename} (hook candidates): {e}"))?,
-        );
-    }
+    // The table names the candidates that this module's compile guards: the mode of its row in hyb-args.tsv (`hybrid`), as hybrid.rs compiles it.
+    let explicit: Vec<u64> = hooks.iter().map(|h: &ss_wasmgen::hooks::HookPoint| h.va).collect();
+    hooks.extend(
+        ss_wasmgen::hooks::generic_hook_candidates(&pe, &explicit, ss_wasmgen::hooks::engine_mode(hybrid))
+            .map_err(|e| format!("{pe_filename} (hook candidates): {e}"))?,
+    );
     let mut swaps = Vec::new();
     for p in flag_values(args, "--swap-entries") {
         let t = fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?;
@@ -212,6 +212,7 @@ fn inspect_pe(pe_filename: String, bytes: &[u8], args: &[String]) -> Result<ModM
 fn run(argv: &[String]) -> Result<(), String> {
     let (mut modules, mut ss_args, mut core_hyb, mut host, mut out) = (None, None, None, None, None);
     let (mut extra_rows, mut c_imports, mut out_rsp) = (None, None, None);
+    let mut hybrid_rows = None;
     let mut i = 0;
     while i < argv.len() {
         let v = argv
@@ -222,6 +223,7 @@ fn run(argv: &[String]) -> Result<(), String> {
             "--modules" => modules = Some(v),
             "--ss-args" => ss_args = Some(v),
             "--core-hyb" => core_hyb = Some(v),
+            "--hybrid-rows" => hybrid_rows = Some(v),
             "--host" => host = Some(v),
             "--out" => out = Some(v),
             "--extra-rows" => extra_rows = Some(v),
@@ -235,6 +237,7 @@ fn run(argv: &[String]) -> Result<(), String> {
     let modules_path = need(modules, "--modules")?;
     let ss_args_path = need(ss_args, "--ss-args")?;
     let core_hyb_path = need(core_hyb, "--core-hyb")?;
+    let hybrid_rows_path = need(hybrid_rows, "--hybrid-rows")?;
     let host = need(host, "--host")?;
     let out = need(out, "--out")?;
     let extra_rows_path = need(extra_rows, "--extra-rows")?;
@@ -243,6 +246,7 @@ fn run(argv: &[String]) -> Result<(), String> {
 
     let mods = read_modules(&modules_path)?;
     let core_list = read_core_hyb(&core_hyb_path)?;
+    let hybrid_rows = read_core_hyb(&hybrid_rows_path)?;
     let ss_argv: Vec<String> = fs::read_to_string(&ss_args_path)
         .map_err(|e| format!("{ss_args_path}: {e}"))?
         .split_whitespace()
@@ -276,7 +280,9 @@ fn run(argv: &[String]) -> Result<(), String> {
         .map_or(2, |n| n.get())
         .min(16)
         .min(total);
-    let ss_path = format!("{host}/binaries/win64/FLEngine_x64.dll");
+    let ss_path = format!("{host}/binaries/win64/{ENGINE_PE}");
+    // A module is hybrid when the hybrid stage compiles its row (`--hybrid-rows`): hybrid.rs gives every such row the h.args of the engine build.
+    let hybrid_pe: BTreeSet<&str> = hybrid_rows.iter().map(|(_, p)| p.as_str()).collect();
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
@@ -285,20 +291,22 @@ fn run(argv: &[String]) -> Result<(), String> {
                     break;
                 }
                 let res = if idx == 0 {
+                    let hybrid = hybrid_pe.contains(ENGINE_PE);
                     fs::read(&ss_path)
                         .map_err(|e| format!("{ss_path}: {e}"))
-                        .and_then(|bytes| inspect_pe("FLEngine_x64.dll".into(), &bytes, &ss_argv))
+                        .and_then(|bytes| inspect_pe(ENGINE_PE.into(), &bytes, &ss_argv, hybrid))
                 } else {
                     let m = &mods[idx - 1];
                     let src = format!("{host}/{}", m.src);
                     let pe_name = format!("{}.{:x}.dll", stem(&m.src), m.base);
                     let dst = format!("{dll_dir}/{pe_name}");
+                    let hybrid = hybrid_pe.contains(pe_name.as_str());
                     fs::read(&src)
                         .map_err(|e| format!("{src}: {e}"))
                         .and_then(|data| ss_pe::rebase::rebase(&data, m.base).map_err(|e| format!("{src}: {e}")))
                         .and_then(|(bytes, _)| {
                             fs::write(&dst, &bytes).map_err(|e| format!("{dst}: {e}"))?;
-                            inspect_pe(pe_name, &bytes, &m.args).map(|meta| ModMeta {
+                            inspect_pe(pe_name, &bytes, &m.args, hybrid).map(|meta| ModMeta {
                                 dll: ss_wasmgen::link_exports::file_name(&m.src).to_string(),
                                 ..meta
                             })
