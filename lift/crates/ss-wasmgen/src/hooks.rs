@@ -1,8 +1,8 @@
 //! Parsers for module annotations previously handled by fe-lift:
 //! `--hook-points`, `--hle-entries`, `--swap-entries`, `--site-overrides`, `--prune-list`.
 
-use iced_x86::{Decoder, DecoderOptions};
-use ss_pe::Pe;
+use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
+use ss_pe::{ImportSymbol, Pe};
 use std::collections::{BTreeSet, HashSet};
 
 pub const HOOK_LEN: usize = 5;
@@ -121,10 +121,38 @@ pub fn generic_hook_candidates(pe: &Pe<'_>, explicit: &[u64], mode: GuardMode<'_
         return Ok(Vec::new());
     }
     let starts = ss_decode::pdata_seeds(pe)?;
+    Ok(candidates_among(pe, &starts, &starts, explicit, mode))
+}
+
+/// Issue #3490: the hook candidates of the `.pdata` starts that call VirtualProtect (`virtual_protect_callers`), with the exclusions of
+/// `generic_hook_candidates`. The rule reads the import table and `.pdata` only: no DLL name, RVA or flag. Every candidate of it is a candidate
+/// of `generic_hook_candidates`, since its starts are `.pdata` starts.
+pub fn virtual_protect_candidates(
+    pe: &Pe<'_>,
+    explicit: &[u64],
+    mode: GuardMode<'_>,
+) -> Result<Vec<HookPoint>, String> {
+    if !mode.hybrid {
+        return Ok(Vec::new());
+    }
+    let starts = ss_decode::pdata_seeds(pe)?;
+    let callers = virtual_protect_callers(pe, &starts)?;
+    Ok(candidates_among(pe, &callers, &starts, explicit, mode))
+}
+
+/// The candidates among `population` (ascending function starts). `starts` are all the `.pdata` starts: the next start that a hook may overlap is
+/// any of them, not only a candidate.
+fn candidates_among(
+    pe: &Pe<'_>,
+    population: &[u64],
+    starts: &[u64],
+    explicit: &[u64],
+    mode: GuardMode<'_>,
+) -> Vec<HookPoint> {
     let explicit: BTreeSet<u64> = explicit.iter().copied().collect();
     let all: BTreeSet<u64> = starts.iter().copied().chain(explicit.iter().copied()).collect();
     let mut out = Vec::new();
-    for va in starts {
+    for &va in population {
         if explicit.contains(&va) {
             continue;
         }
@@ -149,7 +177,59 @@ pub fn generic_hook_candidates(pe: &Pe<'_>, explicit: &[u64], mode: GuardMode<'_
             prot: PAGE_EXECUTE_READ,
         });
     }
-    Ok(out)
+    out
+}
+
+/// The `starts` whose `.pdata` body calls VirtualProtect (Issue #3490): a `call` or a `jmp` whose memory operand is RIP-relative and is the IAT slot
+/// of an import named VirtualProtect, in the static or the delay-load import table, whatever DLL it comes from. The body of a start is the range of
+/// its RUNTIME_FUNCTION; a chained entry is no start and is not scanned. A body that cannot be read is left out, as in `generic_hook_candidates`.
+fn virtual_protect_callers(pe: &Pe<'_>, starts: &[u64]) -> Result<Vec<u64>, String> {
+    let mut imports = pe.imports().map_err(|e| format!("imports: {e}"))?;
+    imports.extend(pe.delay_imports().map_err(|e| format!("delay imports: {e}"))?);
+    let slots: HashSet<u64> = imports
+        .iter()
+        .flat_map(|imp| &imp.entries)
+        .filter(|e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name == "VirtualProtect"))
+        .map(|e| e.iat_va)
+        .collect();
+    if slots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let starts: HashSet<u64> = starts.iter().copied().collect();
+    let mut out = BTreeSet::new();
+    for f in pe.function_table().map_err(|e| format!("pdata: {e}"))? {
+        if f.is_chained() {
+            continue;
+        }
+        let va = pe.rva_to_va(f.function.begin_rva);
+        if !starts.contains(&va) {
+            continue;
+        }
+        let len = f.function.end_rva.saturating_sub(f.function.begin_rva) as usize;
+        let Ok(body) = pe.slice_at_rva(f.function.begin_rva, len) else {
+            continue;
+        };
+        if calls_through(body, va, &slots) {
+            out.insert(va);
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// Whether the code `body` at `va` has a `call` or a `jmp` through one of the IAT `slots`.
+fn calls_through(body: &[u8], va: u64, slots: &HashSet<u64>) -> bool {
+    let mut dec = Decoder::with_ip(64, body, va, DecoderOptions::NONE);
+    while dec.can_decode() {
+        let ins = dec.decode();
+        if matches!(ins.mnemonic(), Mnemonic::Call | Mnemonic::Jmp)
+            && ins.op_kind(0) == OpKind::Memory
+            && ins.is_ip_rel_memory_operand()
+            && slots.contains(&ins.ip_rel_memory_address())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the instruction at `va` is valid in 64-bit mode. Up to 15 bytes are read, since an instruction can be longer than the 5 bytes of a hook.
