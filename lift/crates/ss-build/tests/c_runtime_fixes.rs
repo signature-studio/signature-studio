@@ -18485,6 +18485,9 @@ static void suite_lease(void) {
 
 const ss_resp_entry ss_resp_table[] = {
     { "opengl32.dll", "glGenBuffers", UINT64_C(0x7ff900001234), ss_imp_glGenBuffers },
+    { "opengl32.dll", "wglSwapIntervalEXT", UINT64_C(0x7ff900002000), ss_imp_wglSwapIntervalEXT },
+    { "opengl32.dll", "wglChoosePixelFormatARB", UINT64_C(0x7ff900002001), ss_imp_wglChoosePixelFormatARB },
+    { "opengl32.dll", "wglCreateContextAttribsARB", UINT64_C(0x7ff900002002), ss_imp_wglCreateContextAttribsARB },
 };
 const uint64_t ss_resp_count = sizeof ss_resp_table / sizeof ss_resp_table[0];
 
@@ -18991,8 +18994,8 @@ static void suite_programmable(void) {
     stack[7] = 0x1907; stack[8] = 0x8033;
     ss_imp_glTexImage2D();
     CHECK(get_error() == 0x0502u);
-    /* GL_MAX_TEXTURE_SIZE is 2048 (glGetIntegerv): a larger texture is INVALID_VALUE and records nothing */
-    args(0xde1, 0, 0x1908, 2049);
+    /* GL_MAX_TEXTURE_SIZE is 8192 (glGetIntegerv): a larger texture is INVALID_VALUE and records nothing */
+    args(0xde1, 0, 0x1908, 8193);
     stack[5] = 1; stack[6] = 0; stack[7] = 0x1908; stack[8] = 0x1401; stack[9] = (uintptr_t)vertices;
     ss_imp_glTexImage2D();
     CHECK(get_error() == 0x0501u);
@@ -19183,6 +19186,481 @@ static void suite_vertex_array(void) {
     printf("ok vertex-array\n");
 }
 
+static uint32_t ring_index(const ss_gl_frame *f, uint32_t header) {
+    uint32_t i;
+    for (i = 0; i < f->words; i++)
+        if (f->ring[i] == header) return i;
+    return UINT32_MAX;
+}
+
+/* Model the renderer: the guest must publish the request before waiting, including
+ * a continuation without SwapBuffers. The individual tests choose the GPU result. */
+static uint32_t reply_value, reply_error;
+static const char *reply_text;
+static int reply_timeout;
+static uint32_t query_kind, query_param;
+int ss_futex_wait32_sync(uint32_t *word, uint32_t expected, int64_t timeout_ns) {
+    CHECK(word == &queue.reply_state && expected == SS_GL_REPLY_PENDING && timeout_ns > 0);
+    CHECK(queue.reply_state == expected && queue.query_epoch != 0u);
+    const ss_gl_frame *f = ss_gl_frame_state();
+    const uint32_t i = ring_index(f, (1u << SS_GL_RECORD_CTX_SHIFT) | (4u << SS_GL_RECORD_ARGC_SHIFT) | SS_GL_OP_QUERY);
+    CHECK(i != UINT32_MAX && i + 5 == f->words && f->dc_lo == 0u && f->dc_hi == 0u);
+    query_kind = f->ring[i + 1];
+    query_param = f->ring[i + 3];
+    if (reply_timeout) return 2;
+    queue.reply_value = reply_value;
+    queue.reply_error = reply_error;
+    queue.reply_length = reply_text ? (uint32_t)strlen(reply_text) : 0;
+    if (reply_text) memcpy(queue.reply_text, reply_text, queue.reply_length);
+    __atomic_store_n(word, SS_GL_REPLY_READY, __ATOMIC_RELEASE);
+    __atomic_store_n(&queue.acknowledged, f->gen, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static void suite_gl_core(void) {
+    static const int32_t core[] = {0x2091, 3, 0x2092, 2, 0x9126, 1, 0};
+    static const int32_t compat[] = {0x2091, 3, 0x2092, 2, 0x9126, 2, 0};
+    static const int32_t latest[] = {0x2091, 2, 0x2092, 1, 0x9126, 2, 0};
+    static const int32_t newer[] = {0x2091, 3, 0x2092, 3, 0x9126, 1, 0};
+    static const int32_t major4[] = {0x2091, 4, 0x2092, 0, 0};
+    static const int32_t badprofile[] = {0x2091, 3, 0x2092, 2, 0x9126, 4, 0};
+    static const int32_t unknown[] = {0x1234, 1, 0};
+    static const uint8_t data[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    static uint32_t buffer, ibo, tex, prog, values[2], floats[1];
+    static uint8_t bools[1];
+    static char info[8];
+    uint64_t stack[10] = {0};
+    const ss_gl_frame *f;
+    uint64_t c1, c2;
+    uint32_t i;
+
+    set_pfd();
+    make_dc(DC1);
+    c1 = make_ctx(DC1);
+    CHECK(make_current(DC1, c1) == 1);
+
+    R[1] = (uintptr_t)"wglSwapIntervalEXT";
+    ss_imp_wglGetProcAddress();
+    CHECK(R[0] == ss_resp_table[1].va);
+    R[1] = (uintptr_t)"wglChoosePixelFormatARB";
+    ss_imp_wglGetProcAddress();
+    CHECK(R[0] == ss_resp_table[2].va);
+    R[1] = (uintptr_t)"wglCreateContextAttribsARB";
+    ss_imp_wglGetProcAddress();
+    CHECK(R[0] == ss_resp_table[3].va);
+
+    R[1] = 2;
+    ss_imp_wglSwapIntervalEXT();
+    CHECK(R[0] == 1u);
+    ss_imp_wglGetSwapIntervalEXT();
+    CHECK(R[0] == 2u);
+    R[1] = (uint64_t)-1;
+    ss_imp_wglSwapIntervalEXT();
+    CHECK(R[0] == 0u);
+    ss_imp_wglGetSwapIntervalEXT();
+    CHECK(R[0] == 2u);
+
+    ss_imp_wglGetCurrentDC();
+    CHECK(R[0] == DC1);
+    CHECK(make_current(DC1, 0) == 1);
+    ss_imp_wglGetCurrentDC();
+    CHECK(R[0] == 0u);
+    CHECK(make_current(DC1, c1) == 1);
+    R[1] = DC1;
+    ss_imp_wglGetExtensionsStringARB();
+    CHECK(R[0] != 0u && strstr((const char *)(uintptr_t)R[0], "WGL_ARB_create_context_profile") != NULL);
+    CHECK(strstr((const char *)(uintptr_t)R[0], "WGL_ARB_pixel_format") != NULL);
+    uint64_t arb_string = R[0];
+    ss_imp_wglGetExtensionsStringEXT();
+    CHECK(R[0] == arb_string);
+
+    R[1] = DC1;
+    R[2] = 0;
+    R[8] = (uintptr_t)newer;
+    ss_imp_wglCreateContextAttribsARB();
+    CHECK(R[0] == 0u);
+    R[8] = (uintptr_t)major4;
+    ss_imp_wglCreateContextAttribsARB();
+    CHECK(R[0] == 0u);
+    R[8] = (uintptr_t)badprofile;
+    ss_imp_wglCreateContextAttribsARB();
+    CHECK(R[0] == 0u);
+    R[8] = (uintptr_t)unknown;
+    ss_imp_wglCreateContextAttribsARB();
+    CHECK(R[0] == 0u);
+    R[2] = CTX_BASE + 7u;
+    R[8] = 0;
+    ss_imp_wglCreateContextAttribsARB();
+    CHECK(R[0] == 0u);
+    R[2] = 0;
+    R[8] = (uintptr_t)core;
+    ss_imp_wglCreateContextAttribsARB();
+    c2 = R[0];
+    CHECK(c2 == CTX_BASE + 1u);
+    R[8] = (uintptr_t)compat;
+    ss_imp_wglCreateContextAttribsARB();
+    CHECK(R[0] == CTX_BASE + 2u);
+    R[8] = (uintptr_t)latest;
+    ss_imp_wglCreateContextAttribsARB();
+    CHECK(R[0] == CTX_BASE + 3u);
+    R[8] = 0;
+    ss_imp_wglCreateContextAttribsARB();
+    CHECK(R[0] == CTX_BASE + 4u);
+    R[2] = c1;
+    ss_imp_wglCreateContextAttribsARB();
+    CHECK(R[0] == CTX_BASE + 5u);
+    R[2] = 0;
+    CHECK(make_current(DC1, c1) == 1);
+
+    static const int32_t pix_ok[] = {0x2001, 1, 0x2010, 1, 0x2011, 1, 0x2013, 0x202B, 0x2014, 32, 0x201B, 8, 0x2022, 24, 0x2023, 8, 0};
+    static const int32_t pix_deep[] = {0x2013, 0x202B, 0x2014, 64, 0};
+    static const int32_t pix_unknown[] = {0x1234, 1, 0};
+    static uint32_t formats[2], nformats;
+    R[4] = (uintptr_t)stack;
+    stack[5] = (uintptr_t)formats;
+    stack[6] = (uintptr_t)&nformats;
+    R[1] = DC2; /* Choose the format on a fresh window before SetPixelFormat. */
+    R[2] = (uintptr_t)pix_ok;
+    R[8] = 0;
+    R[9] = 2;
+    ss_imp_wglChoosePixelFormatARB();
+    CHECK(R[0] == 1u && nformats == 1u && formats[0] == 1u);
+    nformats = 9;
+    R[2] = (uintptr_t)pix_deep;
+    ss_imp_wglChoosePixelFormatARB();
+    CHECK(R[0] == 1u && nformats == 0u);
+    R[2] = (uintptr_t)pix_unknown;
+    ss_imp_wglChoosePixelFormatARB();
+    CHECK(R[0] == 0u);
+    R[2] = 0;
+    ss_imp_wglChoosePixelFormatARB();
+    CHECK(R[0] == 1u && nformats == 1u);
+    R[1] = 0;
+    ss_imp_wglChoosePixelFormatARB();
+    CHECK(R[0] == 0u);
+    static const int32_t format_attrs[] = {0x201b, 0x2022, 0x2023};
+    uint32_t format_values[3];
+    args(DC2, 1, 0, 3);
+    stack[5] = (uintptr_t)format_attrs;
+    stack[6] = (uintptr_t)format_values;
+    ss_imp_wglGetPixelFormatAttribivARB();
+    CHECK(R[0] == 1u && format_values[0] == 8u && format_values[1] == 24u && format_values[2] == 8u);
+
+    args(0x1F03u, 0, 0, 0);
+    ss_imp_glGetStringi();
+    CHECK(R[0] == 0u);
+    CHECK(get_error() == GL_INVALID_VALUE_);
+    args(0x1F00u, 0, 0, 0);
+    ss_imp_glGetStringi();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    args(0x821Bu, (uintptr_t)values, 0, 0);
+    ss_imp_glGetIntegerv();
+    CHECK(values[0] == 3u);
+    args(0x821Cu, (uintptr_t)values, 0, 0);
+    ss_imp_glGetIntegerv();
+    CHECK(values[0] == 2u);
+    args(0x821Du, (uintptr_t)values, 0, 0);
+    ss_imp_glGetIntegerv();
+    CHECK(values[0] == 0u);
+    args(0x0D33u, (uintptr_t)values, 0, 0);
+    ss_imp_glGetIntegerv();
+    CHECK(values[0] == 8192u);
+    args(0x0D3Au, (uintptr_t)values, 0, 0);
+    ss_imp_glGetIntegerv();
+    CHECK(values[0] == 8192u && values[1] == 8192u);
+
+    ss_imp_glFlush();
+    const ss_gl_frame *flush_frame = ss_gl_frame_state();
+    uint32_t share = ring_index(flush_frame, 0x0601000Bu);
+    CHECK(share != UINT32_MAX && flush_frame->ring[share + 1] == 1u);
+    CHECK(ring_index(flush_frame, 0x01000000u | SS_GL_OP_FLUSH) != UINT32_MAX);
+    ss_imp_glFinish();
+    CHECK(query_kind == SS_GL_QUERY_FINISH && get_error() == 0u);
+    args(0x8CA6u, (uintptr_t)values, 0, 0);
+    values[0] = 7u;
+    ss_imp_glGetIntegerv();
+    CHECK(values[0] == 0u && get_error() == 0u);
+    args(0x821Bu, (uintptr_t)bools, 0, 0);
+    ss_imp_glGetBooleanv();
+    CHECK(bools[0] == 1u && get_error() == 0u);
+    args(0x8CAAu, (uintptr_t)bools, 0, 0);
+    bools[0] = 9u;
+    ss_imp_glGetBooleanv();
+    CHECK(bools[0] == 0u && get_error() == 0u);
+    args(0x821Cu, (uintptr_t)floats, 0, 0);
+    ss_imp_glGetFloatv();
+    CHECK(floats[0] == 0x40000000u && get_error() == 0u);
+    args(0x1234u, (uintptr_t)floats, 0, 0);
+    ss_imp_glGetFloatv();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    args(0x1234u, (uintptr_t)bools, 0, 0);
+    ss_imp_glGetBooleanv();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+
+    args(1, (uintptr_t)&buffer, 0, 0);
+    ss_imp_glGenBuffers();
+    args(0x8892u, buffer, 0, 0);
+    ss_imp_glBindBuffer();
+    args(0x8892u, 4, 8, (uintptr_t)data);
+    ss_imp_glBufferSubData();
+    CHECK(get_error() == 0u);
+    args(0x8892u, 4, 8, 0);
+    ss_imp_glBufferSubData();
+    CHECK(get_error() == GL_INVALID_VALUE_);
+    args(0x8892u, (uint64_t)-4, 8, (uintptr_t)data);
+    ss_imp_glBufferSubData();
+    CHECK(get_error() == GL_INVALID_VALUE_);
+    args(0x8893u, 0, 8, (uintptr_t)data);
+    ss_imp_glBufferSubData();
+    CHECK(get_error() == 0x0502u);
+
+    ss_imp_glCreateProgram();
+    prog = (uint32_t)R[0];
+    args(prog, 0, 0, 0);
+    ss_imp_glUseProgram();
+    args(4, 0, 3, 2);
+    ss_imp_glDrawArraysInstanced();
+    CHECK(get_error() == 0u);
+    args(7, 0, 3, 2);
+    ss_imp_glDrawArraysInstanced();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    args(4, 0, 3, (uint64_t)-1);
+    ss_imp_glDrawArraysInstanced();
+    CHECK(get_error() == GL_INVALID_VALUE_);
+
+    args(1, (uintptr_t)&ibo, 0, 0);
+    ss_imp_glGenBuffers();
+    args(0x8893u, ibo, 0, 0);
+    ss_imp_glBindBuffer();
+    stack[5] = 2;
+    R[4] = (uintptr_t)stack;
+    args(4, 3, 0x1403u, 8);
+    ss_imp_glDrawElementsInstanced();
+    CHECK(get_error() == 0u);
+    stack[5] = (uint64_t)-1;
+    args(4, 3, 0x1403u, 8);
+    ss_imp_glDrawElementsInstanced();
+    CHECK(get_error() == GL_INVALID_VALUE_);
+    stack[5] = 2;
+
+    args(1, 1, 0, 0);
+    ss_imp_glVertexAttribDivisor();
+    args(16, 1, 0, 0);
+    ss_imp_glVertexAttribDivisor();
+    CHECK(get_error() == GL_INVALID_VALUE_);
+
+    args(1, (uintptr_t)&tex, 0, 0);
+    ss_imp_glGenTextures();
+    args(0x0DE1u, tex, 0, 0);
+    ss_imp_glBindTexture();
+    args(0x0DE1u, 0, 0, 0);
+    ss_imp_glGenerateMipmap();
+    CHECK(get_error() == 0u);
+    args(0x8513u, 0, 0, 0);
+    ss_imp_glGenerateMipmap();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    args(0x84C1u, 0, 0, 0);
+    ss_imp_glActiveTexture();
+    args(0x0DE1u, 0, 0, 0);
+    ss_imp_glGenerateMipmap();
+    CHECK(get_error() == 0x0502u);
+    args(0x84C0u, 0, 0, 0);
+    ss_imp_glActiveTexture();
+
+    args(0x0302u, 0x0305u, 1u, 0u);
+    ss_imp_glBlendFuncSeparate();
+    CHECK(get_error() == 0u);
+    args(0x0302u, 0x0305u, 1u, 0x0308u);
+    ss_imp_glBlendFuncSeparate();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    args(0x8006u, 0x8007u, 0, 0);
+    ss_imp_glBlendEquationSeparate();
+    CHECK(get_error() == 0u);
+    args(0x800Au, 0, 0, 0);
+    ss_imp_glBlendEquation();
+    CHECK(get_error() == 0u);
+    args(0x1234u, 0, 0, 0);
+    ss_imp_glBlendEquation();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    args(0x8006u, 0x1234u, 0, 0);
+    ss_imp_glBlendEquationSeparate();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+
+    args(0x0DE1u, 0x2801u, 0, 0);
+    X[2].f32[0] = 9729.0f;
+    ss_imp_glTexParameterf();
+    CHECK(get_error() == 0u);
+    args(0x0DE1u, 0x813Au, 0, 0);
+    X[2].f32[0] = 1.5f;
+    ss_imp_glTexParameterf();
+    CHECK(get_error() == 0u);
+    args(0x0DE1u, 0x2801u, 0, 0);
+    X[2].f32[0] = 0.5f;
+    ss_imp_glTexParameterf();
+    CHECK(get_error() == GL_INVALID_VALUE_);
+    args(7u, 8u, 0, 0);
+    ss_imp_glDetachShader();
+    CHECK(swap(DC1) == 1u);
+    f = ss_gl_frame_state();
+    i = ring_index(f, 0x0103001Bu);
+    CHECK(i != UINT32_MAX && f->ring[i + 1] == 0x0DE1u && f->ring[i + 2] == 0x2801u && f->ring[i + 3] == 9729u);
+    i = ring_index(f, 0x01030000u | SS_GL_OP_TEX_PARAMETER_FLOAT);
+    CHECK(i != UINT32_MAX && f->ring[i + 2] == 0x813Au && f->ring[i + 3] == float_bits(1.5f));
+    i = ring_index(f, 0x0102002Cu);
+    CHECK(i != UINT32_MAX && f->ring[i + 1] == 7u && f->ring[i + 2] == 8u);
+    i = ring_index(f, 0x01040025u);
+    CHECK(i != UINT32_MAX && f->ring[i + 1] == 0x8892u && f->ring[i + 2] == 4u && f->ring[i + 3] == 8u);
+    CHECK(memcmp(last_batch->payload + f->ring[i + 4], data, sizeof data) == 0);
+    i = ring_index(f, 0x01040026u);
+    CHECK(i != UINT32_MAX && f->ring[i + 1] == 4u && f->ring[i + 2] == 0u && f->ring[i + 3] == 3u && f->ring[i + 4] == 2u);
+    i = ring_index(f, 0x01050027u);
+    CHECK(i != UINT32_MAX && f->ring[i + 1] == 4u && f->ring[i + 2] == 3u && f->ring[i + 3] == 0x1403u && f->ring[i + 4] == 8u && f->ring[i + 5] == 2u);
+    i = ring_index(f, 0x01020028u);
+    CHECK(i != UINT32_MAX && f->ring[i + 1] == 1u && f->ring[i + 2] == 1u);
+    i = ring_index(f, 0x01010029u);
+    CHECK(i != UINT32_MAX && f->ring[i + 1] == 0x0DE1u);
+    i = ring_index(f, 0x0104002Au);
+    CHECK(i != UINT32_MAX && f->ring[i + 1] == 0x302u && f->ring[i + 2] == 0x305u && f->ring[i + 3] == 1u && f->ring[i + 4] == 0u);
+    i = ring_index(f, 0x0102002Bu);
+    CHECK(i != UINT32_MAX && f->ring[i + 1] == 0x8006u && f->ring[i + 2] == 0x8007u);
+    CHECK(f->ring[i + 3] == 0x0102002Bu && f->ring[i + 4] == 0x800Au && f->ring[i + 5] == 0x800Au);
+    args(0x0BE2u, 0, 0, 0);
+    ss_imp_glDisable();
+    args(0x0BE2u, 0, 0, 0);
+    ss_imp_glIsEnabled();
+    CHECK(R[0] == 0u && get_error() == 0u);
+    args(0x0BE2u, 0, 0, 0);
+    ss_imp_glEnable();
+    args(0x0BE2u, 0, 0, 0);
+    ss_imp_glIsEnabled();
+    CHECK(R[0] == 1u && get_error() == 0u);
+    args(0x0BE2u, 0, 0, 0);
+    ss_imp_glDisable();
+    args(0x0BE2u, 0, 0, 0);
+    ss_imp_glIsEnabled();
+    CHECK(R[0] == 0u && get_error() == 0u);
+    args(0x1234u, 0, 0, 0);
+    ss_imp_glIsEnabled();
+    CHECK(R[0] == 0u && get_error() == GL_INVALID_ENUM_);
+
+    args(3u, 0x8B81u, (uintptr_t)values, 0);
+    values[0] = 1u;
+    ss_imp_glGetShaderiv();
+    CHECK(query_kind == SS_GL_QUERY_SHADER && query_param == 0x8B81u && values[0] == 0u && get_error() == 0u);
+    args(3u, 0x8B84u, (uintptr_t)values, 0);
+    reply_value = 8u;
+    ss_imp_glGetShaderiv();
+    CHECK(values[0] == 8u && get_error() == 0u);
+    args(3u, 0x1234u, (uintptr_t)values, 0);
+    reply_error = GL_INVALID_ENUM_;
+    ss_imp_glGetShaderiv();
+    CHECK(values[0] == 8u && get_error() == GL_INVALID_ENUM_);
+    args(4u, 0x8B82u, (uintptr_t)values, 0);
+    reply_error = 0u;
+    reply_value = 1u;
+    values[0] = 0u;
+    ss_imp_glGetProgramiv();
+    CHECK(query_kind == SS_GL_QUERY_PROGRAM && query_param == 0x8B82u && values[0] == 1u && get_error() == 0u);
+    args(4u, 0x8B83u, (uintptr_t)values, 0);
+    values[0] = 0u;
+    ss_imp_glGetProgramiv();
+    CHECK(values[0] == 1u && get_error() == 0u);
+    args(4u, 0x8B81u, (uintptr_t)values, 0);
+    reply_error = GL_INVALID_ENUM_;
+    ss_imp_glGetProgramiv();
+    CHECK(get_error() == GL_INVALID_ENUM_);
+    reply_error = 0u;
+    args(4u, 0x8B82u, 0, 0);
+    ss_imp_glGetProgramiv();
+    CHECK(get_error() == GL_INVALID_VALUE_);
+
+    args(3u, 5u, (uintptr_t)values, (uintptr_t)info);
+    values[0] = 9u;
+    reply_text = "compile";
+    ss_imp_glGetShaderInfoLog();
+    CHECK(query_kind == SS_GL_QUERY_SHADER_LOG && values[0] == 4u && strcmp(info, "comp") == 0 && get_error() == 0u);
+    args(4u, 8u, (uintptr_t)values, (uintptr_t)info);
+    values[0] = 9u;
+    info[0] = 'x';
+    reply_text = NULL;
+    ss_imp_glGetProgramInfoLog();
+    CHECK(values[0] == 0u && info[0] == 0 && get_error() == 0u);
+    args(4u, (uint64_t)(uint32_t)-1, (uintptr_t)values, (uintptr_t)info);
+    ss_imp_glGetProgramInfoLog();
+    CHECK(get_error() == GL_INVALID_VALUE_);
+    reply_timeout = 1;
+    uint32_t gen = sequence;
+    args(4u, 0x8B82u, (uintptr_t)values, 0);
+    ss_imp_glGetProgramiv();
+    CHECK(values[0] == 0u && sequence == gen + 1 && get_error() == 0x0502u);
+    ss_imp_glGetProgramiv();
+    CHECK(sequence == gen + 1 && get_error() == 0x0502u);
+    printf("ok gl-core\n");
+}
+
+static void suite_framebuffer(void) {
+    uint32_t fb, rb, binding = 0, colors[] = {0x8ce0u, 0x8ce1u};
+    uint64_t stack[11] = {0};
+    uint8_t color_mask[4];
+    produce_setup();
+    args(1, (uintptr_t)&fb, 0, 0);
+    ss_imp_glGenFramebuffers();
+    args(1, (uintptr_t)&rb, 0, 0);
+    ss_imp_glGenRenderbuffers();
+    CHECK(fb && rb && fb != rb);
+    args(0x8ca9, fb, 0, 0);
+    ss_imp_glBindFramebuffer();
+    args(0x8ca6, (uintptr_t)&binding, 0, 0);
+    ss_imp_glGetIntegerv();
+    CHECK(binding == fb);
+    args(0x8caa, (uintptr_t)&binding, 0, 0);
+    ss_imp_glGetIntegerv();
+    CHECK(binding == 0u);
+    args(0x8d41, rb, 0, 0);
+    ss_imp_glBindRenderbuffer();
+    args(0x8d41, 0x8058, 192, 108);
+    ss_imp_glRenderbufferStorage();
+    args(0x8ca9, 0x8ce0, 0x8d41, rb);
+    ss_imp_glFramebufferRenderbuffer();
+    args(2, (uintptr_t)colors, 0, 0);
+    ss_imp_glDrawBuffers();
+    args(1, 0, 1, 0);
+    ss_imp_glColorMask();
+    args(0x0c23, (uintptr_t)color_mask, 0, 0);
+    ss_imp_glGetBooleanv();
+    CHECK(color_mask[0] && !color_mask[1] && color_mask[2] && !color_mask[3]);
+    X[0].f64[0] = 0.75;
+    ss_imp_glClearDepth();
+    args(0x0b73, (uintptr_t)&binding, 0, 0);
+    ss_imp_glGetFloatv();
+    CHECK(binding == float_bits(0.75f));
+    R[4] = (uintptr_t)stack;
+    args(2, 0, 0, 0);
+    X[1].f32[0] = 0.2f;
+    X[2].f32[0] = 0.4f;
+    X[3].f32[0] = 0.6f;
+    stack[5] = float_bits(0.8f);
+    ss_imp_glVertexAttrib4f();
+    reply_value = 0x8cd6;
+    args(0x8ca9, 0, 0, 0);
+    ss_imp_glCheckFramebufferStatus();
+    CHECK(R[0] == 0x8cd6 && query_kind == SS_GL_QUERY_FRAMEBUFFER && get_error() == 0u);
+    const ss_gl_frame *f = ss_gl_frame_state();
+    uint32_t i = ring_index(f, 0x01030000u | SS_GL_OP_RENDERBUFFER_STORAGE);
+    CHECK(i != UINT32_MAX && f->ring[i + 1] == 0x8058 && f->ring[i + 2] == 192 && f->ring[i + 3] == 108);
+    i = ring_index(f, 0x01030000u | SS_GL_OP_FRAMEBUFFER_RENDERBUFFER);
+    CHECK(i != UINT32_MAX && f->ring[i + 1] == 0x8ca9 && f->ring[i + 2] == 0x8ce0 && f->ring[i + 3] == rb);
+    i = ring_index(f, 0x01020000u | SS_GL_OP_DRAW_BUFFERS);
+    CHECK(i != UINT32_MAX && f->ring[i + 1] == colors[0] && f->ring[i + 2] == colors[1]);
+    i = ring_index(f, 0x01050000u | SS_GL_OP_ATTRIB_VALUE);
+    CHECK(i != UINT32_MAX && f->ring[i + 1] == 2 && f->ring[i + 2] == float_bits(0.2f) && f->ring[i + 5] == float_bits(0.8f));
+    args(1, (uintptr_t)&fb, 0, 0);
+    ss_imp_glDeleteFramebuffers();
+    args(0x8ca6, (uintptr_t)&binding, 0, 0);
+    ss_imp_glGetIntegerv();
+    CHECK(binding == 0u);
+}
+
 int main(int argc, char **argv) {
     const char *suite = argc > 1 ? argv[1] : "";
     if (strcmp(suite, "lifecycle") == 0) suite_lifecycle();
@@ -19202,6 +19680,8 @@ int main(int argc, char **argv) {
     else if (strcmp(suite, "stall") == 0) suite_stall();
     else if (strcmp(suite, "thread-exit") == 0) suite_thread_exit();
     else if (strcmp(suite, "vertex-array") == 0) suite_vertex_array();
+    else if (strcmp(suite, "gl-core") == 0) suite_gl_core();
+    else if (strcmp(suite, "framebuffer") == 0) suite_framebuffer();
     else return 2;
     return 0;
 }
@@ -19332,6 +19812,16 @@ fn opengl_a_thread_that_ends_releases_its_context_and_owner_for_the_next_thread_
 #[test]
 fn opengl_vertex_array_objects_are_generated_bound_and_deleted_per_context() {
     run_opengl_suite("vertex-array");
+}
+
+#[test]
+fn opengl_wgl_extensions_resolve_by_name_and_the_gl_3_subset_records_its_calls() {
+    run_opengl_suite("gl-core");
+}
+
+#[test]
+fn opengl_framebuffer_objects_serialize_and_return_the_backend_status() {
+    run_opengl_suite("framebuffer");
 }
 
 #[test]

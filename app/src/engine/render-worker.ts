@@ -16,7 +16,7 @@ import {
 } from './desk-gl.ts';
 import { DeskGate, PRESENTER_SCENE } from './desk-link.ts';
 import { QuietClock } from './desk-sleep.ts';
-import { decodeGlRecords, GlQueueReader } from './gl-bridge.ts';
+import { decodeGlRecords, GlQueueReader, GL_OP_QUERY, type GlQueryReply } from './gl-bridge.ts';
 import { GlRecovery } from './gl-recovery.ts';
 import { resyncAfterFailure, resyncWait, watchContextLoss, type ContextLossTarget } from './ctx-resync.ts';
 import type { EngineToRender, FromWorker, RenderToEngine, ToRender } from './protocol.ts';
@@ -250,26 +250,54 @@ function pluginRedraw(): void {
   if (quiet.changed(performance.now()) || !loopOn) startLoop();
 }
 
-function replayPluginGl(): void {
-  if (!pluginStream) return;
+function replayPluginGl(): boolean {
+  if (!pluginStream) return false;
   const queue = pluginStream;
   const lost = (): void => queue.reportLoss();
   try {
     if (presenter?.syncGl(pluginRecovery, reportGl, lost)) pluginRedraw();
     for (const view of detached.values()) if (view.gl.syncGl(pluginRecovery, reportGl, lost)) wakeDesk();
-    queue.drain((frame) => {
+    return queue.drain((frame) => {
       const records = decodeGlRecords(frame.words);
-      if (presenter?.replayGl(frame, reportGl, lost, records)) pluginRedraw();
-      for (const view of detached.values()) if (view.gl.replayGl(frame, reportGl, lost, records)) wakeDesk();
+      let response: GlQueryReply | undefined;
+      const reply = (result: GlQueryReply): void => {
+        response ??= result;
+      };
+      const query = records.some(({ op }) => op === GL_OP_QUERY);
+      if (presenter?.replayGl(frame, reportGl, lost, records, query ? reply : undefined)) pluginRedraw();
+      for (const view of detached.values())
+        if (view.gl.replayGl(frame, reportGl, lost, records, query && !response ? reply : undefined)) wakeDesk();
+      if (query) queue.reply(response ?? { error: 0x0502 }); // INVALID_OPERATION: no live replay context
       pluginRecovery.capture(frame, records);
     });
   } catch (e) {
     pluginStream = null;
+    Atomics.notify(queue.querySignal, 0);
+    queue.reply({ error: 0x0502 });
     pluginRecovery.dispose();
     if (!queue.producerFailed) queue.reportLoss();
     reportGl(String(e));
     if (presenter?.stopGl()) pluginRedraw();
     for (const view of detached.values()) if (view.gl.stopGl()) wakeDesk();
+    return false;
+  }
+}
+
+/** Wake immediately for a synchronous guest query, including while rAF is suspended. */
+async function watchGlQueries(queue: GlQueueReader): Promise<void> {
+  const signal = queue.querySignal;
+  const atomics = Atomics as typeof Atomics & {
+    waitAsync(a: Int32Array, i: number, value: number): { async: true; value: Promise<unknown> } | { async: false };
+  };
+  while (pluginStream === queue) {
+    const epoch = Atomics.load(signal, 0);
+    if (replayPluginGl()) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      continue;
+    }
+    if (pluginStream !== queue) return;
+    const wait = atomics.waitAsync(signal, 0, epoch);
+    if (wait.async) await wait.value;
   }
 }
 
@@ -438,10 +466,12 @@ function init(desk: Extract<ToRender, { cmd: 'init' }>['desk']): void {
 
 function onEngine(m: EngineToRender): void {
   if (m.t === 'desk-ready') {
+    if (pluginStream) Atomics.notify(pluginStream.querySignal, 0);
     pluginRecovery.dispose();
     pluginRecovery = new GlRecovery();
     pluginStream = m.glQueue ? new GlQueueReader(m.glQueue) : null;
     startDesk(m.scene);
+    if (pluginStream) void watchGlQueries(pluginStream);
     return;
   }
   if (m.t === 'read-pixels') {

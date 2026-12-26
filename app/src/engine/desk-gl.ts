@@ -816,9 +816,22 @@ export class GlDeskPresenter {
   }
 
   /** Replay outside the GDI scene gate. The next commit samples the swapped GPU front buffers. */
-  replayGl(frame: GlFrame, report: (message: string) => void, lost: () => void, records?: GlRecord[]): boolean {
+  replayGl(
+    frame: GlFrame,
+    report: (message: string) => void,
+    lost: () => void,
+    records?: GlRecord[],
+    reply?: import('./gl-bridge.ts').GlReply,
+  ): boolean {
     return this.runGl(report, lost, (bridge) => {
-      bridge.replay(frame, records);
+      bridge.replay(
+        frame,
+        records,
+        reply &&
+          ((result) => {
+            if (!this.gl.isContextLost()) reply?.(result);
+          }),
+      );
     });
   }
 

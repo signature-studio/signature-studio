@@ -1131,3 +1131,69 @@ opengl32.dll glGenVertexArrays ss_imp_glGenVertexArrays
 opengl32.dll glBindVertexArray ss_imp_glBindVertexArray
 opengl32.dll glDeleteVertexArrays ss_imp_glDeleteVertexArrays
 opengl32.dll glIsVertexArray ss_imp_glIsVertexArray
+# Issue #3338 (the OpenGL 3.x subset of opengl32, runtime/ss_opengl.c): the rows that wglGetProcAddress answers for the names of this section (its prefix filter is gone). Appended after every row above, so the pseudo-VAs of the earlier rows do not move.
+opengl32.dll glBufferSubData ss_imp_glBufferSubData
+opengl32.dll glDrawArraysInstanced ss_imp_glDrawArraysInstanced
+opengl32.dll glDrawElementsInstanced ss_imp_glDrawElementsInstanced
+opengl32.dll glVertexAttribDivisor ss_imp_glVertexAttribDivisor
+opengl32.dll glGenerateMipmap ss_imp_glGenerateMipmap
+opengl32.dll glGetStringi ss_imp_glGetStringi
+opengl32.dll wglGetCurrentDC ss_imp_wglGetCurrentDC
+opengl32.dll wglGetExtensionsStringARB ss_imp_wglGetExtensionsStringARB
+opengl32.dll wglGetExtensionsStringEXT ss_imp_wglGetExtensionsStringEXT
+opengl32.dll wglSwapIntervalEXT ss_imp_wglSwapIntervalEXT
+opengl32.dll wglGetSwapIntervalEXT ss_imp_wglGetSwapIntervalEXT
+opengl32.dll wglCreateContextAttribsARB ss_imp_wglCreateContextAttribsARB
+opengl32.dll wglChoosePixelFormatARB ss_imp_wglChoosePixelFormatARB
+# Issue #3338 (the state queries and the flush calls of opengl32, runtime/ss_opengl.c): glFlush and glFinish do nothing, and glGetBooleanv and glGetFloatv answer the integer state of glGetIntegerv. Appended at the end (decision 0015).
+opengl32.dll glFlush ss_imp_glFlush
+opengl32.dll glFinish ss_imp_glFinish
+opengl32.dll glGetBooleanv ss_imp_glGetBooleanv
+opengl32.dll glGetFloatv ss_imp_glGetFloatv
+# Issue #3338 (the blend equations and the separate blend factors of opengl32, runtime/ss_opengl.c): appended last (decision 0015: append only).
+opengl32.dll glBlendFuncSeparate ss_imp_glBlendFuncSeparate
+opengl32.dll glBlendEquation ss_imp_glBlendEquation
+opengl32.dll glBlendEquationSeparate ss_imp_glBlendEquationSeparate
+# Issue #3338: program and texture calls (decision 0015: append only).
+opengl32.dll glDetachShader ss_imp_glDetachShader
+opengl32.dll glTexParameterf ss_imp_glTexParameterf
+# Issue #3338: shader/program queries and guest capability state.
+opengl32.dll glGetShaderiv ss_imp_glGetShaderiv
+opengl32.dll glGetProgramiv ss_imp_glGetProgramiv
+opengl32.dll glGetShaderInfoLog ss_imp_glGetShaderInfoLog
+opengl32.dll glGetProgramInfoLog ss_imp_glGetProgramInfoLog
+opengl32.dll glIsEnabled ss_imp_glIsEnabled
+# Issue #3338: framebuffer objects, program reflection and raster state (decision 0015: append only).
+opengl32.dll glGenFramebuffers ss_imp_glGenFramebuffers
+opengl32.dll glDeleteFramebuffers ss_imp_glDeleteFramebuffers
+opengl32.dll glBindFramebuffer ss_imp_glBindFramebuffer
+opengl32.dll glFramebufferTexture2D ss_imp_glFramebufferTexture2D
+opengl32.dll glCheckFramebufferStatus ss_imp_glCheckFramebufferStatus
+opengl32.dll glGenRenderbuffers ss_imp_glGenRenderbuffers
+opengl32.dll glDeleteRenderbuffers ss_imp_glDeleteRenderbuffers
+opengl32.dll glBindRenderbuffer ss_imp_glBindRenderbuffer
+opengl32.dll glRenderbufferStorage ss_imp_glRenderbufferStorage
+opengl32.dll glFramebufferRenderbuffer ss_imp_glFramebufferRenderbuffer
+opengl32.dll glBlitFramebuffer ss_imp_glBlitFramebuffer
+opengl32.dll glDrawBuffers ss_imp_glDrawBuffers
+opengl32.dll glReadBuffer ss_imp_glReadBuffer
+opengl32.dll glGetAttribLocation ss_imp_glGetAttribLocation
+opengl32.dll glGetActiveAttrib ss_imp_glGetActiveAttrib
+opengl32.dll glGetActiveUniform ss_imp_glGetActiveUniform
+opengl32.dll glValidateProgram ss_imp_glValidateProgram
+opengl32.dll glColorMask ss_imp_glColorMask
+opengl32.dll glDepthMask ss_imp_glDepthMask
+opengl32.dll glDepthFunc ss_imp_glDepthFunc
+opengl32.dll glCullFace ss_imp_glCullFace
+opengl32.dll glFrontFace ss_imp_glFrontFace
+opengl32.dll glStencilFunc ss_imp_glStencilFunc
+opengl32.dll glStencilOp ss_imp_glStencilOp
+opengl32.dll glStencilMask ss_imp_glStencilMask
+opengl32.dll glClearDepth ss_imp_glClearDepth
+opengl32.dll glClearStencil ss_imp_glClearStencil
+opengl32.dll glVertexAttrib1f ss_imp_glVertexAttrib1f
+opengl32.dll glVertexAttrib2f ss_imp_glVertexAttrib2f
+opengl32.dll glVertexAttrib3f ss_imp_glVertexAttrib3f
+opengl32.dll glVertexAttrib4f ss_imp_glVertexAttrib4f
+opengl32.dll wglGetPixelFormatAttribivARB ss_imp_wglGetPixelFormatAttribivARB
+opengl32.dll wglGetPixelFormatAttribfvARB ss_imp_wglGetPixelFormatAttribfvARB

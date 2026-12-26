@@ -3735,11 +3735,10 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
 const RESP_VA_BASE: u64 = 0x7FF9_0000_0000;
 const RESP_VA_STEP: u64 = 0x10;
 
-/// True when the closure has an import that GetProcAddress can be asked about, that is, when
-/// kernel32!GetProcAddress is reached through an IAT slot. Only then are `ss_resp_table` and the
-/// pseudo-VA entries of `ss_dispatch_table` emitted (any other output is unchanged).
+/// Whether the closure uses a dynamic import resolver. Both GetProcAddress and
+/// wglGetProcAddress return pseudo-VA entries backed by `ss_resp_table`.
 pub fn resp_wanted<'a>(mut imports: impl Iterator<Item = &'a str>) -> bool {
-    imports.any(|n| lookup(n).is_some_and(|(f, _)| f == "ss_imp_GetProcAddress"))
+    imports.any(|n| lookup(n).is_some_and(|(f, _)| matches!(f, "ss_imp_GetProcAddress" | "ss_imp_wglGetProcAddress")))
 }
 
 /// Decision 0156 (PROVISIONAL): extra import rows given by `fe-lift lift ... --extra-imports FILE`, appended after the rows of `TABLE` (row `TABLE.len() + j`).

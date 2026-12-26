@@ -1,6 +1,5 @@
-/* WGL and the programmable GL subset (Issue #2516). Guest calls stage commands and input data;
- * SwapBuffers publishes them for the render worker, which owns the framebuffer and all GPU objects.
- * Queries answer only guest-side state: no GPU readback or synchronous round trip on the guest thread. */
+/* Guest GL calls stage commands for the render worker, which owns the GPU objects.
+ * GPU-dependent queries publish an ordered continuation and wait for metadata, not pixels. */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +14,7 @@
 #include "ss_gl_state.h"
 #include "ss_modules.h"
 #include "ss_host.h"
+#include "ss_futex.h"
 #include "ss_thread.h"
 #include "ss_gdc.h"
 #include "ss_win.h"
@@ -32,9 +32,48 @@ extern const uint64_t ss_resp_count __attribute__((weak));
 #define SS_GL_DCS 8
 #define SS_GL_CONTEXTS 8
 #define SS_GL_CONTEXT_BASE 0x6000u
-#define SS_GL_MAX_TEXTURE_SIZE 2048u
-#define SS_GL_RASTER_KEYS 64u
+/* GL_MAX_TEXTURE_SIZE and GL_MAX_VIEWPORT_DIMS: the WebGL2 back end clamps a larger target to its own limit (gl-bridge.ts maxSize). */
+#define SS_GL_MAX_TEXTURE_SIZE 8192u
+#define SS_GL_RASTER_KEYS 80u
 #define SS_GL_VERTEX_ARRAYS 256u
+/* glIsEnabled: the capabilities that are on. cap_ok admits 60 capabilities, so 64 slots hold all of them. */
+#define SS_GL_CAP_SLOTS 64u
+/* The GL version this runtime implements (gl_version, the core profile of 3.2 and the compatibility one) and its extension count (gl_extensions is empty). */
+#define SS_GL_MAJOR_VERSION 3u
+#define SS_GL_MINOR_VERSION 2u
+#define SS_GL_NUM_EXTENSIONS 0u
+/* The wglCreateContextAttribsARB attribute list: at most this many (name, value) pairs. */
+#define SS_WGL_ATTRIB_PAIRS 32u
+#define SS_WGL_CONTEXT_MAJOR_VERSION 0x2091u
+#define SS_WGL_CONTEXT_MINOR_VERSION 0x2092u
+#define SS_WGL_CONTEXT_FLAGS 0x2094u
+#define SS_WGL_CONTEXT_PROFILE_MASK 0x9126u
+#define SS_WGL_CONTEXT_DEBUG_BIT 0x1u
+#define SS_WGL_CONTEXT_FORWARD_COMPATIBLE_BIT 0x2u
+#define SS_WGL_CONTEXT_CORE_PROFILE_BIT 0x1u
+#define SS_WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT 0x2u
+/* The WGL_ARB_pixel_format attributes that wglChoosePixelFormatARB models, and the values of SS_GL_FORMAT they are compared with. */
+#define SS_WGL_ACCELERATION 0x2003u
+#define SS_WGL_FULL_ACCELERATION 0x2027u
+#define SS_WGL_DRAW_TO_WINDOW 0x2001u
+#define SS_WGL_SUPPORT_OPENGL 0x2010u
+#define SS_WGL_DOUBLE_BUFFER 0x2011u
+#define SS_WGL_PIXEL_TYPE 0x2013u
+#define SS_WGL_TYPE_RGBA 0x202Bu
+#define SS_WGL_COLOR_BITS 0x2014u
+#define SS_WGL_RED_BITS 0x2015u
+#define SS_WGL_GREEN_BITS 0x2017u
+#define SS_WGL_BLUE_BITS 0x2019u
+#define SS_WGL_ALPHA_BITS 0x201Bu
+#define SS_WGL_DRAW_TO_BITMAP 0x2002u
+#define SS_WGL_SUPPORT_GDI 0x200Fu
+#define SS_WGL_STEREO 0x2012u
+#define SS_WGL_DEPTH_BITS 0x2022u
+#define SS_WGL_STENCIL_BITS 0x2023u
+#define SS_WGL_SAMPLE_BUFFERS 0x2041u
+#define SS_WGL_SAMPLES 0x2042u
+#define SS_GL_FORMAT_COLOR_BITS 32
+#define SS_GL_FORMAT_DEPTH_BITS 24
 
 #define SS_GL_NO_ERROR 0u
 #define SS_GL_INVALID_ENUM 0x0500u
@@ -62,9 +101,11 @@ extern const uint64_t ss_resp_count __attribute__((weak));
 
 static const char gl_vendor[] = "Signature Studio";
 static const char gl_renderer[] = "Signature Studio WebGL2";
-static const char gl_version[] = "2.1 Signature Studio";
+static const char gl_version[] = "3.2 Signature Studio";
 static const char gl_extensions[] = "";
-static const char gl_shading_language[] = "1.20";
+static const char gl_shading_language[] = "1.50";
+static const char wgl_extensions[] = "WGL_ARB_extensions_string WGL_EXT_extensions_string WGL_ARB_pixel_format "
+    "WGL_ARB_create_context WGL_ARB_create_context_profile WGL_EXT_swap_control";
 
 static struct { uint64_t hwnd; uint32_t lid; } dcs[SS_GL_DCS];
 /* A vertex array object of the guest: name 0 is a free slot; bound is set once the name has been bound (glIsVertexArray).
@@ -85,14 +126,21 @@ static struct gl_context {
      * wglShareLists, so the table is per context. */
     uint32_t vertex_array, default_element_buffer;
     struct gl_vertex_array arrays[SS_GL_VERTEX_ARRAYS];
+    uint32_t draw_framebuffer, read_framebuffer, renderbuffer;
+    uint32_t framebuffers[256];
     int32_t viewport[4], scissor[4];
     int viewport_set, scissor_set;
+    /* glIsEnabled: the capabilities that glEnable has turned on and glDisable has not turned off (caps_on[0 .. caps_count - 1]). */
+    uint32_t caps_on[SS_GL_CAP_SLOTS], caps_count;
+    /* wglSwapIntervalEXT: the value the guest set (1 at creation). The browser paces the presentation, so no interval is applied. */
+    int32_t swap_interval;
+    uint32_t profile, flags;
     uint32_t surface[10];
     uint32_t surface_gen;
     ss_gl_state_t *raster;
 } ctxs[SS_GL_CONTEXTS];
 /* The producer's latest emitted raster records, scoped to each context incarnation. */
-static _Alignas(8) uint8_t raster_memory[SS_GL_CONTEXTS][2048];
+static _Alignas(8) uint8_t raster_memory[SS_GL_CONTEXTS][3072];
 static unsigned bindings[SS_THREAD_MAX]; /* context index + 1, zero if unbound */
 static uint32_t next_object = 1, next_uniform = 1;
 /* Cooperative guest UI threads have independent current contexts on the same host worker.
@@ -156,6 +204,14 @@ static int has_format(uint64_t hdc) {
     return hdc && ss_gdc_dc_info(hdc, &info) && info.hwnd && format_index(&info) >= 0;
 }
 
+static int window_dc(uint64_t hdc) {
+    ss_gdc_info info;
+    return hdc && ss_gdc_dc_info(hdc, &info) && info.hwnd;
+}
+
+/* The fifth and later x64 arguments follow the return address and 32-byte home area. */
+static uint64_t stack_arg(unsigned index) { return ss_ld(R[4] + 8u + 8u * index, 8); }
+
 static int ctx_index(uint64_t h) {
     uint64_t i;
     if (h < SS_GL_CONTEXT_BASE || h >= SS_GL_CONTEXT_BASE + SS_GL_CONTEXTS) return -1;
@@ -177,14 +233,22 @@ static int rec_call(uint32_t op, uint32_t argc, const uint32_t *args) {
     int current = current_index();
     if (current < 0) return 0;
     ss_gl_state_t *raster = ctxs[current].raster;
-    uint32_t kind = 0, id = 0, len = 0, rec[5];
+    uint32_t kind = 0, id = 0, len = 0, rec[6];
     switch (op) {
     case SS_GL_OP_ENABLE: case SS_GL_OP_DISABLE:
         kind = SS_GL_OP_ENABLE;
         id = args[0];
         break;
-    case SS_GL_OP_VIEWPORT: case SS_GL_OP_SCISSOR: case SS_GL_OP_CLEAR_COLOR: case SS_GL_OP_BLEND_FUNC:
+    case SS_GL_OP_VIEWPORT: case SS_GL_OP_SCISSOR: case SS_GL_OP_CLEAR_COLOR: case SS_GL_OP_BLEND_EQUATION_SEPARATE:
         kind = op;
+        break;
+    /* glBlendFunc and glBlendFuncSeparate set the same blend factors: one key, so the ledger replays the last of them. */
+    case SS_GL_OP_BLEND_FUNC: case SS_GL_OP_BLEND_FUNC_SEPARATE:
+        kind = SS_GL_OP_BLEND_FUNC;
+        break;
+    case SS_GL_OP_RASTER:
+        kind = op;
+        id = args[0];
         break;
     }
     if (kind) {
@@ -456,25 +520,202 @@ void ss_imp_SwapBuffers(void)
     R[0] = ok;
 }
 
-/* opengl32!wglCreateContext: HGLRC f(HDC hdc rcx). */
-void ss_imp_wglCreateContext(void)
-{
+/* The handle of a new context of the DC, or 0 when none can be made. */
+static uint64_t create_context(uint64_t hdc) {
     int i;
 
-    R[0] = 0;
-    if (!owns_stream() || !has_format(R[1])) return;
+    if (!owns_stream() || !has_format(hdc)) return 0;
     for (i = 0; i < SS_GL_CONTEXTS; i++) {
         if (!ctxs[i].live) {
-            if (!rec_put((uint32_t)i + 1u, SS_GL_OP_CONTEXT_CREATE, 0, NULL)) return;
+            if (!rec_put((uint32_t)i + 1u, SS_GL_OP_CONTEXT_CREATE, 0, NULL)) return 0;
             memset(&ctxs[i], 0, sizeof ctxs[i]);
             ctxs[i].raster = ss_gl_state_init(raster_memory[i], sizeof raster_memory[i], SS_GL_RASTER_KEYS);
             ctxs[i].live = 1;
             ctxs[i].unpack = 4;
-            R[0] = SS_GL_CONTEXT_BASE + (uint64_t)i;
-            return;
+            ctxs[i].swap_interval = 1;
+            ctxs[i].profile = SS_WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT;
+            return SS_GL_CONTEXT_BASE + (uint64_t)i;
         }
     }
+    return 0;
 }
+
+/* opengl32!wglCreateContext: HGLRC f(HDC hdc rcx). */
+void ss_imp_wglCreateContext(void)
+{
+    R[0] = create_context(R[1]);
+}
+
+/* wglShareLists: the objects of context a become those of context b. b must be a new context that has never been current and is not shared yet. */
+static int share_lists(int a, int b) {
+    uint32_t src = (uint32_t)a + 1u;
+    if (a < 0 || b < 0 || a == b || ctxs[b].used || ctxs[b].shared) return 0;
+    if (!rec_put((uint32_t)b + 1u, SS_GL_OP_SHARE, 1, &src)) return 0;
+    ctxs[b].shared = 1;
+    ctxs[a].shared = 1;
+    return 1;
+}
+
+/* opengl32!wglCreateContextAttribsARB: HGLRC f(HDC hdc rcx, HGLRC share rdx, const int *attribs r8). The context is the GL version this runtime implements
+ * (SS_GL_MAJOR_VERSION.SS_GL_MINOR_VERSION: the core or the compatibility profile). A later version, another profile, or an attribute that is not one of the
+ * four below is refused with 0. A NULL list asks for the default (GL 1.0). A share context must be a live context: the new one takes its objects (SS_GL_OP_SHARE). */
+void ss_imp_wglCreateContextAttribsARB(void)
+{
+    uint64_t attribs = R[8];
+    uint64_t share = R[2];
+    int32_t major = 1, minor = 0, profile = 0, flags = 0;
+    int source = -1, created = -1;
+    uint32_t i;
+
+    R[0] = 0;
+    if (!owns_stream()) return;
+    if (share && (source = ctx_index(share)) < 0) return;
+    for (i = 0; attribs && i <= SS_WGL_ATTRIB_PAIRS; i++) {
+        uint32_t name = (uint32_t)ss_ld(attribs + 8u * (uint64_t)i, 4);
+        if (!name) break;
+        if (i == SS_WGL_ATTRIB_PAIRS) return;
+        int32_t value = (int32_t)ss_ld(attribs + 8u * (uint64_t)i + 4u, 4);
+        switch (name) {
+        case SS_WGL_CONTEXT_MAJOR_VERSION: major = value; break;
+        case SS_WGL_CONTEXT_MINOR_VERSION: minor = value; break;
+        case SS_WGL_CONTEXT_FLAGS: flags = value; break;
+        case SS_WGL_CONTEXT_PROFILE_MASK: profile = value; break;
+        default: return;
+        }
+    }
+    if (major < 1 || minor < 0 || major > (int32_t)SS_GL_MAJOR_VERSION || (major == (int32_t)SS_GL_MAJOR_VERSION && minor > (int32_t)SS_GL_MINOR_VERSION)) return;
+    if (profile != 0 && profile != (int32_t)SS_WGL_CONTEXT_CORE_PROFILE_BIT && profile != (int32_t)SS_WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT) return;
+    if (flags & ~(int32_t)(SS_WGL_CONTEXT_DEBUG_BIT | SS_WGL_CONTEXT_FORWARD_COMPATIBLE_BIT)) return;
+    R[0] = create_context(R[1]);
+    if (!R[0]) return;
+    created = (int)(R[0] - SS_GL_CONTEXT_BASE);
+    if (profile || (major == 3 && minor >= 2))
+        ctxs[created].profile = profile ? (uint32_t)profile : SS_WGL_CONTEXT_CORE_PROFILE_BIT;
+    /* WGL and GL use opposite bit positions for the debug and forward-compatible flags. */
+    ctxs[created].flags = ((uint32_t)flags >> 1) | (((uint32_t)flags & SS_WGL_CONTEXT_DEBUG_BIT) << 1);
+    if (source < 0) return;
+    /* share_lists fails only when rec_put does, and that has failed the stream: no record after it can name the slot, so the slot is freed here. */
+    if (!share_lists(source, created)) {
+        ctxs[created].live = 0;
+        R[0] = 0;
+    }
+}
+
+/* opengl32!wglGetCurrentDC: HDC f(void). The DC the current context is bound to. */
+void ss_imp_wglGetCurrentDC(void)
+{
+    int current = current_index();
+    R[0] = current >= 0 ? ctxs[current].drawable : 0;
+}
+
+/* The WGL extension namespace is separate from GL_EXTENSIONS. */
+void ss_imp_wglGetExtensionsStringARB(void)
+{
+    R[0] = window_dc(R[1]) ? (uint64_t)(uintptr_t)wgl_extensions : 0;
+}
+
+void ss_imp_wglGetExtensionsStringEXT(void)
+{
+    R[0] = bound() ? (uint64_t)(uintptr_t)wgl_extensions : 0;
+}
+
+/* wglSwapIntervalEXT: BOOL f(int interval ecx). A negative interval needs WGL_EXT_swap_control_tear, which is not advertised, so it is refused. */
+void ss_imp_wglSwapIntervalEXT(void)
+{
+    struct gl_context *c = bound();
+    int32_t interval = (int32_t)R[1];
+    R[0] = 0;
+    if (!c || interval < 0) return;
+    c->swap_interval = interval;
+    R[0] = 1;
+}
+
+/* wglGetSwapIntervalEXT: int f(void). */
+void ss_imp_wglGetSwapIntervalEXT(void)
+{
+    struct gl_context *c = bound();
+    R[0] = c ? (uint32_t)c->swap_interval : 0;
+}
+
+/* Values of the single RGBA8 / depth24-stencil8 window format. */
+static int pixel_format_value(uint32_t name) {
+    switch (name) {
+    case SS_WGL_DRAW_TO_WINDOW: case SS_WGL_SUPPORT_OPENGL: case SS_WGL_DOUBLE_BUFFER: return 1;
+    case SS_WGL_PIXEL_TYPE: return SS_WGL_TYPE_RGBA;
+    case SS_WGL_ACCELERATION: return SS_WGL_FULL_ACCELERATION;
+    case SS_WGL_COLOR_BITS: return SS_GL_FORMAT_COLOR_BITS;
+    case SS_WGL_DEPTH_BITS: return SS_GL_FORMAT_DEPTH_BITS;
+    case SS_WGL_RED_BITS: case SS_WGL_GREEN_BITS: case SS_WGL_BLUE_BITS: case SS_WGL_ALPHA_BITS: case SS_WGL_STENCIL_BITS: return 8;
+    case SS_WGL_DRAW_TO_BITMAP: case SS_WGL_SUPPORT_GDI: case SS_WGL_STEREO: case SS_WGL_SAMPLE_BUFFERS: case SS_WGL_SAMPLES: return 0;
+    case 0x2000u: return 1; /* WGL_NUMBER_PIXEL_FORMATS_ARB */
+    default: return -1;
+    }
+}
+
+static int pixel_format_meets(uint32_t name, int32_t value) {
+    int actual = pixel_format_value(name);
+    if (actual < 0) return -1;
+    switch (name) {
+    case SS_WGL_PIXEL_TYPE: case SS_WGL_ACCELERATION:
+    case SS_WGL_DRAW_TO_WINDOW: case SS_WGL_SUPPORT_OPENGL: case SS_WGL_DOUBLE_BUFFER:
+    case SS_WGL_DRAW_TO_BITMAP: case SS_WGL_SUPPORT_GDI: case SS_WGL_STEREO: return value == actual;
+    default: return value <= actual;
+    }
+}
+
+/* wglChoosePixelFormatARB: BOOL f(HDC hdc rcx, const int *piAttribIList rdx, const float *pfAttribFList r8, UINT nMaxFormats r9d, int *piFormats [stack 5],
+ * UINT *nNumFormats [stack 6]). The one format is SS_GL_FORMAT. It is returned when every attribute of the list is met, and no format when one is not (TRUE with
+ * a count of 0). An attribute that is not modelled fails the call (0). */
+void ss_imp_wglChoosePixelFormatARB(void)
+{
+    uint64_t attribs = R[2], formats = stack_arg(4), count = stack_arg(5);
+    uint32_t i, found = 1;
+
+    R[0] = 0;
+    if (!window_dc(R[1]) || !count || (R[9] && !formats)) return;
+    for (i = 0; attribs && i <= SS_WGL_ATTRIB_PAIRS; i++) {
+        uint32_t name = (uint32_t)ss_ld(attribs + 8u * (uint64_t)i, 4);
+        if (!name) break;
+        if (i == SS_WGL_ATTRIB_PAIRS) return;
+        int meets = pixel_format_meets(name, (int32_t)ss_ld(attribs + 8u * (uint64_t)i + 4u, 4));
+        if (meets < 0) return;
+        if (!meets) found = 0;
+    }
+    for (i = 0; R[8] && i <= SS_WGL_ATTRIB_PAIRS; i++) {
+        uint32_t raw = (uint32_t)ss_ld(R[8] + 8u * (uint64_t)i, 4);
+        float key, value;
+        memcpy(&key, &raw, 4);
+        if (!key) break;
+        if (i == SS_WGL_ATTRIB_PAIRS || !(key > 0 && key < 65536) || key != (float)(uint32_t)key) return;
+        raw = (uint32_t)ss_ld(R[8] + 8u * (uint64_t)i + 4, 4);
+        memcpy(&value, &raw, 4);
+        if (!(value >= -2147483648.0f && value < 2147483648.0f) || value != (float)(int32_t)value) return;
+        int meets = pixel_format_meets((uint32_t)key, (int32_t)value);
+        if (meets < 0) return;
+        if (!meets) found = 0;
+    }
+    if (found && formats && R[9]) ss_st(formats, 4, SS_GL_FORMAT);
+    if (count) ss_st(count, 4, found);
+    R[0] = 1;
+}
+
+static void pixel_format_attribs(int floats) {
+    uint32_t n = (uint32_t)R[9];
+    uint64_t attrs = stack_arg(4), output = stack_arg(5);
+    R[0] = 0;
+    if (!window_dc(R[1]) || (uint32_t)R[8] || n > SS_WGL_ATTRIB_PAIRS || (n && (!attrs || !output))) return;
+    int values[SS_WGL_ATTRIB_PAIRS];
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t key = (uint32_t)ss_ld(attrs + 4u * i, 4);
+        if (key != 0x2000u && (uint32_t)R[2] != SS_GL_FORMAT) return;
+        if ((values[i] = pixel_format_value(key)) < 0) return;
+    }
+    for (uint32_t i = 0; i < n; i++) ss_st(output + 4u * i, 4, floats ? float_bits((float)values[i]) : (uint32_t)values[i]);
+    R[0] = 1;
+}
+
+void ss_imp_wglGetPixelFormatAttribivARB(void) { pixel_format_attribs(0); }
+void ss_imp_wglGetPixelFormatAttribfvARB(void) { pixel_format_attribs(1); }
 
 /* opengl32!wglMakeCurrent: BOOL f(HDC hdc rcx, HGLRC hglrc rdx). The binding is a record (SS_GL_OP_BIND) of the frame being written, so the reader
  * knows the DC of the context's records. */
@@ -549,19 +790,12 @@ void ss_gl_cleanup_thread(unsigned idx)
 void ss_imp_wglShareLists(void)
 {
     if (!owns_stream()) { R[0] = 0; return; }
-    int a = ctx_index(R[1]), b = ctx_index(R[2]);
-
-    uint32_t src = (uint32_t)a + 1u;
-    R[0] = a >= 0 && b >= 0 && a != b && !ctxs[b].used && !ctxs[b].shared &&
-        rec_put((uint32_t)b + 1u, SS_GL_OP_SHARE, 1, &src);
-    if (!R[0]) return;
-    ctxs[b].shared = 1;
-    ctxs[a].shared = 1;
+    R[0] = share_lists(ctx_index(R[1]), ctx_index(R[2]));
 }
 
-/* Return a lifted dispatch VA, never a native/wasm function pointer. The names come from ss_resp_table, which the link has only when kernel32!GetProcAddress
- * is reached through the IAT (lift/crates/ss-wasmgen/src/imports_table.rs generates it then). Without that table every name is NULL. opengl32.dll exports
- * GL 1.1 only, so the GL 1.5 and later names (glGenBuffers and the rest) can be got this way alone. */
+/* Return a lifted dispatch VA, never a native/wasm function pointer. Shipping builds populate ss_resp_table from the import rows. opengl32.dll exports
+ * GL 1.1 only, so the GL 1.5 and later names (glGenBuffers and the rest) and the WGL extensions are got this way alone: every name of an opengl32.dll row is
+ * answered, whatever its prefix. */
 void ss_imp_wglGetProcAddress(void)
 {
     uint64_t addr = R[1];
@@ -573,7 +807,7 @@ void ss_imp_wglGetProcAddress(void)
         name[n] = (char)ss_ld(addr + n, 1);
         if (!name[n]) break;
     }
-    if (n == sizeof name || name[0] != 'g' || name[1] != 'l') return;
+    if (n == sizeof name) return;
     for (uint64_t i = 0; i < ss_resp_count; i++) {
         const ss_resp_entry *r = &ss_resp_table[i];
         if (strcmp(r->dll, "opengl32.dll") == 0 && strcmp(r->name, name) == 0) {
@@ -596,6 +830,16 @@ void ss_imp_glGetString(void)
     case 0x8B8Cu: R[0] = (uint64_t)(uintptr_t)gl_shading_language; return;
     default: set_error(SS_GL_INVALID_ENUM); return;
     }
+}
+
+/* opengl32!glGetStringi: const GLubyte *f(GLenum name ecx, GLuint index edx). The only name is GL_EXTENSIONS, and there are SS_GL_NUM_EXTENSIONS of them: any index
+ * is out of range. */
+void ss_imp_glGetStringi(void)
+{
+    R[0] = 0;
+    if (!bound()) return;
+    if ((uint32_t)R[1] != SS_GL_EXTENSIONS) { set_error(SS_GL_INVALID_ENUM); return; }
+    set_error(SS_GL_INVALID_VALUE);
 }
 
 /* opengl32!glGetError: GLenum f(void). */
@@ -649,16 +893,29 @@ void ss_imp_glClear(void)
     rec_call(SS_GL_OP_CLEAR, 1, &mask);
 }
 
+static int cap_index(const struct gl_context *c, uint32_t cap) {
+    for (uint32_t i = 0; i < c->caps_count; i++)
+        if (c->caps_on[i] == cap) return (int)i;
+    return -1;
+}
+
+static void cap_set(struct gl_context *c, uint32_t cap, int on) {
+    int i = cap_index(c, cap);
+    if (on && i < 0 && c->caps_count < SS_GL_CAP_SLOTS) c->caps_on[c->caps_count++] = cap;
+    else if (!on && i >= 0) c->caps_on[i] = c->caps_on[--c->caps_count];
+}
+
 /* glEnable and glDisable: void f(GLenum cap ecx). A cap that is not a GL 1.1 capability is GL_INVALID_ENUM. */
 static void cap_call(uint32_t op)
 {
+    struct gl_context *c = bound();
     uint32_t cap = (uint32_t)R[1];
 
     if (!cap_ok(cap)) {
         set_error(SS_GL_INVALID_ENUM);
         return;
     }
-    rec_call(op, 1, &cap);
+    if (rec_call(op, 1, &cap) && c) cap_set(c, cap, op == SS_GL_OP_ENABLE);
 }
 
 void ss_imp_glEnable(void)
@@ -669,6 +926,22 @@ void ss_imp_glEnable(void)
 void ss_imp_glDisable(void)
 {
     cap_call(SS_GL_OP_DISABLE);
+}
+
+/* opengl32!glIsEnabled: GLboolean f(GLenum cap ecx). Answered from the guest side (cap_set), so no record is sent. The capabilities start off, as the
+ * reader's state does. A name that is not a GL 1.1 capability is GL_INVALID_ENUM. */
+void ss_imp_glIsEnabled(void)
+{
+    struct gl_context *c = bound();
+    uint32_t cap = (uint32_t)R[1];
+
+    R[0] = 0;
+    if (!c) return;
+    if (!cap_ok(cap)) {
+        set_error(SS_GL_INVALID_ENUM);
+        return;
+    }
+    R[0] = cap_index(c, cap) >= 0;
 }
 
 /* opengl32!glBlendFunc: void f(GLenum sfactor ecx, GLenum dfactor edx). A factor that the specification does not allow for its argument is GL_INVALID_ENUM. */
@@ -685,11 +958,52 @@ void ss_imp_glBlendFunc(void)
     rec_call(SS_GL_OP_BLEND_FUNC, 2, a);
 }
 
-enum { GL_BUFFER = 1, GL_TEXTURE, GL_SHADER, GL_PROGRAM, GL_VERTEX_ARRAY };
-enum { GL_UNIFORM_FLOAT, GL_UNIFORM_INT, GL_UNIFORM_UINT, GL_UNIFORM_MATRIX };
+/* opengl32!glBlendFuncSeparate: void f(GLenum srcRGB ecx, GLenum dstRGB edx, GLenum srcAlpha r8d, GLenum dstAlpha r9d). Each factor is checked as glBlendFunc
+ * checks its argument: the source factors for the two source arguments, the destination factors for the two destination arguments. */
+void ss_imp_glBlendFuncSeparate(void)
+{
+    uint32_t a[4];
 
-/* The fifth and later x64 arguments follow the return address and 32-byte home area. */
-static uint64_t stack_arg(unsigned index) { return ss_ld(R[4] + 8u + 8u * index, 8); }
+    a[0] = (uint32_t)R[1];
+    a[1] = (uint32_t)R[2];
+    a[2] = (uint32_t)R[8];
+    a[3] = (uint32_t)R[9];
+    if (!sfactor_ok(a[0]) || !dfactor_ok(a[1]) || !sfactor_ok(a[2]) || !dfactor_ok(a[3])) {
+        set_error(SS_GL_INVALID_ENUM);
+        return;
+    }
+    rec_call(SS_GL_OP_BLEND_FUNC_SEPARATE, 4, a);
+}
+
+/* The blend equations of GL 2.0 (gl.h): FUNC_ADD, FUNC_SUBTRACT, FUNC_REVERSE_SUBTRACT, MIN and MAX. Any other mode is GL_INVALID_ENUM. */
+static void blend_equation_call(uint32_t rgb, uint32_t alpha) {
+    uint32_t a[2] = {rgb, alpha};
+    if (!((rgb == 0x8006u || rgb == 0x800Au || rgb == 0x800Bu || rgb == 0x8007u || rgb == 0x8008u) &&
+          (alpha == 0x8006u || alpha == 0x800Au || alpha == 0x800Bu || alpha == 0x8007u || alpha == 0x8008u))) {
+        set_error(SS_GL_INVALID_ENUM);
+        return;
+    }
+    rec_call(SS_GL_OP_BLEND_EQUATION_SEPARATE, 2, a);
+}
+
+/* opengl32!glBlendEquation: void f(GLenum mode ecx). The mode is the equation of both the colour and the alpha channels. */
+void ss_imp_glBlendEquation(void)
+{
+    blend_equation_call((uint32_t)R[1], (uint32_t)R[1]);
+}
+
+/* opengl32!glBlendEquationSeparate: void f(GLenum modeRGB ecx, GLenum modeAlpha edx). */
+void ss_imp_glBlendEquationSeparate(void)
+{
+    blend_equation_call((uint32_t)R[1], (uint32_t)R[2]);
+}
+
+enum { GL_BUFFER = 1, GL_TEXTURE, GL_SHADER, GL_PROGRAM, GL_VERTEX_ARRAY, GL_FRAMEBUFFER, GL_RENDERBUFFER };
+enum { GL_UNIFORM_FLOAT, GL_UNIFORM_INT, GL_UNIFORM_UINT, GL_UNIFORM_MATRIX };
+#define GL_FRAMEBUFFER_TARGET 0x8D40u
+#define GL_READ_FRAMEBUFFER_TARGET 0x8CA8u
+#define GL_DRAW_FRAMEBUFFER_TARGET 0x8CA9u
+#define GL_RENDERBUFFER_TARGET 0x8D41u
 
 static uint32_t new_object(uint32_t kind, uint32_t type) {
     uint32_t a[] = {kind, next_object, type};
@@ -700,7 +1014,7 @@ static uint32_t new_object(uint32_t kind, uint32_t type) {
 static void gen_objects(uint32_t kind) {
     int32_t n = (int32_t)R[1];
     if (!bound()) return;
-    if (n < 0) { set_error(SS_GL_INVALID_VALUE); return; }
+    if (n < 0 || (n && !R[2])) { set_error(SS_GL_INVALID_VALUE); return; }
     for (int32_t i = 0; i < n; i++) {
         uint32_t obj = new_object(kind, 0);
         if (!obj) break;
@@ -739,6 +1053,132 @@ void ss_imp_glDeleteBuffers(void) { delete_objects(GL_BUFFER); }
 void ss_imp_glDeleteTextures(void) { delete_objects(GL_TEXTURE); }
 void ss_imp_glDeleteShader(void) { delete_object(GL_SHADER, (uint32_t)R[1]); }
 void ss_imp_glDeleteProgram(void) { delete_object(GL_PROGRAM, (uint32_t)R[1]); }
+
+static uint32_t *framebuffer_slot(struct gl_context *c, uint32_t name) {
+    for (unsigned i = 0; i < sizeof c->framebuffers / sizeof c->framebuffers[0]; i++)
+        if (c->framebuffers[i] == name) return &c->framebuffers[i];
+    return NULL;
+}
+
+void ss_imp_glGenFramebuffers(void) {
+    struct gl_context *c = bound();
+    int32_t n = (int32_t)R[1];
+    if (!c) return;
+    if (n < 0 || (n && !R[2])) { set_error(SS_GL_INVALID_VALUE); return; }
+    for (int32_t i = 0; i < n; i++) {
+        uint32_t *slot = framebuffer_slot(c, 0);
+        if (!slot) { set_error(SS_GL_OUT_OF_MEMORY); return; }
+        if (!(*slot = new_object(GL_FRAMEBUFFER, 0))) return;
+        ss_st(R[2] + 4u * (uint64_t)i, 4, *slot);
+    }
+}
+
+void ss_imp_glDeleteFramebuffers(void) {
+    struct gl_context *c = bound();
+    int32_t n = (int32_t)R[1];
+    if (!c) return;
+    if (n < 0 || (n && !R[2])) { set_error(SS_GL_INVALID_VALUE); return; }
+    for (int32_t i = 0; i < n; i++) {
+        uint32_t name = (uint32_t)ss_ld(R[2] + 4u * (uint64_t)i, 4);
+        uint32_t *slot = name ? framebuffer_slot(c, name) : NULL;
+        uint32_t a[] = {GL_FRAMEBUFFER, name};
+        if (!slot || !rec_call(SS_GL_OP_DELETE, 2, a)) continue;
+        *slot = 0;
+        if (c->read_framebuffer == name) c->read_framebuffer = 0;
+        if (c->draw_framebuffer == name) c->draw_framebuffer = 0;
+    }
+}
+
+static int framebuffer_target_ok(uint32_t target) {
+    if (target == GL_FRAMEBUFFER_TARGET || target == GL_READ_FRAMEBUFFER_TARGET || target == GL_DRAW_FRAMEBUFFER_TARGET) return 1;
+    set_error(SS_GL_INVALID_ENUM);
+    return 0;
+}
+
+void ss_imp_glBindFramebuffer(void) {
+    struct gl_context *c = bound();
+    uint32_t a[] = {(uint32_t)R[1], (uint32_t)R[2]};
+    if (!c || !framebuffer_target_ok(a[0])) return;
+    if (a[1] && !framebuffer_slot(c, a[1])) { set_error(SS_GL_INVALID_OPERATION); return; }
+    if (!rec_call(SS_GL_OP_BIND_FRAMEBUFFER, 2, a)) return;
+    if (a[0] != GL_READ_FRAMEBUFFER_TARGET) c->draw_framebuffer = a[1];
+    if (a[0] != GL_DRAW_FRAMEBUFFER_TARGET) c->read_framebuffer = a[1];
+}
+
+void ss_imp_glGenRenderbuffers(void) { gen_objects(GL_RENDERBUFFER); }
+void ss_imp_glDeleteRenderbuffers(void) {
+    struct gl_context *c = bound();
+    int32_t n = (int32_t)R[1];
+    if (!c) return;
+    if (n < 0 || (n && !R[2])) { set_error(SS_GL_INVALID_VALUE); return; }
+    for (int32_t i = 0; i < n; i++) {
+        uint32_t name = (uint32_t)ss_ld(R[2] + 4u * (uint64_t)i, 4);
+        delete_object(GL_RENDERBUFFER, name);
+        if (c->renderbuffer == name) c->renderbuffer = 0;
+    }
+}
+
+void ss_imp_glBindRenderbuffer(void) {
+    struct gl_context *c = bound();
+    uint32_t name = (uint32_t)R[2];
+    if (!c) return;
+    if ((uint32_t)R[1] != GL_RENDERBUFFER_TARGET) { set_error(SS_GL_INVALID_ENUM); return; }
+    if (rec_call(SS_GL_OP_BIND_RENDERBUFFER, 1, &name)) c->renderbuffer = name;
+}
+
+void ss_imp_glRenderbufferStorage(void) {
+    struct gl_context *c = bound();
+    uint32_t a[] = {(uint32_t)R[2], (uint32_t)R[8], (uint32_t)R[9]};
+    if (!c) return;
+    if ((uint32_t)R[1] != GL_RENDERBUFFER_TARGET) { set_error(SS_GL_INVALID_ENUM); return; }
+    if (!c->renderbuffer) { set_error(SS_GL_INVALID_OPERATION); return; }
+    if (a[1] > SS_GL_MAX_TEXTURE_SIZE || a[2] > SS_GL_MAX_TEXTURE_SIZE) { set_error(SS_GL_INVALID_VALUE); return; }
+    rec_call(SS_GL_OP_RENDERBUFFER_STORAGE, 3, a);
+}
+
+static int attachment_target_ok(struct gl_context *c, uint32_t target, uint32_t object_target, uint32_t expected) {
+    if (!c || !framebuffer_target_ok(target)) return 0;
+    if (object_target != expected) { set_error(SS_GL_INVALID_ENUM); return 0; }
+    if (!(target == GL_READ_FRAMEBUFFER_TARGET ? c->read_framebuffer : c->draw_framebuffer)) {
+        set_error(SS_GL_INVALID_OPERATION);
+        return 0;
+    }
+    return 1;
+}
+
+void ss_imp_glFramebufferTexture2D(void) {
+    uint32_t a[] = {(uint32_t)R[1], (uint32_t)R[2], (uint32_t)R[9], (uint32_t)stack_arg(4)};
+    if (attachment_target_ok(bound(), a[0], (uint32_t)R[8], 0x0DE1u)) rec_call(SS_GL_OP_FRAMEBUFFER_TEXTURE, 4, a);
+}
+
+void ss_imp_glFramebufferRenderbuffer(void) {
+    uint32_t a[] = {(uint32_t)R[1], (uint32_t)R[2], (uint32_t)R[9]};
+    if (attachment_target_ok(bound(), a[0], (uint32_t)R[8], GL_RENDERBUFFER_TARGET)) rec_call(SS_GL_OP_FRAMEBUFFER_RENDERBUFFER, 3, a);
+}
+
+void ss_imp_glBlitFramebuffer(void) {
+    struct gl_context *c = bound();
+    if (!c) return;
+    uint32_t a[10] = {(uint32_t)R[1], (uint32_t)R[2], (uint32_t)R[8], (uint32_t)R[9]};
+    for (unsigned i = 4; i < 10; i++) a[i] = (uint32_t)stack_arg(i);
+    if (a[8] & ~(0x4000u | 0x0100u | 0x0400u)) { set_error(SS_GL_INVALID_VALUE); return; }
+    if (a[9] != 0x2600u && a[9] != 0x2601u) { set_error(SS_GL_INVALID_ENUM); return; }
+    if (!c->read_framebuffer || !c->draw_framebuffer) record_surface(c, 0);
+    rec_call(SS_GL_OP_BLIT_FRAMEBUFFER, 10, a);
+}
+
+void ss_imp_glDrawBuffers(void) {
+    uint32_t a[4], n = (uint32_t)R[1]; /* WebGL2 guarantees four draw buffers. */
+    if (!bound()) return;
+    if (n > 4 || (n && !R[2])) { set_error(SS_GL_INVALID_VALUE); return; }
+    for (uint32_t i = 0; i < n; i++) a[i] = (uint32_t)ss_ld(R[2] + 4u * i, 4);
+    rec_call(SS_GL_OP_DRAW_BUFFERS, n, a);
+}
+
+void ss_imp_glReadBuffer(void) {
+    uint32_t mode = (uint32_t)R[1];
+    rec_call(SS_GL_OP_READ_BUFFER, 1, &mode);
+}
 
 static struct gl_vertex_array *vertex_array_find(struct gl_context *c, uint32_t name) {
     for (unsigned i = 0; name && i < SS_GL_VERTEX_ARRAYS; i++)
@@ -779,6 +1219,19 @@ void ss_imp_glBufferData(void) {
         return;
     }
     if (copy_input(R[8], a[1], &a[3])) rec_call(SS_GL_OP_BUFFER_DATA, 4, a);
+}
+
+/* The producer checks the wire range; WebGL2 validates it against the buffer allocation. */
+void ss_imp_glBufferSubData(void) {
+    struct gl_context *c = bound();
+    uint32_t a[] = {(uint32_t)R[1], (uint32_t)R[2], (uint32_t)R[8], UINT32_MAX};
+    uint32_t *b = c ? buffer_binding(c, a[0]) : NULL;
+    if (!b) return;
+    if ((int64_t)R[2] < 0 || (int64_t)R[8] < 0 || R[2] > INT32_MAX || R[8] > INT32_MAX) { set_error(SS_GL_INVALID_VALUE); return; }
+    if (!*b) { set_error(SS_GL_INVALID_OPERATION); return; }
+    if (!R[8]) return;
+    if (!R[9]) { set_error(SS_GL_INVALID_VALUE); return; }
+    if (copy_input(R[9], a[2], &a[3])) rec_call(SS_GL_OP_BUFFER_SUB_DATA, 4, a);
 }
 
 /* Vertex array objects. A name comes from NEW (kind GL_VERTEX_ARRAY) and is kept in this context's table. The reader keeps one WebGL2 VAO per
@@ -895,8 +1348,51 @@ static void reg_call(uint32_t op, uint32_t count) {
     rec_call(op, count, a);
 }
 
+static int stencil_op_ok(uint32_t op) {
+    return !op || (op >= 0x1E00u && op <= 0x1E03u) || op == 0x150Au || op == 0x8507u || op == 0x8508u;
+}
+
+static void raster_call(uint32_t key, uint32_t x, uint32_t y, uint32_t z, uint32_t w) {
+    uint32_t a[] = {key, x, y, z, w};
+    if (((key == SS_GL_DEPTH_FUNC || key == SS_GL_STENCIL_FUNC) && (x < 0x0200u || x > 0x0207u)) ||
+        (key == SS_GL_CULL_MODE && x != 0x0404u && x != 0x0405u && x != 0x0408u) ||
+        (key == SS_GL_FRONT_FACE && x != 0x0900u && x != 0x0901u) ||
+        (key == SS_GL_STENCIL_OP && (!stencil_op_ok(x) || !stencil_op_ok(y) || !stencil_op_ok(z)))) {
+        set_error(SS_GL_INVALID_ENUM);
+        return;
+    }
+    rec_call(SS_GL_OP_RASTER, 5, a);
+}
+
+void ss_imp_glColorMask(void) { raster_call(SS_GL_COLOR_MASK, (uint8_t)R[1] != 0, (uint8_t)R[2] != 0, (uint8_t)R[8] != 0, (uint8_t)R[9] != 0); }
+void ss_imp_glDepthMask(void) { raster_call(SS_GL_DEPTH_MASK, (uint8_t)R[1] != 0, 0, 0, 0); }
+void ss_imp_glDepthFunc(void) { raster_call(SS_GL_DEPTH_FUNC, (uint32_t)R[1], 0, 0, 0); }
+void ss_imp_glCullFace(void) { raster_call(SS_GL_CULL_MODE, (uint32_t)R[1], 0, 0, 0); }
+void ss_imp_glFrontFace(void) { raster_call(SS_GL_FRONT_FACE, (uint32_t)R[1], 0, 0, 0); }
+void ss_imp_glStencilFunc(void) { raster_call(SS_GL_STENCIL_FUNC, (uint32_t)R[1], (uint32_t)R[2], (uint32_t)R[8], 0); }
+void ss_imp_glStencilOp(void) { raster_call(SS_GL_STENCIL_OP, (uint32_t)R[1], (uint32_t)R[2], (uint32_t)R[8], 0); }
+void ss_imp_glStencilMask(void) { raster_call(SS_GL_STENCIL_MASK, (uint32_t)R[1], 0, 0, 0); }
+void ss_imp_glClearDepth(void) {
+    double d = X[0].f64[0];
+    raster_call(SS_GL_CLEAR_DEPTH, float_bits((float)(d < 0 ? 0 : d > 1 ? 1 : d)), 0, 0, 0);
+}
+void ss_imp_glClearStencil(void) { raster_call(SS_GL_CLEAR_STENCIL, (uint32_t)R[1], 0, 0, 0); }
+
+static void attrib_value(unsigned n) {
+    uint32_t a[] = {(uint32_t)R[1], 0, 0, 0, float_bits(1.0f)};
+    if (a[0] >= 16) { set_error(SS_GL_INVALID_VALUE); return; }
+    for (unsigned i = 1; i <= n && i < 4; i++) a[i] = float_bits(X[i].f32[0]);
+    if (n == 4) a[4] = (uint32_t)stack_arg(4);
+    rec_call(SS_GL_OP_ATTRIB_VALUE, 5, a);
+}
+void ss_imp_glVertexAttrib1f(void) { attrib_value(1); }
+void ss_imp_glVertexAttrib2f(void) { attrib_value(2); }
+void ss_imp_glVertexAttrib3f(void) { attrib_value(3); }
+void ss_imp_glVertexAttrib4f(void) { attrib_value(4); }
+
 void ss_imp_glCompileShader(void) { reg_call(SS_GL_OP_COMPILE, 1); }
 void ss_imp_glAttachShader(void) { reg_call(SS_GL_OP_ATTACH, 2); }
+void ss_imp_glDetachShader(void) { reg_call(SS_GL_OP_DETACH, 2); }
 void ss_imp_glLinkProgram(void) { reg_call(SS_GL_OP_LINK, 1); }
 
 void ss_imp_glBindAttribLocation(void) {
@@ -1035,10 +1531,21 @@ static void texture_image(int sub) {
     case 0x8227u: bpp = 2; break; /* RG */
     case 0x1907u: bpp = 3; break; /* RGB */
     case 0x1908u: bpp = 4; break; /* RGBA */
+    case 0x1902u: case 0x84F9u: bpp = 0; break; /* DEPTH_COMPONENT / DEPTH_STENCIL, sized by the type */
     default: set_error(SS_GL_INVALID_ENUM); return;
     }
     switch (a[7]) {
-    case 0x1401u: break; /* UNSIGNED_BYTE */
+    case 0x1401u: /* UNSIGNED_BYTE */
+        if (!bpp) { set_error(SS_GL_INVALID_OPERATION); return; }
+        break;
+    case 0x1403u: case 0x1405u: /* UNSIGNED_SHORT, UNSIGNED_INT (depth) */
+        if (a[6] != 0x1902u) { set_error(SS_GL_INVALID_OPERATION); return; }
+        bpp = a[7] == 0x1403u ? 2 : 4;
+        break;
+    case 0x84FAu: /* UNSIGNED_INT_24_8 */
+        if (a[6] != 0x84F9u) { set_error(SS_GL_INVALID_OPERATION); return; }
+        bpp = 4;
+        break;
     case 0x8363u: /* UNSIGNED_SHORT_5_6_5: RGB only */
         if (a[6] != 0x1907u) { set_error(SS_GL_INVALID_OPERATION); return; }
         bpp = 2;
@@ -1064,6 +1571,34 @@ void ss_imp_glTexParameteri(void) {
     reg_call(SS_GL_OP_TEX_PARAMETER, 3);
 }
 
+/* LOD limits take floats; WebGL2 cannot set the desktop LOD bias. */
+void ss_imp_glTexParameterf(void) {
+    struct gl_context *c = bound();
+    float p = X[2].f32[0];
+    uint32_t a[3] = {(uint32_t)R[1], (uint32_t)R[2], 0};
+    if (!c) return;
+    if (a[0] != 0x0DE1u) { set_error(SS_GL_INVALID_ENUM); return; }
+    if (a[1] == 0x8501u) { set_error(SS_GL_INVALID_ENUM); return; }
+    if (a[1] == 0x813Au || a[1] == 0x813Bu) {
+        a[2] = float_bits(p);
+        rec_call(SS_GL_OP_TEX_PARAMETER_FLOAT, 3, a);
+        return;
+    }
+    if (!(p >= -2147483648.0f && p < 2147483648.0f) || p != (float)(int32_t)p) { set_error(SS_GL_INVALID_VALUE); return; }
+    a[2] = (uint32_t)(int32_t)p;
+    rec_call(SS_GL_OP_TEX_PARAMETER, 3, a);
+}
+
+/* opengl32!glGenerateMipmap: void f(GLenum target ecx). The texture bound to the active unit is the one made. */
+void ss_imp_glGenerateMipmap(void) {
+    struct gl_context *c = bound();
+    uint32_t target = (uint32_t)R[1];
+    if (!c) return;
+    if (target != 0x0DE1u) { set_error(SS_GL_INVALID_ENUM); return; }
+    if (!c->texture[c->active_texture]) { set_error(SS_GL_INVALID_OPERATION); return; }
+    rec_call(SS_GL_OP_GENERATE_MIPMAP, 1, &target);
+}
+
 void ss_imp_glVertexAttribPointer(void) {
     struct gl_context *c = bound();
     uint32_t a[6] = {(uint32_t)R[1], (uint32_t)R[2], (uint32_t)R[8], (uint8_t)R[9] != 0};
@@ -1083,6 +1618,14 @@ static void enable_attrib(uint32_t enabled) {
 
 void ss_imp_glEnableVertexAttribArray(void) { enable_attrib(1); }
 void ss_imp_glDisableVertexAttribArray(void) { enable_attrib(0); }
+
+/* opengl32!glVertexAttribDivisor: void f(GLuint index ecx, GLuint divisor edx). The divisor is vertex array state, like the attribute's enable. */
+void ss_imp_glVertexAttribDivisor(void) {
+    uint32_t a[] = {(uint32_t)R[1], (uint32_t)R[2]};
+    if (!bound()) return;
+    if (a[0] >= 16) { set_error(SS_GL_INVALID_VALUE); return; }
+    rec_call(SS_GL_OP_VERTEX_ATTRIB_DIVISOR, 2, a);
+}
 
 void ss_imp_glDrawArrays(void) {
     struct gl_context *c = bound();
@@ -1105,25 +1648,56 @@ void ss_imp_glDrawElements(void) {
     reg_call(SS_GL_OP_DRAW_ELEMENTS, 4);
 }
 
-void ss_imp_glGetIntegerv(void) {
+/* opengl32!glDrawArraysInstanced: void f(GLenum mode ecx, GLint first edx, GLsizei count r8d, GLsizei primcount r9d). */
+void ss_imp_glDrawArraysInstanced(void) {
     struct gl_context *c = bound();
-    uint32_t v[4], n = 1, pname = (uint32_t)R[1];
-    if (!c || !R[2]) return;
+    if (!c) return;
+    if ((uint32_t)R[1] > 6) { set_error(SS_GL_INVALID_ENUM); return; }
+    if ((int32_t)R[2] < 0 || (int32_t)R[8] < 0 || (int32_t)R[9] < 0) { set_error(SS_GL_INVALID_VALUE); return; }
+    if (!c->program) { set_error(SS_GL_INVALID_OPERATION); return; }
+    record_surface(c, 0);
+    reg_call(SS_GL_OP_DRAW_ARRAYS_INSTANCED, 4);
+}
+
+/* opengl32!glDrawElementsInstanced: void f(GLenum mode ecx, GLsizei count edx, GLenum type r8d, const void *indices r9, GLsizei primcount [stack]). */
+void ss_imp_glDrawElementsInstanced(void) {
+    struct gl_context *c = bound();
+    uint32_t type = (uint32_t)R[8];
+    uint32_t a[] = {(uint32_t)R[1], (uint32_t)R[2], type, (uint32_t)R[9], (uint32_t)stack_arg(4)};
+    if (!c) return;
+    if ((uint32_t)R[1] > 6 || (type != 0x1401u && type != 0x1403u && type != 0x1405u)) { set_error(SS_GL_INVALID_ENUM); return; }
+    if ((int32_t)R[2] < 0 || R[9] > INT32_MAX || (int32_t)a[4] < 0) { set_error(SS_GL_INVALID_VALUE); return; }
+    if (!c->program || !*element_binding(c)) { set_error(SS_GL_INVALID_OPERATION); return; }
+    record_surface(c, 0);
+    rec_call(SS_GL_OP_DRAW_ELEMENTS_INSTANCED, 5, a);
+}
+
+/* The integer state of pname (glGetIntegerv and its siblings): the n values are put in v. 0 when the runtime does not answer the name. */
+static uint32_t raster_value(struct gl_context *c, uint32_t key, uint32_t i, uint32_t fallback) {
+    uint32_t len, value;
+    const uint8_t *record = ss_gl_state_get(c->raster, SS_GL_OP_RASTER, key, &len);
+    if (!record || len < (3u + i) * 4u) return fallback;
+    memcpy(&value, record + (2u + i) * 4u, 4);
+    return value;
+}
+
+static int integer_state(struct gl_context *c, uint32_t pname, uint32_t v[4], uint32_t *n) {
+    *n = 1;
     switch (pname) {
     case 0x0BA2u: case 0x0C10u: { /* VIEWPORT, SCISSOR_BOX */
         int viewport = pname == 0x0BA2u;
         const int32_t *r = viewport ? c->viewport : c->scissor;
-        memset(v, 0, sizeof v);
-        if (viewport ? c->viewport_set : c->scissor_set) memcpy(v, r, sizeof v);
+        memset(v, 0, 4 * sizeof v[0]);
+        if (viewport ? c->viewport_set : c->scissor_set) memcpy(v, r, 4 * sizeof v[0]);
         else {
             ss_win_dcq win;
             if (drawable_info(c->drawable, &win)) { v[2] = (uint32_t)win.cx; v[3] = (uint32_t)win.cy; }
         }
-        n = 4;
+        *n = 4;
         break;
     }
     case 0x0D33u: v[0] = SS_GL_MAX_TEXTURE_SIZE; break; /* MAX_TEXTURE_SIZE: texture_image refuses a larger texture */
-    case 0x0D3Au: v[0] = v[1] = 2048; n = 2; break; /* MAX_VIEWPORT_DIMS */
+    case 0x0D3Au: v[0] = v[1] = SS_GL_MAX_TEXTURE_SIZE; *n = 2; break; /* MAX_VIEWPORT_DIMS */
     case 0x8869u: v[0] = 16; break; /* MAX_VERTEX_ATTRIBS */
     case 0x8872u: case 0x8B4Du: v[0] = 8; break; /* supported texture units */
     case 0x8894u: v[0] = c->array_buffer; break;
@@ -1133,7 +1707,163 @@ void ss_imp_glGetIntegerv(void) {
     case 0x0CF5u: v[0] = c->unpack; break;
     case 0x8B8Du: v[0] = c->program; break;
     case 0x85B5u: v[0] = c->vertex_array; break; /* VERTEX_ARRAY_BINDING */
-    default: set_error(SS_GL_INVALID_ENUM); return;
+    case 0x8CA6u: v[0] = c->draw_framebuffer; break;
+    case 0x8CAAu: v[0] = c->read_framebuffer; break;
+    case 0x8CA7u: v[0] = c->renderbuffer; break;
+    case 0x84E8u: v[0] = SS_GL_MAX_TEXTURE_SIZE; break; /* MAX_RENDERBUFFER_SIZE */
+    case 0x8824u: case 0x8CDFu: v[0] = 4; break; /* MAX_DRAW_BUFFERS, MAX_COLOR_ATTACHMENTS */
+    case 0x821Bu: v[0] = SS_GL_MAJOR_VERSION; break; /* MAJOR_VERSION */
+    case 0x821Cu: v[0] = SS_GL_MINOR_VERSION; break; /* MINOR_VERSION */
+    case 0x821Du: v[0] = SS_GL_NUM_EXTENSIONS; break; /* NUM_EXTENSIONS */
+    case 0x821Eu: v[0] = c->flags; break; /* CONTEXT_FLAGS */
+    case 0x9126u: v[0] = c->profile; break; /* CONTEXT_PROFILE_MASK */
+    case 0x0C23u: /* COLOR_WRITEMASK */
+        for (uint32_t i = 0; i < 4; i++) v[i] = raster_value(c, SS_GL_COLOR_MASK, i, 1);
+        *n = 4;
+        break;
+    case 0x0B72u: v[0] = raster_value(c, SS_GL_DEPTH_MASK, 0, 1); break;
+    case 0x0B74u: v[0] = raster_value(c, SS_GL_DEPTH_FUNC, 0, 0x0201u); break;
+    case 0x0B45u: v[0] = raster_value(c, SS_GL_CULL_MODE, 0, 0x0405u); break;
+    case 0x0B46u: v[0] = raster_value(c, SS_GL_FRONT_FACE, 0, 0x0901u); break;
+    case 0x0B92u: case 0x8800u: v[0] = raster_value(c, SS_GL_STENCIL_FUNC, 0, 0x0207u); break;
+    case 0x0B97u: case 0x8CA3u: v[0] = raster_value(c, SS_GL_STENCIL_FUNC, 1, 0); break;
+    case 0x0B93u: case 0x8CA4u: v[0] = raster_value(c, SS_GL_STENCIL_FUNC, 2, UINT32_MAX); break;
+    case 0x0B94u: case 0x8801u: v[0] = raster_value(c, SS_GL_STENCIL_OP, 0, 0x1E00u); break;
+    case 0x0B95u: case 0x8802u: v[0] = raster_value(c, SS_GL_STENCIL_OP, 1, 0x1E00u); break;
+    case 0x0B96u: case 0x8803u: v[0] = raster_value(c, SS_GL_STENCIL_OP, 2, 0x1E00u); break;
+    case 0x0B98u: case 0x8CA5u: v[0] = raster_value(c, SS_GL_STENCIL_MASK, 0, UINT32_MAX); break;
+    case 0x0B91u: v[0] = raster_value(c, SS_GL_CLEAR_STENCIL, 0, 0); break;
+    default: return 0;
     }
+    return 1;
+}
+
+void ss_imp_glGetIntegerv(void) {
+    struct gl_context *c = bound();
+    uint32_t v[4], n;
+    if (!c || !R[2]) return;
+    if (!integer_state(c, (uint32_t)R[1], v, &n)) { set_error(SS_GL_INVALID_ENUM); return; }
     for (uint32_t i = 0; i < n; i++) ss_st(R[2] + 4u * i, 4, v[i]);
+}
+
+/* opengl32!glGetBooleanv: void f(GLenum pname ecx, GLboolean *data rdx). An integer state is TRUE (1) when it is not 0. */
+void ss_imp_glGetBooleanv(void) {
+    struct gl_context *c = bound();
+    uint32_t v[4], n;
+    if (!c || !R[2]) return;
+    if (!integer_state(c, (uint32_t)R[1], v, &n)) { set_error(SS_GL_INVALID_ENUM); return; }
+    for (uint32_t i = 0; i < n; i++) ss_st(R[2] + i, 1, v[i] != 0);
+}
+
+/* opengl32!glGetFloatv: void f(GLenum pname ecx, GLfloat *data rdx). Each integer state is converted to a float. */
+void ss_imp_glGetFloatv(void) {
+    struct gl_context *c = bound();
+    uint32_t v[4], n;
+    if (!c || !R[2]) return;
+    if ((uint32_t)R[1] == 0x0B73u) { /* DEPTH_CLEAR_VALUE */
+        ss_st(R[2], 4, raster_value(c, SS_GL_CLEAR_DEPTH, 0, float_bits(1)));
+        return;
+    }
+    if (!integer_state(c, (uint32_t)R[1], v, &n)) { set_error(SS_GL_INVALID_ENUM); return; }
+    for (uint32_t i = 0; i < n; i++) ss_st(R[2] + 4u * i, 4, float_bits((float)(int32_t)v[i]));
+}
+
+static void wake_queries(void) {
+    __atomic_add_fetch(&queue.query_epoch, 1u, __ATOMIC_RELEASE);
+    if (ss_futex_notify) ss_futex_notify(&queue.query_epoch, 1);
+}
+
+/* Never wait on the audio worker (bound() checks stream ownership). Use the synchronous
+ * futex because a lifted GL call may also run outside a JSPI promising entry. */
+static int gpu_query(uint32_t kind, uint32_t object, uint32_t param, uint64_t name) {
+    uint32_t a[] = {kind, object, param, 0};
+    if (!bound()) return 0;
+    if (!ss_futex_wait32_sync || __atomic_load_n(&queue.reply_state, __ATOMIC_ACQUIRE) == SS_GL_REPLY_PENDING) {
+        set_error(SS_GL_INVALID_OPERATION);
+        return 0;
+    }
+    if (name && !copy_input(name, param, &a[3])) return 0;
+    if (!rec_call(SS_GL_OP_QUERY, 4, a)) return 0;
+    __atomic_store_n(&queue.reply_state, SS_GL_REPLY_PENDING, __ATOMIC_RELEASE);
+    if (!publish_frame(0)) {
+        __atomic_store_n(&queue.reply_state, SS_GL_REPLY_IDLE, __ATOMIC_RELEASE);
+        return 0;
+    }
+    wake_queries();
+    ss_futex_wait32_sync(&queue.reply_state, SS_GL_REPLY_PENDING, INT64_C(250000000));
+    if (__atomic_load_n(&queue.reply_state, __ATOMIC_ACQUIRE) != SS_GL_REPLY_READY) {
+        set_error(SS_GL_INVALID_OPERATION);
+        return 0;
+    }
+    if (queue.reply_error) { set_error(queue.reply_error); return 0; }
+    return 1;
+}
+
+void ss_imp_glFlush(void) {
+    if (bound() && rec_call(SS_GL_OP_FLUSH, 0, NULL) && publish_frame(0)) wake_queries();
+}
+void ss_imp_glFinish(void) { gpu_query(SS_GL_QUERY_FINISH, 0, 0, 0); }
+void ss_imp_glValidateProgram(void) { reg_call(SS_GL_OP_VALIDATE, 1); }
+
+static void status_call(uint32_t kind) {
+    if (!bound()) return;
+    if (!R[8]) { set_error(SS_GL_INVALID_VALUE); return; }
+    if (gpu_query(kind, (uint32_t)R[1], (uint32_t)R[2], 0)) ss_st(R[8], 4, queue.reply_value);
+}
+
+void ss_imp_glGetShaderiv(void) { status_call(SS_GL_QUERY_SHADER); }
+void ss_imp_glGetProgramiv(void) { status_call(SS_GL_QUERY_PROGRAM); }
+
+static void copy_reply_text(uint64_t text, uint64_t length, uint32_t max) {
+    uint32_t n = queue.reply_length;
+    if (n > SS_GL_REPLY_BYTES) n = SS_GL_REPLY_BYTES;
+    if (n >= max) n = max ? max - 1 : 0;
+    if (length) ss_st(length, 4, n);
+    if (max && text) {
+        for (uint32_t i = 0; i < n; i++) ss_st(text + i, 1, queue.reply_text[i]);
+        ss_st(text + n, 1, 0);
+    }
+}
+
+static void info_log_call(uint32_t kind) {
+    int32_t max = (int32_t)R[2];
+    if (max < 0) { set_error(SS_GL_INVALID_VALUE); return; }
+    if (gpu_query(kind, (uint32_t)R[1], 0, 0)) copy_reply_text(R[9], R[8], (uint32_t)max);
+}
+
+void ss_imp_glGetShaderInfoLog(void) { info_log_call(SS_GL_QUERY_SHADER_LOG); }
+void ss_imp_glGetProgramInfoLog(void) { info_log_call(SS_GL_QUERY_PROGRAM_LOG); }
+
+void ss_imp_glGetAttribLocation(void) {
+    R[0] = UINT32_MAX;
+    if (!bound()) return;
+    if (!R[2]) { set_error(SS_GL_INVALID_VALUE); return; }
+    uint32_t n = guest_length(R[2], 1024);
+    if (n > 1024) { set_error(SS_GL_INVALID_VALUE); return; }
+    if (gpu_query(SS_GL_QUERY_ATTRIB_LOCATION, (uint32_t)R[1], n, R[2])) R[0] = queue.reply_value;
+}
+
+static void active_call(uint32_t kind) {
+    if (!bound()) return;
+    int32_t max = (int32_t)R[8];
+    if (max < 0) { set_error(SS_GL_INVALID_VALUE); return; }
+    uint64_t size = stack_arg(4), type = stack_arg(5), name = stack_arg(6);
+    if (!size || !type || (max && !name)) { set_error(SS_GL_INVALID_VALUE); return; }
+    if (gpu_query(kind, (uint32_t)R[1], (uint32_t)R[2], 0)) {
+        ss_st(size, 4, queue.reply_size);
+        ss_st(type, 4, queue.reply_type);
+        copy_reply_text(name, R[9], (uint32_t)max);
+    }
+}
+
+void ss_imp_glGetActiveAttrib(void) { active_call(SS_GL_QUERY_ACTIVE_ATTRIB); }
+void ss_imp_glGetActiveUniform(void) { active_call(SS_GL_QUERY_ACTIVE_UNIFORM); }
+
+void ss_imp_glCheckFramebufferStatus(void) {
+    struct gl_context *c = bound();
+    uint32_t target = (uint32_t)R[1];
+    R[0] = 0;
+    if (!c || !framebuffer_target_ok(target)) return;
+    if (!(target == GL_READ_FRAMEBUFFER_TARGET ? c->read_framebuffer : c->draw_framebuffer)) record_surface(c, 0);
+    if (gpu_query(SS_GL_QUERY_FRAMEBUFFER, target, 0, 0)) R[0] = queue.reply_value;
 }

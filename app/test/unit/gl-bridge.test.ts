@@ -7,6 +7,8 @@ import {
   GL_FRAME_VERSION,
   GL_OP_BIND,
   GL_OP_BLEND_FUNC,
+  GL_OP_BLEND_FUNC_SEPARATE,
+  GL_OP_BLEND_EQUATION_SEPARATE,
   GL_OP_CLEAR,
   GL_OP_CLEAR_COLOR,
   GL_OP_CONTEXT_CREATE,
@@ -39,6 +41,28 @@ import {
   GL_OP_ATTRIB_ENABLE,
   GL_OP_DRAW_ARRAYS,
   GL_OP_DRAW_ELEMENTS,
+  GL_OP_BUFFER_SUB_DATA,
+  GL_OP_DRAW_ARRAYS_INSTANCED,
+  GL_OP_DRAW_ELEMENTS_INSTANCED,
+  GL_OP_VERTEX_ATTRIB_DIVISOR,
+  GL_OP_GENERATE_MIPMAP,
+  GL_OP_DETACH,
+  GL_OP_BIND_FRAMEBUFFER,
+  GL_OP_BIND_RENDERBUFFER,
+  GL_OP_RENDERBUFFER_STORAGE,
+  GL_OP_FRAMEBUFFER_TEXTURE,
+  GL_OP_FRAMEBUFFER_RENDERBUFFER,
+  GL_OP_BLIT_FRAMEBUFFER,
+  GL_OP_DRAW_BUFFERS,
+  GL_OP_READ_BUFFER,
+  GL_OP_RASTER,
+  GL_OP_QUERY,
+  GL_READ_FRAMEBUFFER,
+  GL_DRAW_FRAMEBUFFER,
+  FRAMEBUFFER,
+  RENDERBUFFER,
+  GlQuery,
+  GlRaster,
   GL_BATCH_WORDS,
   GlBridge,
   TEXTURE_UNITS,
@@ -93,6 +117,8 @@ const PAGE: Record<number, unknown> = {
   0x80c8: 0, // BLEND_DST_RGB
   0x80cb: 1, // BLEND_SRC_ALPHA
   0x80ca: 0, // BLEND_DST_ALPHA
+  0x8009: 0x8006, // BLEND_EQUATION_RGB (FUNC_ADD)
+  0x883d: 0x8006, // BLEND_EQUATION_ALPHA (FUNC_ADD)
   0x0d33: 16384, // MAX_TEXTURE_SIZE
   0x84e8: 8192, // MAX_RENDERBUFFER_SIZE
 };
@@ -117,6 +143,7 @@ function recorder(): { gl: GlCore; log: string[] } {
     disable: note('disable'),
     blendFunc: note('blendFunc'),
     blendFuncSeparate: note('blendFuncSeparate'),
+    blendEquationSeparate: note('blendEquationSeparate'),
     getParameter: (pname: number) => PAGE[pname],
     isEnabled: () => false,
     createFramebuffer: () => {
@@ -176,6 +203,7 @@ const RESTORE = [
   'scissor:0,0,300,150',
   'clearColor:0,0,0,0',
   'blendFuncSeparate:1,0,1,0',
+  'blendEquationSeparate:32774,32774',
   'disable:3042',
   'disable:2884',
   'disable:2929',
@@ -199,10 +227,24 @@ describe('the layout is the one of lift/runtime/ss_opengl.h (read from the file)
     expect(def('SS_GL_BATCH_WORDS')).toBe(GL_BATCH_WORDS);
     expect(def('SS_GL_OP_CONTEXT_CREATE')).toBe(GL_OP_CONTEXT_CREATE);
     expect(def('SS_GL_OP_BIND_VERTEX_ARRAY')).toBe(GL_OP_BIND_VERTEX_ARRAY);
+    expect(def('SS_GL_OP_BUFFER_SUB_DATA')).toBe(GL_OP_BUFFER_SUB_DATA);
+    expect(def('SS_GL_OP_DRAW_ARRAYS_INSTANCED')).toBe(GL_OP_DRAW_ARRAYS_INSTANCED);
+    expect(def('SS_GL_OP_DRAW_ELEMENTS_INSTANCED')).toBe(GL_OP_DRAW_ELEMENTS_INSTANCED);
+    expect(def('SS_GL_OP_VERTEX_ATTRIB_DIVISOR')).toBe(GL_OP_VERTEX_ATTRIB_DIVISOR);
+    expect(def('SS_GL_OP_GENERATE_MIPMAP')).toBe(GL_OP_GENERATE_MIPMAP);
+    expect(def('SS_GL_OP_BLEND_FUNC_SEPARATE')).toBe(GL_OP_BLEND_FUNC_SEPARATE);
+    expect(def('SS_GL_OP_BLEND_EQUATION_SEPARATE')).toBe(GL_OP_BLEND_EQUATION_SEPARATE);
+    expect(def('SS_GL_OP_DETACH')).toBe(GL_OP_DETACH);
+    expect(def('SS_GL_OP_BIND_FRAMEBUFFER')).toBe(GL_OP_BIND_FRAMEBUFFER);
+    expect(def('SS_GL_OP_FRAMEBUFFER_RENDERBUFFER')).toBe(GL_OP_FRAMEBUFFER_RENDERBUFFER);
+    expect(def('SS_GL_OP_FRAMEBUFFER_TEXTURE')).toBe(GL_OP_FRAMEBUFFER_TEXTURE);
+    expect(def('SS_GL_OP_RASTER')).toBe(GL_OP_RASTER);
+    expect(def('SS_GL_OP_QUERY')).toBe(GL_OP_QUERY);
   });
   it('the FIFO directory and its linked batch header have matching C layouts', () => {
-    expect(header.replace(/\/\*[^\n]*?\*\//g, '').replace(/\s+/g, ' ')).toContain(
-      'uint32_t head, acknowledged, failed; uint32_t reader_lost; uint32_t release_epoch; } ss_gl_queue;',
+    const queue = /typedef struct \{([^}]*)\} ss_gl_queue;/.exec(header)?.[1] ?? '';
+    expect(queue.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\s+/g, ' ')).toContain(
+      'uint32_t head, acknowledged, failed; uint32_t reader_lost; uint32_t release_epoch; uint32_t query_epoch, reply_state, reply_error, reply_value, reply_size, reply_type, reply_length; uint8_t reply_text[SS_GL_REPLY_BYTES];',
     );
     const st = /typedef struct \{([^}]*)\} ss_gl_frame;/.exec(header)?.[1] ?? '';
     const flat = st.replace(/\/\*.*?\*\//g, '').replace(/\s+/g, ' ');
@@ -211,6 +253,188 @@ describe('the layout is the one of lift/runtime/ss_opengl.h (read from the file)
     );
     expect(GL_FRAME_HEADER_WORDS).toBe(11);
   });
+});
+
+it('copies metadata to the shared reply slot only while a query is pending', () => {
+  const memory = new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true });
+  const ptr = 128;
+  const queue = new GlQueueReader({ memory, ptr });
+  const words = new Int32Array(memory.buffer, ptr, 12);
+  expect(queue.querySignal.byteOffset).toBe(ptr + 20);
+  queue.reply({ value: 7 });
+  expect(words[6]).toBe(0);
+  Atomics.store(words, 6, 1);
+  queue.reply({ value: -1, size: 2, type: 0x1406, text: '灯' });
+  expect(words.slice(6)).toEqual(Int32Array.of(2, 0, -1, 2, 0x1406, 3));
+  expect(new TextDecoder().decode(new Uint8Array(memory.buffer, ptr + 48, 3).slice())).toBe('灯');
+  queue.reply({ error: 0x0502 });
+  expect(words[7]).toBe(0);
+});
+
+it('reports actual compile/link failure, diagnostics and linked-program reflection at query boundaries', () => {
+  const { gl } = recorder();
+  recordObjectState(gl);
+  let linked = false;
+  Object.assign(gl, {
+    createShader: () => ({}),
+    createProgram: () => ({}),
+    compileShader: () => {},
+    linkProgram: () => {},
+    getShaderParameter: () => false,
+    getProgramParameter: () => linked,
+    getShaderInfoLog: () => 'bad source',
+    getProgramInfoLog: () => (linked ? '' : 'bad link'),
+    getAttribLocation: (_program: unknown, name: string) => (name === 'position' ? 3 : -1),
+    getActiveAttrib: () => ({ size: 1, type: 0x8b51, name: 'position' }),
+    getActiveUniform: () => ({ size: 2, type: 0x8b52, name: 'color[0]' }),
+  });
+  const bridge = new GlBridge(gl);
+  const replies: unknown[] = [];
+  const reply = (r: unknown): void => {
+    replies.push(r);
+  };
+  const query = (q: number, id: number, param = 0, offset = 0): number[] =>
+    record(1, GL_OP_QUERY, q, id, param, offset);
+  bridge.replay(
+    firstFrame([
+      ...record(1, GL_OP_NEW, 3, 1, 0x8b31),
+      ...record(1, GL_OP_NEW, 4, 2, 0),
+      ...record(1, GL_OP_COMPILE, 1),
+      ...record(1, GL_OP_LINK, 2),
+      ...query(GlQuery.Shader, 1, 0x8b81),
+      ...query(GlQuery.Program, 2, 0x8b82),
+      ...query(GlQuery.Shader, 1, 0x8b84),
+      ...query(GlQuery.ShaderLog, 1),
+      ...query(GlQuery.ProgramLog, 2),
+      ...query(GlQuery.AttribLocation, 2),
+    ]),
+    undefined,
+    reply,
+  );
+  expect(replies).toEqual([
+    { value: 0 },
+    { value: 0 },
+    { value: 11 },
+    { text: 'bad source' },
+    { text: 'bad link' },
+    { error: 0x0502 },
+  ]);
+  linked = true;
+  replies.length = 0;
+  bridge.replay(
+    glFrame(
+      [
+        ...record(1, GL_OP_LINK, 2),
+        ...query(GlQuery.Program, 2, 0x8b82),
+        ...query(GlQuery.AttribLocation, 2, 8, 0),
+        ...query(GlQuery.ActiveAttrib, 2),
+        ...query(GlQuery.ActiveUniform, 2),
+      ],
+      0,
+      new TextEncoder().encode('position'),
+    ),
+    undefined,
+    reply,
+  );
+  expect(replies).toEqual([
+    { value: 1 },
+    { value: 3 },
+    { size: 1, type: 0x8b51, text: 'position' },
+    { size: 2, type: 0x8b52, text: 'color[0]' },
+  ]);
+});
+
+it('draws to a real guest FBO, blits to the window, and restores split compositor bindings and the checkpoint', () => {
+  const { gl } = recorder();
+  recordObjectState(gl);
+  const pageRead = { name: 'page-read' },
+    pageDraw = { name: 'page-draw' };
+  let read = pageRead,
+    draw = pageDraw,
+    created = 0;
+  const calls: unknown[][] = [];
+  const get = gl.getParameter.bind(gl);
+  const color = 0x8ce0;
+  let attached = false;
+  Object.assign(gl, {
+    createFramebuffer: () => ({ name: `fb${++created}` }),
+    bindFramebuffer: (target: number, fb: typeof read) => {
+      if (target !== GL_READ_FRAMEBUFFER) draw = fb;
+      if (target !== GL_DRAW_FRAMEBUFFER) read = fb;
+    },
+    getParameter: (key: number) =>
+      key === 0x8caa ? read : key === 0x8ca6 ? draw : key === 0x0c23 ? [true, true, true, true] : get(key),
+    checkFramebufferStatus: (target: number) => (target === 0x8d40 || attached ? 0x8cd5 : 0x8cd7),
+    framebufferTexture2D: (target: number, attachment: number, _tt: number, texture: WebGLTexture, level: number) => {
+      calls.push(['texture', target, attachment, texture, level]);
+      if (target !== 0x8d40) attached = true;
+    },
+    framebufferRenderbuffer: (target: number) => calls.push(['rb', target]),
+    readBuffer: (mode: number) => calls.push(['read', mode, read.name]),
+    drawBuffers: (modes: number[]) => calls.push(['draw', ...modes, draw.name]),
+    colorMask: (...m: boolean[]) => calls.push(['mask', ...m]),
+    clear: () => calls.push(['clear', draw.name]),
+    blitFramebuffer: (...args: number[]) => calls.push(['blit', read.name, draw.name, ...args]),
+  });
+  const bridge = new GlBridge(gl, surfaceOf);
+  const recovery = new GlRecovery();
+  const f = firstFrame(
+    [
+      ...record(1, GL_OP_SURFACE, 9, 0, 0, 64, 32, 0, 0, 64, 32, 1),
+      ...record(1, GL_OP_NEW, FRAMEBUFFER, 11, 0),
+      ...record(1, GL_OP_NEW, RENDERBUFFER, 12, 0),
+      ...record(1, GL_OP_NEW, 2, 13, 0),
+      ...record(1, GL_OP_BIND_FRAMEBUFFER, 0x8d40, 11),
+      ...record(1, GL_OP_QUERY, GlQuery.Framebuffer, 0x8d40, 0, 0),
+      ...record(1, GL_OP_BIND_RENDERBUFFER, 12),
+      ...record(1, GL_OP_RENDERBUFFER_STORAGE, 0x88f0, 64, 32),
+      ...record(1, GL_OP_FRAMEBUFFER_RENDERBUFFER, 0x8d40, 0x821a, 12),
+      ...record(1, GL_OP_FRAMEBUFFER_TEXTURE, 0x8d40, color, 13, 0),
+      ...record(1, GL_OP_DRAW_BUFFERS, color),
+      ...record(1, GL_OP_READ_BUFFER, color),
+      ...record(1, GL_OP_QUERY, GlQuery.Framebuffer, GL_READ_FRAMEBUFFER, 0, 0),
+      ...record(1, GL_OP_RASTER, GlRaster.ColorMask, 1, 0, 1, 1),
+      ...record(1, GL_OP_CLEAR, 0x4000),
+      ...record(1, GL_OP_SWAP),
+    ],
+    42,
+  );
+  const result: unknown[] = [];
+  bridge.replay(f, undefined, (r) => {
+    result.push(r);
+  });
+  recovery.capture(f);
+  expect(result).toEqual([{ value: 0x8cd7 }, { value: 0x8cd5 }]);
+  expect(bridge.texture(1)).toBeNull(); // Offscreen writes do not rotate the window textures.
+  const b = glFrame(
+    [
+      ...record(1, GL_OP_BIND_FRAMEBUFFER, GL_DRAW_FRAMEBUFFER, 0),
+      ...record(1, GL_OP_BLIT_FRAMEBUFFER, 0, 0, 64, 32, 0, 0, 64, 32, 0x4000, 0x2600),
+      ...record(1, GL_OP_SWAP),
+    ],
+    42,
+  );
+  bridge.replay(b);
+  recovery.capture(b);
+  expect(bridge.windows(9)).toHaveLength(1);
+  expect(calls).toContainEqual(['texture', GL_DRAW_FRAMEBUFFER, color, expect.any(Object), 0]);
+  expect(calls).toContainEqual(['rb', GL_DRAW_FRAMEBUFFER]);
+  expect(calls).toContainEqual(['draw', color, 'fb1']);
+  expect(calls).toContainEqual(['read', color, 'fb1']);
+  expect(calls).toContainEqual(['clear', 'fb1']);
+  expect(calls.filter(([name]) => name === 'mask')).toEqual([
+    ['mask', true, false, true, true],
+    ['mask', true, true, true, true],
+  ]);
+  expect(calls).toContainEqual(['blit', 'fb1', 'fb2', 0, 0, 64, 32, 0, 0, 64, 32, 0x4000, 0x2600]);
+  expect(read).toBe(pageRead);
+  expect(draw).toBe(pageDraw);
+  const restored = new GlBridge(gl);
+  calls.length = 0;
+  recovery.restore(restored);
+  expect(calls).toContainEqual(['clear', 'fb3']);
+  expect(calls).toContainEqual(['blit', 'fb3', 'fb4', 0, 0, 64, 32, 0, 0, 64, 32, 0x4000, 0x2600]);
+  expect(restored.windows(9)).toHaveLength(1);
 });
 
 describe('readGlFrame', () => {
@@ -806,6 +1030,67 @@ it('a checkpoint restores each guest vertex array with its own attribute and ele
   expect(calls).toEqual([['enableVertexAttribArray', 'vao4', 2]]);
 });
 
+it('replays buffer sub-data, instanced draws, the attribute divisor and the mipmap on the objects the records bind', () => {
+  const { gl, log } = recorder();
+  const note =
+    (n: string) =>
+    (...v: unknown[]) => {
+      log.push(`${n}:${v.flatMap((x) => (typeof x === 'number' ? [String(x)] : [])).join(',')}`);
+    };
+  const program = {} as WebGLProgram;
+  const buffer = {} as WebGLBuffer;
+  const vao = {} as WebGLVertexArrayObject;
+  Object.assign(gl, {
+    createProgram: () => program,
+    linkProgram: note('linkProgram'),
+    getProgramParameter: () => true,
+    useProgram: note('useProgram'),
+    createBuffer: () => buffer,
+    bindBuffer: note('bindBuffer'),
+    bufferSubData: note('bufferSubData'),
+    createVertexArray: () => vao,
+    bindVertexArray: note('bindVertexArray'),
+    vertexAttribDivisor: note('vertexAttribDivisor'),
+    activeTexture: note('activeTexture'),
+    pixelStorei: () => {},
+    generateMipmap: note('generateMipmap'),
+    drawArraysInstanced: note('drawArraysInstanced'),
+    drawElementsInstanced: note('drawElementsInstanced'),
+  });
+  const bridge = new GlBridge(gl, surfaceOf);
+  bridge.replay(
+    glFrame(
+      [
+        ...record(1, GL_OP_CONTEXT_CREATE),
+        ...record(1, GL_OP_NEW, 4, 12, 0),
+        ...record(1, GL_OP_NEW, 1, 10, 0),
+        ...record(1, GL_OP_NEW, 2, 11, 0),
+        ...record(1, GL_OP_NEW, 5, 20, 0),
+        ...record(1, GL_OP_LINK, 12),
+        ...record(1, GL_OP_USE, 12),
+        ...record(1, GL_OP_BIND_VERTEX_ARRAY, 20),
+        ...record(1, GL_OP_BIND_BUFFER, 0x8892, 10),
+        ...record(1, GL_OP_BUFFER_SUB_DATA, 0x8892, 4, 8, 0),
+        ...record(1, GL_OP_VERTEX_ATTRIB_DIVISOR, 1, 1),
+        ...record(1, GL_OP_BIND_TEXTURE, 0x0de1, 11),
+        ...record(1, GL_OP_GENERATE_MIPMAP, 0x0de1),
+        ...record(1, GL_OP_DRAW_ARRAYS_INSTANCED, 4, 0, 3, 2),
+        ...record(1, GL_OP_BIND_BUFFER, 0x8893, 10),
+        ...record(1, GL_OP_DRAW_ELEMENTS_INSTANCED, 4, 3, 0x1403, 8, 2),
+      ],
+      0,
+      Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8),
+    ),
+  );
+  expect(log).toContain('bindBuffer:34962');
+  expect(log).toContain('bufferSubData:34962,4');
+  expect(log).toContain('vertexAttribDivisor:1,1');
+  expect(log).toContain('generateMipmap:3553');
+  expect(log).toContain('drawArraysInstanced:4,0,3,2');
+  expect(log).toContain('drawElementsInstanced:4,3,5123,8,2');
+  expect(log.indexOf('vertexAttribDivisor:1,1')).toBeLessThan(log.indexOf('drawArraysInstanced:4,0,3,2'));
+});
+
 it('binds only the array and element buffer targets, so the page keeps its other buffer bindings', () => {
   const { gl } = recorder();
   recordObjectState(gl);
@@ -965,6 +1250,164 @@ it('sheds the sub-image patches of a texture streamed into distinct regions, and
   expect(calls).toEqual([[0xde1, 0, 5, 5, 1, 1, 0x1908, 0x1401, new Uint8Array([9, 9, 9, 255])]]);
 });
 
+it('a mip chain is restored from the base level it was made from, before a later re-upload of that level', () => {
+  const { gl, log } = recorder();
+  recordObjectState(gl);
+  Object.assign(gl, {
+    activeTexture: () => {},
+    generateMipmap: (target: number) => log.push(`generateMipmap:${target}`),
+    texImage2D: (...args: unknown[]) => log.push(`texImage2D:${(args[8] as Uint8Array)[0]}`),
+  });
+  const recovery = new GlRecovery();
+  recovery.capture(
+    glFrame(
+      [
+        ...record(1, GL_OP_CONTEXT_CREATE),
+        ...record(1, GL_OP_NEW, 2, 7, 0),
+        ...record(1, GL_OP_BIND_TEXTURE, 0xde1, 7),
+        ...record(1, GL_OP_TEX_IMAGE, 0xde1, 0, 0x1908, 0, 1, 1, 0x1908, 0x1401, 0),
+      ],
+      0,
+      Uint8Array.of(1, 1, 1, 255),
+    ),
+  );
+  recovery.capture(glFrame(record(1, GL_OP_GENERATE_MIPMAP, 0xde1)));
+  recovery.capture(
+    glFrame(record(1, GL_OP_TEX_IMAGE, 0xde1, 0, 0x1908, 0, 1, 1, 0x1908, 0x1401, 0), 0, Uint8Array.of(2, 2, 2, 255)),
+  );
+  recovery.restore(new GlBridge(gl));
+  expect(log.filter((line) => /^(texImage2D|generateMipmap)/.test(line))).toEqual([
+    'texImage2D:1',
+    'generateMipmap:3553',
+    'texImage2D:2',
+  ]);
+});
+
+it('a mip chain is restored from the sub-image patches of its base level too, which a later re-upload of that level drops', () => {
+  const { gl, log } = recorder();
+  recordObjectState(gl);
+  Object.assign(gl, {
+    activeTexture: () => {},
+    generateMipmap: (target: number) => log.push(`generateMipmap:${target}`),
+    texImage2D: (...args: unknown[]) => log.push(`texImage2D:${(args[8] as Uint8Array)[0]}`),
+    texSubImage2D: (...args: unknown[]) => log.push(`texSubImage2D:${(args[8] as Uint8Array)[0]}`),
+  });
+  const recovery = new GlRecovery();
+  recovery.capture(
+    glFrame(
+      [
+        ...record(1, GL_OP_CONTEXT_CREATE),
+        ...record(1, GL_OP_NEW, 2, 7, 0),
+        ...record(1, GL_OP_BIND_TEXTURE, 0xde1, 7),
+        ...record(1, GL_OP_TEX_IMAGE, 0xde1, 0, 0x1908, 0, 1, 1, 0x1908, 0x1401, 0),
+      ],
+      0,
+      Uint8Array.of(1, 1, 1, 255),
+    ),
+  );
+  recovery.capture(
+    glFrame(record(1, GL_OP_TEX_SUB_IMAGE, 0xde1, 0, 0, 0, 1, 1, 0x1908, 0x1401, 0), 0, Uint8Array.of(5, 5, 5, 255)),
+  );
+  recovery.capture(glFrame(record(1, GL_OP_GENERATE_MIPMAP, 0xde1)));
+  recovery.capture(
+    glFrame(record(1, GL_OP_TEX_IMAGE, 0xde1, 0, 0x1908, 0, 1, 1, 0x1908, 0x1401, 0), 0, Uint8Array.of(2, 2, 2, 255)),
+  );
+  recovery.restore(new GlBridge(gl));
+  expect(log.filter((line) => /^(texImage2D|texSubImage2D|generateMipmap)/.test(line))).toEqual([
+    'texImage2D:1',
+    'texSubImage2D:5',
+    'generateMipmap:3553',
+    'texImage2D:2',
+  ]);
+});
+
+it('restores the range updates of a buffer after its upload, a later range replacing the ranges it covers', () => {
+  const { gl } = recorder();
+  recordObjectState(gl);
+  const calls: unknown[][] = [];
+  Object.assign(gl, {
+    createBuffer: () => ({}),
+    bufferData: (...args: unknown[]) => calls.push(['data', ...args]),
+    bufferSubData: (...args: unknown[]) => calls.push(['sub', ...args]),
+  });
+  const recovery = new GlRecovery();
+  recovery.capture(firstFrame([...record(1, GL_OP_NEW, 1, 35, 0), ...record(1, GL_OP_BIND_BUFFER, 0x8892, 35)]));
+  recovery.capture(
+    glFrame(record(1, GL_OP_BUFFER_DATA, 0x8892, 8, 0x88e4, 0), 0, Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8)),
+  );
+  recovery.capture(glFrame(record(1, GL_OP_BUFFER_SUB_DATA, 0x8892, 2, 4, 0), 0, Uint8Array.of(9, 9, 9, 9)));
+  recovery.capture(glFrame(record(1, GL_OP_BUFFER_SUB_DATA, 0x8892, 3, 1, 0), 0, Uint8Array.of(5)));
+  recovery.capture(glFrame(record(1, GL_OP_BUFFER_SUB_DATA, 0x8892, 2, 4, 0), 0, Uint8Array.of(6, 6, 6, 6)));
+  recovery.restore(new GlBridge(gl));
+  expect(calls).toEqual([
+    ['data', 0x8892, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), 0x88e4],
+    ['sub', 0x8892, 2, new Uint8Array([6, 6, 6, 6])],
+  ]);
+});
+
+it('sheds a buffer streamed into too many ranges, and restores it again only after its next full upload', () => {
+  const { gl } = recorder();
+  recordObjectState(gl);
+  const calls: unknown[][] = [];
+  Object.assign(gl, {
+    createBuffer: () => ({}),
+    bufferData: (...args: unknown[]) => calls.push(['data', ...args]),
+    bufferSubData: (...args: unknown[]) => calls.push(['sub', ...args]),
+  });
+  const recovery = new GlRecovery();
+  recovery.capture(firstFrame([...record(1, GL_OP_NEW, 1, 35, 0), ...record(1, GL_OP_BIND_BUFFER, 0x8892, 35)]));
+  recovery.capture(glFrame(record(1, GL_OP_BUFFER_DATA, 0x8892, 128, 0x88e4, 0), 0, new Uint8Array(128).fill(1)));
+  for (let i = 0; i < 70; i++)
+    recovery.capture(glFrame(record(1, GL_OP_BUFFER_SUB_DATA, 0x8892, i, 1, 0), 0, Uint8Array.of(i)));
+  recovery.restore(new GlBridge(gl));
+  expect(calls).toEqual([]);
+  recovery.capture(glFrame(record(1, GL_OP_BUFFER_DATA, 0x8892, 128, 0x88e4, 0), 0, new Uint8Array(128).fill(1)));
+  recovery.capture(glFrame(record(1, GL_OP_BUFFER_SUB_DATA, 0x8892, 5, 1, 0), 0, Uint8Array.of(9)));
+  recovery.restore(new GlBridge(gl));
+  expect(calls).toEqual([
+    ['data', 0x8892, new Uint8Array(128).fill(1), 0x88e4],
+    ['sub', 0x8892, 5, new Uint8Array([9])],
+  ]);
+});
+
+it('a mip chain is not restored from a base level that the sub-image cap sheds', () => {
+  const { gl, log } = recorder();
+  recordObjectState(gl);
+  Object.assign(gl, {
+    activeTexture: () => {},
+    generateMipmap: (target: number) => log.push(`generateMipmap:${target}`),
+    texImage2D: (...args: unknown[]) => log.push(`texImage2D:${(args[8] as Uint8Array)[0]}`),
+    texSubImage2D: (...args: unknown[]) => log.push(`texSubImage2D:${(args[8] as Uint8Array)[0]}`),
+  });
+  const base = new Uint8Array(256 * 256 * 4);
+  base[0] = 1;
+  const recovery = new GlRecovery();
+  recovery.capture(
+    glFrame(
+      [
+        ...record(1, GL_OP_CONTEXT_CREATE),
+        ...record(1, GL_OP_NEW, 2, 7, 0),
+        ...record(1, GL_OP_BIND_TEXTURE, 0xde1, 7),
+        ...record(1, GL_OP_TEX_IMAGE, 0xde1, 0, 0x1908, 0, 256, 256, 0x1908, 0x1401, 0),
+      ],
+      0,
+      base,
+    ),
+  );
+  recovery.capture(glFrame(record(1, GL_OP_GENERATE_MIPMAP, 0xde1)));
+  for (let i = 0; i < 70; i++)
+    recovery.capture(
+      glFrame(
+        record(1, GL_OP_TEX_SUB_IMAGE, 0xde1, 0, i % 256, Math.floor(i / 256), 1, 1, 0x1908, 0x1401, 0),
+        0,
+        Uint8Array.of(i, 0, 0, 255),
+      ),
+    );
+  recovery.restore(new GlBridge(gl));
+  // The base level is shed with its patches, so the mip chain made from it is dropped too: a restore must not rebuild the pre-shed texture from it.
+  expect(log.filter((line) => /^(texImage2D|texSubImage2D|generateMipmap)/.test(line))).toEqual([]);
+});
+
 it('a picture drawn with a texture shed by the sub-image cap is replayed again only after a full clear', () => {
   const recovery = new GlRecovery();
   recovery.capture(
@@ -1052,7 +1495,7 @@ describe('GlBridge.replay', () => {
       'texParameteri:3553,10240,9728',
       'framebufferTexture2D:36160,36064,3553,0',
       'bindRenderbuffer:36161',
-      'framebufferRenderbuffer:36160,36096,36161',
+      'framebufferRenderbuffer:36160,33306,36161',
       'bindTexture:3553',
       'texImage2D:640x480',
       'bindRenderbuffer:36161',
@@ -1065,7 +1508,8 @@ describe('GlBridge.replay', () => {
       'disable:2884',
       'disable:2929',
       'disable:3089',
-      'blendFunc:1,0',
+      'blendFuncSeparate:1,0,1,0',
+      'blendEquationSeparate:32774,32774',
       'clearColor:0.5,1,0,1',
       'clear:16640',
       ...RESTORE,
@@ -1078,7 +1522,7 @@ describe('GlBridge.replay', () => {
     const bridge = new GlBridge(
       {
         ...gl,
-        getParameter: (pname: number) => (pname === 0x8ca6 ? page : gl.getParameter(pname)),
+        getParameter: (pname: number) => (pname === 0x8ca6 || pname === 0x8caa ? page : gl.getParameter(pname)),
         bindFramebuffer: (target: number, fb: WebGLFramebuffer | null) => {
           bound.push(fb);
           gl.bindFramebuffer(target, fb);
@@ -1246,7 +1690,27 @@ describe('GlBridge.replay', () => {
       ]),
     );
     expect(log).toContain('enable:3089');
-    expect(log).toContain('blendFunc:770,771');
+    expect(log).toContain('blendFuncSeparate:770,771,770,771');
+  });
+  it('replays glBlendFuncSeparate and glBlendEquationSeparate per draw; a later glBlendFunc replaces the separate factors', () => {
+    const { gl, log } = recorder();
+    const bridge = new GlBridge(gl, surfaceOf);
+    bridge.replay(
+      firstFrame([
+        ...record(1, GL_OP_BLEND_FUNC_SEPARATE, 0x0302, 0x0303, 0x0001, 0x0000),
+        ...record(1, GL_OP_BLEND_EQUATION_SEPARATE, 0x8006, 0x8007),
+        ...record(1, GL_OP_CLEAR, 0x4000),
+        ...record(1, GL_OP_BLEND_FUNC, 0x0302, 0x0303),
+        ...record(1, GL_OP_CLEAR, 0x4000),
+      ]),
+    );
+    const drawn = log.filter((l) => /^blend(FuncSeparate|EquationSeparate):/.test(l) && !RESTORE.includes(l));
+    expect(drawn).toEqual([
+      'blendFuncSeparate:770,771,1,0',
+      'blendEquationSeparate:32774,32775',
+      'blendFuncSeparate:770,771,770,771',
+      'blendEquationSeparate:32774,32775',
+    ]);
   });
   it('a swap presents the context that is current, to the DC of its frame; a swap with no current context presents nothing', () => {
     const bridge = new GlBridge(recorder().gl, surfaceOf);
@@ -1285,7 +1749,7 @@ describe('GlBridge.replay', () => {
         'scissor:1,2,3,4',
         'clearColor:0.5,0,0,1',
         'enable:3089',
-        'blendFunc:770,771',
+        'blendFuncSeparate:770,771,770,771',
       ]),
     );
     expect(bridge.texture(1)).not.toBeNull();
@@ -1390,7 +1854,8 @@ describe('GlBridge.replay', () => {
       'disable:2884',
       'disable:2929',
       'disable:3089',
-      'blendFunc:1,0',
+      'blendFuncSeparate:1,0,1,0',
+      'blendEquationSeparate:32774,32774',
       'clearColor:0,0,0,0',
       'clear:16384',
       ...RESTORE,
@@ -1408,5 +1873,46 @@ describe('GlBridge.replay', () => {
     bridge.release(1);
     expect(log.slice(-3)).toEqual(['deleteFramebuffer', 'deleteTexture', 'deleteRenderbuffer']);
     expect(bridge.texture(1)).toBeNull();
+  });
+});
+
+describe('glDetachShader', () => {
+  it('detaches the shader on the page context, and a checkpoint no longer attaches it', () => {
+    const { gl } = recorder();
+    const calls: unknown[][] = [];
+    const program = {} as WebGLProgram;
+    const vertex = {} as WebGLShader;
+    recordObjectState(gl);
+    Object.assign(gl, {
+      createProgram: () => program,
+      createShader: () => vertex,
+      shaderSource: () => {},
+      compileShader: () => {},
+      getShaderParameter: () => true,
+      attachShader: (...v: unknown[]) => calls.push(['attachShader', ...v]),
+      detachShader: (...v: unknown[]) => calls.push(['detachShader', ...v]),
+      getProgramParameter: () => true,
+      linkProgram: () => {},
+      deleteProgram: () => {},
+      deleteShader: () => {},
+    });
+    const bridge = new GlBridge(gl, surfaceOf);
+    const recovery = new GlRecovery();
+    const frame = firstFrame([
+      ...record(1, GL_OP_NEW, 4, 12, 0),
+      ...record(1, GL_OP_NEW, 3, 11, 0x8b31),
+      ...record(1, GL_OP_ATTACH, 12, 11),
+      ...record(1, GL_OP_DETACH, 12, 11),
+    ]);
+    bridge.replay(frame);
+    recovery.capture(frame);
+    expect(calls).toEqual([
+      ['attachShader', program, vertex],
+      ['detachShader', program, vertex],
+    ]);
+    const restored = new GlBridge(gl, surfaceOf);
+    calls.length = 0;
+    recovery.restore(restored);
+    expect(calls.filter(([name]) => name === 'attachShader')).toEqual([]);
   });
 });

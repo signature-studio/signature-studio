@@ -2,7 +2,7 @@
 // SwapBuffers rotates GPU textures; the desktop samples the front texture without CPU readback.
 
 export const GL_FRAME_MAGIC = 0x52464c47; // bytes 'G' 'L' 'F' 'R'
-export const GL_FRAME_VERSION = 4;
+export const GL_FRAME_VERSION = 5;
 export const GL_FRAME_HEADER_WORDS = 11;
 export const GL_BATCH_WORDS = 4096;
 const GL_PAYLOAD_BYTES = 16 * 1024 * 1024;
@@ -43,6 +43,70 @@ export const GL_OP_UNPACK_ALIGNMENT = 33;
 export const GL_OP_BIND_ATTRIB_LOCATION = 34;
 export const GL_OP_CONTEXT_CREATE = 35;
 export const GL_OP_BIND_VERTEX_ARRAY = 36;
+export const GL_OP_BUFFER_SUB_DATA = 37;
+export const GL_OP_DRAW_ARRAYS_INSTANCED = 38;
+export const GL_OP_DRAW_ELEMENTS_INSTANCED = 39;
+export const GL_OP_VERTEX_ATTRIB_DIVISOR = 40;
+export const GL_OP_GENERATE_MIPMAP = 41;
+export const GL_OP_BLEND_FUNC_SEPARATE = 42;
+export const GL_OP_BLEND_EQUATION_SEPARATE = 43;
+export const GL_OP_DETACH = 44;
+export const GL_OP_BIND_FRAMEBUFFER = 45;
+export const GL_OP_BIND_RENDERBUFFER = 46;
+export const GL_OP_RENDERBUFFER_STORAGE = 47;
+export const GL_OP_FRAMEBUFFER_TEXTURE = 48;
+export const GL_OP_FRAMEBUFFER_RENDERBUFFER = 49;
+export const GL_OP_BLIT_FRAMEBUFFER = 50;
+export const GL_OP_DRAW_BUFFERS = 51;
+export const GL_OP_READ_BUFFER = 52;
+export const GL_OP_RASTER = 53;
+export const GL_OP_ATTRIB_VALUE = 54;
+export const GL_OP_QUERY = 55;
+export const GL_OP_FLUSH = 56;
+export const GL_OP_TEX_PARAMETER_FLOAT = 57;
+export const GL_OP_VALIDATE = 58;
+
+export const GlQuery = {
+  Shader: 0,
+  Program: 1,
+  ShaderLog: 2,
+  ProgramLog: 3,
+  AttribLocation: 4,
+  ActiveAttrib: 5,
+  ActiveUniform: 6,
+  Framebuffer: 7,
+  Finish: 8,
+} as const;
+export const GlRaster = {
+  ColorMask: 0,
+  DepthMask: 1,
+  DepthFunc: 2,
+  CullFace: 3,
+  FrontFace: 4,
+  StencilFunc: 5,
+  StencilOp: 6,
+  StencilMask: 7,
+  ClearDepth: 8,
+  ClearStencil: 9,
+} as const;
+
+const QUERY_EPOCH = 5;
+const REPLY_STATE = 6;
+const REPLY_TEXT = 12;
+const REPLY_BYTES = 4096;
+const REPLY_PENDING = 1;
+const REPLY_READY = 2;
+const GL_INVALID_ENUM = 0x0500;
+const GL_INVALID_VALUE = 0x0501;
+const GL_INVALID_OPERATION = 0x0502;
+export interface GlQueryReply {
+  error?: number;
+  value?: number;
+  size?: number;
+  type?: number;
+  text?: string;
+}
+export type GlReply = (result: GlQueryReply) => void;
 
 const RECORD_CTX_SHIFT = 24;
 const RECORD_ARGC_SHIFT = 16;
@@ -72,11 +136,15 @@ const GL_RGB = 0x1907;
 const GL_UNSIGNED_SHORT_5_6_5 = 0x8363;
 const GL_UNSIGNED_SHORT_4_4_4_4 = 0x8033;
 const GL_UNSIGNED_SHORT_5_5_5_1 = 0x8034;
-const GL_DEPTH_COMPONENT24 = 0x81a6;
 const GL_FRAMEBUFFER = 0x8d40;
+export const GL_READ_FRAMEBUFFER = 0x8ca8;
+export const GL_DRAW_FRAMEBUFFER = 0x8ca9;
+const GL_READ_FRAMEBUFFER_BINDING = 0x8caa;
 const GL_RENDERBUFFER = 0x8d41;
 const GL_COLOR_ATTACHMENT0 = 0x8ce0;
-const GL_DEPTH_ATTACHMENT = 0x8d00;
+const GL_DEPTH_STENCIL_ATTACHMENT = 0x821a;
+const GL_DEPTH24_STENCIL8 = 0x88f0;
+const GL_STENCIL_TEST = 0x0b90;
 const GL_FRAMEBUFFER_BINDING = 0x8ca6;
 const GL_RENDERBUFFER_BINDING = 0x8ca7;
 const GL_TEXTURE_BINDING_2D = 0x8069;
@@ -89,12 +157,17 @@ const GL_BLEND_SRC_RGB = 0x80c9;
 const GL_BLEND_DST_RGB = 0x80c8;
 const GL_BLEND_SRC_ALPHA = 0x80cb;
 const GL_BLEND_DST_ALPHA = 0x80ca;
+const GL_BLEND_EQUATION_RGB = 0x8009;
+const GL_BLEND_EQUATION_ALPHA = 0x883d;
+const GL_FUNC_ADD = 0x8006;
 const CAPS = [GL_BLEND, GL_CULL_FACE, GL_DEPTH_TEST, GL_SCISSOR_TEST];
 const BUFFER = 1;
 const TEXTURE = 2;
 const SHADER = 3;
 const PROGRAM = 4;
 const VERTEX_ARRAY = 5;
+export const FRAMEBUFFER = 6;
+export const RENDERBUFFER = 7;
 /** The texture units the guest is told of (ss_opengl.c reports them as supported and refuses any other). The page context binds and restores only these. */
 export const TEXTURE_UNITS = 8;
 const NO_DATA = 0xffffffff;
@@ -157,6 +230,7 @@ export interface GlStateApi {
   disable(cap: number): void;
   blendFunc(sfactor: number, dfactor: number): void;
   blendFuncSeparate(srcRGB: number, dstRGB: number, srcAlpha: number, dstAlpha: number): void;
+  blendEquationSeparate(modeRGB: number, modeAlpha: number): void;
   getParameter(pname: number): unknown;
   isEnabled(cap: number): boolean;
   createFramebuffer(): WebGLFramebuffer | null;
@@ -208,6 +282,7 @@ export type GlCore = GlStateApi &
     | 'createProgram'
     | 'deleteProgram'
     | 'attachShader'
+    | 'detachShader'
     | 'bindAttribLocation'
     | 'linkProgram'
     | 'useProgram'
@@ -246,6 +321,38 @@ export type GlCore = GlStateApi &
     | 'disableVertexAttribArray'
     | 'drawArrays'
     | 'drawElements'
+    | 'bufferSubData'
+    | 'drawArraysInstanced'
+    | 'drawElementsInstanced'
+    | 'vertexAttribDivisor'
+    | 'generateMipmap'
+    | 'blitFramebuffer'
+    | 'drawBuffers'
+    | 'readBuffer'
+    | 'colorMask'
+    | 'depthMask'
+    | 'depthFunc'
+    | 'cullFace'
+    | 'frontFace'
+    | 'stencilFunc'
+    | 'stencilOp'
+    | 'stencilMask'
+    | 'stencilFuncSeparate'
+    | 'stencilOpSeparate'
+    | 'stencilMaskSeparate'
+    | 'clearDepth'
+    | 'clearStencil'
+    | 'vertexAttrib4f'
+    | 'getVertexAttrib'
+    | 'getAttribLocation'
+    | 'getActiveAttrib'
+    | 'getActiveUniform'
+    | 'getAttachedShaders'
+    | 'getShaderSource'
+    | 'validateProgram'
+    | 'texParameterf'
+    | 'flush'
+    | 'finish'
   >;
 
 export interface GlTarget {
@@ -265,7 +372,17 @@ interface GlContextState {
   scissor: [number, number, number, number] | null;
   clearColor: [number, number, number, number];
   caps: Set<number>;
-  blend: [number, number];
+  /** The blend factors: source and destination for the colour, then for the alpha (glBlendFunc sets all four). */
+  blend: [number, number, number, number];
+  blendEquation: [number, number];
+  raster: Map<number, number[]>;
+  attribValues: Map<number, [number, number, number, number]>;
+  framebuffers: Map<number, WebGLFramebuffer>;
+  readFramebuffer: number;
+  drawFramebuffer: number;
+  renderbuffer: number;
+  defaultReadBuffer?: number;
+  defaultDrawBuffers?: number[];
   target: GlTarget | null;
   front: GlTarget | null;
   drawn: boolean;
@@ -288,6 +405,7 @@ interface GlContextState {
 type GlObject =
   | { kind: typeof BUFFER; handle: WebGLBuffer }
   | { kind: typeof TEXTURE; handle: WebGLTexture }
+  | { kind: typeof RENDERBUFFER; handle: WebGLRenderbuffer }
   | { kind: typeof SHADER; handle: WebGLShader; fragment: boolean }
   | {
       kind: typeof PROGRAM;
@@ -305,13 +423,26 @@ interface GlObjects {
 /** The WebGL2 state that a clear and the FBO setup change. It is saved before and restored after, because the page draws on the same context. */
 interface GlSavedState {
   framebuffer: WebGLFramebuffer | null;
+  readFramebuffer: WebGLFramebuffer | null;
   texture: WebGLTexture | null;
   renderbuffer: WebGLRenderbuffer | null;
   viewport: [number, number, number, number];
   scissor: [number, number, number, number];
   clearColor: [number, number, number, number];
   blend: [number, number, number, number];
+  blendEquation: [number, number];
   caps: boolean[];
+}
+
+/** The records applyObject replays: NEW to BIND_ATTRIB_LOCATION, and the ones added after BIND_VERTEX_ARRAY (which applies to the state). */
+function isObjectOp(op: number): boolean {
+  return (
+    (op >= GL_OP_NEW && op <= GL_OP_BIND_ATTRIB_LOCATION) ||
+    (op >= GL_OP_BUFFER_SUB_DATA && op <= GL_OP_GENERATE_MIPMAP) ||
+    op === GL_OP_DETACH ||
+    op === GL_OP_TEX_PARAMETER_FLOAT ||
+    op === GL_OP_VALIDATE
+  );
 }
 
 function quad(v: unknown): [number, number, number, number] {
@@ -322,6 +453,7 @@ function quad(v: unknown): [number, number, number, number] {
 const f32 = new Float32Array(1);
 const u32 = new Uint32Array(f32.buffer);
 const decoder = new TextDecoder();
+const encoder = new TextEncoder();
 
 /** Minimal desktop GLSL conversion: programmable vertex/fragment shaders, one legacy fragment output. */
 export function toEssl300(source: string, fragment: boolean): string {
@@ -373,10 +505,13 @@ const PACKED_FORMAT = new Map<number, number>([
 ]);
 
 /** The bytes of one texel and the typed array of its pixels, for the (format, type) pairs that ss_opengl.c sends; it refuses any other pair first. */
-export function texelLayout(format: number, type: number): { bytes: number; pixels: 'u8' | 'u16' } {
+export function texelLayout(format: number, type: number): { bytes: number; pixels: 'u8' | 'u16' | 'u32' } {
   if (type === GL_UNSIGNED_BYTE && BYTE_CHANNELS.has(format))
     return { bytes: BYTE_CHANNELS.get(format)!, pixels: 'u8' };
   if (PACKED_FORMAT.get(type) === format) return { bytes: 2, pixels: 'u16' };
+  if (format === 0x1902 && type === 0x1403) return { bytes: 2, pixels: 'u16' }; // DEPTH_COMPONENT / UNSIGNED_SHORT
+  if ((format === 0x1902 && type === 0x1405) || (format === 0x84f9 && type === 0x84fa))
+    return { bytes: 4, pixels: 'u32' };
   throw new Error(`gl-bridge: no texel layout for format 0x${format.toString(16)} and type 0x${type.toString(16)}`);
 }
 
@@ -417,7 +552,25 @@ export class GlQueueReader {
     this.queue = queue;
   }
 
-  drain(take: (frame: GlFrame) => void): void {
+  get querySignal(): Int32Array<SharedArrayBuffer> {
+    const { memory, ptr } = this.queue;
+    const buffer: ArrayBufferLike = memory.buffer;
+    if (!(buffer instanceof SharedArrayBuffer)) throw new Error('GL queue requires shared memory');
+    return new Int32Array(buffer, ptr + QUERY_EPOCH * 4, 1);
+  }
+
+  reply(result: GlQueryReply): void {
+    const { memory, ptr } = this.queue;
+    const words = new Int32Array(memory.buffer, ptr, REPLY_TEXT);
+    if (Atomics.load(words, REPLY_STATE) !== REPLY_PENDING) return;
+    const text = new Uint8Array(memory.buffer, ptr + REPLY_TEXT * 4, REPLY_BYTES);
+    const { written } = encoder.encodeInto(result.text ?? '', text);
+    words.set([result.error ?? 0, result.value ?? 0, result.size ?? 0, result.type ?? 0, written], REPLY_STATE + 1);
+    Atomics.store(words, REPLY_STATE, REPLY_READY);
+    Atomics.notify(words, REPLY_STATE, 1);
+  }
+
+  drain(take: (frame: GlFrame) => void): boolean {
     const { memory, ptr } = this.queue;
     const directory = new Uint32Array(memory.buffer, ptr, 5);
     // Bound work per render tick even if the producer keeps publishing concurrently.
@@ -426,7 +579,7 @@ export class GlQueueReader {
       const addr = this.cursor
         ? Atomics.load(new Uint32Array(memory.buffer, this.cursor + 16, 1), 0)
         : Atomics.load(directory, 0);
-      if (!addr) return;
+      if (!addr) return false;
       // The acquire above may have observed an allocation in freshly grown memory.
       const frame = readGlFrame(memory.buffer, addr);
       if (!frame || frame.gen !== this.gen + 1) throw new Error(`invalid GL batch after generation ${this.gen}`);
@@ -451,6 +604,7 @@ export class GlQueueReader {
       this.gen = frame.gen;
       Atomics.store(directory, 1, this.gen);
     }
+    return true;
   }
 
   /** The reader stopped replaying one window's GL for good: the count of stopped windows rises by one, and the producer shows the user a notice for the rise (ss_opengl.c report_stream). */
@@ -527,7 +681,7 @@ export class GlBridge {
   }
 
   /** Replay only contiguous batches. Never draw using guessed state after a gap. */
-  replay(frame: GlFrame, records = decodeGlRecords(frame.words)): GlPresent[] {
+  replay(frame: GlFrame, records = decodeGlRecords(frame.words), reply?: GlReply): GlPresent[] {
     if (frame.gen !== this.lastGen + 1) throw new Error(`GL bridge is missing generation ${this.lastGen + 1}`);
     const presented: GlPresent[] = [];
     let restore: (() => void) | undefined;
@@ -547,8 +701,10 @@ export class GlBridge {
           }
           continue;
         }
-        if (record.op >= GL_OP_NEW && record.op <= GL_OP_BIND_ATTRIB_LOCATION) restore ??= this.saveObjects();
-        this.applyRecord(record, frame.payload);
+        if (isObjectOp(record.op)) restore ??= this.saveObjects();
+        if (record.op === GL_OP_QUERY) {
+          if (reply) reply(this.query(this.state(record.ctx), record, frame.payload));
+        } else this.applyRecord(record, frame.payload);
       }
     } finally {
       restore?.();
@@ -602,7 +758,7 @@ export class GlBridge {
       this.release(record.ctx);
     } else {
       const st = this.state(record.ctx);
-      if (record.op >= GL_OP_NEW && record.op <= GL_OP_BIND_ATTRIB_LOCATION) this.applyObject(st, record, payload);
+      if (isObjectOp(record.op)) this.applyObject(st, record, payload);
       else this.apply(st, record);
     }
   }
@@ -634,6 +790,7 @@ export class GlBridge {
     }
     if (st.vao) this.gl.deleteVertexArray(st.vao);
     for (const vao of st.vertexArrays.values()) this.gl.deleteVertexArray(vao);
+    for (const fb of st.framebuffers.values()) this.gl.deleteFramebuffer(fb);
     if (--st.objects.users === 0) for (const object of st.objects.names.values()) this.deleteObject(object);
     for (const [dc, owner] of this.frontByDc) if (owner === ctx) this.frontByDc.delete(dc);
     this.contexts.delete(ctx);
@@ -656,7 +813,14 @@ export class GlBridge {
       scissor: null,
       clearColor: [0, 0, 0, 0],
       caps: new Set(),
-      blend: [GL_ONE, GL_ZERO],
+      blend: [GL_ONE, GL_ZERO, GL_ONE, GL_ZERO],
+      blendEquation: [GL_FUNC_ADD, GL_FUNC_ADD],
+      raster: new Map(),
+      attribValues: new Map(),
+      framebuffers: new Map(),
+      readFramebuffer: 0,
+      drawFramebuffer: 0,
+      renderbuffer: 0,
       target: null,
       front: null,
       drawn: false,
@@ -711,10 +875,70 @@ export class GlBridge {
         st.caps.delete(a(0));
         return;
       case GL_OP_BLEND_FUNC:
-        st.blend = [a(0), a(1)];
+        st.blend = [a(0), a(1), a(0), a(1)];
+        return;
+      case GL_OP_BLEND_FUNC_SEPARATE:
+        st.blend = [a(0), a(1), a(2), a(3)];
+        return;
+      case GL_OP_BLEND_EQUATION_SEPARATE:
+        st.blendEquation = [a(0), a(1)];
         return;
       case GL_OP_BIND_VERTEX_ARRAY:
         st.vertexArray = a(0);
+        return;
+      case GL_OP_RASTER:
+        st.raster.set(a(0), Array.from(record.args.subarray(1)));
+        return;
+      case GL_OP_ATTRIB_VALUE:
+        st.attribValues.set(a(0), [glFloatOf(a(1)), glFloatOf(a(2)), glFloatOf(a(3)), glFloatOf(a(4))]);
+        return;
+      case GL_OP_BIND_FRAMEBUFFER:
+        if (a(0) !== GL_READ_FRAMEBUFFER) st.drawFramebuffer = a(1);
+        if (a(0) !== GL_DRAW_FRAMEBUFFER) st.readFramebuffer = a(1);
+        return;
+      case GL_OP_BIND_RENDERBUFFER:
+        st.renderbuffer = a(0);
+        return;
+      case GL_OP_RENDERBUFFER_STORAGE: {
+        const rb = st.objects.names.get(st.renderbuffer);
+        if (rb?.kind !== RENDERBUFFER) return;
+        const gl = this.gl;
+        const saved = gl.getParameter(GL_RENDERBUFFER_BINDING) as WebGLRenderbuffer | null;
+        try {
+          gl.bindRenderbuffer(GL_RENDERBUFFER, rb.handle);
+          gl.renderbufferStorage(GL_RENDERBUFFER, a(0) === 0x84f9 ? GL_DEPTH24_STENCIL8 : a(0), a(1), a(2));
+        } finally {
+          gl.bindRenderbuffer(GL_RENDERBUFFER, saved);
+        }
+        return;
+      }
+      case GL_OP_FRAMEBUFFER_TEXTURE:
+      case GL_OP_FRAMEBUFFER_RENDERBUFFER: {
+        const obj = st.objects.names.get(a(2));
+        const gl = this.gl;
+        this.withFramebuffer(st, a(0), (target) => {
+          if (record.op === GL_OP_FRAMEBUFFER_TEXTURE) {
+            if (!a(2) || obj?.kind === TEXTURE)
+              gl.framebufferTexture2D(target, a(1), GL_TEXTURE_2D, (obj?.handle as WebGLTexture) ?? null, a(3));
+          } else if (!a(2) || obj?.kind === RENDERBUFFER) {
+            gl.framebufferRenderbuffer(target, a(1), GL_RENDERBUFFER, (obj?.handle as WebGLRenderbuffer) ?? null);
+          }
+        });
+        return;
+      }
+      case GL_OP_DRAW_BUFFERS:
+        if (st.drawFramebuffer) this.withFramebuffer(st, GL_DRAW_FRAMEBUFFER, () => this.gl.drawBuffers(record.args));
+        else st.defaultDrawBuffers = Array.from(record.args, (mode) => (mode === 0x0405 ? GL_COLOR_ATTACHMENT0 : mode));
+        return;
+      case GL_OP_READ_BUFFER:
+        if (st.readFramebuffer) this.withFramebuffer(st, GL_READ_FRAMEBUFFER, () => this.gl.readBuffer(a(0)));
+        else st.defaultReadBuffer = a(0) === 0x0405 ? GL_COLOR_ATTACHMENT0 : a(0);
+        return;
+      case GL_OP_BLIT_FRAMEBUFFER:
+        this.blit(st, record.args);
+        return;
+      case GL_OP_FLUSH:
+        this.gl.flush();
         return;
       default:
         return;
@@ -729,6 +953,9 @@ export class GlBridge {
         break;
       case TEXTURE:
         gl.deleteTexture(object.handle);
+        break;
+      case RENDERBUFFER:
+        gl.deleteRenderbuffer(object.handle);
         break;
       case SHADER:
         gl.deleteShader(object.handle);
@@ -817,10 +1044,24 @@ export class GlBridge {
         } else if (a(0) === VERTEX_ARRAY) {
           const handle = gl.createVertexArray();
           if (handle) st.vertexArrays.set(id, handle);
+        } else if (a(0) === FRAMEBUFFER) {
+          const handle = gl.createFramebuffer();
+          if (handle) st.framebuffers.set(id, handle);
+        } else if (a(0) === RENDERBUFFER) {
+          const handle = gl.createRenderbuffer();
+          if (handle) names.set(id, { kind: RENDERBUFFER, handle });
         }
         break;
       }
       case GL_OP_DELETE: {
+        if (a(0) === FRAMEBUFFER) {
+          const fb = st.framebuffers.get(a(1));
+          if (fb) gl.deleteFramebuffer(fb);
+          st.framebuffers.delete(a(1));
+          if (st.drawFramebuffer === a(1)) st.drawFramebuffer = 0;
+          if (st.readFramebuffer === a(1)) st.readFramebuffer = 0;
+          break;
+        }
         if (a(0) === VERTEX_ARRAY) {
           const vao = st.vertexArrays.get(a(1));
           if (vao) gl.deleteVertexArray(vao);
@@ -832,6 +1073,7 @@ export class GlBridge {
         if (object?.kind === a(0)) {
           this.deleteObject(object);
           names.delete(a(1));
+          if (object.kind === RENDERBUFFER && st.renderbuffer === a(1)) st.renderbuffer = 0;
         }
         break;
       }
@@ -846,6 +1088,11 @@ export class GlBridge {
         else if (a(0) !== GL_ELEMENT_ARRAY_BUFFER || !bindVao()) break;
         if (a(3) === NO_DATA) gl.bufferData(a(0), a(1), a(2));
         else gl.bufferData(a(0), bytes(a(3), a(1)), a(2));
+        break;
+      case GL_OP_BUFFER_SUB_DATA:
+        if (a(0) === GL_ARRAY_BUFFER) gl.bindBuffer(a(0), array(st.arrayBuffer));
+        else if (a(0) !== GL_ELEMENT_ARRAY_BUFFER || !bindVao()) break;
+        gl.bufferSubData(a(0), a(1), bytes(a(3), a(2)));
         break;
       case GL_OP_SHADER_SOURCE:
         if (obj?.kind === SHADER)
@@ -863,6 +1110,11 @@ export class GlBridge {
         if (obj?.kind === PROGRAM && shader?.kind === SHADER) gl.attachShader(obj.handle, shader.handle);
         break;
       }
+      case GL_OP_DETACH: {
+        const shader = names.get(a(1));
+        if (obj?.kind === PROGRAM && shader?.kind === SHADER) gl.detachShader(obj.handle, shader.handle);
+        break;
+      }
       case GL_OP_BIND_ATTRIB_LOCATION:
         if (obj?.kind === PROGRAM)
           gl.bindAttribLocation(obj.handle, a(1), decoder.decode(Uint8Array.from(bytes(a(3), a(2)))));
@@ -875,6 +1127,9 @@ export class GlBridge {
           obj.uniforms.clear();
           if (!obj.linked) this.report(`program ${a(0)}: ${gl.getProgramInfoLog(obj.handle)}`);
         }
+        break;
+      case GL_OP_VALIDATE:
+        if (obj?.kind === PROGRAM) gl.validateProgram(obj.handle);
         break;
       case GL_OP_USE:
         st.program = a(0);
@@ -913,12 +1168,31 @@ export class GlBridge {
         const texel = texelLayout(format, type);
         const row = a(4) * texel.bytes;
         const length = a(5) ? Math.ceil(row / st.unpack) * st.unpack * (a(5) - 1) + row : 0;
-        const data = a(8) === NO_DATA ? null : bytes(a(8), length, texel.pixels === 'u16' ? 2 : 1);
+        const align = texel.pixels === 'u32' ? 4 : texel.pixels === 'u16' ? 2 : 1;
+        const data = a(8) === NO_DATA ? null : bytes(a(8), length, align);
         const pixels =
-          data && texel.pixels === 'u16' ? new Uint16Array(data.buffer, data.byteOffset, length / 2) : data;
+          !data || align === 1
+            ? data
+            : align === 2
+              ? new Uint16Array(data.buffer, data.byteOffset, length / 2)
+              : new Uint32Array(data.buffer, data.byteOffset, length / 4);
         if (record.op === GL_OP_TEX_IMAGE) {
           const internal =
-            a(2) === 3 ? 0x1907 : a(2) === 4 ? GL_RGBA : a(2) === 0x1903 ? 0x8229 : a(2) === 0x8227 ? 0x822b : a(2);
+            a(2) === 3
+              ? 0x1907
+              : a(2) === 4
+                ? GL_RGBA
+                : a(2) === 0x1903
+                  ? 0x8229
+                  : a(2) === 0x8227
+                    ? 0x822b
+                    : a(2) === 0x1902
+                      ? type === 0x1403
+                        ? 0x81a5
+                        : 0x81a6
+                      : a(2) === 0x84f9
+                        ? GL_DEPTH24_STENCIL8
+                        : a(2);
           gl.texImage2D(a(0), a(1), internal, a(4), a(5), 0, format, type, pixels);
         } else if (pixels) {
           gl.texSubImage2D(a(0), a(1), a(2), a(3), a(4), a(5), format, type, pixels);
@@ -928,6 +1202,16 @@ export class GlBridge {
       case GL_OP_TEX_PARAMETER:
         bindTexture(st.activeTexture);
         gl.texParameteri(a(0), a(1), a(2) === 0x2900 ? 0x812f : a(2)); // GL_CLAMP -> CLAMP_TO_EDGE
+        break;
+      case GL_OP_TEX_PARAMETER_FLOAT:
+        bindTexture(st.activeTexture);
+        gl.texParameterf(a(0), a(1), glFloatOf(a(2)));
+        break;
+      // Only GL_TEXTURE_2D is sent (ss_opengl.c refuses any other target), and it is bound as the texture records bind it.
+      case GL_OP_GENERATE_MIPMAP:
+        if (a(0) !== GL_TEXTURE_2D) break;
+        bindTexture(st.activeTexture);
+        gl.generateMipmap(a(0));
         break;
       case GL_OP_ATTRIB_POINTER:
         if (bindVao()) {
@@ -941,8 +1225,13 @@ export class GlBridge {
           else gl.disableVertexAttribArray(a(0));
         }
         break;
+      case GL_OP_VERTEX_ATTRIB_DIVISOR:
+        if (bindVao()) gl.vertexAttribDivisor(a(0), a(1));
+        break;
       case GL_OP_DRAW_ARRAYS:
-      case GL_OP_DRAW_ELEMENTS: {
+      case GL_OP_DRAW_ELEMENTS:
+      case GL_OP_DRAW_ARRAYS_INSTANCED:
+      case GL_OP_DRAW_ELEMENTS_INSTANCED: {
         const p = names.get(st.program);
         if (p?.kind !== PROGRAM || !p.attempted || !bindVao()) break;
         // A program that failed to link draws nothing, but the frame still counts as drawn: GlRecovery swaps on the same condition.
@@ -950,8 +1239,19 @@ export class GlBridge {
           if (!p.linked) return;
           gl.useProgram(p.handle);
           for (let i = 0; i < TEXTURE_UNITS; i++) bindTexture(i);
-          if (record.op === GL_OP_DRAW_ARRAYS) gl.drawArrays(a(0), a(1), a(2));
-          else gl.drawElements(a(0), a(1), a(2), a(3));
+          const attribs = Array.from(st.attribValues, ([index, value]) => {
+            const saved = quad(gl.getVertexAttrib(index, 0x8626)); // CURRENT_VERTEX_ATTRIB
+            gl.vertexAttrib4f(index, ...value);
+            return { index, saved };
+          });
+          try {
+            if (record.op === GL_OP_DRAW_ARRAYS) gl.drawArrays(a(0), a(1), a(2));
+            else if (record.op === GL_OP_DRAW_ELEMENTS) gl.drawElements(a(0), a(1), a(2), a(3));
+            else if (record.op === GL_OP_DRAW_ARRAYS_INSTANCED) gl.drawArraysInstanced(a(0), a(1), a(2), a(3));
+            else gl.drawElementsInstanced(a(0), a(1), a(2), a(3), a(4));
+          } finally {
+            for (const { index, saved } of attribs) gl.vertexAttrib4f(index, ...saved);
+          }
         });
         break;
       }
@@ -1030,32 +1330,240 @@ export class GlBridge {
     }
   }
 
+  private query(st: GlContextState, record: GlRecord, payload: GlFrame['payload']): GlQueryReply {
+    const [kind, id = 0, param = 0, offset = 0] = record.args;
+    const gl = this.gl;
+    if (kind === GlQuery.Finish) {
+      gl.finish();
+      return {};
+    }
+    if (kind === GlQuery.Framebuffer) {
+      const binding = id === GL_READ_FRAMEBUFFER ? st.readFramebuffer : st.drawFramebuffer;
+      if (!binding) return { value: this.surface(st) ? 0x8cd5 : 0x8219 }; // COMPLETE / UNDEFINED
+      let result: GlQueryReply = { error: GL_INVALID_OPERATION };
+      this.withFramebuffer(st, id, (target) => {
+        result = { value: gl.checkFramebufferStatus(target) };
+      });
+      return result;
+    }
+    const obj = st.objects.names.get(id);
+    if (!obj) return { error: GL_INVALID_VALUE };
+    const logLength = (log: string | null): number => (log ? encoder.encode(log).length + 1 : 0);
+    if (kind === GlQuery.Shader || kind === GlQuery.ShaderLog) {
+      if (obj.kind !== SHADER) return { error: GL_INVALID_OPERATION };
+      if (kind === GlQuery.ShaderLog) return { text: gl.getShaderInfoLog(obj.handle) ?? '' };
+      if (param === 0x8b84) return { value: logLength(gl.getShaderInfoLog(obj.handle)) };
+      if (param === 0x8b88) return { value: logLength(gl.getShaderSource(obj.handle)) }; // SHADER_SOURCE_LENGTH
+      if (param === 0x8b4f || param === 0x8b80 || param === 0x8b81)
+        return { value: Number(gl.getShaderParameter(obj.handle, param)) };
+      return { error: GL_INVALID_ENUM };
+    }
+    if (obj.kind !== PROGRAM) return { error: GL_INVALID_OPERATION };
+    if (kind === GlQuery.ProgramLog) return { text: gl.getProgramInfoLog(obj.handle) ?? '' };
+    if (kind === GlQuery.AttribLocation) {
+      if (!obj.linked) return { error: GL_INVALID_OPERATION };
+      if (param && offset + param > payload.length) return { error: GL_INVALID_VALUE };
+      const name = param ? decoder.decode(Uint8Array.from(payload.subarray(offset, offset + param))) : '';
+      return { value: gl.getAttribLocation(obj.handle, name) };
+    }
+    if (kind === GlQuery.ActiveAttrib || kind === GlQuery.ActiveUniform) {
+      const info =
+        kind === GlQuery.ActiveAttrib ? gl.getActiveAttrib(obj.handle, param) : gl.getActiveUniform(obj.handle, param);
+      return info ? { size: info.size, type: info.type, text: info.name } : { error: GL_INVALID_VALUE };
+    }
+    if (kind === GlQuery.Program) {
+      if (param === 0x8b84) return { value: logLength(gl.getProgramInfoLog(obj.handle)) };
+      if (param === 0x8b85) return { value: gl.getAttachedShaders(obj.handle)?.length ?? 0 };
+      if (param === 0x8b87 || param === 0x8b8a) {
+        const uniforms = param === 0x8b87;
+        const count = Number(gl.getProgramParameter(obj.handle, uniforms ? 0x8b86 : 0x8b89));
+        let max = 0;
+        for (let i = 0; i < count; i++) {
+          const info = uniforms ? gl.getActiveUniform(obj.handle, i) : gl.getActiveAttrib(obj.handle, i);
+          max = Math.max(max, logLength(info?.name ?? null));
+        }
+        return { value: max };
+      }
+      if (param === 0x8b80 || param === 0x8b82 || param === 0x8b83 || param === 0x8b86 || param === 0x8b89)
+        return { value: Number(gl.getProgramParameter(obj.handle, param)) };
+    }
+    return { error: GL_INVALID_ENUM };
+  }
+
+  private withFramebuffer(st: GlContextState, target: number, run: (effective: number) => void): void {
+    const gl = this.gl;
+    const read = target === GL_READ_FRAMEBUFFER;
+    const fb = st.framebuffers.get(read ? st.readFramebuffer : st.drawFramebuffer);
+    if (!fb) return;
+    const effective = read ? GL_READ_FRAMEBUFFER : GL_DRAW_FRAMEBUFFER;
+    const saved = gl.getParameter(
+      read ? GL_READ_FRAMEBUFFER_BINDING : GL_FRAMEBUFFER_BINDING,
+    ) as WebGLFramebuffer | null;
+    try {
+      gl.bindFramebuffer(effective, fb);
+      run(effective);
+    } finally {
+      gl.bindFramebuffer(effective, saved);
+    }
+  }
+
+  private surface(st: GlContextState): { width: number; height: number } | null {
+    const surface = st.window ? { width: st.window.rect[2], height: st.window.rect[3] } : this.surfaceOf(st.drawable);
+    if (!surface || surface.width <= 0 || surface.height <= 0) return null;
+    return { width: Math.min(surface.width, this.maxSize), height: Math.min(surface.height, this.maxSize) };
+  }
+
+  private blit(st: GlContextState, args: GlRecord['args']): void {
+    const gl = this.gl;
+    const surface = this.surface(st);
+    if ((!st.readFramebuffer || !st.drawFramebuffer) && !surface) return;
+    const saved = this.saveState();
+    try {
+      const window =
+        surface && (!st.readFramebuffer || !st.drawFramebuffer) ? this.target(st, surface.width, surface.height) : null;
+      const read = st.readFramebuffer ? st.framebuffers.get(st.readFramebuffer) : window?.fbo;
+      const draw = st.drawFramebuffer ? st.framebuffers.get(st.drawFramebuffer) : window?.fbo;
+      if (!read || !draw) return;
+      gl.bindFramebuffer(GL_READ_FRAMEBUFFER, read);
+      gl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+      if (!st.readFramebuffer && st.defaultReadBuffer !== undefined) gl.readBuffer(st.defaultReadBuffer);
+      if (!st.drawFramebuffer && st.defaultDrawBuffers) gl.drawBuffers(st.defaultDrawBuffers);
+      if (st.caps.has(GL_SCISSOR_TEST)) gl.enable(GL_SCISSOR_TEST);
+      else gl.disable(GL_SCISSOR_TEST);
+      gl.scissor(...(st.scissor ?? [0, 0, surface?.width ?? 0, surface?.height ?? 0]));
+      const a = (i: number): number => (args[i] ?? 0) | 0;
+      gl.blitFramebuffer(a(0), a(1), a(2), a(3), a(4), a(5), a(6), a(7), a(8), a(9));
+      if (!st.drawFramebuffer) st.drawn = true;
+    } finally {
+      this.restoreState(saved);
+    }
+  }
+
+  private applyRaster(st: GlContextState): () => void {
+    const gl = this.gl;
+    const restore: (() => void)[] = [];
+    const p = (key: number): number => Number(gl.getParameter(key));
+    const stencil = !!gl.isEnabled(GL_STENCIL_TEST);
+    if (stencil !== st.caps.has(GL_STENCIL_TEST)) {
+      if (stencil) gl.disable(GL_STENCIL_TEST);
+      else gl.enable(GL_STENCIL_TEST);
+      restore.push(() => (stencil ? gl.enable(GL_STENCIL_TEST) : gl.disable(GL_STENCIL_TEST)));
+    }
+    for (const [key, [x = 0, y = 0, z = 0, w = 0]] of st.raster) {
+      switch (key) {
+        case GlRaster.ColorMask: {
+          const old = quad(gl.getParameter(0x0c23));
+          restore.push(() => gl.colorMask(!!old[0], !!old[1], !!old[2], !!old[3]));
+          gl.colorMask(!!x, !!y, !!z, !!w);
+          break;
+        }
+        case GlRaster.DepthMask: {
+          const old = p(0x0b72);
+          restore.push(() => gl.depthMask(!!old));
+          gl.depthMask(!!x);
+          break;
+        }
+        case GlRaster.DepthFunc: {
+          const old = p(0x0b74);
+          restore.push(() => gl.depthFunc(old));
+          gl.depthFunc(x);
+          break;
+        }
+        case GlRaster.CullFace: {
+          const old = p(0x0b45);
+          restore.push(() => gl.cullFace(old));
+          gl.cullFace(x);
+          break;
+        }
+        case GlRaster.FrontFace: {
+          const old = p(0x0b46);
+          restore.push(() => gl.frontFace(old));
+          gl.frontFace(x);
+          break;
+        }
+        case GlRaster.StencilFunc: {
+          const front = [p(0x0b92), p(0x0b97), p(0x0b93)] as const;
+          const back = [p(0x8800), p(0x8ca3), p(0x8ca4)] as const;
+          restore.push(() => {
+            gl.stencilFuncSeparate(0x0404, ...front);
+            gl.stencilFuncSeparate(0x0405, ...back);
+          });
+          gl.stencilFunc(x, y | 0, z);
+          break;
+        }
+        case GlRaster.StencilOp: {
+          const front = [p(0x0b94), p(0x0b95), p(0x0b96)] as const;
+          const back = [p(0x8801), p(0x8802), p(0x8803)] as const;
+          restore.push(() => {
+            gl.stencilOpSeparate(0x0404, ...front);
+            gl.stencilOpSeparate(0x0405, ...back);
+          });
+          gl.stencilOp(x, y, z);
+          break;
+        }
+        case GlRaster.StencilMask: {
+          const front = p(0x0b98),
+            back = p(0x8ca5);
+          restore.push(() => {
+            gl.stencilMaskSeparate(0x0404, front);
+            gl.stencilMaskSeparate(0x0405, back);
+          });
+          gl.stencilMask(x);
+          break;
+        }
+        case GlRaster.ClearDepth: {
+          const old = p(0x0b73);
+          restore.push(() => gl.clearDepth(old));
+          gl.clearDepth(glFloatOf(x));
+          break;
+        }
+        case GlRaster.ClearStencil: {
+          const old = p(0x0b91);
+          restore.push(() => gl.clearStencil(old));
+          gl.clearStencil(x | 0);
+          break;
+        }
+      }
+    }
+    return () => {
+      for (const reset of restore) reset();
+    };
+  }
+
   /**
    * Draws the clear into the FBO of the context, then restores the state the page left (a clear changes nothing the page can see). The FBO covers the
    * window of the DC the context is bound to; a window with no surface (or an empty one) takes no clear.
    */
   private withTarget(st: GlContextState, draw: () => void): void {
-    const surface = st.window ? { width: st.window.rect[2], height: st.window.rect[3] } : this.surfaceOf(st.drawable);
-    if (!surface) return;
-    const width = Math.min(surface.width, this.maxSize);
-    const height = Math.min(surface.height, this.maxSize);
-    if (width <= 0 || height <= 0) return;
+    const surface = this.surface(st);
+    if (!surface && !st.drawFramebuffer) return;
+    const { width, height } = surface ?? { width: 0, height: 0 };
     const saved = this.saveState();
+    let restoreRaster: (() => void) | undefined;
     try {
-      const target = this.target(st, width, height);
       const gl = this.gl;
-      gl.bindFramebuffer(GL_FRAMEBUFFER, target.fbo);
+      if (st.drawFramebuffer) {
+        const fb = st.framebuffers.get(st.drawFramebuffer);
+        if (!fb) return;
+        gl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, fb);
+      } else {
+        gl.bindFramebuffer(GL_FRAMEBUFFER, this.target(st, width, height).fbo);
+        if (st.defaultDrawBuffers) gl.drawBuffers(st.defaultDrawBuffers);
+      }
       gl.viewport(...(st.viewport ?? [0, 0, width, height]));
       gl.scissor(...(st.scissor ?? [0, 0, width, height]));
       for (const cap of CAPS) {
         if (st.caps.has(cap)) gl.enable(cap);
         else gl.disable(cap);
       }
-      gl.blendFunc(st.blend[0], st.blend[1]);
+      gl.blendFuncSeparate(...st.blend);
+      gl.blendEquationSeparate(...st.blendEquation);
       gl.clearColor(...st.clearColor);
+      restoreRaster = this.applyRaster(st);
       draw();
-      st.drawn = true;
+      if (!st.drawFramebuffer) st.drawn = true;
     } finally {
+      restoreRaster?.();
       this.restoreState(saved);
     }
   }
@@ -1064,6 +1572,7 @@ export class GlBridge {
     const gl = this.gl;
     return {
       framebuffer: gl.getParameter(GL_FRAMEBUFFER_BINDING) as WebGLFramebuffer | null,
+      readFramebuffer: (gl.getParameter(GL_READ_FRAMEBUFFER_BINDING) ?? null) as WebGLFramebuffer | null,
       texture: gl.getParameter(GL_TEXTURE_BINDING_2D) as WebGLTexture | null,
       renderbuffer: gl.getParameter(GL_RENDERBUFFER_BINDING) as WebGLRenderbuffer | null,
       viewport: quad(gl.getParameter(GL_VIEWPORT)),
@@ -1075,19 +1584,28 @@ export class GlBridge {
         gl.getParameter(GL_BLEND_SRC_ALPHA) as number,
         gl.getParameter(GL_BLEND_DST_ALPHA) as number,
       ],
+      blendEquation: [
+        gl.getParameter(GL_BLEND_EQUATION_RGB) as number,
+        gl.getParameter(GL_BLEND_EQUATION_ALPHA) as number,
+      ],
       caps: CAPS.map((cap) => gl.isEnabled(cap)),
     };
   }
 
   private restoreState(s: GlSavedState): void {
     const gl = this.gl;
-    gl.bindFramebuffer(GL_FRAMEBUFFER, s.framebuffer);
+    if (s.framebuffer === s.readFramebuffer) gl.bindFramebuffer(GL_FRAMEBUFFER, s.framebuffer);
+    else {
+      gl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, s.framebuffer);
+      gl.bindFramebuffer(GL_READ_FRAMEBUFFER, s.readFramebuffer);
+    }
     gl.bindTexture(GL_TEXTURE_2D, s.texture);
     gl.bindRenderbuffer(GL_RENDERBUFFER, s.renderbuffer);
     gl.viewport(...s.viewport);
     gl.scissor(...s.scissor);
     gl.clearColor(...s.clearColor);
     gl.blendFuncSeparate(s.blend[0], s.blend[1], s.blend[2], s.blend[3]);
+    gl.blendEquationSeparate(s.blendEquation[0], s.blendEquation[1]);
     CAPS.forEach((cap, i) => {
       if (s.caps[i]) gl.enable(cap);
       else gl.disable(cap);
@@ -1114,14 +1632,14 @@ export class GlBridge {
       gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
       gl.framebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
       gl.bindRenderbuffer(GL_RENDERBUFFER, depth);
-      gl.framebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+      gl.framebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth);
     }
     const target = st.target;
     if (target.width !== width || target.height !== height) {
       gl.bindTexture(GL_TEXTURE_2D, target.color);
       gl.texImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, null);
       gl.bindRenderbuffer(GL_RENDERBUFFER, target.depth);
-      gl.renderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
+      gl.renderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
       gl.bindFramebuffer(GL_FRAMEBUFFER, target.fbo);
       if (gl.checkFramebufferStatus(GL_FRAMEBUFFER) !== 0x8cd5) throw new Error('gl-bridge: incomplete WebGL2 target');
       target.width = width;

@@ -355,6 +355,63 @@ describe('detached WebGL2 projection', () => {
 });
 
 describe('GlDeskPresenter', () => {
+  it.each([1, 2])('clips a GL child to its hosted parent client area at DPR %i', (dpr) => {
+    const mem = new SharedArrayBuffer(1 << 20);
+    const desktop = setup(undefined, mem);
+    const hosted = setup(undefined, mem);
+    desktop.set({
+      flags: SCENE_FLAG_CHANGED | SCENE_FLAG_WHOLE,
+      wins: [
+        {
+          lid: 4,
+          detachedLid: 4,
+          x: 17 * dpr,
+          y: 19 * dpr,
+          w: 40 * dpr,
+          h: 30 * dpr,
+          bits: 0x8000,
+          stride: 160 * dpr,
+          layer: SCENE_HOSTED,
+          region: [6 * dpr, 5 * dpr, 36 * dpr, 25 * dpr],
+        },
+      ],
+      upds: [],
+    });
+    const projected = projectScene(readScene(mem, 4096)!, 4)!;
+    expect(hosted.p.upload(projected)).toBeGreaterThan(0);
+    const op = (code: number, ...a: number[]): number[] => [(1 << 24) | (a.length << 16) | code, ...a];
+    const frame = {
+      gen: 1,
+      dc: 7,
+      payload: new Uint8Array(),
+      words: Uint32Array.from([
+        ...op(GL_OP_CONTEXT_CREATE),
+        ...op(GL_OP_SURFACE, 4, ...[2, 3, 20, 12, 3, 4, 17, 10].map((v) => v * dpr), 1),
+        ...op(GL_OP_CLEAR, 0x4000),
+        ...op(GL_OP_SWAP),
+      ]),
+    };
+    const fail = (message = 'GL lost'): never => {
+      throw new Error(message);
+    };
+    hosted.p.replayGl(frame, fail, fail);
+    desktop.p.replayGl(frame, fail, fail);
+    expect(hosted.p.commit()).toBeGreaterThan(0);
+    desktop.p.present();
+    expect(names(desktop.calls)).not.toContain('drawArrays');
+    expect(hosted.calls).toContainEqual(['uniform2f', { name: 'u_screen' }, 40 * dpr, 30 * dpr]);
+    const draw = hosted.calls.findLastIndex(([name]) => name === 'drawArrays');
+    expect(draw).toBeGreaterThan(0);
+    const uniformBeforeDraw = (name: string): unknown[] | undefined =>
+      hosted.calls
+        .slice(0, draw)
+        .findLast(([call, loc]) => call.startsWith('uniform') && (loc as { name: string })?.name === name)
+        ?.slice(2);
+    expect(uniformBeforeDraw('u_rect')).toEqual([2, 3, 20, 12].map((v) => v * dpr));
+    expect(uniformBeforeDraw('u_region')).toEqual([4, 2, 15, 7].map((v) => v * dpr));
+    expect(uniformBeforeDraw('u_mode')).toEqual([8]); // FBO texture, with flipped Y.
+  });
+
   it('composes a newly swapped WGL child in its window stack without a GDI update or pixel copy', () => {
     const { p, set, calls } = setup();
     const win = { lid: 2, x: 5, y: 10, w: 30, h: 20, bits: 0x8000, stride: 120 };

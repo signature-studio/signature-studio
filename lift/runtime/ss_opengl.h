@@ -50,6 +50,41 @@
 #define SS_GL_OP_BIND_ATTRIB_LOCATION 34u /* program, index, byte length, payload offset */
 #define SS_GL_OP_CONTEXT_CREATE 35u
 #define SS_GL_OP_BIND_VERTEX_ARRAY 36u /* name (0: the default vertex array of the context) */
+#define SS_GL_OP_BUFFER_SUB_DATA 37u /* target, offset, size, payload offset (always with data) */
+#define SS_GL_OP_DRAW_ARRAYS_INSTANCED 38u /* mode, first, count, primcount */
+#define SS_GL_OP_DRAW_ELEMENTS_INSTANCED 39u /* mode, count, type, indices, primcount */
+#define SS_GL_OP_VERTEX_ATTRIB_DIVISOR 40u /* index, divisor */
+#define SS_GL_OP_GENERATE_MIPMAP 41u /* target */
+#define SS_GL_OP_BLEND_FUNC_SEPARATE 42u /* srcRGB, dstRGB, srcAlpha, dstAlpha (the ledger key is that of BLEND_FUNC: the last call of either is replayed) */
+#define SS_GL_OP_BLEND_EQUATION_SEPARATE 43u /* modeRGB, modeAlpha (glBlendEquation sends its mode for both) */
+#define SS_GL_OP_DETACH     44u /* program, shader (glDetachShader; no ledger key: the attachment is replayed in order) */
+#define SS_GL_OP_BIND_FRAMEBUFFER 45u /* target, name */
+#define SS_GL_OP_BIND_RENDERBUFFER 46u /* name */
+#define SS_GL_OP_RENDERBUFFER_STORAGE 47u /* format, width, height */
+#define SS_GL_OP_FRAMEBUFFER_TEXTURE 48u /* target, attachment, texture, level */
+#define SS_GL_OP_FRAMEBUFFER_RENDERBUFFER 49u /* target, attachment, renderbuffer */
+#define SS_GL_OP_BLIT_FRAMEBUFFER 50u /* src/dst rectangles, mask, filter */
+#define SS_GL_OP_DRAW_BUFFERS 51u /* inline list of draw buffers */
+#define SS_GL_OP_READ_BUFFER 52u /* mode */
+#define SS_GL_OP_RASTER 53u /* state key (enum below), values */
+#define SS_GL_OP_ATTRIB_VALUE 54u /* index, x, y, z, w (float bits) */
+#define SS_GL_OP_QUERY 55u /* query kind (enum below), object/target, pname/index or name length, name offset */
+#define SS_GL_OP_FLUSH 56u
+#define SS_GL_OP_TEX_PARAMETER_FLOAT 57u /* target, pname, float bits */
+#define SS_GL_OP_VALIDATE 58u /* program */
+
+enum ss_gl_raster_key {
+    SS_GL_COLOR_MASK, SS_GL_DEPTH_MASK, SS_GL_DEPTH_FUNC, SS_GL_CULL_MODE, SS_GL_FRONT_FACE,
+    SS_GL_STENCIL_FUNC, SS_GL_STENCIL_OP, SS_GL_STENCIL_MASK, SS_GL_CLEAR_DEPTH, SS_GL_CLEAR_STENCIL
+};
+enum ss_gl_query_kind {
+    SS_GL_QUERY_SHADER, SS_GL_QUERY_PROGRAM, SS_GL_QUERY_SHADER_LOG, SS_GL_QUERY_PROGRAM_LOG,
+    SS_GL_QUERY_ATTRIB_LOCATION, SS_GL_QUERY_ACTIVE_ATTRIB, SS_GL_QUERY_ACTIVE_UNIFORM,
+    SS_GL_QUERY_FRAMEBUFFER, SS_GL_QUERY_FINISH
+};
+
+#define SS_GL_REPLY_BYTES 4096u
+enum { SS_GL_REPLY_IDLE, SS_GL_REPLY_PENDING, SS_GL_REPLY_READY };
 
 #define SS_GL_RECORD_CTX_SHIFT 24u
 #define SS_GL_RECORD_ARGC_SHIFT 16u
@@ -66,13 +101,13 @@
  * again after clearing leased unless it is still pinned by the FIFO cursor. Only the producer frees memory.
  * On allocation failure/backlog exhaustion, failed is set and GL stops rather than overwriting live data
  * or blocking the engine. SwapBuffers reports terminal producer or reader failures through ADR-010.
- * Phase 1 limits (reported to the program by glGetError, never silently replayed): GL_MAX_TEXTURE_SIZE is 2048 (a larger
+ * Phase 1 limits (reported to the program by glGetError, never silently replayed): GL_MAX_TEXTURE_SIZE is 8192 (a larger
  * texture is INVALID_VALUE); client-side vertex arrays are not supported (glVertexAttribPointer without a bound
  * GL_ARRAY_BUFFER and glDrawElements without a bound GL_ELEMENT_ARRAY_BUFFER are INVALID_OPERATION); a vertex
  * attribute stride above 255 is INVALID_VALUE; a context holds at most SS_GL_VERTEX_ARRAYS (256) vertex array names, and
  * glGenVertexArrays beyond them is OUT_OF_MEMORY. */
 #define SS_GL_FRAME_MAGIC   0x52464c47u /* "GLFR" as bytes 'G' 'L' 'F' 'R' */
-#define SS_GL_FRAME_VERSION 4u
+#define SS_GL_FRAME_VERSION 5u
 #define SS_GL_BATCH_WORDS    4096u
 #define SS_GL_PAYLOAD_BYTES (16u * 1024u * 1024u)
 #define SS_GL_BACKLOG_BYTES (64u * 1024u * 1024u)
@@ -80,6 +115,10 @@ typedef struct {
     uint32_t head, acknowledged, failed;
     uint32_t reader_lost; /* the number of windows whose GL the reader stopped: the reader adds 1 for each (GlQueueReader.reportLoss) */
     uint32_t release_epoch;
+    /* Only one query can be in flight. A timeout leaves PENDING untouched; the renderer
+     * may still finish writing, and the producer cannot reuse the slot until READY. */
+    uint32_t query_epoch, reply_state, reply_error, reply_value, reply_size, reply_type, reply_length;
+    uint8_t reply_text[SS_GL_REPLY_BYTES];
 } ss_gl_queue;
 typedef struct {
     uint32_t magic, version;
@@ -133,6 +172,12 @@ void ss_imp_glEnable(void);
 void ss_imp_glDisable(void);
 /* opengl32!glBlendFunc: void f(GLenum ecx, GLenum edx). */
 void ss_imp_glBlendFunc(void);
+/* opengl32!glBlendFuncSeparate: void f(GLenum ecx, GLenum edx, GLenum r8d, GLenum r9d). */
+void ss_imp_glBlendFuncSeparate(void);
+/* opengl32!glBlendEquation: void f(GLenum ecx). */
+void ss_imp_glBlendEquation(void);
+/* opengl32!glBlendEquationSeparate: void f(GLenum ecx, GLenum edx). */
+void ss_imp_glBlendEquationSeparate(void);
 
 void ss_imp_glGenBuffers(void);
 void ss_imp_glBindBuffer(void);
@@ -144,6 +189,7 @@ void ss_imp_glCompileShader(void);
 void ss_imp_glDeleteShader(void);
 void ss_imp_glCreateProgram(void);
 void ss_imp_glAttachShader(void);
+void ss_imp_glDetachShader(void);
 void ss_imp_glBindAttribLocation(void);
 void ss_imp_glLinkProgram(void);
 void ss_imp_glUseProgram(void);
@@ -190,15 +236,71 @@ void ss_imp_glPixelStorei(void);
 void ss_imp_glTexImage2D(void);
 void ss_imp_glTexSubImage2D(void);
 void ss_imp_glTexParameteri(void);
+void ss_imp_glTexParameterf(void);
 void ss_imp_glVertexAttribPointer(void);
 void ss_imp_glEnableVertexAttribArray(void);
 void ss_imp_glDisableVertexAttribArray(void);
 void ss_imp_glDrawArrays(void);
 void ss_imp_glDrawElements(void);
 void ss_imp_glGetIntegerv(void);
+void ss_imp_glGetBooleanv(void);
+void ss_imp_glGetFloatv(void);
+void ss_imp_glFlush(void);
+void ss_imp_glFinish(void);
 void ss_imp_glGenVertexArrays(void);
 void ss_imp_glBindVertexArray(void);
 void ss_imp_glDeleteVertexArrays(void);
 void ss_imp_glIsVertexArray(void);
+void ss_imp_glBufferSubData(void);
+void ss_imp_glDrawArraysInstanced(void);
+void ss_imp_glDrawElementsInstanced(void);
+void ss_imp_glVertexAttribDivisor(void);
+void ss_imp_glGenerateMipmap(void);
+void ss_imp_glGetStringi(void);
+void ss_imp_wglGetCurrentDC(void);
+void ss_imp_wglGetExtensionsStringARB(void);
+void ss_imp_wglGetExtensionsStringEXT(void);
+void ss_imp_wglSwapIntervalEXT(void);
+void ss_imp_wglGetSwapIntervalEXT(void);
+void ss_imp_wglCreateContextAttribsARB(void);
+void ss_imp_wglChoosePixelFormatARB(void);
+void ss_imp_wglGetPixelFormatAttribivARB(void);
+void ss_imp_wglGetPixelFormatAttribfvARB(void);
+void ss_imp_glGetShaderiv(void);
+void ss_imp_glGetProgramiv(void);
+void ss_imp_glGetShaderInfoLog(void);
+void ss_imp_glGetProgramInfoLog(void);
+void ss_imp_glIsEnabled(void);
+void ss_imp_glGenFramebuffers(void);
+void ss_imp_glDeleteFramebuffers(void);
+void ss_imp_glBindFramebuffer(void);
+void ss_imp_glFramebufferTexture2D(void);
+void ss_imp_glCheckFramebufferStatus(void);
+void ss_imp_glGenRenderbuffers(void);
+void ss_imp_glDeleteRenderbuffers(void);
+void ss_imp_glBindRenderbuffer(void);
+void ss_imp_glRenderbufferStorage(void);
+void ss_imp_glFramebufferRenderbuffer(void);
+void ss_imp_glBlitFramebuffer(void);
+void ss_imp_glDrawBuffers(void);
+void ss_imp_glReadBuffer(void);
+void ss_imp_glGetAttribLocation(void);
+void ss_imp_glGetActiveAttrib(void);
+void ss_imp_glGetActiveUniform(void);
+void ss_imp_glValidateProgram(void);
+void ss_imp_glColorMask(void);
+void ss_imp_glDepthMask(void);
+void ss_imp_glDepthFunc(void);
+void ss_imp_glCullFace(void);
+void ss_imp_glFrontFace(void);
+void ss_imp_glStencilFunc(void);
+void ss_imp_glStencilOp(void);
+void ss_imp_glStencilMask(void);
+void ss_imp_glClearDepth(void);
+void ss_imp_glClearStencil(void);
+void ss_imp_glVertexAttrib1f(void);
+void ss_imp_glVertexAttrib2f(void);
+void ss_imp_glVertexAttrib3f(void);
+void ss_imp_glVertexAttrib4f(void);
 
 #endif
