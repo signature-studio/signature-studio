@@ -1404,19 +1404,14 @@ mod tests {
         );
     }
 
-    /// Issue #1395: a module row's arguments are its row's (the `--rva-tables FILE` of a plugin row is one argument pair, as the row gives it).
+    /// Issue #1395: a module row's arguments are its row's (an argument pair with a path, as the row gives it).
     #[test]
-    fn the_module_rows_keep_the_arguments_of_their_row_and_the_rva_table_pair() {
-        let m = modules_of("effects.x.x_x64.dll\teffects.x.x_x64.6800000.dll\t--pdata --reloc-seeds --rva-tables lift/plugins/x/rva-tables.txt\n").unwrap();
+    fn the_module_rows_keep_the_arguments_of_their_row_and_the_path_pair() {
+        let m = modules_of("effects.x.x_x64.dll\teffects.x.x_x64.6800000.dll\t--pdata --reloc-seeds --hook-points lift/harness/hooks/x.txt\n").unwrap();
         assert_eq!(m[0].pe, "effects.x.x_x64.6800000.dll");
         assert_eq!(
             m[0].args,
-            [
-                "--pdata",
-                "--reloc-seeds",
-                "--rva-tables",
-                "lift/plugins/x/rva-tables.txt"
-            ]
+            ["--pdata", "--reloc-seeds", "--hook-points", "lift/harness/hooks/x.txt"]
         );
     }
 

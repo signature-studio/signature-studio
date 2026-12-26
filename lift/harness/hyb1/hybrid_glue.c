@@ -7,7 +7,6 @@
 #include "ss_sse.h"
 #include "ss_vex.h"
 #include "ss_rmw.h"
-#include "ss_prune.h"
 #include "ss_x87.h"
 #include "ss_x87ctl.h"
 
@@ -38,10 +37,6 @@ __attribute__((used, noinline)) uint32_t ss_hyb_cmpxchg16b(uint64_t a, uint64_t 
     ss_hyb_buf[2].u64[0] = lo;
     ss_hyb_buf[2].u64[1] = hi;
     return (uint32_t)eq;
-}
-
-__attribute__((used, noinline, noreturn)) void ss_prune_stop(uint64_t va) {
-    ss_pruned(va);
 }
 
 extern int32_t ss_interp_exec(void *ctx, uint64_t entry_va) __attribute__((weak));

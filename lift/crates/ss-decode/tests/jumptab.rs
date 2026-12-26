@@ -1,5 +1,5 @@
 //! Annotated jump tables in the closure (`analyze_with_specs`, decision 0036). Synthetic PE for the
-//! checks and the rejections; the real DLL for the four annotated jumps ($FLENGINE_DLL, else
+//! checks and the rejections; the real DLL for the four switch jumps of decision 0036 ($FLENGINE_DLL, else
 //! binaries/win64/FLEngine_x64.dll; skipped when absent, as extra_seed.rs).
 
 use ss_decode::jumptab::{Kind, Spec};
@@ -178,8 +178,8 @@ fn load() -> Option<Vec<u8>> {
 fn real_dll_four_tables_pass_all_checks() {
     let Some(data) = load() else { return };
     let pe = Pe::parse(&data).unwrap();
+    // `analyze` is `analyze_with_specs(pe, &[], &[])` (no annotation), so there is no second analysis to compare it with.
     let with = ss_decode::analyze(&pe).unwrap();
-    let without = analyze_with_specs(&pe, &[], &[]).unwrap();
     // seeds of the default closure reach f_40d210 only; the three switch functions are not in it
     assert!(
         with.closure.jumptab_rejected.is_empty(),
@@ -189,16 +189,8 @@ fn real_dll_four_tables_pass_all_checks() {
     assert!(with.jumptabs.contains_key(&0x40d253));
     assert_eq!(with.jumptabs[&0x40d253].cases.len(), 8);
     assert_eq!(with.jumptabs[&0x40d253].select, Select::Slot);
-    // The 10 instructions that the annotation added to this closure (decision 0036) are found without it since decision 0102 W3 (the inline
-    // absolute-pointer table of `lea B,[rip+k]; jmp [B+I*8+d]`, read from the relocations; `without` has inline_tables 1): the difference is 0.
-    assert_eq!(with.closure.instructions - without.closure.instructions, 0);
-    assert_eq!(with.closure.functions, without.closure.functions);
 
     let all = ss_decode::analyze_with_pdata(&pe).unwrap();
-    let all0 = {
-        let seeds = ss_decode::pdata_seeds(&pe).unwrap();
-        analyze_with_specs(&pe, &seeds, &[]).unwrap()
-    };
     assert!(
         all.closure.jumptab_rejected.is_empty(),
         "{:?}",
@@ -208,23 +200,19 @@ fn real_dll_four_tables_pass_all_checks() {
     assert_eq!(all.jumptabs[&0x5e5eb6].cases.len(), 5, "35 entries, 5 distinct targets");
     assert_eq!(all.jumptabs[&0x5e9ae8].cases.len(), 31);
     assert_eq!(all.jumptabs[&0x5f1499].cases.len(), 6);
-    assert_eq!(all.closure.functions, all0.closure.functions);
     assert_eq!(all.closure.decode_failures, 0);
     assert_eq!(all.closure.out_of_text_flow, 0);
-    // 3,622 before M4-A (commit 5cbcdd48) and decision 0102 W3; 0 now, since the `resolve_rel8` tables of the other three functions are
-    // found without specs too (the 10 instructions of f_40d210's table are in `all0` as well, see the first closure above).
-    assert_eq!(all.closure.instructions - all0.closure.instructions, 0);
-    // every new instruction lies inside one of the four functions
+    // every resolved jump table lies inside one of the four functions
     let spans = [
         (0x40d210u64, 0x40d31bu64),
         (0x5e5860, 0x5e6dd0),
         (0x5e8da0, 0x5eb3d4),
         (0x5f05f0, 0x5f167c),
     ];
-    for va in all.insns.keys().filter(|v| !all0.insns.contains_key(v)) {
+    for site in all.jumptabs.keys() {
         assert!(
-            spans.iter().any(|&(b, e)| *va >= b && *va < e),
-            "new instruction {va:#x} outside the four functions"
+            spans.iter().any(|&(b, e)| *site >= b && *site < e),
+            "jump table at {site:#x} outside the four functions"
         );
     }
 }

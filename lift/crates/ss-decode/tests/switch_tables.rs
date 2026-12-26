@@ -105,12 +105,19 @@ fn balance_table_relative_movsxd_tables_are_recognised() {
 }
 
 #[test]
-fn flengine_annotated_tables_are_unchanged_and_no_table_is_missed() {
+fn flengine_tables_of_the_former_annotations_are_found_without_annotation() {
     let Some(data) = load("FLENGINE_PE", FLENGINE) else {
         return;
     };
     let (_, a, s) = check_dll(&data);
-    assert_eq!(a.jumptabs.values().filter(|t| t.origin == Origin::Annotated).count(), 4);
+    for va in [0x40d253u64, 0x5e5eb6, 0x5e9ae8, 0x5f1499] {
+        let origin = a.jumptabs.get(&va).map(|t| t.origin);
+        assert!(
+            origin.is_some() && origin != Some(Origin::Annotated),
+            "{va:#x}: {origin:?}"
+        );
+    }
+    assert_eq!(a.jumptabs.values().filter(|t| t.origin == Origin::Annotated).count(), 0);
     assert_eq!(s.unrecognized_table_shape, 0, "{s:?}");
     assert_eq!(s.misrecognized, 0, "{s:?}");
 }

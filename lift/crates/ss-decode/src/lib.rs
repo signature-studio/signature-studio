@@ -174,10 +174,6 @@ pub struct Closure {
     /// `jmp reg` sites with the MSVC switch idiom (`mov eT,[B+I*4+T]; add rT,B; jmp rT`) that were not resolved
     /// (decision 0089), with the first condition that failed. Those jumps stay unresolved.
     pub msvc_rejected: Vec<(u64, String)>,
-    /// Decision 0168 (`prune` of `analyze_with_prune`): exports and extra seeds that were listed and dropped; conditional branches whose target is a listed
-    /// function entry (the target is then a block of the branching function, not a stub: such a function is not pruned there).
-    pub pruned_seeds_dropped: usize,
-    pub prune_cond_targets: usize,
 }
 
 pub struct Analysis {
@@ -250,12 +246,11 @@ pub fn analyze_with_pdata(pe: &Pe<'_>) -> Result<Analysis, String> {
 /// Same as `analyze`, plus `extra` as additional code seeds. They are queued after
 /// the entry and the exports, and are named `<seed:VA>`. With `extra` empty this is `analyze`.
 pub fn analyze_with_seeds(pe: &Pe<'_>, extra: &[u64]) -> Result<Analysis, String> {
-    analyze_with_specs(pe, extra, jumptab::FLENGINE)
+    analyze_with_specs(pe, extra, &[])
 }
 
-/// Same as `analyze_with_seeds`, with `specs` as the annotated jump tables (`analyze_with_seeds` passes
-/// `jumptab::FLENGINE`; an image without those jumps is not affected, because each spec is checked
-/// against the bytes at its address). A jump that the resolver leaves unresolved and that `specs` names
+/// Same as `analyze_with_seeds`, with `specs` as the annotated jump tables. `analyze_with_seeds` passes no spec: the
+/// jump tables are found from the code and the `.pdata`. A jump that the resolver leaves unresolved and that `specs` names
 /// has its table read and checked; the targets then enter the closure as blocks (decision 0036).
 pub fn analyze_with_specs(pe: &Pe<'_>, extra: &[u64], specs: &[Spec]) -> Result<Analysis, String> {
     analyze_with_options(pe, extra, specs, &Options::default())
@@ -273,29 +268,8 @@ pub fn analyze_with_swap(
     pe: &Pe<'_>,
     extra: &[u64],
     specs: &[Spec],
-    opts: &Options,
-    swap: &BTreeSet<u64>,
-) -> Result<Analysis, String> {
-    analyze_with_prune(pe, extra, specs, opts, swap, &BTreeSet::new(), &BTreeSet::new())
-}
-
-/// Same as `analyze_with_swap`, with `prune` as the entries of functions that must not run (decision 0168): a function in `prune` is a function entry
-/// of the closure only when kept code reaches it (a direct call or jump, a resolved indirect call or jump, a case of a selector stub or of a jump table);
-/// it is not a seed (the export, the `extra` seed and the entry point are dropped when listed; the entry point is an error), its body is not decoded and
-/// nothing behind it is followed, so a function that only a pruned function reaches is not in the closure.
-///
-/// `keep_unresolved` (decision 0168) are the VAs of table jumps that stay unresolved whatever the checks after the closure say (they become
-/// `ss_dispatch` jumps). The checks look at the decoded code around a table (an instruction that overlaps a target, a block that starts inside a stub), so
-/// with a smaller closure a jump that the unpruned closure rejects can pass; this set is the rejected jumps of the unpruned lift, and it keeps the
-/// dispatch (and the guest's pseudo-preemption count, decision 0147) as it was. With both sets empty this is `analyze_with_swap`.
-pub fn analyze_with_prune(
-    pe: &Pe<'_>,
-    extra: &[u64],
-    specs: &[Spec],
     _opts: &Options, // no member any more (decision 0243: the base proof is one); kept so that the callers do not change
     swap: &BTreeSet<u64>,
-    prune: &BTreeSet<u64>,
-    keep_unresolved: &BTreeSet<u64>,
 ) -> Result<Analysis, String> {
     let spec_at: BTreeMap<u64, &Spec> = specs.iter().map(|s| (s.jmp_va, s)).collect();
     let mut jumptabs: BTreeMap<u64, JumpTable> = BTreeMap::new();
@@ -322,15 +296,10 @@ pub fn analyze_with_prune(
     let mut fn_queue: VecDeque<(u64, Option<String>)> = VecDeque::new();
 
     let entry_va = pe.rva_to_va(pe.optional.address_of_entry_point);
-    if prune.contains(&entry_va) {
-        return Err(format!("prune list: the entry point {entry_va:#x} is listed"));
-    }
     fn_queue.push_back((entry_va, Some("<entry>".to_string())));
     for e in pe.exports().map_err(|e| format!("exports: {e}"))? {
         let name = e.name.clone().unwrap_or_else(|| format!("#{}", e.ordinal));
-        if prune.contains(&e.va) {
-            cl.pruned_seeds_dropped += 1;
-        } else if text.contains(e.va) {
+        if text.contains(e.va) {
             fn_queue.push_back((e.va, Some(name)));
         } else {
             cl.seeds_skipped.push(SkippedSeed {
@@ -341,10 +310,6 @@ pub fn analyze_with_prune(
         }
     }
     for &v in extra {
-        if prune.contains(&v) {
-            cl.pruned_seeds_dropped += 1;
-            continue;
-        }
         fn_queue.push_back((v, Some(format!("<seed:{v:#x}>"))));
     }
     for &v in swap {
@@ -368,7 +333,7 @@ pub fn analyze_with_prune(
             cl.seeds_code.push((name, f));
         }
         functions.entry(f).or_default();
-        if swap.contains(&f) || prune.contains(&f) {
+        if swap.contains(&f) {
             continue;
         }
         let mut blocks: VecDeque<u64> = VecDeque::from([f]);
@@ -412,7 +377,7 @@ pub fn analyze_with_prune(
                     FlowControl::UnconditionalBranch => {
                         if is_direct_near(&i) {
                             cl.direct_jumps += 1;
-                            if swap.contains(&i.near_branch_target()) || prune.contains(&i.near_branch_target()) {
+                            if swap.contains(&i.near_branch_target()) {
                                 fn_queue.push_back((i.near_branch_target(), None));
                             } else {
                                 blocks.push_back(i.near_branch_target());
@@ -424,9 +389,6 @@ pub fn analyze_with_prune(
                     }
                     FlowControl::ConditionalBranch => {
                         cl.conditional_branches += 1;
-                        if prune.contains(&i.near_branch_target()) {
-                            cl.prune_cond_targets += 1;
-                        }
                         blocks.push_back(i.near_branch_target());
                         blocks.push_back(next);
                         break;
@@ -468,7 +430,7 @@ pub fn analyze_with_prune(
                         // Issue #1391: a target that only a writable slot names is a function entry (the stub of a delay-load import, which the slot holds
                         // until the first call), so that the run-time dispatch finds it
                         if let Some(target) = discovery_target(&r, || resolver.resolve(b, va, &i, before.as_ref())) {
-                            if prune.contains(&target) || r == Resolved::Unresolved {
+                            if r == Resolved::Unresolved {
                                 fn_queue.push_back((target, None));
                             } else {
                                 blocks.push_back(target);
@@ -723,9 +685,6 @@ pub fn analyze_with_prune(
     let bad: Vec<(u64, String)> = jumptabs
         .iter()
         .filter_map(|(&va, t)| {
-            if keep_unresolved.contains(&va) {
-                return Some((va, "kept unresolved (prune list, class U: the unpruned lift rejects this jump)".to_string()));
-            }
             let stub = match t.origin {
                 jumptab::Origin::Stub { .. } => jumptab::verify_stub(va, &insns, &block_seen),
                 jumptab::Origin::Annotated => Ok(()),
@@ -760,7 +719,7 @@ pub fn analyze_with_prune(
                     }
                 }
             };
-            stub.and_then(|()| jumptab::verify_except(t, &insns, &|tg| prune.contains(&tg))).err().map(|e| (va, e))
+            stub.and_then(|()| jumptab::verify(t, &insns)).err().map(|e| (va, e))
         })
         .collect();
     for (va, e) in bad {

@@ -33,7 +33,7 @@ fn run(o: &Sw) -> (Built, ss_decode::Analysis) {
     let built = build_switch(AT, o);
     let img = built.img.build();
     let pe = Pe::parse(&img).unwrap();
-    let a = analyze_with_options(&pe, &[], jumptab::FLENGINE, &Options::default()).unwrap();
+    let a = analyze_with_options(&pe, &[], &[], &Options::default()).unwrap();
     (built, a)
 }
 
@@ -1139,7 +1139,10 @@ fn flengine_has_no_msvc_table_of_this_form() {
     let a = ss_decode::analyze_with_pdata_adjustors(&pe).unwrap();
     assert_eq!(a.closure.msvc_tables, 0);
     assert!(a.closure.msvc_rejected.is_empty(), "{:?}", a.closure.msvc_rejected);
-    assert_eq!(a.closure.jumptabs, 4, "only the four annotated tables of decision 0036");
+    assert_eq!(
+        a.closure.jumptabs, 4,
+        "the four tables of decision 0036, found without annotation"
+    );
 }
 
 #[allow(dead_code)]
@@ -1147,7 +1150,7 @@ fn analyze_blend2d(data: &[u8]) -> ss_decode::Analysis {
     let pe = Pe::parse(data).unwrap();
     assert_eq!(pe.optional.image_base, 0x4700000);
     let seeds = ss_decode::pdata_and_adjustor_seeds(&pe).unwrap();
-    analyze_with_options(&pe, &seeds, jumptab::FLENGINE, &Options::default()).unwrap()
+    analyze_with_options(&pe, &seeds, &[], &Options::default()).unwrap()
 }
 
 /// The two sites that decision 0109 resolves in the closure of `--pdata` of the rebased Blend2D (the scheduled form: `cmp edx,N; ja;
@@ -1345,7 +1348,7 @@ fn swp_run(o: &Swp) -> (Built, ss_decode::Analysis) {
     let built = build_swapped(AT, o);
     let img = built.img.build();
     let pe = Pe::parse(&img).unwrap();
-    let a = analyze_with_options(&pe, &[], jumptab::FLENGINE, &Options::default()).unwrap();
+    let a = analyze_with_options(&pe, &[], &[], &Options::default()).unwrap();
     (built, a)
 }
 
@@ -2368,7 +2371,7 @@ fn sch_run(o: &Sch) -> (Built, ss_decode::Analysis) {
     let built = build_sched(AT, o);
     let img = built.img.build();
     let pe = Pe::parse(&img).unwrap();
-    let a = analyze_with_options(&pe, &[], jumptab::FLENGINE, &Options::default()).unwrap();
+    let a = analyze_with_options(&pe, &[], &[], &Options::default()).unwrap();
     (built, a)
 }
 
@@ -2964,7 +2967,7 @@ fn scheduled_a_table_in_a_writable_section_is_rejected_because_the_gap_may_hold_
             pe.sections.iter().any(|s| s.name == ".rdata" && s.is_writable()),
             "{o:?}"
         );
-        let a = analyze_with_options(&pe, &[], jumptab::FLENGINE, &Options::default()).unwrap();
+        let a = analyze_with_options(&pe, &[], &[], &Options::default()).unwrap();
         assert_eq!(
             (a.closure.jumptabs, a.closure.msvc_tables),
             (0, 0),
@@ -2998,7 +3001,7 @@ fn scheduled_the_writable_check_is_for_the_scheduled_form_only() {
         built.img.rdata_writable = true;
         let img = built.img.build();
         let pe = Pe::parse(&img).unwrap();
-        let a = analyze_with_options(&pe, &[], jumptab::FLENGINE, &Options::default()).unwrap();
+        let a = analyze_with_options(&pe, &[], &[], &Options::default()).unwrap();
         assert!(
             a.closure.msvc_rejected.is_empty(),
             "{o:?}: {:?}",
@@ -3020,7 +3023,7 @@ fn scheduled_the_writable_check_is_for_the_scheduled_form_only() {
     built.img.rdata_writable = true;
     let img = built.img.build();
     let pe = Pe::parse(&img).unwrap();
-    let a = analyze_with_options(&pe, &[], jumptab::FLENGINE, &Options::default()).unwrap();
+    let a = analyze_with_options(&pe, &[], &[], &Options::default()).unwrap();
     assert_eq!(
         (a.closure.jumptabs, a.closure.msvc_tables),
         (1, 1),
@@ -3059,17 +3062,8 @@ fn freetype_the_stop_point_of_the_ft_stream_readfields_switch_and_ten_more_sched
     };
     let pe = Pe::parse(&data).unwrap();
     assert_eq!(pe.optional.image_base, 0x4b00000);
-    let mut seeds = ss_decode::pdata_and_adjustor_seeds(&pe).unwrap();
-    let file = std::fs::read_to_string(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../harness/seeds/ft-seeds-4b00000.txt"),
-    )
-    .unwrap();
-    seeds.extend(
-        file.lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| u64::from_str_radix(l.trim().trim_start_matches("0x"), 16).unwrap()),
-    );
-    let a = analyze_with_options(&pe, &seeds, jumptab::FLENGINE, &Options::default()).unwrap();
+    let seeds = ss_decode::pdata_and_adjustor_seeds(&pe).unwrap();
+    let a = analyze_with_options(&pe, &seeds, &[], &Options::default()).unwrap();
     assert_eq!(a.closure.decode_failures, 0);
     // before decision 0109: 17 resolved (all of the standard form) and 16 rejected, 15 of them for lack of an N (53 register jumps)
     for &(site, n, distinct) in &FT_SCHEDULED_0109 {

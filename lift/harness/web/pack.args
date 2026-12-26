@@ -3,7 +3,7 @@ ss-Oz
 --name
 ss-engine-Oz
 --description
-Signature Studio engine (decision 0129 final configuration; variant Oz; one configuration (decision 0243); prune-list=prune-SM.tsv; hybrid=U)
+Signature Studio engine (decision 0129 final configuration; variant Oz; one configuration (decision 0243); hybrid=U)
 --host-files
 crucible-wasm-v1
 --brotli-quality
@@ -28,8 +28,6 @@ SS_FRUITY_SECONDS=36000
 first=53,stop=59,variant=Oz
 --stop-note
 indirect call to 0=>The engine called address 0: a function it asked GetProcAddress for came back 0. Decision 0136 section 7 read this wall (after the welcome wizard is closed) as user32!UpdateLayeredWindow of the layered window TLightweightLayeredControl. Decision 0140 gave the engine a model of it, so a bundle built from a tree with that decision does not stop here. It stopped by design; the desktop shows the last picture of each window.
---stop-note
-pruned function=>This build leaves out the IPP CPU variants that the fixed CPUID answer should never reach (prune list prune-SM.tsv). The engine reached one of them, so that leave-out is wrong for this run.
 --out
 lift/out-app/bundle
 --engine-wasm

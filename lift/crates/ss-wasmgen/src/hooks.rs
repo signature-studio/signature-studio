@@ -1,5 +1,5 @@
 //! Parsers for module annotations previously handled by fe-lift:
-//! `--hook-points`, `--hle-entries`, `--swap-entries`, `--site-overrides`, `--prune-list`.
+//! `--hook-points`, `--hle-entries`, `--swap-entries`, `--site-overrides`.
 
 use iced_x86::{Decoder, DecoderOptions};
 use ss_pe::Pe;
@@ -29,12 +29,6 @@ pub struct SiteOverride {
     pub disp: i64,
     pub expect: u32,
     pub new: u32,
-}
-
-#[derive(Debug, Default, Clone)]
-pub struct PruneList {
-    pub pruned: BTreeSet<u64>,
-    pub unresolved: BTreeSet<u64>,
 }
 
 fn parse_hex(s: &str) -> Result<u64, String> {
@@ -247,26 +241,6 @@ pub fn parse_site_overrides(text: &str, image_base: u64) -> Result<Vec<SiteOverr
             expect,
             new,
         });
-    }
-    Ok(out)
-}
-
-/// Parses `--prune-list FILE`: TSV `va [class ...]`; class `U` goes to `unresolved`, all others to `pruned`.
-pub fn parse_prune_list(text: &str, image_base: u64) -> Result<PruneList, String> {
-    let mut out = PruneList::default();
-    for (n, raw) in text.lines().enumerate() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() || line.starts_with("va\t") || line == "va" {
-            continue;
-        }
-        let f: Vec<&str> = line.split_whitespace().collect();
-        let va = parse_addr(f[0], image_base).map_err(|e| format!("prune line {}: {e}", n + 1))?;
-        let cls = f.get(1).copied().unwrap_or("-");
-        if cls == "U" {
-            out.unresolved.insert(va);
-        } else {
-            out.pruned.insert(va);
-        }
     }
     Ok(out)
 }

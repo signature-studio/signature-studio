@@ -286,11 +286,10 @@ fn a_generated_candidate_gets_the_entry_guard_and_the_module_is_wasm() {
 }
 
 #[test]
-fn a_candidate_on_a_swap_entry_or_a_pruned_stub_is_guarded_in_front_of_the_stub() {
+fn a_candidate_on_a_swap_entry_is_guarded_in_front_of_the_stub() {
     let data = synthetic_pe();
     let mut conf = hybrid_config(&data);
     conf.swap_entries = vec![(NEXT, "probe".into())];
-    conf.prune_vas = BTreeSet::from([MOV]);
     let c = compiled(&data, conf);
     assert!(
         calls_import(&c.wasm, c.fidx[&NEXT], "ss_swap_probe"),
@@ -300,10 +299,6 @@ fn a_candidate_on_a_swap_entry_or_a_pruned_stub_is_guarded_in_front_of_the_stub(
         calls_import(&c.wasm, c.fidx[&NEXT], "ss_hook_target"),
         "the swap stub of NEXT is guarded"
     );
-    assert!(
-        calls_import(&c.wasm, c.fidx[&MOV], "ss_hook_target"),
-        "the entry of the pruned MOV is guarded"
-    );
 }
 
 #[test]
@@ -311,9 +306,7 @@ fn every_candidate_that_the_module_enters_starts_with_the_guard() {
     let data = synthetic_pe();
     let mut swap = hybrid_config(&data);
     swap.swap_entries = vec![(NEXT, "probe".into())];
-    let mut prune = hybrid_config(&data);
-    prune.prune_vas = BTreeSet::from([MOV]);
-    for conf in [hybrid_config(&data), swap, prune] {
+    for conf in [hybrid_config(&data), swap] {
         let c = compiled(&data, conf);
         for (va, _) in table(&data, &base()) {
             let entry = *c

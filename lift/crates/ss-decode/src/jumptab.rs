@@ -136,116 +136,6 @@ impl JumpTable {
     }
 }
 
-/// The four annotated jumps of FLEngine_x64.dll.
-///
-/// - 0x40d253 (fn 0x40d210): `jmp [r10+rdx*8+0x40]`, r10 = 0x40d258 (`lea r10,[rip+5]` just before).
-///   `test rdx,rdx; jle ret` leaves rdx >= 1, `cmp rdx,0x20; jg` leaves rdx <= 0x20, `sub rdx,8; jg`
-///   leaves rdx-8 <= 0. So the index is -7..0 and the slots are 0x40d260..0x40d298 (8 entries).
-/// - 0x5e5eb6 (fn 0x5e5860): `add ecx,-0x45; cmp ecx,0x22; ja` gives 0..34, N = 35, table 0x5e6d44.
-/// - 0x5e9ae8 (fn 0x5e8da0): `add ecx,-0x3f34; cmp ecx,0x1e; ja` gives 0..30, N = 31, table 0x5eb358.
-/// - 0x5f1499 (fn 0x5f05f0): `cmp edx,5; ja` gives 0..5, N = 6, table 0x5f1664.
-pub const FLENGINE: &[Spec] = &[
-    Spec {
-        jmp_va: 0x40d253,
-        code: &[0x41, 0xff, 0x64, 0xd2, 0x40],
-        func: (0x40d210, 0x40d31b),
-        table: 0x40d260,
-        count: 8,
-        kind: Kind::Abs64,
-    },
-    Spec {
-        jmp_va: 0x5e5eb6,
-        code: &[0xff, 0xe1],
-        func: (0x5e5860, 0x5e6dd0),
-        table: 0x5e6d44,
-        count: 35,
-        kind: Kind::Rel32 { base: 0x5e6d44 },
-    },
-    Spec {
-        jmp_va: 0x5e9ae8,
-        code: &[0xff, 0xe1],
-        func: (0x5e8da0, 0x5eb3d4),
-        table: 0x5eb358,
-        count: 31,
-        kind: Kind::Rel32 { base: 0x5eb358 },
-    },
-    Spec {
-        jmp_va: 0x5f1499,
-        code: &[0xff, 0xe0],
-        func: (0x5f05f0, 0x5f167c),
-        table: 0x5f1664,
-        count: 6,
-        kind: Kind::Rel32 { base: 0x5f1664 },
-    },
-];
-
-/// The annotated jump of ILTools_x64.dll rebased to 0x6000000 (decision 0104, a measurement base). The function is the same routine as
-/// FLEngine's 0x40d210 (a fill routine; the bytes are equal except the rip-relative displacements and the table slots), so the
-/// annotation has the same form as the first entry of `FLENGINE`: `jmp [r10+rdx*8+0x40]`, r10 = 0x600a5c8 (`lea r10,[rip+5]` just before),
-/// index -7..0 from the same three guards (`test rdx,rdx; jle`, `cmp rdx,0x20; jg`, `sub rdx,8; jg`), slots 0x600a5d0..0x600a608.
-/// Like `FLENGINE` it names VAs, so it applies to the image at that base only; at another base no jump is found at `jmp_va`.
-pub const ILTOOLS_6000000: &[Spec] = &[Spec {
-    jmp_va: 0x600a5c3,
-    code: &[0x41, 0xff, 0x64, 0xd2, 0x40],
-    func: (0x600a580, 0x600a68b),
-    table: 0x600a5d0,
-    count: 8,
-    kind: Kind::Abs64,
-}];
-
-/// The annotated jump of dsp_ippv2_x64.dll rebased to 0x2000000, at 0x27ad525 in the .pdata routine 0x27ad029..0x27add86: the remainder
-/// of a Duff's-device loop over the elements of a buffer. `movzx eax,[r15+r14+0x1ecf840]; lea rax,[r15+rax+0x7ad527]; jmp rax`: the
-/// table is 8 bytes at 0x3ecf840 (r15 holds the image base 0x2000000), and each byte is an offset from the first block 0x27ad527. The
-/// index is r1 - r13 (r13 = 8*k + 1 for the k groups done), which the loop keeps in 0..7 (inferred from the loop, not from a guard; an
-/// index outside stops in ss_jumptab_miss). Each target is a block of the same routine (a `switch` case), not a function of its own.
-pub const DSP_IPPV2_2000000: &[Spec] = &[Spec {
-    jmp_va: 0x27ad525,
-    code: &[0xff, 0xe0],
-    func: (0x27ad029, 0x27add86),
-    table: 0x3ecf840,
-    count: 8,
-    kind: Kind::Rel8 { base: 0x27ad527 },
-}];
-
-/// Annotated switch table in Blend2D.4700000.dll (`0x4774590..0x4775e1c`): after `cmp edx, 0x15; ja`,
-/// `movzx ebx, [rsi+r13+0x1d4a88]; cmp rbx, 0xff; jne 0x477463b` proves `1 <= rsi <= 21` (entry 0 is 0xff),
-/// and after `call 0x4772c00` (which preserves callee-saved `rsi`), `lea eax, [rsi-1]; mov eax, [r13+rax*4+0x75dc8]; add rax, r13; jmp rax`
-/// dispatches across 21 in-function RVAs at `0x4775dc8`.
-pub const BLEND2D_4700000: &[Spec] = &[
-    Spec {
-        jmp_va: 0x4770ea7,
-        code: &[0x41, 0xff, 0xe1],
-        func: (0x4770e50, 0x4771560),
-        table: 0x4771508,
-        count: 14,
-        kind: Kind::Rel32 { base: 0x4700000 },
-    },
-    Spec {
-        jmp_va: 0x4771e23,
-        code: &[0xff, 0xe1],
-        func: (0x4771dd0, 0x4771f10),
-        table: 0x4771ec0,
-        count: 6,
-        kind: Kind::Rel32 { base: 0x4700000 },
-    },
-    Spec {
-        jmp_va: 0x477462c,
-        code: &[0xff, 0xe1],
-        func: (0x4774590, 0x4775e1c),
-        table: 0x4775d98,
-        count: 6,
-        kind: Kind::Rel32 { base: 0x4700000 },
-    },
-    Spec {
-        jmp_va: 0x4774697,
-        code: &[0xff, 0xe0],
-        func: (0x4774590, 0x4775e1c),
-        table: 0x4775dc8,
-        count: 21,
-        kind: Kind::Rel32 { base: 0x4700000 },
-    },
-];
-
 fn in_func(s: &Spec, va: u64) -> bool {
     va >= s.func.0 && va < s.func.1
 }
@@ -748,20 +638,7 @@ pub fn verify_inline(
 
 /// Every target is the start of a decoded instruction and no decoded instruction overlaps it.
 pub fn verify(t: &JumpTable, insns: &BTreeMap<u64, Instruction>) -> Result<(), String> {
-    verify_except(t, insns, &|_| false)
-}
-
-/// Same as `verify`, with the targets for which `stubbed` answers true left out: a function entry whose body is not decoded on purpose (a pruned function,
-/// decision 0168) has no instruction at its address; the table still reaches it as a call of the stub that stops the run (it is a function entry of the closure).
-pub fn verify_except(
-    t: &JumpTable,
-    insns: &BTreeMap<u64, Instruction>,
-    stubbed: &dyn Fn(u64) -> bool,
-) -> Result<(), String> {
     for &(_, tg) in &t.cases {
-        if stubbed(tg) {
-            continue;
-        }
         let i = insns
             .get(&tg)
             .ok_or_else(|| format!("target {tg:#x} is not a decoded instruction start"))?;

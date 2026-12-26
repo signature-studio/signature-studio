@@ -555,7 +555,6 @@ fn run(argv: &[String]) -> Result<(), String> {
         "ss_interp_call",
         "ss_seh_run",
         "ss_landing_run",
-        "ss_prune_stop",
         "ss_trap_stop",
         "ss_hook_target",
         "ss_site_store32",

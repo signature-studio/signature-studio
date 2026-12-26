@@ -95,10 +95,6 @@ pub struct Config {
     pub hook_candidates: Vec<(u64, u64)>,
     /// Call-site memory overrides (`va -> SiteOverride`): emits `c.ss_site_store32(...)` immediately before the instruction.
     pub site_overrides: Vec<hooks::SiteOverride>,
-    /// Pruned function entries (`--prune-list` non-`U` rows): body not decoded, stub calls `c.ss_prune_stop(va); unreachable`.
-    pub prune_vas: BTreeSet<u64>,
-    /// Prune-list `U` rows: table jumps kept unresolved.
-    pub prune_unresolved: BTreeSet<u64>,
 }
 
 /// Decision 0185, 0243: the cost limit (bytes of code x locals) of the lists of the hybrid. The lists of the shipped hybrid were made with 30,000,000 and 50,000,000 is the limit of the 3,879-function list: all of its functions are below it. Decision 0264 (mt3z): 75,000,000. With the flag-definition locals shared (locshare.rs) the Liftoff memory of a large function no longer follows bytes x locals (Blend2D f_4776f60, 1.27 MB: 954 MB with 892 locals, 44 MB with 48; node, eager Liftoff compile), so the product is no longer the quantity the 50,000,000 was chosen against; the functions between 50 and 75 million after the sharing are f_4776f60 (60.4 million) and five dsp functions (68-71 million) that no run executes.
@@ -146,8 +142,6 @@ impl Default for Config {
             hook_points: Vec::new(),
             hook_candidates: Vec::new(),
             site_overrides: Vec::new(),
-            prune_vas: BTreeSet::new(),
-            prune_unresolved: BTreeSet::new(),
         }
     }
 }
@@ -312,7 +306,6 @@ fn solve(
     force_keep_stack: &HashSet<u64>,
     force_abi_ext: &HashSet<u64>,
     seh_entries: &BTreeSet<u64>,
-    prune_entries: &BTreeSet<u64>,
     setjmp_landings: &HashSet<u64>,
     conf: &Config,
     fx: &mut Fx,
@@ -331,17 +324,13 @@ fn solve(
             })
         })
         .collect();
-    for &p in prune_entries {
-        noreturn.insert(p);
-    }
     loop {
         let snapshot = noreturn.clone();
         noreturn.retain(|k| {
-            prune_entries.contains(k)
-                || funs[k].fun.blocks.iter().all(|b| match b.term {
-                    ir::Term::Tail(g) => snapshot.contains(&g),
-                    _ => true,
-                })
+            funs[k].fun.blocks.iter().all(|b| match b.term {
+                ir::Term::Tail(g) => snapshot.contains(&g),
+                _ => true,
+            })
         });
         if noreturn.len() == snapshot.len() {
             break;
@@ -350,14 +339,7 @@ fn solve(
     // preserved registers: greatest fixpoint
     let mut pres: HashMap<u64, u16> = closed.iter().map(|&k| (k, ALL_REGS)).collect();
     for &k in nocfg {
-        pres.insert(
-            k,
-            if prune_entries.contains(&k) {
-                ALL_REGS
-            } else {
-                ALL_REGS & !VOLATILE
-            },
-        );
+        pres.insert(k, ALL_REGS & !VOLATILE);
     }
     // decision 0261: where RSP is after a function returns, relative to its entry value (`pres::PresResult::delta`): Some(0) for the ordinary function, Some(k) for a shared epilogue that is entered by a jmp
     // from the frame of another function (its callers and the functions that jump to it account for k), None: not a constant. Starts at Some(0) for every function and is recomputed until nothing changes (a function that jumps to a shared epilogue whose k is not known yet looks unbalanced in the first rounds).
@@ -925,18 +907,10 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     // Issue #3365: a generic candidate is an entry of its own, so that the module generates it (and guards it) with or without `--pdata`
     all_extra.extend(candidates.iter().map(|&(v, _)| v));
     all_extra.extend(hle_map.keys().copied());
-    let a = if swap_set.is_empty() && conf.prune_vas.is_empty() && conf.prune_unresolved.is_empty() {
+    let a = if swap_set.is_empty() {
         ss_decode::analyze_with_options(&pe, &all_extra, specs, &ss_decode::Options::default())?
     } else {
-        ss_decode::analyze_with_prune(
-            &pe,
-            &all_extra,
-            specs,
-            &ss_decode::Options::default(),
-            &swap_set,
-            &conf.prune_vas,
-            &conf.prune_unresolved,
-        )?
+        ss_decode::analyze_with_swap(&pe, &all_extra, specs, &ss_decode::Options::default(), &swap_set)?
     };
     for &ov_va in site_ov_map.keys() {
         if !a.insns.contains_key(&ov_va) {
@@ -953,7 +927,6 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     };
     let mut entries: BTreeSet<u64> = a.functions.keys().copied().collect();
     entries.extend(setjmp_landings.iter().copied());
-    let prune_entries: BTreeSet<u64> = conf.prune_vas.intersection(&entries).copied().collect();
     let mut rep = Report::default();
     INDIRECT_READS_RAX.with(|x| x.set(conf.c_imports.is_some()));
     xabi::XMEM.with(|x| x.set(conf.hybrid_x.is_some()));
@@ -989,23 +962,6 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
                 cfg: None,
                 fl: None,
                 err: Some("swap entry".into()),
-                callees: vec![],
-                closed: false,
-                direct: vec![],
-                opaque: false,
-            };
-        }
-        if prune_entries.contains(&e) {
-            return F {
-                fun: ir::Fun {
-                    entry: e,
-                    nodes: BTreeMap::new(),
-                    blocks: vec![],
-                    demoted: HashSet::new(),
-                },
-                cfg: None,
-                fl: None,
-                err: Some("pruned entry".into()),
                 callees: vec![],
                 closed: false,
                 direct: vec![],
@@ -1543,9 +1499,6 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
             nocfg.insert(k);
         }
     }
-    for &k in &prune_entries {
-        nocfg.insert(k);
-    }
     if hybrid {
         for (k, f) in funs.iter_mut() {
             if f.opaque
@@ -1644,7 +1597,6 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
             &force_keep_stack,
             &force_abi_ext,
             &seh_entries,
-            &prune_entries,
             &setjmp_landings,
             conf,
             &mut fx,
@@ -1703,7 +1655,6 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         for &k in funs.keys() {
             if !m.contains_key(&k)
                 || swap_map.contains_key(&k)
-                || prune_entries.contains(&k)
                 || seh_entries.contains(&k)
                 || hook_map.contains_key(&k)
                 || hle_map.contains_key(&k)
@@ -2037,13 +1988,12 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     // Special C runtime helpers (imported only when needed by this module in c_mode)
     let mut swap_imps: HashMap<u64, u32> = HashMap::new();
     let mut hle_imps: HashMap<u64, u32> = HashMap::new();
-    let (mut interp_call, mut seh_run, mut landing_run, mut prune_stop, mut hook_target, mut site_store32) =
-        (0, 0, 0, 0, 0, 0);
+    let (mut interp_call, mut seh_run, mut landing_run, mut hook_target, mut site_store32) = (0, 0, 0, 0, 0);
     let interp_entries: Vec<u64> = if conf.interp_fallback && hybrid {
         entries
             .iter()
             .copied()
-            .filter(|k| !closed_set.contains(k) && !swap_map.contains_key(k) && !prune_entries.contains(k))
+            .filter(|k| !closed_set.contains(k) && !swap_map.contains_key(k))
             .collect()
     } else {
         vec![]
@@ -2105,16 +2055,6 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
                 },
             );
         }
-        if !prune_entries.is_empty() {
-            prune_stop = module.import_func(
-                "c",
-                "ss_prune_stop",
-                FuncType {
-                    params: vec![Ty::I64],
-                    results: vec![],
-                },
-            );
-        }
         if !hook_map.is_empty() {
             hook_target = module.import_func(
                 "c",
@@ -2146,13 +2086,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         .collect();
     let ext: Vec<u64> = if hybrid && !conf.interp_fallback {
         funs.iter()
-            .filter(|(k, f)| {
-                !f.opaque
-                    && !f.closed
-                    && used_ext.contains(k)
-                    && !swap_map.contains_key(k)
-                    && !prune_entries.contains(k)
-            })
+            .filter(|(k, f)| !f.opaque && !f.closed && used_ext.contains(k) && !swap_map.contains_key(k))
             .map(|(&k, _)| k)
             .collect()
     } else {
@@ -2327,30 +2261,13 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         None
     };
     let fast_dispatch = local_dispatch_slot.map_or(c_dispatch, |(_, idx, _)| idx);
-    // Emit pre-body () -> () stubs for pruned entries, SEH entries, uncompiled interp fallbacks, and compiled hook/HLE entries so direct calls route through ext_idx.
+    // Emit pre-body () -> () stubs for SEH entries, uncompiled interp fallbacks, and compiled hook/HLE entries so direct calls route through ext_idx.
     let void_ft = FuncType {
         params: vec![],
         results: vec![],
     };
     let mut interp_stubs: HashMap<u64, u32> = HashMap::new();
     if hybrid {
-        for &k in &prune_entries {
-            let mut c = Code::new();
-            c.i64_const(k as i64);
-            c.call(prune_stop);
-            c.unreachable();
-            let idx = module.add_func(
-                void_ft.clone(),
-                Body {
-                    locals: vec![],
-                    code: c,
-                },
-            );
-            if conf.names {
-                module.names.push((idx, format!("f_{k:x}")));
-            }
-            ext_idx.insert(k, idx);
-        }
         for &k in &seh_entries {
             if !entries.contains(&k) {
                 continue;
@@ -2393,7 +2310,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
                 ext_idx.insert(k, idx);
             }
         }
-        // Issue #3365: a hook point whose entry is an import of the C path, a swap or a pruned stub gets the entry guard in front of that stub (the
+        // Issue #3365: a hook point whose entry is an import of the C path or a swap gets the entry guard in front of that stub (the
         // interp stubs, the SEH stubs and the closed wrappers below have it already). The table of `ss_hook_register` names every hook point, so each one is guarded.
         let mut unguarded: Vec<u64> = hook_map
             .keys()

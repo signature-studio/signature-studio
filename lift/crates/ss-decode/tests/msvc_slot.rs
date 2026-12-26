@@ -5,7 +5,7 @@
 mod msvc_common;
 
 use msvc_common::*;
-use ss_decode::{analyze_with_options, jumptab, Options, Origin};
+use ss_decode::{analyze_with_options, Options, Origin};
 use ss_pe::Pe;
 
 const AT: u32 = 0x1100;
@@ -44,7 +44,7 @@ fn image(cmp_slot: u32, reload_slot: u32, n: u8) -> (Vec<u8>, u64) {
 
 fn analyse(bytes: &[u8]) -> ss_decode::Analysis {
     let pe = Pe::parse(bytes).unwrap();
-    analyze_with_options(&pe, &[], jumptab::FLENGINE, &Options::default()).unwrap()
+    analyze_with_options(&pe, &[], &[], &Options::default()).unwrap()
 }
 
 #[test]

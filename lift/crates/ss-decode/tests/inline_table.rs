@@ -12,12 +12,17 @@
 //! | .pdata  | 0x3000 | F = [0x1000, 0x1200), G = [0x1200, 0x1210) |
 //! | .reloc  | 0x4000 | DIR64 for the table slots |
 //!
-//! The real files (skipped when absent): FLEngine_x64.dll has the idiom once, annotated, so `inline_tables` stays 0 and `jumptabs` 4; the
+//! The real files (skipped when absent): FLEngine_x64.dll has the idiom once, found from its code with no annotation (Issue #3346), so `inline_tables` is 1 and `jumptabs` 4; the
 //! QuickFontCache_x64.dll of the installer (lift/out-qfc/, not in the repository) has it at 0x40c163.
 
 use ss_decode::{analyze_with_pdata_adjustors as analyze, Origin, Select};
 use ss_pe::Pe;
 use std::path::PathBuf;
+
+/// `analyze` with no annotated jump table: the synthetic images below are analysed from their code and their `.pdata` alone.
+fn analyze_unannotated(pe: &Pe<'_>) -> Result<ss_decode::Analysis, String> {
+    ss_decode::analyze_with_specs(pe, &ss_decode::pdata_and_adjustor_seeds(pe)?, &[])
+}
 
 const IB: u64 = 0x1_4000_0000;
 const LFANEW: usize = 0x80;
@@ -222,7 +227,7 @@ const JMP: u64 = IB + 0x1007;
 fn the_table_is_the_run_of_relocated_pointers_into_the_function() {
     let img = build(Variant::default());
     let pe = Pe::parse(&img).unwrap();
-    let a = analyze(&pe).unwrap();
+    let a = analyze_unannotated(&pe).unwrap();
     assert_eq!(
         (
             a.closure.jumptabs,
@@ -267,14 +272,14 @@ fn the_run_ends_at_a_slot_that_is_not_relocated_or_points_out_of_the_function() 
         foreign_slot5: true,
         ..Default::default()
     });
-    let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+    let a = analyze_unannotated(&Pe::parse(&img).unwrap()).unwrap();
     assert_eq!(a.jumptabs[&JMP].cases.len(), 5, "{:?}", a.closure.jumptab_rejected);
     // a slot without a relocation ends it at 7
     let img = build(Variant {
         unrelocated_slot7: true,
         ..Default::default()
     });
-    let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+    let a = analyze_unannotated(&Pe::parse(&img).unwrap()).unwrap();
     assert_eq!(a.jumptabs[&JMP].cases.len(), 7);
 }
 
@@ -297,7 +302,7 @@ fn a_table_without_a_relocated_first_slot_or_outside_the_function_is_not_recogni
         ),
     ] {
         let img = build(v);
-        let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+        let a = analyze_unannotated(&Pe::parse(&img).unwrap()).unwrap();
         assert_eq!((a.closure.jumptabs, a.closure.inline_tables), (0, 0), "{label}");
         assert!(a.jumptabs.is_empty(), "{label}");
         // `lea B,[rip+k]; jmp [B+I*8+d]` is a common shape that is simply not this form: the other tests of the workspace assert that
@@ -330,7 +335,7 @@ fn other_shapes_are_not_recognised() {
         ),
     ] {
         let img = build(v);
-        let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+        let a = analyze_unannotated(&Pe::parse(&img).unwrap()).unwrap();
         assert_eq!((a.closure.jumptabs, a.closure.inline_tables), (0, 0), "{label}");
         assert!(
             a.closure.jumptab_rejected.is_empty(),
@@ -358,7 +363,7 @@ fn a_signed_guard_in_front_of_the_jump_narrows_the_table_to_its_index_range() {
         guard: true,
         ..Default::default()
     });
-    let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+    let a = analyze_unannotated(&Pe::parse(&img).unwrap()).unwrap();
     assert_eq!(
         (a.closure.jumptabs, a.closure.inline_tables),
         (1, 1),
@@ -389,7 +394,7 @@ fn a_guarded_run_that_stops_inside_its_range_is_not_a_table() {
         unrelocated_slot7: true,
         ..Default::default()
     });
-    let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+    let a = analyze_unannotated(&Pe::parse(&img).unwrap()).unwrap();
     assert_eq!(
         (a.closure.jumptabs, a.closure.inline_tables),
         (0, 0),
@@ -408,7 +413,7 @@ fn a_branch_into_the_guard_chain_rejects_the_table() {
         guard_entry: true,
         ..Default::default()
     });
-    let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+    let a = analyze_unannotated(&Pe::parse(&img).unwrap()).unwrap();
     assert_eq!((a.closure.jumptabs, a.closure.inline_tables), (0, 0));
     assert!(a.jumptabs.is_empty());
     assert!(
@@ -431,7 +436,7 @@ fn a_call_into_the_guard_chain_rejects_the_table() {
             call_into,
             ..Default::default()
         });
-        let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+        let a = analyze_unannotated(&Pe::parse(&img).unwrap()).unwrap();
         assert_eq!((a.closure.jumptabs, a.closure.inline_tables), (0, 0), "{label}");
         assert!(a.jumptabs.is_empty(), "{label}");
         assert!(
@@ -453,7 +458,7 @@ fn unrelated_instructions_between_the_guards_do_not_cut_the_chain() {
         guard_gaps: true,
         ..Default::default()
     });
-    let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+    let a = analyze_unannotated(&Pe::parse(&img).unwrap()).unwrap();
     assert_eq!(
         (a.closure.jumptabs, a.closure.inline_tables),
         (1, 1),
@@ -484,7 +489,7 @@ fn a_guard_whose_sub_can_wrap_derives_no_range() {
         guard_wrap: true,
         ..Default::default()
     });
-    let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+    let a = analyze_unannotated(&Pe::parse(&img).unwrap()).unwrap();
     assert_eq!(
         (a.closure.jumptabs, a.closure.inline_tables),
         (1, 1),
@@ -507,7 +512,7 @@ fn a_negative_immediate_in_the_guard_bounds_the_index_like_a_positive_one() {
         guard_negative: true,
         ..Default::default()
     });
-    let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+    let a = analyze_unannotated(&Pe::parse(&img).unwrap()).unwrap();
     assert_eq!(
         (a.closure.jumptabs, a.closure.inline_tables),
         (1, 1),
@@ -542,19 +547,26 @@ fn real(env: &str, default: &str) -> Option<Vec<u8>> {
 }
 
 #[test]
-fn flengine_has_the_idiom_once_and_it_stays_annotated() {
-    let Some(data) = real("FLENGINE_PE", "../../../binaries/win64/FLEngine_x64.dll") else {
+fn flengine_has_the_idiom_once_and_it_is_found_without_annotation() {
+    let Some(data) = real("FLENGINE_PE", "../../out-app/host/binaries/win64/FLEngine_x64.dll") else {
         return;
     };
     let pe = Pe::parse(&data).unwrap();
     let a = analyze(&pe).unwrap();
     assert_eq!(
         (a.closure.jumptabs, a.closure.inline_tables),
-        (4, 0),
+        (4, 1),
         "{:?}",
         a.closure.jumptab_rejected
     );
-    assert_eq!(a.jumptabs[&0x40d253].origin, Origin::Annotated);
+    let t = &a.jumptabs[&0x40d253];
+    assert_eq!(t.origin, Origin::Inline { table: 0x40d258 });
+    let slots: Vec<u64> = (0..8).map(|k| 0x40d260 + 8 * k).collect();
+    assert!(
+        slots.iter().all(|v| t.cases.iter().any(|(c, _)| c == v)),
+        "{:?}",
+        t.cases
+    );
 }
 
 #[test]

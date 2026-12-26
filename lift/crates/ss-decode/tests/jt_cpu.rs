@@ -462,7 +462,10 @@ fn flengine_has_no_stub() {
     let pe = Pe::parse(&data).unwrap();
     let a = analyze_with_pdata_adjustors(&pe).unwrap();
     assert_eq!(a.closure.stub_tables, 0);
-    assert_eq!(a.closure.jumptabs, 4, "only the four annotated tables of decision 0036");
+    assert_eq!(
+        a.closure.jumptabs, 4,
+        "the four tables of decision 0036, found without annotation"
+    );
     assert!(
         a.closure.jumptab_rejected.is_empty(),
         "{:?}",

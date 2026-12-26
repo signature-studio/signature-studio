@@ -749,48 +749,6 @@ pub fn read_data_from(dir: &str) -> Result<Vec<Data>, String> {
     Ok(out)
 }
 
-/// `lift/plugins/<name>/seeds.tsv` (Issue #1429): a function of a DLL that the DLL reaches only through a pointer in its data and that has no
-/// `.pdata` entry, so the lift does not find it. A row is the DLL's key and the RVA of the function; the lift of the DLL takes it as a seed (see generate).
-pub fn parse_seeds(plugin: &str, text: &str) -> Result<Vec<(String, u64)>, String> {
-    let mut out = Vec::new();
-    let mut header = false;
-    for (n, line) in text.lines().enumerate() {
-        let at = |m: &str| format!("{plugin}/seeds.tsv line {}: {m}", n + 1);
-        if line.trim().is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let f: Vec<&str> = line.split('\t').collect();
-        if !header {
-            if f != ["key", "rva"] {
-                return Err(at("the header must be key, rva (TAB separated)"));
-            }
-            header = true;
-            continue;
-        }
-        if f.len() != 2 {
-            return Err(at(&format!("{} fields, want 2", f.len())));
-        }
-        out.push((f[0].to_string(), hex(f[1]).map_err(|e| at(&e))?));
-    }
-    if !header {
-        return Err(format!("{plugin}/seeds.tsv: no header"));
-    }
-    Ok(out)
-}
-
-/// The seed rows of a plugins folder: the seeds.tsv of each folder that has one (a folder without one has no seeds).
-pub fn read_seeds_from(dir: &str) -> Result<Vec<(String, u64)>, String> {
-    let mut out = Vec::new();
-    for folder in plugin_folders(dir)? {
-        let path = format!("{dir}/{folder}/seeds.tsv");
-        if Path::new(&path).is_file() {
-            let text = fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
-            out.extend(parse_seeds(&folder, &text)?);
-        }
-    }
-    Ok(out)
-}
-
 /// The plugin rows of the build (Issue #3048): the rows of lift/plugins (the overrides of a folder), then the built-in rows that no folder names
 /// (builtin_rows), sorted by key. A folder's row of a guest path replaces the built-in row of that path.
 pub fn read_plugins() -> Result<Vec<Dll>, String> {
@@ -1296,21 +1254,6 @@ pub fn images(dlls: &[Dll]) -> Vec<Vec<usize>> {
         }
     }
     groups
-}
-
-/// An alias of an image (not its lead) has no seeds.txt rows: its seeds are the image's and are lifted with the lead (Issue #2243).
-fn check_alias_seeds(dlls: &[Dll], images: &[Vec<usize>], seeds: &[(String, u64)]) -> Result<(), String> {
-    for image in images {
-        for &i in &image[1..] {
-            if seeds.iter().any(|(k, _)| *k == dlls[i].key) {
-                return Err(format!(
-                    "seeds.tsv: the key {} is an alias of {} (the same image): its seeds belong to the lead's row",
-                    dlls[i].key, dlls[image[0]].key
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 pub fn hyb_row(d: &Dll, base: u64, hook: Option<&str>) -> String {
@@ -2206,26 +2149,6 @@ pub fn generate(with_base: bool) -> Result<(), String> {
     }
     check_module_count(fixed.len() + leads.len(), limit)?;
 
-    let seeds = read_seeds_from(PLUGINS_DIR)?;
-    if let Some((key, _)) = seeds.iter().find(|(k, _)| !dlls.iter().any(|d| &d.key == k)) {
-        return Err(format!("seeds.tsv: the key {key} is not the key of a plugin DLL"));
-    }
-    check_alias_seeds(&dlls, &images, &seeds)?;
-    for (&i, base) in leads.iter().zip(bases.iter().copied()) {
-        let rows: String = seeds
-            .iter()
-            .filter(|(k, _)| *k == dlls[i].key)
-            .map(|(_, rva)| format!("0x{:x}\n", base + rva))
-            .collect();
-        if rows.is_empty() {
-            continue;
-        }
-        fs::create_dir_all(format!("{OUT_DIR}/seeds")).map_err(|e| format!("{OUT_DIR}/seeds: {e}"))?;
-        let path = format!("{OUT_DIR}/seeds/{}.txt", dlls[i].key);
-        write(&path, &rows)?;
-        dlls[i].args.push("--seeds".into());
-        dlls[i].args.push(path);
-    }
     let pairs: Vec<(&Dll, u64)> = leads.iter().map(|&i| &dlls[i]).zip(bases.iter().copied()).collect();
     let mut modules = read_text(FIXED_MODULES)?;
     let mut hyb = read_text(FIXED_HYB_ARGS)?;
@@ -2358,10 +2281,6 @@ mod tests {
             extract_row(dll),
             format!("elastique_x64.dll\tlift/out-plugins/elastique_x64.dll\t{sha}")
         );
-        let seeds = parse_seeds("elastique", &read_text(&format!("{dir}/seeds.tsv")).unwrap()).unwrap();
-        assert_eq!(seeds.len(), 755);
-        assert!(seeds.iter().all(|(key, _)| key == &dll.key));
-        assert!(seeds.contains(&(dll.key.clone(), 0x2844c0)));
         let module = module_row_of(&[dll], 0x23b40000, None);
         assert!(module.contains("--pdata --hle-entries lift/harness/hooks/elastique-hle-entries.txt"));
         assert!(module.ends_with("\tshared/elastique_x64.dll"));
@@ -2631,24 +2550,6 @@ mod tests {
     }
 
     #[test]
-    fn the_reverb_seeds_are_distinct_rvas_of_its_key_and_the_format_is_checked() {
-        let rows = parse_seeds("reverb", include_str!("../../../plugins/reverb/seeds.tsv")).unwrap();
-        assert_eq!(rows.len(), 28);
-        assert!(rows.iter().all(|(k, _)| k == "reverb_x64.dll"));
-        assert!(
-            rows.contains(&("reverb_x64.dll".to_string(), 0x17ef0)),
-            "the first entry of the function table at RVA 0x628d0"
-        );
-        let mut distinct: Vec<u64> = rows.iter().map(|(_, r)| *r).collect();
-        distinct.sort_unstable();
-        distinct.dedup();
-        assert_eq!(distinct.len(), 28);
-        assert!(parse_seeds("x", "key\tva\nreverb_x64.dll\t0x10\n").is_err());
-        assert!(parse_seeds("x", "key\trva\nreverb_x64.dll\tzz\n").is_err());
-        assert!(parse_seeds("x", "key\trva\nreverb_x64.dll\t0x10\textra\n").is_err());
-    }
-
-    #[test]
     fn a_shared_helper_is_no_plugin_and_has_no_plugin_database_entry() {
         let mut dlls = vec![balance()];
         dlls.extend(parse_plugin("sytrus", include_str!("../../../plugins/sytrus/plugin.tsv")).unwrap());
@@ -2753,16 +2654,6 @@ mod tests {
         let mut dlls = wasp_pair();
         dlls[0].omit = vec![0x5000];
         assert_eq!(images(&dlls), [vec![0], vec![1]]);
-    }
-
-    /// Issue #2243: an alias has no seeds.tsv rows of its own (its seeds are the lead's), so a row for the alias's key is refused.
-    #[test]
-    fn an_alias_has_no_seeds_of_its_own() {
-        let dlls = wasp_pair();
-        let images = images(&dlls);
-        assert!(check_alias_seeds(&dlls, &images, &[(dlls[0].key.clone(), 0x10)]).is_ok());
-        let err = check_alias_seeds(&dlls, &images, &[(dlls[1].key.clone(), 0x10)]).unwrap_err();
-        assert!(err.contains("is an alias of"), "{err}");
     }
 
     /// Issue #1838: the OTT module of the external installer (ci/artifacts.lock, inputs/external-plugins.tsv) is a 本体 row of Common Files\VST3:
@@ -4656,27 +4547,29 @@ mod tests {
         assert!(err.contains("effects.tuner.engine_x64.dll"), "{err}");
     }
 
-    /// Issue #1395 (the args of a plugin row): `--reloc-seeds` and `--rva-tables FILE` reach module_row_of and hyb_row, with the table's path as the row gives it (the repository root).
+    /// Issue #1395 (the args of a plugin row): `--reloc-seeds` and a path argument reach module_row_of and hyb_row, with the path as the row gives it (the repository root).
     #[test]
-    fn the_rva_table_args_of_a_row_reach_module_and_hybrid() {
-        let text = format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\nreal.lame.lame_x64.dll\tPlugins\\Fruity\\Effects\\Lame\\Lame_x64.dll\t本体\t{}\t10\tnone\t--pdata --reloc-seeds --rva-tables lift/plugins/lame/rva-tables.txt\t-\n", "a".repeat(64));
+    fn the_path_args_of_a_row_reach_module_and_hybrid() {
+        let text = format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\nreal.lame.lame_x64.dll\tPlugins\\Fruity\\Effects\\Lame\\Lame_x64.dll\t本体\t{}\t10\tnone\t--pdata --reloc-seeds --hle-entries lift/harness/hooks/lame-hle-entries.txt\t-\n", "a".repeat(64));
         let d = parse_plugin("lame", &text).unwrap().remove(0);
         let want = [
             "--pdata",
             "--reloc-seeds",
-            "--rva-tables",
-            "lift/plugins/lame/rva-tables.txt",
+            "--hle-entries",
+            "lift/harness/hooks/lame-hle-entries.txt",
         ];
         assert_eq!(d.args, want);
         let row = module_row_of(&[&d], 0x6800000, None);
         assert!(
-            row.contains("\t--pdata --reloc-seeds --rva-tables lift/plugins/lame/rva-tables.txt --extra-imports "),
+            row.contains(
+                "\t--pdata --reloc-seeds --hle-entries lift/harness/hooks/lame-hle-entries.txt --extra-imports "
+            ),
             "{row}"
         );
         assert_eq!(
             hyb_row(&d, 0x6800000, None),
             format!(
-                "{}\t{}\t--pdata --reloc-seeds --rva-tables lift/plugins/lame/rva-tables.txt",
+                "{}\t{}\t--pdata --reloc-seeds --hle-entries lift/harness/hooks/lame-hle-entries.txt",
                 d.key,
                 d.rebased(0x6800000)
             )
