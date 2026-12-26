@@ -92,7 +92,8 @@ const _: () = {
 /// The memory methods take `ctx` and the RIP of the instruction making the access. Both are only read when the
 /// access traps: `rip` is the position reported, and `ctx` supplies RSP for the return address candidates.
 pub trait Host {
-    fn read_code(&self, ctx: &FleCtx, va: u64, dst: &mut [u8; 15]) -> usize;
+    /// `xfer` は直前の転送命令（ret・jmp）。範囲外の `va` への転送なら、その転送元を trap メッセージに載せる。
+    fn read_code(&self, ctx: &FleCtx, va: u64, xfer: Option<Xfer>, dst: &mut [u8; 15]) -> usize;
     fn read_int(&self, ctx: &FleCtx, rip: u64, va: u64, size: u32) -> u64;
     fn write_int(&mut self, ctx: &FleCtx, rip: u64, va: u64, size: u32, val: u64);
     fn atomic_cas(&mut self, ctx: &FleCtx, rip: u64, va: u64, size: u32, expected: u64, desired: u64) -> u64;
@@ -113,6 +114,14 @@ pub trait Host {
     fn gs_ld8(&mut self, ctx: &mut FleCtx, off: u64) -> u64;
     fn cpuid(&mut self, ctx: &mut FleCtx);
     fn trap(&self, ctx: &FleCtx, rip: u64, msg: &str) -> !;
+}
+
+/// 次の fetch 先 `to` を書き換えた転送命令（ret・jmp）の RIP と種別。
+#[derive(Clone, Copy)]
+pub struct Xfer {
+    pub to: u64,
+    pub from: u64,
+    pub kind: &'static str,
 }
 
 /// Core x86-64 interpreter loop.
@@ -138,10 +147,11 @@ fn exec_counted<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H, steps: &
     let mut tsc = 0u64;
     let mut mm = [0u64; 8];
     let mut buf = [0u8; 15];
+    let mut xfer: Option<Xfer> = None;
 
     loop {
         *steps = steps.wrapping_add(1);
-        let n = host.read_code(ctx, rip, &mut buf);
+        let n = host.read_code(ctx, rip, xfer, &mut buf);
         let mut dec = Decoder::with_ip(64, &buf[..n], rip, DecoderOptions::NONE);
         let insn = dec.decode();
         if insn.is_invalid() {
@@ -165,6 +175,11 @@ fn exec_counted<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H, steps: &
                         host.dispatch(ctx, ra);
                         return 0;
                     }
+                    xfer = Some(Xfer {
+                        to: ra,
+                        from: rip,
+                        kind: "ret",
+                    });
                     rip = ra;
                     continue;
                 }
@@ -195,7 +210,13 @@ fn exec_counted<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H, steps: &
                     insn.op_kind(0),
                     OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16
                 ) {
-                    rip = insn.near_branch_target();
+                    let to = insn.near_branch_target();
+                    xfer = Some(Xfer {
+                        to,
+                        from: rip,
+                        kind: "jmp",
+                    });
+                    rip = to;
                 } else {
                     let target = read_op(ctx, host, &insn, 0, 8);
                     if target == entry_ret {
@@ -209,6 +230,11 @@ fn exec_counted<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H, steps: &
                     if (insn.op_kind(0) == OpKind::Memory && insn.memory_index() != Register::None)
                         || (insn.op_kind(0) == OpKind::Register && ctx.r[RSP] < entry_sp)
                     {
+                        xfer = Some(Xfer {
+                            to: target,
+                            from: rip,
+                            kind: "jmp",
+                        });
                         rip = target;
                     } else {
                         host.dispatch(ctx, target);
@@ -251,6 +277,52 @@ fn exec_counted<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H, steps: &
                 }
             }
         }
+    }
+}
+
+/// 命令 fetch の範囲検査。範囲外なら、`xfer` が `va` への転送命令のときだけ転送元を載せて trap する。
+#[inline]
+fn check_fetch<H: Host + ?Sized>(host: &H, ctx: &FleCtx, va: u64, xfer: Option<Xfer>) {
+    if va >= 0x1_0000 && (va >> 32) == 0 {
+        return;
+    }
+    use core::fmt::Write;
+    let mut msg = TrapMsg { buf: [0; 96], len: 0 };
+    let text = match xfer {
+        Some(x) if x.to == va => {
+            let _ = write!(
+                msg,
+                "guest address out of 32-bit range (transfer: {} at {:#x})",
+                x.kind, x.from
+            );
+            msg.as_str()
+        }
+        _ => "guest address out of 32-bit range",
+    };
+    host.trap(ctx, va, text)
+}
+
+/// trap メッセージの固定長バッファ。wasm 側は alloc を持たないため、ヒープを使わずに整形する。
+struct TrapMsg {
+    buf: [u8; 96],
+    len: usize,
+}
+
+impl TrapMsg {
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl core::fmt::Write for TrapMsg {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.len + s.len();
+        self.buf
+            .get_mut(self.len..end)
+            .ok_or(core::fmt::Error)?
+            .copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
     }
 }
 
@@ -360,8 +432,9 @@ impl LinearHost {
 
 impl Host for LinearHost {
     #[inline]
-    fn read_code(&self, ctx: &FleCtx, va: u64, dst: &mut [u8; 15]) -> usize {
-        let p = self.check_addr(ctx, va, va) as *const u8;
+    fn read_code(&self, ctx: &FleCtx, va: u64, xfer: Option<Xfer>, dst: &mut [u8; 15]) -> usize {
+        check_fetch(self, ctx, va, xfer);
+        let p = va as usize as *const u8;
         unsafe { core::ptr::copy_nonoverlapping(p, dst.as_mut_ptr(), 15) };
         15
     }

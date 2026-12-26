@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::flags::{AF, CF, OF, PF, SF, SS_UNDEF, ZF};
-use crate::{exec, FleCtx, Host, RAX, RBX, RCX, RDI, RDX, RSI, RSP};
+use crate::{check_fetch, exec, FleCtx, Host, Xfer, RAX, RBX, RCX, RDI, RDX, RSI, RSP};
 
 const CODE_BASE: u64 = 0x10_0000;
 const DATA_BASE: u64 = 0x20_0000;
@@ -48,8 +48,8 @@ impl MockHost {
 }
 
 impl Host for MockHost {
-    fn read_code(&self, ctx: &FleCtx, va: u64, dst: &mut [u8; 15]) -> usize {
-        self.check_addr(ctx, va, va);
+    fn read_code(&self, ctx: &FleCtx, va: u64, xfer: Option<Xfer>, dst: &mut [u8; 15]) -> usize {
+        check_fetch(self, ctx, va, xfer);
         for (i, byte) in dst.iter_mut().enumerate() {
             *byte = *self.mem.get(&(va + i as u64)).unwrap_or(&0);
         }
@@ -975,6 +975,28 @@ fn test_zero_address_read_traps_at_faulting_instruction_rip() {
         CODE_BASE,
         &[0x48, 0xc7, 0xc1, 0x05, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x03, 0xc3],
     );
+    exec(&mut ctx, CODE_BASE, &mut host);
+}
+
+#[test]
+#[should_panic(expected = "trap@0x0:guest address out of 32-bit range (transfer: ret at 0x100005)")]
+fn test_ret_to_zero_traps_with_source_rip_and_kind() {
+    let mut host = MockHost::new();
+    let mut ctx = FleCtx::default();
+    host.init_stack(&mut ctx);
+    // push 0 (5 bytes) moves RSP below entry; ret at CODE_BASE + 5 pops 0 and fetches address 0
+    host.load_bytes(CODE_BASE, &[0x68, 0x00, 0x00, 0x00, 0x00, 0xc3]);
+    exec(&mut ctx, CODE_BASE, &mut host);
+}
+
+#[test]
+#[should_panic(expected = "trap@0x0:guest address out of 32-bit range (transfer: jmp at 0x100004)")]
+fn test_jmp_to_zero_traps_with_source_rip_and_kind() {
+    let mut host = MockHost::new();
+    let mut ctx = FleCtx::default();
+    host.init_stack(&mut ctx);
+    // sub rsp, 8 keeps RSP below entry, so jmp rax (rax = 0 at CODE_BASE + 4) fetches address 0 in this frame
+    host.load_bytes(CODE_BASE, &[0x48, 0x83, 0xec, 0x08, 0xff, 0xe0]);
     exec(&mut ctx, CODE_BASE, &mut host);
 }
 
