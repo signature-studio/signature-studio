@@ -1,7 +1,8 @@
 //! Issue #3365 and #3428: the generic hook candidates of a PE (`hooks::generic_hook_candidates`), with or without `--hook-points`. The PE is synthetic: a .text
 //! (RVA 0x1000, file 0x400) whose function starts are the RUNTIME_FUNCTIONs of a .pdata (RVA 0x2000, file 0x800).
+//! Issue #3490: the VirtualProtect candidates (`hooks::virtual_protect_candidates`) of a PE with a KERNEL32 import table (`virtual_protect_pe`).
 
-use ss_wasmgen::hooks::{engine_mode, generic_hook_candidates, SiteOverride};
+use ss_wasmgen::hooks::{engine_mode, generic_hook_candidates, virtual_protect_candidates, SiteOverride};
 use ss_wasmgen::{compile, Compiled, Config};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -585,5 +586,161 @@ fn a_function_that_is_no_candidate_has_no_guard() {
     assert!(
         !calls_import(&c.wasm, c.fidx[&TABLE], "ss_hook_target"),
         "a start that no hook point names is entered without the guard"
+    );
+}
+
+const ALLOC_SLOT: u32 = 0x3040; // IAT slot of VirtualAlloc (.idata, RVA 0x3000)
+const PROTECT_SLOT: u32 = 0x3048; // IAT slot of VirtualProtect
+const VP_CALL: u64 = IMAGE_BASE + 0x1000; // call [VirtualProtect]; ret
+const VP_PLAIN: u64 = IMAGE_BASE + 0x1010; // mov eax, 1; ret: calls nothing
+const VP_E9: u64 = IMAGE_BASE + 0x1020; // jmp next; call [VirtualProtect]; ret: starts with e9
+const VP_OVERLAP: u64 = IMAGE_BASE + 0x1040; // call [VirtualProtect]; ret: the next start lies inside its call
+const VP_OVERLAP_NEXT: u64 = IMAGE_BASE + 0x1041; // the 5 bytes after the call's first byte (adc eax, imm32; ret): calls nothing
+const ALLOC_CALLER: u64 = IMAGE_BASE + 0x1050; // call [VirtualAlloc]; ret: an import that is not VirtualProtect
+const VP_TAIL: u64 = IMAGE_BASE + 0x1060; // jmp [VirtualProtect]: a tail call through the slot
+
+/// The bytes of a `call` (`op` 0x15) or a `jmp` (`op` 0x25) through the IAT slot `slot` (RVA), for the instruction at RVA `at`.
+fn through_slot(op: u8, at: u32, slot: u32) -> [u8; 6] {
+    let d = (slot as i64 - at as i64 - 6) as i32;
+    let d = d.to_le_bytes();
+    [0xff, op, d[0], d[1], d[2], d[3]]
+}
+
+/// A PE32+ with a KERNEL32 import table (`VirtualAlloc` and `VirtualProtect`, RVA 0x3000, file 0xc00) and a .pdata of the functions of
+/// `VP_CALL`..`VP_TAIL`, each one RUNTIME_FUNCTION (the unwind info at RVA 0x2100, version 1 without codes).
+fn virtual_protect_pe() -> Vec<u8> {
+    let starts: [(u64, u64); 7] = [
+        (VP_CALL, VP_CALL + 7),
+        (VP_PLAIN, VP_PLAIN + 6),
+        (VP_E9, VP_E9 + 12),
+        (VP_OVERLAP, VP_OVERLAP + 7),
+        (VP_OVERLAP_NEXT, VP_OVERLAP_NEXT + 6),
+        (ALLOC_CALLER, ALLOC_CALLER + 7),
+        (VP_TAIL, VP_TAIL + 6),
+    ];
+    let mut b = vec![0u8; 0xe00];
+    let (lf, opt) = (0x80usize, 0x80 + 24);
+    let sec = opt + 240;
+    w16(&mut b, 0, 0x5a4d);
+    w32(&mut b, 0x3c, lf as u32);
+    w32(&mut b, lf, 0x4550);
+    let f = lf + 4;
+    w16(&mut b, f, 0x8664);
+    w16(&mut b, f + 2, 3);
+    w16(&mut b, f + 16, 240);
+    w16(&mut b, f + 18, 0x2022);
+    w16(&mut b, opt, 0x20b);
+    w64(&mut b, opt + 24, IMAGE_BASE);
+    w32(&mut b, opt + 32, 0x1000);
+    w32(&mut b, opt + 36, 0x200);
+    w32(&mut b, opt + 56, 0x4000);
+    w32(&mut b, opt + 60, 0x400);
+    w16(&mut b, opt + 68, 3);
+    w32(&mut b, opt + 108, 16);
+    w32(&mut b, opt + 112 + 8, 0x3000);
+    w32(&mut b, opt + 112 + 8 + 4, 40);
+    w32(&mut b, opt + 112 + 3 * 8, 0x2000);
+    w32(&mut b, opt + 112 + 3 * 8 + 4, 12 * starts.len() as u32);
+    let mut section = |i: usize, name: &[u8], vs: u32, rva: u32, rs: u32, rp: u32, ch: u32| {
+        let s = sec + 40 * i;
+        b[s..s + name.len()].copy_from_slice(name);
+        w32(&mut b, s + 8, vs);
+        w32(&mut b, s + 12, rva);
+        w32(&mut b, s + 16, rs);
+        w32(&mut b, s + 20, rp);
+        w32(&mut b, s + 36, ch);
+    };
+    section(0, b".text", 0x400, 0x1000, 0x400, 0x400, 0x60000020);
+    section(1, b".pdata", 0x200, 0x2000, 0x400, 0x800, 0x40000040);
+    section(2, b".idata", 0x200, 0x3000, 0x200, 0xc00, 0x40000040);
+    let rva = |va: u64| (va - IMAGE_BASE) as u32;
+    let mut text = vec![0xcc; 0x400];
+    let at = |va: u64| (va - IMAGE_BASE - 0x1000) as usize;
+    let mut put = |va: u64, bytes: &[u8]| text[at(va)..at(va) + bytes.len()].copy_from_slice(bytes);
+    put(VP_CALL, &through_slot(0x15, rva(VP_CALL), PROTECT_SLOT));
+    put(VP_CALL + 6, &[0xc3]);
+    put(VP_PLAIN, &[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+    put(VP_E9, &[0xe9, 0x00, 0x00, 0x00, 0x00]);
+    put(VP_E9 + 5, &through_slot(0x15, rva(VP_E9 + 5), PROTECT_SLOT));
+    put(VP_E9 + 11, &[0xc3]);
+    put(VP_OVERLAP, &through_slot(0x15, rva(VP_OVERLAP), PROTECT_SLOT));
+    put(VP_OVERLAP + 6, &[0xc3]);
+    put(ALLOC_CALLER, &through_slot(0x15, rva(ALLOC_CALLER), ALLOC_SLOT));
+    put(ALLOC_CALLER + 6, &[0xc3]);
+    put(VP_TAIL, &through_slot(0x25, rva(VP_TAIL), PROTECT_SLOT));
+    b[0x400..0x800].copy_from_slice(&text);
+    for (i, &(begin, end)) in starts.iter().enumerate() {
+        let o = 0x800 + 12 * i;
+        w32(&mut b, o, (begin - IMAGE_BASE) as u32);
+        w32(&mut b, o + 4, (end - IMAGE_BASE) as u32);
+        w32(&mut b, o + 8, 0x2100);
+    }
+    b[0x900..0x904].copy_from_slice(&[1, 0, 0, 0]);
+    // The import directory (RVA 0x3000): one descriptor for KERNEL32.dll (no OriginalFirstThunk, so the IAT is read), then the null descriptor.
+    w32(&mut b, 0xc00 + 12, 0x3090);
+    w32(&mut b, 0xc00 + 16, 0x3040);
+    w64(&mut b, 0xc40, 0x30b0);
+    w64(&mut b, 0xc48, 0x30c0);
+    b[0xc90..0xc90 + 13].copy_from_slice(b"KERNEL32.dll\0");
+    b[0xcb2..0xcb2 + 13].copy_from_slice(b"VirtualAlloc\0");
+    b[0xcc2..0xcc2 + 15].copy_from_slice(b"VirtualProtect\0");
+    b
+}
+
+fn vp_candidates(data: &[u8], mode: ss_wasmgen::hooks::GuardMode<'_>) -> Vec<u64> {
+    let pe = ss_pe::Pe::parse(data).unwrap();
+    virtual_protect_candidates(&pe, &[], mode)
+        .unwrap()
+        .iter()
+        .map(|h| h.va)
+        .collect()
+}
+
+#[test]
+fn a_start_that_calls_or_jumps_through_the_virtual_protect_slot_is_a_candidate() {
+    let data = virtual_protect_pe();
+    let vas = vp_candidates(&data, engine_mode(true));
+    assert!(vas.contains(&VP_CALL), "a call through the IAT slot of VirtualProtect");
+    assert!(vas.contains(&VP_TAIL), "a jump through it (a tail call) as well");
+}
+
+#[test]
+fn an_e9_start_and_a_start_that_the_next_start_overlaps_are_no_virtual_protect_candidates() {
+    let data = virtual_protect_pe();
+    assert_eq!(
+        vp_candidates(&data, engine_mode(true)),
+        vec![VP_CALL, VP_TAIL],
+        "only the callers whose 5 bytes are free of e9 and of the next start; no start that calls another import or nothing"
+    );
+}
+
+#[test]
+fn every_virtual_protect_candidate_is_a_generic_candidate_with_the_same_orig5() {
+    let data = virtual_protect_pe();
+    let pe = ss_pe::Pe::parse(&data).unwrap();
+    let generic = generic_hook_candidates(&pe, &[], engine_mode(true)).unwrap();
+    for h in virtual_protect_candidates(&pe, &[], engine_mode(true)).unwrap() {
+        let g = generic
+            .iter()
+            .find(|g| g.va == h.va)
+            .unwrap_or_else(|| panic!("{:#x} is a generic candidate too", h.va));
+        assert_eq!(g.orig5, h.orig5, "orig5 of {:#x}", h.va);
+        assert_eq!(
+            h.orig5,
+            orig5_in(&data, h.va),
+            "orig5 of {:#x} is the bytes of the PE",
+            h.va
+        );
+    }
+}
+
+#[test]
+fn a_module_without_a_virtual_protect_import_or_outside_hybrid_mode_has_no_virtual_protect_candidate() {
+    let plain = synthetic_pe();
+    assert!(vp_candidates(&plain, engine_mode(true)).is_empty(), "no import table");
+    let data = virtual_protect_pe();
+    assert!(
+        vp_candidates(&data, engine_mode(false)).is_empty(),
+        "a module without hybrid mode"
     );
 }
