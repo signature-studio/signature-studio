@@ -7,7 +7,7 @@
 void ss_imp_WNetGetUniversalNameW(void);
 
 /* kernel32!GetFileInformationByHandle: BOOL f(HANDLE hFile rcx, LPBY_HANDLE_FILE_INFORMATION lpFileInformation rdx).
- * kernel32!GetFileInformationByHandleEx: BOOL f(HANDLE hFile rcx, FILE_INFO_BY_HANDLE_CLASS cls rdx, LPVOID lpFileInformation r8, DWORD dwBufferSize r9).
+ * kernel32!GetFileInformationByHandleEx: BOOL f(HANDLE hFile rcx, FILE_INFO_BY_HANDLE_CLASS cls rdx, LPVOID lpFileInformation r8, DWORD dwBufferSize r9) (ss_vfs.c).
  * kernel32!SetEndOfFile: BOOL f(HANDLE hFile rcx). */
 void ss_imp_GetFileInformationByHandle(void);
 void ss_imp_GetFileInformationByHandleEx(void);

@@ -9,8 +9,9 @@
  * contains invalid values, this function will set errorno with a value of '0x2' (File Not Found)"; "If the string associated with lpKeyName is enclosed in single or double quotation marks, the marks are discarded";
  * "not case-sensitive"; the file form is "[section]" lines and "key=string" lines. The registry's IniFileMapping (the page's lookup step 1) maps nothing in the virtual registry, so the file on the volume is read.
  * Choices without a source (S-ia2-ini-*): (1) a line is a section header when its first non-blank character is '[' and it has a ']' (the name is the text between, trimmed); a key line has an '=' (the name is the text before the first
- * '=' trimmed, the value the text after it trimmed of blanks and tabs); a line whose first non-blank character is ';' is a comment; the FIRST matching key of the FIRST matching section answers; (2) the file is ASCII text:
- * a byte of 0x80 or above, a UTF-16 byte-order mark, a file of more than 1 MiB, a NULL buffer or nSize below 3 stop by name (the code-page conversion and the page's silence about them are not guessed). */
+ * '=' trimmed, the value the text after it trimmed of blanks and tabs); a line whose first non-blank character is ';' is a comment; the FIRST matching key of the FIRST matching section answers; (2) the text of the file is UTF-8 (a byte-order mark EF BB BF, or bytes that are valid UTF-8), UTF-16LE or UTF-16BE (a byte-order mark FF FE or FE FF), else CP1252 (the ANSI code page of the
+ * product; S-ia2-ini-codepage, a choice: the page does not name the code page of a file without a byte-order mark). A file is read into memory whatever its size that size_t holds (a larger one is a read error,
+ * the default answers). A NULL buffer or nSize below 3 stops by name (the page gives no behaviour for them). */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,7 @@
 #include "ss_runtime.h"
 #include "ss_imports.h"
 #include "ss_env.h"
+#include "ss_host.h"
 #include "ss_vfs.h"
 #include "ss_wall_ia2.h"
 
@@ -28,8 +30,128 @@ int ss_win_api_trace_on(void) __attribute__((weak));
 static int lc(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 static int is_blank(int c) { return c == ' ' || c == '\t'; }
 
-/* does the UTF-16 string w (NUL-terminated) equal the ASCII bytes [s, s+n) ignoring case? */
-static int name_eq(const uint16_t *w, const uint8_t *s, size_t n)
+/* count elements of sz bytes and extra bytes, or NULL when that does not fit size_t (32 bits on wasm32, ss_host.h) or the host has no memory */
+static void *ini_malloc(size_t count, size_t sz, size_t extra)
+{
+    if (count > (SIZE_MAX - extra) / sz) return NULL;
+    return malloc(count * sz + extra);
+}
+
+/* The text of a file is UTF-16 inside this module (see the header comment, (2)): a file is UTF-8, UTF-16LE, UTF-16BE or CP1252, and ini_encode writes the
+ * same kind back. A UTF-8 byte-order mark whose bytes are not UTF-8 makes the file CP1252, its bytes as characters (the same bytes come back). */
+enum { INI_UTF8, INI_CP1252, INI_U16LE, INI_U16BE };
+typedef struct { int mode; int bom; } ini_enc;
+typedef struct { uint16_t *p; size_t n, cap; } ini_buf;
+
+static const uint16_t cp1252_hi[32] = {
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+};
+
+static uint16_t cp1252_unit(uint8_t b) { return b >= 0x80 && b < 0xA0 ? cp1252_hi[b - 0x80] : b; }
+
+static uint8_t cp1252_byte(uint16_t c)
+{
+    size_t k;
+
+    if (c < 0x80 || (c >= 0xA0 && c <= 0xFF)) return (uint8_t)c;
+    for (k = 0; k < 32; k++) if (cp1252_hi[k] == c) return (uint8_t)(0x80 + k);
+    return '?';
+}
+
+/* the UTF-8 bytes s[0..n) as units into o (a four-byte sequence is two units); 0 when they are not UTF-8 (the overlong forms, the surrogates and the values above U+10FFFF are refused) */
+static int utf8_units(const uint8_t *s, size_t n, uint16_t *o, size_t *k)
+{
+    size_t i = 0;
+
+    while (i < n) {
+        uint32_t c = s[i], cp;
+        size_t len, j;
+
+        if (c < 0x80) {
+            o[(*k)++] = (uint16_t)c;
+            i++;
+            continue;
+        }
+        if (c >= 0xC2 && c <= 0xDF) { len = 2; cp = c & 0x1Fu; }
+        else if (c >= 0xE0 && c <= 0xEF) { len = 3; cp = c & 0x0Fu; }
+        else if (c >= 0xF0 && c <= 0xF4) { len = 4; cp = c & 0x07u; }
+        else return 0;
+        if (n - i < len) return 0;
+        for (j = 1; j < len; j++) {
+            if ((s[i + j] & 0xC0) != 0x80) return 0;
+            cp = (cp << 6) | (s[i + j] & 0x3Fu);
+        }
+        if ((len == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) || (len == 4 && (cp < 0x10000 || cp > 0x10FFFF))) return 0;
+        if (cp >= 0x10000) {
+            o[(*k)++] = (uint16_t)(0xD800 + ((cp - 0x10000) >> 10));
+            o[(*k)++] = (uint16_t)(0xDC00 + ((cp - 0x10000) & 0x3FFu));
+        } else {
+            o[(*k)++] = (uint16_t)cp;
+        }
+        i += len;
+    }
+    return 1;
+}
+
+/* the units of the file bytes in (a byte-order mark is not a unit); tn is their count; e tells how the file is written */
+static uint16_t *ini_decode(const uint8_t *in, size_t n, size_t *tn, ini_enc *e)
+{
+    uint16_t *t = ini_malloc(n, sizeof *t, sizeof *t);
+    size_t i = 0, k = 0;
+
+    if (t == NULL) ss_stop("GetPrivateProfileStringW", "out of memory for the text of an initialization file");
+    e->mode = INI_CP1252;
+    e->bom = 0;
+    if (n >= 2 && in[0] == 0xFF && in[1] == 0xFE) { e->mode = INI_U16LE; e->bom = 1; i = 2; }
+    else if (n >= 2 && in[0] == 0xFE && in[1] == 0xFF) { e->mode = INI_U16BE; e->bom = 1; i = 2; }
+    else if (n >= 3 && in[0] == 0xEF && in[1] == 0xBB && in[2] == 0xBF) { e->mode = INI_UTF8; e->bom = 1; i = 3; }
+    if (e->mode == INI_U16LE || e->mode == INI_U16BE) {
+        /* a malformed file with an odd trailing byte: that byte is not a unit, so it is dropped (a rewrite does not keep it) */
+        for (; i + 1 < n; i += 2) t[k++] = e->mode == INI_U16LE ? (uint16_t)(in[i] | in[i + 1] << 8) : (uint16_t)(in[i] << 8 | in[i + 1]);
+    } else if (utf8_units(in + i, n - i, t, &k)) {
+        e->mode = INI_UTF8;
+    } else {
+        e->mode = INI_CP1252;
+        e->bom = 0;
+        for (k = 0; k < n; k++) t[k] = cp1252_unit(in[k]);
+    }
+    *tn = k;
+    return t;
+}
+
+/* the file bytes of the units t[0..tn) in the mode of e (with its byte-order mark); *outn is the count */
+static uint8_t *ini_encode(const uint16_t *t, size_t tn, ini_enc e, size_t *outn)
+{
+    uint8_t *o = ini_malloc(tn, 3, 4), *p = o;
+    size_t i;
+
+    if (o == NULL) return NULL;
+    if (e.bom && e.mode == INI_UTF8) { *p++ = 0xEF; *p++ = 0xBB; *p++ = 0xBF; }
+    else if (e.bom && e.mode == INI_U16LE) { *p++ = 0xFF; *p++ = 0xFE; }
+    else if (e.bom && e.mode == INI_U16BE) { *p++ = 0xFE; *p++ = 0xFF; }
+    for (i = 0; i < tn; i++) {
+        uint16_t c = t[i];
+        uint32_t cp = c;
+
+        if (e.mode == INI_U16LE) { *p++ = c & 0xFF; *p++ = c >> 8; }
+        else if (e.mode == INI_U16BE) { *p++ = c >> 8; *p++ = c & 0xFF; }
+        else if (e.mode == INI_CP1252) { *p++ = cp1252_byte(c); }
+        else {
+            if (c >= 0xD800 && c <= 0xDBFF && i + 1 < tn && t[i + 1] >= 0xDC00 && t[i + 1] <= 0xDFFF) cp = 0x10000 + ((c - 0xD800u) << 10) + (t[++i] - 0xDC00u);
+            else if (c >= 0xD800 && c <= 0xDFFF) cp = 0xFFFD;
+            if (cp < 0x80) { *p++ = (uint8_t)cp; }
+            else if (cp < 0x800) { *p++ = (uint8_t)(0xC0 | cp >> 6); *p++ = (uint8_t)(0x80 | (cp & 0x3F)); }
+            else if (cp < 0x10000) { *p++ = (uint8_t)(0xE0 | cp >> 12); *p++ = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); *p++ = (uint8_t)(0x80 | (cp & 0x3F)); }
+            else { *p++ = (uint8_t)(0xF0 | cp >> 18); *p++ = (uint8_t)(0x80 | ((cp >> 12) & 0x3F)); *p++ = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); *p++ = (uint8_t)(0x80 | (cp & 0x3F)); }
+        }
+    }
+    *outn = (size_t)(p - o);
+    return o;
+}
+
+/* does the UTF-16 string w (NUL-terminated) equal the units [s, s+n) ignoring the case of ASCII letters? */
+static int name_eq(const uint16_t *w, const uint16_t *s, size_t n)
 {
     size_t i;
 
@@ -39,8 +161,8 @@ static int name_eq(const uint16_t *w, const uint8_t *s, size_t n)
 
 typedef struct { uint16_t *out; uint32_t cap; uint32_t len; int trunc; } outbuf;
 
-/* append the ASCII bytes [s, s+n) and a NUL (a multi-string element) */
-static void put_elem(outbuf *o, const uint8_t *s, size_t n)
+/* append the units [s, s+n) and a NUL (a multi-string element) */
+static void put_elem(outbuf *o, const uint16_t *s, size_t n)
 {
     size_t i;
 
@@ -52,17 +174,16 @@ static void put_elem(outbuf *o, const uint8_t *s, size_t n)
     o->out[o->len++] = 0;
 }
 
-size_t ss_ia2_ini_get(const uint8_t *data, size_t n, const uint16_t *app, const uint16_t *key, const uint16_t *def, uint16_t *out, uint32_t nsize)
+static size_t ini_get_units(const uint16_t *data, size_t n, const uint16_t *app, const uint16_t *key, const uint16_t *def, uint16_t *out, uint32_t nsize)
 {
-    size_t pos = 0, i;
+    size_t pos = 0;
     int in_sec = 0;                 /* inside a section that matches lpAppName */
     int sec_done = 0;               /* the key listing of the first matching section is finished */
-    const uint8_t *val = NULL;
+    const uint16_t *val = NULL;
     size_t vlen = 0;
     int found = 0;
     outbuf o = { out, nsize, 0, 0 };
 
-    for (i = 0; i < n; i++) if (data[i] >= 0x80) ss_stop("GetPrivateProfileStringW", "the initialization file holds a byte of 0x80 or above: the code page conversion is not modelled");
     while (pos < n) {
         size_t ls = pos, le, a, b;
         while (pos < n && data[pos] != '\n') pos++;
@@ -74,7 +195,7 @@ size_t ss_ia2_ini_get(const uint8_t *data, size_t n, const uint16_t *app, const 
         if (data[ls] == '[') {
             for (a = ls + 1; a < le && data[a] != ']'; a++) {}
             if (a < le) {
-                const uint8_t *s = data + ls + 1;
+                const uint16_t *s = data + ls + 1;
                 size_t sn = a - ls - 1;
                 while (sn && is_blank(s[0])) { s++; sn--; }
                 while (sn && is_blank(s[sn - 1])) sn--;
@@ -128,6 +249,17 @@ size_t ss_ia2_ini_get(const uint8_t *data, size_t n, const uint16_t *app, const 
         out[dl] = 0;
         return dl;
     }
+}
+
+size_t ss_ia2_ini_get(const uint8_t *bytes, size_t bn, const uint16_t *app, const uint16_t *key, const uint16_t *def, uint16_t *out, uint32_t nsize)
+{
+    ini_enc e;
+    size_t n, r;
+    uint16_t *text = ini_decode(bytes, bn, &n, &e);
+
+    r = ini_get_units(text, n, app, key, def, out, nsize);
+    free(text);
+    return r;
 }
 
 static uint64_t va_of(const void *p) { return (uint64_t)(uintptr_t)p; }
@@ -186,21 +318,22 @@ void ss_imp_GetPrivateProfileStringW(void)
     h = R[0];
     memcpy(R, saved, sizeof saved);
     if (h != UINT64_MAX && h != 0) {
-        if (!ss_vfs_file_info(api, h, &data, &size, &cr, &cw) || !(cr)) readfail = 1;   /* a handle opened for reading that the volume will not read: a read error, the default text answers (L-106, ADR-010: no stop) */
+        if (!ss_vfs_file_info(api, h, &data, &size, &cr, &cw) || !(cr) || !ss_host_size_fits(size)) readfail = 1;   /* a handle opened for reading that the volume will not read, or a file size that size_t does not hold: a read error, the default text answers (L-106, ADR-010: no stop) */
         else {
-            if (size > (1u << 20)) ss_stop(api, "the initialization file is larger than 1 MiB: not modelled");
             if (size && !data) {
                 loaded = malloc((size_t)size);
                 if (loaded && ss_vfs_file_read_at(api, h, 0, loaded, (size_t)size)) data = loaded;
                 else readfail = 1;   /* a host read error: the file counts as not read, the default text answers (L-106, ADR-010: no stop) */
             }
-            if (!readfail && size >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF))) ss_stop(api, "the initialization file starts with a UTF-16 byte-order mark: not modelled");
             have = !readfail;
         }
     }
     {
-        uint16_t *tmp = calloc((size_t)nsize + 2u, 2);
-        size_t r2 = ss_ia2_ini_get(have ? data : (const uint8_t *)"", have ? (size_t)size : 0u, app, key, def, tmp, nsize);
+        uint16_t *tmp = (uint64_t)nsize + 2u <= SIZE_MAX / sizeof(uint16_t) ? calloc((size_t)nsize + 2u, sizeof(uint16_t)) : NULL;
+        size_t r2;
+
+        if (tmp == NULL) ss_stop(api, "out of memory");
+        r2 = ss_ia2_ini_get(have ? data : (const uint8_t *)"", have ? (size_t)size : 0u, app, key, def, tmp, nsize);
         size_t total = (app == NULL || key == NULL) ? r2 + 2u : r2 + 1u;
         if (total > nsize) total = nsize;
         for (k = 0; k < total; k++) ss_st(out_g + 2u * k, 2, tmp[k]);
@@ -222,21 +355,18 @@ void ss_imp_GetPrivateProfileStringW(void)
  * UINT f(LPCSTR lpAppName rcx, LPCSTR lpKeyName rdx, INT nDefault r8d, LPCSTR lpFileName r9). Learn (winbase.h, "GetPrivateProfileIntA function"): "Retrieves an integer associated with a key in the specified section of an initialization file";
  * the return value is "the integer equivalent of the string following the specified key name in the specified initialization file. If the key is not found, the return value is the specified default value"; lpFileName: "If this parameter does not contain a full path to the file, the system searches for the file in the Windows directory".
  * Choices without a source (S-ia2-profile-int): the file, the lookup and the error code are GetPrivateProfileStringW's (the same code runs), and the default text of the call is nDefault in decimal, so a key that is not found answers nDefault as the page says;
- * the text found is read as a decimal integer (blanks, an optional sign, then digits; no digit gives 0, as atoi does; the value wraps to 32 bits). The names are ANSI: a byte of 0x80 or above stops by name (the code page conversion is not modelled). */
+ * the text found is read as a decimal integer (blanks, an optional sign, then digits; no digit gives 0, as atoi does; the value wraps to 32 bits). The names are ANSI: a byte of 0x80 or above is its CP1252 character (S-ia2-ini-codepage). */
 static uint16_t *ansi_name(const char *api, uint64_t p)
 {
     size_t m = 0, k;
     uint16_t *d;
 
     if (p == 0) ss_stop(api, "a name is NULL: the page gives no behaviour");
-    for (;;) {
-        uint8_t c = (uint8_t)ss_ld(p + m, 1);
-        if (c == 0) break;
-        if (c >= 0x80) ss_stop(api, "a name holds a byte of 0x80 or above: the code page conversion is not modelled");
+    while (ss_ld(p + m, 1) != 0) {
         if (++m > 600u) ss_stop(api, "a name longer than 600 characters is not modelled");
     }
     d = malloc((m + 1) * 2);
-    for (k = 0; k <= m; k++) d[k] = (uint16_t)ss_ld(p + k, 1);
+    for (k = 0; k <= m; k++) d[k] = cp1252_unit((uint8_t)ss_ld(p + k, 1));
     return d;
 }
 
@@ -275,19 +405,32 @@ void ss_imp_GetPrivateProfileIntA(void)
  * pointed to by the lpKeyName parameter is deleted"; lpFileName: a name without a full path is the Windows directory's; "If the file was created using Unicode characters, the function writes Unicode characters to the file.
  * Otherwise, the function writes ANSI characters"; a nonzero return value means success. The file is created when it does not exist (the page: "If the file does not exist, the function creates it", read from the Remarks).
  * Choices without a source (S-ia2-ini-write): the text is ASCII with CR LF line ends; a key that exists is rewritten as `key=string` in the first section of that name (the key's spelling of THIS call); a new key is appended after
- * the last line of its section; a new section is appended at the end of the file after one empty line; the other lines are kept byte for byte. A non-ASCII unit, an existing UTF-16 file or a NULL lpAppName stops by name. */
+ * the last line of its section; a new section is appended at the end of the file after one empty line; the other lines are kept byte for byte. The file keeps its encoding (ini_decode); a NULL lpAppName stops by name. */
 typedef struct { size_t s, e, t; int kind; size_t ns, ne; } ini_line;   /* [s, e) the text, [e, t) its line end; kind 1 = [section] header (name [ns, ne)), 2 = key line (name [ns, ne)), 0 = other */
 
-size_t ss_ia2_ini_put(const uint8_t *in, size_t n, const uint16_t *app, const uint16_t *key, const uint16_t *str, uint8_t *out, size_t cap)
+static void ini_push(ini_buf *b, uint16_t c)
 {
-    static const char api[] = "WritePrivateProfileStringW";
-    ini_line *L = malloc((n + 2) * sizeof *L);
-    size_t nl = 0, pos = 0, i, o = 0, hs = (size_t)-1, he, kl = 0, sl = 0, al = 0, kidx = (size_t)-1, ins = (size_t)-1;
+    if (b->n == b->cap) {
+        size_t cap = b->cap ? b->cap * 2 : 256;
+        uint16_t *p = b->cap > SIZE_MAX / (2 * sizeof(uint16_t)) ? NULL : realloc(b->p, cap * sizeof(uint16_t));
 
-    for (i = 0; app[i]; i++) { if (app[i] >= 0x80) ss_stop(api, "a non-ASCII unit in lpAppName: the code page conversion is not modelled"); al++; }
-    if (key) for (i = 0; key[i]; i++) { if (key[i] >= 0x80) ss_stop(api, "a non-ASCII unit in lpKeyName: not modelled"); kl++; }
-    if (str) for (i = 0; str[i]; i++) { if (str[i] >= 0x80) ss_stop(api, "a non-ASCII unit in lpString: not modelled"); sl++; }
-    for (i = 0; i < n; i++) if (in[i] >= 0x80) ss_stop(api, "the initialization file holds a byte of 0x80 or above: not modelled");
+        if (p == NULL) ss_stop("WritePrivateProfileStringW", "out of memory for the new initialization file");
+        b->p = p;
+        b->cap = cap;
+    }
+    b->p[b->n++] = c;
+}
+
+/* the new text of the units in[0..n) in ob (the lines are the units; a new line is CR LF) */
+static void ini_put_units(const uint16_t *in, size_t n, const uint16_t *app, const uint16_t *key, const uint16_t *str, ini_buf *ob)
+{
+    ini_line *L = ini_malloc(n, sizeof *L, 2 * sizeof *L);
+    size_t nl = 0, pos = 0, i, hs = (size_t)-1, he, kl = 0, sl = 0, al = 0, kidx = (size_t)-1, ins = (size_t)-1;
+
+    if (L == NULL) ss_stop("WritePrivateProfileStringW", "out of memory for the lines of the initialization file");
+    for (i = 0; app[i]; i++) al++;
+    if (key) for (i = 0; key[i]; i++) kl++;
+    if (str) for (i = 0; str[i]; i++) sl++;
     while (pos < n) {
         ini_line *l = &L[nl++];
         size_t b, a;
@@ -325,7 +468,7 @@ size_t ss_ia2_ini_put(const uint8_t *in, size_t n, const uint16_t *app, const ui
             }
         }
     }
-    #define EMIT(c) do { if (o + 1 > cap) ss_stop(api, "the file would exceed the buffer of this model"); out[o++] = (uint8_t)(c); } while (0)
+    #define EMIT(c) ini_push(ob, (uint16_t)(c))
     #define EMIT_KV() do { for (i = 0; i < kl; i++) EMIT(key[i]); EMIT('='); for (i = 0; i < sl; i++) EMIT(str[i]); EMIT('\r'); EMIT('\n'); } while (0)
     {
         size_t li;
@@ -349,7 +492,22 @@ size_t ss_ia2_ini_put(const uint8_t *in, size_t n, const uint16_t *app, const ui
     #undef EMIT_KV
     #undef EMIT
     free(L);
-    return o;
+}
+
+/* the new file for the write: its bytes in the encoding of the old file (an empty file or one whose bytes are UTF-8 is UTF-8, see ini_decode); *outn is the count */
+uint8_t *ss_ia2_ini_put(const uint8_t *in, size_t n, const uint16_t *app, const uint16_t *key, const uint16_t *str, size_t *outn)
+{
+    ini_enc e;
+    size_t tn;
+    uint16_t *text = ini_decode(in, n, &tn, &e);
+    ini_buf ob = { NULL, 0, 0 };
+    uint8_t *bytes;
+
+    ini_put_units(text, tn, app, key, str, &ob);
+    bytes = ini_encode(ob.p, ob.n, e, outn);
+    free(text);
+    free(ob.p);
+    return bytes;
 }
 
 void ss_imp_WritePrivateProfileStringW(void)
@@ -389,14 +547,12 @@ void ss_imp_WritePrivateProfileStringW(void)
     h = R[0];
     memcpy(R, saved, sizeof saved);
     if (h != UINT64_MAX && h != 0) {
-        if (!ss_vfs_file_info(api, h, &data, &size, &cr, &cw) || !cr) readfail = 1;   /* a handle opened for reading that the volume will not read: a read error (L-106, ADR-010: no stop) */
+        if (!ss_vfs_file_info(api, h, &data, &size, &cr, &cw) || !cr || !ss_host_size_fits(size)) readfail = 1;   /* a handle opened for reading that the volume will not read, or a file that size_t does not hold: a read error (L-106, ADR-010: no stop) */
         else {
-            if (size > (1u << 18)) ss_stop(api, "the initialization file is larger than 256 KiB: not modelled");
             oldn = (size_t)size;
-            old = malloc(oldn + 1);
+            old = ini_malloc(oldn, 1, 1);
             if (!old) ss_stop(api, "out of memory");
             readfail = oldn && !ss_vfs_file_read_at(api, h, 0, old, oldn);
-            if (!readfail && oldn >= 2 && ((old[0] == 0xFF && old[1] == 0xFE) || (old[0] == 0xFE && old[1] == 0xFF))) ss_stop(api, "the initialization file starts with a UTF-16 byte-order mark: not modelled");
         }
         memcpy(saved, R, sizeof saved);
         R[1] = h;
@@ -409,8 +565,8 @@ void ss_imp_WritePrivateProfileStringW(void)
             return;
         }
     }
-    out = malloc(oldn + 1200 + 4 * 600);
-    outn = ss_ia2_ini_put(old ? old : (const uint8_t *)"", oldn, app, key, str, out, oldn + 1200 + 4 * 600 - 1);
+    out = ss_ia2_ini_put(old ? old : (const uint8_t *)"", oldn, app, key, str, &outn);
+    if (out == NULL) ss_stop(api, "out of memory");
     /* write it back (CREATE_ALWAYS) */
     memcpy(saved, R, sizeof saved);
     R[1] = va_of(buf); R[2] = 0x40000000u; R[8] = 0; R[9] = 0; st[5] = 2; st[6] = 0x80; st[7] = 0; R[4] = va_of(st); R[0] = 0;

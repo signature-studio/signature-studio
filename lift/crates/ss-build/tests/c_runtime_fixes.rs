@@ -13455,6 +13455,7 @@ const C_REALMOD_SHELL_HOOK_STOP_HARNESS: &str = r#"
 #include "ss_dispatch.h"
 #include "ss_callback.h"
 #include "ss_realmod.h"
+#include "ss_realmod_path.h"
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -13516,6 +13517,29 @@ const ss_realmod_entry ss_realmod_table[] = { { "stop_fault.exe", STOP_PROG_BASE
 const uint64_t ss_realmod_count = 2;
 const ss_realmod_path_entry ss_realmod_path_table[] = { { "stop_fault.exe", "stop_fault.exe" }, { "ok_prog.exe", "ok_prog.exe" } };
 const uint64_t ss_realmod_path_count = 2;
+
+/* The volume's normalizer (ss_rt_path_parse of ss-rt-rust) reduced to the components of the path: a run of separators is one separator. */
+int32_t ss_rt_path_parse(const uint16_t *s, size_t len, int32_t wild, const ss_rt_wslice *cwd, size_t cwd_n,
+                         ss_rt_wslice *out, size_t out_cap, size_t *out_n, int32_t *out_trail, int32_t *out_wild)
+{
+    size_t i = 0, n = 0;
+    (void)wild; (void)cwd; (void)cwd_n;
+    *out_trail = 0;
+    *out_wild = 0;
+    while (i < len) {
+        size_t beg;
+        while (i < len && (s[i] == '\\' || s[i] == '/')) i++;
+        if (i == len) break;
+        if (n == out_cap) return -1;
+        beg = i;
+        while (i < len && s[i] != '\\' && s[i] != '/') i++;
+        out[n].ptr = s + beg;
+        out[n].len = i - beg;
+        n++;
+    }
+    *out_n = n;
+    return n == 0 ? 1 : 0;
+}
 
 static void put(uint8_t *b, size_t at, unsigned n, uint64_t v)
 {
@@ -13792,6 +13816,7 @@ const C_REALMOD_PATH_RUNS_HARNESS: &str = r#"
 #include <string.h>
 
 #include "ss_realmod.h"
+#include "ss_realmod_path.h"
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -13815,6 +13840,29 @@ const ss_realmod_entry ss_realmod_table[] = { { "heartcore.core_64", UINT64_C(0x
 const uint64_t ss_realmod_count = 2;
 const ss_realmod_path_entry ss_realmod_path_table[] = { { "programdata\\kilohearts\\heartcore.core_64", "heartcore.core_64" } };
 const uint64_t ss_realmod_path_count = 1;
+
+/* The volume's normalizer (ss_rt_path_parse of ss-rt-rust) reduced to the components of the path: a run of separators is one separator. */
+int32_t ss_rt_path_parse(const uint16_t *s, size_t len, int32_t wild, const ss_rt_wslice *cwd, size_t cwd_n,
+                         ss_rt_wslice *out, size_t out_cap, size_t *out_n, int32_t *out_trail, int32_t *out_wild)
+{
+    size_t i = 0, n = 0;
+    (void)wild; (void)cwd; (void)cwd_n;
+    *out_trail = 0;
+    *out_wild = 0;
+    while (i < len) {
+        size_t beg;
+        while (i < len && (s[i] == '\\' || s[i] == '/')) i++;
+        if (i == len) break;
+        if (n == out_cap) return -1;
+        beg = i;
+        while (i < len && s[i] != '\\' && s[i] != '/') i++;
+        out[n].ptr = s + beg;
+        out[n].len = i - beg;
+        n++;
+    }
+    *out_n = n;
+    return n == 0 ? 1 : 0;
+}
 
 static int find_path(const char *s)
 {
@@ -13850,10 +13898,10 @@ fn realmod_path_with_repeated_separators_finds_the_single_separator_entry() {
     );
 }
 
-/// Issue #2893 (kHs Filter): GetFileInformationByHandleEx answers the classes that HeartCore.core_64 asks about (FileBasicInfo 0, FileStandardInfo 1,
-/// FileAttributeTagInfo 9, FileIdInfo 18) with the structures of their pages, and the file id is the one GetFileInformationByHandle gives (ss_wall_dlg1.c).
-/// A class the model does not answer, or a buffer smaller than its structure, stops the run by name; an invalid handle fails with ERROR_INVALID_HANDLE.
-const C_FILE_INFO_EX_HARNESS: &str = r#"
+/// Issue #2893 (kHs Filter): GetFileInformationByHandle answers the BY_HANDLE_FILE_INFORMATION page of the file with the serial number of the volume and
+/// the file id of ss_vfs_file_id (the order in which the files were first asked about). An invalid handle fails with ERROR_INVALID_HANDLE.
+/// The GetFileInformationByHandleEx classes are checked with ss_vfs.c (vfs_family_compliance).
+const C_GET_FILE_INFO_BY_HANDLE_HARNESS: &str = r#"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13890,15 +13938,18 @@ int ss_vfs_file_stat(const char *api, uint64_t h, const void **node, uint32_t *a
     return 0;
 }
 int ss_vfs_file_set_end(const char *api, uint64_t h) { (void)api; (void)h; return 0; }
+void ss_vfs_get_file_information_by_handle_ex(void) { ss_stop("GetFileInformationByHandleEx", "the classes are ss_vfs.c's, not linked here"); }
 
-static uint64_t call_ex(uint64_t h, uint64_t cls, uint64_t out, uint64_t len)
+/* the file id of ss_vfs.c: the order in which the nodes are first asked about */
+uint32_t ss_vfs_file_id(const char *api, const void *node)
 {
-    R[1] = h;
-    R[2] = cls;
-    R[8] = out;
-    R[9] = len;
-    ss_imp_GetFileInformationByHandleEx();
-    return R[0];
+    static const void *seen[4];
+    static unsigned nseen;
+    unsigned i;
+    (void)api;
+    for (i = 0; i < nseen && seen[i] != node; i++) {}
+    if (i == nseen) seen[nseen++] = node;
+    return i + 1;
 }
 
 static uint64_t call_by_handle(uint64_t h, uint64_t out)
@@ -13916,69 +13967,32 @@ static uint64_t rd(const unsigned char *p, unsigned n)
     return v;
 }
 
-int main(int argc, char **argv)
+int main(void)
 {
     unsigned char b[64];
-    const char *mode = argc > 1 ? argv[1] : "";
-
-    if (strcmp(mode, "class") == 0) { memset(b, 0, sizeof b); call_ex(0x10, 2, (uint64_t)(uintptr_t)b, sizeof b); return 0; }
-    if (strcmp(mode, "short") == 0) { memset(b, 0, sizeof b); call_ex(0x10, 0, (uint64_t)(uintptr_t)b, 39); return 0; }
-    if (strcmp(mode, "null") == 0) { call_ex(0x10, 0, 0, 64); return 0; }
 
     memset(b, 0xAA, sizeof b);
-    CHECK(call_ex(0x10, 0, (uint64_t)(uintptr_t)b, 40) == 1);
-    CHECK(rd(b + 0, 8) == 0x1111 && rd(b + 8, 8) == 0x2222 && rd(b + 16, 8) == 0x3333 && rd(b + 24, 8) == 0x3333);
-    CHECK(rd(b + 32, 4) == 0x20);
-    CHECK(b[36] == 0xAA && b[39] == 0xAA);
-
-    memset(b, 0xAA, sizeof b);
-    CHECK(call_ex(0x10, 1, (uint64_t)(uintptr_t)b, 24) == 1);
-    CHECK(rd(b + 0, 8) == 0x100000005ull && rd(b + 8, 8) == 0x100000005ull && rd(b + 16, 4) == 1);
-    CHECK(b[20] == 0 && b[21] == 0 && b[22] == 0xAA);
-    CHECK(call_ex(0x30, 1, (uint64_t)(uintptr_t)b, 24) == 1 && b[21] == 1);
-
-    CHECK(call_ex(0x10, 9, (uint64_t)(uintptr_t)b, 8) == 1);
-    CHECK(rd(b + 0, 4) == 0x20 && rd(b + 4, 4) == 0);
-
-    CHECK(call_ex(0x20, 18, (uint64_t)(uintptr_t)b, 24) == 1);
-    CHECK(rd(b + 0, 8) == 0x464C5601u && rd(b + 8, 8) == 3 && rd(b + 16, 8) == 0);
-    CHECK(call_ex(0x10, 18, (uint64_t)(uintptr_t)b, 24) == 1 && rd(b + 8, 8) == 1);
-
-    CHECK(call_by_handle(0x30, (uint64_t)(uintptr_t)b) == 1);
-    CHECK(rd(b + 48, 4) == 2);
-    CHECK(call_by_handle(0x10, (uint64_t)(uintptr_t)b) == 1 && rd(b + 48, 4) == 1 && rd(b + 44, 4) == 0);
+    CHECK(call_by_handle(0x10, (uint64_t)(uintptr_t)b) == 1);
+    CHECK(rd(b + 0, 4) == 0x20 && rd(b + 4, 8) == 0x1111 && rd(b + 12, 8) == 0x2222 && rd(b + 20, 8) == 0x3333);
+    CHECK(rd(b + 28, 4) == 0x464C5601u && rd(b + 32, 4) == 1 && rd(b + 36, 4) == 5 && rd(b + 40, 4) == 1);
+    CHECK(rd(b + 44, 4) == 0 && rd(b + 48, 4) == 1);
+    CHECK(call_by_handle(0x30, (uint64_t)(uintptr_t)b) == 1 && rd(b + 0, 4) == 0x10 && rd(b + 48, 4) == 2);
+    CHECK(call_by_handle(0x10, (uint64_t)(uintptr_t)b) == 1 && rd(b + 48, 4) == 1);
 
     last_error = 0;
-    CHECK(call_ex(0x99, 0, (uint64_t)(uintptr_t)b, 40) == 0 && last_error == 6);
     CHECK(call_by_handle(0x99, (uint64_t)(uintptr_t)b) == 0 && last_error == 6);
     return 0;
 }
 "#;
 
 #[test]
-fn file_info_by_handle_ex_answers_the_classes_heartcore_asks_about_with_the_handle_file_id() {
-    run_linked_c_harness("file_info_ex", C_FILE_INFO_EX_HARNESS, &["ss_wall_dlg1.c"], "-O0");
-}
-
-#[test]
-fn file_info_by_handle_ex_stops_by_name_for_a_class_or_a_buffer_it_does_not_model() {
-    for mode in ["class", "short", "null"] {
-        let run = run_linked_c_harness_output(
-            &format!("file_info_ex_stop_{mode}"),
-            C_FILE_INFO_EX_HARNESS,
-            &["ss_wall_dlg1.c"],
-            "-O0",
-            &[],
-            &[],
-            &[mode],
-        );
-        let stderr = String::from_utf8_lossy(&run.stderr);
-        assert!(!run.status.success(), "{mode}: the run must stop, stderr:\n{stderr}");
-        assert!(
-            stderr.contains("fle: GetFileInformationByHandleEx"),
-            "{mode}: stderr names GetFileInformationByHandleEx:\n{stderr}"
-        );
-    }
+fn get_file_information_by_handle_answers_the_file_data_with_the_handle_file_id() {
+    run_linked_c_harness(
+        "get_file_info",
+        C_GET_FILE_INFO_BY_HANDLE_HARNESS,
+        &["ss_wall_dlg1.c"],
+        "-O0",
+    );
 }
 
 /// PIN-04: the unwinder's image table (ss_seh.c) holds every mapped image: 1100 PE images (the exe and the 512 real modules, and the plugin images after them,
