@@ -7942,14 +7942,15 @@ static void scenario_cs_holder_gets_its_share(void)
 
         if (iterations < lo) lo = iterations;
         if (iterations > hi) hi = iterations;
+        fprintf(stderr, "cs-holder: spinner %u ran %llu loop iterations while the waiter waited\n", i, (unsigned long long)iterations);
     }
-    CHECK(lo > 0);
-    CHECK(hi - lo <= 1u);
     cs_owner = -1;
     cs_done = 1;
     ratio = waited_ms / cs_holder_ms;
     fprintf(stderr, "cs-holder: the waiter had the section after %.1f ms of fake wall time; the holder had %.1f ms of processor time (ratio %.2f, limit %.1f); the spinners ran %llu..%llu loop iterations\n",
             waited_ms, cs_holder_ms, ratio, CS_MAX_RATIO, (unsigned long long)lo, (unsigned long long)hi);
+    CHECK(lo > 0);
+    CHECK(hi - lo <= 1u);
     CHECK(ratio <= CS_MAX_RATIO);
     for (waits = 0; !all_done && waits < 100000u; waits++) {
         all_done = 1;
@@ -8106,6 +8107,31 @@ static void scenario_spin_deep_yields_after_the_long_spin(void)
     CHECK(st.spins == 1 && st.spins_deep == 1);
 }
 
+/* Issue #3451: a spinner is a thread that has run SS_SPIN_RUN_THRESHOLD loop slices in a row (ss_thread_is_spinner). The main thread runs the loop slices without progress, and each step
+ * is checked: the flag is on at the threshold, off after a progress slice, off right after a wait, and on again only after the threshold is reached once more. */
+static void scenario_spin_run_counts_the_loop_slices(void)
+{
+    unsigned k;
+    int at_threshold, after_progress, after_wait, below_again, at_again;
+
+    for (k = 0; k < SS_SPIN_RUN_THRESHOLD; k++) ss_loop_slice();
+    at_threshold = ss_thread_is_spinner(0);
+    ss_progress_slice();
+    after_progress = ss_thread_is_spinner(0);
+    (void)ss_thread_spawn(idle_body, 0);
+    for (k = 0; k < SS_SPIN_RUN_THRESHOLD; k++) ss_loop_slice();
+    CHECK(ss_thread_is_spinner(0));
+    ss_thread_sleep("the spinner waits", 1);
+    after_wait = ss_thread_is_spinner(0);
+    for (k = 1; k < SS_SPIN_RUN_THRESHOLD; k++) ss_loop_slice();
+    below_again = ss_thread_is_spinner(0);
+    ss_loop_slice();
+    at_again = ss_thread_is_spinner(0);
+    printf("spin-run: threshold %u; spinner at the threshold %d, after a progress slice %d, right after a wait %d, below the threshold again %d, at the threshold again %d\n",
+           SS_SPIN_RUN_THRESHOLD, at_threshold, after_progress, after_wait, below_again, at_again);
+    CHECK(at_threshold == 1 && after_progress == 0 && after_wait == 0 && below_again == 0 && at_again == 1);
+}
+
 /* Issue #2515: the first thread ends the process, by ExitThread or by the end of a program thread that resolves to the first thread. Both are exit requests: they reach
  * ss_stop_process_end (never ss_stop, which a plugin call catches), so the run ends with the stop line that names the call. */
 static void scenario_first_thread_exit_ends_the_process(void)
@@ -8142,6 +8168,7 @@ int main(int argc, char **argv)
     else if (argc == 2 && strcmp(argv[1], "boot-sched-cs-holder-ready") == 0) scenario_boot_sched_names_the_ready_holder();
     else if (argc == 2 && strcmp(argv[1], "spin-keeps-loop-interval") == 0) scenario_spin_keeps_the_loop_interval();
     else if (argc == 2 && strcmp(argv[1], "spin-deep-yields-after-the-long-spin") == 0) scenario_spin_deep_yields_after_the_long_spin();
+    else if (argc == 2 && strcmp(argv[1], "spin-run-counts-the-loop-slices") == 0) scenario_spin_run_counts_the_loop_slices();
     else if (argc == 2 && strcmp(argv[1], "first-thread-exit") == 0) scenario_first_thread_exit_ends_the_process();
     else if (argc == 2 && strcmp(argv[1], "first-thread-end-running") == 0) scenario_first_thread_end_running_ends_the_process();
     else return 2;
@@ -9032,6 +9059,26 @@ fn critical_section_holder_keeps_its_share_while_a_thread_waits_for_it() {
 fn spin_tick_keeps_the_loop_interval_and_yields_after_the_deep_spin() {
     run_native_thread_harness("spin_interval", "spin-keeps-loop-interval");
     run_native_thread_harness("spin_deep", "spin-deep-yields-after-the-long-spin");
+}
+
+/// Issue #3451: a thread is a spinner after SS_SPIN_RUN_THRESHOLD loop slices in a row (ss_thread_is_spinner). A progress slice ends the run, and so does a wait: after the
+/// wait the run counts from 0 again, so the flag stays off until the threshold is reached once more.
+#[test]
+fn spin_run_counts_the_loop_slices_until_a_progress_slice_or_a_wait() {
+    let run = run_native_thread_harness_output("spin_run", "spin-run-counts-the-loop-slices");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success(),
+        "the spin run count failed (status {:?}):\nstdout:\n{stdout}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stderr),
+    );
+    assert!(
+        stdout.contains(
+            "spin-run: threshold 4; spinner at the threshold 1, after a progress slice 0, right after a wait 0, below the threshold again 0, at the threshold again 1"
+        ),
+        "the spin run steps do not match:\n{stdout}",
+    );
 }
 
 /// Issue #2515 (PIN-04): the ExitThread of the first thread and the end of a program thread that resolves to the first thread end the process. Both reach
