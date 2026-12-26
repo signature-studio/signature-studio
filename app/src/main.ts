@@ -1,6 +1,7 @@
 // Page entry: loads the bundle (/assets/manifest.json), shows the start-up stages, progress and errors, starts the engine Worker and shows the engine's desktop on its one canvas. The page has no URL parameters (decision 0243).
 import './style.css';
 import { attachDesktopInput } from './input/pointer.ts';
+import { attachDesktopDrop } from './input/drop.ts';
 import { DetachedDesktop } from './engine/detached-window.ts';
 import type { DetachedWindowInfo } from './engine/detached-report.ts';
 import { suppressContextMenu } from './input/context-menu.ts';
@@ -886,6 +887,17 @@ attachDesktopInput($('desktop'), {
   enabled: inputEnabled,
   sendTab: () => false,
   onRaw: sendRaw,
+  rect: () => view.rect(),
+  screen: () => view.screenSize,
+});
+attachDesktopDrop($('desktop'), {
+  enabled: inputEnabled,
+  dropFiles: (x, y, names) => {
+    // a dropped file can change the open project (a sample into the channel rack), so it is a possible edit, as a press in the engine is (WEB-05)
+    projectEdits.edited();
+    syncLeaveGuard();
+    client.dropFiles(x, y, names);
+  },
   rect: () => view.rect(),
   screen: () => view.screenSize,
 });
