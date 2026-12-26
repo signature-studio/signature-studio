@@ -390,6 +390,25 @@ int ss_win_api_trace_on(void) { return api_trace; }
 /* Issue #1550 (trace only): the guest return address of the import being run (R[4] points at it; 0 with no guest stack), so that a line names the guest code that asks */
 static uint64_t trace_ra(void) { return R[4] != 0 ? ss_ld(R[4], 8) : 0; }
 
+/* Issue #3434 (trace only): the title that the window table keeps for entry i, the end of a window-API line: " title n=<units> units=<hex units>", the first
+ * TITLE_TRACE_UNITS units (a longer title is marked truncated), or " title none" when i < 0. The title is read from the table, never from guest memory. */
+#define TITLE_TRACE_UNITS 256u
+static void trace_title(int64_t i)
+{
+    uint16_t n, shown, k;
+
+    if (i < 0) {
+        fprintf(stderr, " title none\n");
+        return;
+    }
+    n = tab[i].text_len;
+    shown = n < TITLE_TRACE_UNITS ? n : TITLE_TRACE_UNITS;
+    fprintf(stderr, " title n=%u units=", (unsigned)n);
+    for (k = 0; k < shown; k++) fprintf(stderr, "%s%04x", k ? " " : "", (unsigned)tab[i].text[k]);
+    if (shown < n) fprintf(stderr, " truncated (%u of %u units)", (unsigned)shown, (unsigned)n);
+    fprintf(stderr, "\n");
+}
+
 /* C-6 (#1346): the pointer path in the same trace. The messages named here (the mouse, the cursor, the capture, the focus and the hit test) are written by call_wndproc before and after the
  * window procedure runs, and by ss_input_defproc when DefWindowProc answers them. A message that is not named here is not written. */
 static const char *trace_msg_name(uint32_t msg)
@@ -1639,7 +1658,7 @@ void ss_imp_CreateWindowExW(void)
 {
     static const char api[] = "CreateWindowExW";
     uint32_t ex = (uint32_t)R[1], style = (uint32_t)R[9];
-    uint64_t classname = R[2], wname = R[8], sp = R[4];
+    uint64_t classname = R[2], wname = R[8], sp = R[4], ra = api_trace ? trace_ra() : 0;
     uint32_t x = (uint32_t)ss_arg(5), y = (uint32_t)ss_arg(6), cx = (uint32_t)ss_arg(7), cy = (uint32_t)ss_arg(8);
     uint64_t parent = ss_arg(9), menu = ss_arg(10), hinst = ss_arg(11), param = ss_arg(12);
     uint64_t wndproc = 0, h, rect, cs, r;
@@ -1871,7 +1890,10 @@ void ss_imp_CreateWindowExW(void)
         (void)call_wndproc(api, tab[idx].wndproc, h, SS_WM_SHOWWINDOW, 1, 0);
         note_visibility_changed();
     }
-    if (api_trace) fprintf(stderr, "window-api: CreateWindowExW %#" PRIx64 " ex=%#x style=%#x parent=%#" PRIx64 " x=%d y=%d cx=%d cy=%d\n", h, ex, style, parent, (int32_t)x, (int32_t)y, (int32_t)cx, (int32_t)cy);
+    if (api_trace) {
+        fprintf(stderr, "window-api: CreateWindowExW %#" PRIx64 " ex=%#x style=%#x parent=%#" PRIx64 " x=%d y=%d cx=%d cy=%d ra=%#" PRIx64, h, ex, style, parent, (int32_t)x, (int32_t)y, (int32_t)cx, (int32_t)cy, ra);
+        trace_title((int64_t)idx);
+    }
     R[0] = h;
 }
 
@@ -2027,7 +2049,7 @@ void ss_imp_GetWindowLongPtrW(void)
 void ss_imp_SetWindowTextW(void)
 {
     static const char api[] = "SetWindowTextW";
-    uint64_t h = R[1], lp = R[2];
+    uint64_t h = R[1], lp = R[2], ra = api_trace ? trace_ra() : 0;
     int64_t i;
 
     ss_win_check_thread(api);
@@ -2038,6 +2060,12 @@ void ss_imp_SetWindowTextW(void)
     }
     callwndproc_hooks(i, h, SS_WM_SETTEXT, 0, lp);
     R[0] = call_wndproc(api, tab[i].wndproc, h, SS_WM_SETTEXT, 0, lp);
+    /* Issue #3434 (trace only): the title after the call, the one the window keeps (the default processing of WM_SETTEXT, the DefWindowProcW line above, sets it). The text
+     * at lParam is not read here: a read of guest memory that the window does not read would change the run with the trace on. */
+    if (api_trace) {
+        fprintf(stderr, "window-api: SetWindowTextW %#" PRIx64 " index=%lld ra=%#" PRIx64, h, (long long)i, ra);
+        trace_title(i);
+    }
 }
 
 /* user32!DefWindowProcW: LRESULT f(HWND hWnd rcx, UINT Msg rdx, WPARAM wParam r8, LPARAM lParam r9). Learn: "Calls the default
@@ -2097,6 +2125,10 @@ void ss_imp_DefWindowProcW(void)
         }
         tab[wi].text[n] = 0;
         tab[wi].text_len = n;
+        if (api_trace) {
+            fprintf(stderr, "window-api: DefWindowProcW %#" PRIx64 " msg=WM_SETTEXT index=%lld ra=%#" PRIx64, h, (long long)wi, trace_ra());   /* Issue #3434 */
+            trace_title(wi);
+        }
         R[0] = 1;
         return;
     }
@@ -5746,7 +5778,10 @@ void ss_imp_DestroyWindow(void)
     static const char api[] = "DestroyWindow";
     int64_t i = win_arg(R[1]);
 
-    if (api_trace) fprintf(stderr, "window-api: DestroyWindow %#" PRIx64 " index=%lld ra=%#" PRIx64 "\n", R[1], (long long)i, trace_ra());   /* Issue #1409: the close (trace line only) */
+    if (api_trace) {   /* Issue #1409: the close (trace line only); Issue #3434: the title of the window that is destroyed */
+        fprintf(stderr, "window-api: DestroyWindow %#" PRIx64 " index=%lld ra=%#" PRIx64, R[1], (long long)i, trace_ra());
+        trace_title(i);
+    }
 
     ss_win_check_thread(api);
     if (i < 0) return;
@@ -8848,6 +8883,10 @@ void ss_win_host_set_text(uint64_t h, const uint16_t *s)
     tab[i].text[n] = 0;
     tab[i].text_len = n;
     ss_win_table_end();
+    if (api_trace) {
+        fprintf(stderr, "window-api: ss_win_host_set_text %#" PRIx64 " index=%lld ra=%#" PRIx64, h, (long long)i, trace_ra());
+        trace_title(i);
+    }
 }
 
 /* Issue #2566: the keyboard focus of a window of the table, given the way SetFocus gives it (the window is activated first, then it gets WM_KILLFOCUS / WM_SETFOCUS), for the box (ss_wall_ia2.c). A window that is not live,
