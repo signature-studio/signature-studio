@@ -93,8 +93,11 @@ fn flag_values(args: &[String], flag: &str) -> Vec<String> {
 
 struct ModMeta {
     pe_filename: String,
+    /// The file name of the module (`avutil-56.dll`), as the imports of the link name it; empty for a module without a source path.
+    dll: String,
     base: u64,
     size_of_image: u64,
+    exports: Vec<ss_pe::Export>,
     hooks: Vec<ss_wasmgen::hooks::HookPoint>,
     swaps: Vec<(u64, String)>,
     hles: Vec<(u64, String)>,
@@ -103,6 +106,8 @@ struct ModMeta {
     data_slots: Vec<(u64, String)>,
     /// Static imports with no IAT row: neither the name nor the ordinal (`#<n>`) has a row in the table.
     skipped_imports: usize,
+    /// The IAT slot VA, the DLL and the API (`#<n>` for an ordinal) of each import of `skipped_imports`.
+    unanswered: Vec<(u64, String, String)>,
     /// Delay-loaded imports; gen-tables emits no IAT row for them.
     delay_imports: usize,
     /// The image has except landings (ss_decode::seh): its SEH bodies are dispatched through `direct_seh_body_<name>` (hybrid.rs).
@@ -141,6 +146,7 @@ fn inspect_pe(pe_filename: String, bytes: &[u8], args: &[String]) -> Result<ModM
     let mut iat_rows = Vec::new();
     let mut data_slots = Vec::new();
     let mut skipped_imports = 0usize;
+    let mut unanswered = Vec::new();
     match pe.imports() {
         Ok(imps) => {
             for imp in imps {
@@ -156,13 +162,23 @@ fn inspect_pe(pe_filename: String, bytes: &[u8], args: &[String]) -> Result<ModM
                     ) {
                         (Some((fn_name, _)), _) => iat_rows.push((ent.iat_va, fn_name.to_string())),
                         (None, Some(object)) => data_slots.push((ent.iat_va, object.to_string())),
-                        (None, None) => skipped_imports += 1,
+                        (None, None) => {
+                            skipped_imports += 1;
+                            unanswered.push((ent.iat_va, imp.dll.to_string(), api));
+                        }
                     }
                 }
             }
         }
         Err(e) => eprintln!("warning: {pe_filename}: static imports not read ({e}); no IAT rows for this image"),
     }
+    let exports = match pe.exports() {
+        Ok(exports) => exports,
+        Err(e) => {
+            eprintln!("warning: {pe_filename}: export table not read ({e}); no import binds to this image");
+            Vec::new()
+        }
+    };
     let delay_imports = match pe.delay_imports() {
         Ok(dl) => dl.iter().map(|imp| imp.entries.len()).sum(),
         Err(e) => {
@@ -177,14 +193,17 @@ fn inspect_pe(pe_filename: String, bytes: &[u8], args: &[String]) -> Result<ModM
     let seh_landings = !seh.by_func.is_empty();
     Ok(ModMeta {
         pe_filename,
+        dll: String::new(),
         base,
         size_of_image,
+        exports,
         hooks,
         swaps,
         hles,
         iat_rows,
         data_slots,
         skipped_imports,
+        unanswered,
         delay_imports,
         seh_landings,
     })
@@ -279,7 +298,10 @@ fn run(argv: &[String]) -> Result<(), String> {
                         .and_then(|data| ss_pe::rebase::rebase(&data, m.base).map_err(|e| format!("{src}: {e}")))
                         .and_then(|(bytes, _)| {
                             fs::write(&dst, &bytes).map_err(|e| format!("{dst}: {e}"))?;
-                            inspect_pe(pe_name, &bytes, &m.args)
+                            inspect_pe(pe_name, &bytes, &m.args).map(|meta| ModMeta {
+                                dll: ss_wasmgen::link_exports::file_name(&m.src).to_string(),
+                                ..meta
+                            })
                         })
                 };
                 match res {
@@ -311,6 +333,25 @@ fn run(argv: &[String]) -> Result<(), String> {
     eprintln!(
         "gen-tables: {skipped} static imports without an IAT row (no table row for the name or the ordinal), {delayed} delay-loaded imports without an IAT row; `ss-wasmgen audit-imports` lists them"
     );
+    let link: Vec<ss_wasmgen::link_exports::LinkModule> = metas
+        .iter()
+        .skip(1)
+        .map(|m| ss_wasmgen::link_exports::LinkModule {
+            dll: &m.dll,
+            base: m.base,
+            exports: &m.exports,
+        })
+        .collect();
+    let unanswered: Vec<(u64, &str, &str)> = metas
+        .iter()
+        .flat_map(|m| &m.unanswered)
+        .map(|(va, dll, api)| (*va, dll.as_str(), api.as_str()))
+        .collect();
+    let iat_binds = ss_wasmgen::link_exports::bind_rows(&link, &unanswered);
+    eprintln!(
+        "gen-tables: {} unanswered imports dispatch to an export of a real module of the link; {} name a real module that does not export them (their rows stop by name)",
+        iat_binds.bound, iat_binds.stopped
+    );
 
     // Collect dispatch table rows: swap entries + extra rows + response table pseudo-VAs.
     let mut rows: BTreeMap<u64, String> = BTreeMap::new();
@@ -332,6 +373,9 @@ fn run(argv: &[String]) -> Result<(), String> {
         for &(va, ref object) in &m.data_slots {
             data_slots.entry(va).or_insert_with(|| object.clone());
         }
+    }
+    for (va, sym) in &iat_binds.rows {
+        rows.entry(*va).or_insert_with(|| sym.clone());
     }
     // Parse extra rows (fruity_host_slot0..2)
     let extra_text = fs::read_to_string(&extra_rows_path).map_err(|e| format!("{extra_rows_path}: {e}"))?;
@@ -420,6 +464,8 @@ fn run(argv: &[String]) -> Result<(), String> {
     s += &resp_block;
     s += "\n\n";
     s += &data_slot_table(&data_slots);
+    s += "\n";
+    s += &iat_binds.defs;
     s += "\n";
 
     // Inline hook point registrations for ALL hooked modules (core + plugins)

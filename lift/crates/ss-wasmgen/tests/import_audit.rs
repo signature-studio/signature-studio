@@ -539,3 +539,200 @@ fn every_row_keeps_its_table_position_and_its_pseudo_va() {
         assert!(line.contains(&entry), "row {k}: {line}");
     }
 }
+
+/// Issue #3403: an import whose DLL is a real module of the link is bound to that module's export (base + RVA), by name or by ordinal. The rule reads
+/// the DLL name and the export table only: the same export under another DLL name binds the same way, and no name of a DLL is special.
+#[test]
+fn an_import_of_a_real_module_of_the_link_is_bound_to_its_export() {
+    use ss_pe::Export;
+    use ss_wasmgen::link_exports::{bind, Binding, LinkModule};
+
+    let export = |name: &str, ordinal: u32, rva: u32| Export {
+        name: Some(name.to_string()),
+        ordinal,
+        rva,
+        va: 0,
+        forwarder: None,
+    };
+    let first = [export("av_frame_alloc", 171, 0xaa00), export("av_free", 172, 0x1000)];
+    let second = [export("av_frame_alloc", 171, 0xaa00)];
+    let link = [
+        LinkModule {
+            dll: "lib-a.dll",
+            base: 0x1_0000_0000,
+            exports: &first,
+        },
+        LinkModule {
+            dll: "made-up.dll",
+            base: 0x2_0000_0000,
+            exports: &second,
+        },
+    ];
+
+    assert_eq!(
+        bind(&link, "lib-a.dll", "av_frame_alloc"),
+        Some(Binding::Export(0x1_0000_0000 + 0xaa00))
+    );
+    assert_eq!(
+        bind(&link, "LIB-A.DLL", "av_free"),
+        Some(Binding::Export(0x1_0000_1000))
+    );
+    assert_eq!(bind(&link, "lib-a.dll", "#172"), Some(Binding::Export(0x1_0000_1000)));
+    assert_eq!(
+        bind(&link, "made-up.dll", "av_frame_alloc"),
+        Some(Binding::Export(0x2_0000_0000 + 0xaa00))
+    );
+}
+
+/// Issue #3403 (c): an import whose DLL is a real module of the link but whose export the module does not have (a name, an ordinal, or a forwarder that is
+/// not followed) is Missing; an import of a DLL that is no real module of the link is no binding (None), and the caller keeps it as before.
+#[test]
+fn an_import_without_its_export_in_a_real_module_is_missing_and_other_dlls_are_no_binding() {
+    use ss_pe::Export;
+    use ss_wasmgen::link_exports::{bind, Binding, LinkModule};
+
+    let exports = [
+        Export {
+            name: Some("av_free".to_string()),
+            ordinal: 1,
+            rva: 0x1000,
+            va: 0,
+            forwarder: None,
+        },
+        Export {
+            name: Some("av_forwarded".to_string()),
+            ordinal: 2,
+            rva: 0x9000,
+            va: 0,
+            forwarder: Some("lib-b.Target".to_string()),
+        },
+    ];
+    let link = [LinkModule {
+        dll: "lib-a.dll",
+        base: 0x1_0000_0000,
+        exports: &exports,
+    }];
+
+    assert_eq!(bind(&link, "lib-a.dll", "av_missing"), Some(Binding::Missing));
+    assert_eq!(bind(&link, "lib-a.dll", "#3"), Some(Binding::Missing));
+    assert_eq!(bind(&link, "lib-a.dll", "#x"), Some(Binding::Missing));
+    assert_eq!(bind(&link, "lib-a.dll", "av_forwarded"), Some(Binding::Missing));
+    assert_eq!(bind(&link, "lib-c.dll", "av_free"), None);
+    assert_eq!(bind(&[], "lib-a.dll", "av_free"), None);
+}
+
+/// Issue #3403 (a)(b): an unanswered import that names a real module gets the row of its IAT slot, and the row's function dispatches the export's VA
+/// (base + RVA). The DLL name is only the key of the lookup: the same export under another real module's name gets the same row, with that module's base.
+#[test]
+fn an_unanswered_import_of_a_real_module_is_a_row_that_dispatches_the_export() {
+    use ss_pe::Export;
+    use ss_wasmgen::link_exports::{bind_rows, LinkModule};
+
+    let export = |name: &str, ordinal: u32, rva: u32| Export {
+        name: Some(name.to_string()),
+        ordinal,
+        rva,
+        va: 0,
+        forwarder: None,
+    };
+    let first = [export("av_frame_alloc", 171, 0xaa00)];
+    let second = [export("av_frame_alloc", 171, 0xaa00)];
+    let link = [
+        LinkModule {
+            dll: "lib-a.dll",
+            base: 0x1_0000_0000,
+            exports: &first,
+        },
+        LinkModule {
+            dll: "made-up.dll",
+            base: 0x2_0000_0000,
+            exports: &second,
+        },
+    ];
+    let unanswered = [
+        (0x1_4000_1000u64, "lib-a.dll", "av_frame_alloc"),
+        (0x1_4000_1008u64, "MADE-UP.DLL", "av_frame_alloc"),
+        (0x1_4000_1010u64, "lib-c.dll", "av_frame_alloc"),
+    ];
+    let rows = bind_rows(&link, &unanswered);
+    assert_eq!(
+        rows.rows,
+        [
+            (0x1_4000_1000, "ss_iat_row_140001000".to_string()),
+            (0x1_4000_1008, "ss_iat_row_140001008".to_string()),
+        ]
+    );
+    assert_eq!(
+        rows.defs,
+        "void ss_iat_row_140001000(void) { ss_dispatch(UINT64_C(0x10000aa00)); }\n\
+         void ss_iat_row_140001008(void) { ss_dispatch(UINT64_C(0x20000aa00)); }\n"
+    );
+    assert_eq!((rows.bound, rows.stopped), (2, 0));
+}
+
+/// Issue #3403 (c): an unanswered import that names a real module without the export (a name, an ordinal, or a forwarder that is not followed) keeps its row,
+/// and the row stops by the import's name as ss_import_stop does. An import of a DLL that is no real module of the link gets no row.
+#[test]
+fn an_unanswered_import_without_its_export_in_a_real_module_stops_by_its_name() {
+    use ss_pe::Export;
+    use ss_wasmgen::link_exports::{bind_rows, LinkModule};
+
+    let exports = [
+        Export {
+            name: Some("av_free".to_string()),
+            ordinal: 1,
+            rva: 0x1000,
+            va: 0,
+            forwarder: None,
+        },
+        Export {
+            name: Some("av_forwarded".to_string()),
+            ordinal: 2,
+            rva: 0x9000,
+            va: 0,
+            forwarder: Some("lib-b.Target".to_string()),
+        },
+    ];
+    let link = [LinkModule {
+        dll: "lib-a.dll",
+        base: 0x1_0000_0000,
+        exports: &exports,
+    }];
+    let unanswered = [
+        (0x1_4000_2000u64, "lib-a.dll", "av_missing"),
+        (0x1_4000_2008u64, "lib-a.dll", "#3"),
+        (0x1_4000_2010u64, "lib-a.dll", "av_forwarded"),
+        (0x1_4000_2018u64, "lib-c.dll", "av_free"),
+    ];
+    let rows = bind_rows(&link, &unanswered);
+    assert_eq!(rows.rows.len(), 3);
+    assert_eq!((rows.bound, rows.stopped), (0, 3));
+    assert!(rows
+        .defs
+        .contains("void ss_iat_row_140002000(void) { ss_import_stop(\"lib-a.dll!av_missing\"); }\n"));
+    assert!(rows
+        .defs
+        .contains("void ss_iat_row_140002008(void) { ss_import_stop(\"lib-a.dll!#3\"); }\n"));
+    assert!(rows
+        .defs
+        .contains("void ss_iat_row_140002010(void) { ss_import_stop(\"lib-a.dll!av_forwarded\"); }\n"));
+    assert!(!rows.defs.contains("ss_iat_row_140002018"), "{}", rows.defs);
+}
+
+/// The name that a stop row gives in C is a C string: a quote in the DLL name is escaped.
+#[test]
+fn a_stop_row_names_the_import_as_a_c_string() {
+    use ss_wasmgen::link_exports::{bind_rows, LinkModule};
+
+    let link = [LinkModule {
+        dll: "odd\"name.dll",
+        base: 0x1_0000_0000,
+        exports: &[],
+    }];
+    let rows = bind_rows(&link, &[(0x1_4000_3000u64, "odd\"name.dll", "x")]);
+    assert!(
+        rows.defs.contains("ss_import_stop(\"odd\\\"name.dll!x\")"),
+        "{}",
+        rows.defs
+    );
+}

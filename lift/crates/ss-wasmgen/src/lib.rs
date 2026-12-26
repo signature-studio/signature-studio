@@ -13,6 +13,7 @@ pub mod fx;
 pub mod hooks;
 pub mod imports_table;
 pub mod ir;
+pub mod link_exports;
 pub mod locshare;
 pub mod lower;
 pub mod pres;
