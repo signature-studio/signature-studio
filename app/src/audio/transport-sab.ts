@@ -1,5 +1,5 @@
 // The engine's side of the audio SharedArrayBuffer transport, shared by the main Worker (engine/wasm-runtime.ts) and the dedicated OS Worker (engine/pthread-worker.ts). Both write the same ring with the same cursors and counters, so both run this code.
-// A frame the output has already passed is skipped (W.SKIPPED_FRAMES). A frame between the write cursor and the position published is not published in time: while the output is playing it is written as silence and counted (W.GAP_FRAMES); while it is not, the write cursor only moves and the frames are flagged as holes (markRange), so the worklet counts them when the output plays them after the start (decision 0175, S-ur-hole). Both counters are read by the page's telemetry from the SAB, whichever thread wrote them.
+// A frame the output has already passed is skipped (W.SKIPPED_FRAMES). A frame between the write cursor and the position published is not published in time and is flagged as a hole (markRange) in either state, so the worklet counts it as an underrun when the output plays it (decision 0175, S-ur-hole). While the output is playing it is also written as silence and counted in W.GAP_FRAMES; while it is not, the write cursor only moves. Both counters are read by the page's telemetry from the SAB, whichever thread wrote them.
 import { IN_W, IN_WORDS, STATE_PLAYING, W, WORDS } from './ring-layout.ts';
 
 export interface AudioSabInit {
@@ -239,7 +239,7 @@ function begin(A: AudioSabState, first: number, n: number): number {
 function fillGap(A: AudioSabState, at: number): void {
   const missing = at - A.wr;
   Atomics.add(A.h, W.GAP_FRAMES, missing);
-  markRange(A, A.wr, missing, 0);
+  markRange(A, A.wr, missing, 1);
   const g = Math.min(missing, A.cap);
   const gStart = (at - g) & A.mask;
   const gFirst = Math.min(g, A.cap - gStart);
@@ -247,7 +247,7 @@ function fillGap(A: AudioSabState, at: number): void {
   if (gFirst < g) A.d.fill(0, 0, (g - gFirst) * 2);
 }
 
-/** sets the hole flag of the `len` frames from `from` (modulo the ring). 1 marks frames the engine skipped while the device was not playing (never written: the output would play stale ring content there, uncounted before S-ur-hole); 0 marks frames the engine wrote since, silence included */
+/** sets the hole flag of the `len` frames from `from` (modulo the ring). 1 marks frames the engine did not publish in time: skipped while the device was not playing (never written: the output would play stale ring content there), or filled with silence while it was playing (the gap of fillGap; the output plays the silence, and it is an underrun all the same). The worklet counts a hole the output plays (S-ur-hole). 0 marks frames the engine wrote since */
 export function markRange(A: AudioSabState, from: number, len: number, v: 0 | 1): void {
   if (len <= 0) return;
   if (len >= A.cap) {
