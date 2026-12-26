@@ -1126,3 +1126,8 @@ user32.dll LoadImageA ss_imp_LoadImageA
 # Issue #3391 (Type-B B1-3a, runtime/ss_vcruntime.c): the MSVC x64 run-time type information that no row answered before (__RTDynamicCast is the row of Issue #2915). Appended LAST (decision 0015: append only).
 vcruntime140.dll __RTtypeid ss_imp___RTtypeid
 vcruntime140.dll __RTCastToVoid ss_imp___RTCastToVoid
+# Issue #3389 (the vertex array objects of opengl32, runtime/ss_opengl.c): appended after every row above, so the pseudo-VAs of the earlier rows do not move.
+opengl32.dll glGenVertexArrays ss_imp_glGenVertexArrays
+opengl32.dll glBindVertexArray ss_imp_glBindVertexArray
+opengl32.dll glDeleteVertexArrays ss_imp_glDeleteVertexArrays
+opengl32.dll glIsVertexArray ss_imp_glIsVertexArray

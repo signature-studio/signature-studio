@@ -13,6 +13,7 @@ const BUFFER = 1;
 const TEXTURE = 2;
 const SHADER = 3;
 const PROGRAM = 4;
+const VERTEX_ARRAY = 5;
 const MAX_INPUT_BYTES = 64 * 1024 * 1024;
 const MAX_LIVE_RECORDS = 65536;
 const MAX_PICTURE_RECORDS = 2048;
@@ -53,6 +54,14 @@ interface Resource {
   shed?: Set<number>;
 }
 
+/** One guest vertex array (name 0: the default one, which has no create node). Its nodes depend on the bind that was current when they were recorded. */
+interface VertexArray {
+  create?: Node;
+  state: Map<string, Node>;
+  /** The buffer that each attribute reads, by index. */
+  attributes: Map<number, number>;
+}
+
 interface Picture {
   records: Node[];
   dirty: number;
@@ -64,7 +73,8 @@ interface Context {
   anchor: Node;
   state: Map<string, Node>;
   objects: Map<number, Resource>;
-  attributes: Map<number, number>;
+  /** The guest vertex arrays of the context, by name. They are not shared (wglShareLists shares only objects). */
+  arrays: Map<number, VertexArray>;
   pictures: [Picture, Picture];
   back: 0 | 1;
   drawn: boolean;
@@ -75,6 +85,10 @@ interface Context {
 
 function picture(): Picture {
   return { records: [], dirty: 0, complete: true, size: '' };
+}
+
+function vertexArray(create?: Node): VertexArray {
+  return { create, state: new Map(), attributes: new Map() };
 }
 
 /** A history dependency is kept only if a live value or a recoverable picture still needs it. */
@@ -167,6 +181,10 @@ export class GlRecovery {
     for (const st of this.contexts.values()) {
       groups.add(st.objects);
       todo.push(st.anchor, ...st.state.values());
+      for (const array of st.arrays.values()) {
+        if (array.create) todo.push(array.create);
+        todo.push(...array.state.values());
+      }
       for (const p of st.pictures) todo.push(...p.records);
     }
     for (const group of groups) for (const obj of group.values()) this.resourceRoots(obj, todo);
@@ -268,13 +286,18 @@ export class GlRecovery {
         input,
       };
     };
+    // A bind of the default array (name 0), recorded as a bind rather than as this DELETE: GlBridge makes it current when the bound array is deleted.
+    const bindDefaultArray = (): Node => {
+      const node = save([], undefined, Uint32Array.of(0));
+      return { ...node, record: { ...node.record, op: gl.GL_OP_BIND_VERTEX_ARRAY } };
+    };
     if (op === gl.GL_OP_CONTEXT_CREATE) {
       if (!ctx || st) throw new Error(`unexpected GL context creation: ${ctx}`);
       this.contexts.set(ctx, {
         anchor: save(),
         state: new Map(),
         objects: new Map(),
-        attributes: new Map(),
+        arrays: new Map([[0, vertexArray()]]),
         pictures: [picture(), picture()],
         back: 0,
         drawn: false,
@@ -285,7 +308,11 @@ export class GlRecovery {
     }
     if (!st) throw new Error(`missing GL context ${ctx} in recovery stream`);
     const state = st.state;
-    const bindBuffer = (target: number): Node | undefined => state.get(`buffer:${target}`);
+    const current = state.get('vertexArray');
+    const array = st.arrays.get(current?.record.args[0] ?? 0);
+    // The element buffer is vertex array state (the bridge binds it on the bound array), so it is read from that array.
+    const bindBuffer = (target: number): Node | undefined =>
+      target === ELEMENT ? array?.state.get(`buffer:${ELEMENT}`) : state.get(`buffer:${target}`);
     const active = state.get('active');
     const texture = state.get(`texture:${active?.record.args[0] ?? 0}`);
     const program = state.get('program');
@@ -334,23 +361,39 @@ export class GlRecovery {
           state.set(`cap:${a(0)}`, save());
         return;
       case gl.GL_OP_NEW:
-        st.objects.set(a(1), { create: save(), state: new Map() });
+        if (a(0) === VERTEX_ARRAY) st.arrays.set(a(1), vertexArray(save()));
+        else st.objects.set(a(1), { create: save(), state: new Map() });
         return;
       case gl.GL_OP_DELETE: {
+        if (a(0) === VERTEX_ARRAY) {
+          const deleted = st.arrays.get(a(1));
+          if (!deleted?.create) return;
+          this.deletions.set(deleted.create, save());
+          st.arrays.delete(a(1));
+          if (current?.record.args[0] === a(1)) state.set('vertexArray', bindDefaultArray());
+          return;
+        }
         const obj = object(a(1));
         if (obj?.create.record.args[0] !== a(0)) return;
         this.deletions.set(obj.create, save());
         st.objects.delete(a(1));
         return;
       }
+      case gl.GL_OP_BIND_VERTEX_ARRAY:
+        state.set('vertexArray', save([st.arrays.get(a(0))?.create]));
+        return;
       case gl.GL_OP_BIND_BUFFER:
-        state.set(`buffer:${a(0)}`, save([object(a(1))?.create]));
+        if (a(0) === ELEMENT) array?.state.set(`buffer:${ELEMENT}`, save([object(a(1))?.create, current]));
+        else state.set(`buffer:${a(0)}`, save([object(a(1))?.create]));
         return;
       case gl.GL_OP_BUFFER_DATA: {
         const binding = bindBuffer(a(0));
         const obj = object(binding?.record.args[1], BUFFER);
         if (obj) {
-          obj.state.set('data', save([binding], a(3) === NO_DATA ? undefined : getInput()));
+          obj.state.set(
+            'data',
+            save([binding, a(0) === ELEMENT ? current : undefined], a(3) === NO_DATA ? undefined : getInput()),
+          );
           obj.drawVersion = undefined;
         }
         return;
@@ -478,12 +521,12 @@ export class GlRecovery {
       }
       case gl.GL_OP_ATTRIB_POINTER: {
         const binding = bindBuffer(ARRAY);
-        state.set(`pointer:${a(0)}`, save([binding]));
-        st.attributes.set(a(0), binding?.record.args[1] ?? 0);
+        array?.state.set(`pointer:${a(0)}`, save([binding, current]));
+        array?.attributes.set(a(0), binding?.record.args[1] ?? 0);
         return;
       }
       case gl.GL_OP_ATTRIB_ENABLE:
-        state.set(`attrib:${a(0)}`, save());
+        array?.state.set(`attrib:${a(0)}`, save([current]));
         return;
       case gl.GL_OP_CLEAR:
       case gl.GL_OP_DRAW_ARRAYS:
@@ -521,7 +564,11 @@ export class GlRecovery {
         if (currentProgram && !clear) {
           deps.push(this.drawVersion(currentProgram));
           const names = new Set<number>();
-          for (const [index, name] of st.attributes) if (state.get(`attrib:${index}`)?.record.args[1]) names.add(name);
+          if (array) {
+            deps.push(...array.state.values());
+            for (const [index, name] of array.attributes)
+              if (array.state.get(`attrib:${index}`)?.record.args[1]) names.add(name);
+          }
           if (op === gl.GL_OP_DRAW_ELEMENTS) names.add(bindBuffer(ELEMENT)?.record.args[1] ?? 0);
           for (let unit = 0; unit < gl.TEXTURE_UNITS; unit++)
             names.add(state.get(`texture:${unit}`)?.record.args[1] ?? 0);

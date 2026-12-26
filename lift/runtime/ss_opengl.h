@@ -26,7 +26,7 @@
 #define SS_GL_OP_BIND       10u  /* the context is bound to a DC: dc_lo, dc_hi (wglMakeCurrent) */
 #define SS_GL_OP_SHARE      11u  /* destination in header, source context in argument */
 #define SS_GL_OP_SURFACE    12u  /* root_lid, x, y, width, height, clip_left, clip_top, clip_right, clip_bottom, visible */
-#define SS_GL_OP_NEW        13u  /* object kind (buffer, texture, shader, program), name, shader type */
+#define SS_GL_OP_NEW        13u  /* object kind (buffer, texture, shader, program, vertex array), name, shader type */
 #define SS_GL_OP_DELETE     14u  /* kind, name */
 #define SS_GL_OP_BIND_BUFFER 15u /* target, name */
 #define SS_GL_OP_BUFFER_DATA 16u /* target, size, usage, payload offset or UINT32_MAX */
@@ -49,6 +49,7 @@
 #define SS_GL_OP_UNPACK_ALIGNMENT 33u
 #define SS_GL_OP_BIND_ATTRIB_LOCATION 34u /* program, index, byte length, payload offset */
 #define SS_GL_OP_CONTEXT_CREATE 35u
+#define SS_GL_OP_BIND_VERTEX_ARRAY 36u /* name (0: the default vertex array of the context) */
 
 #define SS_GL_RECORD_CTX_SHIFT 24u
 #define SS_GL_RECORD_ARGC_SHIFT 16u
@@ -68,7 +69,8 @@
  * Phase 1 limits (reported to the program by glGetError, never silently replayed): GL_MAX_TEXTURE_SIZE is 2048 (a larger
  * texture is INVALID_VALUE); client-side vertex arrays are not supported (glVertexAttribPointer without a bound
  * GL_ARRAY_BUFFER and glDrawElements without a bound GL_ELEMENT_ARRAY_BUFFER are INVALID_OPERATION); a vertex
- * attribute stride above 255 is INVALID_VALUE. */
+ * attribute stride above 255 is INVALID_VALUE; a context holds at most SS_GL_VERTEX_ARRAYS (256) vertex array names, and
+ * glGenVertexArrays beyond them is OUT_OF_MEMORY. */
 #define SS_GL_FRAME_MAGIC   0x52464c47u /* "GLFR" as bytes 'G' 'L' 'F' 'R' */
 #define SS_GL_FRAME_VERSION 4u
 #define SS_GL_BATCH_WORDS    4096u
@@ -194,5 +196,9 @@ void ss_imp_glDisableVertexAttribArray(void);
 void ss_imp_glDrawArrays(void);
 void ss_imp_glDrawElements(void);
 void ss_imp_glGetIntegerv(void);
+void ss_imp_glGenVertexArrays(void);
+void ss_imp_glBindVertexArray(void);
+void ss_imp_glDeleteVertexArrays(void);
+void ss_imp_glIsVertexArray(void);
 
 #endif

@@ -34,6 +34,7 @@ extern const uint64_t ss_resp_count __attribute__((weak));
 #define SS_GL_CONTEXT_BASE 0x6000u
 #define SS_GL_MAX_TEXTURE_SIZE 2048u
 #define SS_GL_RASTER_KEYS 64u
+#define SS_GL_VERTEX_ARRAYS 256u
 
 #define SS_GL_NO_ERROR 0u
 #define SS_GL_INVALID_ENUM 0x0500u
@@ -66,13 +67,24 @@ static const char gl_extensions[] = "";
 static const char gl_shading_language[] = "1.20";
 
 static struct { uint64_t hwnd; uint32_t lid; } dcs[SS_GL_DCS];
+/* A vertex array object of the guest: name 0 is a free slot; bound is set once the name has been bound (glIsVertexArray).
+ * element_buffer is the GL_ELEMENT_ARRAY_BUFFER binding of this array (GL 3.2 keeps it in the vertex array object). */
+struct gl_vertex_array {
+    uint32_t name;
+    int bound;
+    uint32_t element_buffer;
+};
 /* used: the context has been current (a context that has been current cannot take the lists of another one); shared: it has taken them;
  * drawable: the DC it was last made current on (wglMakeCurrent), the only DC whose SwapBuffers names it. */
 static struct gl_context {
     int live, used, shared;
     unsigned owner;
     uint64_t drawable;
-    uint32_t error, unpack, array_buffer, element_buffer, texture[8], active_texture, program;
+    uint32_t error, unpack, array_buffer, texture[8], active_texture, program;
+    /* The bound guest vertex array (0: the default one) and the element array binding of the default one. Vertex array names are not shared by
+     * wglShareLists, so the table is per context. */
+    uint32_t vertex_array, default_element_buffer;
+    struct gl_vertex_array arrays[SS_GL_VERTEX_ARRAYS];
     int32_t viewport[4], scissor[4];
     int viewport_set, scissor_set;
     uint32_t surface[10];
@@ -673,7 +685,7 @@ void ss_imp_glBlendFunc(void)
     rec_call(SS_GL_OP_BLEND_FUNC, 2, a);
 }
 
-enum { GL_BUFFER = 1, GL_TEXTURE, GL_SHADER, GL_PROGRAM };
+enum { GL_BUFFER = 1, GL_TEXTURE, GL_SHADER, GL_PROGRAM, GL_VERTEX_ARRAY };
 enum { GL_UNIFORM_FLOAT, GL_UNIFORM_INT, GL_UNIFORM_UINT, GL_UNIFORM_MATRIX };
 
 /* The fifth and later x64 arguments follow the return address and 32-byte home area. */
@@ -711,7 +723,9 @@ static void delete_objects(uint32_t kind) {
         delete_object(kind, id);
         if (kind == GL_BUFFER) {
             if (c->array_buffer == id) c->array_buffer = 0;
-            if (c->element_buffer == id) c->element_buffer = 0;
+            if (c->default_element_buffer == id) c->default_element_buffer = 0;
+            for (unsigned j = 0; j < SS_GL_VERTEX_ARRAYS; j++)
+                if (c->arrays[j].element_buffer == id) c->arrays[j].element_buffer = 0;
         } else {
             for (unsigned j = 0; j < sizeof c->texture / sizeof c->texture[0]; j++)
                 if (c->texture[j] == id) c->texture[j] = 0;
@@ -726,10 +740,22 @@ void ss_imp_glDeleteTextures(void) { delete_objects(GL_TEXTURE); }
 void ss_imp_glDeleteShader(void) { delete_object(GL_SHADER, (uint32_t)R[1]); }
 void ss_imp_glDeleteProgram(void) { delete_object(GL_PROGRAM, (uint32_t)R[1]); }
 
+static struct gl_vertex_array *vertex_array_find(struct gl_context *c, uint32_t name) {
+    for (unsigned i = 0; name && i < SS_GL_VERTEX_ARRAYS; i++)
+        if (c->arrays[i].name == name) return &c->arrays[i];
+    return NULL;
+}
+
+/* The element array binding is that of the bound vertex array; name 0 has its own (vertex_array_find returns NULL for it). */
+static uint32_t *element_binding(struct gl_context *c) {
+    struct gl_vertex_array *v = vertex_array_find(c, c->vertex_array);
+    return v ? &v->element_buffer : &c->default_element_buffer;
+}
+
 static uint32_t *buffer_binding(struct gl_context *c, uint32_t target) {
     switch (target) {
     case 0x8892: return &c->array_buffer;
-    case 0x8893: return &c->element_buffer;
+    case 0x8893: return element_binding(c);
     default: set_error(SS_GL_INVALID_ENUM); return NULL;
     }
 }
@@ -753,6 +779,71 @@ void ss_imp_glBufferData(void) {
         return;
     }
     if (copy_input(R[8], a[1], &a[3])) rec_call(SS_GL_OP_BUFFER_DATA, 4, a);
+}
+
+/* Vertex array objects. A name comes from NEW (kind GL_VERTEX_ARRAY) and is kept in this context's table. The reader keeps one WebGL2 VAO per
+ * name, and the attribute records that follow apply to the VAO bound at that point of the stream (ss_opengl.h). */
+static struct gl_vertex_array *vertex_array_free(struct gl_context *c) {
+    for (unsigned i = 0; i < SS_GL_VERTEX_ARRAYS; i++)
+        if (!c->arrays[i].name) return &c->arrays[i];
+    return NULL;
+}
+
+void ss_imp_glGenVertexArrays(void) {
+    struct gl_context *c = bound();
+    int32_t n = (int32_t)R[1];
+    if (!c) return;
+    if (n < 0) { set_error(SS_GL_INVALID_VALUE); return; }
+    for (int32_t i = 0; i < n; i++) {
+        struct gl_vertex_array *slot = vertex_array_free(c);
+        uint32_t name;
+        if (!slot) { set_error(SS_GL_OUT_OF_MEMORY); return; }
+        name = new_object(GL_VERTEX_ARRAY, 0);
+        if (!name) return;
+        slot->name = name;
+        slot->bound = 0;
+        ss_st(R[2] + 4u * (uint64_t)i, 4, name);
+    }
+}
+
+void ss_imp_glBindVertexArray(void) {
+    struct gl_context *c = bound();
+    uint32_t a[] = {(uint32_t)R[1]};
+    struct gl_vertex_array *v = NULL;
+    if (!c) return;
+    if (a[0]) {
+        v = vertex_array_find(c, a[0]);
+        if (!v) { set_error(SS_GL_INVALID_OPERATION); return; }
+    }
+    if (rec_call(SS_GL_OP_BIND_VERTEX_ARRAY, 1, a)) {
+        c->vertex_array = a[0];
+        if (v) v->bound = 1;
+    }
+}
+
+/* Deleting the bound vertex array binds the default one. A name that is not generated, and 0, are ignored. */
+void ss_imp_glDeleteVertexArrays(void) {
+    struct gl_context *c = bound();
+    int32_t n = (int32_t)R[1];
+    if (!c) return;
+    if (n < 0) { set_error(SS_GL_INVALID_VALUE); return; }
+    for (int32_t i = 0; i < n; i++) {
+        uint32_t name = (uint32_t)ss_ld(R[2] + 4u * (uint64_t)i, 4);
+        struct gl_vertex_array *v = vertex_array_find(c, name);
+        uint32_t a[] = {GL_VERTEX_ARRAY, name};
+        if (v && rec_call(SS_GL_OP_DELETE, 2, a)) {
+            v->name = 0;
+            v->bound = 0;
+            v->element_buffer = 0;
+            if (c->vertex_array == name) c->vertex_array = 0;
+        }
+    }
+}
+
+void ss_imp_glIsVertexArray(void) {
+    struct gl_context *c = bound();
+    struct gl_vertex_array *v = c ? vertex_array_find(c, (uint32_t)R[1]) : NULL;
+    R[0] = v && v->bound;
 }
 
 void ss_imp_glCreateShader(void) {
@@ -1009,7 +1100,7 @@ void ss_imp_glDrawElements(void) {
     if (!c) return;
     if ((uint32_t)R[1] > 6 || (type != 0x1401u && type != 0x1403u && type != 0x1405u)) { set_error(SS_GL_INVALID_ENUM); return; }
     if ((int32_t)R[2] < 0 || R[9] > INT32_MAX) { set_error(SS_GL_INVALID_VALUE); return; }
-    if (!c->program || !c->element_buffer) { set_error(SS_GL_INVALID_OPERATION); return; }
+    if (!c->program || !*element_binding(c)) { set_error(SS_GL_INVALID_OPERATION); return; }
     record_surface(c, 0);
     reg_call(SS_GL_OP_DRAW_ELEMENTS, 4);
 }
@@ -1036,11 +1127,12 @@ void ss_imp_glGetIntegerv(void) {
     case 0x8869u: v[0] = 16; break; /* MAX_VERTEX_ATTRIBS */
     case 0x8872u: case 0x8B4Du: v[0] = 8; break; /* supported texture units */
     case 0x8894u: v[0] = c->array_buffer; break;
-    case 0x8895u: v[0] = c->element_buffer; break;
+    case 0x8895u: v[0] = *element_binding(c); break; /* ELEMENT_ARRAY_BUFFER_BINDING: of the bound vertex array */
     case 0x8069u: v[0] = c->texture[c->active_texture]; break;
     case 0x84E0u: v[0] = 0x84C0u + c->active_texture; break;
     case 0x0CF5u: v[0] = c->unpack; break;
     case 0x8B8Du: v[0] = c->program; break;
+    case 0x85B5u: v[0] = c->vertex_array; break; /* VERTEX_ARRAY_BINDING */
     default: set_error(SS_GL_INVALID_ENUM); return;
     }
     for (uint32_t i = 0; i < n; i++) ss_st(R[2] + 4u * i, 4, v[i]);
