@@ -5,6 +5,9 @@ import { GATING_AREAS, areaOf, checkGatingMarks, isAllowedGatingSuppression, run
 
 export const DISPLAY = { width: 3840, height: 2160, refreshHzTarget: 120 };
 export const FAIL_LOG_LINES = 200;
+export const BOOT_SCHED_LOG_LINES = 64;
+export const BOOT_SCHED_LINE_MAX_CHARS = 8192;
+const BOOT_SCHED_TAG = 'boot-sched:';
 const BOOLEAN_FLAGS = new Set(['list', 'report-only']);
 /** the legacy stability scenarios that strictly gate on the post-first-idle audio engineLateWriteLost === 0 */
 const AUDIO_LATE_WRITE_GATED = new Set(['startup-no-dropout-10s', 'welcome-close-stability']);
@@ -148,6 +151,127 @@ export function needsFailLog(s) {
 /** the last FAIL_LOG_LINES lines of a log (the lines since the scenario started, in the order the page keeps them) */
 export function tailLines(lines, n = FAIL_LOG_LINES) {
   return lines.slice(Math.max(0, lines.length - n));
+}
+
+/** True when an engine log line carries a `boot-sched:` diagnostic entry. */
+export function isBootSchedLine(line) {
+  return typeof line === 'string' && line.includes(BOOT_SCHED_TAG);
+}
+
+/**
+ * Bounded ring buffer retaining up to the last `maxLines` engine log lines containing `boot-sched:`
+ * (each capped to `maxLineChars`), independent of the 200-line `failLog` tail.
+ */
+export function createBootSchedBuffer({
+  maxLines = BOOT_SCHED_LOG_LINES,
+  maxLineChars = BOOT_SCHED_LINE_MAX_CHARS,
+} = {}) {
+  const limit = Math.max(1, Math.trunc(Number(maxLines) || BOOT_SCHED_LOG_LINES));
+  const charLimit = Math.max(64, Math.trunc(Number(maxLineChars) || BOOT_SCHED_LINE_MAX_CHARS));
+  const buf = [];
+  let activeOrigin = null;
+  let activeLines = [];
+
+  const appendTo = (target, raw) => {
+    if (raw == null) return false;
+    const s = typeof raw === 'string' ? raw : String(raw);
+    if (!s.includes(BOOT_SCHED_TAG)) return false;
+    target.push(s.length > charLimit ? s.slice(0, charLimit) : s);
+    if (target.length > limit) target.splice(0, target.length - limit);
+    return true;
+  };
+  const flushActive = () => {
+    for (const l of activeLines) appendTo(buf, l);
+    activeOrigin = null;
+    activeLines = [];
+  };
+
+  return {
+    get size() {
+      return buf.length + activeLines.length;
+    },
+    push(line) {
+      if (activeOrigin !== null) flushActive();
+      return appendTo(buf, line);
+    },
+    pushAll(lines) {
+      if (!Array.isArray(lines) || lines.length === 0) return 0;
+      if (activeOrigin !== null) flushActive();
+      let added = 0;
+      for (const l of lines) if (appendTo(buf, l)) added++;
+      return added;
+    },
+    /**
+     * Records a per-document (`performance.timeOrigin`) snapshot of `boot-sched:` lines.
+     * Repeated snapshots for the same document replace `activeLines` without duplicating earlier lines;
+     * when `origin` changes (e.g. `page.reload()`), prior lines archive into `buf` while keeping total size <= `limit`.
+     */
+    recordSnapshot(origin, lines) {
+      if (!Array.isArray(lines) || lines.length === 0) return 0;
+      const next = [];
+      for (const l of lines) appendTo(next, l);
+      if (next.length === 0) return 0;
+      if (origin == null) {
+        if (activeOrigin !== null) flushActive();
+        for (const l of next) appendTo(buf, l);
+        return next.length;
+      }
+      if (activeOrigin !== null && activeOrigin !== origin) flushActive();
+      activeOrigin = origin;
+      if (next.length >= activeLines.length) activeLines = next;
+      const keepBuf = Math.max(0, limit - activeLines.length);
+      if (buf.length > keepBuf) buf.splice(0, buf.length - keepBuf);
+      return next.length;
+    },
+    /** Returns up to `maxLines` retained `boot-sched:` lines, optionally merging a final log without duplicating `activeOrigin`. */
+    snapshot(finalLines = null, finalOrigin = null) {
+      const merged = buf.slice();
+      const finalBoot = [];
+      if (Array.isArray(finalLines)) {
+        for (const l of finalLines) appendTo(finalBoot, l);
+      }
+      if (activeOrigin !== null) {
+        if (finalOrigin != null && finalOrigin === activeOrigin) {
+          const chosen = finalBoot.length >= activeLines.length ? finalBoot : activeLines;
+          for (const l of chosen) appendTo(merged, l);
+        } else {
+          for (const l of activeLines) appendTo(merged, l);
+          for (const l of finalBoot) appendTo(merged, l);
+        }
+      } else {
+        for (const l of finalBoot) appendTo(merged, l);
+      }
+      return merged;
+    },
+    clear() {
+      buf.length = 0;
+      activeOrigin = null;
+      activeLines = [];
+    },
+  };
+}
+
+/** Extracts up to the last `BOOT_SCHED_LOG_LINES` lines containing `boot-sched:` (each capped to `BOOT_SCHED_LINE_MAX_CHARS`). */
+export function bootSchedLines(lines, opts = {}) {
+  const ring = createBootSchedBuffer(opts);
+  ring.pushAll(lines);
+  return ring.snapshot();
+}
+
+/**
+ * Attaches bounded failure logs on scenarios that fail acceptance (`needsFailLog(out)`):
+ * - `failLog`: last `FAIL_LOG_LINES` (200) engine log lines since scenario start (unchanged schema).
+ * - `bootSchedLog`: last `BOOT_SCHED_LOG_LINES` (64) lines containing `boot-sched:` (omitted when empty),
+ *   merged with any pre-reload/pre-crash `bootSched` snapshots so post-recovery chatter cannot evict them.
+ */
+export function attachFailLog(out, lines, { bootSched = null, logOrigin = null } = {}) {
+  if (!needsFailLog(out)) return;
+  const all = Array.isArray(lines) ? lines : [];
+  out.failLog = tailLines(all);
+  const preserved = bootSched && typeof bootSched.snapshot === 'function'
+    ? bootSched.snapshot(all, logOrigin)
+    : bootSchedLines(all);
+  if (preserved.length > 0) out.bootSchedLog = preserved;
 }
 
 const PAGE_GONE = /Target crashed|Page crashed|Session closed|has been closed/;

@@ -4,6 +4,8 @@
 //   stuckToasts: a live region (role=status, role=alert, aria-live) that is visible with text for more than 10 s without a change (#taskbar is exempt while a window is minimized).
 //   engineStops: the engine reported exited or error. engineStuckRunning: the engine stayed in `running` for more than 90 s.
 //   permissionChanges: a clipboard permission whose state changed during an action that must not change it (the scenario says which).
+import { BOOT_SCHED_LINE_MAX_CHARS, BOOT_SCHED_LOG_LINES, createBootSchedBuffer } from './plan.mjs';
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MAX_DETAILS = 40;
 
@@ -390,24 +392,59 @@ const SYNC_FIRST_IDLE_AUDIO = `(() => {
   }
 })()`;
 
+const BOOT_SCHED_SNAPSHOT = `(() => {
+  const a = window.__app;
+  if (!a || typeof a.engineLog !== 'function') return null;
+  const log = a.engineLog();
+  if (!Array.isArray(log)) return null;
+  const lines = [];
+  for (const l of log) {
+    if (typeof l === 'string' && l.includes('boot-sched:')) {
+      lines.push(l.length > ${BOOT_SCHED_LINE_MAX_CHARS} ? l.slice(0, ${BOOT_SCHED_LINE_MAX_CHARS}) : l);
+      if (lines.length > ${BOOT_SCHED_LOG_LINES}) lines.shift();
+    }
+  }
+  return { t: performance.timeOrigin, lines };
+})()`;
+
 /** the engine's state, watched every 250 ms: the stops, and the time the state has been `running` (the longest run of it) */
-export function watchEngine(guest) {
-  const w = { stops: 0, stopReason: null, exit: null, runningMs: 0, stuckRunning: false, last: null, error: null };
+export function watchEngine(guest, { pollMs = 250, now: nowFn = () => Date.now() } = {}) {
+  const bootSched = createBootSchedBuffer();
+  const w = { stops: 0, stopReason: null, exit: null, runningMs: 0, stuckRunning: false, last: null, error: null, bootSched };
   let runStart = null;
+  let stuckSnapDone = false;
   let busy = false;
+  const captureBootSched = async () => {
+    const snap = await guest.ev(BOOT_SCHED_SNAPSHOT).catch(() => null);
+    if (snap && Array.isArray(snap.lines) && snap.lines.length > 0) {
+      bootSched.recordSnapshot(snap.t ?? null, snap.lines);
+    }
+  };
   const timer = setInterval(async () => {
     if (busy) return;
     busy = true;
     try {
       const s = await guest.state();
-      const now = Date.now();
+      const now = nowFn();
       if (s && s.state === 'running') {
         if (runStart === null) runStart = now;
         const ms = now - runStart;
         if (ms > w.runningMs) w.runningMs = ms;
         // this runner has no GPU and the 4K start is slow (DPR 2.86: 24 s to the first idle); a start that never ends is the boot check's (boot-bundle.mjs, tools/boot-hang)
-        if (ms > 90000) w.stuckRunning = true;
-      } else runStart = null;
+        if (ms > 90000) {
+          w.stuckRunning = true;
+          if (!stuckSnapDone) {
+            stuckSnapDone = true;
+            await captureBootSched();
+          }
+        }
+      } else {
+        if (stuckSnapDone) {
+          stuckSnapDone = false;
+          await captureBootSched();
+        }
+        runStart = null;
+      }
       if (s && s.state === 'engine-idle') {
         await guest.ev(SYNC_FIRST_IDLE_AUDIO).catch(() => {});
       }
@@ -422,6 +459,13 @@ export function watchEngine(guest) {
       w.error = String(e?.message ?? e).slice(0, 200);
     }
     busy = false;
-  }, 250);
-  return { w, stop: async () => { clearInterval(timer); for (let i = 0; i < 40 && busy; i++) await sleep(50); return w; } };
+  }, pollMs);
+  return {
+    w,
+    resetBootSched: () => {
+      bootSched.clear();
+      stuckSnapDone = false;
+    },
+    stop: async () => { clearInterval(timer); for (let i = 0; i < 40 && busy; i++) await sleep(50); return w; },
+  };
 }
