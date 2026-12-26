@@ -1,4 +1,4 @@
-// Decision 0223 (desk1): the operating-system state that is not a picture, as the Worker reports it to the page: the cursor the guest chose (SetCursor), the title of the foreground window and the size of the virtual screen.
+// Decision 0223 (desk1): the operating-system state that is not a picture, as the Worker reports it to the page: the cursor the guest chose (SetCursor), the title of the foreground window, the size of the virtual screen and whether a window holds the mouse capture.
 // This is what is left of the page's old window knowledge (main-window.ts chose "the main window" by its class, TFruityLoopsMainForm, to give the page its title; appview-poll.ts read the whole window list). Every item here is a
 // general fact of the operating system and names no FL window: the title is the one a window shows in its title bar, and the foreground window is the one Windows calls active (Learn, GetForegroundWindow / WM_ACTIVATE).
 import type { AppView } from './appview.ts';
@@ -12,6 +12,8 @@ export interface OsState {
   title: string;
   screenW: number;
   screenH: number;
+  /** a window holds the mouse capture (GetCapture): a drag of a control; the page asks for the Pointer Lock of such a drag (pointer.ts) */
+  capture: boolean;
 }
 
 /**
@@ -28,12 +30,13 @@ export function osStateOf(v: AppView, lastTitle: string): OsState {
     title: act ? act.title.trim() : lastTitle,
     screenW: v.screenW ?? 0,
     screenH: v.screenH ?? 0,
+    capture: v.windows.some((w) => w.capture),
   };
 }
 
 /** a change of the key is a change of the state: the Worker posts `osstate` only then */
 export const osStateKey = (s: OsState): string =>
-  `${s.cursor}/${s.cursorIdc}/${s.cursorShared ? 1 : 0}/${s.cursorMade ? 1 : 0}/${s.screenW}x${s.screenH}/${s.title}`;
+  `${s.cursor}/${s.cursorIdc}/${s.cursorShared ? 1 : 0}/${s.cursorMade ? 1 : 0}/${s.screenW}x${s.screenH}/${s.title}/${s.capture ? 1 : 0}`;
 
 /** what one view of the engine asks the page to be posted: the cursor picture (before the osstate that names its handle), and the osstate when its key changed */
 export interface OsStatePosts {

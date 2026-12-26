@@ -888,6 +888,7 @@ attachDesktopInput($('desktop'), {
   onRaw: sendRaw,
   rect: () => view.rect(),
   screen: () => view.screenSize,
+  captured: () => engineCaptured,
 });
 
 function renderStatus(): void {
@@ -1275,6 +1276,8 @@ function recordCursor(c: CursorChoice): void {
 
 /** the guest's cursor as the last osstate named it (applied again when the device pixel ratio changes: the image-set's resolution is the ratio, #1480) */
 let guestCursor: Pick<AppView, 'cursor' | 'cursorIdc' | 'cursorShared' | 'cursorMade'> | null = null;
+/** Issue #3484: whether a window of the guest holds the mouse capture, as the last osstate said (the drag of a control: pointer.ts asks for the Pointer Lock then) */
+let engineCaptured = false;
 /** Issue #1481: the CSS of a cursor picture is a data: URL (the picture's PNG in Base64). The desktop gets the CSS; the page's state, its text and the tests' JSON name only its kind and length */
 function applyGuestCursor(): CursorChoice {
   const c = cursorCss(
@@ -1339,6 +1342,7 @@ const client = new EngineClient({
     osTitle = m.title;
     syncPageTitle();
     syncGuestScreen({ screenW: m.screenW, screenH: m.screenH });
+    engineCaptured = m.capture;
   },
   taskbar(m) {
     app.taskbar.update(m.lid);
@@ -1678,6 +1682,7 @@ const detachedDesktop = new DetachedDesktop(window, {
   remove: (lid, id) => client.removeDetached(lid, id),
   send: sendRaw,
   cursor: (dpr) => cursorCss(guestCursor, dpr, guestCursor ? cursorPictures.get(guestCursor.cursor) : undefined).css,
+  captured: () => engineCaptured,
   warn: (e) => addLog('warn', `detached browser window: ${String(e)}`),
 });
 for (const type of ['pointerdown', 'pointerup', 'keydown'])

@@ -224,7 +224,7 @@ export type FromWorker =
   | { t: 'guest-text'; memBytes: number; best: GuestTextBest | null; near: GuestTextNear[] }
   | { t: 'frame-rate-label'; enabled: boolean; caption: string | null }
   | { t: 'cpu-load-label'; caption: string | null }
-  /** decision 0223: what the operating system says that is not a picture: the cursor SetCursor chose (low 32 bits of the handle, standard cursor identifier, module cursor) and the title of the foreground (active) window; sent when it changed */
+  /** decision 0223: what the operating system says that is not a picture: the cursor SetCursor chose (low 32 bits of the handle, standard cursor identifier, module cursor), the title of the foreground (active) window and whether a window holds the mouse capture (issue #3484); sent when it changed */
   | {
       t: 'osstate';
       cursor: number;
@@ -234,6 +234,7 @@ export type FromWorker =
       title: string;
       /** the size of the virtual screen the guest is told (0 from a build that does not report it) */ screenW: number;
       screenH: number;
+      capture: boolean;
       abs: number;
     }
   /** #1392: the picture of a cursor the guest loaded from one of its modules (the resource's own pixels) or made with CreateIconIndirect (its bitmaps), decision 0260; sent before each osstate that names the handle; `picture` is null when the engine has none (`why`) */
