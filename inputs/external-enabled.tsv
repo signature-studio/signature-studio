@@ -1,0 +1,7 @@
+# inputs/external-enabled.tsv (Issue #3053): the external VST3 modules that the build takes. A row synthesizes the module's Dll rows, its Fruity Wrapper
+# entry and its seed rows from its PE row in inputs/external-plugins.tsv (no lift/plugins/<name>/plugin.tsv is written for it). The modules with a
+# plugin.tsv (khs-filter, ott, vital) are not here: their rows are the same, and the keys must be unique.
+# Fields (TAB separated): slug, installer (a file of ci/external-extra.tsv or ci/external-installers.txt), pe_relpath (the PE path in the installer),
+# category (Effects or Generators), guest_override (- for VST3\ and pe_relpath; VST3\... or ProgramData\... otherwise).
+# 有効化の行を足す前に、.github/actions/setup-external-extra/needed-groups.sh がこの一覧の installer のグループを取得対象へ入れるよう直すこと（現状は lift/plugins/*/plugin.tsv だけを読むため、有効化だけでは installer が復元されない）。
+slug	installer	pe_relpath	category	guest_override

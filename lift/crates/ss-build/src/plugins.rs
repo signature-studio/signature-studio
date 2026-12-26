@@ -31,6 +31,15 @@ const EXTERNAL_PREFIX: &str = "VST3\\";
 /// of the three parts (read from the table of RVAs, not from the code that concatenates them).
 const PROGRAM_DATA_PREFIX: &str = "ProgramData\\";
 const PROGRAM_DATA_ROOT: &str = "C:\\";
+/// The enabled external modules (Issue #3053): inputs/external-enabled.tsv names each module by its PE path in the installer, and its rows are
+/// synthesized from the module's row of inputs/external-plugins.tsv (the size and SHA-256 of that PE). No plugin folder is written for them.
+const EXTERNAL_ENABLED: &str = "inputs/external-enabled.tsv";
+const EXTERNAL_INDEX: &str = "inputs/external-plugins.tsv";
+const EXTERNAL_ENABLED_COLUMNS: [&str; 5] = ["slug", "installer", "pe_relpath", "category", "guest_override"];
+/// The manifest of the additional installers (Issue #1866, #2240, #3053): its second column is the group of each installer and its third the installer's
+/// R2 key. main.rs reads the groups from it, and the installers' basenames are read from it here.
+pub const EXTRA_MANIFEST: &str = "ci/external-extra.tsv";
+const CORE_INSTALLERS: &str = "ci/external-installers.txt";
 const SEED_ROOT: &str = "lift/out-idle1/inputs/install";
 const EXTRA_IMPORTS: &str = "lift/harness/seeds/ship6-imports.txt";
 const HOOK_EXISTING: &str = "lift/harness/hooks/sigengine-delphi-effect-hook-points.txt";
@@ -627,6 +636,22 @@ fn valid_key(key: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_'))
 }
 
+/// Whether every part of a guest path is a name: none is empty, `.` or `..`, so that the path stays under its root (Issue #3053).
+fn guest_names(parts: &[&str]) -> bool {
+    parts.iter().all(|p| !p.is_empty() && *p != "." && *p != "..")
+}
+
+/// The guest path parts of an external VST3 file (Issue #1838, #3053), `VST3` first: a module directly in the folder (`VST3\file.vst3`), the standard
+/// bundle (`VST3\Bundle.vst3\Contents\x86_64-win\file.vst3`), or a shared DLL under a folder of VST3 (`VST3\...\file.dll`; validate takes its file).
+fn valid_external_path(parts: &[&str]) -> bool {
+    let bundle = parts.len() == 5
+        && parts[1].to_lowercase().ends_with(".vst3")
+        && parts[2] == "Contents"
+        && parts[3] == "x86_64-win";
+    guest_names(parts)
+        && (parts.len() == 2 || bundle || (parts.len() > 2 && parts[parts.len() - 1].to_lowercase().ends_with(".dll")))
+}
+
 /// The checks of the rows of all plugins: the keys (they are the realmod names) and the installer paths must be unique and well formed, and the
 /// hashes. The file names need not be unique (Issue #1379: the realmod's name is the key; the file name is only the installer's name).
 pub fn validate(dlls: &[Dll]) -> Result<(), String> {
@@ -647,20 +672,20 @@ pub fn validate(dlls: &[Dll]) -> Result<(), String> {
         if !keys.insert(d.key.clone()) {
             return Err(at("the key is not unique"));
         }
-        let parts = d.guest.split('\\').count();
+        let parts: Vec<&str> = d.guest.split('\\').collect();
         if d.is_program_data() {
-            if parts != 3 || d.guest.contains('/') {
+            if parts.len() < 3 || !guest_names(&parts) || d.guest.contains('/') {
                 return Err(at(
-                    "the guest path of an external shared core is ProgramData\\vendor\\file.core_64 (Issue #2891)",
+                    "the guest path of an external shared core is ProgramData\\<vendor>\\<file> (Issue #2891, #3053)",
                 ));
             }
         } else if d.is_external() {
-            if parts != 2 || d.guest.contains('/') {
+            if !valid_external_path(&parts) || d.guest.contains('/') {
                 return Err(at(
-                    "the guest path of an external module is VST3\\file.vst3 (Common Files\\VST3, Issue #1838)",
+                    "the guest path of an external module is VST3\\<file>, the bundle VST3\\<bundle>\\Contents\\x86_64-win\\<file>, or a shared DLL under VST3 (Issue #1838, #3053)",
                 ));
             }
-        } else if (parts < 3 && !(parts == 2 && d.guest.starts_with("Shared\\"))) || d.guest.contains('/') {
+        } else if (parts.len() < 3 && !(parts.len() == 2 && d.guest.starts_with("Shared\\"))) || d.guest.contains('/') {
             return Err(at("the guest path is Plugins\\...\\file (backslashes, at least three parts) or Shared\\file (Issue #1429)"));
         }
         if !guests.insert(d.guest.to_lowercase()) {
@@ -668,12 +693,15 @@ pub fn validate(dlls: &[Dll]) -> Result<(), String> {
         }
         let file = d.basename().to_lowercase();
         if d.is_program_data() {
-            if !file.ends_with(".core_64") {
-                return Err(at("the file of an external module is a .core_64"));
+            if !file.ends_with(".core_64") && !file.ends_with(".dll") {
+                return Err(at("the file of an external shared core is a .core_64 or a .dll"));
             }
         } else if d.is_external() {
-            if !file.ends_with(".vst3") {
-                return Err(at("the file of an external module is a .vst3"));
+            let shared_dll = file.ends_with(".dll") && parts.len() > 2;
+            if !file.ends_with(".vst3") && !shared_dll {
+                return Err(at(
+                    "the file of an external module is a .vst3 (its main DLL), or a .dll under a folder of VST3 (a shared core)",
+                ));
             }
         } else if !file.ends_with(".dll") && !file.ends_with(".exe") {
             return Err(at("the file is not a DLL or an .exe"));
@@ -695,6 +723,195 @@ fn valid_folder(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// A row of inputs/external-enabled.tsv (Issue #3053): an external module whose rows the build takes. `pe_relpath` is its PE's path in the installer
+/// (the path of inputs/external-plugins.tsv), `category` the Plugin database's category, and `guest_override` its guest path when the default
+/// (`VST3\` and the PE path) is not the one (a shared core under ProgramData, or a module in a folder of the installer).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Enabled {
+    pub slug: String,
+    pub installer: String,
+    pub pe_relpath: String,
+    pub category: String,
+    pub guest_override: Option<String>,
+}
+
+/// `inputs/external-enabled.tsv`: the header, then one row per enabled module (`#` lines are notes).
+pub fn parse_enabled(text: &str) -> Result<Vec<Enabled>, String> {
+    let mut out = Vec::new();
+    let mut header = false;
+    for (n, line) in text.lines().enumerate() {
+        let at = |m: &str| format!("{EXTERNAL_ENABLED} line {}: {m}", n + 1);
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if !header {
+            if f.as_slice() != EXTERNAL_ENABLED_COLUMNS {
+                return Err(at(
+                    "the header must be slug, installer, pe_relpath, category, guest_override (TAB separated)",
+                ));
+            }
+            header = true;
+            continue;
+        }
+        if f.len() != 5 {
+            return Err(at(&format!("{} fields, want 5", f.len())));
+        }
+        if !valid_folder(f[0]) {
+            return Err(at("slug is lower case letters, digits and '-' only"));
+        }
+        if f[1].is_empty() || f[2].is_empty() || f[2].contains('\\') {
+            return Err(at(
+                "installer is a file name, and pe_relpath is the path in the installer with '/'",
+            ));
+        }
+        let category = match f[3] {
+            "Effects" | "Generators" => f[3].to_string(),
+            other => return Err(at(&format!("category {other}: want Effects or Generators"))),
+        };
+        let guest_override = match f[4] {
+            "-" => None,
+            g if g.starts_with(EXTERNAL_PREFIX) || g.starts_with(PROGRAM_DATA_PREFIX) => Some(g.to_string()),
+            g => return Err(at(&format!("guest_override {g}: want VST3\\... or ProgramData\\..."))),
+        };
+        out.push(Enabled {
+            slug: f[0].to_string(),
+            installer: f[1].to_string(),
+            pe_relpath: f[2].to_string(),
+            category,
+            guest_override,
+        });
+    }
+    if !header {
+        return Err(format!("{EXTERNAL_ENABLED}: no header"));
+    }
+    Ok(out)
+}
+
+/// `inputs/external-plugins.tsv` (Issue #3053): the PE path (column 4), the size (5) and the SHA-256 (10) of each row. The other columns are the
+/// notes of the measurement (names, formats, imports), and the rows must have all ten fields.
+pub fn parse_index(text: &str) -> Result<Vec<(String, u64, String)>, String> {
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate().skip(1) {
+        let at = |m: &str| format!("{EXTERNAL_INDEX} line {}: {m}", n + 1);
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 10 {
+            return Err(at(&format!("{} fields, want 10", f.len())));
+        }
+        let size = f[4]
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| at("size must be a positive integer"))?;
+        out.push((f[3].to_string(), size, f[9].to_string()));
+    }
+    Ok(out)
+}
+
+/// The rows of the enabled modules (Issue #3053), each from the index row of its PE: the size and SHA-256 of the PE (the rows with that PE must agree),
+/// the guest path (the override, or `VST3\` and the PE path), and the key `<category>.<slug>.<stem>.dll` (the stem: the file's name without its
+/// extension, lower case, a space is `_`). A `.vst3` file is the main DLL (本体); a shared core (`.core_64` or `.dll`) is a helper (補助). The hook is
+/// none and the argument --pdata, as the rows of a VST3 module have always been.
+pub fn synthesize_enabled(enabled: &[Enabled], index: &[(String, u64, String)]) -> Result<Vec<Dll>, String> {
+    let mut out = Vec::new();
+    for e in enabled {
+        let at = |m: &str| format!("{EXTERNAL_ENABLED} ({}): {m}", e.slug);
+        if e.guest_override.is_none() && e.pe_relpath.starts_with("VST3/") {
+            return Err(at(
+                "a PE under VST3/ needs guest_override (the default guest would be VST3\\VST3\\...)",
+            ));
+        }
+        let pes: BTreeSet<(u64, &str)> = index
+            .iter()
+            .filter(|row| row.0 == e.pe_relpath)
+            .map(|row| (row.1, row.2.as_str()))
+            .collect();
+        let mut pes = pes.into_iter();
+        let (size, sha) = match (pes.next(), pes.next()) {
+            (Some(one), None) => one,
+            (None, _) => return Err(at(&format!("PE {} is not a row of {EXTERNAL_INDEX}", e.pe_relpath))),
+            (Some(_), Some(_)) => {
+                return Err(at(&format!(
+                    "PE {} has rows with other sizes or SHA-256s",
+                    e.pe_relpath
+                )))
+            }
+        };
+        let guest = e
+            .guest_override
+            .clone()
+            .unwrap_or_else(|| format!("{EXTERNAL_PREFIX}{}", e.pe_relpath.replace('/', "\\")));
+        let file = guest.rsplit('\\').next().unwrap_or(&guest).to_lowercase();
+        let stem = file
+            .rsplit_once('.')
+            .map_or(file.as_str(), |(stem, _)| stem)
+            .replace(' ', "_");
+        out.push(Dll {
+            plugin: e.slug.clone(),
+            key: format!("{}.{}.{stem}.dll", e.category.to_lowercase(), e.slug),
+            main: file.ends_with(".vst3"),
+            guest,
+            sha256: sha.to_string(),
+            size,
+            hook: Hook::None,
+            args: vec!["--pdata".to_string()],
+            omit: Vec::new(),
+        });
+    }
+    Ok(out)
+}
+
+/// The basenames (lower case) of the installers that the external modules are taken from: the r2_key column of EXTRA_MANIFEST, and the lines
+/// of CORE_INSTALLERS (`installers/<file>`).
+fn installer_basenames(root: &Path) -> Result<BTreeSet<String>, String> {
+    let at = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+    let extra = read_text(&at(EXTRA_MANIFEST))?;
+    let keys = extra
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.split('\t').nth(2));
+    let core = read_text(&at(CORE_INSTALLERS))?;
+    let files = core
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    Ok(keys
+        .chain(files)
+        .map(|path| path.rsplit('/').next().unwrap_or(path).to_lowercase())
+        .collect())
+}
+
+/// The rows of inputs/external-enabled.tsv under `root` (Issue #3053): each module's installer must be one of the installers' lists.
+fn enabled_rows(root: &Path) -> Result<Vec<Dll>, String> {
+    let at = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+    enabled_rows_from(
+        &read_text(&at(EXTERNAL_ENABLED))?,
+        &installer_basenames(root)?,
+        &read_text(&at(EXTERNAL_INDEX))?,
+    )
+}
+
+/// The rows of the enabled list `enabled` (its text), checked against the installers' basenames `installers` and synthesized from the index `index` (its text).
+fn enabled_rows_from(enabled: &str, installers: &BTreeSet<String>, index: &str) -> Result<Vec<Dll>, String> {
+    let enabled = parse_enabled(enabled)?;
+    if enabled.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(e) = enabled
+        .iter()
+        .find(|e| !installers.contains(&e.installer.to_lowercase()))
+    {
+        return Err(format!(
+            "{EXTERNAL_ENABLED} ({}): installer {} is not in {EXTRA_MANIFEST} or {CORE_INSTALLERS}",
+            e.slug, e.installer
+        ));
+    }
+    synthesize_enabled(&enabled, &parse_index(index)?)
 }
 
 /// All plugin rows of a plugins folder, sorted by key, after the checks.
@@ -801,6 +1018,7 @@ pub fn read_plugins() -> Result<Vec<Dll>, String> {
 fn plugin_rows_in(root: &Path) -> Result<Vec<Dll>, String> {
     let at = |rel: &str| root.join(rel).to_string_lossy().into_owned();
     let mut dlls = read_plugins_from(&at(PLUGINS_DIR))?;
+    dlls.extend(enabled_rows(root)?);
     let overridden: BTreeSet<String> = dlls.iter().map(|d| d.guest.to_lowercase()).collect();
     let extracted = extracted_names(&read_text(&at(FIXED_EXTRACT))?);
     dlls.extend(builtin_rows(
@@ -2821,8 +3039,8 @@ mod tests {
                 "the guest path of an external shared core",
             ),
             (
-                "ProgramData\\Kilohearts\\HeartCore.dll",
-                "the file of an external module is a .core_64",
+                "ProgramData\\Kilohearts\\HeartCore.exe",
+                "the file of an external shared core is a .core_64",
             ),
         ] {
             let err = validate(&parse_plugin("khs-core", &text(guest)).unwrap()).unwrap_err();
@@ -2837,6 +3055,148 @@ mod tests {
             module[0].extracted_names(),
             vec!["khs filter.vst3".to_string(), "khs filter.vst3_64".to_string()]
         );
+    }
+
+    /// Issue #3053: the rows that inputs/external-enabled.tsv synthesizes for the modules that have a plugin.tsv (khs-filter with its shared core,
+    /// ott, vital) are the rows of those files (the guest, key, role, SHA-256, size, hook and args), so the manifest makes the same build.
+    #[test]
+    fn an_enabled_module_is_the_row_its_plugin_tsv_had() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
+        let index_text = fs::read_to_string(format!("{root}/inputs/external-plugins.tsv")).unwrap();
+        let installers = installer_basenames(Path::new(root)).unwrap();
+        let enabled = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            EXTERNAL_ENABLED_COLUMNS.join("\t"),
+            "khs-filter\tKilohearts Offline Installer.zip\tKilohearts Offline Installer/windows/kHs Filter.vst3_64\tEffects\tVST3\\kHs Filter.vst3",
+            "khs-filter\tKilohearts Offline Installer.zip\textracted/Kilohearts Offline Installer/windows/HeartCore.core_64\tEffects\tProgramData\\Kilohearts\\HeartCore.core_64",
+            "ott\tInstall_Xfer_OTT_137.exe\tOTT.vst3\tEffects\t-",
+            "vital\tVitalInstaller.exe\tVital.vst3\tGenerators\t-",
+        );
+        let mut got = enabled_rows_from(&enabled, &installers, &index_text).unwrap();
+        got.sort_by(|a, b| a.key.cmp(&b.key));
+        let mut want = Vec::new();
+        for (folder, file) in [("khs-filter", "khs-filter"), ("ott", "ott"), ("vital", "vital")] {
+            let text = fs::read_to_string(format!("{root}/lift/plugins/{folder}/plugin.tsv")).unwrap();
+            want.extend(parse_plugin(file, &text).unwrap());
+        }
+        want.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(got, want);
+        assert!(validate(&got).is_ok());
+    }
+
+    /// Issue #3053: a standard VST3 bundle (`VST3\Bundle.vst3\Contents\x86_64-win\file.vst3`) is a main row in Common Files, its Fruity Wrapper entry
+    /// is the bundle's name, and a shared core under ProgramData (`.dll`) or a shared DLL under VST3 (`.dll`) is a helper row that validate takes.
+    #[test]
+    fn a_bundle_and_a_dll_shared_core_are_external_rows() {
+        let sha = "a".repeat(64);
+        let index = vec![
+            (
+                "Serum2.vst3/Contents/x86_64-win/Serum2.vst3".to_string(),
+                19236864,
+                sha.clone(),
+            ),
+            (
+                "Serum2.vst3/Contents/x86_64-win/onnxruntime.dll".to_string(),
+                13675504,
+                sha.clone(),
+            ),
+            ("Lib/core.dll".to_string(), 4096, sha.clone()),
+        ];
+        let enabled = parse_enabled(&format!(
+            "{}\nserum\tInstall_Xfer_Serum2_2.1.5.exe\tSerum2.vst3/Contents/x86_64-win/Serum2.vst3\tGenerators\t-\nserum\tInstall_Xfer_Serum2_2.1.5.exe\tSerum2.vst3/Contents/x86_64-win/onnxruntime.dll\tGenerators\tProgramData\\Xfer\\core.dll\nserum\tInstall_Xfer_Serum2_2.1.5.exe\tLib/core.dll\tEffects\tVST3\\Serum2.vst3\\Lib\\core.dll\n",
+            EXTERNAL_ENABLED_COLUMNS.join("\t"),
+        ))
+        .unwrap();
+        let dlls = synthesize_enabled(&enabled, &index).unwrap();
+        assert!(validate(&dlls).is_ok(), "{:?}", validate(&dlls));
+        let main = dlls.iter().find(|d| d.main).unwrap();
+        assert_eq!(main.guest, "VST3\\Serum2.vst3\\Contents\\x86_64-win\\Serum2.vst3");
+        assert_eq!(
+            main.guest_path(),
+            "C:\\Program Files\\Common Files\\VST3\\Serum2.vst3\\Contents\\x86_64-win\\Serum2.vst3"
+        );
+        assert_eq!(main.key, "generators.serum.serum2.dll");
+        assert_eq!(plugin_db_names(&dlls).unwrap(), [("Generators", "Serum2")]);
+        let core = dlls.iter().find(|d| d.key == "generators.serum.core.dll").unwrap();
+        assert!(!core.main && core.is_program_data() && core.guest_path() == "C:\\ProgramData\\Xfer\\core.dll");
+        let lib = dlls.iter().find(|d| d.key == "effects.serum.core.dll").unwrap();
+        assert!(!lib.main && lib.is_external() && !lib.is_program_data());
+    }
+
+    /// Issue #3053: an enabled module whose PE is not a row of inputs/external-plugins.tsv, or whose PE has rows that disagree, or whose guest path is
+    /// not an external one, is refused (the build stops, the row is not guessed).
+    #[test]
+    fn an_enabled_module_is_refused_without_its_pe_row_or_with_a_bad_guest() {
+        let sha = "b".repeat(64);
+        let index = vec![
+            ("OTT.vst3".to_string(), 3244032, sha.clone()),
+            ("Other.vst3".to_string(), 1, sha.clone()),
+            ("Other.vst3".to_string(), 2, sha.clone()),
+        ];
+        let row = |slug: &str, pe: &str, guest: &str| {
+            parse_enabled(&format!(
+                "{}\n{slug}\tI.exe\t{pe}\tEffects\t{guest}\n",
+                EXTERNAL_ENABLED_COLUMNS.join("\t")
+            ))
+            .unwrap()
+        };
+        let err = synthesize_enabled(&row("ott", "Missing.vst3", "-"), &index).unwrap_err();
+        assert!(err.contains("is not a row"), "{err}");
+        let err = synthesize_enabled(&row("other", "Other.vst3", "-"), &index).unwrap_err();
+        assert!(err.contains("other sizes"), "{err}");
+        let err =
+            synthesize_enabled(&row("fabfilter", "VST3/FabFilter/FabFilter Pro-C 2.vst3", "-"), &index).unwrap_err();
+        assert!(err.contains("needs guest_override"), "{err}");
+        assert!(parse_enabled(&format!(
+            "{}\nott\tI.exe\tOTT.vst3\tEffects\tPlugins\\Fruity\\x.dll\n",
+            EXTERNAL_ENABLED_COLUMNS.join("\t")
+        ))
+        .is_err());
+        assert!(parse_enabled(&format!(
+            "{}\nott\tI.exe\tOTT.vst3\tMisc\t-\n",
+            EXTERNAL_ENABLED_COLUMNS.join("\t")
+        ))
+        .is_err());
+        let dlls = synthesize_enabled(&row("ott", "OTT.vst3", "VST3\\Foo\\Bar.vst3"), &index).unwrap();
+        let err = validate(&dlls).unwrap_err();
+        assert!(err.contains("the guest path of an external module"), "{err}");
+    }
+
+    /// The committed inputs/external-enabled.tsv is read by the build (its rows are checked against the installers and the index).
+    #[test]
+    fn the_committed_external_enabled_list_is_read() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        assert!(enabled_rows(&root).is_ok(), "{:?}", enabled_rows(&root).err());
+    }
+
+    /// An enabled list with no rows takes nothing, and the index is not parsed (a malformed index row does not stop a build that enables no module).
+    #[test]
+    fn an_enabled_list_without_rows_does_not_read_the_index() {
+        let enabled = format!("{}\n", EXTERNAL_ENABLED_COLUMNS.join("\t"));
+        let rows = enabled_rows_from(&enabled, &BTreeSet::new(), "not an index\n").unwrap();
+        assert!(rows.is_empty());
+    }
+
+    /// Issue #3053: a guest path with an empty, `.` or `..` part is refused, so that the seed of a shared core stays under SEED_ROOT.
+    #[test]
+    fn a_guest_path_with_an_empty_or_dot_part_is_refused() {
+        let index = vec![("X.vst3".to_string(), 1, "c".repeat(64))];
+        for guest in [
+            "VST3\\..\\x.vst3",
+            "VST3\\\\x.vst3",
+            "VST3\\.\\x.vst3",
+            "VST3\\Bundle.vst3\\Contents\\x86_64-win\\..\\x.vst3",
+            "ProgramData\\..\\x.core_64",
+            "ProgramData\\Xfer\\..\\x.core_64",
+        ] {
+            let enabled = parse_enabled(&format!(
+                "{}\nx\tI.exe\tX.vst3\tEffects\t{guest}\n",
+                EXTERNAL_ENABLED_COLUMNS.join("\t")
+            ))
+            .unwrap();
+            let dlls = synthesize_enabled(&enabled, &index).unwrap();
+            assert!(validate(&dlls).is_err(), "{guest} is accepted");
+        }
     }
 
     /// Issue #1838: the FL installer's tables hold the FL rows, as before (the extraction row, and the seed table of the extraction). The bundle's

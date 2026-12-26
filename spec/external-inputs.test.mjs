@@ -99,4 +99,23 @@ try {
   fs.rmSync(T, { recursive: true, force: true });
 }
 
+// Issue #3053: each installer of ci/external-extra.tsv has its PE rows in inputs/external-plugins.tsv (its column 2 names the installer), or an explicit reason
+// here why it has none yet (so that extract.mjs --extra skips it visibly, not silently). A reason that no longer applies (the installer has rows now, or is not listed) fails.
+const NO_PE_ROWS = new Map([
+  ['A.O.M. Total Bundle v1.18.10.exe', 'NSIS 内に同じ PE パス（VST3/A.O.M/*.vst3）の項目が 2 組あり（大きさと sha256 が違う）、extract.mjs の rowIndex が 2 件として取り出しを拒否する。行を入れると bundles 群の抽出が落ちる'],
+  ['u-he All Effects 2019.3 CE.exe', 'Inno Setup が暗号化されており（inno.mjs が the installer is encrypted で拒否する）、VST3 を読めない'],
+  ['Softube Softube Plug-in Scanner Installer (64-bit) 2.6.48 902b28b5.exe', 'VST3 バイナリを含まない（extract.mjs --file が VST3 の 0 件で終了 1）'],
+]);
+const extraInstallers = fs.readFileSync(path.join(ROOT, 'ci/external-extra.tsv'), 'utf8').split(/\r?\n/)
+  .filter((l) => l && !l.startsWith('#'))
+  .map((l) => l.split('\t')[2].split('/').pop());
+const indexedInstallers = new Set(fs.readFileSync(path.join(ROOT, 'inputs/external-plugins.tsv'), 'utf8').split(/\r?\n/)
+  .slice(1)
+  .filter(Boolean)
+  .map((l) => l.split('\t')[1]));
+ok('ci/external-extra.tsv の各インストーラは、inputs/external-plugins.tsv の行があるか、理由つきで除外されている',
+  extraInstallers.filter((f) => !indexedInstallers.has(f) && !NO_PE_ROWS.has(f)), []);
+ok('理由つきの除外は、ci/external-extra.tsv に在り、行が無いものだけ（古い除外は落とす）',
+  [...NO_PE_ROWS.keys()].filter((f) => !extraInstallers.includes(f) || indexedInstallers.has(f)), []);
+
 process.exitCode = failed ? 1 : 0;

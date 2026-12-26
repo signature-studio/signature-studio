@@ -1,7 +1,7 @@
 stage extract: 9 step(s)
   node tools/external-inputs/extract.mjs lift/out-app/external lift/out-app/external-vst3
-  node tools/external-inputs/extract.mjs --extra massive-xl lift/out-app/external-vst3
   node tools/external-inputs/extract.mjs --extra small lift/out-app/external-vst3
+  node tools/external-inputs/extract.mjs --extra massive-xl lift/out-app/external-vst3
   node tools/external-inputs/extract.mjs --extra kilohearts lift/out-app/external-vst3
   node tools/external-inputs/extract.mjs --extra bundles lift/out-app/external-vst3
   node tools/external-inputs/extract.mjs --extra softube lift/out-app/external-vst3

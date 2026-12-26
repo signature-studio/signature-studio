@@ -1670,7 +1670,7 @@ enum FlSource {
 /// The steps of the extract stage in run order: the VST3 modules of the external installers (`external_modules`, Issue #1838), then those of the
 /// additional groups (`groups`, Issue #1866), then the FL installer's extraction, which reads the modules from plugins::EXTERNAL_MODULES_DIR.
 /// The installer is taken and extracted only for FlSource::Installer.
-fn extract_steps(external_modules: bool, groups: &[&str], source: FlSource) -> Vec<Step> {
+fn extract_steps(external_modules: bool, groups: &[String], source: FlSource) -> Vec<Step> {
     let host = format!("{OUT_APP_DIR}/host");
     let installer = format!("{OUT_APP_DIR}/in.exe");
     let mut steps = Vec::new();
@@ -1712,9 +1712,38 @@ fn external_modules_step() -> Step {
     ])
 }
 
-/// The groups of the additional installers (ci/external-extra.tsv) whose VST3 modules are taken out into plugins::EXTERNAL_MODULES_DIR (Issue #1866, #1869).
-/// A group is taken only when its folder is here: the folder is restored only for the work that asks for it (L-123). All five groups of ci/external-extra.tsv (Issue #2240).
-const EXTRA_GROUPS: [&str; 5] = ["massive-xl", "small", "kilohearts", "bundles", "softube"];
+/// The groups of the additional installers (plugins::EXTRA_MANIFEST) whose VST3 modules are taken out into plugins::EXTERNAL_MODULES_DIR (Issue #1866, #1869),
+/// each once, in the order of the manifest's rows. A group is taken only when its folder is here: the folder is restored only for the work that asks
+/// for it (L-123). All the groups of the manifest are read from it, so a new installer's group needs no edit here (Issue #3053).
+fn extra_groups() -> Result<Vec<String>, String> {
+    let mut groups: Vec<String> = Vec::new();
+    for (n, line) in lines(plugins::EXTRA_MANIFEST)?.iter().enumerate() {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let group = line.split('\t').nth(1).unwrap_or_default();
+        let starts_ok = matches!(group.bytes().next(), Some(b) if b.is_ascii_lowercase() || b.is_ascii_digit());
+        if !starts_ok
+            || group == "any"
+            || !group
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(format!(
+                "{} line {}: the group is a lower case identifier that starts with a letter or digit, and is not any",
+                plugins::EXTRA_MANIFEST,
+                n + 1
+            ));
+        }
+        if !groups.iter().any(|known| known == group) {
+            groups.push(group.to_string());
+        }
+    }
+    if groups.is_empty() {
+        return Err(format!("{}: no group", plugins::EXTRA_MANIFEST));
+    }
+    Ok(groups)
+}
 
 /// The VST3 modules of one group of the additional installers into plugins::EXTERNAL_MODULES_DIR (tools/external-inputs/extract.mjs --extra). The
 /// installers are read from lift/out-app/external-extra/<group> (restored by the workflow).
@@ -1730,7 +1759,7 @@ fn extra_modules_step(group: &str) -> Step {
 
 /// The extraction. A plugin row that names an external module needs its installer (the extract stage runs before `external` in the
 /// harness, so the installers are made ready here, fail-closed), then its module is taken out before the FL installer's extraction.
-/// The modules of the restored additional groups (EXTRA_GROUPS) are taken out too (Issue #1866). From the host folder (FlSource::Extracted) the
+/// The modules of the restored additional groups (extra_groups) are taken out too (Issue #1866). From the host folder (FlSource::Extracted) the
 /// external modules are then placed in it, since the FL installer's extraction that places them is not run (place_external_modules).
 fn extract() -> Result<(), String> {
     plugins::generate(false)?;
@@ -1739,7 +1768,7 @@ fn extract() -> Result<(), String> {
     if external_modules {
         external()?;
     }
-    let groups: Vec<&str> = EXTRA_GROUPS
+    let groups: Vec<String> = extra_groups()?
         .into_iter()
         .filter(|group| Path::new(&format!("{OUT_APP_DIR}/external-extra/{group}")).is_dir())
         .collect();
@@ -1912,10 +1941,9 @@ fn main() -> ExitCode {
 mod tests {
     use super::{
         blend2d_fetch_with, build_stats_json, bundle_plan_steps, engine_plan_lines, external_in, external_names,
-        external_steps, extra_modules_step, extract_json_string_field, extract_steps, fl_source, lines,
+        external_steps, extra_groups, extra_modules_step, extract_json_string_field, extract_steps, fl_source, lines,
         maintenance_command, manifest_r2_allowlist, percent_decode, place_external_modules, plan, plugins,
         prune_obj_cache, seed_step, stage_lines, stale_r2_keys, upload_steps, FlSource, Maintenance, Step,
-        EXTRA_GROUPS,
     };
     use std::cell::Cell;
     use std::collections::BTreeSet;
@@ -2012,7 +2040,16 @@ mod tests {
             include_str!("../tests/plan/bundle.txt")
         );
         assert_eq!(
-            stage_lines("extract", &extract_steps(true, &EXTRA_GROUPS, FlSource::Installer)).join("\n") + "\n",
+            stage_lines(
+                "extract",
+                &extract_steps(
+                    true,
+                    &extra_groups().expect("ci/external-extra.tsv"),
+                    FlSource::Installer
+                )
+            )
+            .join("\n")
+                + "\n",
             include_str!("../tests/plan/extract.txt")
         );
         assert_eq!(
@@ -2049,10 +2086,21 @@ mod tests {
         assert_eq!(all.len(), 2 + fixed.lines().count() + 4);
     }
 
+    /// Issue #3053: the groups are the second column of ci/external-extra.tsv, each once, in the manifest's order (no list in the code).
+    #[test]
+    fn the_extra_groups_are_the_manifest_groups_in_its_order() {
+        at_root();
+        assert_eq!(
+            extra_groups().expect("ci/external-extra.tsv"),
+            ["small", "massive-xl", "kilohearts", "bundles", "softube"]
+        );
+    }
+
     #[test]
     fn external_extra_modules_step_takes_each_group_into_the_external_folder() {
-        for group in EXTRA_GROUPS {
-            let Step::Run(argv) = extra_modules_step(group) else {
+        at_root();
+        for group in extra_groups().expect("ci/external-extra.tsv") {
+            let Step::Run(argv) = extra_modules_step(&group) else {
                 panic!("a node step");
             };
             assert_eq!(
@@ -2061,7 +2109,7 @@ mod tests {
                     "node",
                     "tools/external-inputs/extract.mjs",
                     "--extra",
-                    group,
+                    group.as_str(),
                     "lift/out-app/external-vst3"
                 ]
             );
@@ -2116,7 +2164,14 @@ mod tests {
             fl_source(&dir.path("host"), &dir.path("extract-manifest.sha256")),
             Ok(FlSource::Installer)
         );
-        let steps = stage_lines("extract", &extract_steps(true, &EXTRA_GROUPS, FlSource::Installer));
+        let steps = stage_lines(
+            "extract",
+            &extract_steps(
+                true,
+                &extra_groups().expect("ci/external-extra.tsv"),
+                FlSource::Installer,
+            ),
+        );
         assert!(steps.iter().any(|line| line.starts_with("  aws s3 cp")));
         assert!(steps.iter().any(|line| line.contains("extract-installer.mjs")
             && line.ends_with("--manifest lift/out-app/host/extract-manifest.sha256")));
@@ -2140,7 +2195,14 @@ mod tests {
             fl_source(&dir.path("host"), &dir.path("extract-manifest.sha256")),
             Ok(FlSource::Extracted)
         );
-        let steps = stage_lines("extract", &extract_steps(true, &EXTRA_GROUPS, FlSource::Extracted));
+        let steps = stage_lines(
+            "extract",
+            &extract_steps(
+                true,
+                &extra_groups().expect("ci/external-extra.tsv"),
+                FlSource::Extracted,
+            ),
+        );
         assert!(!steps
             .iter()
             .any(|line| line.contains("aws") || line.contains("extract-installer")));
@@ -2148,7 +2210,7 @@ mod tests {
             .iter()
             .filter(|line| line.contains("tools/external-inputs/extract.mjs"))
             .count();
-        assert_eq!(external, 1 + EXTRA_GROUPS.len());
+        assert_eq!(external, 1 + extra_groups().expect("ci/external-extra.tsv").len());
     }
 
     /// Issue #2648 (c): a listed file whose SHA-256 differs stops the run; the installer is not taken again.
