@@ -10315,10 +10315,18 @@ unsigned ss_callback_depth(void)
 const uint64_t ss_dispatch_count = 0;
 const ss_fn_entry ss_dispatch_table[1] = { { 0 } };
 
-/* The guest's window procedure: WM_NCCREATE answers TRUE, the others 0 (rdx is the message). */
+/* The guest's window procedure: WM_NCCREATE answers TRUE, WM_SETTEXT goes to DefWindowProcW (the text is kept, Issue #3434), the others 0 (rdx is the message). */
 uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
 {
     (void)va;
+    if (rdx == 0x000Cu) {
+        R[1] = rcx;
+        R[2] = rdx;
+        R[8] = r8;
+        R[9] = r9;
+        ss_imp_DefWindowProcW();
+        return R[0];
+    }
     (void)rcx;
     (void)r8;
     (void)r9;
@@ -10401,11 +10409,63 @@ static void suite_nullparam(void)
     CHECK(R[0] == 0u);
 }
 
+/* user32!CreateWindowExW with the owner as hWndParent (the fourth argument from the stack, at sp + 0x48): an owned pop-up window of `owner`. */
+static uint64_t create_owned_window(uint64_t owner, uint32_t style)
+{
+    uint64_t sp = (uint64_t)(uintptr_t)&gstack[256];
+    uint64_t *a = (uint64_t *)(uintptr_t)sp;
+
+    memset(gstack, 0, sizeof gstack);
+    a[9] = owner;
+    a[11] = SS_EXE_HANDLE;
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)class_name;
+    R[4] = sp;
+    R[8] = 0;
+    R[9] = style;
+    ss_imp_CreateWindowExW();
+    CHECK(R[0] != 0u);
+    return R[0];
+}
+
+/* The caption of a main window (the file name and the application name) is kept when an owned window that was active is destroyed, the way a
+ * trial window of a Delphi form is closed: the activation goes to the owner, and the owner keeps its text (WM_SETTEXT, DefWindowProcW). */
+static uint16_t title_units[] = { 'v', 'i', 't', 'a', 'l', '.', 'f', 'l', 'p', ' ', '-', ' ', 'F', 'L', ' ', 'S', 't', 'u', 'd', 'i', 'o', ' ', '2', '0', '2', '6', 0 };
+static void suite_title(void)
+{
+    ss_win_view v;
+    uint64_t owner, popup;
+
+    register_sys_class();
+    owner = create_window(0x10CF0000u);   /* WS_VISIBLE | WS_OVERLAPPEDWINDOW */
+    R[1] = owner;
+    R[2] = (uint64_t)(uintptr_t)title_units;
+    ss_imp_SetWindowTextW();
+    CHECK(R[0] == 1u);
+
+    popup = create_owned_window(owner, 0x90000000u);   /* WS_POPUP | WS_VISIBLE: the trial window */
+    R[1] = popup;
+    ss_imp_SetActiveWindow();
+    ss_imp_GetActiveWindow();
+    CHECK(R[0] == popup);
+
+    R[1] = popup;
+    ss_imp_DestroyWindow();
+    CHECK(R[0] == 1u);
+
+    CHECK(ss_win_get(popup, &v) == 1 && !v.live);
+    CHECK(ss_win_get(owner, &v) == 1 && v.live);
+    CHECK(v.text_len == 26u && memcmp(v.text, title_units, sizeof title_units) == 0);
+    ss_imp_GetActiveWindow();
+    CHECK(R[0] == owner);
+}
+
 int main(int argc, char **argv)
 {
     const char *suite = argc > 1 ? argv[1] : "";
 
     if (strcmp(suite, "nullparam") == 0) suite_nullparam();
+    else if (strcmp(suite, "title") == 0) suite_title();
     else {
         fprintf(stderr, "unknown suite `%s`\n", suite);
         return 2;
@@ -10465,6 +10525,11 @@ fn run_defwndproc_suite(suite: &str) {
 #[test]
 fn defwindowproc_answers_wm_nccreate_and_wm_create_with_a_null_lparam() {
     run_defwndproc_suite("nullparam");
+}
+
+#[test]
+fn destroying_an_active_owned_window_keeps_the_owner_window_text() {
+    run_defwndproc_suite("title");
 }
 
 /// Issue #2566 (S-msgbox-host): user32!MessageBoxW and user32!MessageBoxA show a modal box of the engine's own (ss_wall_ia2.c; the host window is

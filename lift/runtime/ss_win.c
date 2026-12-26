@@ -2033,6 +2033,7 @@ void ss_imp_SetWindowTextW(void)
         invalid_window();
         return;
     }
+    if (api_trace) fprintf(stderr, "window-api: SetWindowTextW %#" PRIx64 " lid=%u ra=%#" PRIx64 "\n", h, (unsigned)tab[i].lid, trace_ra());   /* Issue #3434: which guest code sets the caption (trace line only) */
     callwndproc_hooks(i, h, SS_WM_SETTEXT, 0, lp);
     R[0] = call_wndproc(api, tab[i].wndproc, h, SS_WM_SETTEXT, 0, lp);
 }
