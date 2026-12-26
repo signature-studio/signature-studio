@@ -39,8 +39,9 @@ const ALIGN: u64 = 0x1_0000;
 /// The end of the image area (Issue #1573, from 0x3AFD_0000 of Issue #1379): 0x48500000 (1,213,202,432 B). Issue #3376 widened it from 0x48000000 by
 /// 5 MiB, the room of the built-in DLLs that the table does not have (the test the_built_in_dlls_outside_the_table_fit_the_image_area). The images are
 /// at the bases of BASES_TABLE (Issue #2244), and a new image is appended after its end (the room for the external DLLs of Issue #1573: image area B1).
+/// Issue #3052 widened it from 0x48500000 to 0x70000000: the image area is 1.75 GiB (1,879,048,192 B) and the heap and the stack are the 2.25 GiB above it.
 /// Must be the --global-base of link.rsp (the test the_global_base_is_the_one_of_the_link).
-const GLOBAL_BASE: u64 = 0x4850_0000;
+const GLOBAL_BASE: u64 = 0x7000_0000;
 const FLENGINE_PE: &str = "binaries/win64/FLEngine_x64.dll";
 /// The sizes that bound the number of modules (realmods): the runtime's table, the handles of the cursor, and the harness's arrays.
 const LIMITS: [(&str, &str); 3] = [
@@ -2953,7 +2954,7 @@ mod tests {
             row("a.a", "0xc1e0000", "65536")
         ))
         .is_err());
-        assert!(parse_bases(&format!("{head}{}", row("a.a", "0x484f0000", "131072"))).is_err());
+        assert!(parse_bases(&format!("{head}{}", row("a.a", "0x6fff0000", "131072"))).is_err());
         assert!(parse_bases(&format!("{head}{}", row("a.a", "0xc1d0000", "0"))).is_err());
     }
 
@@ -3296,13 +3297,13 @@ mod tests {
     /// Issue #3376: the built-in DLLs that the table does not have are the installer's DLL rows less Data, the first wave, the folders of
     /// inputs/vfx-deferred.tsv, the table's own DLLs and their aliases (the same SHA-256 as a table image, so they share its image). Each is packed
     /// after the table's end at its SizeOfImage (inputs/plugin-image-sizes.tsv, by SHA-256) aligned up, and the packed images end below GLOBAL_BASE.
-    /// The list is read from the inputs, so no DLL is named here, and an exclusion list is not needed. The image area grows by 80 MiB at most.
+    /// The list is read from the inputs, so no DLL is named here, and an exclusion list is not needed. Issue #3052: the image area is 1.75 GiB at most.
     #[test]
     fn the_built_in_dlls_outside_the_table_fit_the_image_area() {
         const {
             assert!(
-                GLOBAL_BASE <= 0x4800_0000 + 0x0500_0000,
-                "the image area grows by 80 MiB at most"
+                GLOBAL_BASE <= 0x7000_0000,
+                "the image area is 1.75 GiB at most (Issue #3052)"
             );
         }
         assert_eq!(GLOBAL_BASE % ALIGN, 0);

@@ -426,7 +426,7 @@ const ottImageRows = fs.readFileSync(path.join(ROOT, 'inputs/plugin-image-sizes.
 ok('OTT: inputs/external-plugins.tsv の SizeOfImage は実測の 3284992、plugin-image-sizes.tsv は 1 行で一致', [ottInventory[5], ottImageRows.map((c) => [c[0], c[1], c[2]])], ['3284992', [[ottInventory[9], ottInventory[4], ottInventory[5]]]]);
 
 // Issue #2244 (PIN-03): inputs/plugin-bases.tsv is the append-only base table of the plugin images. Its rows are in base order, 64 KiB aligned, not
-// overlapping, below GLOBAL_BASE (0x48500000), and each size is the SizeOfImage of its DLL (inputs/plugin-image-sizes.tsv, by SHA-256) aligned up.
+// overlapping, below GLOBAL_BASE (0x70000000, Issue #3052), and each size is the SizeOfImage of its DLL (inputs/plugin-image-sizes.tsv, by SHA-256) aligned up.
 const ALIGN64K = 0x10000;
 const baseRows = fs
   .readFileSync(path.join(ROOT, 'inputs/plugin-bases.tsv'), 'utf8')
@@ -444,7 +444,7 @@ ok('基底表・大きさ表: merge 属性は union(末尾の追記を両方残�
 ok('基底表: 基底と大きさは 64 KiB の倍数', baseRows.filter((r) => r.base % ALIGN64K !== 0 || r.aligned % ALIGN64K !== 0 || r.aligned <= 0).map((r) => r.key), []);
 ok('基底表: 行は基底の順に、重ならず並ぶ', baseRows.filter((r, i) => i > 0 && r.base < baseRows[i - 1].base + baseRows[i - 1].aligned).map((r) => r.key), []);
 ok('基底表: 同じ content_key は無い', baseRows.length - new Set(baseRows.map((r) => r.key)).size, 0);
-ok('基底表: どの行も GLOBAL_BASE (0x48500000) の内側に収まる', baseRows.filter((r) => r.base + r.aligned > 0x48500000).map((r) => r.key), []);
+ok('基底表: どの行も GLOBAL_BASE (0x70000000) の内側に収まる', baseRows.filter((r) => r.base + r.aligned > 0x70000000).map((r) => r.key), []);
 const shaOfKey = new Map();
 for (const folder of fs.readdirSync(path.join(ROOT, 'lift/plugins'))) {
   const tsv = path.join(ROOT, 'lift/plugins', folder, 'plugin.tsv');

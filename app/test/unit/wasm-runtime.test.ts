@@ -25,11 +25,11 @@ describe('engine linear memory', () => {
   const PAGE = 65536;
   const REPO = process.env.APP_REPO_ROOT || path.resolve(__dirname, '../../..');
 
-  it('starts with 128 MiB above GLOBAL_BASE (widened by 5 MiB, Issue #3376), matching the linker', () => {
+  it('starts with 128 MiB above GLOBAL_BASE (0x70000000, Issue #3052), matching the linker', () => {
     const link = fs.readFileSync(path.resolve(REPO, 'lift/harness/web/link.rsp'), 'utf8').split(/\r?\n/);
-    expect(link).toContain('--global-base=1213202432');
+    expect(link).toContain('--global-base=1879048192');
     expect(link).toContain(`--initial-memory=${DEFAULT_INITIAL_PAGES * PAGE}`);
-    expect(DEFAULT_INITIAL_PAGES * PAGE).toBe(1213202432 + 128 * 1024 * 1024);
+    expect(DEFAULT_INITIAL_PAGES * PAGE).toBe(1879048192 + 128 * 1024 * 1024);
   });
 
   it('grows shared memory in 32 MiB steps, capped at the maximum', () => {
