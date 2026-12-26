@@ -137,8 +137,6 @@ export type EngineToRender =
       gen: number;
       ptr: number;
       buffer?: SharedArrayBuffer;
-      /** Replacement set of top-level windows with a compositor contrast frame; omitted when unchanged. */
-      contrastFrameLids?: number[];
       composeMs: number;
       ringReads: number;
       wakes: number;

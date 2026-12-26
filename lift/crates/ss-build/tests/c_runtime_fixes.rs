@@ -2610,7 +2610,6 @@ unsigned ss_win_input_remaximize(int32_t dw, int32_t dh) { (void)dw; (void)dh; r
 uint64_t ss_win_input_capture_any(unsigned *thread) { (void)thread; return 0; }
 uint64_t ss_win_input_active(void) { return 0; }
 uint64_t ss_win_input_key_target(unsigned *thread) { (void)thread; return 0; }
-enum ss_f12_scope ss_win_input_f12_scope(uint64_t target, uint64_t *main, unsigned *shown) { (void)target; (void)main; (void)shown; return SS_F12_OTHER; }
 void ss_win_input_activate(const char *api, uint64_t hwnd, uint64_t how) { (void)api; (void)hwnd; (void)how; }
 unsigned ss_win_input_toplevels(uint64_t *handles, unsigned max) { (void)handles; (void)max; return 0; }
 int ss_win_input_call_hooks(int id, unsigned thread, int ncode, uint64_t wp, uint64_t lp, const void *blob, unsigned len, uint64_t *result) { (void)id; (void)thread; (void)ncode; (void)wp; (void)lp; (void)blob; (void)len; (void)result; return 0; }
@@ -4436,22 +4435,6 @@ static void test_listing_entries(void)
     list_folder(proj);
 }
 
-/* #2407: opening again logs the current tree even without a guest search. */
-static void test_plugin_database_reopen(void)
-{
-    static const char installed[] = "C:\\Presets\\Plugin database\\Installed";
-    static const char effects[] = "C:\\Presets\\Plugin database\\Installed\\Effects";
-    uint16_t database[260];
-
-    make_dirs(effects);
-    make_file_in(effects, "Zulu.nfo");
-    to_utf16("C:\\Presets\\Plugin database", database, 260u);
-    ss_vfs_note_plugin_database((uint64_t)(uintptr_t)database);
-    make_file_in(effects, "Alpha.nfo");
-    make_file_in(installed, "Effects.nfo");
-    ss_vfs_note_plugin_database((uint64_t)(uintptr_t)database);
-}
-
 /* Issue #2285: the state of a lazy file (ss_vfs_file_state) copies no bytes of a file over the 256 MiB limit, and a lazy file under it is copied once. The host read function counts the bytes it is asked for. */
 #define ATTR_ARCHIVE_ 0x20u
 #define LAZY_SMALL (UINT64_C(1) << 20)
@@ -5017,10 +5000,6 @@ int main(int argc, char **argv)
         test_listing_entries();
         return 0;
     }
-    if (argc > 1 && strcmp(argv[1], "database-reopen") == 0) {
-        test_plugin_database_reopen();
-        return 0;
-    }
     if (argc > 1 && strcmp(argv[1], "host-move") == 0) {
         test_host_move();
         return 0;
@@ -5268,25 +5247,6 @@ fn vfs_listing_writes_the_sorted_names_of_the_installed_plugin_database() {
             format!(r#"enum-dir: 3 "{gen}\*.*""#),
             r#"enum-dir-entries: 3 "Audio Clip.nfo" "Layer.nfo" "Sampler.nfo""#.to_string(),
             r#"enum-dir: 1 "C:\Users\user\Projects\*.*""#.to_string(),
-        ]
-    );
-}
-
-#[test]
-fn vfs_plugin_database_reopen_logs_the_current_installed_tree() {
-    let stderr = run_vfs_suite("database-reopen");
-    let lines: Vec<_> = stderr.lines().filter(|l| l.starts_with("enum-dir")).collect();
-    assert_eq!(
-        lines,
-        [
-            r#"enum-dir: 1 "C:\Presets\Plugin database\Installed\*.*""#,
-            r#"enum-dir-entries: 1 "Effects""#,
-            r#"enum-dir: 1 "C:\Presets\Plugin database\Installed\Effects\*.*""#,
-            r#"enum-dir-entries: 1 "Zulu.nfo""#,
-            r#"enum-dir: 2 "C:\Presets\Plugin database\Installed\*.*""#,
-            r#"enum-dir-entries: 2 "Effects" "Effects.nfo""#,
-            r#"enum-dir: 2 "C:\Presets\Plugin database\Installed\Effects\*.*""#,
-            r#"enum-dir-entries: 2 "Alpha.nfo" "Zulu.nfo""#,
         ]
     );
 }
@@ -6860,7 +6820,6 @@ int ss_win_input_view(uint64_t hwnd, ss_win_iview *v)
 
 static int g_no_focus;
 uint64_t ss_win_input_key_target(unsigned *thread) { *thread = 0; return g_no_focus ? 0 : WIN_H; }
-enum ss_f12_scope ss_win_input_f12_scope(uint64_t target, uint64_t *main, unsigned *shown) { (void)target; (void)main; (void)shown; return SS_F12_OTHER; }
 uint64_t ss_win_input_capture_any(unsigned *thread) { (void)thread; return 0; }
 uint64_t ss_win_input_hit(int32_t x, int32_t y) { (void)x; (void)y; return 0; }
 unsigned ss_win_input_hit_list(int32_t x, int32_t y, uint64_t *out, unsigned max) { (void)x; (void)y; (void)out; (void)max; return 0; }

@@ -378,18 +378,6 @@ int ss_hle_manage_files_click(void) {
     return 1;
 }
 
-int ss_hle_trace_plugin_database(void) {
-    /* f_107f660 selects the Plugin database in the Browser (menu and shortcut).
-     * Its tree can already be cached. Read the current database root from the
-     * guest settings: f_10dd4d0 uses this same field to form Installed\. */
-    uint64_t slot = ss_ld(UINT64_C(0x15e16e0), 8);
-    uint64_t settings = slot ? ss_ld(slot, 8) : 0;
-    uint64_t database = settings ? ss_ld(settings + 0x110u, 8) : 0;
-    if (database) ss_vfs_note_plugin_database(database);
-    /* Only the log is affected; the lifted handler still opens the Browser. */
-    return 0;
-}
-
 /* The caption strings of ss_hle_cpu_load_caption: a Delphi UnicodeString header (codepage, element size, refcount -1, length) and the text,
  * one for each percentage 0..100. They are static, so they outlive the call; the guest never frees them (refcount -1) and the gauge may keep the pointer. */
 typedef struct {

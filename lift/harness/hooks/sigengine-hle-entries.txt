@@ -7,7 +7,6 @@ rva:0xe5d370 restart_fl
 rva:0x2a77b0 gr32_alpha_scale
 rva:0x2a7b70 gr32_fill_u32
 rva:0x2a7d20 gr32_fill_pat16
-rva:0xc7f660 trace_plugin_database
 # CPU Load: observe the history sample only at its toolbar update call site.
 rva:0x2a2180 cpu_load_caption
 # RecordActionExecute (RecBtn.Action) calls the arm setter at 0x11caab0, returning to 0xf33c75.

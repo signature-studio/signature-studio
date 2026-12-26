@@ -946,14 +946,7 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         let report = dir.join(format!("n-{}.tsv", m.name));
         let is_sep = separate.contains(&m.name);
         let mut mod_extra = extra.clone();
-        let mut mod_opt_args = opt_args.clone();
-        if m.name == "dsp" || m.name == "elastique_x64.dll" {
-            for a in &mut mod_opt_args {
-                if a == "-O2" {
-                    *a = "-O3".into();
-                }
-            }
-        }
+        let mod_opt_args = opt_args.clone();
         let cache_stem = if let Some(lists_dir) = &lists {
             let Some(want) = list_of(lists_dir, &m.name)? else {
                 return Ok(None);

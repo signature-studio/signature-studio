@@ -46,5 +46,4 @@ int ss_hle_gr32_fill_pat16(void);
  *   - ordering: the tap runs before the body. The body's own caption update, gated on a change of the gauge's quantized Position, runs after it and
  *     may set ValueText again; that later write is the one that stays for this call. The strings the tap passes are static and never freed (see ss_hle.c). */
 int ss_hle_cpu_load_caption(void);
-
 #endif

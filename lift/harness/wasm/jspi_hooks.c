@@ -20,10 +20,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "a4.h"
 #include "ss_callback.h"
 #include "ss_dispatch.h"
 #include "ss_runtime.h"
+
+extern uint64_t trace_call_count(void);
 
 enum { K_ENTERCS, K_WAITSO, K_ACQSRW, K_ENTRY, K_LOADLIB, K_READFILE, K_CREATEFILE, K_N };
 

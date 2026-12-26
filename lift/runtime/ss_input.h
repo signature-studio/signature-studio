@@ -111,12 +111,6 @@ unsigned ss_win_input_remaximize(int32_t dw, int32_t dh);        /* decision 021
 uint64_t ss_win_input_capture_any(unsigned *thread);             /* the window that holds the mouse capture of some thread, 0 = none */
 uint64_t ss_win_input_active(void);                              /* the active window of the foreground thread, 0 = none */
 uint64_t ss_win_input_key_target(unsigned *thread);              /* the focus window of the foreground thread (else its active window), 0 = none */
-/* Issue #2307: application shortcut scopes, not a change to Win32 focus routing. */
-enum ss_f12_scope { SS_F12_OTHER, SS_F12_PLUGIN_LIST, SS_F12_WORKSPACE };
-#define SS_F12_PLAYLIST (1u << 0)
-#define SS_F12_RACK     (1u << 1)
-#define SS_F12_MIXER    (1u << 2)
-enum ss_f12_scope ss_win_input_f12_scope(uint64_t target, uint64_t *main, unsigned *shown);
 void ss_win_input_activate(const char *api, uint64_t hwnd, uint64_t how);   /* activate the top-level window of hwnd (WM_NCACTIVATE, WM_ACTIVATE how) */
 unsigned ss_win_input_toplevels(uint64_t *handles, unsigned max);   /* decision 0141: the live top-level windows in z-order, top first (read-only) */
 void ss_win_input_text(uint64_t hwnd, char *out, unsigned cap, uint32_t *owner_lid);   /* decision 0141: the window text (UTF-8) and the lid of its owner window (0 = none) */

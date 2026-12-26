@@ -2072,44 +2072,6 @@ static void note_listing(const uint16_t *path, size_t len, const find_item *item
     free(sorted);
 }
 
-/* Use the same log format as a real wildcard search, but do not allocate
- * guest find handles or read any of the files. */
-static void note_installed_tree(const ss_node *dir)
-{
-    size_t len, cnt = 0, cap = 0, i;
-    uint16_t *path = node_path(dir, &len);
-    find_item *items = NULL;
-    static const uint16_t suffix[] = { '\\', '*', '.', '*' };
-    uint16_t request[MAX_PATH_UNITS];
-
-    if (len + sizeof suffix / sizeof *suffix <= MAX_PATH_UNITS) {
-        memcpy(request, path, len * sizeof *path);
-        memcpy(request + len, suffix, sizeof suffix);
-        for (i = 0; i < dir->nkids; i++) {
-            const ss_node *kid = dir->kids[i];
-            item_push(&items, &cnt, &cap, kid, kid->name, kid->nlen);
-        }
-        note_listing(request, len + sizeof suffix / sizeof *suffix, items, cnt, cnt);
-    }
-    free(items);
-    free(path);
-    for (i = 0; i < dir->nkids; i++)
-        if (dir->kids[i]->is_dir) note_installed_tree(dir->kids[i]);
-}
-
-void ss_vfs_note_plugin_database(uint64_t guest_database_root)
-{
-    static const uint16_t installed[] = { 'I', 'n', 's', 't', 'a', 'l', 'l', 'e', 'd' };
-    vpath v;
-    ss_node *db, *par;
-    if (!parse_path("Plugin database", guest_database_root, 0, &v) &&
-        lookup("Plugin database", &v, &db, &par) == 0 && db->is_dir) {
-        const ss_node *dir = find_kid(db, installed, sizeof installed / sizeof *installed);
-        if (dir && dir->is_dir) note_installed_tree(dir);
-    }
-    vp_free(&v);
-}
-
 /* kernel32!FindFirstFileW (MSDN: FindFirstFileW, WIN32_FIND_DATAW). lpFileName rcx, lpFindFileData rdx.
  * A name without wildcards returns the entry for that file or directory itself. A name whose last component
  * has * or ? lists the matching entries of that directory (order: "." and ".." first, then creation order;

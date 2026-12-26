@@ -19,11 +19,7 @@
 
 #include "ss_dispatch.h"
 #include "ss_runtime.h"
-#include "a4.h"
 #include "boot.h"
-
-/* a4.c (decision 0113), as in trace_native.c; weak because a link without a4.c has no A4 report to feed. */
-void a4_sample(void) __attribute__((weak));
 
 #define SHADOW_MAX 4096
 #define SEEN_SIZE 262144
@@ -131,7 +127,6 @@ void __cyg_profile_func_enter(void *fn, void *call_site) {
     uint64_t ret;
     (void)call_site;
     if (!is_lifted(fn)) return;
-    if (a4_sample) a4_sample();   /* decision 0113: InitContext is zeroed by the program's exit path; keep what it held (weak: not every link has a4.c) */
     ret = ss_ld(R[4], 8);
     calls++;
     if (!hset_has(seen, (uintptr_t)fn)) {
@@ -167,19 +162,6 @@ void __cyg_profile_func_exit(void *fn, void *call_site) {
     (void)call_site;
     if (!is_lifted(fn)) return;
     if (depth) depth--;
-}
-
-/* A4 survey hooks (a4.c). */
-__attribute__((no_instrument_function))
-int trace_fn_seen(void *fn) { return hset_has(seen, (uintptr_t)fn); }
-
-__attribute__((no_instrument_function))
-int trace_fn_on_stack(void *fn) {
-    size_t n = depth < SHADOW_MAX ? depth : SHADOW_MAX;
-    for (size_t i = 0; i < n; i++) {
-        if (shadow[i] == fn) return 1;
-    }
-    return 0;
 }
 
 uint64_t trace_distinct_count(void) { return distinct; }
@@ -255,7 +237,6 @@ void trace_report(const char *reason) {
         printf("  #%zu %#llx %s guest-return=%#llx\n", i, (unsigned long long)va,
                fn_name(va, nb, sizeof nb), (unsigned long long)shadow_ret[n - 1 - i]);
     }
-    a4_report();
     printf("entry log (first %zu of %llu entries):\n", log_n, (unsigned long long)calls);
     for (size_t i = 0; i < log_n; i++) {
         printf("  entry %zu callee=%#llx %s guest-return=%#llx\n", i,

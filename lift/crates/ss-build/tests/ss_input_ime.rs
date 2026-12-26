@@ -22,11 +22,6 @@ fn ime_composition_reaches_the_focus_window_and_ime_keys_wait_for_it() {
     run_input_harness("ime", &[]);
 }
 
-#[test]
-fn f12_dismisses_the_list_and_restores_only_the_hidden_workspace_panels() {
-    run_input_harness("f12", &["f12"]);
-}
-
 fn run_input_harness(name: &str, args: &[&str]) {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
     let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ss_input_ime_harness.c");

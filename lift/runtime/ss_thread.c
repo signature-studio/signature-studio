@@ -78,7 +78,6 @@ double ss_audio_slack_ms(void) __attribute__((weak));
 uint64_t ss_audio_unlock_gen(void) __attribute__((weak));
 double ss_audio_now_ms(void) __attribute__((weak));
 int ss_audio_wait_until(uint64_t dl) __attribute__((weak));
-void ss_host_on_idle(void) __attribute__((weak));
 int ss_asio_has_driver(void) __attribute__((weak));
 /* Decision 0128 (PROVISIONAL, G3), changed by decision 0136: the idle of the embedding host. Provided by harness/sigengine_idle.c (wasm) or harness/sigengine_g3.c (native) (weak here: a link without it keeps the stop or
  * the clock jump). Called by schedule() when the first thread waits for input with an empty queue and no other thread can run, and the idle STOP of decision 0122 is off (SS_FRUITY_NO_IDLE_STOP=1). `now` is the
@@ -1680,7 +1679,6 @@ static int schedule_ex(int slice)
 
             __atomic_store_n(&boot_idle_seen, 1, __ATOMIC_RELEASE);
             if (ss_warn_idle) ss_warn_idle();
-            if (ss_host_on_idle) ss_host_on_idle();
             if (ss_audio_idle_begin) ss_audio_idle_begin(cur);
             audio_block_update(now_ms, 0);
             __atomic_store_n(&ss_coop_idle, 1, __ATOMIC_SEQ_CST);

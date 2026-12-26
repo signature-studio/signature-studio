@@ -32,14 +32,9 @@ static uint64_t clk(void) { return ss_sys_clock_ticks(); }
 #define VK_CONTROL_ 0x11u
 #define VK_MENU_    0x12u
 #define VK_CAPITAL_ 0x14u
-#define VK_ESCAPE_  0x1Bu
 #define VK_F4_      0x73u
-#define VK_F5_      0x74u
-#define VK_F6_      0x75u
 #define VK_F8_      0x77u
-#define VK_F9_      0x78u
 #define VK_F10_     0x79u
-#define VK_F12_     0x7Bu
 #define VK_NUMLOCK_ 0x90u
 #define VK_SCROLL_  0x91u
 #define VK_LSHIFT_  0xA0u
@@ -903,77 +898,6 @@ static void translate_wheel(const hwev *e, uint32_t msg)
     out_push(v.owner, w, msg, ((uint64_t)(uint16_t)(int16_t)e->data << 16) | e->mk, lparam_xy(e->x, e->y), e->ticks, e->x, e->y);
 }
 
-/* Issue #2307: F12 reaches the list, but the guest list only responds to its
- * dismissal shortcut (Escape). On the main form the native F12 hides the
- * workspace but does not remember it. Reopen using the guest's own view
- * commands so VCL's form state and the window table stay in sync. */
-static struct {
-    uint64_t main, escape_target;
-    unsigned restore;
-    int handled_down, suppress_repeat;
-} f12;
-
-static void f12_key_message(const hwev *e, unsigned thread, uint64_t w, uint32_t vk, int down)
-{
-    uint32_t lp = 1u | ((uint32_t)scan_of_vk[vk] << 16) | (down ? 0u : 0xC0000000u);
-
-    kdown_unit[vk] = 0;
-    kdown_ime[vk] = 0;
-    out_push(thread, w, down ? SS_WM_KEYDOWN : SS_WM_KEYUP, vk, lp, e->ticks, e->x, e->y);
-}
-
-static int translate_f12(const hwev *e, uint64_t w, unsigned thread)
-{
-    uint64_t main = 0;
-    unsigned shown = 0;
-
-    if (e->kind == SS_IN_KUP) {
-        int handled = f12.handled_down;
-
-        /* The Escape release follows its press only while the list still has the focus. A list that closed on the press has lost it, and the main form must not get a release it never saw a press of. */
-        if (f12.escape_target == w && w) f12_key_message(e, thread, w, VK_ESCAPE_, 0);
-        f12.escape_target = 0;
-        f12.handled_down = 0;
-        f12.suppress_repeat = 0;
-        return handled;
-    }
-    if (e->repeat) return f12.suppress_repeat;
-    if ((key_sync[VK_SHIFT_] | key_sync[VK_CONTROL_] | key_sync[VK_MENU_]) & 0x80) return 0;
-
-    switch (ss_win_input_f12_scope(w, &main, &shown)) {
-    case SS_F12_PLUGIN_LIST:
-        f12.handled_down = 1;
-        f12.suppress_repeat = 1;
-        f12.escape_target = w;
-        f12_key_message(e, thread, w, VK_ESCAPE_, 1);
-        return 1;
-    case SS_F12_WORKSPACE: {
-        /* a panel the last hide took away and that is not shown now: the press reopens it (the hide was the guest's, so nothing is consumed while every panel is shown) */
-        unsigned hidden = f12.restore & ~shown;
-        static const struct { unsigned panel; uint32_t key; } views[] = {
-            { SS_F12_PLAYLIST, VK_F5_ }, { SS_F12_MIXER, VK_F9_ }, { SS_F12_RACK, VK_F6_ },
-        };
-
-        f12.suppress_repeat = 1;
-        if (f12.main == main && hidden) {
-            f12.restore = 0;
-            f12.handled_down = 1;
-            for (unsigned i = 0; i < sizeof views / sizeof views[0]; i++) {
-                if (!(hidden & views[i].panel)) continue;
-                f12_key_message(e, thread, main, views[i].key, 1);
-                f12_key_message(e, thread, main, views[i].key, 0);
-            }
-            return 1;
-        }
-        f12.main = main;
-        f12.restore = shown;
-        return 0;    /* the guest handles the initial hide */
-    }
-    default:
-        return 0;
-    }
-}
-
 static void translate_key(const hwev *e)
 {
     unsigned tt = 0;
@@ -1014,7 +938,6 @@ static void translate_key(const hwev *e)
     }
     if (e->ime && ime_hwnd == w) return;
     ss_win_input_note(what, v.lid);
-    if (vk == VK_F12_ && translate_f12(e, w, v.owner)) return;
     out_push(v.owner, w, msg, vk, lp, e->ticks, e->x, e->y);
 }
 
@@ -1237,8 +1160,6 @@ int ss_input_synth(unsigned t, uint64_t fh, uint32_t fmin, uint32_t fmax, int re
                     ss_win_input_note("key event dropped: no target", 0);
                     /* the message is lost, the key is not: a key-up that finds no window still ends the key's state, so a modifier cannot stay down (the page sends the key-up of every key it holds, app/src/input/tracker.ts) */
                     set_key(key_sync, evq[ev_head].vk, evq[ev_head].kind == SS_IN_KDOWN);
-                    if (evq[ev_head].vk == VK_F12_ && evq[ev_head].kind == SS_IN_KUP)
-                        (void)translate_f12(&evq[ev_head], 0, 0);
                 }
                 if (evq[ev_head].kind == SS_IN_TEXT) text_no_window(&evq[ev_head]);
                 ev_head = (ev_head + 1u) % EV_MAX;       /* S-no-target: an event for no window is dropped */

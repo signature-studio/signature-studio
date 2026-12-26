@@ -31,7 +31,6 @@
 #endif
 #endif
 
-#include "a4.h"
 #include "boot.h"
 #include "census/census.h"
 #include "ss_callback.h"
@@ -51,6 +50,10 @@ uint32_t ss_win_visible_toplevel_count(void) __attribute__((weak));   /* decisio
 #define FRUITY_HOST_IMPL
 #include "sigengine_host.h"
 #include "sigengine.h"
+
+/* Provided by harness/wasm/trace_sigengine.c: the lifted function entries, and the distinct functions entered so far. */
+extern uint64_t trace_call_count(void);
+extern uint64_t trace_distinct_count(void);
 
 #define ULL(x) ((unsigned long long)(x))
 #define MAX_IMAGES 16

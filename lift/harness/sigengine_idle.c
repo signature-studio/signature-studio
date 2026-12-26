@@ -17,7 +17,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "a4.h"
 #include "ss_crash1_drag.h"
 #include "ss_desk.h"
 #include "ss_input.h"

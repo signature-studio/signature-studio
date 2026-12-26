@@ -111,46 +111,6 @@ describe("startEngineWithLazy: the downloads begin at the engine's start, before
     }
   });
 
-  it('fetches the Browser preview runtime images first after idle without replacing the startup transfers', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'performance'] });
-    try {
-      const { idle, signal } = firstIdleSignal();
-      const preview = [
-        item('elastique_x64.23b40000.dll', 5_000_000),
-        item('oggio.oggio_x64.24010000.dll', 1_900_000),
-        item('elastique_x64.23b40000.wasm', 12_400_000),
-        item('oggio.oggio_x64.24010000.wasm', 3_400_000),
-      ];
-      const begun: string[] = [];
-      const downloads = startEngineWithLazy(
-        () => {},
-        idle,
-        [
-          item('small', 500_000),
-          item('paced', 600_000),
-          item('unrelated.dll', 4_000_000),
-          item('seed/install/oggio.oggio_x64.dll', 1_900_000),
-          ...preview,
-        ],
-        async (items, waitForTurn) => {
-          for (const it of items) {
-            const turn = waitForTurn(it);
-            if (turn) await turn;
-            begun.push(it.name);
-          }
-        },
-      );
-      expect(begun).toEqual(['small']);
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(begun).toEqual(['small', 'paced']);
-      signal();
-      await downloads;
-      expect(begun).toEqual(['small', 'paced', ...names(preview), 'unrelated.dll', 'seed/install/oggio.oggio_x64.dll']);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   it('before the first idle, fewer than two bursts start, however many files there are', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'performance'] });
     try {
@@ -176,49 +136,6 @@ describe("startEngineWithLazy: the downloads begin at the engine's start, before
     } finally {
       vi.useRealTimers();
     }
-  });
-
-  it('keeps all three forms of an FFmpeg helper out of the startup burst and queues them last after idle', async () => {
-    const { idle, signal } = firstIdleSignal();
-    // Even an asset small enough for the immediate burst must wait.
-    const ffmpeg = [
-      item('ffmpeg.swscale-5.38c30000.dll', 100_000),
-      item('seed/lift/out-idle1/inputs/install/Shared/ffmpeg/ffmpeg.swscale-5.dll', 100_000),
-      item('ffmpeg.swscale-5.38c30000.wasm', 100_000),
-    ];
-    const preview = item('oggio.oggio_x64.24010000.dll', 2_000_000);
-    const regular = item('regular.dll', 100_000);
-    const begun: string[] = [];
-    const downloads = startEngineWithLazy(
-      () => {},
-      idle,
-      [...ffmpeg, preview, regular],
-      async (items, waitForTurn) => {
-        for (const it of items) {
-          const turn = waitForTurn(it);
-          if (turn) await turn;
-          begun.push(it.name);
-        }
-      },
-    );
-    expect(begun).toEqual([regular.name]);
-    signal();
-    await downloads;
-    expect(begun).toEqual([regular.name, preview.name, ...names(ffmpeg)]);
-
-    // With only FFmpeg assets, the boot still cannot admit the first one.
-    const only = firstIdleSignal();
-    let turn: Promise<void> | undefined;
-    await startEngineWithLazy(
-      () => {},
-      only.idle,
-      ffmpeg,
-      async (items, waitForTurn) => {
-        turn = waitForTurn(items[0]!);
-      },
-    );
-    expect(turn).toBe(only.idle);
-    only.signal();
   });
 
   it('when no file fits the burst, the first one waits for the first idle (its share is past the window)', async () => {

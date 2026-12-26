@@ -5,7 +5,6 @@ lift/harness/sigengine_g3.c
 lift/harness/wasm/trace_sigengine.c
 lift/harness/web/jspi/tools/ra0.c
 lift/harness/image.c
-lift/harness/a4.c
 lift/harness/hyb1/hybrid_glue.c
 lift/out-app/gen/realmod.c
 lift/harness/two/xmod_glue.c
