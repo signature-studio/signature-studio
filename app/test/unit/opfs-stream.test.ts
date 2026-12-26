@@ -33,6 +33,12 @@ class SparseFile {
     }
     this.size = Math.max(this.size, at + part.length);
   }
+  /** a cut drops the bytes past `size` (as OPFS does), so a later extend reads them as 0 */
+  cut(size: number): void {
+    for (const b of this.blocks.keys()) if (b * BLOCK >= size) this.blocks.delete(b);
+    this.blocks.get(Math.floor(size / BLOCK))?.fill(0, size % BLOCK);
+    this.size = size;
+  }
   get(at: number, buf: Uint8Array): number {
     const n = Math.max(0, Math.min(buf.length, this.size - at));
     for (let i = 0; i < n;) {
@@ -73,7 +79,7 @@ function memoryStore() {
         return buf.length;
       },
       truncate(size) {
-        f.size = size;
+        f.cut(size);
       },
       flush() {
         counts.flushes++;
@@ -699,16 +705,17 @@ describe('OpfsUserFiles: staged saves', () => {
     expect(stage).toBe(path); // a new file's first save is written in place
     await files.pool.open(stage);
     expect(files.transfer(stage, 0, Uint8Array.of(1, 2, 3), true)).toBe(true);
-    expect(files.pool.size(stage)).toBe(3);
+    expect(files.size(stage)).toBe(3);
 
-    files.pool.truncate(stage, 1);
-    expect(files.pool.size(stage)).toBe(1);
+    files.truncate(stage, 1);
+    expect(files.size(stage)).toBe(1);
 
     expect(files.transfer(stage, 5, Uint8Array.of(9, 9), true)).toBe(true);
-    expect(files.pool.size(stage)).toBe(7);
+    expect(files.size(stage)).toBe(7);
     expect(files.entry(id)).toMatchObject({ size: 0, modified: 0 });
 
     await files.close(path, true);
+    await files.flushMutations();
     expect(disk.get(path)!.size).toBe(7);
     expect(files.pool.isOpen(stage)).toBe(false);
     expect(files.entry(id)).toMatchObject({ guestPath, size: 7 });
@@ -723,9 +730,10 @@ describe('OpfsUserFiles: staged saves', () => {
     const stage = await files.mutate(() => files.stage(path, true));
     await files.pool.open(stage);
     files.transfer(stage, 0, Uint8Array.of(1, 2), true);
-    files.flush(path, stage);
+    await files.flushRam(path);
     expect(mem.counts.flushes).toBe(1);
     await files.close(path, true);
+    await files.flushMutations();
     expect(mem.counts.flushes).toBe(1);
     expect(mem.files.get(path)!.get(0, new Uint8Array(2))).toBe(2);
 
@@ -738,9 +746,10 @@ describe('OpfsUserFiles: staged saves', () => {
     const next = await files.mutate(() => files.stage('Users/user/Documents/g.flp', true));
     await files.pool.open(next);
     files.transfer(next, 0, Uint8Array.of(1), true);
-    files.flush('Users/user/Documents/g.flp', next);
+    await files.flushRam('Users/user/Documents/g.flp');
     files.transfer(next, 1, Uint8Array.of(2), true);
     await files.close('Users/user/Documents/g.flp', true);
+    await files.flushMutations();
     expect(mem.counts.flushes).toBe(3);
     expect(mem.files.get('Users/user/Documents/g.flp')!.size).toBe(2);
   });
@@ -968,6 +977,63 @@ describe('OpfsUserFiles: staged saves', () => {
     expect(files.byGuestPath('C:\\Users\\user\\Song.flp')).toMatchObject({ size: 2 });
   });
 
+  it('a profile write over a refused save keeps the save refused: its commit fails, the file holds the profile bytes, and a restart publishes', async () => {
+    const mem = memoryStore();
+    const files = new OpfsUserFiles(mem.store, { exists: async () => false, move: async () => '' });
+    const path = 'Users/user/Song.flp';
+    const old = Uint8Array.of(1, 2, 3, 4, 5);
+    const original = await mem.store.open(path, true);
+    original.write(old, { at: 0 });
+    original.close();
+    files.register({ guestPath: 'C:\\Users\\user\\Song.flp', path, size: old.length, modified: 10 });
+    const stage = await files.mutate(() => files.stage(path, false));
+    await files.pool.open(stage);
+    files.transfer(stage, 0, Uint8Array.of(9, 9, 9, 9, 9), true);
+    mem.handles.get(stage)!.at(-1)!.fail.write = new DOMException('disk full', 'QuotaExceededError');
+    expect(() => files.transfer(stage, 1, Uint8Array.of(8), true)).toThrow('disk full');
+    files.markFailed(path);
+
+    const profile = Uint8Array.of(4, 4, 4);
+    await files.replaceWhole(path, async () => {
+      const replaced = new SparseFile();
+      replaced.put(0, profile);
+      mem.files.set(path, replaced);
+    });
+
+    await expect(files.close(path, true)).rejects.toThrow('the save failed');
+    const bytes = new Uint8Array(profile.length);
+    expect(mem.files.get(path)!.get(0, bytes)).toBe(profile.length);
+    expect(bytes).toEqual(profile);
+    expect(mem.files.get(path)!.size).toBe(profile.length);
+
+    const restart = await files.mutate(() => files.stage(path, true));
+    await files.pool.open(restart);
+    expect(files.transfer(restart, 0, Uint8Array.of(7), true)).toBe(true);
+    await files.close(path, true);
+    expect(mem.files.get(path)!.size).toBe(1);
+  });
+
+  it('a profile write over a new file whose in-place save failed keeps the new bytes: nothing is cut back, and the commit is refused', async () => {
+    const mem = memoryStore();
+    const files = new OpfsUserFiles(mem.store, { exists: async () => false, move: async () => '' });
+    const path = 'Users/user/Documents/new.txt';
+    await files.create({ guestPath: 'C:\\Users\\user\\Documents\\new.txt', path, size: 0, modified: 0 });
+    files.transfer(path, 0, Uint8Array.of(9, 9), true);
+    files.markFailed(path);
+
+    const profile = Uint8Array.of(4, 4, 4);
+    await files.replaceWhole(path, async () => {
+      const replaced = new SparseFile();
+      replaced.put(0, profile);
+      mem.files.set(path, replaced);
+    });
+
+    await expect(files.close(path, true)).rejects.toThrow('the save failed');
+    const bytes = new Uint8Array(profile.length);
+    expect(mem.files.get(path)!.get(0, bytes)).toBe(profile.length);
+    expect(bytes).toEqual(profile);
+  });
+
   /** a save of the 5 bytes of `old` at Users/user/Song.flp, with its stage open and written; the pool holds the stage as its least recently used handle when `fill` is set */
   async function openSave(fill: boolean) {
     const mem = memoryStore();
@@ -1051,7 +1117,7 @@ describe('OpfsUserFiles: staged saves', () => {
   });
 });
 
-/** an OPFS tree in memory, object-based as the browser's: a handle is bound to the node it was made for, so a node removed under a handle fails every call through it with NotFoundError. `rename` gives the files FileSystemFileHandle.move; `fail` makes the next rename or commit fail; `counts` tallies the calls that reach the tree */
+/** an OPFS tree in memory. A directory handle names its path and locates the folder on each call (File System Standard 2.2), so a folder moved or removed outside the store fails the calls on the handles made on its path with NotFoundError; a file handle is bound to its node, and a node removed under it fails every call with NotFoundError. `rename` gives the files FileSystemFileHandle.move; `fail` makes the next rename or commit fail; `counts` tallies the calls that reach the tree */
 function fakeOpfs(rename: boolean) {
   interface DirNode {
     dir: true;
@@ -1077,12 +1143,12 @@ function fakeOpfs(rename: boolean) {
     }>;
     getFile(): Promise<Blob>;
   };
-  const counts = { calls: 0, walks: 0, renames: 0, writables: 0, reads: 0 };
+  const counts = { calls: 0, walks: 0, resolves: 0, renames: 0, writables: 0, reads: 0 };
   /** `beforeCreate` runs when a create finds no file at the name, before it makes one: a file another context makes there in that window is made by the hook */
   const hooks: { beforeCreate?: (name: string) => void } = {};
   /** `renamesRefused` makes that many renames refused while a Worker holds the file (NoModificationAllowedError), then the renames go on */
   const fail: { rename?: Error; commit?: Error; renamesRefused?: number; syncRefused?: boolean } = {};
-  const handleNode = new WeakMap<object, DirNode>();
+  const handlePath = new WeakMap<object, string[]>();
   const gone = (name: string) => new DOMException(`${name} is missing`, 'NotFoundError');
   const inUse = (name: string) => new DOMException(`${name} is in use`, 'NoModificationAllowedError');
   const newDir = (parent: DirNode | null, name: string): DirNode => ({
@@ -1177,8 +1243,9 @@ function fakeOpfs(rename: boolean) {
           throw inUse(name);
         }
         if (fail.rename) throw fail.rename;
-        const target = handleNode.get(dir);
-        if (!target || target.removed) throw gone(to);
+        const targetPath = handlePath.get(dir);
+        const target = targetPath && dirNamed(targetPath);
+        if (!target) throw gone(to);
         const existing = target.children.get(to);
         if (existing && existing.dir) throw new DOMException(`${to} is a folder`, 'TypeMismatchError');
         if (existing && existing.busy) throw inUse(to);
@@ -1191,12 +1258,18 @@ function fakeOpfs(rename: boolean) {
       };
     return h;
   };
-  const dirHandle = (d: DirNode): OpfsDirLike => {
+  /** a directory handle names its path: each call locates the folder there again, as the standard locates an entry (a folder moved or removed under the path is not found by the handle) */
+  const dirHandle = (parts: string[]): OpfsDirLike => {
+    const at = (name: string): DirNode => {
+      const d = dirNamed(parts);
+      if (!d) throw gone(name);
+      return d;
+    };
     const h: OpfsDirLike = {
       async getDirectoryHandle(name, o) {
         counts.calls++;
         counts.walks++;
-        if (d.removed) throw gone(name);
+        const d = at(name);
         let child = d.children.get(name);
         if (!child) {
           if (!o?.create) throw gone(name);
@@ -1204,11 +1277,11 @@ function fakeOpfs(rename: boolean) {
           d.children.set(name, child);
         }
         if (!child.dir) throw new DOMException(`${name} is a file`, 'TypeMismatchError');
-        return dirHandle(child);
+        return dirHandle([...parts, name]);
       },
       async getFileHandle(name, o) {
         counts.calls++;
-        if (d.removed) throw gone(name);
+        const d = at(name);
         if (o?.create && !d.children.has(name)) hooks.beforeCreate?.(name);
         let child = d.children.get(name);
         if (!child) {
@@ -1221,7 +1294,7 @@ function fakeOpfs(rename: boolean) {
       },
       async removeEntry(name) {
         counts.calls++;
-        if (d.removed) throw gone(name);
+        const d = at(name);
         const child = d.children.get(name);
         if (!child) throw gone(name);
         if (!child.dir && child.busy) throw inUse(name);
@@ -1229,24 +1302,21 @@ function fakeOpfs(rename: boolean) {
         removeNode(child);
       },
       async *entries() {
+        const d = at('');
         for (const [name, child] of d.children) {
-          yield [name, child.dir ? dirHandle(child) : fileHandle(child, name)];
+          yield [name, child.dir ? dirHandle([...parts, name]) : fileHandle(child, name)];
         }
       },
-      /** the names from this folder down to `descendant` as the tree has them now (null when it is not below this folder, or was removed): a handle keeps its folder, so a move shows here */
+      /** the names from this folder down to `descendant` by their paths (null when it is not below this folder's path): the paths are compared, as the standard compares locators, so a folder moved away is still named by the handles made on its old path */
       async resolve(descendant) {
         counts.calls++;
-        const names: string[] = [];
-        let n: DirNode | null = handleNode.get(descendant) ?? null;
-        if (n?.removed) return null;
-        while (n && n !== d) {
-          names.unshift(n.name);
-          n = n.parent;
-        }
-        return n === d ? names : null;
+        counts.resolves++;
+        const below = handlePath.get(descendant);
+        if (!below || below.length < parts.length || parts.some((p, i) => below[i] !== p)) return null;
+        return below.slice(parts.length);
       },
     };
-    handleNode.set(h, d);
+    handlePath.set(h, parts);
     return h;
   };
   const root = newDir(null, '');
@@ -1260,13 +1330,17 @@ function fakeOpfs(rename: boolean) {
     }
     return n;
   };
+  const dirNamed = (parts: string[]): DirNode | undefined => {
+    const n = resolve(parts.join('/'));
+    return n && n.dir ? n : undefined;
+  };
   const folderAt = (path: string): DirNode => {
     const n = resolve(path);
     if (!n || !n.dir) throw new Error(`no folder ${path}`);
     return n;
   };
   return {
-    root: dirHandle(root),
+    root: dirHandle([]),
     counts,
     fail,
     hooks,
@@ -1299,7 +1373,7 @@ function fakeOpfs(rename: boolean) {
     childrenAt(path: string): string[] {
       return [...folderAt(path).children.keys()];
     },
-    /** a folder moved outside the store: its node is kept, so the handles made on it see the move */
+    /** a folder moved outside the store: the handles made on its old path find nothing there (NotFoundError) */
     moveFolder(from: string, to: string): void {
       const fromParts = from.split('/');
       const name = fromParts.pop() as string;
@@ -1341,6 +1415,7 @@ describe('OpfsUserFiles: a save is a rename where the browser has one, and the d
     await files.pool.open(stage);
     expect(files.transfer(stage, 0, bytes, true)).toBe(true);
     await files.close(path, true);
+    await files.flushMutations();
   }
 
   async function createAndSave(files: OpfsUserFiles, name: string, bytes: Uint8Array): Promise<void> {
@@ -1506,19 +1581,29 @@ describe('OpfsUserFiles: a save is a rename where the browser has one, and the d
     expect(tree.bytesAt(PATH('sd.flp'))).toEqual(new Uint8Array(0));
   });
 
-  it('a new file whose commit failed keeps its bytes for the repair, and the session end cuts them back', async () => {
+  it('a new file whose background commit failed is told to the page, keeps its bytes for the repair, is refused at its next close, and the session end cuts them back', async () => {
     const tree = fakeOpfs(true);
-    const files = filesOver(tree);
+    const onFault = vi.fn();
+    const files = new OpfsUserFiles(
+      opfsStreamStore(async () => tree.root),
+      { exists: async () => false, move: async () => '' },
+      onFault,
+    );
     await files.create({ guestPath: GUEST('cf.flp'), path: PATH('cf.flp'), size: 0, modified: 0 });
     const stage = await files.mutate(() => files.stage(PATH('cf.flp'), true));
     expect(files.transfer(stage, 0, Uint8Array.of(1, 2), true)).toBe(true);
     const flush = vi.spyOn(files.pool, 'flush').mockImplementation(() => {
       throw new Error('flush refused');
     });
-    await expect(files.close(PATH('cf.flp'), true)).rejects.toThrow('flush refused');
+    // the close does not wait for the commit: its failure is reported in the background
+    await expect(files.close(PATH('cf.flp'), true)).resolves.toBeUndefined();
+    await files.flushMutations();
     flush.mockRestore();
+    expect(onFault).toHaveBeenCalledWith(expect.stringContaining('flush refused'));
     expect(tree.bytesAt(PATH('cf.flp'))).toEqual(Uint8Array.of(1, 2));
+    expect(files.hasRam(PATH('cf.flp'))).toBe(false);
     await expect(files.close(PATH('cf.flp'), true)).rejects.toThrow('the save failed');
+    expect(tree.bytesAt(PATH('cf.flp'))).toEqual(new Uint8Array(0));
 
     await files.shutdown();
     expect(tree.bytesAt(PATH('cf.flp'))).toEqual(new Uint8Array(0));
@@ -1603,6 +1688,37 @@ describe('OpfsUserFiles: a save is a rename where the browser has one, and the d
     expect(tree.counts.calls).toBeLessThanOrEqual(4 * 500 + 3);
     expect(tree.childrenAt('Users/user/Documents')).toHaveLength(500);
     expect(tree.bytesAt(PATH('f499.flp'))).toEqual(Uint8Array.of(499 & 0xff, 499 >> 8));
+  });
+
+  it('a kept folder is used with no round trip per create: twenty creates make no walk and no resolve call, and a folder moved outside the store is found by one walk once its handle fails', async () => {
+    const tree = fakeOpfs(true);
+    const files = filesOver(tree);
+    await createAndSave(files, 'q0.flp', Uint8Array.of(0));
+    const walks = tree.counts.walks;
+    const resolves = tree.counts.resolves;
+    for (let i = 1; i <= 20; i++) await createAndSave(files, `q${i}.flp`, Uint8Array.of(i));
+    expect(tree.counts.walks - walks).toBe(0);
+    expect(tree.counts.resolves - resolves).toBe(0);
+
+    tree.moveFolder('Users/user/Documents', 'Users/user/Moved');
+    await createAndSave(files, 'q21.flp', Uint8Array.of(21));
+    expect(tree.counts.walks - walks).toBe(3);
+    expect(tree.counts.resolves - resolves).toBe(0);
+    expect(tree.childrenAt('Users/user/Moved')).toHaveLength(21);
+    expect(tree.childrenAt('Users/user/Documents')).toEqual(['q21.flp']);
+  });
+
+  it('a create under a kept folder that another context removed and made again refuses a name the new folder takes, and keeps that file', async () => {
+    const tree = fakeOpfs(true);
+    const files = filesOver(tree);
+    await createAndSave(files, 'k1.flp', Uint8Array.of(1));
+    tree.removeFolder('Users/user/Documents');
+    tree.seed(PATH('k2.flp'), Uint8Array.of(7));
+    await expect(
+      files.create({ guestPath: GUEST('k2.flp'), path: PATH('k2.flp'), size: 0, modified: 0 }),
+    ).rejects.toBeInstanceOf(OpfsNameConflictError);
+    expect(tree.bytesAt(PATH('k2.flp'))).toEqual(Uint8Array.of(7));
+    expect(files.byGuestPath(GUEST('k2.flp'))).toBeUndefined();
   });
 
   it('a folder moved through OpfsUserFiles.move is not reached through the handles cached under its old path', async () => {
@@ -1710,5 +1826,345 @@ describe('OpfsUserFiles: a save is a rename where the browser has one, and the d
     expect(tree.bytesAt(PATH('h.flp'))).toEqual(Uint8Array.of(1, 2));
     expect(tree.childrenAt('ss/state/user-saves')).toEqual([]);
     expect(files.byGuestPath(GUEST('h.flp'))).toMatchObject({ size: 2 });
+  });
+});
+
+describe('OpfsUserFiles: a new file is written in RAM and saved to OPFS in the background', () => {
+  const GUEST = (name: string) => `C:\\Users\\user\\Documents\\${name}`;
+  const PATH = (name: string) => `Users/user/Documents/${name}`;
+  const bytesOf = (disk: ReturnType<typeof memoryStore>['files'], path: string): Uint8Array => {
+    const f = disk.get(path)!;
+    const out = new Uint8Array(f.size);
+    f.get(0, out);
+    return out;
+  };
+  const filesOver = (mem: ReturnType<typeof memoryStore>, onFault?: (message: string) => void) =>
+    new OpfsUserFiles(
+      mem.store,
+      {
+        exists: async (p) => mem.files.has(p.slice(1)),
+        move: async (src, destDir, name) => {
+          const to = `${destDir.slice(1)}/${name}`;
+          mem.files.set(to, mem.files.get(src.slice(1))!);
+          mem.files.delete(src.slice(1));
+          return '';
+        },
+      },
+      onFault,
+    );
+  /** holds every background save at its OPFS access until `release` */
+  const holdSaves = (files: OpfsUserFiles) => {
+    const real = files.pool.using.bind(files.pool);
+    let open!: () => void;
+    const gate = new Promise<void>((go) => (open = go));
+    const spy = vi
+      .spyOn(files.pool, 'using')
+      .mockImplementation(((path: string, use: () => unknown) =>
+        gate.then(() => real(path, use))) as typeof files.pool.using);
+    return {
+      release: () => {
+        spy.mockRestore();
+        open();
+      },
+    };
+  };
+
+  it('a close returns before the bytes reach OPFS: the file reads, sizes and reads back from RAM until the save lands', async () => {
+    const mem = memoryStore();
+    const files = filesOver(mem);
+    const id = await files.create({ guestPath: GUEST('p.flp'), path: PATH('p.flp'), size: 0, modified: 0 });
+    const hold = holdSaves(files);
+    try {
+      expect(files.transfer(PATH('p.flp'), 0, Uint8Array.of(1, 2, 3, 4), true)).toBe(true);
+      await files.close(PATH('p.flp'), true);
+      expect(files.hasRam(PATH('p.flp'))).toBe(true);
+      expect(bytesOf(mem.files, PATH('p.flp'))).toEqual(new Uint8Array(0));
+      expect(files.size(PATH('p.flp'))).toBe(4);
+      expect(files.entry(id)).toMatchObject({ size: 4 });
+      const back = new Uint8Array(4);
+      expect(files.transfer(PATH('p.flp'), 0, back, false)).toBe(true);
+      expect(back).toEqual(Uint8Array.of(1, 2, 3, 4));
+    } finally {
+      hold.release();
+    }
+    await files.flushMutations();
+    expect(bytesOf(mem.files, PATH('p.flp'))).toEqual(Uint8Array.of(1, 2, 3, 4));
+    expect(files.hasRam(PATH('p.flp'))).toBe(false);
+    expect(files.pool.isOpen(PATH('p.flp'))).toBe(false);
+  });
+
+  it('read-your-own-writes on an open new file: cut, extend and rewrite are seen at once, and a flush writes the bytes to OPFS without a close', async () => {
+    const mem = memoryStore();
+    const files = filesOver(mem);
+    await files.create({ guestPath: GUEST('w.flp'), path: PATH('w.flp'), size: 0, modified: 0 });
+    expect(files.transfer(PATH('w.flp'), 0, Uint8Array.of(1, 2, 3, 4), true)).toBe(true);
+    files.truncate(PATH('w.flp'), 2);
+    expect(files.size(PATH('w.flp'))).toBe(2);
+    expect(files.transfer(PATH('w.flp'), 5, Uint8Array.of(7, 7), true)).toBe(true);
+    expect(files.size(PATH('w.flp'))).toBe(7);
+    const grown = new Uint8Array(7);
+    expect(files.transfer(PATH('w.flp'), 0, grown, false)).toBe(true);
+    expect(grown).toEqual(Uint8Array.of(1, 2, 0, 0, 0, 7, 7));
+
+    await files.flushRam(PATH('w.flp'));
+    expect(bytesOf(mem.files, PATH('w.flp'))).toEqual(Uint8Array.of(1, 2, 0, 0, 0, 7, 7));
+
+    expect(files.transfer(PATH('w.flp'), 0, Uint8Array.of(9), true)).toBe(true);
+    const seen = new Uint8Array(1);
+    expect(files.transfer(PATH('w.flp'), 0, seen, false)).toBe(true);
+    expect(seen).toEqual(Uint8Array.of(9));
+    await files.close(PATH('w.flp'), true);
+    await files.flushMutations();
+    expect(bytesOf(mem.files, PATH('w.flp'))).toEqual(Uint8Array.of(9, 2, 0, 0, 0, 7, 7));
+  });
+
+  it('a cut of a new file that OPFS already has, then a write past the cut: the bytes the cut removed read as 0 on OPFS and on the close', async () => {
+    const mem = memoryStore();
+    const files = filesOver(mem);
+    await files.create({ guestPath: GUEST('c.flp'), path: PATH('c.flp'), size: 0, modified: 0 });
+    expect(files.transfer(PATH('c.flp'), 0, Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10), true)).toBe(true);
+    await files.flushRam(PATH('c.flp'));
+    expect(bytesOf(mem.files, PATH('c.flp'))).toEqual(Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10));
+
+    files.truncate(PATH('c.flp'), 2);
+    expect(files.transfer(PATH('c.flp'), 5, Uint8Array.of(9, 9), true)).toBe(true);
+    await files.flushRam(PATH('c.flp'));
+    expect(bytesOf(mem.files, PATH('c.flp'))).toEqual(Uint8Array.of(1, 2, 0, 0, 0, 9, 9));
+
+    files.truncate(PATH('c.flp'), 0);
+    expect(files.transfer(PATH('c.flp'), 4, Uint8Array.of(8), true)).toBe(true);
+    await files.close(PATH('c.flp'), true);
+    await files.flushMutations();
+    expect(bytesOf(mem.files, PATH('c.flp'))).toEqual(Uint8Array.of(0, 0, 0, 0, 8));
+  });
+
+  it('a write of no bytes past the end of a new file changes no size, on RAM and on OPFS', async () => {
+    const mem = memoryStore();
+    const files = filesOver(mem);
+    const id = await files.create({ guestPath: GUEST('e.flp'), path: PATH('e.flp'), size: 0, modified: 0 });
+    expect(files.transfer(PATH('e.flp'), 100, new Uint8Array(0), true)).toBe(true);
+    expect(files.size(PATH('e.flp'))).toBe(0);
+    await files.close(PATH('e.flp'), true);
+    await files.flushMutations();
+    expect(bytesOf(mem.files, PATH('e.flp'))).toEqual(new Uint8Array(0));
+    expect(files.entry(id)).toMatchObject({ size: 0 });
+  });
+
+  it('a save of a closed new file waits for its background save, so the stage copies the saved bytes', async () => {
+    const mem = memoryStore();
+    const files = filesOver(mem);
+    await files.create({ guestPath: GUEST('s.flp'), path: PATH('s.flp'), size: 0, modified: 0 });
+    expect(files.transfer(PATH('s.flp'), 0, Uint8Array.of(5, 6, 7), true)).toBe(true);
+    const hold = holdSaves(files);
+    await files.close(PATH('s.flp'), true);
+    const restaging = files.mutate(() => files.stage(PATH('s.flp'), false));
+    hold.release();
+    const stage = await restaging;
+    expect(stage).not.toBe(PATH('s.flp'));
+    expect(bytesOf(mem.files, stage)).toEqual(Uint8Array.of(5, 6, 7));
+    expect(files.hasRam(PATH('s.flp'))).toBe(false);
+  });
+
+  it('a fault report that throws does not reject the background save: the file is still refused at its close', async () => {
+    const mem = memoryStore();
+    const files = filesOver(mem, () => {
+      throw new Error('page gone');
+    });
+    await files.create({ guestPath: GUEST('fx.flp'), path: PATH('fx.flp'), size: 0, modified: 0 });
+    expect(files.transfer(PATH('fx.flp'), 0, Uint8Array.of(1), true)).toBe(true);
+    const handle = mem.handles.get(PATH('fx.flp'))!.at(-1)!;
+    handle.fail.flush = new Error('flush refused');
+    await files.close(PATH('fx.flp'), true);
+    await expect(files.flushMutations()).resolves.toBeUndefined();
+    await expect(files.close(PATH('fx.flp'), true)).rejects.toThrow('the save failed');
+  });
+
+  it('a flush of a new file whose background save failed is refused: the failed bytes are not written again and reported as flushed', async () => {
+    const mem = memoryStore();
+    const files = filesOver(mem);
+    await files.create({ guestPath: GUEST('ff.flp'), path: PATH('ff.flp'), size: 0, modified: 0 });
+    expect(files.transfer(PATH('ff.flp'), 0, Uint8Array.of(1), true)).toBe(true);
+    mem.handles.get(PATH('ff.flp'))!.at(-1)!.fail.flush = new Error('flush refused');
+    await files.close(PATH('ff.flp'), true);
+    await files.flushMutations();
+    await expect(files.flushRam(PATH('ff.flp'))).rejects.toThrow('the save failed');
+    await expect(files.close(PATH('ff.flp'), true)).rejects.toThrow('the save failed');
+  });
+
+  it('a remove of a new file whose bytes cannot reach OPFS is refused, and the file stays refused at its close', async () => {
+    const mem = memoryStore();
+    const files = filesOver(mem);
+    const id = await files.create({ guestPath: GUEST('rf.flp'), path: PATH('rf.flp'), size: 0, modified: 0 });
+    expect(files.transfer(PATH('rf.flp'), 0, Uint8Array.of(2, 2), true)).toBe(true);
+    const handle = mem.handles.get(PATH('rf.flp'))!.at(-1)!;
+    handle.fail.write = new Error('disk full');
+    await expect(files.remove(id)).rejects.toThrow('disk full');
+    expect(files.byGuestPath(GUEST('rf.flp'))).toBeDefined();
+    expect(mem.files.has(PATH('rf.flp'))).toBe(true);
+    await expect(files.close(PATH('rf.flp'), true)).rejects.toThrow('the save failed');
+  });
+
+  it('a move and a remove of a closed new file wait for its background save', async () => {
+    const mem = memoryStore();
+    const files = filesOver(mem);
+    const id = await files.create({ guestPath: GUEST('m.flp'), path: PATH('m.flp'), size: 0, modified: 0 });
+    expect(files.transfer(PATH('m.flp'), 0, Uint8Array.of(4, 4), true)).toBe(true);
+    const hold = holdSaves(files);
+    await files.close(PATH('m.flp'), true);
+    const moving = files.move(files.byGuestPath(GUEST('m.flp'))!, GUEST('n.flp'), PATH('n.flp'));
+    hold.release();
+    expect(await moving).toBe(true);
+    expect(bytesOf(mem.files, PATH('n.flp'))).toEqual(Uint8Array.of(4, 4));
+    expect(mem.files.has(PATH('m.flp'))).toBe(false);
+    expect(files.entry(id)).toMatchObject({ guestPath: GUEST('n.flp'), size: 2 });
+
+    await files.remove(id);
+    expect(mem.files.has(PATH('n.flp'))).toBe(false);
+    expect(files.byGuestPath(GUEST('n.flp'))).toBeUndefined();
+  });
+
+  it('a close waits only while the save queue is full: the 65th close waits for one of the 64 saves', async () => {
+    const mem = memoryStore();
+    const files = filesOver(mem);
+    const hold = holdSaves(files);
+    try {
+      for (let i = 0; i < 64; i++) {
+        await files.create({ guestPath: GUEST(`q${i}.flp`), path: PATH(`q${i}.flp`), size: 0, modified: 0 });
+        expect(files.transfer(PATH(`q${i}.flp`), 0, Uint8Array.of(i), true)).toBe(true);
+        await files.close(PATH(`q${i}.flp`), true);
+      }
+      await files.create({ guestPath: GUEST('q64.flp'), path: PATH('q64.flp'), size: 0, modified: 0 });
+      expect(files.transfer(PATH('q64.flp'), 0, Uint8Array.of(64), true)).toBe(true);
+      let closed = false;
+      const last = files.close(PATH('q64.flp'), true).then(() => {
+        closed = true;
+      });
+      await new Promise((go) => setTimeout(go, 0));
+      expect(closed).toBe(false);
+      hold.release();
+      await last;
+      expect(closed).toBe(true);
+    } finally {
+      hold.release();
+    }
+    await files.flushMutations();
+    expect(bytesOf(mem.files, PATH('q64.flp'))).toEqual(Uint8Array.of(64));
+  });
+
+  it('a new file past 8 MiB spills to its handle, and reads back whole after the spill', async () => {
+    const mem = memoryStore();
+    const files = filesOver(mem);
+    await files.create({ guestPath: GUEST('big.flp'), path: PATH('big.flp'), size: 0, modified: 0 });
+    const chunk = 256 * 1024;
+    await files.pool.using(PATH('big.flp'), () => {
+      for (let i = 0; i < 36; i++) {
+        const part = new Uint8Array(chunk).fill(i + 1);
+        expect(files.transfer(PATH('big.flp'), i * chunk, part, true)).toBe(true);
+      }
+    });
+    expect(files.hasRam(PATH('big.flp'))).toBe(false);
+    expect(files.size(PATH('big.flp'))).toBe(36 * chunk);
+    const tail = new Uint8Array(4);
+    expect(files.transfer(PATH('big.flp'), 35 * chunk, tail, false)).toBe(true);
+    expect(tail).toEqual(new Uint8Array(4).fill(36));
+    await files.close(PATH('big.flp'), true);
+    await files.flushMutations();
+    expect(mem.files.get(PATH('big.flp'))!.size).toBe(36 * chunk);
+    expect(bytesOf(mem.files, PATH('big.flp')).subarray(0, 4)).toEqual(new Uint8Array(4).fill(1));
+  });
+
+  it('a shutdown lands the saves that are queued, before the handles close', async () => {
+    const mem = memoryStore();
+    const files = filesOver(mem);
+    await files.create({ guestPath: GUEST('sd.flp'), path: PATH('sd.flp'), size: 0, modified: 0 });
+    expect(files.transfer(PATH('sd.flp'), 0, Uint8Array.of(3, 3, 3), true)).toBe(true);
+    await files.close(PATH('sd.flp'), true);
+    await files.shutdown();
+    expect(bytesOf(mem.files, PATH('sd.flp'))).toEqual(Uint8Array.of(3, 3, 3));
+    expect(files.pool.openCount).toBe(0);
+  });
+
+  it('1,413 new files, each written and closed without a wait, are all on OPFS byte for byte once the saves land', async () => {
+    const mem = memoryStore();
+    const files = filesOver(mem);
+    const count = 1413;
+    for (let i = 0; i < count; i++) {
+      const name = `n${i}.flp`;
+      await files.create({ guestPath: GUEST(name), path: PATH(name), size: 0, modified: 0 });
+      expect(files.transfer(PATH(name), 0, Uint8Array.of(i & 0xff, (i >> 8) & 0xff), true)).toBe(true);
+      await files.close(PATH(name), true);
+    }
+    expect(files.pool.openCount).toBeLessThanOrEqual(MAX_OPEN_HANDLES);
+    await files.flushMutations();
+    for (let i = 0; i < count; i++) {
+      expect(bytesOf(mem.files, PATH(`n${i}.flp`))).toEqual(Uint8Array.of(i & 0xff, (i >> 8) & 0xff));
+    }
+    expect(files.pool.openCount).toBe(0);
+  });
+
+  it('saveLanded resolves true only once the bytes are on OPFS, so a file the page reads after it holds the saved bytes', async () => {
+    const mem = memoryStore();
+    const files = filesOver(mem);
+    await files.create({ guestPath: GUEST('ok.flp'), path: PATH('ok.flp'), size: 0, modified: 0 });
+    expect(files.transfer(PATH('ok.flp'), 0, Uint8Array.of(1, 2), true)).toBe(true);
+    const hold = holdSaves(files);
+    await files.close(PATH('ok.flp'), true);
+    const landed = files.saveLanded(PATH('ok.flp'));
+    expect(bytesOf(mem.files, PATH('ok.flp'))).toEqual(new Uint8Array(0));
+    hold.release();
+    await expect(landed).resolves.toBe(true);
+    expect(bytesOf(mem.files, PATH('ok.flp'))).toEqual(Uint8Array.of(1, 2));
+  });
+
+  it('saveLanded resolves false when the background save failed: the file is not offered as saved', async () => {
+    const mem = memoryStore();
+    const files = filesOver(mem);
+    await files.create({ guestPath: GUEST('bad.flp'), path: PATH('bad.flp'), size: 0, modified: 0 });
+    expect(files.transfer(PATH('bad.flp'), 0, Uint8Array.of(1, 2), true)).toBe(true);
+    const flush = vi.spyOn(files.pool, 'flush').mockImplementation(() => {
+      throw new Error('flush refused');
+    });
+    await files.close(PATH('bad.flp'), true);
+    await expect(files.saveLanded(PATH('bad.flp'))).resolves.toBe(false);
+    flush.mockRestore();
+  });
+
+  it('saveLanded resolves false when a write resumes a refused save and its commit is refused: the old bytes are not offered as saved', async () => {
+    const mem = memoryStore();
+    const files = filesOver(mem);
+    const old = Uint8Array.of(1, 2, 3);
+    const original = await mem.store.open(PATH('kept.flp'), true);
+    original.write(old, { at: 0 });
+    original.close();
+    files.register({ guestPath: GUEST('kept.flp'), path: PATH('kept.flp'), size: old.length, modified: 10 });
+    files.markFailed(PATH('kept.flp'));
+
+    const stage = await files.mutate(() => files.stage(PATH('kept.flp'), false));
+    await files.pool.open(stage);
+    expect(files.transfer(stage, 0, Uint8Array.of(9, 9), true)).toBe(true);
+    await expect(files.close(PATH('kept.flp'), true)).rejects.toThrow('the save failed');
+    await expect(files.saveLanded(PATH('kept.flp'))).resolves.toBe(false);
+    expect(bytesOf(mem.files, PATH('kept.flp'))).toEqual(old);
+  });
+
+  it('replaceWhole waits for the background save of a new file, then writes: the file holds the write, and the saved bytes do not come back', async () => {
+    const mem = memoryStore();
+    const files = filesOver(mem);
+    await files.create({ guestPath: GUEST('rw.flp'), path: PATH('rw.flp'), size: 0, modified: 0 });
+    expect(files.transfer(PATH('rw.flp'), 0, Uint8Array.of(5, 6, 7), true)).toBe(true);
+    const hold = holdSaves(files);
+    await files.close(PATH('rw.flp'), true);
+    const replaced = files.replaceWhole(PATH('rw.flp'), async () => {
+      const h = await mem.store.open(PATH('rw.flp'), false);
+      h.truncate(0);
+      h.write(Uint8Array.of(9), { at: 0 });
+      h.flush();
+      h.close();
+    });
+    hold.release();
+    await replaced;
+    await files.flushMutations();
+    expect(bytesOf(mem.files, PATH('rw.flp'))).toEqual(Uint8Array.of(9));
+    expect(files.hasRam(PATH('rw.flp'))).toBe(false);
   });
 });

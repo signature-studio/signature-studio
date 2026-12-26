@@ -49,6 +49,7 @@ import {
   type Taken,
 } from './input-order.ts';
 import { openRegState, type RegState } from './regstore.ts';
+import { offerSavedFile } from './saved-file.ts';
 import { countRecords } from './reg-journal.ts';
 import { reloadStopNote } from './stop-note.ts';
 import { MidiDevices } from './midi-devices.ts';
@@ -901,14 +902,7 @@ function pollSavedFiles(): void {
   for (let k = 0; k < 8 && fruity; k++) {
     const f = fruity.pollSaved();
     if (!f) return;
-    const name = f.guestPath.slice(f.guestPath.lastIndexOf('\\') + 1);
-    const entry = regState?.userFiles.byGuestPath(f.guestPath);
-    if (entry) post({ t: 'saved-file', guestPath: f.guestPath, name, size: f.size, opfsPath: '/' + entry.path });
-    else
-      log(
-        'warn',
-        `a completed save at ${f.guestPath} (${f.size} bytes) is not in the OPFS user files; it is not offered`,
-      );
+    offerSavedFile(regState?.userFiles, f, post, log);
   }
 }
 

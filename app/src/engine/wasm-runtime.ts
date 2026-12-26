@@ -1309,6 +1309,9 @@ export class WasmRuntime {
                 return 1;
               })
               .catch(failed);
+          // a new file whose bytes are in RAM is flushed by writing them to OPFS: the flush waits for the file's background save
+          if (op === 3 && files.hasRam(path))
+            return files.mutateFile(path, () => files.flushRam(path)).then(() => 1, failed);
           const at = Number(offset);
           const n = len >>> 0;
           const writes = op === 1 || op === 2 || op === 8;
@@ -1319,9 +1322,9 @@ export class WasmRuntime {
           };
           if (at < 0 || !Number.isSafeInteger(at + n)) return refused(new Error('file offset is out of range'));
           const io = (ioPath: string): number => {
-            if (op === 2) files.pool.truncate(ioPath, at);
+            if (op === 2) files.truncate(ioPath, at);
             else if (op === 3) files.flush(path, ioPath);
-            else if (op === 7) this.views().dv.setBigUint64(ptr >>> 0, BigInt(files.pool.size(ioPath)), true);
+            else if (op === 7) this.views().dv.setBigUint64(ptr >>> 0, BigInt(files.size(ioPath)), true);
             else {
               const bytes = this.views().u8.subarray(ptr >>> 0, (ptr >>> 0) + n);
               if (bytes.length !== n || !files.transfer(ioPath, at, bytes, op === 1 || op === 8)) return 0;
@@ -1348,7 +1351,7 @@ export class WasmRuntime {
                 )
                 .catch(failed);
             const ioPath = files.ioPath(current.path);
-            if (files.pool.isOpen(ioPath)) return io(ioPath);
+            if (files.pool.isOpen(ioPath) || files.hasRam(ioPath)) return io(ioPath);
             if (tries === 0) return failed(new Error(`${current.path} is not open`));
             return files.pool
               .open(ioPath)
