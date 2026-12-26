@@ -16,10 +16,11 @@
 //! makes its continuations unknown. A catch that fails one of these checks, or whose continuation lies outside its parent function, is
 //! listed in `unresolved` with the reason and gives no landing.
 //!
-//! Only the reads of `.pdata` and of the UNWIND_INFO are errors. A handler is a C++ handler when some function of it has a FuncInfo
-//! magic at its handler data; the handler data of any other handler (the scope tables of `seh`, for example) is not read here. A
-//! function of a C++ handler whose FuncInfo is unreadable is listed in `unresolved`. EH4 (`__CxxFrameHandler4`) is not read, and
-//! nothing here is connected to `seh::landings` or to the code generator (that is #3042).
+//! Only the reads of `.pdata` and of the UNWIND_INFO header and handler RVA are errors. A handler is a C++ handler when some function
+//! of it has a FuncInfo magic at its handler data (`CxxCatches::handlers`); the handler data of any other handler (the scope tables
+//! of `seh`, for example) is not read here, and a handler data outside the image is no FuncInfo. A function of a C++ handler whose
+//! FuncInfo is unreadable is listed in `unresolved`. EH4 (`__CxxFrameHandler4`) is not read. `seh::landings` takes the continuations
+//! of the C++ handlers into its `by_func` and keeps `unresolved` (#3042).
 
 use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
@@ -49,6 +50,8 @@ pub struct CxxCatches {
     /// Function start VA (the BeginAddress of the RUNTIME_FUNCTION whose UNWIND_INFO names the handler) → its continuation VAs,
     /// ascending and distinct.
     pub by_func: BTreeMap<u64, Vec<u64>>,
+    /// The handler RVAs of the C++ handlers: some function of each has a FuncInfo magic at its handler data.
+    pub handlers: BTreeSet<u32>,
     /// The FuncInfos and catches that were not resolved, in `.pdata` order.
     pub unresolved: Vec<Unresolved>,
 }
@@ -64,8 +67,8 @@ pub fn catch_landings(pe: &Pe<'_>) -> Result<CxxCatches, String> {
     for rf in &rfs {
         funcs.entry(rf.begin_rva).or_insert(*rf);
     }
-    // The functions that name a handler, grouped by the handler RVA, with the RVA that their handler data holds. A chained piece
-    // has no handler (the handler is in its primary entry).
+    // The functions that name a handler, grouped by the handler RVA, with the RVA of their handler data. A chained piece has no
+    // handler (the handler is in its primary entry).
     let mut by_handler: BTreeMap<u32, Vec<(RuntimeFunction, u32)>> = BTreeMap::new();
     for rf in &rfs {
         let ui = pe
@@ -82,21 +85,19 @@ pub fn catch_landings(pe: &Pe<'_>) -> Result<CxxCatches, String> {
                     rf.unwind_rva
                 )
             })?;
-        let fi = pe
-            .slice_at_rva(data, 4)
-            .map_err(|e| format!("unwind info {:#x}: handler data: {e}", rf.unwind_rva))?;
-        by_handler.entry(h).or_default().push((*rf, le32(fi, 0)));
+        by_handler.entry(h).or_default().push((*rf, data));
     }
     let mut out = CxxCatches::default();
     let mut memo = Memo::new();
-    for group in by_handler.values() {
+    for (&h, group) in &by_handler {
         // a handler that no function gives a FuncInfo magic is not a C++ handler: nothing of it is read here
-        if !group.iter().any(|&(_, fi)| funcinfo_magic(pe, fi).is_ok()) {
+        if !group.iter().any(|&(_, data)| funcinfo_at(pe, data).is_ok()) {
             continue;
         }
-        for &(rf, fi) in group {
-            match funcinfo_magic(pe, fi) {
-                Ok(_) => read_function(pe, &funcs, &mut memo, rf, fi, &mut out),
+        out.handlers.insert(h);
+        for &(rf, data) in group {
+            match funcinfo_at(pe, data) {
+                Ok(fi) => read_function(pe, &funcs, &mut memo, rf, fi, &mut out),
                 Err(reason) => out
                     .unresolved
                     .push(unresolved(pe.rva_to_va(rf.begin_rva), None, reason)),
@@ -191,6 +192,17 @@ fn read_function(
             }
         }
     }
+}
+
+/// The FuncInfo RVA in the handler data at `data`, when that RVA is a FuncInfo (see `funcinfo_magic`). A handler data outside the
+/// image is a reason, not an error: a handler whose data is unreadable may still be a handler of another language.
+fn funcinfo_at(pe: &Pe<'_>, data: u32) -> Result<u32, String> {
+    let fi = pe
+        .slice_at_rva(data, 4)
+        .map(|b| le32(b, 0))
+        .map_err(|e| format!("handler data {data:#x}: {e}"))?;
+    funcinfo_magic(pe, fi)?;
+    Ok(fi)
 }
 
 /// The FuncInfo magic at the image RVA `fi`, or the reason the RVA is not a FuncInfo.

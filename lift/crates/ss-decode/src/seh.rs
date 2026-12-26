@@ -16,12 +16,15 @@
 //! ```
 //! The caller gives no handler RVA: the handlers and their tables come from `.pdata` alone. A handler is a scope-table handler when
 //! some function of it reads as a table of at least one scope (under one of the two readings); then every function of it must read,
-//! and one that does not is an error (a corrupt table of a Delphi or MSVC handler must not lose its landings silently). A handler that
-//! no function reads as a scope table (a C++ `__CxxFrameHandler3`, a `__GSHandlerCheck`, ...) is listed in `skipped_handlers` and gives
-//! no landing. A handler that both readings read completely with different landings is an error, since the image does not say which one
-//! it is. Every range is checked (`begin < end` inside the function, a landing inside the function, a finally funclet at a .pdata
-//! function start).
+//! and one that does not is an error (a corrupt table of a Delphi or MSVC handler must not lose its landings silently). A handler is
+//! a C++ handler when `cxx_eh::catch_landings` finds a FuncInfo at its handler data (`__CxxFrameHandler3`); its landings are the
+//! continuations that `cxx_eh` reads, and its unreadable catches are kept in `cxx_unresolved`. A handler that is neither (a
+//! `__GSHandlerCheck`, ...) is listed in `skipped_handlers` and gives no landing. A handler that both readings read completely with
+//! different landings is an error, since the image does not say which one it is; so is a handler that reads as a scope table and as a
+//! C++ FuncInfo. Every range is checked (`begin < end` inside the function, a landing inside the function, a finally funclet at a
+//! .pdata function start).
 
+use crate::cxx_eh;
 use ss_pe::{Pe, RuntimeFunction};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,11 +32,13 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct SehLandings {
     /// Function start VA (the primary RUNTIME_FUNCTION's BeginAddress) -> its landings (VA, ascending, distinct).
     pub by_func: BTreeMap<u64, Vec<u64>>,
-    /// The handler RVAs whose tables were read.
+    /// The handler RVAs whose tables were read (scope tables, or the FuncInfos of C++ handlers).
     pub handlers: BTreeSet<u32>,
-    /// The handler RVAs that no reading takes, or that the two readings take differently.
+    /// The handler RVAs that no reading takes (neither a scope table nor a C++ FuncInfo).
     pub skipped_handlers: BTreeSet<u32>,
-    /// Functions with a read handler (finally-only ones included).
+    /// The C++ catches that `cxx_eh` could not resolve: they give no landing, and their reasons are kept here.
+    pub cxx_unresolved: Vec<cxx_eh::Unresolved>,
+    /// Functions with a read scope table (finally-only ones included).
     pub handler_functions: usize,
     pub scopes: usize,
     pub finally_scopes: usize,
@@ -97,14 +102,21 @@ pub fn landings(pe: &Pe<'_>) -> Result<SehLandings, String> {
             })?;
         by_handler.entry(h).or_default().push((*rf, tail));
     }
+    let cxx = cxx_eh::catch_landings(pe)?;
     let mut out = SehLandings::default();
     for (&h, funcs) in &by_handler {
         let (delphi, delphi_recognized) = read_all(pe, funcs, Reading::Delphi, &begins);
         let (msvc, msvc_recognized) = read_all(pe, funcs, Reading::Msvc, &begins);
+        let cxx_handler = cxx.handlers.contains(&h);
         match (delphi, msvc) {
             (Ok(t), Ok(u)) if t.by_func != u.by_func => {
                 return Err(format!(
                     "handler {h:#x}: its tables give different landings by the Delphi and the MSVC reading; the image does not say which one it is"
+                ));
+            }
+            (Ok(_), _) | (_, Ok(_)) if cxx_handler => {
+                return Err(format!(
+                    "handler {h:#x}: its tables read as a scope table and its functions read as C++ FuncInfos; the image does not say which one it is"
                 ));
             }
             (Ok(t), _) | (_, Ok(t)) => {
@@ -115,11 +127,21 @@ pub fn landings(pe: &Pe<'_>) -> Result<SehLandings, String> {
                 let e = if delphi_recognized { e } else { m };
                 return Err(format!("handler {h:#x}: {e}"));
             }
+            _ if cxx_handler => {
+                for (rf, _) in funcs {
+                    let fva = pe.rva_to_va(rf.begin_rva);
+                    if let Some(ls) = cxx.by_func.get(&fva) {
+                        out.by_func.entry(fva).or_default().extend(ls.iter().copied());
+                    }
+                }
+                out.handlers.insert(h);
+            }
             _ => {
                 out.skipped_handlers.insert(h);
             }
         }
     }
+    out.cxx_unresolved = cxx.unresolved;
     for v in out.by_func.values_mut() {
         v.sort_unstable();
         v.dedup();
@@ -447,7 +469,7 @@ mod tests {
     fn a_table_that_no_reading_takes_is_skipped_not_an_error() {
         let va = 0x2000;
         let mut p = one_function(va, 0x2010, HANDLER, &[[0x1000, 0x1008, 2, 0x1004]]);
-        // a C++ FuncInfo starts with its magic number, which is far more than the scope count of either reading
+        // the magic number is far more than the scope count of either reading, and no FuncInfo RVA either (outside the image)
         w32(&mut p, (0x2010 - va) as usize + 8, 0x1993_0522);
         let img = pdata_pe(va, &p);
         let pe = Pe::parse(&img).unwrap();
