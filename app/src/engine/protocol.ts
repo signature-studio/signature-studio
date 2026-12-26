@@ -212,6 +212,8 @@ export type FromWorker =
   | { t: 'filedlg-request'; id: number; request: FileDlgRequest }
   /** decision 0193: a file the engine saved (a Save dialog target the person named) is complete on its virtual volume; `data` is a copy of its bytes (transferred) */
   | { t: 'saved-file'; guestPath: string; name: string; size: number; opfsPath: string }
+  /** WEB-05: the engine took the project the person opened in its Open dialog (the answer was accepted and the file registered); a refused answer sends nothing */
+  | { t: 'project-loaded'; dialogId: number }
   | { t: 'pong'; id: number }
   | {
       t: 'desk-dump';

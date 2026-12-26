@@ -337,6 +337,186 @@ async function opfsNameCalls(
 }
 
 it.skipIf(!hasJspi())(
+  'the engine reports the first item with role R of an Open answer only when it takes the answer: a refused answer reports nothing (WEB-05)',
+  async () => {
+    const project = {
+      role: 'R',
+      path: 'C:\\Users\\user\\Documents\\Song.flp',
+      opfs: { path: '/Users/user/Documents/Song.flp', size: 1, modified: 1 },
+    };
+    const wav = {
+      role: 'R',
+      path: 'C:\\Users\\user\\Documents\\Kick.wav',
+      opfs: { path: '/Users/user/Documents/Kick.wav', size: 1, modified: 1 },
+    };
+    const cases = [
+      { withFiles: false, failsStorage: false, answer: { ok: true, items: [project] } },
+      { withFiles: true, failsStorage: false, answer: { ok: true, items: [{ ...project, role: 'X' }] } },
+      { withFiles: true, failsStorage: true, answer: { ok: true, items: [project] } },
+      { withFiles: true, failsStorage: false, answer: { ok: true, items: [wav, project] } },
+      { withFiles: true, failsStorage: false, answer: { ok: true, items: [project] } },
+    ];
+    const outcomes: { text: string; opened: unknown[][] }[] = [];
+    for (const { withFiles, failsStorage, answer } of cases) {
+      const opened = vi.fn();
+      const files = new OpfsUserFiles(
+        opfsStreamStore(async () => ({}) as OpfsDirLike),
+        {
+          exists: async () => false,
+          move: async () => '',
+        },
+      );
+      if (failsStorage) Object.assign(files, { mutate: () => Promise.reject(new Error('quota exceeded')) });
+      const rt = new WasmRuntime({
+        args: [],
+        env: {},
+        hostFiles: new HostFiles(() => null),
+        xmod: new XmodLoader(
+          '/',
+          [],
+          () => null,
+          () => null,
+        ),
+        stdout() {},
+        stderr() {},
+        log() {},
+        onExit() {},
+        onRuntimeInitialized() {},
+        onIdle() {},
+        onThreadFailed() {},
+        memoryOptions: { initial: 2, maximum: 4, shared: true },
+        userFiles: withFiles ? files : undefined,
+        storageFault() {},
+        fileDlg() {},
+        fileDlgOpened: opened,
+      });
+      const { memory, instance } = await rt.instantiate(opfsModule());
+      const ex = instance.exports as Record<string, (...args: never[]) => number>;
+      const pick = ex.ss_filedlg_host_pick as (p: number) => number;
+      const poll = wrapPromising(ex.ss_filedlg_host_poll as () => number);
+      const heap = new Uint8Array(memory.buffer);
+      heap.set(new TextEncoder().encode('{}\0'), 64);
+      expect(pick(64)).toBe(0);
+      expect(rt.answerFileDlg(1, answer)).toBe(true);
+      const result = await poll();
+      outcomes.push({
+        text: new TextDecoder().decode(heap.slice(result, heap.indexOf(0, result))).split('\n')[0] ?? '',
+        opened: opened.mock.calls,
+      });
+    }
+    expect(outcomes).toEqual([
+      { text: 'CANCEL', opened: [] },
+      { text: 'CANCEL', opened: [] },
+      { text: 'CANCEL', opened: [] },
+      { text: 'OK', opened: [[wav.path]] },
+      { text: 'OK', opened: [[project.path]] },
+    ]);
+  },
+);
+
+it.skipIf(!hasJspi())(
+  'an Open answer loads its project only when the engine reads the file: the registration does not confirm the load (WEB-05)',
+  async () => {
+    const project = {
+      role: 'R',
+      path: 'C:\\Users\\user\\Documents\\Song.flp',
+      opfs: { path: '/Users/user/Documents/Song.flp', size: 1, modified: 1 },
+    };
+    const files = new OpfsUserFiles(
+      opfsStreamStore(async () => ({}) as OpfsDirLike),
+      {
+        exists: async () => false,
+        move: async () => '',
+      },
+    );
+    // the bytes are not stored here: the engine's read of the registered file is answered as a read of an open file
+    const transfer = vi.fn(() => true);
+    Object.assign(files, { ioPath: (p: string) => p, transfer });
+    Object.assign(files.pool, { isOpen: () => true });
+    const opened = vi.fn();
+    const projectLoaded = vi.fn();
+    const rt = new WasmRuntime({
+      args: [],
+      env: {},
+      hostFiles: new HostFiles(() => null),
+      xmod: new XmodLoader(
+        '/',
+        [],
+        () => null,
+        () => null,
+      ),
+      stdout() {},
+      stderr() {},
+      log() {},
+      onExit() {},
+      onRuntimeInitialized() {},
+      onIdle() {},
+      onThreadFailed() {},
+      memoryOptions: { initial: 2, maximum: 4, shared: true },
+      userFiles: files,
+      storageFault() {},
+      fileDlg() {},
+      fileDlgOpened: opened,
+      projectLoaded,
+    });
+    const { memory, instance } = await rt.instantiate(opfsModule());
+    const ex = instance.exports as Record<string, (...args: never[]) => number>;
+    const pick = ex.ss_filedlg_host_pick as (p: number) => number;
+    const poll = wrapPromising(ex.ss_filedlg_host_poll as () => number);
+    const read = wrapPromising(
+      ex.ss_js_opfs_io as (op: number, id: number, offset: bigint, ptr: number, len: number) => number,
+    );
+    const heap = new Uint8Array(memory.buffer);
+    heap.set(new TextEncoder().encode('{}\0'), 64);
+    expect(pick(64)).toBe(0);
+    expect(rt.answerFileDlg(1, { ok: true, items: [project] })).toBe(true);
+    const result = await poll();
+    const lines = new TextDecoder().decode(heap.slice(result, heap.indexOf(0, result))).split('\n');
+    expect(lines[0]).toBe('OK');
+    expect(opened).toHaveBeenCalledWith(project.path);
+    expect(projectLoaded).not.toHaveBeenCalled();
+    const fileId = Number(lines.find((l) => l.startsWith('R\t'))?.split('\t')[1]);
+    expect(await read(0, fileId, 0n, 1024, 0)).toBe(1);
+    expect(projectLoaded).not.toHaveBeenCalled();
+    transfer.mockReturnValueOnce(false);
+    expect(await read(0, fileId, 0n, 1024, 1)).toBe(0);
+    expect(projectLoaded).not.toHaveBeenCalled();
+    expect(await read(0, fileId, 0n, 1024, 1)).toBe(1);
+    expect(projectLoaded.mock.calls).toEqual([[1]]);
+    expect(await read(0, fileId, 0n, 1024, 1)).toBe(1);
+    expect(projectLoaded.mock.calls).toEqual([[1]]);
+
+    const mutate = vi.spyOn(files, 'mutate');
+    for (const [i, refused] of [
+      { ok: false, reason: 'cancelled' },
+      { ok: true, items: [{ ...project, role: 'X' }] },
+      { ok: true, items: [project] },
+    ].entries()) {
+      const id = 2 + i * 2;
+      expect(pick(64)).toBe(0);
+      expect(rt.answerFileDlg(id, { ok: true, items: [project] })).toBe(true);
+      const accepted = await poll();
+      const reply = new TextDecoder().decode(heap.slice(accepted, heap.indexOf(0, accepted)));
+      expect(reply).toMatch(/^OK\n/);
+      const unreadId = Number(
+        reply
+          .split('\n')
+          .find((l) => l.startsWith('R\t'))
+          ?.split('\t')[1],
+      );
+
+      if (i === 2) mutate.mockRejectedValueOnce(new Error('quota exceeded'));
+      expect(pick(64)).toBe(0);
+      expect(rt.answerFileDlg(id + 1, refused)).toBe(true);
+      const rejected = await poll();
+      expect(new TextDecoder().decode(heap.slice(rejected, heap.indexOf(0, rejected)))).toBe('CANCEL');
+      expect(await read(0, unreadId, 0n, 1024, 1)).toBe(1);
+      expect(projectLoaded.mock.calls).toEqual([[1]]);
+    }
+  },
+);
+
+it.skipIf(!hasJspi())(
   'a create of a name that is taken is refused (-1) and only logged: the browser storage worked, so it is not a storage write (WEB-07)',
   async () => {
     // the folder holds a file of that name: every lookup finds it

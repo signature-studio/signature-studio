@@ -477,3 +477,27 @@ describe('engineFaultPlan: what the page does with an error the engine reports (
     );
   });
 });
+
+describe('EngineClient.projectLoaded (WEB-05)', () => {
+  it('reports the dialog ID of each project-loaded message to the page', () => {
+    g.Worker = FakeWorker;
+    const projectLoaded = vi.fn();
+    const c = new EngineClient({ ...events, projectLoaded, ...canvasOf() });
+    void c.init(manifest, assets);
+    made[0]?.onmessage?.({ data: { t: 'project-loaded', dialogId: 1 } });
+    made[0]?.onmessage?.({ data: { t: 'project-loaded', dialogId: 3 } });
+    expect(projectLoaded.mock.calls).toEqual([[1], [3]]);
+  });
+
+  it('no other engine message reports a load', () => {
+    g.Worker = FakeWorker;
+    const projectLoaded = vi.fn();
+    const c = new EngineClient({ ...events, projectLoaded, ...canvasOf() });
+    void c.init(manifest, assets);
+    made[0]?.onmessage?.({
+      data: { t: 'saved-file', guestPath: 'C:\\Song.flp', name: 'Song.flp', size: 1, opfsPath: '/x' },
+    });
+    made[0]?.onmessage?.({ data: { t: 'pong', id: 1 } });
+    expect(projectLoaded).not.toHaveBeenCalled();
+  });
+});

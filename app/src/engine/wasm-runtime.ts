@@ -25,7 +25,7 @@ import { resizeHeap, WASM_PAGE_BYTES } from './heap-grow.ts';
 import { installHostFiles, type HostFiles } from './hostfiles.ts';
 import { directEntry, hasJspi, wrapPromising, wrapSuspending } from './jspi.ts';
 import type { SavedRecords } from './regstore.ts';
-import { isValidGuestPath, type FileDlgAnswer, type FileDlgItem } from './filedlg.ts';
+import { isValidGuestPath, openedPath, type FileDlgAnswer, type FileDlgItem } from './filedlg.ts';
 import { LongMidiMessage, shortMidiBytes } from './midi-ports.ts';
 import { guestPathToOpfsParts } from './reg-journal.ts';
 import { userFileFailure, type UserFileImports, type UserFileRequest } from './guest-user-files.ts';
@@ -172,6 +172,8 @@ export interface WasmRuntimeOptions {
   userFiles?: OpfsUserFiles;
   storageFault?: (message: string) => void;
   fileDlgOpened?: (path: string) => void;
+  /** WEB-05: the engine read the project that an Open answer opened (its first read): the page may take the project as saved */
+  projectLoaded?: (dialogId: number) => void;
   /** Issue #1816: called once the guest has its copy of the saved records (ss_js_reg_saved's second call) */
   regSavedCopied?: () => void;
   regPut?: (record: Uint8Array) => void;
@@ -294,6 +296,8 @@ export class WasmRuntime {
   private fileDlgCount = 0;
   private fileDlgPending: FileDlgPending | null = null;
   private fileDlgAnswerFn: ((id: number, answer: unknown) => boolean) | null = null;
+  /** WEB-05: the file of the project an Open answer registered, until the engine reads it (null: no load is waiting) */
+  private loadingProject: { dialogId: number; fileId: number } | null = null;
 
   // Audio SAB transport state (undefined = uninitialized, null = no SAB)
   private audState: AudioState | null | undefined = undefined;
@@ -1321,6 +1325,8 @@ export class WasmRuntime {
             return failed(e);
           };
           if (at < 0 || !Number.isSafeInteger(at + n)) return refused(new Error('file offset is out of range'));
+          // An asynchronous read must not confirm a newer answer, even if it registered the same file ID.
+          const load = this.loadingProject;
           const io = (ioPath: string): number => {
             if (op === 2) files.truncate(ioPath, at);
             else if (op === 3) files.flush(path, ioPath);
@@ -1328,6 +1334,10 @@ export class WasmRuntime {
             else {
               const bytes = this.views().u8.subarray(ptr >>> 0, (ptr >>> 0) + n);
               if (bytes.length !== n || !files.transfer(ioPath, at, bytes, op === 1 || op === 8)) return 0;
+              if (op === 0 && n > 0 && load && load.fileId === id >>> 0 && load === this.loadingProject) {
+                this.loadingProject = null;
+                this.opts.projectLoaded?.(load.dialogId);
+              }
             }
             return 1;
           };
@@ -1616,6 +1626,8 @@ export class WasmRuntime {
       ss_filedlg_host_pick: (requestJsonPtr: number): number => {
         const request: unknown = JSON.parse(this.readCStr(requestJsonPtr));
         if (this.fileDlgPending) return this.writeCStringMalloc('CANCEL');
+        // A new dialog supersedes an unread Open answer, even if its own answer is cancelled or refused.
+        this.loadingProject = null;
         const id = ++this.fileDlgCount;
         const pending: FileDlgPending = { id, result: 0, answered: false };
         const done = (text: string): void => {
@@ -1667,8 +1679,9 @@ export class WasmRuntime {
               return;
             }
             try {
+              const opened = openedPath(answer);
+              let openedFileId: number | null = null;
               await files.mutate(async () => {
-                let opened: string | undefined;
                 for (const { it, parts } of checked) {
                   if (it.role === 'D') {
                     lines.push(`D\t0\t0\t0\t${it.path}`);
@@ -1688,12 +1701,15 @@ export class WasmRuntime {
                   if (!meta) throw new Error('missing file metadata');
                   const entry = { guestPath: it.path, path, size: meta.size, modified: meta.modified };
                   const fileId = files.register(entry);
+                  if (it.role === 'R' && it.path === opened) openedFileId ??= fileId;
                   lines.push(`${it.role}\t${fileId}\t${entry.size}\t${fileTime(entry.modified)}\t${it.path}`);
-                  if (it.role === 'R' && opened === undefined) opened = it.path;
                 }
                 if (opened !== undefined) this.opts.fileDlgOpened?.(opened);
               });
               done(lines.join('\n'));
+              if (pending.result && openedFileId !== null && opened?.toLowerCase().endsWith('.flp')) {
+                this.loadingProject = { dialogId: id, fileId: openedFileId };
+              }
             } catch (e) {
               this.opfsFailure(e, true);
               done('CANCEL');

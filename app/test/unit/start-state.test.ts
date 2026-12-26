@@ -1,10 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
+import type { FileDlgAnswer, FileDlgRole } from '../../src/engine/filedlg.ts';
 import {
   asksBeforeLeaving,
   isProjectSave,
   leaveGuard,
+  PendingProjectLoad,
   ProjectEdits,
+  projectLoadConfirmed,
+  projectLoadStarted,
   projectWritten,
   SESSION_LOCK_NAME,
   stateAfterFirstPixel,
@@ -261,5 +265,170 @@ describe('the beforeunload listener exists only while the changes are unsaved (W
     guard(true);
     guard(true);
     expect(add).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a project opened in the Open dialog starts saved once the engine takes it (WEB-05)', () => {
+  const song = 'C:\\Users\\user\\Documents\\Song.flp';
+  const answer = (role: FileDlgRole, path: string): FileDlgAnswer => ({ ok: true, items: [{ role, path }] });
+
+  it('the File > Open press that led to the dialog is no edit of the project it opens', () => {
+    const edits = new ProjectEdits();
+    edits.edited();
+    projectLoadConfirmed(edits, projectLoadStarted(edits, answer('R', song)));
+    expect(edits.unsaved).toBe(false);
+  });
+
+  it('the answer alone does not clear the edits: an answer the engine refuses leaves the unsaved work', () => {
+    const edits = new ProjectEdits();
+    edits.edited();
+    projectLoadStarted(edits, answer('R', song));
+    expect(edits.unsaved).toBe(true);
+  });
+
+  it('the leave question is not asked right after the engine takes the project', () => {
+    const target = new EventTarget();
+    const edits = new ProjectEdits();
+    edits.edited();
+    const load = projectLoadStarted(edits, answer('R', song));
+    projectLoadConfirmed(edits, load);
+    leaveGuard(target)(asksBeforeLeaving({ running: true, unsaved: edits.unsaved, ending: false }));
+    const e = new Event('beforeunload', { cancelable: true });
+    target.dispatchEvent(e);
+    expect(e.defaultPrevented).toBe(false);
+  });
+
+  it('an edit made after the project is loaded is an edit of it', () => {
+    const edits = new ProjectEdits();
+    edits.edited();
+    projectLoadConfirmed(edits, projectLoadStarted(edits, answer('R', song)));
+    edits.edited();
+    expect(edits.unsaved).toBe(true);
+  });
+
+  it('an edit that comes between the answer and the engine taking the project keeps the project unsaved', () => {
+    const edits = new ProjectEdits();
+    edits.edited();
+    const load = projectLoadStarted(edits, answer('R', song));
+    edits.edited();
+    projectLoadConfirmed(edits, load);
+    expect(edits.unsaved).toBe(true);
+  });
+
+  it('a Save answer is no load: its revision is no load, and the edits stay until the project is written', () => {
+    const edits = new ProjectEdits();
+    edits.edited();
+    const load = projectLoadStarted(edits, answer('S', 'C:\\Users\\user\\Documents\\New.flp'));
+    expect(load).toBeNull();
+    projectLoadConfirmed(edits, load);
+    expect(edits.unsaved).toBe(true);
+  });
+
+  it('a cancelled dialog, or a file that is not a project, is no load and leaves the edits', () => {
+    const edits = new ProjectEdits();
+    edits.edited();
+    const cancelled = projectLoadStarted(edits, { ok: false, reason: 'cancelled' });
+    expect(cancelled).toBeNull();
+    projectLoadConfirmed(edits, cancelled);
+    expect(edits.unsaved).toBe(true);
+    const wav = projectLoadStarted(edits, answer('R', 'C:\\Users\\user\\Documents\\Kick.wav'));
+    expect(wav).toBeNull();
+    projectLoadConfirmed(edits, wav);
+    expect(edits.unsaved).toBe(true);
+  });
+
+  it('several items: the file opened is the first item with role R, the same one the Worker records, so a project after another file is no load', () => {
+    const edits = new ProjectEdits();
+    edits.edited();
+    const wav = { role: 'R', path: 'C:\\Users\\user\\Documents\\Kick.wav' } as const;
+    const load = projectLoadStarted(edits, { ok: true, items: [wav, { role: 'R', path: song }] });
+    expect(load).toBeNull();
+    projectLoadConfirmed(edits, load);
+    expect(edits.unsaved).toBe(true);
+  });
+
+  it('several items: a project that is the first item with role R is the load', () => {
+    const edits = new ProjectEdits();
+    edits.edited();
+    const wav = { role: 'R', path: 'C:\\Users\\user\\Documents\\Kick.wav' } as const;
+    const load = projectLoadStarted(edits, { ok: true, items: [{ role: 'R', path: song }, wav] });
+    expect(load).toBe(edits.revision);
+    projectLoadConfirmed(edits, load);
+    expect(edits.unsaved).toBe(false);
+  });
+
+  it('an answer with no project (.flp) of role R is no load, even when the Open dialog returns other files', () => {
+    const edits = new ProjectEdits();
+    edits.edited();
+    const items = [
+      { role: 'E', path: song },
+      { role: 'R', path: 'C:\\Users\\user\\Documents\\Kick.wav' },
+    ] as const;
+    expect(projectLoadStarted(edits, { ok: true, items: [...items] })).toBeNull();
+  });
+});
+
+describe('the Open answer waits until the engine reads its project (WEB-05)', () => {
+  const song = 'C:\\Users\\user\\Documents\\Song.flp';
+  const answer = (role: FileDlgRole, path: string): FileDlgAnswer => ({ ok: true, items: [{ role, path }] });
+
+  it('the engine reads the project the answer opened: its edits are saved', () => {
+    const edits = new ProjectEdits();
+    const wait = new PendingProjectLoad();
+    edits.edited();
+    wait.started(edits, 1, answer('R', song));
+    expect(edits.unsaved).toBe(true);
+    wait.confirmed(edits, 1);
+    expect(edits.unsaved).toBe(false);
+  });
+
+  it('a confirmation with no matching answer waiting changes nothing', () => {
+    const edits = new ProjectEdits();
+    const wait = new PendingProjectLoad();
+    edits.edited();
+    wait.confirmed(edits, 1);
+    expect(edits.unsaved).toBe(true);
+  });
+
+  it('the wait ends with the read: a later read does not save the edits made after it', () => {
+    const edits = new ProjectEdits();
+    const wait = new PendingProjectLoad();
+    wait.started(edits, 1, answer('R', song));
+    wait.confirmed(edits, 1);
+    edits.edited();
+    wait.confirmed(edits, 1);
+    expect(edits.unsaved).toBe(true);
+  });
+
+  it('a later answer that opens no project replaces the wait, so the read after it saves nothing', () => {
+    const edits = new ProjectEdits();
+    const wait = new PendingProjectLoad();
+    edits.edited();
+    wait.started(edits, 1, answer('R', song));
+    wait.started(edits, 2, { ok: false, reason: 'cancelled' });
+    wait.confirmed(edits, 1);
+    expect(edits.unsaved).toBe(true);
+  });
+
+  it('keeps the leave guard until the read for the latest Open answer, even for the same path', () => {
+    const target = new EventTarget();
+    const guard = leaveGuard(target);
+    const edits = new ProjectEdits();
+    const wait = new PendingProjectLoad();
+    const asks = () => {
+      guard(asksBeforeLeaving({ running: true, unsaved: edits.unsaved, ending: false }));
+      const event = new Event('beforeunload', { cancelable: true });
+      target.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+
+    edits.edited();
+    wait.started(edits, 1, answer('R', song));
+    edits.edited();
+    wait.started(edits, 2, answer('R', song));
+    wait.confirmed(edits, 1);
+    expect(asks()).toBe(true);
+    wait.confirmed(edits, 2);
+    expect(asks()).toBe(false);
   });
 });

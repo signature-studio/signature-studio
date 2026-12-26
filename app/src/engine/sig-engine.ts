@@ -80,6 +80,8 @@ export interface EngineHost {
   userFiles?: OpfsUserFiles;
   storageFault?(message: string): void;
   fileDlgOpened?(path: string): void;
+  /** WEB-05: the engine read the project that an Open answer opened (its first read) */
+  projectLoaded?(dialogId: number): void;
   /** Issue #1816: the saved records have been replayed (the guest has its copy, or the engine reached its first idle): the page lets them go */
   regSavedDone?(): void;
   regPut?(record: Uint8Array): void;
@@ -173,6 +175,7 @@ export class SigEngine {
       ...(host.userFiles ? { userFiles: host.userFiles } : {}),
       ...(host.storageFault ? { storageFault: (message: string) => host.storageFault?.(message) } : {}),
       ...(host.fileDlgOpened ? { fileDlgOpened: (path: string) => host.fileDlgOpened?.(path) } : {}),
+      ...(host.projectLoaded ? { projectLoaded: (dialogId) => host.projectLoaded?.(dialogId) } : {}),
       ...(host.regSavedDone ? { regSavedCopied: () => host.regSavedDone?.() } : {}),
       ...(host.regPut ? { regPut: (record: Uint8Array) => host.regPut?.(record) } : {}),
       ...(host.fileDlg ? { fileDlg: (id: number, request: unknown) => host.fileDlg?.(id, request) } : {}),

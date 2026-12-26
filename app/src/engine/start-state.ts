@@ -1,3 +1,5 @@
+import { type FileDlgAnswer, openedPath } from './filedlg.ts';
+
 // The page's state when the Worker reports the first pixel. The first pixel and the first idle both come from the Worker, and the page does not control their order: with display method D the first picture is
 // drawn by the first present of the desktop, which can run after the engine's first idle message (measured with Firefox 158 under load: idle at 9.5 s, first pixel at 9.9 s). The first pixel must not take the page
 // back from 'engine-idle' to 'running': nothing would ever set 'engine-idle' again, and the page would show 'running' for an engine that waits for input.
@@ -28,7 +30,8 @@ export function takeSessionLock(locks: LockManager): Promise<boolean> {
 
 /**
  * WEB-05: leaving the page asks the person first (the browser's own question, no page UI). It does when the engine runs, the project has unsaved changes, and the page is not
- * ending the engine itself (stop, exitRequest). FL gives the page no unsaved-changes signal, so a press in the engine is taken as a change, and a save of the project clears it.
+ * ending the engine itself (stop, exitRequest). FL gives the page no unsaved-changes signal, so a press in the engine is taken as a change, and a save of the project clears it,
+ * and so does a project the engine loads (projectLoadConfirmed).
  */
 export function asksBeforeLeaving(s: { running: boolean; unsaved: boolean; ending: boolean }): boolean {
   return s.running && s.unsaved && !s.ending;
@@ -69,6 +72,44 @@ export class ProjectEdits {
 /** WEB-05: a file the engine finished writing clears the edits known when its bytes arrived (revision), when it is the project's save; any other file leaves them */
 export function projectWritten(edits: ProjectEdits, guestPath: string, revision: number): void {
   if (edits.unsaved && isProjectSave(guestPath)) edits.saved(revision);
+}
+
+/**
+ * WEB-05: a project the person opens in the engine's Open dialog is loaded as it is, so it starts saved. The file opened is the answer's first item with role R (openedPath), and only a .flp is a
+ * project: a Save answer (role S) is no load, and its save is projectWritten's. A cancelled dialog changes nothing. The answer gives the revision the load covers (the edits known when the person
+ * answers); the page keeps it until the engine confirms the load (projectLoadConfirmed), because the engine may still refuse the answer (a bad item, a storage failure), and then the edits stay.
+ */
+export function projectLoadStarted(edits: ProjectEdits, answer: FileDlgAnswer): number | null {
+  const path = openedPath(answer);
+  return path !== undefined && path.toLowerCase().endsWith('.flp') ? edits.revision : null;
+}
+
+/**
+ * WEB-05: the engine read the project (the Worker's projectLoaded, sent at the engine's first read of the opened file): the edits the load covers are saved. An edit made after the answer keeps the project unsaved (ProjectEdits.saved).
+ * A registration alone does not confirm the load: a read that fails before FL reads the file leaves the edits unsaved. A later failure in FL after its first read is not observed (residual risk).
+ * Not covered (Issue #3460 requires no prompt after these): a File > Recent load and a File > New give the page no answer and no read of an answered file, so they do not clear the unsaved state, and the page
+ * asks before leaving after them. The engine has no such signal yet.
+ */
+export function projectLoadConfirmed(edits: ProjectEdits, revision: number | null): void {
+  if (revision !== null) edits.saved(revision);
+}
+
+/**
+ * WEB-05: the last Open answer whose project the page waits for the engine to read. Its dialog ID binds the confirmation to its edit revision, even if consecutive answers name the same file.
+ */
+export class PendingProjectLoad {
+  private pending: { dialogId: number; revision: number } | null = null;
+
+  started(edits: ProjectEdits, dialogId: number, answer: FileDlgAnswer): void {
+    const revision = projectLoadStarted(edits, answer);
+    this.pending = revision === null ? null : { dialogId, revision };
+  }
+
+  confirmed(edits: ProjectEdits, dialogId: number): void {
+    if (this.pending?.dialogId !== dialogId) return;
+    projectLoadConfirmed(edits, this.pending.revision);
+    this.pending = null;
+  }
 }
 
 /**

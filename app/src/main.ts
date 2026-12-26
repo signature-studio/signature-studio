@@ -24,6 +24,7 @@ import { EngineClient, engineFaultPlan, type ExitInfo } from './engine/client.ts
 import {
   asksBeforeLeaving,
   leaveGuard,
+  PendingProjectLoad,
   ProjectEdits,
   projectWritten,
   stateAfterFirstPixel,
@@ -320,7 +321,10 @@ const view = new DesktopView($('desktop'));
 // decision 0193 / 0216 (opfs1) / Issue #1519: the engine's Open, Save and folder dialogs are answered by the person in the page's file manager window (OPFS, files/engine-dialog.ts), never by the browser's own chooser; the answer goes to the Worker, never to a server
 const engineFiles = new EngineFiles((kind, text) => addLog(kind, text));
 const fileDlgView = new FileDialogView($('filedlg'), {
-  answer: (id, answer) => client.answerFileDlg(id, answer),
+  answer: (id, answer) => {
+    pendingProjectLoad.started(projectEdits, id, answer);
+    client.answerFileDlg(id, answer);
+  },
   closed: () => $('desktop').focus({ preventScroll: true }),
   log: (kind, text) => addLog(kind, text),
   select: engineFiles.select,
@@ -847,6 +851,8 @@ const clock: EngineClockState = {
 let engineHasInput = true;
 /** WEB-05: a key, a button or typed text in the engine is treated as a possible project edit */
 const projectEdits = new ProjectEdits();
+/** WEB-05: the Open dialog's project, from its answer until the engine reads it (the edits it covers are saved then) */
+const pendingProjectLoad = new PendingProjectLoad();
 const TIME_ORIGIN = performance.timeOrigin; // constant for the document: read once (see input/pointer.ts)
 const nowAbs = (): number => TIME_ORIGIN + performance.now();
 const inputEnabled = (): boolean =>
@@ -1497,6 +1503,10 @@ const client = new EngineClient({
       request,
     });
     fileDlgView.show(id, request);
+  },
+  projectLoaded(dialogId) {
+    pendingProjectLoad.confirmed(projectEdits, dialogId);
+    syncLeaveGuard();
   },
   savedFile(f) {
     const revision = projectEdits.revision;

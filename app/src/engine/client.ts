@@ -65,6 +65,8 @@ export interface ClientEvents {
   fileDlg?(id: number, request: FileDlgRequest): void;
   /** decision 0193: a file the engine saved is complete (a copy of its bytes) */
   savedFile?(file: { guestPath: string; name: string; size: number; opfsPath: string }): void;
+  /** WEB-05: the engine read the project the person opened in its Open dialog (start-state.ts projectLoadConfirmed) */
+  projectLoaded?(dialogId: number): void;
   /** decision 0223: the page's one canvas for the desktop; it is handed to the Worker (transferControlToOffscreen), after which the page draws nothing on it */
   deskCanvas(): HTMLCanvasElement;
   /** decision 0223: the cursor and the title of the foreground window, when they changed */
@@ -533,6 +535,9 @@ export class EngineClient {
       }
       case 'saved-file':
         this.events.savedFile?.({ guestPath: m.guestPath, name: m.name, size: m.size, opfsPath: m.opfsPath });
+        break;
+      case 'project-loaded':
+        this.events.projectLoaded?.(m.dialogId);
         break;
       case 'pong':
         break;

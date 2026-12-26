@@ -236,10 +236,15 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
     userFiles: regState.userFiles,
     storageFault,
     fileDlgOpened(path) {
-      if (!regState || !path.toLowerCase().endsWith('.flp')) return;
+      if (!path.toLowerCase().endsWith('.flp')) return;
+      if (!regState) return;
       const next = recentAfterOpen(recentList, path);
       recentList = next.list;
       for (const record of next.records) regState.put(record);
+    },
+    // WEB-05: the engine has read the project (not the answer alone): a read that fails before it leaves the page's unsaved state as it was
+    projectLoaded(dialogId) {
+      post({ t: 'project-loaded', dialogId });
     },
     regSavedDone: () => {
       restoredRecords ??= regState ? countRecords(regState.registry) : null;

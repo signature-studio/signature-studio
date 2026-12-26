@@ -86,6 +86,12 @@ export function isValidGuestPath(p: string): boolean {
   return p.slice(3).split('\\').every(isValidComponent);
 }
 
+/** WEB-05: the file an Open answer opens: its first item with role R (undefined: the answer opens no file). wasm-runtime.ts (the Worker's record of the open) and start-state.ts (the page's unsaved state) use this one rule */
+export function openedPath(answer: FileDlgAnswer): string | undefined {
+  if (!answer.ok) return undefined;
+  return answer.items.find((i) => i.role === 'R')?.path;
+}
+
 /** "*.flp;*.zip" -> ['.flp', '.zip'] ('*.*' and '*' -> []) */
 export function extensionsOfSpec(spec: string | null): string[] {
   if (!spec) return [];
