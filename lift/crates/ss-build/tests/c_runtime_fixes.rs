@@ -4689,6 +4689,46 @@ static uint64_t call_move(const char *from, const char *to)
     return R[0];
 }
 
+static uint64_t call_replace(const char *replaced, const char *replacement)
+{
+    uint16_t a[260], b[260];
+    to_utf16(replaced, a, 260u);
+    to_utf16(replacement, b, 260u);
+    R[1] = (uint64_t)(uintptr_t)a;
+    R[2] = (uint64_t)(uintptr_t)b;
+    R[8] = 0;
+    R[9] = 6;
+    g_stack[5] = g_stack[6] = 0;
+    ss_imp_ReplaceFileW();
+    return R[0];
+}
+
+static void test_replace_file(void)
+{
+    const char *dst = "C:\\Users\\user\\config.json";
+    const char *src = "C:\\Users\\user\\config.tmp";
+    static const uint8_t data[] = "{}";
+    uint8_t out[sizeof data] = {0};
+    uint64_t h;
+
+    make_dirs("C:\\Users\\user");
+    h = call_create_file(dst, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != UINT64_MAX);
+    call_close(h);
+    CHECK(call_replace(dst, src) == 0 && g_last_err == 2);
+    h = call_create_file(src, GENERIC_WRITE_, 0, CREATE_NEW_);
+    CHECK(h != UINT64_MAX);
+    call_write(h, data, sizeof data - 1);
+    CHECK(call_replace(dst, src) == 0 && g_last_err == 32);
+    call_close(h);
+    CHECK(call_replace(dst, src) == 1);
+    CHECK(call_create_file(src, GENERIC_READ_, 0, OPEN_EXISTING_) == UINT64_MAX && g_last_err == 2);
+    h = call_create_file(dst, GENERIC_READ_, 0, OPEN_EXISTING_);
+    CHECK(h != UINT64_MAX);
+    CHECK(call_read(h, out, sizeof out) == sizeof data - 1 && memcmp(out, data, sizeof data - 1) == 0);
+    call_close(h);
+}
+
 /* Issue #2250 (review): a moved tree with a streamed file leaves its old path with no record that removes the streamed file (its bytes are not in the journal),
  * and a file created at the old path afterwards keeps its record list clean */
 static void test_host_move(void)
@@ -5025,6 +5065,10 @@ int main(int argc, char **argv)
         test_host_move();
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "replace-file") == 0) {
+        test_replace_file();
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "host-folder-reuse") == 0) {
         test_host_folder_reuse();
         return 0;
@@ -5127,6 +5171,11 @@ fn run_vfs_suite(suite: &str) -> String {
         String::from_utf8_lossy(&run.stderr),
     );
     String::from_utf8_lossy(&run.stderr).into_owned()
+}
+
+#[test]
+fn replace_file_keeps_destination_name_and_consumes_the_closed_source() {
+    run_vfs_suite("replace-file");
 }
 
 #[test]
@@ -20127,29 +20176,22 @@ int main(void)
     ss_imp__finite();
     check("_finite of NaN", (uint32_t)R[0] == 0);
 
-    /* Issue #2894: the <float.h> classes of _dclass and _fdclass, and the sign bit of _dsign and _fdsign */
-    struct { double v; uint32_t cls; } dcls[] = {
-        { 1.0, 0x100u }, { -1.0, 0x008u }, { 0.0, 0x040u }, { -0.0, 0x020u },
-        { 1e-310, 0x080u }, { -1e-310, 0x010u }, { 1.5, 0x100u }, { -1.5, 0x008u },
+    /* UCRT corecrt_math.h: a signed short FP_* class in AX, independent of sign. */
+    struct { double v; int16_t cls; } dcls[] = {
+        { 1.0, -1 }, { -1.0, -1 }, { 0.0, 0 }, { -0.0, 0 },
+        { 1e-310, -2 }, { -1e-310, -2 }, { 1.5, -1 }, { -1.5, -1 },
+        { INFINITY, 1 }, { -INFINITY, 1 }, { NAN, 2 },
     };
     for (size_t i = 0; i < N(dcls); i++) {
         X[0].f64[0] = dcls[i].v;
         ss_imp__dclass();
-        check("_dclass of a finite or zero value", (uint32_t)R[0] == dcls[i].cls);
+        check("_dclass returns the UCRT class", (int16_t)R[0] == dcls[i].cls);
+        check("guest signed short <= 0 accepts exactly the finite doubles", ((int16_t)R[0] <= 0) == !!isfinite(dcls[i].v));
     }
-    X[0].f64[0] = INFINITY;
-    ss_imp__dclass();
-    check("_dclass of +infinity", (uint32_t)R[0] == 0x200u);
-    X[0].f64[0] = -INFINITY;
-    ss_imp__dclass();
-    check("_dclass of -infinity", (uint32_t)R[0] == 0x004u);
-    X[0].f64[0] = nan_v;
-    ss_imp__dclass();
-    check("_dclass of a quiet NaN", (uint32_t)R[0] == 0x002u);
     uint64_t snan_bits = 0x7ff0000000000001ull;
     memcpy(&X[0].f64[0], &snan_bits, sizeof snan_bits);
     ss_imp__dclass();
-    check("_dclass of a signaling NaN", (uint32_t)R[0] == 0x001u);
+    check("_dclass of a signaling NaN", (int16_t)R[0] == 2);
     X[0].f64[0] = -one;
     ss_imp__dsign();
     check("_dsign of -1", R[0] == 1);
@@ -20160,17 +20202,17 @@ int main(void)
     ss_imp__dsign();
     check("_dsign of -0.0 is the sign bit", R[0] == 1);
 
-    volatile float fone = 1.0f, fnan = NAN, fsub = 1e-40f;
-    X[0].f32[0] = -fone;
-    ss_imp__fdclass();
-    check("_fdclass of -1 is a normal negative", (uint32_t)R[0] == 0x008u);
-    X[0].f32[0] = fsub;
-    ss_imp__fdclass();
-    check("_fdclass of a positive subnormal", (uint32_t)R[0] == 0x080u);
-    X[0].f32[0] = fnan;
-    ss_imp__fdclass();
-    check("_fdclass of a quiet NaN", (uint32_t)R[0] == 0x002u);
-    X[0].f32[0] = -fone;
+    struct { float v; int16_t cls; } fcls[] = {
+        { 1.0f, -1 }, { -1.0f, -1 }, { 0.0f, 0 }, { -0.0f, 0 },
+        { 1e-40f, -2 }, { -1e-40f, -2 }, { INFINITY, 1 }, { -INFINITY, 1 }, { NAN, 2 },
+    };
+    for (size_t i = 0; i < N(fcls); i++) {
+        X[0].f32[0] = fcls[i].v;
+        ss_imp__fdclass();
+        check("_fdclass returns the UCRT class", (int16_t)R[0] == fcls[i].cls);
+        check("guest signed short <= 0 accepts exactly the finite floats", ((int16_t)R[0] <= 0) == !!isfinite(fcls[i].v));
+    }
+    X[0].f32[0] = -1.0f;
     ss_imp__fdsign();
     check("_fdsign of -1", R[0] == 1);
 

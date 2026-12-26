@@ -1299,6 +1299,10 @@ export class WasmRuntime {
               })
               .catch(failed);
           }
+          if (op === 9) {
+            // ReplaceFileW: both operands are mounted file IDs; the destination ID survives.
+            return files.mutate(async () => ((await files.replace(id >>> 0, Number(offset))) ? 1 : 0)).catch(failed);
+          }
           const entry = files.entry(id >>> 0);
           if (!entry) return 0;
           const { path } = entry;

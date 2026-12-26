@@ -30,6 +30,8 @@ export interface OpfsUserFileStore extends OpfsStreamStore {
   stage(path: string, empty: boolean): Promise<string>;
   /** makes the stage the file at `path`. true: the stage was renamed onto the file, so it is gone; false: its bytes were copied, and the stage is still there */
   publish(stage: string, path: string): Promise<boolean>;
+  /** Atomically rename a closed file onto another file. False means neither file changed. */
+  replace(replacement: string, replaced: string): Promise<boolean>;
   /** drops the cached directory handles at and under `path`: call it after a directory there was moved or removed */
   forget(path: string): void;
 }
@@ -505,6 +507,7 @@ export function opfsStreamStore(
       await writeFile(path, await readFile(stage));
       return false;
     },
+    replace: renameStage,
     async open(path, create) {
       const { parts, name } = split(path);
       return inDir(parts, create, async (dir) => {
@@ -708,6 +711,21 @@ export class OpfsUserFiles {
     await this.pool.remove(entry.path);
     await this.discardStage(entry.path);
     this.forget(id, entry);
+  }
+
+  /** Replace a committed file without changing its guest path or ID. Run under mutate(). */
+  async replace(replaced: number, replacement: number): Promise<boolean> {
+    const dst = this.entry(replaced);
+    const src = this.entry(replacement);
+    if (!dst || !src || dst.path === src.path || dst.size === null || src.size === null) return false;
+    for (const { path } of [dst, src]) {
+      if (this.staged.has(path) || this.fresh.has(path) || this.fileMutations.has(path)) return false;
+      this.pool.close(path);
+    }
+    if (!(await this.store.replace(src.path, dst.path))) return false;
+    this.forget(replacement, src);
+    this.entries[replaced] = { ...dst, size: src.size, modified: src.modified };
+    return true;
   }
 
   private forget(id: number, entry: OpfsEntry): void {

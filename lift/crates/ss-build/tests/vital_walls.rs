@@ -63,7 +63,6 @@ void ss_imp_ConnectNamedPipe(void);
 void ss_imp_DisconnectNamedPipe(void);
 void ss_imp_PeekNamedPipe(void);
 void ss_imp_DeviceIoControl(void);
-void ss_imp_ReplaceFileW(void);
 void ss_imp_ImmNotifyIME(void);
 void ss_imp_ImmSetCandidateWindow(void);
 
@@ -720,9 +719,6 @@ static void suite_answers(void)
     g_last_error = 0;
     ss_imp_DeviceIoControl();
     CHECK(R[0] == 0 && g_last_error == 50);
-    g_last_error = 0;
-    ss_imp_ReplaceFileW();
-    CHECK(R[0] == 0 && g_last_error == 50);
     R[0] = 0xAA;
     ss_imp_ImmNotifyIME();
     CHECK(R[0] == 0);
@@ -945,7 +941,7 @@ fn table_rows() -> Vec<[String; 4]> {
         .collect()
 }
 
-/// Each of the 38 walls is defined in runtime/ss_wall_vital.c, and its single row of TABLE is (DLL, API, ss_imp_<API>, jmp_imp:<API>).
+/// Each response has one TABLE row and a definition in the wall or the VFS.
 #[test]
 fn every_vital_wall_is_defined_and_in_the_response_table() {
     let source = fs::read_to_string(runtime_dir().join("ss_wall_vital.c")).unwrap();
@@ -954,8 +950,14 @@ fn every_vital_wall_is_defined_and_in_the_response_table() {
         .filter_map(|l| l.strip_prefix("void ss_imp_").and_then(|r| r.strip_suffix("(void)")))
         .filter(|name| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
         .collect();
-    let expected: BTreeSet<&str> = VITAL_WALLS.iter().map(|&(_, api)| api).collect();
+    let expected: BTreeSet<&str> = VITAL_WALLS
+        .iter()
+        .map(|&(_, api)| api)
+        .filter(|&api| api != "ReplaceFileW")
+        .collect();
     assert_eq!(defined, expected, "the walls that ss_wall_vital.c defines");
+    let vfs = fs::read_to_string(runtime_dir().join("ss_vfs.c")).unwrap();
+    assert!(vfs.lines().any(|line| line == "void ss_imp_ReplaceFileW(void)"));
     let table = table_rows();
     for &(dll, api) in VITAL_WALLS.iter() {
         let rows: Vec<&[String; 4]> = table.iter().filter(|r| r[0] == dll && r[1] == api).collect();

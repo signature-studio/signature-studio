@@ -157,6 +157,7 @@ it.skipIf(!hasJspi())(
         ...opfsStreamStore(async () => root),
         stage: async () => 'stage',
         publish: async () => false,
+        replace: async () => false,
       },
       { exists: async () => false, move: async () => '' },
     );
@@ -754,6 +755,7 @@ it.skipIf(!hasJspi())(
         remove,
         stage: async () => 'stage',
         publish: async () => false,
+        replace: async () => false,
         forget() {},
       },
       { exists: async () => false, move },

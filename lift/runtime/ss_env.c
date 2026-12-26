@@ -714,45 +714,27 @@ void ss_imp__finite(void)
     R[0] = isfinite(X[0].f64[0]) ? 1u : 0u;
 }
 
-/* api-ms-win-crt-math!_dclass, _fdclass (Issue #2894): short f(double x xmm0) and short f(float x xmm0): the class of x as <float.h> names it
- * (_FPCLASS_SNAN 0x1, _FPCLASS_QNAN 0x2, _FPCLASS_NINF 0x4, _FPCLASS_NN 0x8, _FPCLASS_ND 0x10, _FPCLASS_NZ 0x20, _FPCLASS_PZ 0x40,
- * _FPCLASS_PD 0x80, _FPCLASS_PN 0x100, _FPCLASS_PINF 0x200). A NaN is quiet when the top mantissa bit is set. */
-#define SS_FPCLASS_SNAN 0x0001u
-#define SS_FPCLASS_QNAN 0x0002u
-#define SS_FPCLASS_NINF 0x0004u
-#define SS_FPCLASS_NN   0x0008u
-#define SS_FPCLASS_ND   0x0010u
-#define SS_FPCLASS_NZ   0x0020u
-#define SS_FPCLASS_PZ   0x0040u
-#define SS_FPCLASS_PD   0x0080u
-#define SS_FPCLASS_PN   0x0100u
-#define SS_FPCLASS_PINF 0x0200u
-
-static uint32_t fp_class(int neg, int nan, int quiet, int inf, int zero, int sub)
+/* UCRT corecrt_math.h: _dclass and _fdclass return a signed short FP_* code,
+ * not the <float.h> _FPCLASS_* masks of _fpclass. Guest isfinite tests <= 0. */
+static uint16_t ucrt_fp_class(int cls)
 {
-    if (nan) return quiet ? SS_FPCLASS_QNAN : SS_FPCLASS_SNAN;
-    if (inf) return neg ? SS_FPCLASS_NINF : SS_FPCLASS_PINF;
-    if (zero) return neg ? SS_FPCLASS_NZ : SS_FPCLASS_PZ;
-    if (sub) return neg ? SS_FPCLASS_ND : SS_FPCLASS_PD;
-    return neg ? SS_FPCLASS_NN : SS_FPCLASS_PN;
+    switch (cls) {
+    case FP_NAN: return 2;
+    case FP_INFINITE: return 1;
+    case FP_ZERO: return 0;
+    case FP_SUBNORMAL: return (uint16_t)-2;
+    default: return (uint16_t)-1;   /* FP_NORMAL */
+    }
 }
 
 void ss_imp__dclass(void)
 {
-    double x = X[0].f64[0];
-    uint64_t b;
-
-    memcpy(&b, &x, sizeof b);
-    R[0] = fp_class((int)(b >> 63), isnan(x), (int)((b >> 51) & 1u), isinf(x), x == 0.0, fpclassify(x) == FP_SUBNORMAL);
+    R[0] = ucrt_fp_class(fpclassify(X[0].f64[0]));
 }
 
 void ss_imp__fdclass(void)
 {
-    float x = X[0].f32[0];
-    uint32_t b;
-
-    memcpy(&b, &x, sizeof b);
-    R[0] = fp_class((int)(b >> 31), isnan(x), (int)((b >> 22) & 1u), isinf(x), x == 0.0f, fpclassify(x) == FP_SUBNORMAL);
+    R[0] = ucrt_fp_class(fpclassify(X[0].f32[0]));
 }
 
 /* api-ms-win-crt-math!_dsign, _fdsign (Issue #2894): int f(double x xmm0) and int f(float x xmm0): 1 when the sign bit of x is set, else 0 (so -0.0 gives 1). */

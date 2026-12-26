@@ -69,6 +69,8 @@ static int opfs_move(void *ctx, unsigned id, const uint16_t *path, size_t len)
 { (void)ctx; return ss_js_opfs_io(6, OPFS_PAGE_ID(id), 0, (void *)path, len); }
 static int opfs_move_tree(void *ctx, const uint16_t *old, size_t old_len, const uint16_t *path, size_t len)
 { (void)ctx; return ss_js_opfs_move(old, old_len, path, len); }
+static int opfs_replace(void *ctx, unsigned replaced, unsigned replacement)
+{ (void)ctx; return ss_js_opfs_io(9, OPFS_PAGE_ID(replaced), OPFS_PAGE_ID(replacement), NULL, 0); }
 static int opfs_create(void *ctx, const uint16_t *path, size_t len)
 { (void)ctx; return ss_js_opfs_create(path, len); }
 
@@ -78,6 +80,7 @@ void ss_opfs_mount(void)
         .read = opfs_read, .write = opfs_write, .truncate = opfs_truncate,
         .create = opfs_create, .flush = opfs_flush, .close = opfs_close,
         .remove = opfs_remove, .open = opfs_open, .move = opfs_move, .move_tree = opfs_move_tree,
+        .replace = opfs_replace,
     };
     unsigned id;
     ss_vfs_host_set_io(&io, NULL);

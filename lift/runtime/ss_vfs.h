@@ -56,6 +56,7 @@ void ss_imp_RemoveDirectoryW(void);
 void ss_imp_DeleteFileW(void);
 void ss_imp_CopyFileW(void);
 void ss_imp_MoveFileW(void);
+void ss_imp_ReplaceFileW(void);
 void ss_imp_GetFullPathNameW(void);
 void ss_imp_PathCanonicalizeW(void);
 void ss_imp_PathRelativePathToW(void);
@@ -199,6 +200,8 @@ typedef struct {
     int (*open)(void *ctx, unsigned file, uint64_t *size);
     int (*move)(void *ctx, unsigned file, const uint16_t *path, size_t len);
     int (*move_tree)(void *ctx, const uint16_t *old, size_t old_len, const uint16_t *path, size_t len);
+    /* On success, replacement is consumed and replaced keeps its ID with the new bytes. */
+    int (*replace)(void *ctx, unsigned replaced, unsigned replacement);
 } ss_vfs_host_io;
 void ss_vfs_host_set_io(const ss_vfs_host_io *io, void *ctx);
 /* 0 done; 1 invalid path; 2 directory; 5 a directory component is a file; 7 conflicting file; 8 no host store.

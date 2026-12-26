@@ -125,6 +125,13 @@ function memoryStore() {
       files.set(path, files.get(stage)!);
       return false;
     },
+    async replace(src, dst) {
+      const file = files.get(src);
+      if (!file || !files.has(dst)) return false;
+      files.set(dst, file);
+      files.delete(src);
+      return true;
+    },
     forget() {},
   };
   return { store, files, handles, counts };
@@ -568,6 +575,28 @@ describe('OpfsStreamPool: errors (S2c: a write error is reported, not swallowed)
     ).rejects.toThrow(OpfsStreamError);
     expect(moves).toEqual([]);
     expect(files.byGuestPath(oldGuest)?.path).toBe('Users/user/Documents/a.flp');
+  });
+
+  it.each([true, false])('replaces a file atomically, keeping its ID (store success: %s)', async (succeeds) => {
+    const mem = memoryStore();
+    if (!succeeds) mem.store.replace = async () => false;
+    const files = new OpfsUserFiles(mem.store, { exists: async () => false, move: async () => '' });
+    const dstPath = 'Users/user/config.json';
+    const srcPath = 'Users/user/config.tmp';
+    const dst = files.register({ guestPath: 'C:\\Users\\user\\config.json', path: dstPath, size: 0, modified: 1 });
+    const src = files.register({ guestPath: 'C:\\Users\\user\\config.tmp', path: srcPath, size: 2, modified: 2 });
+    await files.pool.open(dstPath, true);
+    await files.pool.open(srcPath, true);
+    files.pool.write(srcPath, 0, Uint8Array.of(123, 125));
+
+    expect(await files.mutate(() => files.replace(dst, src))).toBe(succeeds);
+    expect(mem.handles.get(dstPath)?.[0]?.closed).toBe(true);
+    expect(mem.handles.get(srcPath)?.[0]?.closed).toBe(true);
+    expect(files.entry(dst)?.path).toBe(dstPath);
+    expect(files.entry(dst)?.size).toBe(succeeds ? 2 : 0);
+    expect(mem.files.get(dstPath)?.size).toBe(succeeds ? 2 : 0);
+    expect(Boolean(files.entry(src))).toBe(!succeeds);
+    expect(mem.files.has(srcPath)).toBe(!succeeds);
   });
 
   it('does not truncate an existing Save target on a browser-picker Save', async () => {

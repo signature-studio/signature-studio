@@ -342,14 +342,6 @@ void ss_imp_PeekNamedPipe(void)
     R[0] = 0;
 }
 
-/* kernel32!ReplaceFileW: BOOL ReplaceFileW(LPCWSTR lpReplacedFileName, LPCWSTR lpReplacementFileName, LPCWSTR lpBackupFileName, DWORD dwReplaceFlags, LPVOID, LPVOID).
- * The replacement is not made, so the replaced file keeps its content: FALSE, ERROR_NOT_SUPPORTED. */
-void ss_imp_ReplaceFileW(void)
-{
-    ss_set_last_error(VW_ERROR_NOT_SUPPORTED);
-    R[0] = 0;
-}
-
 /* kernel32!SetHandleInformation: BOOL SetHandleInformation(HANDLE hObject, DWORD dwMask, DWORD dwFlags). The handle flags (HANDLE_FLAG_INHERIT) do not change any behaviour of this
  * runtime, so the call succeeds: TRUE for every handle. The handle is not checked (the page's ERROR_INVALID_HANDLE for an invalid one is not given). */
 void ss_imp_SetHandleInformation(void)

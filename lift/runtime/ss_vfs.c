@@ -2646,6 +2646,55 @@ void ss_imp_MoveFileW(void)
     R[0] = 1;
 }
 
+/* kernel32!ReplaceFileW: replace a closed file without a backup on the virtual volume.
+ * There are no ACLs or mergeable streams; REPLACEFILE_IGNORE_MERGE_ERRORS and
+ * REPLACEFILE_IGNORE_ACL_ERRORS therefore need no extra action. */
+void ss_imp_ReplaceFileW(void)
+{
+    static const char api[] = "ReplaceFileW";
+    vpath dst, src;
+    ss_node *dn, *sn, *dp, *sp;
+    uint32_t err;
+
+    if (!R[1] || !R[2] || ss_arg(5) || ss_arg(6)) { fail(87, 0); return; }
+    if (R[8] || ((uint32_t)R[9] & ~6u)) { fail(50, 0); return; }
+    if (parse_path(api, R[1], 0, &dst)) {
+        vp_free(&dst);
+        fail(123, 0);
+        return;
+    }
+    if (parse_path(api, R[2], 0, &src)) { err = 123; goto done; }
+    if (dst.trail || src.trail) { err = 87; goto done; }
+    err = lookup(api, &dst, &dn, &dp);
+    if (err) goto done;
+    err = lookup(api, &src, &sn, &sp);
+    if (err) goto done;
+    if (dn == sn) { err = 87; goto done; }
+    if (dn->is_dir || sn->is_dir || dn->pending || sn->pending ||
+        ((dn->bits | sn->bits) & ATTR_READONLY)) { err = 5; goto done; }
+    if (dn->opens || sn->opens) { err = 32; goto done; }
+    if (dn->host || sn->host) {
+        if (!dn->host || !sn->host || !host_io.replace) { err = 50; goto done; }
+        if (dn->host_failed || sn->host_failed ||
+            !host_io.replace(host_ctx, dn->host - 1u, sn->host - 1u)) {
+            err = 1176;  /* ERROR_UNABLE_TO_MOVE_REPLACEMENT: both names are unchanged */
+            goto done;
+        }
+        sn->host = dn->host;
+    } else kept_gone(sn);
+    sn->ct = dn->ct;
+    detach(sn);
+    set_name(sn, dn->name, dn->nlen);
+    node_free(dn);
+    attach(dp, sn);
+    kept_tree(api, sn);
+done:
+    vp_free(&src);
+    vp_free(&dst);
+    if (err) fail(err, 0);
+    else R[0] = 1;
+}
+
 /* ---- paths of the process ---- */
 
 /* Writes `len` units of s plus a NUL to the guest, or reports the required size. Returns the value for R[0]. */
