@@ -71,6 +71,78 @@ export const MAX_OPEN_HANDLES = 64;
 /** the opens a sync call makes for a file that closes keep dropping while it opens (OpfsStreamPool.using) */
 const DROPPED_OPEN_TRIES = 3;
 
+/** a new file's bytes are kept in RAM until OPFS has them; a file that grows past this spills to its handle, and writes directly from then on */
+const RAM_FILE_MAX = 8 * 1024 * 1024;
+/** the closed new files whose bytes wait for OPFS: a close waits when these bounds are reached (the RAM their buffers hold, and their count) */
+const PERSIST_MAX_BYTES = 32 * 1024 * 1024;
+const PERSIST_MAX_FILES = 64;
+/** the background saves that write to OPFS at once */
+const PERSIST_PARALLEL = 4;
+
+/** a new file's bytes while they are in RAM. `changed` is set by a write or a cut since the last sync; `lo..hi` is the range written since then (empty when lo >= hi); `cut` is the smallest size since the last sync (Infinity when no cut): the OPFS bytes past it are stale */
+class RamFile {
+  bytes = new Uint8Array(0);
+  size = 0;
+  changed = false;
+  lo = 0;
+  hi = 0;
+  cut = Infinity;
+
+  read(at: number, buf: Uint8Array): number {
+    const n = Math.max(0, Math.min(buf.length, this.size - at));
+    buf.set(this.bytes.subarray(at, at + n));
+    return n;
+  }
+
+  write(at: number, buf: Uint8Array): void {
+    if (buf.length === 0) return;
+    this.reserve(at + buf.length);
+    if (at > this.size) this.bytes.fill(0, this.size, at);
+    this.bytes.set(buf, at);
+    this.size = Math.max(this.size, at + buf.length);
+    this.changed = true;
+    this.dirty(at, at + buf.length);
+  }
+
+  truncate(size: number): void {
+    this.reserve(size);
+    if (size > this.size) {
+      this.bytes.fill(0, this.size, size);
+      this.dirty(this.size, size);
+    }
+    this.cut = Math.min(this.cut, size);
+    this.size = size;
+    this.changed = true;
+    this.hi = Math.min(this.hi, size);
+    if (this.lo >= this.hi) this.lo = this.hi = 0;
+  }
+
+  synced(): void {
+    this.changed = false;
+    this.lo = 0;
+    this.hi = 0;
+    this.cut = Infinity;
+  }
+
+  private reserve(end: number): void {
+    if (end <= this.bytes.length) return;
+    const next = new Uint8Array(Math.max(end, 2 * this.bytes.length, 64 * 1024));
+    next.set(this.bytes.subarray(0, this.size));
+    this.bytes = next;
+  }
+
+  private dirty(from: number, to: number): void {
+    if (from >= to) return;
+    if (this.lo >= this.hi) {
+      this.lo = from;
+      this.hi = to;
+    } else {
+      this.lo = Math.min(this.lo, from);
+      this.hi = Math.max(this.hi, to);
+    }
+  }
+}
+
 /**
  * The open handles of the user's files. A sync call (read, write, size, truncate, flush) needs its file open (open) and reports a file that is not open
  * as an OpfsStreamError: nothing is opened behind the caller's back. A sync call makes its handle the most recently used one.
@@ -318,7 +390,7 @@ export function opfsStreamStore(
   root: () => Promise<OpfsDirLike>,
   onCleanupFault?: (message: string) => void,
 ): OpfsUserFileStore & { sweepStages(): Promise<void> } {
-  /** the directory handles walked to, by their path below root: a walk costs a round trip per component, so a handle is kept until it is dropped. A kept handle is checked against its path (resolve) before a walk starts from it: a folder moved or removed outside this store (the file manager, another tab) leaves its handle on the old path */
+  /** the directory handles walked to, by their path below root: a walk costs a round trip per component, so a handle is kept until it is dropped. A handle is associated with its path (a locator, File System Standard 2.2: each call locates the entry by it), so a folder moved or removed outside this store (the file manager, another tab) fails the next call on its handle with NotFoundError, and inDir walks again. A browser without resolve() keeps none: its handles are not the standard's path-based ones */
   const dirs = new Map<string, OpfsDirLike>();
   /** bumped on every drop: a walk that a drop overtook keeps none of its handles */
   let drops = 0;
@@ -329,30 +401,24 @@ export function opfsStreamStore(
   };
   const dirOf = async (parts: readonly string[], create: boolean): Promise<OpfsDirLike> => {
     const top = await root();
-    // a browser that cannot resolve a handle has no check for a kept one, so no handle is kept there
-    const resolve = typeof top.resolve === 'function' ? top.resolve.bind(top) : undefined;
-    let at = drops;
+    const keeps = typeof top.resolve === 'function';
     let d = top;
     let from = 0;
-    if (resolve) {
-      // the deepest kept handle on the path is walked from, when the browser still resolves it to that path; otherwise every kept handle is dropped and the walk starts at the root
+    if (keeps) {
+      // the deepest kept handle on the path is walked from: no round trip checks it (a stale one fails its call, see dirs)
       for (let n = parts.length; n > 0; n--) {
         const known = dirs.get(parts.slice(0, n).join('/'));
-        if (known === undefined) continue;
-        const names = await resolve(known);
-        if (names !== null && names.length === n && names.every((name, i) => name === parts[i])) {
+        if (known !== undefined) {
           d = known;
           from = n;
-        } else {
-          dropDirs('');
-          at = drops;
+          break;
         }
-        break;
       }
     }
+    const at = drops;
     for (let i = from; i < parts.length; i++) {
       d = await d.getDirectoryHandle(parts[i]!, { create });
-      if (resolve && at === drops) dirs.set(parts.slice(0, i + 1).join('/'), d);
+      if (keeps && at === drops) dirs.set(parts.slice(0, i + 1).join('/'), d);
     }
     return d;
   };
@@ -444,18 +510,20 @@ export function opfsStreamStore(
    * A file another context made between that check and the create is opened by this create: a file with bytes is refused and kept (its handle is closed, nothing is removed). */
   const createFile = async (path: string): Promise<OpfsSyncHandle> => {
     const { parts, name } = split(path);
-    const dir = await dirOf(parts, true);
-    const taken = await dir.getFileHandle(name).then(
-      () => true,
-      (e: unknown) => {
-        if ((e as { name?: string })?.name === 'NotFoundError') return false;
-        // a folder of that name takes the name as well
-        if ((e as { name?: string })?.name === 'TypeMismatchError') return true;
-        throw e;
-      },
-    );
-    if (taken) throw new OpfsNameConflictError(`OPFS destination already exists: ${path}`);
-    const file = await dir.getFileHandle(name, { create: true });
+    // the name check and the create run in the folder the walk finds: a kept folder that is gone fails with NotFoundError, and inDir makes the check again from the root
+    const file = await inDir(parts, true, async (dir) => {
+      const taken = await dir.getFileHandle(name).then(
+        () => true,
+        (e: unknown) => {
+          if ((e as { name?: string })?.name === 'NotFoundError') return false;
+          // a folder of that name takes the name as well
+          if ((e as { name?: string })?.name === 'TypeMismatchError') return true;
+          throw e;
+        },
+      );
+      if (taken) throw new OpfsNameConflictError(`OPFS destination already exists: ${path}`);
+      return dir.getFileHandle(name, { create: true });
+    });
     let h: OpfsSyncHandle;
     try {
       h = await whileHeld(() => file.createSyncAccessHandle());
@@ -590,8 +658,16 @@ export class OpfsUserFiles {
   /** the new files whose in-place save failed: their bytes may be partial, and an abort or a refused commit cuts them back to none */
   private readonly partial = new Set<string>();
   private readonly fileMutations = new Map<string, Promise<unknown>>();
+  /** the bytes of the new files not yet on OPFS: a new file's writes land here, and a closed one stays here until its background save lands */
+  private readonly ram = new Map<string, RamFile>();
+  /** the background saves of the closed new files, by path (a save never rejects: its failure is kept in the file's state) */
+  private readonly saving = new Map<string, Promise<void>>();
+  private savingBytes = 0;
+  private running = 0;
+  private readonly slotWaiters: (() => void)[] = [];
   private readonly store: OpfsUserFileStore;
   private readonly fs: Pick<OpfsFs, 'exists' | 'move'>;
+  private readonly onFault: ((message: string) => void) | undefined;
   /** a cleanup that failed after the change it cleans up was kept (or after the primary error was thrown): the page's log only, never a storage notice */
   private readonly onCleanupFault: ((message: string) => void) | undefined;
   private mutations: Promise<void> = Promise.resolve();
@@ -608,6 +684,7 @@ export class OpfsUserFiles {
     });
     this.store = store;
     this.fs = fs;
+    this.onFault = onFault;
     this.onCleanupFault = onCleanupFault;
   }
 
@@ -628,8 +705,10 @@ export class OpfsUserFiles {
     return result;
   }
 
-  flushMutations(): Promise<void> {
-    return this.mutations;
+  /** resolves when the namespace changes are made and every background save has landed on OPFS */
+  async flushMutations(): Promise<void> {
+    await this.mutations;
+    await this.drainSaves();
   }
 
   /** Serialize writes with namespace changes, without blocking reads of unrelated files during a large save. */
@@ -700,11 +779,13 @@ export class OpfsUserFiles {
       throw e;
     }
     this.fresh.add(entry.path);
+    this.ram.set(entry.path, new RamFile());
     return id;
   }
 
   async remove(id: number): Promise<void> {
     const entry = this.entries[id]!;
+    await this.settleUnder(entry.path);
     await this.pool.remove(entry.path);
     await this.discardStage(entry.path);
     this.forget(id, entry);
@@ -715,12 +796,14 @@ export class OpfsUserFiles {
     this.entries[id] = undefined;
     this.fresh.delete(entry.path);
     this.partial.delete(entry.path);
+    this.ram.delete(entry.path);
   }
 
   /** a file or directory tree removed by a profile change: the open handles under it are closed (a handle refuses the removal), `removeOpfs` removes it (the store's directory handles at and under `path` are dropped after it, even when it fails), and then its entries are forgotten */
   async removeTree(guestPath: string, path: string, removeOpfs: () => Promise<void>): Promise<void> {
     const key = guestPath.toLowerCase();
     const mounted = [...this.ids].filter(([k]) => k === key || k.startsWith(key + '\\'));
+    await this.settleUnder(path);
     for (const [, id] of mounted) this.pool.close(this.entries[id]!.path);
     try {
       await removeOpfs();
@@ -741,6 +824,7 @@ export class OpfsUserFiles {
     // the fallback of a move is a copy, which overwrites: a file that is in OPFS but not mounted is refused here, before any handle is closed
     if (path !== old.path && (await this.fs.exists('/' + path)))
       throw new OpfsNameConflictError(`OPFS destination already exists: ${path}`);
+    await this.settleUnder(old.path);
     const updates: [number, OpfsEntry][] = [];
     for (const [key, id] of this.ids) {
       if (key !== oldKey && !key.startsWith(oldKey + '\\')) continue;
@@ -780,6 +864,11 @@ export class OpfsUserFiles {
       }
       if (this.fresh.delete(entry.path)) this.fresh.add(next.path);
       if (this.partial.delete(entry.path)) this.partial.add(next.path);
+      const bytes = this.ram.get(entry.path);
+      if (bytes !== undefined) {
+        this.ram.delete(entry.path);
+        this.ram.set(next.path, bytes);
+      }
       this.entries[id] = next;
       this.ids.set(next.guestPath.toLowerCase(), id);
     }
@@ -797,9 +886,12 @@ export class OpfsUserFiles {
   async stage(path: string, empty: boolean): Promise<string> {
     if (this.fresh.has(path)) {
       // a new file's first save is written into the file itself: an empty save starts it over by cutting the bytes written so far
-      if (empty) await this.pool.using(path, () => this.pool.truncate(path, 0));
+      if (empty) await this.pool.using(path, () => this.truncate(path, 0));
       return path;
     }
+    await this.settle(path);
+    // the bytes of a failed background save are cut back first, so that the save starts from the file as it is on OPFS
+    if (this.ram.has(path)) await this.cutPartial(path);
     if (empty) await this.discardStage(path);
     this.failed.delete(path);
     if (!this.refusedSaves.has(path)) this.unpublishable.delete(path);
@@ -811,8 +903,35 @@ export class OpfsUserFiles {
     return stage;
   }
 
+  /** the size of an open file, or of a new file whose bytes are in RAM (which read the same before and after they reach OPFS) */
+  size(path: string): number {
+    return this.ram.get(path)?.size ?? this.pool.size(path);
+  }
+
+  /** cuts an open file (or a new file in RAM) to `size` bytes. Call inside pool.using: a file past RAM_FILE_MAX is synced to its handle first */
+  truncate(path: string, size: number): void {
+    if (size > RAM_FILE_MAX) this.spill(path);
+    const bytes = this.ram.get(path);
+    if (bytes) bytes.truncate(size);
+    else this.pool.truncate(path, size);
+  }
+
+  /** whether the bytes of `path` are in RAM: a new file being written, or closed and not yet on OPFS. Such a file is read from RAM, and needs no open handle */
+  hasRam(path: string): boolean {
+    return this.ram.has(path);
+  }
+
   /** Sync access handles reject shared views. Transfer through one bounded unshared buffer. */
   transfer(path: string, at: number, bytes: Uint8Array, write: boolean): boolean {
+    if (write && at + bytes.length > RAM_FILE_MAX) this.spill(path);
+    const kept = this.ram.get(path);
+    if (kept) {
+      if (write) {
+        kept.write(at, bytes);
+        return true;
+      }
+      return kept.read(at, bytes) === bytes.length;
+    }
     for (let done = 0; done < bytes.length;) {
       const part = bytes.subarray(done, done + this.scratch.length);
       const scratch = this.scratch.subarray(0, part.length);
@@ -828,14 +947,46 @@ export class OpfsUserFiles {
     return true;
   }
 
-  /** A flush of a file's bytes through `ioPath` (its stage, or the file itself): a flush of a stage that fails refuses the save, as a refused write does */
+  /** A flush of a file's bytes through `ioPath` (its stage, or the file itself): a flush of a stage that fails refuses the save, as a refused write does. A save that already failed is refused too, as flushRam refuses it: its bytes may be partial, and a flush would report them as written */
   flush(path: string, ioPath: string): void {
+    if (this.failed.has(path)) throw new OpfsStreamError(`${path}: the save failed, so it is not flushed`);
     try {
       this.pool.flush(ioPath);
     } catch (e) {
       if (ioPath !== path || this.fresh.has(path)) this.markFailed(path);
       throw e;
     }
+  }
+
+  /** A flush of a new file whose bytes are in RAM: the bytes written since the last sync reach OPFS and the file is flushed. It waits for the background save of the file, if one runs; a failure marks the file failed, as a flush does.
+   * A file whose background save failed is refused here as a flush of a failed save is: its RAM bytes are kept for the repair, and writing them again would report a flush that the failed save did not make */
+  async flushRam(path: string): Promise<void> {
+    await this.settle(path);
+    if (this.failed.has(path)) throw new OpfsStreamError(`${path}: the save failed, so it is not flushed`);
+    const bytes = this.ram.get(path);
+    if (!bytes) return;
+    try {
+      await this.pool.using(path, () => this.syncRam(path, bytes));
+    } catch (e) {
+      this.markFailed(path);
+      throw e;
+    }
+  }
+
+  /** resolves once the background save of `path`, if one runs, has landed on OPFS: true when the file holds the bytes the guest wrote, false when that save failed or its commit was refused (a resumed write does not clear a refusal, so `unpublishable` still holds it). A reader outside the store (the page) reads the file only after this */
+  async saveLanded(path: string): Promise<boolean> {
+    await this.settle(path);
+    return !this.failed.has(path) && !this.unpublishable.has(path);
+  }
+
+  /** replaces the whole content of `path` by `write`, a change made outside the saves of the store (a profile change): the background save of the file lands first, and the bytes it left in RAM are dropped, so the file holds what `write` wrote.
+   * The refusal of an earlier save stays: its stage misses the bytes the refused write lost, so its commit is still refused until the save restarts (an empty stage), and the stage is not published. Only the partial bytes of a new file's failed save go, since `write` replaced them and a cut would erase the new content */
+  async replaceWhole(path: string, write: () => Promise<void>): Promise<void> {
+    await this.settle(path);
+    this.ram.delete(path);
+    this.partial.delete(path);
+    this.pool.close(path);
+    await write();
   }
 
   /** A write that failed: the file reads as before the save, and the save is not published until its restart (an empty stage). The failure is kept even when no stage exists.
@@ -857,6 +1008,13 @@ export class OpfsUserFiles {
       await this.cutPartial(path);
       return;
     }
+    const bytes = this.ram.get(path);
+    if (bytes) {
+      // the bytes leave RAM for OPFS in the background: the close does not wait for the file system
+      await this.saveInBackground(path, bytes);
+      this.touch(path, bytes.size);
+      return;
+    }
     let size: number;
     try {
       size = await this.pool.using(path, () => {
@@ -873,9 +1031,10 @@ export class OpfsUserFiles {
     this.touch(path, size);
   }
 
-  /** cuts the bytes of a new file whose in-place save failed back to none, so that the file reads as it was made. A cut that fails is logged, and the file stays marked partial */
+  /** cuts the bytes of a new file whose in-place save failed back to none, so that the file reads as it was made. A cut that fails is logged, and the file stays marked partial. The bytes in RAM are dropped: the cut is the file's content */
   private async cutPartial(path: string): Promise<void> {
     if (!this.partial.has(path)) return;
+    this.ram.delete(path);
     try {
       await this.pool.using(path, () => {
         this.pool.truncate(path, 0);
@@ -883,6 +1042,7 @@ export class OpfsUserFiles {
       });
       this.pool.close(path);
       this.partial.delete(path);
+      this.touch(path, 0);
     } catch (e) {
       this.cleanupFailed(path, e);
     }
@@ -891,6 +1051,7 @@ export class OpfsUserFiles {
   /** An aborted save (commit false) discards its stage, so the file reads as before the save; a commit is refused until a write starts a save again.
    * A commit that fails to publish is refused the same way: its bytes may not be on disk, so they are not published again without a write. */
   async close(path: string, commit: boolean): Promise<void> {
+    await this.settle(path);
     if (this.fresh.has(path)) return this.closeNew(path, commit);
     this.pool.close(path);
     if (!commit) {
@@ -958,6 +1119,8 @@ export class OpfsUserFiles {
       this.pool.closeAll();
     } finally {
       await this.mutate(async () => {
+        // the queued saves land first: a new file's bytes reach OPFS before it is cut back or closed
+        await this.drainSaves();
         // a new file whose save never closed, or whose save failed, is cut back, as its stage would be discarded
         for (const path of this.fresh) this.partial.add(path);
         this.fresh.clear();
@@ -966,6 +1129,99 @@ export class OpfsUserFiles {
         this.pool.closeAll();
       });
     }
+  }
+
+  /** writes the bytes of a new file in RAM that changed since the last sync to its handle, cuts the file to its size, and flushes it. A cut since the last sync first cuts the handle to the smallest size reached, so the bytes it removed do not come back under a later write. Call inside pool.using */
+  private syncRam(path: string, bytes: RamFile): void {
+    if (!bytes.changed) return;
+    if (bytes.cut !== Infinity) this.pool.truncate(path, bytes.cut);
+    if (bytes.hi > bytes.lo) this.pool.write(path, bytes.lo, bytes.bytes.subarray(bytes.lo, bytes.hi));
+    this.pool.truncate(path, bytes.size);
+    this.pool.flush(path);
+    bytes.synced();
+  }
+
+  /** a new file that outgrows RAM_FILE_MAX: its bytes are synced to its handle, and its writes go to the handle from then on. Call inside pool.using */
+  private spill(path: string): void {
+    const bytes = this.ram.get(path);
+    if (!bytes) return;
+    this.syncRam(path, bytes);
+    this.ram.delete(path);
+  }
+
+  /** queues the background save of a closed new file: its bytes reach OPFS, and its handle closes, while the guest goes on. A close waits only while the queue is full (PERSIST_MAX_BYTES, PERSIST_MAX_FILES); at most PERSIST_PARALLEL saves write at once.
+   * A save that fails is kept in the file's state (saveFailed), and its RAM is released with it: the file is partial, so its cut (at the close, or at the session end) is what it reads as, and no RAM is held for a failed save */
+  private async saveInBackground(path: string, bytes: RamFile): Promise<void> {
+    // the RAM the save holds is its buffer's capacity (a grown buffer keeps its spare bytes), so the bound counts that; the same value is added and released
+    const held = bytes.bytes.length;
+    while (
+      this.saving.size >= PERSIST_MAX_FILES ||
+      (this.savingBytes > 0 && this.savingBytes + held > PERSIST_MAX_BYTES)
+    )
+      await Promise.race(this.saving.values());
+    this.savingBytes += held;
+    const save = (async () => {
+      await this.acquireSlot();
+      try {
+        await this.pool.using(path, () => {
+          this.syncRam(path, bytes);
+          this.pool.close(path);
+        });
+      } catch (e) {
+        this.saveFailed(path, e);
+      } finally {
+        if (this.ram.get(path) === bytes) this.ram.delete(path);
+        this.releaseSlot();
+        this.saving.delete(path);
+        this.savingBytes -= held;
+      }
+    })();
+    this.saving.set(path, save);
+  }
+
+  /** a background save that failed: the file is refused as a failed write is (its bytes may not be on disk), the page is told, and the file's partial bytes are cut back at its close or the session end */
+  private saveFailed(path: string, e: unknown): void {
+    this.markFailed(path);
+    this.partial.add(path);
+    try {
+      this.onFault?.(`OPFS file I/O failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+    } catch (reportError) {
+      this.onCleanupFault?.(`storage fault report failed for ${path}: ${String(reportError)}`);
+    }
+  }
+
+  private acquireSlot(): Promise<void> {
+    if (this.running < PERSIST_PARALLEL) {
+      this.running++;
+      return Promise.resolve();
+    }
+    return new Promise<void>((go) => this.slotWaiters.push(go));
+  }
+
+  /** hands the slot to the next waiting save, or frees it */
+  private releaseSlot(): void {
+    const next = this.slotWaiters.shift();
+    if (next) next();
+    else this.running--;
+  }
+
+  /** waits for the background save of `path`, if one runs */
+  private async settle(path: string): Promise<void> {
+    await this.saving.get(path);
+  }
+
+  /** waits for the background saves at and under `path`, and syncs the new files there that are still open (their bytes in RAM reach OPFS). A sync that fails is a failed flush: the file is refused, and the failure is thrown to the caller */
+  private async settleUnder(path: string): Promise<void> {
+    const under = (p: string): boolean => p === path || p.startsWith(path + '/');
+    await Promise.all([...this.saving].filter(([p]) => under(p)).map(([, save]) => save));
+    for (const p of this.ram.keys()) {
+      if (under(p) && this.fresh.has(p)) await this.flushRam(p);
+    }
+  }
+
+  /** waits until no background save runs (a save that starts meanwhile is waited for too) */
+  private async drainSaves(): Promise<void> {
+    while (this.saving.size > 0) await Promise.all(this.saving.values());
   }
 
   private touch(path: string, size: number): void {

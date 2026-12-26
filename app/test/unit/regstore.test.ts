@@ -493,6 +493,36 @@ describe('regstore: a failed write is reported, and the store goes on (WEB-07)',
     s.close();
   });
 
+  it('a profile file write at the path of a new file whose background save runs keeps the written bytes: the save lands first, and its bytes do not come back', async () => {
+    const t = opfsTree();
+    vi.stubGlobal('navigator', { storage: t.storage });
+    const s = await openRegState(vi.fn());
+    s.releaseSaved();
+    const files = s.userFiles;
+    const path = 'Users/user/Documents/late.bin';
+    await files.create({ guestPath: 'C:\\Users\\user\\Documents\\late.bin', path, size: 0, modified: 0 });
+    expect(files.transfer(path, 0, Uint8Array.from([1, 2, 3]), true)).toBe(true);
+    let open!: () => void;
+    const gate = new Promise<void>((go) => (open = go));
+    const real = files.pool.using.bind(files.pool);
+    const spy = vi
+      .spyOn(files.pool, 'using')
+      .mockImplementation(((p: string, use: () => unknown) =>
+        gate.then(() => real(p, use))) as typeof files.pool.using);
+    await files.close(path, true);
+    expect(
+      s.put(recordBytes(REG_OP.filePut, 'C:\\Users\\user\\Documents\\late.bin', '', 0, Uint8Array.from([4, 5]))),
+    ).toBe(true);
+    // the write waits for the save (held): a write that did not wait would land here, before the save
+    await new Promise((go) => setTimeout(go, 20));
+    spy.mockRestore();
+    open();
+    await s.flush();
+    expect((t.get(path) as { data: Uint8Array }).data).toEqual(Uint8Array.from([4, 5]));
+    expect(files.byGuestPath('C:\\Users\\user\\Documents\\late.bin')).toMatchObject({ size: 2 });
+    s.close();
+  });
+
   it('drains a queued folder deletion and recreation before creating a streamed file at the reused path', async () => {
     const t = opfsTree();
     const dir = 'C:\\Users\\user\\Reused';

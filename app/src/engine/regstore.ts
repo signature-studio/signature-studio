@@ -239,9 +239,10 @@ async function applyProfileOp(
     files.register({ guestPath, path, size: null, modified: Date.now() });
   } else if (op === REG_OP.filePut) {
     const parent = await mkdirp(root, parts.slice(0, -1));
-    // the file's handle is released first: a writable (the whole-file write, which commits on close) is refused while one is open
-    files.pool.close(path);
-    await writeWhole(await parent.getFileHandle(parts[parts.length - 1]!, { create: true }), data);
+    // the file's background save (a new file's close) lands first, and its handle is released: a writable (the whole-file write, which commits on close) is refused while one is open
+    await files.replaceWhole(path, async () =>
+      writeWhole(await parent.getFileHandle(parts[parts.length - 1]!, { create: true }), data),
+    );
     files.register({ guestPath, path, size: data.length, modified: Date.now() });
   } else if (op === REG_OP.fileDel) {
     const parent = await findDir(root, parts.slice(0, -1));
