@@ -1,0 +1,5 @@
+effects.pitcher.pitcher_x64.dll
+generators.gms.gms_x64.dll
+generators.minisynth.minisynth_x64.dll
+generators.morphine.morphine_x64.dll
+generators.toxic-biohazard.toxic_biohazard_x64.dll
