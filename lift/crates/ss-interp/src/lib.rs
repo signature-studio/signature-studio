@@ -88,19 +88,31 @@ const _: () = {
 
 /// Environment abstraction: identity-mapped linear memory + C runtime callbacks on wasm32,
 /// mockable memory + callbacks in native unit tests.
+///
+/// The memory methods take `ctx` and the RIP of the instruction making the access. Both are only read when the
+/// access traps: `rip` is the position reported, and `ctx` supplies RSP for the return address candidates.
 pub trait Host {
-    fn read_code(&self, va: u64, dst: &mut [u8; 15]) -> usize;
-    fn read_int(&self, va: u64, size: u32) -> u64;
-    fn write_int(&mut self, va: u64, size: u32, val: u64);
-    fn atomic_cas(&mut self, va: u64, size: u32, expected: u64, desired: u64) -> u64;
-    fn atomic_xchg(&mut self, va: u64, size: u32, val: u64) -> u64;
-    fn atomic_xadd(&mut self, va: u64, size: u32, val: u64) -> u64;
-    fn atomic_cmpxchg16b(&mut self, va: u64, rax: &mut u64, rdx: &mut u64, rbx: u64, rcx: u64) -> bool;
+    fn read_code(&self, ctx: &FleCtx, va: u64, dst: &mut [u8; 15]) -> usize;
+    fn read_int(&self, ctx: &FleCtx, rip: u64, va: u64, size: u32) -> u64;
+    fn write_int(&mut self, ctx: &FleCtx, rip: u64, va: u64, size: u32, val: u64);
+    fn atomic_cas(&mut self, ctx: &FleCtx, rip: u64, va: u64, size: u32, expected: u64, desired: u64) -> u64;
+    fn atomic_xchg(&mut self, ctx: &FleCtx, rip: u64, va: u64, size: u32, val: u64) -> u64;
+    fn atomic_xadd(&mut self, ctx: &FleCtx, rip: u64, va: u64, size: u32, val: u64) -> u64;
+    /// `expected` and `desired` are `[low, high]` halves of the 16-byte operand: RAX:RDX and RBX:RCX.
+    /// On failure `expected` receives the value found in memory.
+    fn atomic_cmpxchg16b(
+        &mut self,
+        ctx: &FleCtx,
+        rip: u64,
+        va: u64,
+        expected: &mut [u64; 2],
+        desired: [u64; 2],
+    ) -> bool;
     fn fence(&mut self);
     fn dispatch(&mut self, ctx: &mut FleCtx, va: u64);
     fn gs_ld8(&mut self, ctx: &mut FleCtx, off: u64) -> u64;
     fn cpuid(&mut self, ctx: &mut FleCtx);
-    fn trap(&self, rip: u64, msg: &str) -> !;
+    fn trap(&self, ctx: &FleCtx, rip: u64, msg: &str) -> !;
 }
 
 /// Core x86-64 interpreter loop.
@@ -120,7 +132,7 @@ pub fn exec<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H) -> i32 {
 
 fn exec_counted<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H, steps: &mut u64) -> i32 {
     let entry_sp = ctx.r[RSP];
-    let entry_ret = host.read_int(entry_sp, 8);
+    let entry_ret = host.read_int(ctx, entry_va, entry_sp, 8);
     let mut rip = entry_va;
     let mut df = false;
     let mut tsc = 0u64;
@@ -129,11 +141,11 @@ fn exec_counted<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H, steps: &
 
     loop {
         *steps = steps.wrapping_add(1);
-        let n = host.read_code(rip, &mut buf);
+        let n = host.read_code(ctx, rip, &mut buf);
         let mut dec = Decoder::with_ip(64, &buf[..n], rip, DecoderOptions::NONE);
         let insn = dec.decode();
         if insn.is_invalid() {
-            host.trap(rip, "invalid instruction");
+            host.trap(ctx, rip, "invalid instruction");
         }
         let next_rip = rip.wrapping_add(insn.len() as u64);
         let m = insn.mnemonic();
@@ -146,7 +158,7 @@ fn exec_counted<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H, steps: &
                     0
                 };
                 let sp = ctx.r[RSP];
-                let ra = host.read_int(sp, 8);
+                let ra = host.read_int(ctx, rip, sp, 8);
                 if sp < entry_sp && ra != entry_ret {
                     ctx.r[RSP] = sp.wrapping_add(8).wrapping_add(imm);
                     if (ra >> 32) != 0 {
@@ -163,13 +175,13 @@ fn exec_counted<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H, steps: &
                 let target = match insn.op_kind(0) {
                     OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16 => insn.near_branch_target(),
                     OpKind::Register => {
-                        read_gpr(ctx, insn.op_register(0)).unwrap_or_else(|| host.trap(rip, "bad call reg"))
+                        read_gpr(ctx, insn.op_register(0)).unwrap_or_else(|| host.trap(ctx, rip, "bad call reg"))
                     }
                     OpKind::Memory => read_mem(ctx, host, &insn, 8),
-                    _ => host.trap(rip, "bad call operand"),
+                    _ => host.trap(ctx, rip, "bad call operand"),
                 };
                 ctx.r[RSP] = ctx.r[RSP].wrapping_sub(8);
-                host.write_int(ctx.r[RSP], 8, next_rip);
+                host.write_int(ctx, rip, ctx.r[RSP], 8, next_rip);
                 if target == next_rip {
                     rip = next_rip;
                 } else {
@@ -209,8 +221,10 @@ fn exec_counted<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H, steps: &
                 let take = ctx.r[RCX] != 0
                     && match m {
                         Mnemonic::Loop => true,
-                        Mnemonic::Loope => rd_flag(&ctx.fl, ZF).unwrap_or_else(|| host.trap(rip, "undef ZF")) != 0,
-                        Mnemonic::Loopne => rd_flag(&ctx.fl, ZF).unwrap_or_else(|| host.trap(rip, "undef ZF")) == 0,
+                        Mnemonic::Loope => rd_flag(&ctx.fl, ZF).unwrap_or_else(|| host.trap(ctx, rip, "undef ZF")) != 0,
+                        Mnemonic::Loopne => {
+                            rd_flag(&ctx.fl, ZF).unwrap_or_else(|| host.trap(ctx, rip, "undef ZF")) == 0
+                        }
                         _ => unreachable!(),
                     };
                 rip = if take { insn.near_branch_target() } else { next_rip };
@@ -225,7 +239,7 @@ fn exec_counted<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H, steps: &
             }
             _ => {
                 if let Some(cc) = jcc_cc(m) {
-                    let cond = eval_cc(&ctx.fl, cc).unwrap_or_else(|| host.trap(rip, "undef flag in jcc"));
+                    let cond = eval_cc(&ctx.fl, cc).unwrap_or_else(|| host.trap(ctx, rip, "undef flag in jcc"));
                     rip = if cond { insn.near_branch_target() } else { next_rip };
                 } else if alu::exec_alu(ctx, host, &insn, rip, &mut df, &mut tsc)
                     || sse::exec_sse(ctx, &mut mm, host, &insn)
@@ -233,7 +247,7 @@ fn exec_counted<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H, steps: &
                 {
                     rip = next_rip;
                 } else {
-                    host.trap(rip, "unimplemented instruction");
+                    host.trap(ctx, rip, "unimplemented instruction");
                 }
             }
         }
@@ -307,7 +321,7 @@ extern "C" {
     fn ss_hyb_dispatch(va: u64);
     fn ss_hyb_gs_ld8(off: u64) -> u64;
     fn ss_cpuid();
-    fn ss_interp_trap(rip: u64, msg: *const u8, len: u32) -> !;
+    fn ss_interp_trap(rip: u64, msg: *const u8, len: u32, rsp: u64) -> !;
 }
 
 struct LinearHost {
@@ -316,9 +330,9 @@ struct LinearHost {
 
 impl LinearHost {
     #[inline]
-    fn check_addr(&self, va: u64) -> usize {
+    fn check_addr(&self, ctx: &FleCtx, rip: u64, va: u64) -> usize {
         if va < 0x1_0000 || (va >> 32) != 0 {
-            self.trap(va, "guest address out of 32-bit range");
+            self.trap(ctx, rip, "guest address out of 32-bit range");
         }
         va as usize
     }
@@ -346,15 +360,15 @@ impl LinearHost {
 
 impl Host for LinearHost {
     #[inline]
-    fn read_code(&self, va: u64, dst: &mut [u8; 15]) -> usize {
-        let p = self.check_addr(va) as *const u8;
+    fn read_code(&self, ctx: &FleCtx, va: u64, dst: &mut [u8; 15]) -> usize {
+        let p = self.check_addr(ctx, va, va) as *const u8;
         unsafe { core::ptr::copy_nonoverlapping(p, dst.as_mut_ptr(), 15) };
         15
     }
 
     #[inline]
-    fn read_int(&self, va: u64, size: u32) -> u64 {
-        let p = self.check_addr(va);
+    fn read_int(&self, ctx: &FleCtx, rip: u64, va: u64, size: u32) -> u64 {
+        let p = self.check_addr(ctx, rip, va);
         unsafe {
             match size {
                 1 => core::ptr::read_unaligned(p as *const u8) as u64,
@@ -366,8 +380,8 @@ impl Host for LinearHost {
     }
 
     #[inline]
-    fn write_int(&mut self, va: u64, size: u32, val: u64) {
-        let p = self.check_addr(va);
+    fn write_int(&mut self, ctx: &FleCtx, rip: u64, va: u64, size: u32, val: u64) {
+        let p = self.check_addr(ctx, rip, va);
         unsafe {
             match size {
                 1 => core::ptr::write_unaligned(p as *mut u8, val as u8),
@@ -378,8 +392,8 @@ impl Host for LinearHost {
         }
     }
 
-    fn atomic_cas(&mut self, va: u64, size: u32, expected: u64, desired: u64) -> u64 {
-        let p = self.check_addr(va);
+    fn atomic_cas(&mut self, ctx: &FleCtx, rip: u64, va: u64, size: u32, expected: u64, desired: u64) -> u64 {
+        let p = self.check_addr(ctx, rip, va);
         if (p & ((size as usize) - 1)) == 0 {
             unsafe {
                 match size {
@@ -419,18 +433,18 @@ impl Host for LinearHost {
             }
         } else {
             rmw_lock();
-            let old = self.read_int(va, size);
+            let old = self.read_int(ctx, rip, va, size);
             let m = flags::mask(size * 8);
             if old == (expected & m) {
-                self.write_int(va, size, desired);
+                self.write_int(ctx, rip, va, size, desired);
             }
             rmw_unlock();
             old
         }
     }
 
-    fn atomic_xchg(&mut self, va: u64, size: u32, val: u64) -> u64 {
-        let p = self.check_addr(va);
+    fn atomic_xchg(&mut self, ctx: &FleCtx, rip: u64, va: u64, size: u32, val: u64) -> u64 {
+        let p = self.check_addr(ctx, rip, va);
         if (p & ((size as usize) - 1)) == 0 {
             unsafe {
                 match size {
@@ -442,15 +456,15 @@ impl Host for LinearHost {
             }
         } else {
             rmw_lock();
-            let old = self.read_int(va, size);
-            self.write_int(va, size, val);
+            let old = self.read_int(ctx, rip, va, size);
+            self.write_int(ctx, rip, va, size, val);
             rmw_unlock();
             old
         }
     }
 
-    fn atomic_xadd(&mut self, va: u64, size: u32, val: u64) -> u64 {
-        let p = self.check_addr(va);
+    fn atomic_xadd(&mut self, ctx: &FleCtx, rip: u64, va: u64, size: u32, val: u64) -> u64 {
+        let p = self.check_addr(ctx, rip, va);
         if (p & ((size as usize) - 1)) == 0 {
             unsafe {
                 match size {
@@ -462,28 +476,34 @@ impl Host for LinearHost {
             }
         } else {
             rmw_lock();
-            let old = self.read_int(va, size);
-            self.write_int(va, size, old.wrapping_add(val));
+            let old = self.read_int(ctx, rip, va, size);
+            self.write_int(ctx, rip, va, size, old.wrapping_add(val));
             rmw_unlock();
             old
         }
     }
 
-    fn atomic_cmpxchg16b(&mut self, va: u64, rax: &mut u64, rdx: &mut u64, rbx: u64, rcx: u64) -> bool {
-        let _ = self.check_addr(va);
-        let _ = self.check_addr(va.wrapping_add(8));
+    fn atomic_cmpxchg16b(
+        &mut self,
+        ctx: &FleCtx,
+        rip: u64,
+        va: u64,
+        expected: &mut [u64; 2],
+        desired: [u64; 2],
+    ) -> bool {
+        let _ = self.check_addr(ctx, rip, va);
+        let _ = self.check_addr(ctx, rip, va.wrapping_add(8));
         rmw_lock();
-        let lo = self.read_int(va, 8);
-        let hi = self.read_int(va.wrapping_add(8), 8);
-        let eq = lo == *rax && hi == *rdx;
+        let lo = self.read_int(ctx, rip, va, 8);
+        let hi = self.read_int(ctx, rip, va.wrapping_add(8), 8);
+        let eq = lo == expected[0] && hi == expected[1];
         if eq {
-            self.write_int(va, 8, rbx);
-            self.write_int(va.wrapping_add(8), 8, rcx);
+            self.write_int(ctx, rip, va, 8, desired[0]);
+            self.write_int(ctx, rip, va.wrapping_add(8), 8, desired[1]);
         }
         rmw_unlock();
         if !eq {
-            *rax = lo;
-            *rdx = hi;
+            *expected = [lo, hi];
         }
         eq
     }
@@ -502,8 +522,7 @@ impl Host for LinearHost {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = ctx;
-            self.trap(va, "ss_hyb_dispatch unavailable on native");
+            self.trap(ctx, va, "ss_hyb_dispatch unavailable on native");
         }
     }
 
@@ -517,8 +536,7 @@ impl Host for LinearHost {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = ctx;
-            self.trap(off, "ss_hyb_gs_ld8 unavailable on native")
+            self.trap(ctx, off, "ss_hyb_gs_ld8 unavailable on native")
         }
     }
 
@@ -531,18 +549,18 @@ impl Host for LinearHost {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = ctx;
-            self.trap(0, "ss_cpuid unavailable on native");
+            self.trap(ctx, 0, "ss_cpuid unavailable on native");
         }
     }
 
-    fn trap(&self, rip: u64, msg: &str) -> ! {
+    fn trap(&self, ctx: &FleCtx, rip: u64, msg: &str) -> ! {
         #[cfg(target_arch = "wasm32")]
         unsafe {
-            ss_interp_trap(rip, msg.as_ptr(), msg.len() as u32)
+            ss_interp_trap(rip, msg.as_ptr(), msg.len() as u32, ctx.r[RSP])
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let _ = ctx;
             panic!("ss-interp trap at {rip:#x}: {msg}")
         }
     }
