@@ -1287,6 +1287,37 @@ static uint32_t os_wait_last[SS_THREAD_MAX];
  * during a call can pair the pc of that call with the name of the call before it; this is diagnostic only. A worker that made no such call has 0 and NULL. */
 static uint64_t os_host_pc[SS_THREAD_MAX];
 static const char *os_host_api[SS_THREAD_MAX];
+/* Issue #3393: the phase of each OS worker (by guest index), for boot_sched_note only: guest (its Wasm code), host (inside a sys import, ss_sys.c), wait (inside an OS wait) or js (inside a
+ * blocking JS call), with the tick at which that phase began, and the counts of the sys imports entered, the OS waits entered and the returns to the guest (a poll of ss_thread_switch included).
+ * The worker writes them with __atomic stores and makes no libc call. os_host_depth counts the sys imports that the worker is in (an import may call another), per worker. */
+enum { OS_PHASE_GUEST = 0, OS_PHASE_HOST, OS_PHASE_WAIT, OS_PHASE_JS };
+static uint32_t os_phase[SS_THREAD_MAX];
+static uint64_t os_phase_since_ticks[SS_THREAD_MAX];
+static uint64_t os_host_calls[SS_THREAD_MAX];
+static uint64_t os_wait_cnt[SS_THREAD_MAX];
+static uint64_t os_guest_resumes[SS_THREAD_MAX];
+static _Thread_local unsigned os_host_depth;
+
+static const char *os_phase_name(uint32_t phase)
+{
+    static const char *const names[] = { "guest", "host", "wait", "js" };
+
+    return phase < sizeof names / sizeof names[0] ? names[phase] : "?";
+}
+
+/* Issue #3393: the worker enters `phase` now. The tick is stored before the phase, so a reader that sees the phase sees its tick too. A return to the guest counts as a resume. */
+static void os_phase_set(unsigned me, uint32_t phase)
+{
+    if (phase == OS_PHASE_GUEST && __atomic_load_n(&os_phase[me], __ATOMIC_RELAXED) != OS_PHASE_GUEST) __atomic_fetch_add(&os_guest_resumes[me], 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&os_phase_since_ticks[me], now_ticks(), __ATOMIC_RELAXED);
+    __atomic_store_n(&os_phase[me], phase, __ATOMIC_RELEASE);
+}
+
+/* Issue #3393: the worker leaves a wait or a JS call: it is back in the sys import that it is in, or in the guest when it is in none. */
+static void os_phase_back(unsigned me)
+{
+    os_phase_set(me, os_host_depth ? OS_PHASE_HOST : OS_PHASE_GUEST);
+}
 
 void ss_thread_host_note(const char *api)
 {
@@ -1295,6 +1326,34 @@ void ss_thread_host_note(const char *api)
     if (!ss_is_os_worker || me >= SS_THREAD_MAX) return;
     __atomic_store_n(&os_host_pc[me], ss_thread_call_pc(), __ATOMIC_RELAXED);
     __atomic_store_n(&os_host_api[me], api, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&os_host_calls[me], 1, __ATOMIC_RELAXED);
+    os_host_depth++;
+    os_phase_set(me, OS_PHASE_HOST);
+}
+
+void ss_thread_host_leave(void)
+{
+    unsigned me = ss_thread_current();
+
+    if (!os_host_depth) return;
+    os_host_depth--;
+    if (me < SS_THREAD_MAX) os_phase_back(me);
+}
+
+void ss_thread_js_enter(void)
+{
+    unsigned me = ss_thread_current();
+
+    if (!ss_is_os_worker || me >= SS_THREAD_MAX) return;
+    os_phase_set(me, OS_PHASE_JS);
+}
+
+void ss_thread_js_leave(void)
+{
+    unsigned me = ss_thread_current();
+
+    if (!ss_is_os_worker || me >= SS_THREAD_MAX) return;
+    os_phase_back(me);
 }
 
 void ss_thread_os_wait_begin(unsigned kind, uint64_t obj, const char *api)
@@ -1306,6 +1365,8 @@ void ss_thread_os_wait_begin(unsigned kind, uint64_t obj, const char *api)
     __atomic_store_n(&os_wait_last[me], kind, __ATOMIC_RELAXED);
     __atomic_store_n(&os_wait_obj[me], obj, __ATOMIC_RELAXED);
     __atomic_store_n(&os_wait_api[me], api, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&os_wait_cnt[me], 1, __ATOMIC_RELAXED);
+    os_phase_set(me, OS_PHASE_WAIT);
     __atomic_store_n(&os_wait_kind[me], kind, __ATOMIC_RELEASE);
 }
 
@@ -1315,6 +1376,7 @@ void ss_thread_os_wait_end(void)
 
     if (!ss_is_os_worker || me >= SS_THREAD_MAX) return;
     __atomic_store_n(&os_wait_kind[me], SS_OS_WAIT_NONE, __ATOMIC_RELEASE);
+    os_phase_back(me);
 }
 
 /* Issue #3219: the name of an OS wait in the boot-sched line (its kind and object; for a sent message the API name). Returns the length written, 0 for no wait. */
@@ -1385,14 +1447,22 @@ static void boot_sched_note(double now_ms)
             const char *api = __atomic_load_n(&os_wait_api[owner], __ATOMIC_RELAXED);
             uint64_t hpc = __atomic_load_n(&os_host_pc[owner], __ATOMIC_RELAXED);
             const char *hapi = __atomic_load_n(&os_host_api[owner], __ATOMIC_RELAXED);
+            uint32_t ph = __atomic_load_n(&os_phase[owner], __ATOMIC_ACQUIRE);
+            uint64_t since = __atomic_load_n(&os_phase_since_ticks[owner], __ATOMIC_RELAXED);
+            uint64_t hcalls = __atomic_load_n(&os_host_calls[owner], __ATOMIC_RELAXED);
+            uint64_t wcnt = __atomic_load_n(&os_wait_cnt[owner], __ATOMIC_RELAXED);
+            uint64_t resumes = __atomic_load_n(&os_guest_resumes[owner], __ATOMIC_RELAXED);
+            uint64_t phase_ms = now > since ? (now - since) / SS_TICKS_PER_MS : 0;
             char last[96];
 
             oh_seen[owner] = 1;
             if (ohn == 0) ohn = (size_t)snprintf(oh, sizeof oh, "; os_holder:");
             if (os_wait_label(last, sizeof last, kind, obj, api) == 0) snprintf(last, sizeof last, "none");
             ohn += (size_t)snprintf(oh + ohn, sizeof oh - ohn,
-                                    " %d:start_pc=0x%" PRIx64 ",last_pc=0x%" PRIx64 ",last_import=%s,last_wait_pc=0x%" PRIx64 ",last_wait=%s,alive=%d,exited=%d,state=%s,acq_pc=0x%" PRIx64,
-                                    owner, h->start, hpc, hapi ? hapi : "none", opc, last, st != T_DONE, st == T_DONE, boot_sched_state_of(st, h), acq_pc);
+                                    " %d:start_pc=0x%" PRIx64 ",last_pc=0x%" PRIx64 ",last_import=%s,last_wait_pc=0x%" PRIx64 ",last_wait=%s,alive=%d,exited=%d,state=%s,acq_pc=0x%" PRIx64
+                                    ",phase=%s,phase_ms=%" PRIu64 ",host_calls=%" PRIu64 ",wait_cnt=%" PRIu64 ",resumes=%" PRIu64,
+                                    owner, h->start, hpc, hapi ? hapi : "none", opc, last, st != T_DONE, st == T_DONE, boot_sched_state_of(st, h), acq_pc,
+                                    os_phase_name(ph), phase_ms, hcalls, wcnt, resumes);
         }
     }
     if (c == 0) snprintf(cs, sizeof cs, " none");
@@ -1779,7 +1849,12 @@ int ss_thread_switch(void)
 {
     int r;
 
-    if (ss_is_os_worker) return 0;
+    if (ss_is_os_worker) {
+        unsigned me = ss_thread_current();
+
+        if (me < SS_THREAD_MAX) __atomic_fetch_add(&os_guest_resumes[me], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
     if (nthr < 2) return 0;
     if (!is_finishing(&T[cur])) T[cur].state = T_READY;
     r = schedule();
