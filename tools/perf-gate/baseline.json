@@ -3,7 +3,7 @@
   "policy": "L-105",
   "provenance": {
     "memory": {
-      "status": "暫定固定（ディスク永続・フェーズ別プロファイル構成へ移行、上限再固定前）。p1.rssMb と p1.engineMemoryBytes の数値上限は、旧シークレット（OTR）コンテキスト構成の CI 実測 2 回（run 48774465332・48777629373）を緩和せずそのまま維持している。Refs #3135 で tools/perf-gate/run.mjs を各コールドブート／フェーズごとの空ディスク永続プロファイル（launchPersistentContext）へ変更し、シークレット OPFS RAM ディスク膨張を除去したため、マージ後の main CI 3 回実測から下方向のみに上限を再導出・再固定する（手順は pm-work/perf-gate/memory-baseline.md）。osWorkerCount の上限 4 は Issue #1819 の要件。",
+      "status": "固定済み（ディスク永続・フェーズ別プロファイル構成、PR #3377 マージ後の main マージキュー Tier-1 Perf Gate (L-105) 実測 5 回から下方向へ再固定）。実測出典: run 51887267862 (875df1cc)・51890400257 (db1f745a)・51892542321 (152297d3)・51893563578 (4867a2d4)・51897520505 (6d967237)。p1.rssMb は中央値 2393.57 MiB × 1.15 = 上限 2752.61 MiB（旧 2695.24 / 上限 3099.53 MiB から下方向引き締め）、p1.engineMemoryBytes は中央値 1649410048 B × 1.05 = 上限 1731880550.4 B（Issue #1818 の動的確保化を反映し旧 2057830400 / 上限 2160721920 B から下方向引き締め）、osWorkerCount の上限 4 は Issue #1819 の要件のまま維持（詳細: pm-work/perf-gate/memory-baseline.md）。",
       "document": "pm-work/perf-gate/memory-baseline.md"
     }
   },
@@ -63,13 +63,13 @@
       "unit": "insns"
     },
     "engineMemoryBytes": {
-      "baseline": 2057830400,
+      "baseline": 1649410048,
       "maxRatio": 1.05,
       "unit": "B"
     },
     "rssMb": {
-      "method": "各コールドブート／フェーズで起動する空ディスク永続プロファイル（launchPersistentContext、--user-data-dir=<profileDir>）の Chromium ルートと全子孫プロセスの VmRSS（KiB を 1024 で割った MiB）合計の全フェーズ最大値。共有ページはプロセスごとに二重計上されるため、実際の常駐量より大きく出る。現在の数値（baseline 2695.24 MiB・上限 baseline × maxRatio = 3099.53 MiB）は旧シークレット（OTR）構成での CI 実測 2 回（2762.15・2628.32 MiB）の中央値を緩和せず維持しており、マージ後の main CI 3 回実測から下方向のみに再導出する（pm-work/perf-gate/memory-baseline.md）。",
-      "baseline": 2695.24,
+      "method": "各コールドブート／フェーズで起動する空ディスク永続プロファイル（launchPersistentContext、--user-data-dir=<profileDir>）の Chromium ルートと全子孫プロセスの VmRSS（KiB を 1024 で割った MiB）合計の全フェーズ最大値。共有ページはプロセスごとに二重計上されるため、実際の常駐量より大きく出る。固定済み数値（baseline 2393.57 MiB・上限 baseline × maxRatio = 2752.61 MiB）は PR #3377 マージ後の main マージキュー CI 実測 5 回（2393.57・2433.09・2369.80・2390.96・2469.85 MiB）の中央値から下方向へ再固定した値（pm-work/perf-gate/memory-baseline.md）。",
+      "baseline": 2393.57,
       "maxRatio": 1.15,
       "unit": "MiB"
     },
