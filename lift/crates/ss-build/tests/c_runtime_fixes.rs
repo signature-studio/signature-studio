@@ -8132,6 +8132,132 @@ static void scenario_spin_run_counts_the_loop_slices(void)
     CHECK(at_threshold == 1 && after_progress == 0 && after_wait == 0 && below_again == 0 && at_again == 1);
 }
 
+/* Issue #3488: the liveness of the round robin on the virtual wall clock, without any assertion on the speed. A producer does one unit of work per progress slice (ss_progress_slice), a spinner
+ * runs loop slices only (ss_loop_slice), and each slice moves the fake wall clock by FW_SLICE_MS. The main thread waits until the producers have done their fixed work, then the spinners end.
+ * The loops are capped, so a thread that never gets its turn fails the run instead of hanging it. */
+#define LV_WORK       200u
+#define LV_SPIN_CAP   100000u
+#define LV_FLAG_SPINS 50u
+static unsigned lv_work[2], lv_snap[2], lv_spun[SS_THREAD_MAX];
+static unsigned lv_producers_done, lv_first_done, lv_yields;
+static int lv_done, lv_flag, lv_saw_flag;
+
+static void lv_producer(uint64_t slot)
+{
+    unsigned n;
+
+    for (n = 0; n < LV_WORK; n++) {
+        lv_work[slot]++;
+        g_wall_ms += FW_SLICE_MS;
+        ss_progress_slice();
+    }
+    if (!lv_first_done) { /* the work of both producers at the first completion */
+        lv_first_done = 1;
+        lv_snap[0] = lv_work[0];
+        lv_snap[1] = lv_work[1];
+    }
+    lv_producers_done++;
+}
+
+static void lv_spinner(uint64_t sets_flag)
+{
+    unsigned n;
+
+    for (n = 1; n <= LV_SPIN_CAP && !lv_done; n++) {
+        lv_spun[cur]++;
+        if (sets_flag && n == LV_FLAG_SPINS) lv_flag = 1;
+        g_wall_ms += FW_SLICE_MS;
+        ss_loop_slice();
+    }
+}
+
+/* The producers are threads 1 to `producers`, and the spinners follow them. */
+static void lv_run(unsigned producers, unsigned spinners)
+{
+    uint64_t h;
+    unsigned i, waits;
+
+    g_audio_playing = 1;
+    g_wall_ms = 100.0;
+    for (i = 0; i < producers; i++) {
+        h = ss_thread_spawn(lv_producer, i);
+        CHECK(h != 0 && handle_index(h) == (int)(i + 1));
+    }
+    for (i = 0; i < spinners; i++) {
+        h = ss_thread_spawn(lv_spinner, 0);
+        CHECK(h != 0 && handle_index(h) == (int)(producers + i + 1));
+    }
+    for (waits = 0; lv_producers_done < producers && waits < 100000u; waits++) ss_thread_sleep("wait for the producers", 1);
+    CHECK(lv_producers_done == producers);
+    lv_done = 1;
+    for (i = 1; i <= producers + spinners; i++) {
+        for (waits = 0; !ss_thread_is_done(i) && waits < 100000u; waits++) ss_thread_sleep("wait for the threads", 1);
+        CHECK(ss_thread_is_done(i));
+    }
+    for (i = 0; i < producers; i++) CHECK(lv_work[i] == LV_WORK);
+    for (i = 0; i < spinners; i++) CHECK(lv_spun[producers + i + 1] >= 1);
+}
+
+static void scenario_liveness_one_producer_three_spinners(void)
+{
+    lv_run(1, 3);
+}
+
+static void scenario_liveness_one_producer_six_spinners(void)
+{
+    lv_run(1, 6);
+}
+
+static void scenario_liveness_two_producers_three_spinners(void)
+{
+    unsigned hi, lo;
+
+    lv_run(2, 3);
+    hi = lv_snap[0] > lv_snap[1] ? lv_snap[0] : lv_snap[1];
+    lo = lv_snap[0] > lv_snap[1] ? lv_snap[1] : lv_snap[0];
+    fprintf(stderr, "liveness: at the first completion the producers had %u and %u work units (ratio %.2f, limit 2.0)\n", hi, lo, lo ? (double)hi / (double)lo : 0.0);
+    CHECK(lo > 0 && hi <= 2u * lo);
+}
+
+/* The waiter is a producer: each turn it does one unit of its fixed work (ss_progress_slice) and then yields with Sleep(0). It ends when the flag is seen and its work is done, or at the cap. */
+static void lv_waiter(uint64_t arg)
+{
+    (void)arg;
+    while ((!lv_flag || lv_work[0] < LV_WORK) && lv_yields < LV_SPIN_CAP) {
+        lv_yields++;
+        if (lv_work[0] < LV_WORK) {
+            lv_work[0]++;
+            g_wall_ms += FW_SLICE_MS;
+            ss_progress_slice();
+        }
+        ss_thread_sleep("wait for the flag", 0);
+    }
+    lv_saw_flag = lv_flag;
+}
+
+/* Thread 1 waits with Sleep(0) for the flag that thread 2 sets after LV_FLAG_SPINS loop slices, and does its fixed work meanwhile; threads 2 to 4 spin until the wait is over. */
+static void scenario_liveness_sleep_zero_waits_for_a_spinner_flag(void)
+{
+    uint64_t hw;
+    unsigned i, waits;
+
+    g_audio_playing = 1;
+    g_wall_ms = 100.0;
+    hw = ss_thread_spawn(lv_waiter, 0);
+    CHECK(hw != 0 && handle_index(hw) == 1);
+    CHECK(ss_thread_spawn(lv_spinner, 1) != 0);
+    CHECK(ss_thread_spawn(lv_spinner, 0) != 0);
+    CHECK(ss_thread_spawn(lv_spinner, 0) != 0);
+    for (waits = 0; !ss_thread_is_done(1) && waits < 100000u; waits++) ss_thread_sleep("wait for the waiter", 1);
+    CHECK(ss_thread_is_done(1) && lv_saw_flag == 1 && lv_work[0] == LV_WORK);
+    lv_done = 1;
+    for (i = 2; i <= 4; i++) {
+        for (waits = 0; !ss_thread_is_done(i) && waits < 100000u; waits++) ss_thread_sleep("wait for the spinners", 1);
+        CHECK(ss_thread_is_done(i));
+    }
+    CHECK(lv_spun[2] >= 1 && lv_spun[3] >= 1 && lv_spun[4] >= 1);
+}
+
 /* Issue #2515: the first thread ends the process, by ExitThread or by the end of a program thread that resolves to the first thread. Both are exit requests: they reach
  * ss_stop_process_end (never ss_stop, which a plugin call catches), so the run ends with the stop line that names the call. */
 static void scenario_first_thread_exit_ends_the_process(void)
@@ -8171,6 +8297,10 @@ int main(int argc, char **argv)
     else if (argc == 2 && strcmp(argv[1], "spin-run-counts-the-loop-slices") == 0) scenario_spin_run_counts_the_loop_slices();
     else if (argc == 2 && strcmp(argv[1], "first-thread-exit") == 0) scenario_first_thread_exit_ends_the_process();
     else if (argc == 2 && strcmp(argv[1], "first-thread-end-running") == 0) scenario_first_thread_end_running_ends_the_process();
+    else if (argc == 2 && strcmp(argv[1], "liveness-one-producer-three-spinners") == 0) scenario_liveness_one_producer_three_spinners();
+    else if (argc == 2 && strcmp(argv[1], "liveness-one-producer-six-spinners") == 0) scenario_liveness_one_producer_six_spinners();
+    else if (argc == 2 && strcmp(argv[1], "liveness-two-producers-three-spinners") == 0) scenario_liveness_two_producers_three_spinners();
+    else if (argc == 2 && strcmp(argv[1], "liveness-sleep-zero-waits-for-a-spinner-flag") == 0) scenario_liveness_sleep_zero_waits_for_a_spinner_flag();
     else return 2;
     printf("ok\n");
     return 0;
@@ -9079,6 +9209,38 @@ fn spin_run_counts_the_loop_slices_until_a_progress_slice_or_a_wait() {
         ),
         "the spin run steps do not match:\n{stdout}",
     );
+}
+
+/// Issue #3488: a progress thread that does its fixed work beside three spinners completes, and each spinner runs loop slices (the round robin gives every ready thread a turn).
+#[test]
+fn progress_thread_completes_beside_three_spinners_and_each_spinner_runs() {
+    run_native_thread_harness("liveness_one_three", "liveness-one-producer-three-spinners");
+}
+
+/// Issue #3488: a progress thread that does its fixed work beside six spinners completes, and each of the six spinners runs loop slices.
+#[test]
+fn progress_thread_completes_beside_six_spinners_and_each_spinner_runs() {
+    run_native_thread_harness("liveness_one_six", "liveness-one-producer-six-spinners");
+}
+
+/// Issue #3488: two progress threads beside three spinners both complete their fixed work, and when the first one completes, the work of the two is within a factor of 2.0.
+#[test]
+fn two_progress_threads_beside_three_spinners_complete_with_comparable_work() {
+    let run = run_native_thread_harness_output("liveness_two_three", "liveness-two-producers-three-spinners");
+    eprint!("{}", String::from_utf8_lossy(&run.stderr));
+    assert!(
+        run.status.success(),
+        "the two progress threads beside three spinners failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+/// Issue #3488: a producer that waits with Sleep(0) for a flag completes the wait when one of three spinners sets the flag, and its fixed work completes meanwhile (the wait does not deadlock, and the spinners run).
+#[test]
+fn sleep_zero_wait_for_a_flag_set_by_a_spinner_completes() {
+    run_native_thread_harness("liveness_sleep_zero", "liveness-sleep-zero-waits-for-a-spinner-flag");
 }
 
 /// Issue #2515 (PIN-04): the ExitThread of the first thread and the end of a program thread that resolves to the first thread end the process. Both reach
