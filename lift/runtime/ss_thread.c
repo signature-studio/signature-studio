@@ -195,6 +195,7 @@ typedef struct {
     uint64_t wall_us;   /* Issue #3030: the whole microseconds of the boot wall clock that this thread had the processor (boot_acct_point), shown by boot_sched_note */
     unsigned depth_max; /* Issue #3030: the deepest callback depth seen at a scheduler point of this thread (boot_acct_point) */
     uint64_t loop_slices; /* Issue #3030: the ss_loop_slice calls of this thread */
+    unsigned spin_run;    /* Issue #3451: the loop slices (ss_loop_slice, ss_spin_slice) of this thread since its last progress slice or wait, see ss_thread_is_spinner */
     const char *sys_api; /* Issue #3407: the sys import that this thread entered last (ss_thread_sys_note), NULL before any; shown by boot_sched_note only */
     uint64_t sys_arg;    /* Issue #3407: the first argument (R[1]) of that call */
 } thr;
@@ -291,6 +292,12 @@ int ss_thread_index_of_vid(uint32_t vid)
     return (int)(vid - SS_EMULATED_TID);
 }
 int ss_thread_is_done(unsigned idx) { return idx < __atomic_load_n(&nthr, __ATOMIC_ACQUIRE) && __atomic_load_n(&T[idx].state, __ATOMIC_ACQUIRE) == T_DONE; }
+/* Issue #3451: a spinner is a thread that has run SS_SPIN_RUN_THRESHOLD loop slices in a row (a choice) since its last progress slice or wait, and that is neither an OS worker nor finished. */
+#define SS_SPIN_RUN_THRESHOLD 4u
+int ss_thread_is_spinner(unsigned idx)
+{
+    return idx < SS_THREAD_MAX && !T[idx].is_os && T[idx].spin_run >= SS_SPIN_RUN_THRESHOLD && T[idx].state != T_DONE;
+}
 /* Decision 0280, L1c (PROVISIONAL): 1 when thread idx is blocked in GetMessage / WaitMessage / MsgWaitForMultipleObjects (back at its message loop), not in any other wait (a lock, Sleep, a handle) */
 int ss_thread_in_message_wait(unsigned idx) { return idx < __atomic_load_n(&nthr, __ATOMIC_ACQUIRE) && !T[idx].is_os && T[idx].state == T_WAITING && (T[idx].w.kind == W_MSG_GET || T[idx].w.kind == W_MSG_WAIT || (T[idx].w.kind == W_OBJECTS && T[idx].w.msg)); }
 void ss_thread_set_idle_stop(int on) { idle_stop = on; }
@@ -1836,6 +1843,7 @@ static void begin_wait(int kind, const char *api, uint32_t ms)
     memset(w, 0, sizeof *w);
     w->kind = kind;
     w->api = api;
+    T[cur].spin_run = 0;
     if (!api || strcmp(api, "DwmFlush") != 0) T[cur].dwm_vblank_k = 0;
     if (trace_site_changed()) {   /* Issue #1502: the wait of each thread, with its kind, time-out and call site (a loop of Sleep at one site is one line; the trace is on with the window-API trace) */
         words_at(sw, sizeof sw, R[4], stack_top(cur));
@@ -1865,6 +1873,7 @@ void ss_thread_sleep(const char *api, uint32_t ms)
         }
         return;
     }
+    T[cur].spin_run = 0;
     if (nthr < 2) {
         if (ms == INFINITE_) ss_stop(api, "INFINITE would never return (no other thread exists)");
         ss_sys_clock_advance_to(ms_deadline(ms));
@@ -1998,6 +2007,7 @@ void ss_progress_slice(void)
         ss_progress_limit = UINT64_MAX;
         return;
     }
+    T[cur].spin_run = 0;
     ss_progress_limit = ss_progress_count + slice_dispatches;
     if (!preempt_armed || nthr < 2) return;
     t = &T[cur];
@@ -2041,6 +2051,7 @@ void ss_loop_slice(void)
 
     if (ss_is_os_worker) return;
     T[cur].loop_slices++;
+    T[cur].spin_run++;
     ss_loop_limit = ss_loop_count + SS_LOOP_SLICE_BACKEDGES;
     if (!preempt_armed || nthr < 2) return;
     t = &T[cur];
@@ -2080,6 +2091,7 @@ void ss_spin_slice(void)
     unsigned depth;
 
     if (ss_is_os_worker) return;
+    T[cur].spin_run++;
     depth = ss_callback_depth();
     ss_loop_limit = ss_loop_count + SS_LOOP_SLICE_BACKEDGES;
     if (!preempt_armed || nthr < 2) return;
