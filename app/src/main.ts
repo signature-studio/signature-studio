@@ -1983,21 +1983,20 @@ async function boot(): Promise<void> {
     // Decision 0314: the lazy install tree's index is verified here (its SHA-256 is in the manifest); the chunks are fetched by the engine's I/O Worker when a file of the tree is read. The index is kept
     // with the start-up files: the clean-up at the start keeps every name in `keep`, and the index must not be downloaded again on every start
     const vfsRef = manifest.vfsTree;
-    if (vfsRef) refs.push(['vfs index', vfsRef.index]);
+    refs.push(['vfs index', vfsRef.index]);
     for (const [label, r] of refs) recorder.expect(label, r, base);
     for (const r of lazyRefs) recorder.expect(r.path, r, base);
     const keep: AssetRef[] = [...refs.map(([, r]) => r), ...lazyRefs];
     const opts = { onProgress, store, onTrace: recorder.trace, hashStored: hashLazyStoredCopy };
-    const [module, seed, dll, vfsIndex]: [WebAssembly.Module, LoadedPack, LoadedPack, Uint8Array | null] =
-      await Promise.all([
-        loadWasm(manifest.engine.wasm, 'engine wasm', opts).then((m) => {
-          stamp('compile_done');
-          return m;
-        }),
-        loadPack(manifest.seedPack, 'seed pack', opts),
-        loadPack(manifest.dllPack, 'DLL pack', opts),
-        vfsRef ? fetchAsset(vfsRef.index, 'vfs index', opts) : Promise.resolve(null),
-      ]);
+    const [module, seed, dll, vfsIndex]: [WebAssembly.Module, LoadedPack, LoadedPack, Uint8Array] = await Promise.all([
+      loadWasm(manifest.engine.wasm, 'engine wasm', opts).then((m) => {
+        stamp('compile_done');
+        return m;
+      }),
+      loadPack(manifest.seedPack, 'seed pack', opts),
+      loadPack(manifest.dllPack, 'DLL pack', opts),
+      fetchAsset(vfsRef.index, 'vfs index', opts),
+    ]);
     stamp('download_done');
     if (startPage.hidden())
       addLog(
@@ -2010,8 +2009,7 @@ async function boot(): Promise<void> {
     loading.close(); // start workers immediately without an artificial 2-rAF modal stall
     stamp('modal_removed');
     // the chunk prefix is resolved here, against the page: the I/O Worker fetches `${chunkPrefix}<sha>.chk` as it is given
-    const vfsTree =
-      vfsRef && vfsIndex ? { index: vfsIndex, chunkPrefix: new URL(vfsRef.chunkPrefix, base).href } : null;
+    const vfsTree = { index: vfsIndex, chunkPrefix: new URL(vfsRef.chunkPrefix, base).href };
     await client.init(manifest, {
       module,
       seed: seed.location,

@@ -549,8 +549,9 @@ export class SigEngine {
         const seed = this.hostFiles.mountPack(root, this.assets.seed, true);
         // Issue #1314: a lazy file is persistent (hostfiles.ts addPersistent), so the release at the first idle does not take it away
         for (const f of this.assets.lazy ?? []) this.hostFiles.addPersistent(`${root}/${f.path}`, f);
-        // Decision 0314: the tree's index is an ordinary host file (read at the start by the C side), its streams are persistent ones read chunk by chunk
-        if (this.assets.vfs) mountLazyTree(this.hostFiles, root, this.assets.vfs.index, this.assets.vfs.client);
+        // Decision 0314: the streams are persistent host files under the seed root (the index is the seed pack's file there), read chunk by chunk
+        if (this.assets.vfs)
+          mountLazyTree(this.hostFiles, this.assets.vfs.root, this.assets.vfs.index, this.assets.vfs.client);
         if (this.traceOn) this.windowApiTrace(true); // #1347: the trace asked before the start is on from the first instruction
         this.host.mark('files_ready', {
           how: 'packs-v1',

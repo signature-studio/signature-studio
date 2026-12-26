@@ -1,5 +1,6 @@
-stage upload: 4 step(s)
+stage upload: 5 step(s)
   aws s3 sync lift/out-app/bundle/br s3://signature-studio-assets/ --content-encoding br --cache-control max-age=31536000, immutable
-  aws s3 sync lift/out-app/bundle/raw s3://signature-studio-assets/ --cache-control no-cache
+  aws s3 sync lift/out-app/bundle/raw s3://signature-studio-assets/ --cache-control no-cache --exclude *.chk
+  aws s3 sync lift/out-app/bundle/raw s3://signature-studio-assets/ --exclude * --include *.chk --cache-control max-age=31536000, immutable
   aws s3 cp lift/out-app/bundle/raw/ss-Oz/manifest.json s3://signature-studio-assets/manifest.json --cache-control no-cache --content-type application/json
   prune stale s3://signature-studio-assets/ objects not referenced by lift/out-app/bundle/raw/ss-Oz/manifest.json

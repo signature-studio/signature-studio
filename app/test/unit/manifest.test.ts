@@ -21,6 +21,11 @@ const good = () => ({
   },
   seedPack: { ...asset('/assets/ss/seed.abc.sspack'), format: 'ssseedp1' },
   dllPack: { ...asset('/assets/ss/dll.abc.sspack'), format: 'sspack1' },
+  vfsTree: {
+    index: { url: '/assets/ss/vfs/index.bin', size: 10, sha256: sha, compression: 'identity' },
+    chunkPrefix: '/assets/ss/vfs/',
+    chunks: 3,
+  },
 });
 
 describe('manifest schema 1', () => {
@@ -269,9 +274,8 @@ describe('manifest schema 1: the lazy install tree (decision 0314)', () => {
     chunks: 2,
   });
 
-  it('accepts a tree with its index, the prefix of its chunks and their count, and a manifest without one', () => {
+  it('accepts a tree with its index, the prefix of its chunks and their count', () => {
     expect(validateManifest(withTree(tree())).ok).toBe(true);
-    expect(validateManifest(good()).ok).toBe(true);
   });
 
   it('rejects a chunk prefix without its trailing slash, a prefix on another origin, and an index without its SHA-256', () => {
@@ -422,4 +426,49 @@ describe('manifest schema 1: the options of the engine', () => {
     '/engine/args/0',
     '/data/',
   );
+
+  it('accepts a manifest with the lazy install tree (vfsTree)', () => {
+    expect(validateManifest(good()).ok, JSON.stringify(validateManifest(good()))).toBe(true);
+  });
+
+  it('rejects a manifest without the lazy install tree (L-103: every bundle names its vfsTree)', () => {
+    const m = good() as any;
+    delete m.vfsTree;
+    const r = validateManifest(m);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.errors.map((e) => e.path)).toContain('/vfsTree');
+  });
+
+  const vfsErrors = (vfsTree: unknown) => {
+    const m = good() as any;
+    m.vfsTree = vfsTree;
+    const r = validateManifest(m);
+    return r.ok ? [] : r.errors.map((e) => `${e.path}: ${e.message}`);
+  };
+  const vfsIndex = (url: string, compression = 'identity') => ({ url, size: 10, sha256: sha, compression });
+
+  it('rejects a vfsTree whose index is not under its chunk prefix', () => {
+    expect(
+      vfsErrors({ index: vfsIndex('/assets/ss/other/index.bin'), chunkPrefix: '/assets/ss/vfs/', chunks: 3 }).join(
+        '\n',
+      ),
+    ).toContain('/vfsTree/index/url');
+  });
+  it('rejects a vfsTree whose chunk prefix does not end with /', () => {
+    expect(
+      vfsErrors({ index: vfsIndex('/assets/ss/vfs/index.bin'), chunkPrefix: '/assets/ss/vfs', chunks: 3 }).join('\n'),
+    ).toContain('/vfsTree/chunkPrefix');
+  });
+  it('rejects a vfsTree whose index is stored encoded (the index is read as it is)', () => {
+    expect(
+      vfsErrors({ index: vfsIndex('/assets/ss/vfs/index.bin', 'br'), chunkPrefix: '/assets/ss/vfs/', chunks: 3 }).join(
+        '\n',
+      ),
+    ).toContain('/vfsTree/index/compression');
+  });
+  it('rejects a vfsTree without its chunk count', () => {
+    expect(
+      vfsErrors({ index: vfsIndex('/assets/ss/vfs/index.bin'), chunkPrefix: '/assets/ss/vfs/' }).join('\n'),
+    ).toContain('/vfsTree');
+  });
 });

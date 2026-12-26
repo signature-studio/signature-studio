@@ -164,7 +164,7 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
   if (xmodDesc.vfs)
     mountLazyTree(
       hostFiles,
-      xmodDesc.root,
+      xmodDesc.vfs.root,
       xmodDesc.vfs.index,
       new SabChunkClient(xmodDesc.vfs.shared),
       PTHREAD_TREE_CACHE_BYTES,

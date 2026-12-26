@@ -82,6 +82,17 @@ fs.writeFileSync(path.join(tmp, 'dll/FLEngine_x64.dll'), Buffer.from('MZ-engine'
 fs.writeFileSync(path.join(tmp, 'dll/m1.2000000.dll'), Buffer.from('MZ-module'));
 fs.writeFileSync(path.join(tmp, 'engine.wasm'), wasm);
 fs.writeFileSync(path.join(tmp, 'seed.bin'), seed);
+// decision 0314: the lazy install tree, packed by pack-lazy-tree.mjs (pack-assets.mjs --lazy-tree names its directory)
+const PACK_LAZY_TREE = path.resolve(import.meta.dirname, '../../scripts/pack-lazy-tree.mjs');
+fs.mkdirSync(path.join(tmp, 'tree-src/Plugins'), { recursive: true });
+fs.writeFileSync(path.join(tmp, 'tree-src/Plugins/readme.txt'), 'a lazy file of the install tree\n');
+fs.writeFileSync(path.join(tmp, 'tree-src/Plugins/pic.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]));
+const treePacked = spawnSync(
+  process.execPath,
+  [PACK_LAZY_TREE, '--src', path.join(tmp, 'tree-src'), '--out', path.join(tmp, 'vfs-tree')],
+  { encoding: 'utf8' },
+);
+if (treePacked.status !== 0) throw new Error(treePacked.stderr);
 
 const run = (extra: string[], out = 'out') =>
   spawnSync(
@@ -104,6 +115,8 @@ const run = (extra: string[], out = 'out') =>
       path.join(tmp, 'seed.bin'),
       '--dll-dir',
       path.join(tmp, 'dll'),
+      '--lazy-tree',
+      path.join(tmp, 'vfs-tree'),
       '--brotli-quality',
       '5',
       ...extra,
@@ -133,6 +146,24 @@ describe('pack-assets.mjs', () => {
     expect(r.status, r.stderr).toBe(0);
     const v = validateManifest(manifest());
     expect(v.ok, JSON.stringify(v)).toBe(true);
+  });
+
+  it('names the lazy install tree in vfsTree, and its index and chunk objects are in the bundle (decision 0314)', () => {
+    const v = manifest().vfsTree;
+    const index = fs.readFileSync(path.join(dir, 'raw', 'fl-x', 'vfs-index.bin'));
+    expect(v.index).toEqual({
+      url: '/assets/fl-x/vfs-index.bin',
+      size: index.length,
+      sha256: sha(index),
+      compression: 'identity',
+    });
+    expect(v.chunkPrefix).toBe('/assets/fl-x/');
+    const brotli = fs.readdirSync(path.join(dir, 'br', 'fl-x')).filter((f) => f.endsWith('.chk'));
+    const identity = fs.readdirSync(path.join(dir, 'raw', 'fl-x')).filter((f) => f.endsWith('.chk'));
+    expect(brotli.length + identity.length).toBe(v.chunks);
+    for (const f of brotli)
+      expect(sha(zlib.brotliDecompressSync(fs.readFileSync(path.join(dir, 'br', 'fl-x', f))))).toBe(f.slice(0, 64));
+    for (const f of identity) expect(sha(fs.readFileSync(path.join(dir, 'raw', 'fl-x', f)))).toBe(f.slice(0, 64));
   });
 
   it('writes zero-Emscripten crucible bundle options without glue', () => {
@@ -194,6 +225,8 @@ describe('pack-assets.mjs', () => {
         path.join(tmp, 'seed.bin'),
         '--dll-dir',
         path.join(tmp, 'dll'),
+        '--lazy-tree',
+        path.join(tmp, 'vfs-tree'),
         '--args',
         '/data/FLEngine_x64.dll',
       ],
@@ -224,16 +257,45 @@ describe('pack-assets.mjs', () => {
   });
 
   it('lays out the bucket: br/ holds the three zero-Emscripten files under their keys (no .br), raw/ the manifest, and nothing was uploaded', () => {
-    const keys = fs.readdirSync(path.join(dir, 'br', 'fl-x')).sort();
+    const keys = fs
+      .readdirSync(path.join(dir, 'br', 'fl-x'))
+      .filter((k) => !k.endsWith('.chk'))
+      .sort();
     expect(keys).toHaveLength(3);
     expect(keys.some((k) => k.endsWith('.br'))).toBe(false);
-    expect(fs.readdirSync(path.join(dir, 'raw', 'fl-x'))).toEqual(['manifest.json']);
+    expect(
+      fs
+        .readdirSync(path.join(dir, 'raw', 'fl-x'))
+        .filter((k) => !k.endsWith('.chk'))
+        .sort(),
+    ).toEqual(['manifest.json', 'vfs-index.bin']);
     expect(fs.existsSync(path.join(dir, 'upload-commands.txt'))).toBe(false);
     expect(r.stdout).toContain('nothing was uploaded');
   });
 
   it('writes the lazy list (Issue #1314): empty by default', () => {
     expect(manifest().lazy).toEqual([]);
+  });
+});
+
+describe('pack-assets.mjs: a chunk object of an earlier tree is not left in the bundle (Issue #2020)', () => {
+  const stale = `${'0'.repeat(64)}.chk`;
+  const out = 'out-stale-chunk';
+  const dir = path.join(tmp, out);
+  const build = () => run(['--args', '/data/FLEngine_x64.dll', '--env', 'SS_VFS_SEED_ROOT=/data/seed'], out);
+
+  it('removes the chunk objects of the previous build (they would be uploaded and pruned without a failure)', () => {
+    const first = build();
+    expect(first.status, first.stderr).toBe(0);
+    fs.writeFileSync(path.join(dir, 'br', 'fl-x', stale), 'stale');
+    fs.writeFileSync(path.join(dir, 'raw', 'fl-x', stale), 'stale');
+    const again = build();
+    expect(again.status, again.stderr).toBe(0);
+    expect(fs.existsSync(path.join(dir, 'br', 'fl-x', stale))).toBe(false);
+    expect(fs.existsSync(path.join(dir, 'raw', 'fl-x', stale))).toBe(false);
+    const chunks = ['br', 'raw'].flatMap((d) => fs.readdirSync(path.join(dir, d, 'fl-x')).filter((f) => f.endsWith('.chk')));
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'raw', 'fl-x', 'manifest.json'), 'utf8'));
+    expect(chunks.length).toBe(manifest.vfsTree.chunks);
   });
 });
 

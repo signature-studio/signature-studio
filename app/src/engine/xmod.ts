@@ -133,7 +133,7 @@ export class XmodLoader {
       compiledModules: [...this.compiled].map(([lazyIdx, module]) => ({ lazyIdx, module })),
       owner: this.allocateOwner(),
       // the descriptor is posted to the OS workers: the tree's client (it holds a function) stays in this thread, and each worker makes its own
-      vfs: this.vfs ? { index: this.vfs.index, shared: this.vfs.shared } : null,
+      vfs: this.vfs ? { root: this.vfs.root, index: this.vfs.index, shared: this.vfs.shared } : null,
     };
   }
 

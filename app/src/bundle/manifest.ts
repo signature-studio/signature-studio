@@ -103,8 +103,8 @@ export interface Manifest {
   dllPack: PackRef;
   /** Issue #1314: the files that are downloaded after the engine has started (everything above is downloaded before it). Absent in a bundle of an older build: none. */
   lazy?: LazyRef[];
-  /** Decision 0314: the lazy install tree (lazy-tree.ts), mounted at the engine's start. Absent: no tree. */
-  vfsTree?: VfsTreeRef;
+  /** Decision 0314 (L-127): the lazy install tree, mounted at the engine's start (every file of the FL install folder; 0 bytes shipped with the engine). Every bundle names its tree. */
+  vfsTree: VfsTreeRef;
 }
 
 const sha256Schema: Schema = { type: 'string', pattern: '^[0-9a-f]{64}$' };
@@ -155,7 +155,7 @@ const lazySchema: Schema = {
 
 export const MANIFEST_SCHEMA: Schema = {
   type: 'object',
-  required: ['schema', 'bundle', 'engine', 'seedPack', 'dllPack'],
+  required: ['schema', 'bundle', 'engine', 'seedPack', 'dllPack', 'vfsTree'],
   additionalProperties: false,
   properties: {
     schema: { type: 'integer', const: MANIFEST_SCHEMA_VERSION },
@@ -253,7 +253,7 @@ export function validateManifest(input: unknown): ManifestResult {
       if (paths.has(l.path)) errors.push({ path: `/lazy/${i}/path`, message: 'is listed twice' });
       paths.add(l.path);
     });
-    if (m.vfsTree && !m.vfsTree.index.url.startsWith(m.vfsTree.chunkPrefix))
+    if (!m.vfsTree.index.url.startsWith(m.vfsTree.chunkPrefix))
       errors.push({
         path: '/vfsTree/index/url',
         message: 'must lie under vfsTree.chunkPrefix (the chunks and the index are one directory)',

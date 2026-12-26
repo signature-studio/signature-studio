@@ -1019,7 +1019,7 @@ describe('the protocol between the page and the Worker', () => {
     dll: { kind: 'memory' as const, bytes: new Uint8Array(0) },
     lazy: [],
     lazyShared: makeLazyShared(0),
-    vfsTree: null,
+    vfsTree: { index: new Uint8Array(0), chunkPrefix: 'https://example.test/assets/ss/vfs/' },
   };
   const base = {
     deskCanvas: () => ({ transferControlToOffscreen: () => ({}) }) as unknown as HTMLCanvasElement,

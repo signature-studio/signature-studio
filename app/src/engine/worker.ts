@@ -10,7 +10,7 @@ import { webView2Message } from './webview2-log.ts';
 import { LazyByteClient, LazyFileSource } from './lazy-file.ts';
 import { makeChunkIoShared, SabChunkClient } from './chunk-io.ts';
 import type { ChunkIoReply, ChunkIoStart } from './chunk-io-worker.ts';
-import type { LazyTreeSync } from './lazy-tree.ts';
+import { vfsSeedRoot, type LazyTreeSync } from './lazy-tree.ts';
 import { parseIndex } from './vfs-index.ts';
 import { IdleDriver, newDriverStats, type Injected } from './idle-driver.ts';
 import { cancelDeadlineWait, deadlineWait, type DeadlineWait } from './deadline-wait.ts';
@@ -327,7 +327,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
         onWait: (path, ms) => mark('lazy_wait', { path, ms: Math.round(ms) }),
       }),
   );
-  const vfs = m.assets.vfsTree ? startLazyTreeIo(m.assets.vfsTree) : null;
+  const vfs = startLazyTreeIo(m.assets.vfsTree, vfsSeedRoot(m.manifest.engine.env));
   try {
     fruity = await SigEngine.create(
       m.manifest,
@@ -351,7 +351,10 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
 }
 
 /** Decision 0314: the lazy install tree of the bundle. The I/O Worker serves the chunks to the engine's threads (chunk-io.ts); this thread's client and the shared block go to the engine (sig-engine.ts) and to its pthreads (xmod.ts). */
-function startLazyTreeIo(t: { index: Uint8Array; chunkPrefix: string }): LazyTreeSync & { client: SabChunkClient } {
+function startLazyTreeIo(
+  t: { index: Uint8Array; chunkPrefix: string },
+  root: string,
+): LazyTreeSync & { client: SabChunkClient } {
   const streams = parseIndex(t.index).streams;
   const shared = makeChunkIoShared(Math.max(1, ...streams.map((s) => s.chunkSize)));
   // NOTE (decision 0189): keep `new Worker(new URL(…), …)` as ONE expression
@@ -362,7 +365,7 @@ function startLazyTreeIo(t: { index: Uint8Array; chunkPrefix: string }): LazyTre
   io.onerror = (e) => log('error', `the lazy install tree's I/O Worker raised an error: ${e.message}`);
   io.postMessage({ type: 'start', shared, streams, chunkPrefix: t.chunkPrefix } satisfies ChunkIoStart);
   vfsIo = io;
-  return { index: t.index, shared, client: new SabChunkClient(shared, { beforeWait: sendBeforeChunkWait }) };
+  return { root, index: t.index, shared, client: new SabChunkClient(shared, { beforeWait: sendBeforeChunkWait }) };
 }
 
 function stopLazyTreeIo(): void {

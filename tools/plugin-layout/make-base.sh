@@ -1,6 +1,7 @@
 #!/bin/sh
 # Issue #1379: the bundle of the placement before Issue #1379, for tools/delivery-split/measure.mjs to compare with the new one. Run it from the
-# repository root, after `ss-build engine` (it reads the objects, exports.rsp, the DLL dir, the seed pack and the plugin tables of lift/out-app/).
+# repository root, after `ss-build engine` and `ss-build bundle` (it reads the objects, exports.rsp, the DLL dir, the seed pack, the plugin tables of lift/out-app/ and the
+# lazy install tree of lift/out-app/vfs-tree, which only `ss-build bundle` packs).
 # It relinks the same objects with the old link flags (GLOBAL_BASE 268435456 = 0x10000000, INITIAL_MEMORY 671088640: the values of link.rsp before
 # Issue #1379; MAXIMUM_MEMORY is unchanged) and makes the same downstream steps as ss-build (wasm-opt, hybrid, glue, bundle) under lift/out-base/.
 # The seed pack, the DLL dir and exports.rsp do not depend on the placement and are read from lift/out-app/. The host trees are symlinks.
@@ -9,6 +10,7 @@ fail() { echo "make-base: $*" >&2; exit 1; }
 [ -f lift/Cargo.toml ] || fail "run from the repository root (lift/Cargo.toml is not here)"
 [ -f lift/out-app/web/engine.wasm ] || fail "no engine of ss-build engine (lift/out-app/web/engine.wasm)"
 [ -f lift/out-app/exports.rsp ] || fail "no lift/out-app/exports.rsp (ss-build engine)"
+[ -f lift/out-app/vfs-tree/tree.json ] || fail "no lift/out-app/vfs-tree/tree.json (ss-build bundle packs the lazy install tree)"
 LC_ALL=C
 export LC_ALL
 emcc_dir=$(dirname "$(command -v emcc)") || fail "emcc is not on PATH"
@@ -57,7 +59,7 @@ awk '$0 == "--lazy-file" { getline v; if (index(v, "lift/out-app/plugins/") == 1
 sed -e 's|lift/out-app/bundle|lift/out-base/bundle|' -e 's|lift/out-app/web/|lift/out-base/web/|g' -e 's|lift/out-app/xmod/|lift/out-base/xmod/|g' \
   lift/out-base/pack.args > lift/out-base/pack.args.new && mv lift/out-base/pack.args.new lift/out-base/pack.args || fail "pack.args paths"
 ver=$(sha256sum lift/out-base/web/engine.wasm | cut -c1-12) || fail "sha256 of the engine"
-set -- node app/scripts/pack-assets.mjs --version "$ver"
+set -- node app/scripts/pack-assets.mjs --version "$ver" --lazy-tree lift/out-app/vfs-tree
 while IFS= read -r line; do set -- "$@" "$line"; done < lift/out-base/pack.args
 "$@" > lift/out-base/bundle.log 2>&1 || fail "bundle (see lift/out-base/bundle.log)"
 [ -f lift/out-base/bundle/raw/ss-Oz/manifest.json ] || fail "bundle: no manifest"

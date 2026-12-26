@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
 import type { Manifest } from '../../src/bundle/manifest.ts';
 import { buildPack } from '../../src/bundle/pack.ts';
 import { AV_WINDOW_BYTES } from '../../src/engine/appview.ts';
@@ -10,7 +13,11 @@ import {
   type EngineHost,
 } from '../../src/engine/sig-engine.ts';
 import { hostPackFromBytes } from '../../src/engine/hostfiles.ts';
+import { makeChunkIoShared, type ChunkClient } from '../../src/engine/chunk-io.ts';
+import { vfsSeedRoot } from '../../src/engine/lazy-tree.ts';
+import { parseIndex } from '../../src/engine/vfs-index.ts';
 import { StorageNotice } from '../../src/engine/storage-notice.ts';
+import { packLazyTree } from '../../scripts/pack-lazy-tree.mjs';
 
 const u32 = (v: number): number[] => {
   const out: number[] = [];
@@ -105,6 +112,11 @@ const manifest = (): Manifest => ({
   },
   seedPack: { url: '/s', size: 1, sha256: sha, compression: 'identity', format: 'ssseedp1' },
   dllPack: { url: '/d', size: 1, sha256: sha, compression: 'identity', format: 'sspack1' },
+  vfsTree: {
+    index: { url: '/vfs/index.bin', size: 1, sha256: sha, compression: 'identity' },
+    chunkPrefix: '/vfs/',
+    chunks: 0,
+  },
 });
 
 function host() {
@@ -477,5 +489,65 @@ describe('SigEngine: the storage notice (WEB-07; ss_g3_storage_notice)', () => {
     notice.fault('OPFS file I/O failed: a later write');
     expect(notice.deliver(() => old.storageNotice())).toBe(false);
     expect(notice.pending).toBe(1);
+  });
+});
+
+describe('SigEngine: the lazy install tree under the seed root of a production bundle (decision 0314; options root /data, SS_VFS_SEED_ROOT /data/seed)', () => {
+  const dirs: string[] = [];
+  afterAll(() => {
+    for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+  });
+
+  it("the streams are opened at <SS_VFS_SEED_ROOT>/vfs/<name>, the index is the seed pack's copy there, and the start does not refuse a second index", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sig-engine-tree-'));
+    dirs.push(dir);
+    const src = path.join(dir, 'src');
+    fs.mkdirSync(path.join(src, 'Data'), { recursive: true });
+    fs.writeFileSync(path.join(src, 'Data', 'a.wav'), new Uint8Array(3000).fill(7));
+    const out = path.join(dir, 'out');
+    fs.mkdirSync(out);
+    const packed = packLazyTree({ src, indexDir: out, chunkDir: () => out, mount: 'C:\\FL' });
+    const index = new Uint8Array(packed.index);
+    const streams = parseIndex(index).streams.map((s) => `/data/seed/vfs/${s.name}`);
+    expect(streams.length).toBeGreaterThan(0);
+
+    const m = manifest();
+    const seed = hostPackFromBytes(
+      buildPack([
+        { path: 'seed/a.tsv', data: new Uint8Array([1, 2]) },
+        { path: 'seed/vfs/index.bin', data: index },
+      ]),
+    );
+    const h = host();
+    const found = new Map<string, boolean>();
+    const eng = await SigEngine.create(
+      m,
+      {
+        module: await WebAssembly.compile(MIN_ENGINE as BufferSource),
+        seed,
+        dll: packs().dll,
+        vfs: {
+          root: vfsSeedRoot(m.engine.env),
+          index,
+          shared: makeChunkIoShared(4096),
+          client: {} as ChunkClient,
+        },
+      },
+      {
+        ...h.h,
+        mark: (name, detail) => {
+          h.h.mark(name, detail);
+          if (name === 'files_ready') {
+            for (const p of [...streams, '/data/seed/vfs/index.bin', '/data/vfs/index.bin'])
+              found.set(p, eng.hostFiles.has(p));
+          }
+        },
+      },
+    );
+    const exit = await eng.run();
+    expect(exit.kind).toBe('returned');
+    for (const p of streams) expect(found.get(p), p).toBe(true);
+    expect(found.get('/data/seed/vfs/index.bin')).toBe(true);
+    expect(found.get('/data/vfs/index.bin')).toBe(false);
   });
 });

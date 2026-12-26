@@ -346,6 +346,11 @@ const newFormat = (): Manifest => ({
   },
   seedPack: { url: '/s', size: 1, sha256: sha, compression: 'identity', format: 'ssseedp1' },
   dllPack: { url: '/d', size: 1, sha256: sha, compression: 'identity', format: 'sspack1' },
+  vfsTree: {
+    index: { url: '/vfs/index.bin', size: 1, sha256: sha, compression: 'identity' },
+    chunkPrefix: '/vfs/',
+    chunks: 0,
+  },
 });
 
 describe('SigEngine with host files', () => {

@@ -22,6 +22,12 @@ const HARNESS_DIR: &str = "lift/harness";
 /// Issue #1362: the FL Cloud offline page of the installer (System\Internet, taken with the resources of an Issue that has the `resources` label). A lazy file of the bundle when it is there: the
 /// Browser panel's face shows it after the Navigate of the cloud tab (app/src/ui/webview2-surface.ts). Nothing is packed when it is not there.
 const OFFLINE_PAGE_SRC: &str = "lift/out-app/host-extra/resources/System/Internet/error-offline.html";
+/// the verified expanded installer tree (MANIFEST.tsv): the lazy install tree of the bundle is packed from it (decision 0314, L-127)
+const VFS_TREE_SRC: &str = "lift/out-app/host-extra/resources";
+/// where the lazy install tree is packed (pack-lazy-tree.mjs): its index, its tree.json and its chunk objects (br/, raw/), before the seed pack is made
+const VFS_TREE_OUT: &str = "lift/out-app/vfs-tree";
+/// the index of the lazy install tree in the bundle's raw layout: `<KEY_PREFIX>/vfs-index.bin` (its chunk objects `<KEY_PREFIX>/<sha256>.chk` are beside it)
+const VFS_INDEX_FILE: &str = "lift/out-app/bundle/raw/ss-Oz/vfs-index.bin";
 const OFFLINE_PAGE_PATH: &str = "resources/System/Internet/error-offline.html";
 const R2_BUCKET: &str = "s3://signature-studio-assets/";
 const R2_BUCKET_NAME: &str = "signature-studio-assets";
@@ -1099,9 +1105,26 @@ fn stage_lines(name: &str, steps: &[Step]) -> Vec<String> {
     out
 }
 
+/// The lazy install tree of the verified expanded installer tree (decision 0314). It is packed first: the seed list names its index (the `@lazy:` row).
+fn vfs_tree_step() -> Step {
+    Step::Run(vec![
+        "node".into(),
+        "app/scripts/pack-lazy-tree.mjs".into(),
+        "--src".into(),
+        VFS_TREE_SRC.into(),
+        "--out".into(),
+        VFS_TREE_OUT.into(),
+    ])
+}
+
 fn seed_step() -> Step {
     Step::RunLines(
-        vec!["node".into(), "app/scripts/pack-seed.mjs".into()],
+        vec![
+            "node".into(),
+            "app/scripts/pack-seed.mjs".into(),
+            "--lazy-tree".into(),
+            VFS_TREE_OUT.into(),
+        ],
         format!("{}/seed.args", plugins::OUT_DIR),
     )
 }
@@ -1114,12 +1137,31 @@ fn pack_step_for(sha: &str) -> Step {
         "app/scripts/pack-assets.mjs".into(),
         "--version".into(),
         sha[..12].into(),
+        "--lazy-tree".into(),
+        VFS_TREE_OUT.into(),
+    ])
+}
+
+/// The completeness check of the bundle (L-127, decision 0314): every installer file is delivered by the tree, the seed pack, the DLL pack or a lazy file,
+/// with 0 undelivered files and 0 undelivered bytes. Fail-closed: the bundle fails when it does not hold (tools/verify-fl-completeness.mjs exits 1).
+fn verify_bundle_step() -> Step {
+    Step::Run(vec![
+        "node".into(),
+        "tools/verify-fl-completeness.mjs".into(),
+        "--bundle".into(),
+        "lift/out-app/bundle".into(),
     ])
 }
 
 #[cfg(test)]
 fn bundle_plan_steps(sha: &str) -> Vec<Step> {
-    vec![seed_step(), pack_step_for(sha), Step::WriteBuildStats]
+    vec![
+        vfs_tree_step(),
+        seed_step(),
+        pack_step_for(sha),
+        Step::WriteBuildStats,
+        verify_bundle_step(),
+    ]
 }
 
 /// Counts `(aot_functions, total_functions)` across every `n-*.tsv` report written by `ss-wasmgen` in `dir`.
@@ -1262,10 +1304,12 @@ fn write_build_stats() -> Result<(), String> {
 
 /// The bundle.
 fn bundle() -> Result<(), String> {
+    run(&vfs_tree_step())?;
     run(&seed_step())?;
     let sha = sha256_hex(&format!("{OUT_APP_DIR}/web/engine.wasm"))?;
     run(&pack_step_for(&sha))?;
-    run(&Step::WriteBuildStats)
+    run(&Step::WriteBuildStats)?;
+    run(&verify_bundle_step())
 }
 
 /// The external plugins' installers (EXTERNAL_INSTALLERS, in the order of ci/artifacts.lock), the input of build.sh of the wasms.
@@ -1342,7 +1386,9 @@ fn aws_step(args: &[&str]) -> Step {
     Step::Run(argv)
 }
 
-/// The `aws s3 sync` calls that upload the bundle: the Brotli files, then the raw files.
+/// The `aws s3 sync` calls that upload the bundle: the Brotli files, then the raw files, then the identity chunk objects of the lazy install
+/// tree (`<prefix><sha256>.chk`, content-addressed, so immutable: the raw files are no-cache, the chunks are kept out of that sync). The chunks sit in the
+/// same key-prefix directories as the other bundle files (br/<prefix>/, raw/<prefix>/): the boot gate stages a bundle's subdirectories recursively (tools/boot-check/stage-assets.mjs).
 fn upload_sync_steps() -> Vec<Step> {
     let br_dir = format!("{OUT_APP_DIR}/bundle/br");
     let raw_dir = format!("{OUT_APP_DIR}/bundle/raw");
@@ -1357,7 +1403,28 @@ fn upload_sync_steps() -> Vec<Step> {
             "--cache-control",
             "max-age=31536000, immutable",
         ]),
-        aws_step(&["s3", "sync", &raw_dir, R2_BUCKET, "--cache-control", "no-cache"]),
+        aws_step(&[
+            "s3",
+            "sync",
+            &raw_dir,
+            R2_BUCKET,
+            "--cache-control",
+            "no-cache",
+            "--exclude",
+            "*.chk",
+        ]),
+        aws_step(&[
+            "s3",
+            "sync",
+            &raw_dir,
+            R2_BUCKET,
+            "--exclude",
+            "*",
+            "--include",
+            "*.chk",
+            "--cache-control",
+            "max-age=31536000, immutable",
+        ]),
     ]
 }
 
@@ -1508,8 +1575,69 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-/// Builds the exact R2 object key allowlist from a bundle `manifest.json` (plus both manifest keys and build-stats).
-fn manifest_r2_allowlist(manifest_json: &str) -> Result<BTreeSet<String>, String> {
+/// The chunk objects (`<sha256>.chk`) that a lazy install tree's index names (FLVFSIX1 v1, decision 0314), read from the stream table of the index.
+/// The index is the list: the chunk objects are not named one by one in the manifest.
+fn vfs_index_chunk_hashes(index: &[u8]) -> Result<Vec<String>, String> {
+    fn take<'a>(index: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8], String> {
+        let end = at
+            .checked_add(n)
+            .filter(|&end| end <= index.len())
+            .ok_or("vfs index: cut short")?;
+        let bytes = &index[*at..end];
+        *at = end;
+        Ok(bytes)
+    }
+    fn varint(index: &[u8], at: &mut usize) -> Result<u64, String> {
+        let mut v = 0u64;
+        for shift in (0..56).step_by(7) {
+            let b = take(index, at, 1)?[0];
+            v |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        Err("vfs index: a number is longer than 8 bytes of 7 bits".into())
+    }
+    if index.get(..8) != Some(&b"FLVFSIX1"[..]) {
+        return Err("vfs index: it does not start with FLVFSIX1".into());
+    }
+    let mut at = 8;
+    take(index, &mut at, 4 + 4 + 4 + 8)?;
+    let streams = varint(index, &mut at)?;
+    let dirs = varint(index, &mut at)?;
+    let files = varint(index, &mut at)?;
+    if !(1..=16).contains(&streams) || dirs + files > 65_536 {
+        return Err(format!(
+            "vfs index: {streams} streams and {} entries are outside the reader's limits",
+            dirs + files
+        ));
+    }
+    let mount_len = varint(index, &mut at)? as usize;
+    take(index, &mut at, mount_len)?;
+    let mut hashes = Vec::new();
+    for _ in 0..streams {
+        let name_len = varint(index, &mut at)? as usize;
+        take(index, &mut at, name_len)?;
+        take(index, &mut at, 1)?;
+        varint(index, &mut at)?;
+        let chunks = varint(index, &mut at)? as usize;
+        varint(index, &mut at)?;
+        for hash in take(
+            index,
+            &mut at,
+            chunks.checked_mul(32).ok_or("vfs index: chunk count overflows")?,
+        )?
+        .chunks(32)
+        {
+            hashes.push(hash.iter().map(|b| format!("{b:02x}")).collect());
+        }
+    }
+    Ok(hashes)
+}
+
+/// Builds the exact R2 object key allowlist from a bundle `manifest.json` (plus both manifest keys and build-stats). `vfs_index` is the index of the
+/// bundle's lazy install tree (the file VFS_INDEX_FILE): when the manifest names `vfsTree`, every chunk object the index names is kept too (L-103).
+fn manifest_r2_allowlist(manifest_json: &str, vfs_index: &[u8]) -> Result<BTreeSet<String>, String> {
     let mut keep = BTreeSet::new();
     keep.insert("manifest.json".to_string());
     keep.insert("ss-Oz/manifest.json".to_string());
@@ -1523,6 +1651,25 @@ fn manifest_r2_allowlist(manifest_json: &str) -> Result<BTreeSet<String>, String
         if !decoded.is_empty() {
             keep.insert(decoded);
         }
+    }
+    let prefixes = extract_json_string_field(manifest_json, "chunkPrefix")?;
+    let [prefix] = prefixes.as_slice() else {
+        return Err(format!(
+            "the manifest names {} vfsTree.chunkPrefix (exactly one is required)",
+            prefixes.len()
+        ));
+    };
+    let rel = prefix
+        .strip_prefix("/assets/")
+        .or_else(|| prefix.strip_prefix('/'))
+        .unwrap_or(prefix);
+    let rel = percent_decode(rel)?;
+    if !rel.ends_with('/') {
+        return Err(format!("vfsTree.chunkPrefix {prefix:?} does not end with /"));
+    }
+    keep.insert(format!("{rel}vfs-index.bin"));
+    for hash in vfs_index_chunk_hashes(vfs_index)? {
+        keep.insert(format!("{rel}{hash}.chk"));
     }
     if keep.len() < 5 {
         return Err(format!(
@@ -1587,7 +1734,8 @@ fn delete_r2_keys(bucket: &str, keys: &[String]) -> Result<(), String> {
 fn prune_stale_r2_assets() -> Result<(), String> {
     let manifest_file = format!("{OUT_APP_DIR}/bundle/raw/ss-Oz/manifest.json");
     let text = fs::read_to_string(&manifest_file).map_err(|e| format!("{manifest_file}: {e}"))?;
-    let keep = manifest_r2_allowlist(&text)?;
+    let vfs_index = fs::read(VFS_INDEX_FILE).map_err(|e| format!("{VFS_INDEX_FILE}: {e}"))?;
+    let keep = manifest_r2_allowlist(&text, &vfs_index)?;
     let remote = list_r2_bucket_keys(R2_BUCKET_NAME)?;
     let stale = stale_r2_keys(&remote, &keep);
     if stale.is_empty() {
@@ -1914,8 +2062,8 @@ mod tests {
         blend2d_fetch_with, build_stats_json, bundle_plan_steps, engine_plan_lines, external_in, external_names,
         external_steps, extra_modules_step, extract_json_string_field, extract_steps, fl_source, lines,
         maintenance_command, manifest_r2_allowlist, percent_decode, place_external_modules, plan, plugins,
-        prune_obj_cache, seed_step, stage_lines, stale_r2_keys, upload_steps, FlSource, Maintenance, Step,
-        EXTRA_GROUPS,
+        prune_obj_cache, seed_step, stage_lines, stale_r2_keys, upload_steps, vfs_index_chunk_hashes, FlSource,
+        Maintenance, Step, EXTRA_GROUPS,
     };
     use std::cell::Cell;
     use std::collections::BTreeSet;
@@ -2037,12 +2185,13 @@ mod tests {
         let Step::RunLines(argv, _) = seed_step() else {
             panic!("the seed step reads one argument per line");
         };
+        let base = argv.len();
         let mut all = argv;
         all.extend(lines(&dir.path("seed.args")).expect("seed.args"));
         let seed = "lift/out-idle1/inputs/install/Plugins/Fruity/Generators/FL Studio Mobile/Installed/flm.dll";
         let tail: Vec<&str> = all[all.len() - 2..].iter().map(String::as_str).collect();
         assert_eq!(tail, ["--lazy", seed]);
-        assert_eq!(all.len(), 2 + fixed.lines().count() + 2);
+        assert_eq!(all.len(), base + fixed.lines().count() + 2);
     }
 
     #[test]
@@ -2310,7 +2459,7 @@ mod tests {
     fn upload_without_prune_stops_after_the_manifest() {
         let full = stage_lines("upload", &upload_steps(true));
         let without = stage_lines("upload", &upload_steps(false));
-        assert_eq!(without[0], "stage upload: 3 step(s)");
+        assert_eq!(without[0], "stage upload: 4 step(s)");
         assert_eq!(without[1..], full[1..full.len() - 1]);
         assert!(!without.iter().any(|line| line.contains("prune")));
     }
@@ -2352,14 +2501,21 @@ mod tests {
             "dllPack": { "url": "/assets/ss-Oz/dll.cccc.sspack" },
             "lazy": [
                 { "url": "/assets/ss-Oz/A%20D%23m.dddd.ogg" }
-            ]
+            ],
+            "vfsTree": {
+                "index": { "url": "/assets/ss-Oz/vfs-index.bin" },
+                "chunkPrefix": "/assets/ss-Oz/",
+                "chunks": 3
+            }
         }"#;
-        let keep = manifest_r2_allowlist(sample).expect("allowlist");
+        let index = vfs_index_sample([&[0xaa; 32], &[0xbb; 32], &[0xcc; 32]]);
+        let keep = manifest_r2_allowlist(sample, &index).expect("allowlist");
         assert!(keep.contains("manifest.json"));
         assert!(keep.contains("ss-Oz/manifest.json"));
         assert!(keep.contains("ss-Oz/build-stats.json"));
         assert!(keep.contains("ss-Oz/engine.aaaa.wasm"));
         assert!(keep.contains("ss-Oz/A D#m.dddd.ogg"));
+        assert!(keep.contains("ss-Oz/vfs-index.bin"));
         let remote = vec![
             "manifest.json".into(),
             "ss-Oz/engine.aaaa.wasm".into(),
@@ -2371,7 +2527,9 @@ mod tests {
             stale_r2_keys(&remote, &keep),
             vec!["ss-Oz/engine.old.wasm", "ss-engine-ci-dead/old.wasm"]
         );
-        assert!(manifest_r2_allowlist("{}").is_err());
+        assert!(manifest_r2_allowlist("{}", &[]).is_err());
+        let without_vfs = r#"{ "seedPack": { "url": "/assets/ss-Oz/seed.bbbb.sspack" } }"#;
+        assert!(manifest_r2_allowlist(without_vfs, &index).is_err());
         let list_json = r#"{"Contents":[{"Key":"a/b\"c.wasm"},{"Key":"d.ogg"}],"NextContinuationToken":"tok1"}"#;
         assert_eq!(
             extract_json_string_field(list_json, "Key").expect("keys"),
@@ -2381,6 +2539,59 @@ mod tests {
             extract_json_string_field(list_json, "NextContinuationToken").expect("tok"),
             vec!["tok1"]
         );
+    }
+
+    /// An FLVFSIX1 v1 index of two streams (one brotli stream of two chunks, one identity stream of one chunk), with no entries.
+    fn vfs_index_sample(hashes: [&[u8; 32]; 3]) -> Vec<u8> {
+        let mut index = b"FLVFSIX1".to_vec();
+        index.extend_from_slice(&1u32.to_le_bytes());
+        index.extend_from_slice(&1u32.to_le_bytes());
+        index.extend_from_slice(&0u32.to_le_bytes());
+        index.extend_from_slice(&0u64.to_le_bytes());
+        index.extend_from_slice(&[2, 0, 0, 1, b'C']);
+        index.extend_from_slice(&[1, b'a', 1, 0x80, 0x80, 0x40, 2, 2]);
+        index.extend_from_slice(hashes[0]);
+        index.extend_from_slice(hashes[1]);
+        index.extend_from_slice(&[1, b'b', 0, 1, 1, 1]);
+        index.extend_from_slice(hashes[2]);
+        index
+    }
+
+    #[test]
+    fn manifest_allowlist_keeps_every_chunk_the_vfs_index_names() {
+        let (a, b, c) = ([0xaa; 32], [0xbb; 32], [0xcc; 32]);
+        let index = vfs_index_sample([&a, &b, &c]);
+        assert_eq!(
+            vfs_index_chunk_hashes(&index).expect("chunks"),
+            vec!["aa".repeat(32), "bb".repeat(32), "cc".repeat(32)]
+        );
+        let manifest = r#"{
+            "engine": { "wasm": { "url": "/assets/ss-Oz/engine.aaaa.wasm" } },
+            "seedPack": { "url": "/assets/ss-Oz/seed.bbbb.sspack" },
+            "dllPack": { "url": "/assets/ss-Oz/dll.cccc.sspack" },
+            "vfsTree": {
+                "index": { "url": "/assets/ss-Oz/vfs-index.bin" },
+                "chunkPrefix": "/assets/ss-Oz/",
+                "chunks": 3
+            }
+        }"#;
+        let keep = manifest_r2_allowlist(manifest, &index).expect("allowlist");
+        assert!(keep.contains("ss-Oz/vfs-index.bin"));
+        assert!(keep.contains(&format!("ss-Oz/{}.chk", "aa".repeat(32))));
+        assert!(keep.contains(&format!("ss-Oz/{}.chk", "bb".repeat(32))));
+        assert!(keep.contains(&format!("ss-Oz/{}.chk", "cc".repeat(32))));
+        let remote = vec![
+            format!("ss-Oz/{}.chk", "dd".repeat(32)),
+            format!("ss-Oz/{}.chk", "cc".repeat(32)),
+        ];
+        assert_eq!(
+            stale_r2_keys(&remote, &keep),
+            vec![format!("ss-Oz/{}.chk", "dd".repeat(32))]
+        );
+        assert!(manifest_r2_allowlist(manifest, &index[..index.len() - 1]).is_err());
+        assert!(manifest_r2_allowlist(manifest, b"NOTVFS").is_err());
+        let two_prefixes = r#"{ "chunkPrefix": "/assets/a/", "x": { "chunkPrefix": "/assets/b/" } }"#;
+        assert!(manifest_r2_allowlist(two_prefixes, &index).is_err());
     }
 
     fn scripted<'a>(

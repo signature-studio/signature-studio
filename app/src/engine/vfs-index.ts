@@ -41,6 +41,8 @@ export interface VfsEntry {
   size?: number;
   /** files only: where the file starts in its stream's logical bytes (the running sum of the earlier files of that stream) */
   offset?: number;
+  /** files only, and only in an index with flags bit 0: SHA-256 (lower-case hex) of the file's bytes */
+  sha256?: string;
 }
 
 export interface VfsIndex {
@@ -195,13 +197,22 @@ export function parseIndex(bytes: Uint8Array, opts: { entries?: boolean } = {}):
     }
     const stream = c.u8(`entry ${e}`),
       size = c.varint(`entry ${e}`);
-    if (flags & 1) c.take(32, `entry ${e}`);
+    const fileSha = flags & 1 ? hex(c.take(32, `entry ${e}`)) : undefined;
     const st = streams[stream];
     if (!st) throw new VfsIndexError(`file ${path} names stream ${stream} of ${ns}`);
     const offset = cursor[stream] as number;
     if (size > st.logical - offset) throw new VfsIndexError(`file ${path} runs past the end of stream ${st.name}`);
     cursor[stream] = offset + size;
-    index.entries.push({ kind: 'file', path, mtimeFt, attrs, stream, size, offset });
+    index.entries.push({
+      kind: 'file',
+      path,
+      mtimeFt,
+      attrs,
+      stream,
+      size,
+      offset,
+      ...(fileSha !== undefined ? { sha256: fileSha } : {}),
+    });
     seenFiles++;
   }
   if (seenDirs !== nd || seenFiles !== nf)

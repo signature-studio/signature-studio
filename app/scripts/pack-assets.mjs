@@ -12,6 +12,9 @@
 //   engine's root (the file name). Nothing names a lazy file by default: the start-up downloads are the same as before.
 //   --lazy-file SRC=PATH (repeatable, Issue #1315): any other file that the page downloads after the engine has started, SRC on the disk and PATH under the engine's root (for example
 //   seed/<host path> for a file that pack-seed.mjs --lazy leaves out of the seed pack). Named as --lazy-dll is; `name` is the file name of PATH. The DLL lazy files come first in the manifest's order.
+//   --lazy-tree DIR (required; decision 0314, L-127): the lazy install tree that pack-lazy-tree.mjs packed in DIR. Its index goes to raw/<KEY_PREFIX>/vfs-index.bin (identity),
+//   its chunk objects to br/<KEY_PREFIX>/<sha256>.chk (brotli streams, Content-Encoding br) and raw/<KEY_PREFIX>/<sha256>.chk (identity streams). The objects sit in the same
+//   directories as the other bundle files (br/<KEY_PREFIX>/ and raw/<KEY_PREFIX>/): the boot gate stages a bundle's subdirectories recursively (tools/boot-check/stage-assets.mjs). The manifest names them under `vfsTree`.
 //
 // The layout is the bucket's: br/<KEY_PREFIX>/<file> is each of the four files brotli-compressed, to be uploaded under the key <KEY_PREFIX>/<file> with Content-Encoding br;
 // raw/<KEY_PREFIX>/manifest.json is the manifest (no encoding). SHA256SUMS lists every file of the directory. Nothing else is written.
@@ -26,29 +29,7 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { isMainThread, parentPort, threadId, Worker } from 'node:worker_threads';
 import zlib from 'node:zlib';
-
-const INCOMPRESSIBLE_EXTS = new Set([
-  'ogg',
-  'flac',
-  'wv',
-  'mp3',
-  'mp4',
-  'm4a',
-  'aac',
-  'opus',
-  'png',
-  'jpg',
-  'jpeg',
-  'webp',
-  'avif',
-  'gif',
-  'zip',
-  'gz',
-  'zst',
-  'br',
-  '7z',
-  'xz',
-]);
+import { INCOMPRESSIBLE_EXTS } from './pack-lazy-tree.mjs';
 
 const sha256File = (f) =>
   new Promise((res, rej) => {
@@ -328,7 +309,7 @@ if (!isMainThread) {
         : path.resolve(cacheArg ?? path.join(path.dirname(out), '.br-cache'));
     const jobs = Math.max(1, Number(args.jobs ?? os.availableParallelism()));
 
-    for (const k of ['name', 'version', 'engine-wasm', 'seed-pack', 'dll-dir', 'host-files', 'args'])
+    for (const k of ['name', 'version', 'engine-wasm', 'seed-pack', 'dll-dir', 'host-files', 'args', 'lazy-tree'])
       if (!args[k]) throw new Error(`--${k} is required`);
     const { name, version, description } = args;
     const wasmSrc = path.resolve(args['engine-wasm']);
@@ -411,6 +392,7 @@ if (!isMainThread) {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
 
+    let vfsSummary = null;
     const wasm = emitted[wasmIdx].ref;
     const options = {
       root: args.root ?? '/data',
@@ -430,6 +412,43 @@ if (!isMainThread) {
     const dllPack = { ...emitted[dllIdx].ref, format: 'sspack1' };
     const lazy = lazyMeta.map((m) => ({ name: m.name, path: m.path, ...emitted[m.idx].ref }));
 
+    // decision 0314 (L-127): the lazy install tree that pack-lazy-tree.mjs packed before the seed pack (the seed list names its index). The objects are copied as they are:
+    // the brotli ones to br/ (Content-Encoding br), the identity ones to raw/, and the index to raw/ (identity).
+    const treeDir = path.resolve(args['lazy-tree']);
+    const tree = JSON.parse(fs.readFileSync(path.join(treeDir, 'tree.json'), 'utf8'));
+    const indexBytes = fs.readFileSync(path.join(treeDir, 'index.bin'));
+    const indexSha = crypto.createHash('sha256').update(indexBytes).digest('hex');
+    if (indexSha !== tree.index.sha256 || indexBytes.length !== tree.index.size)
+      throw new Error(`${treeDir}: index.bin is not the index that tree.json names`);
+    const vfsRawDir = path.join(out, 'raw', prefix);
+    const vfsBrDir = path.join(out, 'br', prefix);
+    let copied = 0;
+    for (const dir of [vfsBrDir, vfsRawDir]) {
+      if (!fs.existsSync(dir)) continue;
+      for (const old of fs.readdirSync(dir)) if (/^[0-9a-f]{64}\.chk$/.test(old)) fs.rmSync(path.join(dir, old));
+    }
+    for (const [from, to] of [
+      [path.join(treeDir, 'br'), vfsBrDir],
+      [path.join(treeDir, 'raw'), vfsRawDir],
+    ]) {
+      if (!fs.existsSync(from)) continue;
+      fs.mkdirSync(to, { recursive: true });
+      for (const f of fs.readdirSync(from)) {
+        if (!/^[0-9a-f]{64}\.chk$/.test(f)) throw new Error(`${path.join(from, f)}: not a chunk object`);
+        fs.copyFileSync(path.join(from, f), path.join(to, f));
+        copied++;
+      }
+    }
+    if (copied !== tree.chunks) throw new Error(`${treeDir}: ${copied} chunk objects, tree.json names ${tree.chunks}`);
+    fs.mkdirSync(vfsRawDir, { recursive: true });
+    fs.writeFileSync(path.join(vfsRawDir, 'vfs-index.bin'), indexBytes);
+    const vfsTree = {
+      index: { url: urlBase + 'vfs-index.bin', size: indexBytes.length, sha256: indexSha, compression: 'identity' },
+      chunkPrefix: urlBase,
+      chunks: copied,
+    };
+    vfsSummary = `  vfs tree     ${tree.files} files, ${tree.dirs} dirs, ${tree.logicalBytes} B, ${copied} chunk objects, index ${indexBytes.length} B (${treeDir})`;
+
     const manifest = {
       schema: 1,
       bundle: { name, version, ...(description ? { description } : {}) },
@@ -443,6 +462,7 @@ if (!isMainThread) {
       seedPack,
       dllPack,
       lazy,
+      vfsTree,
     };
     const v = validateManifest(manifest);
     if (!v.ok) throw new Error('the manifest this script built is invalid:\n' + formatErrors(v.errors));
@@ -483,6 +503,7 @@ if (!isMainThread) {
     console.log(`  dll pack     ${dllPack.size} B  sha256 ${dllPack.sha256}  ${dllFiles.length} files`);
     for (const l of lazy)
       console.log(`  lazy         ${l.size} B  sha256 ${l.sha256}  ${l.name} (after the engine starts)`);
+    if (vfsSummary) console.log(vfsSummary);
     console.log(
       `  upload       ${path.join(out, 'br')} (Content-Encoding br) and ${path.join(out, 'raw')} (manifest.json); nothing was uploaded`,
     );

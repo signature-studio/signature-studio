@@ -1321,8 +1321,8 @@ struct SimplePreset {
 
 /// Indexes `resources/System/Config/Thumbnails/*.png` by lowercase plugin name stem, so a Favorite of `Plugin database (simple)` that has
 /// no `.png` of its own still ships the authentic Plugin Picker thumbnail.
-/// Checks both `host_dir` (`lift/out-app/host`) and `host_extra_dir` (`lift/out-app/host-extra`, where CI
-/// extracts `ci/resources-prefixes.txt`), returning `(host_rel_or_empty, full_src_path)`.
+/// Checks both `host_dir` (`lift/out-app/host`) and `host_extra_dir` (`lift/out-app/host-extra`: the whole expanded installer tree under `resources/`,
+/// checked against its MANIFEST.tsv), returning `(host_rel_or_empty, full_src_path)`.
 fn scan_config_thumbnails(
     host_dir: &str,
     host_extra_dir: &str,
@@ -1354,7 +1354,7 @@ fn scan_config_thumbnails(
 }
 
 /// Stages a file of the installer's resources (`rel`, relative to the extraction root) for the host tree: the file of `host_dir`, or else the
-/// file of `host_extra_dir` (CI extracts `ci/resources-prefixes.txt` there), copied under PLUGIN_DB_HOST so that the seed pack reads it from
+/// file of `host_extra_dir` (the expanded tree of CI, see scan_config_thumbnails), copied under PLUGIN_DB_HOST so that the seed pack reads it from
 /// `host_dir`. Returns the path relative to `host_dir`, or `None` when neither tree has the file.
 fn host_resource(rel: &str, host_dir: &str, host_extra_dir: &str) -> Result<Option<String>, String> {
     if Path::new(host_dir).join(rel).is_file() {
@@ -2050,6 +2050,28 @@ mod tests {
             include_str!("../../../harness/hyb/hyb-args.tsv"),
         ] {
             assert!(!fixed.contains("elastique_x64"));
+        }
+    }
+
+    /// Issue #2020: the lifted DLLs that the installer keeps in Shared\ route by path (modules.tsv column 5 names the suffix; the link's realmod path
+    /// table, ss_load.c step 1). The install tree is mounted at the start, so a load of Shared\<name> without the route finds the original x64 file in
+    /// the volume and fails as unlifted (QuickFontCache: "Failed to load QuickFontCache").
+    #[test]
+    fn the_shared_dlls_route_by_path_to_their_realmods() {
+        let modules = include_str!("../../../harness/b2d2/modules.tsv");
+        for name in [
+            "dsp_ippv2_x64.dll",
+            "blend2d.dll",
+            "quickfontcache_x64.dll",
+            "freetype_x64.dll",
+            "iltools_x64.dll",
+        ] {
+            let suffix = format!("shared/{name}");
+            let routed = modules.lines().any(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                f.first() == Some(&name) && f.get(4) == Some(&suffix.as_str())
+            });
+            assert!(routed, "{name} has no path route {suffix} in modules.tsv");
         }
     }
 

@@ -23,8 +23,8 @@ import {
   type ChunkDirectory,
   type ChunkStore,
 } from '../../src/engine/chunk-store.ts';
-import { HostFiles, HostFilesUnsupported, installHostFiles } from '../../src/engine/hostfiles.ts';
-import { mountLazyTree } from '../../src/engine/lazy-tree.ts';
+import { HostFiles, installHostFiles } from '../../src/engine/hostfiles.ts';
+import { mountLazyTree, vfsSeedRoot } from '../../src/engine/lazy-tree.ts';
 import { XmodLoader } from '../../src/engine/xmod.ts';
 import { parseIndex, VfsIndexError, type VfsIndex } from '../../src/engine/vfs-index.ts';
 import {
@@ -589,11 +589,12 @@ describe('HostFiles: lazy streams are persistent host files read with pread', ()
     return { mem, files, sc, u8, dv, str, iov };
   }
 
-  it('openat + fd_pread across a chunk boundary; the index is an ordinary file that release() takes away, the streams stay', () => {
+  it("openat + fd_pread across a chunk boundary; the tree adds its streams only (the index is the seed pack's file), and the streams stay after release()", () => {
     const r = rig();
     const client = new SyncDirClient(dir, idx.streams);
     const m = mountLazyTree(r.files, '/data/seed', g.index, client);
-    expect(m.paths).toEqual(['/data/seed/vfs/index.bin', '/data/seed/vfs/small-bin', '/data/seed/vfs/large-pcm']);
+    expect(m.paths).toEqual(['/data/seed/vfs/small-bin', '/data/seed/vfs/large-pcm']);
+    expect(r.files.has('/data/seed/vfs/index.bin')).toBe(false);
     const fd = r.sc.__syscall_openat!(-100, r.str(100, '/data/seed/vfs/large-pcm'), 0, 0) as number;
     expect(fd).toBeGreaterThanOrEqual(3);
     expect(r.sc.fd_pread!(fd, r.iov(200, [[1000, 100]]), 1, 4090n, 600)).toBe(0);
@@ -607,17 +608,13 @@ describe('HostFiles: lazy streams are persistent host files read with pread', ()
     expect(r.sc.__syscall_stat64!(r.str(100, '/data/seed/vfs/large-pcm'), 800)).toBe(0);
     expect(r.dv.getBigInt64(824, true)).toBe(18192n);
     r.files.release();
-    // after the first idle: the stream is still there and readable from a descriptor opened before and by a new open; the index is not
+    // after the first idle: the stream is still there and readable from a descriptor opened before and by a new open
     expect(r.sc.fd_pread!(fd, r.iov(200, [[1200, 8]]), 1, 0n, 600)).toBe(0);
     expect(
       Buffer.compare(Buffer.from(r.u8.subarray(1200, 1208)), Buffer.from((g.streams[1] as Uint8Array).subarray(0, 8))),
     ).toBe(0);
     const fd2 = r.sc.__syscall_openat!(-100, r.str(100, '/data/seed/vfs/small-bin'), 0, 0) as number;
     expect(fd2).toBeGreaterThanOrEqual(3);
-    expect(() => r.sc.__syscall_openat!(-100, r.str(100, '/data/seed/vfs/index.bin'), 0, 0)).toThrow(
-      HostFilesUnsupported,
-    );
-    expect(r.files.has('/data/seed/vfs/index.bin')).toBe(false);
     expect(r.sc.__syscall_stat64!(r.str(100, '/data/seed/vfs'), 800)).toBe(0); // the directory is still there
     expect(r.sc.__syscall_stat64!(r.str(100, '/data/seed/nothing'), 800)).toBe(-ENOENT);
   });
@@ -648,11 +645,22 @@ describe('HostFiles: lazy streams are persistent host files read with pread', ()
   });
 });
 
+describe("vfsSeedRoot: the tree lies under the engine's SS_VFS_SEED_ROOT, not under the file root", () => {
+  it('is the variable of the engine environment, an absolute directory', () => {
+    expect(vfsSeedRoot({ SS_VFS_SEED_ROOT: '/data/seed', SS_CALL_FRUITY: '1' })).toBe('/data/seed');
+  });
+
+  it('is refused when it is unset or relative (the streams could not be found where the seed list opens them)', () => {
+    expect(() => vfsSeedRoot({})).toThrow(/SS_VFS_SEED_ROOT/);
+    expect(() => vfsSeedRoot({ SS_VFS_SEED_ROOT: 'seed' })).toThrow(/SS_VFS_SEED_ROOT/);
+  });
+});
+
 describe('the lazy tree on the OS workers: the sync descriptor is posted to them as it is', () => {
   it('a loader with a tree gives a descriptor that structuredClone (postMessage) accepts: the engine thread client, which holds a function, is not sent', () => {
     const shared = makeChunkIoShared(16);
     const client = new SabChunkClient(shared, { beforeWait: () => {} });
-    const tree = { index: new Uint8Array(0), shared, client };
+    const tree = { root: '/data/seed', index: new Uint8Array(0), shared, client };
     const loader = new XmodLoader(
       '/data',
       [],
@@ -665,7 +673,8 @@ describe('the lazy tree on the OS workers: the sync descriptor is posted to them
     );
     const desc = loader.getSyncDescriptor();
     const copy = structuredClone(desc);
-    expect(Object.keys(copy.vfs ?? {}).sort()).toEqual(['index', 'shared']);
+    expect(Object.keys(copy.vfs ?? {}).sort()).toEqual(['index', 'root', 'shared']);
+    expect(copy.vfs?.root).toBe('/data/seed');
     expect(copy.vfs?.shared.ctrl).toBeInstanceOf(SharedArrayBuffer);
     expect(copy.vfs?.shared.data).toBeInstanceOf(SharedArrayBuffer);
   });
