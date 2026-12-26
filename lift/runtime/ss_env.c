@@ -796,7 +796,7 @@ void ss_imp__purecall(void)
     ss_stop("_purecall", "a pure virtual function is called: the run stops here");
 }
 
-/* Issue #3093: the stop line of a throw names the thrown type. The type is read as __RTDynamicCast reads it (ss_crt_vital.c): vtable[-1] of the
+/* Issue #3093: the stop line of a throw names the thrown type. The type is read as __RTtypeid reads it (ss_vcruntime.c): vtable[-1] of the
  * exception object is the Complete Object Locator (signature 1, the x64 layout), and its pTypeDescriptor gives the name ".?AV<class>@@" 0x10 bytes past the
  * descriptor's start. A guest address is read only when the probe ss_guest_readable accepts it (guest_read_ok, ss_thread.c), so a NULL or wild pointer
  * gives no name. */
