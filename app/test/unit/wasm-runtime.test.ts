@@ -164,6 +164,76 @@ function makeWideMemModule(minPages: number, maxPages: number): WebAssembly.Modu
   );
 }
 
+// Module whose __wasm_call_ctors calls the runtime's JSPI suspend import ss_js_coop_futex_wait (a constructor that waits on a lock); main returns 0
+function makeCtorSuspendModule(): WebAssembly.Module {
+  const ctorBody = [0, 0x41, 0x00, 0x41, 0x00, 0x42, 0x00, 0x10, 0x00, 0x1a, 0x0b];
+  const mainBody = [0, 0x41, 0x00, 0x0b];
+  return new WebAssembly.Module(
+    new Uint8Array([
+      0,
+      0x61,
+      0x73,
+      0x6d,
+      1,
+      0,
+      0,
+      0,
+      ...sec(1, [3, 0x60, 3, 0x7f, 0x7f, 0x7e, 1, 0x7f, 0x60, 0, 0, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
+      ...sec(2, [
+        2,
+        ...str('env'),
+        ...str('memory'),
+        0x02,
+        0x03,
+        2,
+        4,
+        ...str('env'),
+        ...str('ss_js_coop_futex_wait'),
+        0x00,
+        0,
+      ]),
+      ...sec(3, [2, 1, 2]),
+      ...sec(7, [2, ...str('__wasm_call_ctors'), 0, 1, ...str('__main_argc_argv'), 0, 2]),
+      ...sec(10, [2, ...u32(ctorBody.length), ...ctorBody, ...u32(mainBody.length), ...mainBody]),
+    ]),
+  );
+}
+
+// Module whose malloc calls the runtime's JSPI suspend import ss_js_coop_futex_wait (an allocation that waits on a lock); main returns 0. run() allocates the argv block through malloc before main (issue #3202)
+function makeMallocSuspendModule(): WebAssembly.Module {
+  const mallocBody = [0, 0x41, 0x00, 0x41, 0x00, 0x42, 0x00, 0x10, 0x00, 0x1a, 0x41, 0x10, 0x0b];
+  const mainBody = [0, 0x41, 0x00, 0x0b];
+  return new WebAssembly.Module(
+    new Uint8Array([
+      0,
+      0x61,
+      0x73,
+      0x6d,
+      1,
+      0,
+      0,
+      0,
+      ...sec(1, [3, 0x60, 3, 0x7f, 0x7f, 0x7e, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f]),
+      ...sec(2, [
+        2,
+        ...str('env'),
+        ...str('memory'),
+        0x02,
+        0x03,
+        2,
+        4,
+        ...str('env'),
+        ...str('ss_js_coop_futex_wait'),
+        0x00,
+        0,
+      ]),
+      ...sec(3, [2, 1, 2]),
+      ...sec(7, [2, ...str('__main_argc_argv'), 0, 1, ...str('malloc'), 0, 2]),
+      ...sec(10, [2, ...u32(mainBody.length), ...mainBody, ...u32(mallocBody.length), ...mallocBody]),
+    ]),
+  );
+}
+
 function makeRuntime(overrides: Partial<ConstructorParameters<typeof WasmRuntime>[0]> = {}) {
   const out: string[] = [];
   const err: string[] = [];
@@ -217,6 +287,20 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     expect(rc).toBe(0);
     // Verify bytes 0..15 were never scribbled with Emscripten's "emsc" stack cookie
     expect([...new Uint8Array(memory.buffer, 0, 16)]).toEqual(Array.from({ length: 16 }, () => 0));
+  });
+
+  it('runs the constructors under WebAssembly.promising, so a constructor can suspend as main can (issue #3202)', async () => {
+    if (!hasJspi()) return;
+    const { rt, attachRefs } = makeRuntime();
+    await attachRefs(makeCtorSuspendModule());
+    await expect(rt.run()).resolves.toBe(0);
+  });
+
+  it('allocates the argv block under WebAssembly.promising, so malloc can suspend before main (issue #3202)', async () => {
+    if (!hasJspi()) return;
+    const { rt, attachRefs } = makeRuntime();
+    await attachRefs(makeMallocSuspendModule());
+    await expect(rt.run()).resolves.toBe(0);
   });
 
   it('implements WASI fd_write line buffering on stdout/stderr, environ_*, clock_time_get, and proc_exit', async () => {

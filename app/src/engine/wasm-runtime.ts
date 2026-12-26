@@ -356,6 +356,13 @@ export class WasmRuntime {
     return directEntry('malloc', () => fn(size >>> 0) >>> 0);
   }
 
+  /** Issue #3202: the allocation made before main runs under WebAssembly.promising, as the stack init and the constructors do (a Suspending import reached from malloc would throw SuspendError on a direct call). */
+  private async callMallocPromising(size: number): Promise<number> {
+    const fn = this.exports().malloc as ((n: number) => number) | undefined;
+    if (typeof fn !== 'function') throw new Error('wasm-runtime: export malloc is missing');
+    return (await wrapPromising(fn)(size >>> 0)) >>> 0;
+  }
+
   private stackRestore(sp: number): void {
     const ex = this.exports();
     const fn = ex._emscripten_stack_restore as ((p: number) => void) | undefined;
@@ -510,10 +517,10 @@ export class WasmRuntime {
   async run(): Promise<number> {
     const ex = this.exports();
     const stackInit = ex.emscripten_stack_init as (() => void) | undefined;
-    if (typeof stackInit === 'function') stackInit();
-
     const ctors = ex.__wasm_call_ctors as (() => void) | undefined;
-    if (typeof ctors === 'function') ctors();
+    // Pre-main code is entered from JS outside any promising frame, so a Suspending import it reaches would throw SuspendError: it runs under promising, as main does.
+    if (typeof stackInit === 'function') await wrapPromising(stackInit)();
+    if (typeof ctors === 'function') await wrapPromising(ctors)();
 
     // Bare wasm-ld fallback when libc-mt's _emscripten_init_main_thread_js was not invoked by ctors.
     if (!this.tlsInitialized && typeof ex.__wasm_init_tls === 'function') {
@@ -522,9 +529,9 @@ export class WasmRuntime {
       const tlsSize = sizeGlobal instanceof WebAssembly.Global ? Number(sizeGlobal.value) >>> 0 : 0;
       const tlsAlign = alignGlobal instanceof WebAssembly.Global ? Math.max(16, Number(alignGlobal.value) >>> 0) : 16;
       if (tlsSize > 0) {
-        const raw = this.callMalloc(tlsSize + tlsAlign);
+        const raw = await this.callMallocPromising(tlsSize + tlsAlign);
         const aligned = ((raw + tlsAlign - 1) & ~(tlsAlign - 1)) >>> 0;
-        (ex.__wasm_init_tls as (p: number) => void)(aligned);
+        await wrapPromising(ex.__wasm_init_tls as (p: number) => void)(aligned);
         this.tlsInitialized = true;
       }
     }
@@ -543,12 +550,12 @@ export class WasmRuntime {
     let argc = 0;
     let argvPtr = 0;
     if (hasAlloc) {
-      const allocArg = (n: number): number =>
-        typeof stackAlloc === 'function' ? stackAlloc(n) >>> 0 : this.callMalloc(n);
-      argvPtr = allocArg((argvList.length + 1) * 4);
+      const allocArg = async (n: number): Promise<number> =>
+        typeof stackAlloc === 'function' ? stackAlloc(n) >>> 0 : await this.callMallocPromising(n);
+      argvPtr = await allocArg((argvList.length + 1) * 4);
       for (let i = 0; i < argvList.length; i++) {
         const encoded = this.enc.encode(`${argvList[i]}\0`);
-        const p = allocArg(encoded.length);
+        const p = await allocArg(encoded.length);
         const { u8, dv } = this.views();
         u8.set(encoded, p);
         dv.setUint32(argvPtr + i * 4, p, true);

@@ -10,7 +10,10 @@ import {
   type EngineHost,
 } from '../../src/engine/sig-engine.ts';
 import { hostPackFromBytes } from '../../src/engine/hostfiles.ts';
+import { IdleDriver } from '../../src/engine/idle-driver.ts';
+import { hasJspi } from '../../src/engine/jspi.ts';
 import { StorageNotice } from '../../src/engine/storage-notice.ts';
+import { IN } from '../../src/input/events.ts';
 
 const u32 = (v: number): number[] => {
   const out: number[] = [];
@@ -148,6 +151,156 @@ const packs = () => {
 const assets = async (bytes: Uint8Array = MIN_ENGINE): Promise<EngineAssets> => ({
   module: await WebAssembly.compile(bytes as BufferSource),
   ...packs(),
+});
+
+/** Both entries read a window view. Model its contended class lock with an
+ * atomic.wait32 (the runtime lock) or the old cooperative JSPI wait. */
+function idleEntryModule(cooperative: boolean): Uint8Array {
+  const exp = (name: string, idx: number) => [...str(name), 0, idx];
+  const enter = (result: number) => [
+    0,
+    0x41,
+    0,
+    0x41,
+    2,
+    0x42,
+    0xc0,
+    0x84,
+    0x3d, // wait(0, 2, 1_000_000 ns)
+    ...(cooperative ? [0x10, 1] : [0xfe, 1, 2, 0]), // call 1 or memory.atomic.wait32 align=4 offset=0
+    0x1a,
+    0x41,
+    result,
+    0x0b,
+  ];
+  const bodies = [
+    [0, 0x44, ...Array<number>(8).fill(0), 0x44, ...Array<number>(8).fill(0), 0x10, 0, 0xaa, 0x0b],
+    enter(1),
+    enter(32),
+    [0, 0x0b],
+  ]; // main returns i32.trunc_f64_s(idle(0, 0))
+  return new Uint8Array([
+    0,
+    0x61,
+    0x73,
+    0x6d,
+    1,
+    0,
+    0,
+    0,
+    ...sec(
+      1,
+      [
+        6, 0x60, 2, 0x7c, 0x7c, 1, 0x7c, 0x60, 3, 0x7f, 0x7f, 0x7e, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 4,
+        0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 1, 0x7f, 0x60, 0, 0,
+      ],
+    ),
+    ...sec(2, [
+      3,
+      ...str('env'),
+      ...str('ss_idle_wait'),
+      0,
+      0,
+      ...str('env'),
+      ...str('ss_js_coop_futex_wait'),
+      0,
+      1,
+      ...str('env'),
+      ...str('memory'),
+      2,
+      3,
+      2,
+      4,
+    ]),
+    ...sec(3, [4, 2, 3, 4, 5]),
+    ...sec(7, [
+      9,
+      ...exp('__main_argc_argv', 2),
+      ...exp('ss_g3_mouse', 3),
+      ...exp('ss_g3_key', 3),
+      ...exp('ss_g3_text', 3),
+      ...exp('ss_g3_clock_to', 5),
+      ...exp('ss_desk_scene', 4),
+      ...exp('ss_desk_scene_mode', 5),
+      ...exp('ss_desk_compose', 4),
+      ...exp('ss_desk_resync', 5),
+    ]),
+    ...sec(10, [bodies.length, ...bodies.flatMap((b) => [...u32(b.length), ...b])]),
+  ]);
+}
+
+describe.skipIf(!hasJspi())('synchronous host re-entry during the guest JSPI idle wait (#3202)', () => {
+  const move = { k: 'mouse', kind: IN.MOVE, x: 10, y: 20, data: 0 } as const;
+
+  it.each([false, true])(
+    'presents the scene and injects a contended mouse event (already queued: %s)',
+    async (queued) => {
+      const { h } = host();
+      const eng = await SigEngine.create(
+        manifest(),
+        {
+          ...(await assets(idleEntryModule(false))),
+          memoryOptions: { initial: 2, maximum: 4, shared: true },
+        },
+        h,
+      );
+      let driver: IdleDriver;
+      let scene = 0;
+      h.idle = (n, now, next) => {
+        Atomics.store(new Int32Array(eng.memory!.buffer), 0, 2);
+        scene = eng.deskApi!.scene!();
+        driver = new IdleDriver(eng.inputApi!, {
+          deliver: (code) => eng.deliver(code),
+          now: () => 0,
+          setTimer: () => null,
+          clearTimer: () => {},
+        });
+        if (queued) driver.submit(move, 1, 0); // apply synchronously inside fleIdleWait
+        driver.onIdle(n, now, next);
+        if (!queued) queueMicrotask(() => driver.submit(move, 1, 0)); // apply after guest is already suspended
+      };
+      expect(await eng.run()).toEqual({ kind: 'returned', code: null });
+      expect(scene).toBe(32);
+      expect(driver!.stats).toMatchObject({ injected: 1, rejected: 0 });
+    },
+  );
+
+  it.each(['mouse', 'scene'])(
+    'reproduces a SuspendError when the %s entry uses the old cooperative wait',
+    async (entry) => {
+      const { h } = host();
+      const eng = await SigEngine.create(
+        manifest(),
+        {
+          ...(await assets(idleEntryModule(true))),
+          memoryOptions: { initial: 2, maximum: 4, shared: true },
+        },
+        h,
+      );
+      let entryError: unknown;
+      h.idle = (n, now, next) => {
+        Atomics.store(new Int32Array(eng.memory!.buffer), 0, 2);
+        try {
+          if (entry === 'scene') eng.deskApi!.scene!();
+          const driver = new IdleDriver(eng.inputApi!, {
+            deliver: (code) => eng.deliver(code),
+            now: () => 0,
+            setTimer: () => null,
+            clearTimer: () => {},
+          });
+          driver.submit(move, 1, 0);
+          driver.onIdle(n, now, next);
+        } catch (e) {
+          entryError = e;
+          throw e;
+        }
+      };
+      expect(await eng.run()).toMatchObject({ kind: 'trap' });
+      const name = entry === 'scene' ? 'ss_desk_scene' : 'ss_g3_mouse';
+      expect(String(entryError)).toContain('SuspendError: trying to suspend');
+      expect(String(entryError)).toContain(`direct entry: ${name}`);
+    },
+  );
 });
 
 describe('SigEngine: the input exports and the window list (decision 0141)', () => {

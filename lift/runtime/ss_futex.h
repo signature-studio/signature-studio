@@ -1,11 +1,13 @@
 /* Atomic futex spinlock and wait/notify primitives for multi-worker shared WASM linear memory.
- * On wasm32 (ss_thread_wasm.c) OS workers use hardware wait/notify; the cooperative
- * worker may suspend its wait to serve a pthread's OPFS request. Native builds leave them weak NULL. */
+ * Internal locks protect short, non-yielding runtime critical sections, including
+ * those reached by synchronous host calls. Guest waits are separate: on the
+ * cooperative Worker they may suspend to serve a pthread's OPFS request. */
 #pragma once
 
 #include <stdint.h>
 
 int ss_futex_wait32(uint32_t *addr, uint32_t expected, int64_t timeout_ns) __attribute__((weak));
+int ss_futex_wait32_sync(uint32_t *addr, uint32_t expected, int64_t timeout_ns) __attribute__((weak));
 int ss_futex_notify(uint32_t *addr, uint32_t count) __attribute__((weak));
 void ss_os_wake_main(void) __attribute__((weak));
 int ss_xmod_sync(void) __attribute__((weak));
@@ -24,8 +26,8 @@ static inline void ss_spin_lock(uint32_t *lk)
         }
         c = 1u;
         (void)__atomic_compare_exchange_n(lk, &c, 2u, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-        if (ss_futex_wait32) {
-            (void)ss_futex_wait32(lk, 2u, INT64_C(1000000));
+        if (ss_futex_wait32_sync) {
+            (void)ss_futex_wait32_sync(lk, 2u, INT64_C(1000000));
         }
     }
 }
