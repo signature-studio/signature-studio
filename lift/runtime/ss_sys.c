@@ -31,10 +31,12 @@
 #define SS_INFINITE 0xFFFFFFFFu
 
 /* Issue #3266: an OS worker notes each sys import call that it enters (ss_thread_host_note, for the boot-sched line only; no scheduling decision reads it).
+ * Issue #3407: every thread notes the call and its first argument in its own record (ss_thread_sys_note, the same line only).
  * Issue #3393: SS_SYS_HOST opens the host phase of the call; it is closed when the import returns, so the phase is the import's own (a helper that the import calls does not end it). */
 static int ss_sys_host_begin(const char *api)
 {
     if (ss_is_os_worker && ss_thread_host_note) ss_thread_host_note(api);
+    if (ss_thread_sys_note) ss_thread_sys_note(api, R[1]);
     return 0;
 }
 

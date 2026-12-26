@@ -192,6 +192,8 @@ typedef struct {
     uint64_t wall_us;   /* Issue #3030: the whole microseconds of the boot wall clock that this thread had the processor (boot_acct_point), shown by boot_sched_note */
     unsigned depth_max; /* Issue #3030: the deepest callback depth seen at a scheduler point of this thread (boot_acct_point) */
     uint64_t loop_slices; /* Issue #3030: the ss_loop_slice calls of this thread */
+    const char *sys_api; /* Issue #3407: the sys import that this thread entered last (ss_thread_sys_note), NULL before any; shown by boot_sched_note only */
+    uint64_t sys_arg;    /* Issue #3407: the first argument (R[1]) of that call */
 } thr;
 
 static thr T[SS_THREAD_MAX];
@@ -1331,6 +1333,16 @@ void ss_thread_host_note(const char *api)
     os_phase_set(me, OS_PHASE_HOST);
 }
 
+/* Issue #3407: the argument is stored before the name, so a reader that sees the name sees an argument of that call or a later one (diagnostic only). */
+void ss_thread_sys_note(const char *api, uint64_t arg)
+{
+    unsigned me = ss_thread_current();
+
+    if (me >= SS_THREAD_MAX) return;
+    __atomic_store_n(&T[me].sys_arg, arg, __ATOMIC_RELAXED);
+    __atomic_store_n(&T[me].sys_api, api, __ATOMIC_RELEASE);
+}
+
 void ss_thread_host_leave(void)
 {
     unsigned me = ss_thread_current();
@@ -1395,12 +1407,15 @@ static size_t os_wait_label(char *buf, size_t n, uint32_t kind, uint64_t obj, co
     }
 }
 
+/* Issue #3407: the bytes budgeted for one spin entry. The longest entry is 85 bytes: " 255:0x" (7), the pc (16 digits), "(", the longest sys import name (37), ",arg=0x" (7), the argument (16 digits), ")". */
+#define BOOT_SCHED_SPIN_ENTRY 96u
+
 static void boot_sched_note(double now_ms)
 {
-    char list[2048], acct[2048], wait0[400], cs[1024], spin[512], osw[512], oh[1024];
+    char list[2048], acct[2048], wait0[400], cs[1024], spin[SS_THREAD_MAX * BOOT_SCHED_SPIN_ENTRY], osw[512], oh[1024];
     size_t k = 0, a = 0, c = 0, p = 0, q = 0, ohn = 0;
     unsigned char oh_seen[SS_THREAD_MAX] = { 0 };
-    unsigned i;
+    unsigned i, more = 0;
     int paced;
     uint64_t now = now_ticks();
 
@@ -1466,11 +1481,22 @@ static void boot_sched_note(double now_ms)
         }
     }
     if (c == 0) snprintf(cs, sizeof cs, " none");
+    /* Issue #3407: each spinning thread also names the sys import it entered last and that call's first argument (api=none,arg=0x0 before any); the pc alone does not show what it waits for. */
     spin[0] = 0;
-    for (i = 0; i < nthr && p + 32u < sizeof spin; i++) {
+    for (i = 0; i < nthr; i++) {
+        const char *api;
+        uint64_t arg = 0;
+
         if (T[i].state == T_DONE || T[i].slices != 0 || T[i].loop_slices == 0) continue;
-        p += (size_t)snprintf(spin + p, sizeof spin - p, " %u:0x%" PRIx64, i, boot_sched_word(i));
+        if (p + BOOT_SCHED_SPIN_ENTRY >= sizeof spin) {
+            more++;
+            continue;
+        }
+        api = __atomic_load_n(&T[i].sys_api, __ATOMIC_ACQUIRE);
+        if (api) arg = __atomic_load_n(&T[i].sys_arg, __ATOMIC_RELAXED);
+        p += (size_t)snprintf(spin + p, sizeof spin - p, " %u:0x%" PRIx64 "(%s,arg=0x%" PRIx64 ")", i, boot_sched_word(i), api ? api : "none", arg);
     }
+    if (more) p += (size_t)snprintf(spin + p, sizeof spin - p, " +%u more", more);
     if (p == 0) snprintf(spin, sizeof spin, " none");
     osw[0] = 0;
     for (i = 0; i < nthr && q + 96u < sizeof osw; i++) {

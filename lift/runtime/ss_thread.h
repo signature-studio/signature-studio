@@ -240,6 +240,9 @@ void ss_thread_os_wait_end(void) SS_THREAD_REF;
 uint64_t ss_thread_call_pc(void) SS_THREAD_REF;
 /* Issue #3266: an OS worker notes the sys import call that it enters (its name and the return address), for the boot-sched line only; ss_sys.c calls it at the start of each sys import. */
 void ss_thread_host_note(const char *api) SS_THREAD_REF;
+/* Issue #3407: the running thread notes the sys import that it enters and that call's first argument (R[1]) in its own record, for the boot-sched line only; ss_sys.c calls it at the start
+ * of each sys import, on every thread (cooperative or an OS worker). */
+void ss_thread_sys_note(const char *api, uint64_t arg) SS_THREAD_REF;
 /* Issue #3393: the sys import that ss_thread_host_note entered returns (ss_sys.c, through its cleanup scope); an OS worker that is in a blocking JS call (ss_thread_wasm.c) enters and leaves it
  * with ss_thread_js_enter and ss_thread_js_leave. They record the phase of the worker for the boot-sched line only. */
 void ss_thread_host_leave(void) SS_THREAD_REF;

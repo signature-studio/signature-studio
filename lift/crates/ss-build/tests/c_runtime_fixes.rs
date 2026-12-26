@@ -8337,6 +8337,13 @@ fn spin_pc_list(line: &str) -> Option<&str> {
     line.split_once("; spin pc:").map(|(_, tail)| tail)
 }
 
+/// Issue #3407: the entry of thread `index` in a spin list, " <index>:0x<pc>(<api>,arg=0x<arg>)" without its leading space.
+fn spin_entry(tail: &str, index: usize) -> Option<&str> {
+    let start = tail.find(&format!(" {index}:0x"))? + 1;
+    let end = start + tail[start..].find(')')? + 1;
+    Some(&tail[start..end])
+}
+
 /// Issue #3194: a boot-sched line names the holder of a section that the first thread waits for: its index, that it is a coop thread (owner_os=0), its wait kind and object, its pc,
 /// and that the scheduler did not see it ready (ready_ret=-1, the holder sleeps).
 #[test]
@@ -8401,6 +8408,7 @@ fn boot_sched_line_names_a_ready_holder_the_scheduler_can_pick() {
 }
 
 /// Issue #3194: a thread that spins in ss_loop_slice without progress slices (slices=0, loop_slices counted) has its pc in the spin list of the line.
+/// Issue #3407: this harness runs no sys import, so each of those entries names none (api=none,arg=0x0).
 #[test]
 fn boot_sched_line_gives_the_pc_of_each_spinning_thread() {
     let run = run_native_thread_harness_output("boot_sched_spin_pc", "boot-accounting");
@@ -8413,9 +8421,97 @@ fn boot_sched_line_gives_the_pc_of_each_spinning_thread() {
         String::from_utf8_lossy(&run.stdout),
     );
     assert!(
+        boot_sched_lines(&stderr)
+            .iter()
+            .any(|l| spin_pc_list(l).is_some_and(|tail| {
+                (1..=3).all(|i| {
+                    spin_entry(tail, i)
+                        .is_some_and(|e| e.starts_with(&format!("{i}:0x")) && e.ends_with("(none,arg=0x0)"))
+                })
+            })),
+        "no boot-sched line gives the pc of the spinning threads 1 to 3 with no sys import:\n{stderr}",
+    );
+}
+
+/// Issue #3407: a cooperative thread (thread 1, not an OS worker) that entered EnterCriticalSection (the real ss_sys.c is linked) and then spins. Its spin entry names that import
+/// and its first argument (R[1], the section), next to its pc. The section is free, so the call returns at once.
+const C_COOP_SYS_SPIN_HARNESS: &str = r#"
+#include "ss_thread.c"
+#include <stdio.h>
+#include <stdlib.h>
+
+uint64_t R[16];
+ss_eflags FL;
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87;
+
+void ss_imp_InitializeCriticalSection(void);
+void ss_imp_EnterCriticalSection(void);
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); abort(); } } while (0)
+#define CS_SECTION 0x16b6aa8u
+#define CS_SPIN_PC 0x140001234u
+
+static unsigned g_cb_depth = 1u;
+static uint64_t cs_stack[16];
+static uint8_t cs_teb[SS_TEB_SIZE];
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
+void ss_set_last_error(uint32_t code) { (void)code; }
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) { (void)va; (void)rcx; (void)rdx; (void)r8; (void)r9; return 0; }
+unsigned ss_callback_depth(void) { return g_cb_depth; }
+int ss_audio_paced(void) { return 0; }
+
+int main(void)
+{
+    uint64_t lo = (uint64_t)(uintptr_t)cs_stack, hi = lo + sizeof cs_stack;
+
+    memcpy(cs_teb + SS_TEB_STACKLIMIT, &lo, sizeof lo);
+    memcpy(cs_teb + SS_TEB_STACKBASE, &hi, sizeof hi);
+    nthr = 2;
+    T[0].state = T_RUNNING;
+    T[1].state = T_READY;
+    T[1].loop_slices = 1;
+    T[1].teb = cs_teb;
+    T[1].g.r[4] = (uint64_t)(uintptr_t)&cs_stack[8];
+    cs_stack[8] = CS_SPIN_PC;
+    cur = 0;
+    R[1] = CS_SECTION;
+    ss_imp_InitializeCriticalSection();
+    cur = 1;
+    R[1] = CS_SECTION;
+    ss_imp_EnterCriticalSection();
+    CHECK(ss_sys_cs_owner(CS_SECTION) == 1);
+    cur = 0;
+    boot_sched_lines = 0;
+    boot_sched_note(100.0);
+    printf("ok\n");
+    return 0;
+}
+"#;
+
+/// Issue #3407: the spin entry of a cooperative thread names the sys import that it entered last and that call's first argument, next to its pc.
+#[test]
+fn boot_sched_line_names_the_sys_import_a_spinning_coop_thread_entered() {
+    let run = compile_and_run_os_worker_harness("boot_sched_coop_import", C_COOP_SYS_SPIN_HARNESS);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the cooperative spin harness failed (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+    );
+    assert!(
         boot_sched_lines(&stderr).iter().any(|l| spin_pc_list(l)
-            .is_some_and(|tail| { tail.contains(" 1:0x") && tail.contains(" 2:0x") && tail.contains(" 3:0x") })),
-        "no boot-sched line gives the pc of the spinning threads 1 to 3:\n{stderr}",
+            .is_some_and(|tail| tail.starts_with(" 1:0x140001234(EnterCriticalSection,arg=0x16b6aa8);"))),
+        "no boot-sched line names the import that the spinning thread entered:\n{stderr}",
     );
 }
 
