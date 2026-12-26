@@ -3,7 +3,7 @@
  * plus the ten Windows DLL names that decision 0015's investigation measured in FLEngine's literals (psapi riched20 urlmon ws2_32 mswsock iphlpapi wship6 fwpuclnt idndl normaliz). The first version was made by tools/mk-roster.py of decision 0233
  * (the script and tables/wine10-dlls-dir.txt are not in this tree; L-008); the rows are now maintained by hand, sorted, without duplicates;
  * the roster is data, not a branch: ss_load.c asks whether a bare name is one of these (and, for the API sets, whether it has the documented form), nothing else. A name that is here and not a virtual module is a DLL that exists on
- * a real Windows, so "not found" would be untrue for it: the loader stops by name. A name that is not here (a third-party or product DLL) is answered by the search of the volume. */
+ * a real Windows, so "not found" would be untrue for it: the loader answers NULL and ERROR_MOD_NOT_FOUND with one line of the log (Issue #3396). A name that is not here (a third-party or product DLL) is answered by the search of the volume. */
 "acledit.dll",
 "aclui.dll",
 "activeds.dll",

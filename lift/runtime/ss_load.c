@@ -28,13 +28,13 @@
  *     file, so the search ends without a module. Return NULL, last error ERROR_MOD_NOT_FOUND (126, System Error
  *     Codes page; the LoadLibrary pages name no code, so the value is the same decision as for GetModuleHandleW);
  *  2b. an API set contract name ("api-" / "ext-" prefix; decision 0238, api_set_load below): the loader's redirection to the host DLL of the schema (ss_apiset_resolve): the host's handle and one more reference when the host is a virtual module;
- *     a contract that the schema maps to no host fails (NULL, ERROR_MOD_NOT_FOUND); a host that is not a virtual module of this environment stops by name; a contract that the schema lacks goes on like any other bare name (3.);
+ *     a contract that the schema maps to no host fails (NULL, ERROR_MOD_NOT_FOUND); a host that is not a virtual module of this environment fails the same way, with one line of the log (Issue #3396); a contract that the schema lacks goes on like any other bare name (3.);
  *  3. anything else (the DLLs of FLEngine's own plug-ins and tools and any name nobody has measured): the standard search over the virtual volume (decision 0233, search_volume below). No handle is ever
  *     invented: a file of the volume that cannot run fails like a search that finds nothing (NULL, ERROR_MOD_NOT_FOUND; the load is isolated, PIN-04); a search that finds nothing fails like the pages say. (Before decision 0233 this case stopped, and decision
  *     0209's soft stop or decision 0178's SS_LOADLIB_MISSING answered it in an exploration.)
  * A name with a path ('\\', '/' or ':') is load_with_path() below (decision 0233): the search of a full path, or of a relative path appended to
  * the directories of the search order, ends without a module when the virtual volume holds no file there. A name longer than
- * LOAD_NAME_MAX characters, an empty name and a NULL pointer are not defined by the pages and stop. */
+ * LOAD_NAME_MAX characters and a NULL pointer are not defined by the pages and stop; an empty name names no module (decision 0229). */
 
 #define LOAD_NAME_MAX    256u
 #define LOAD_DIR_MAX     32767u
@@ -60,8 +60,9 @@
  * (run 45452762437) took LoadLibraryW 126 for it and then ExitProcess; that was not seen again on main 7fc24d8f (the Balance scene
  * ends engine-idle), so the cause is not confirmed. imm32.dll is virtual module N = 43 now (ss_modules.c), with its seven
  * delay-loaded functions answered as a Windows with no IME does (ss_win.c), so it is taken out of this list. Nothing else is added here: a Windows DLL that decision 0015 does not name (ws2_32,
- * mswsock, psapi, riched20, urlmon, ...) and every plug-in or tool DLL stops the run (case 3 above), because a
- * "does not exist" answer for it would be a claim about the environment that nobody has decided.
+ * mswsock, psapi, riched20, urlmon, ...) is not one that the environment is defined to lack, so it is not in this list: a roster name that is not a virtual module
+ * gets NULL and ERROR_MOD_NOT_FOUND from case 3 with one line of the log (Issue #3396), and a plug-in or tool DLL is answered by the search (case 3 above). The
+ * list answers without a log line, and a "does not exist" answer for a DLL that nobody has decided would be a claim about the environment.
  * (Decision 0088 made avrt.dll and powrprof.dll virtual modules, N = 31, 32; the other ten names it lists, these
  * among them, still stop by name. Decision 0099 made shcore.dll virtual module N = 35 and took it out of this list: the guest's
  * delay-load of shcore!GetProcessDpiAwareness raised 0xc06d007e while shcore.dll was absent; eight names remained. Decision 0118 wall 7 made rpcrt4.dll
@@ -82,7 +83,7 @@ static const char *const ss_load_absent[] = {
 
 /* Decision 0233 (load1, PROVISIONAL, UNOFFICIAL roster): the names of the DLLs that a Windows installation ships (ss_win_dll_roster.inc: the directory names of dlls/ in Wine 10.0 and the ten names of decision 0015's investigation).
  * A bare name that is on the roster and is not a virtual module of this environment is a DLL that exists on a real Windows, so the answer "not found" would be untrue for it, and no
- * handle is invented either: the loader stops by name, as it did before decision 0233. A name that is not on the roster (a product's or a third party's DLL) is answered by the search of the virtual volume. The roster is an input
+ * handle is invented either: the call answers NULL and ERROR_MOD_NOT_FOUND, with one line of the log (Issue #3396; the loader stopped by name until then). A name that is not on the roster (a product's or a third party's DLL) is answered by the search of the virtual volume. The roster is an input
  * of the environment (data), not a branch on a name of the product. Sorted by strcmp (tools/mk-roster.py writes it so; tests/load.rs checks). */
 static const char *const ss_win_dlls[] = {
 #include "ss_win_dll_roster.inc"
@@ -190,7 +191,7 @@ static void read_ansi_name(const char *api, uint64_t p, uint16_t *buf, size_t *n
  *  2. a file of the volume at the full path (or at the relative path under a directory of the search order) is a module file that this run cannot load: native code that was not lifted into the build does not run, and no
  *     handle is invented for it: NULL and ERROR_MOD_NOT_FOUND, logged as load-isolated (the boundary (b) of decision 0233; PIN-04: the run goes on);
  *  3. the base name is a virtual module (kernel32.dll ...) and the folder is one of Windows (C:\Windows, C:\Windows\System32, C:\Windows\SysWOW64): the module is the table's one, so the handle and one more
- *     reference are those of the bare name (#3197); a DLL of the roster that is not a virtual module in such a folder stops by name: neither a handle nor a failure is true for it;
+ *     reference are those of the bare name (#3197); a DLL of the roster that is not a virtual module in such a folder gets NULL and ERROR_MOD_NOT_FOUND with one line of the log (Issue #3396): no handle is invented for it;
  *  4. otherwise the search ends without a module: NULL, ERROR_MOD_NOT_FOUND (the boundary (a)). A full path on another drive than C: ends the same way (the volume has the drive C: only, decision 0018).
  * Forms that the volume does not model stop by name as they did: a UNC or device prefix, a drive-relative name (C:name), a ':' elsewhere. */
 extern int ss_vfs_guest_is_file(const char *api, uint64_t guest) __attribute__((weak));
@@ -311,6 +312,14 @@ static void unlifted_not_found(const char *api, const char *shown, const uint16_
     not_found(api, u, n);
 }
 
+/* a module that this build does not model, and that a Windows installation has (the roster of decision 0233, a host of an API set contract): the call answers as for a module that is not there (PIN-04, Issue #3396),
+ * and the reason is one line of the log */
+static void not_found_why(const char *api, const char *why, const uint16_t *u, size_t n)
+{
+    fprintf(stderr, "load-isolated: %s -> ERROR_MOD_NOT_FOUND\n", why);
+    not_found(api, u, n);
+}
+
 /* 1 when the folder part of u (the units before `base`, the position after the last separator) is C:\Windows, C:\Windows\System32 or C:\Windows\SysWOW64 (the folders where a Windows installation keeps its DLLs; without case, '/' as '\') */
 static int in_windows_dir(const uint16_t *u, size_t base)
 {
@@ -388,8 +397,9 @@ static void load_with_path(const char *api, const uint16_t *u, size_t n)
                 }
             }
             if (on_roster(name)) {
-                snprintf(why, sizeof why, "a path to \"%s\", a DLL that a Windows installation ships (the roster of decision 0233), in a folder of Windows: this environment holds no such file and has no module for it, so neither a handle nor a failure is true (decision 0233)", name);
-                ss_stop(api, why);
+                snprintf(why, sizeof why, "a path to \"%s\", a DLL that a Windows installation ships (the roster of decision 0233), in a folder of Windows: this environment holds no such file and has no module for it, so no handle is invented for it (Issue #3396)", name);
+                not_found_why(api, why, u, n);
+                return;
             }
         }
         /* Synthetic image-codec module ilvideo_x64.dll (loaded by path from Shared\ffmpeg\x64\). */
@@ -416,8 +426,8 @@ static void load_with_path(const char *api, const uint16_t *u, size_t n)
  * gives for a contract is the host's, with one more reference on the host (Wine 10.0, UNOFFICIAL: ntdll/loader.c load_dll -> find_dll_file -> find_apiset_dll replaces the name by the host's path and the module of that path is found / loaded; the schema
  * has no sub-version in its key). Returns 1 when it answered (R[0], the last error), 0 when the name is not a contract of the schema (an "api-" name that the schema lacks is searched as a file like any other bare name, as Wine 10.0 does: find_apiset_dll
  * gives STATUS_APISET_NOT_PRESENT and the file search goes on). A contract that is in the schema and maps to no host fails like an unmapped one: NULL and ERROR_MOD_NOT_FOUND (126 is this file's code for a module that is not there, decision 0015; the pages name
- * none; Wine 10.0 get_apiset_target gives STATUS_DLL_NOT_FOUND, which ntdll/error.h maps to 126). A host that is not a virtual module of this environment stops by name: nobody has said whether that DLL is loaded or what it exports, so neither a handle
- * nor a failure is true. The host's exports are those of the response table under the host's name (GetProcAddress, ss_modules.c). */
+ * none; Wine 10.0 get_apiset_target gives STATUS_DLL_NOT_FOUND, which ntdll/error.h maps to 126). A host that is not a virtual module of this environment answers NULL and ERROR_MOD_NOT_FOUND with one line of the log (Issue #3396): nobody has said whether that DLL is loaded or what it exports, so
+ * no handle is invented for it. The host's exports are those of the response table under the host's name (GetProcAddress, ss_modules.c). */
 static int api_set_load(const char *api, const char *name, const uint16_t *u, size_t n)
 {
     const char *host;
@@ -434,9 +444,9 @@ static int api_set_load(const char *api, const char *name, const uint16_t *u, si
         {
             char why[LOAD_NAME_MAX + 300];
             snprintf(why, sizeof why,
-                     "the API set contract \"%s\" is mapped to the host \"%s\" (the schema of decision 0238, Wine 10.0, UNOFFICIAL) and this environment has no virtual module for that host, so neither a handle nor a failure is true for it",
+                     "the API set contract \"%s\" is mapped to the host \"%s\" (the schema of decision 0238, Wine 10.0, UNOFFICIAL) and this environment has no virtual module for that host, so no handle is invented for it (Issue #3396)",
                      name, host);
-            ss_stop(api, why);
+            not_found_why(api, why, u, n);
         }
         return 1;
     case SS_APISET_NO_HOST:
@@ -513,10 +523,11 @@ static void load_by_name(const char *api, const uint16_t *u, size_t n)
     if (on_roster(name)) {   /* decision 0233: a DLL that Windows ships (roster), that this environment does not model */
         char why[LOAD_NAME_MAX + 260];
         snprintf(why, sizeof why,
-                 "module \"%s\" is not a virtual module and not a name this environment is defined to lack: it is a DLL that a Windows installation ships (the roster of decision 0233), so \"not found\" would be untrue "
-                 "and no handle is invented for it",
+                 "module \"%s\" is not a virtual module and not a name this environment is defined to lack: it is a DLL that a Windows installation ships (the roster of decision 0233), so "
+                 "no handle is invented for it (Issue #3396)",
                  name);
-        ss_stop(api, why);
+        not_found_why(api, why, u, n);
+        return;
     }
     {   /* decision 0233: no module of the build claims the bare name, so "the function uses a standard search strategy" over the volume (search_volume): a file of the volume that this run cannot load fails as a missing one (PIN-04),
          * and a search that ends without a module fails ("If the function cannot find the module, the function fails"; NULL and ERROR_MOD_NOT_FOUND). Replaces decision 0178's exploration switch SS_LOADLIB_MISSING and the

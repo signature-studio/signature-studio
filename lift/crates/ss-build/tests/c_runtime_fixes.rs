@@ -12695,8 +12695,8 @@ fn unlifted_module_on_the_volume_answers_not_found_and_the_run_goes_on() {
 }
 
 /// Issue #3197: LOAD_WITH_ALTERED_SEARCH_PATH (0x8) is answered like 0, and a path to a virtual module in a folder of Windows gives the
-/// module's handle with one more reference, as the bare name does. argv[1] selects the call: none (imm32.dll by its Windows path with 0x8),
-/// "roster" (secur32.dll, a roster DLL that is not a virtual module: stops by name) or "flag" (imm32.dll with 0x1: stops by name).
+/// module's handle with one more reference, as the bare name does. argv[1] selects the call: none (imm32.dll by its Windows path with 0x8)
+/// or "flag" (imm32.dll with 0x1: stops by name). A roster DLL by its path is C_LOAD_NOT_MODELLED_HARNESS (Issue #3396).
 const C_LOAD_ALTERED_PATH_HARNESS: &str = r#"
 #include <stdint.h>
 #include <stdio.h>
@@ -12779,19 +12779,10 @@ static uint64_t table_index(const char *name)
 int main(int argc, char **argv)
 {
     static const char imm_path[] = "C:\\Windows\\System32\\imm32.dll";
-    static const char secur_path[] = "C:\\Windows\\System32\\secur32.dll";
     const char *mode = argc > 1 ? argv[1] : "";
     uint16_t wpath[300];
     uint64_t idx;
 
-    if (strcmp(mode, "roster") == 0) {
-        to_utf16(secur_path, wpath, 300u);
-        R[1] = (uint64_t)(uintptr_t)wpath;
-        R[2] = 0u;
-        R[8] = 0x8u;
-        ss_imp_LoadLibraryExW();
-        return 0;
-    }
     if (strcmp(mode, "flag") == 0) {
         to_utf16(imm_path, wpath, 300u);
         R[1] = (uint64_t)(uintptr_t)wpath;
@@ -12831,27 +12822,150 @@ fn ss_load_altered_search_path_gives_the_handle_of_a_virtual_module_by_its_windo
     );
 }
 
+/// Issue #3396: a name that the page answers and that this build does not model as a virtual module is answered as a module that is not
+/// there (NULL and ERROR_MOD_NOT_FOUND, one line of the log) and the run goes on. The calls: a roster DLL by its bare name (secur32.dll),
+/// the same DLL by its path in a folder of Windows (LOAD_WITH_ALTERED_SEARCH_PATH), and an API set contract whose schema host (sechost.dll)
+/// is not a virtual module. A virtual module (kernel32.dll) loads after them.
+const C_LOAD_NOT_MODELLED_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_modules.h"
+#include "ss_load.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+static uint32_t g_last_err;
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_err = code;
+}
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = ss_w_len(s);
+    uint16_t *out;
+    if (n > maxlen) ss_stop(api, "too long");
+    out = (uint16_t *)malloc((n + 1u) * sizeof(uint16_t));
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof(uint16_t));
+    if (len) *len = n;
+    return out;
+}
+
+void ss_imp_ILVideo_LoadBitmap(void)
+{
+    R[0] = 1u;
+}
+
+static void to_utf16(const char *s, uint16_t *buf, size_t cap)
+{
+    size_t n = strlen(s);
+    CHECK(n + 1u <= cap);
+    for (size_t i = 0; i <= n; i++) buf[i] = (uint16_t)(unsigned char)s[i];
+}
+
+static void expect_not_found(void)
+{
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 126u);
+}
+
+int main(void)
+{
+    static const char secur_path[] = "C:\\Windows\\System32\\secur32.dll";
+    uint16_t wpath[300];
+
+    to_utf16("secur32.dll", wpath, 300u);
+    R[1] = (uint64_t)(uintptr_t)wpath;
+    R[0] = 99u;
+    g_last_err = 0u;
+    ss_imp_LoadLibraryW();
+    expect_not_found();
+
+    to_utf16(secur_path, wpath, 300u);
+    R[1] = (uint64_t)(uintptr_t)wpath;
+    R[2] = 0u;
+    R[8] = 0x8u;
+    R[0] = 99u;
+    g_last_err = 0u;
+    ss_imp_LoadLibraryExW();
+    expect_not_found();
+
+    to_utf16("api-ms-win-downlevel-advapi32-l2-1-0.dll", wpath, 300u);
+    R[1] = (uint64_t)(uintptr_t)wpath;
+    R[0] = 99u;
+    g_last_err = 0u;
+    ss_imp_LoadLibraryW();
+    expect_not_found();
+
+    to_utf16("kernel32.dll", wpath, 300u);
+    R[1] = (uint64_t)(uintptr_t)wpath;
+    R[0] = 0u;
+    ss_imp_LoadLibraryW();
+    CHECK(R[0] != 0u);
+    return 0;
+}
+"#;
+
 #[test]
-fn ss_load_altered_search_path_still_stops_by_name_for_a_roster_dll_that_is_no_virtual_module() {
+fn roster_dll_and_non_virtual_api_set_host_answer_not_found_and_the_run_goes_on() {
     let run = run_linked_c_harness_output(
-        "load_altered_roster",
-        C_LOAD_ALTERED_PATH_HARNESS,
+        "load_not_modelled",
+        C_LOAD_NOT_MODELLED_HARNESS,
         &["ss_load.c", "ss_modules.c"],
         "-O2",
         &[],
         &[],
-        &["roster"],
+        &[],
     );
     let stderr = String::from_utf8_lossy(&run.stderr);
 
     assert!(
-        !run.status.success(),
-        "the call must stop, but the harness ended with {:?}",
+        run.status.success(),
+        "the run must go on after the three answers, but the harness ended with {:?}:\n{stderr}",
         run.status
     );
+    assert_eq!(
+        stderr.matches("load-isolated: ").count(),
+        3,
+        "each of the three answers writes one line of the log:\n{stderr}"
+    );
     assert!(
-        stderr.contains("UNEXPECTED ss_stop(LoadLibraryExW)") && stderr.contains("secur32.dll"),
-        "stderr does not name the stop of secur32.dll:\n{stderr}"
+        stderr.contains("\"secur32.dll\"") && stderr.contains("\"sechost.dll\""),
+        "stderr does not name the roster DLL and the API set host:\n{stderr}"
     );
 }
 
