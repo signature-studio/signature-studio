@@ -529,10 +529,40 @@ fn idx_op(i: &Instruction, r: Register) -> Option<IdxOp> {
 const SIGNED_MIN: i128 = i64::MIN as i128;
 const SIGNED_MAX: i128 = i64::MAX as i128;
 
+/// A gap of a guard chain (issue #3408): an instruction that falls through, writes no flag and does not write the index register `idx`
+/// (`writes_gpr`, implicit writes included). The flags and the index that the guards read are the same with a gap between them.
+fn guard_gap_ok(info: &mut InstructionInfoFactory, i: &Instruction, idx: Register) -> bool {
+    i.flow_control() == FlowControl::Next && i.rflags_modified() == 0 && !writes_gpr(info, i, idx)
+}
+
+/// The nearest instruction in front of `at` that is not a gap (`guard_gap_ok`). The gaps are skipped only down to `MSVC_IDIOM_MAX` bytes
+/// before `jump`; further back the walk ends.
+fn prev_guard_insn<'a>(
+    insns: &'a BTreeMap<u64, Instruction>,
+    at: u64,
+    jump: u64,
+    idx: Register,
+    info: &mut InstructionInfoFactory,
+) -> Option<&'a Instruction> {
+    let mut at = at;
+    loop {
+        let p = prev_insn(insns, at).ok().flatten()?;
+        if !guard_gap_ok(info, p, idx) {
+            return Some(p);
+        }
+        at = p.ip();
+        if jump - at > MSVC_IDIOM_MAX {
+            return None;
+        }
+    }
+}
+
 /// The index range that the guards in front of an inline-table jump allow (issue #3368), read from the closure's instructions.
 /// The chain is walked backwards from the `lea` over signed compare-and-branch guards (`test r,r; jle`, `cmp r,imm; jg`,
-/// `sub r,imm; jg`: any of `jg jge jl jle` with its flag setter right in front of it) and over a `sub r,imm` with no branch
-/// after it; any other instruction ends the walk, so a guard with an instruction between it and its flag setter is not in the chain.
+/// `sub r,imm; jg`: any of `jg jge jl jle` with its flag setter in front of it) and over a `sub r,imm` with no branch after it. Between
+/// two of these instructions, and between the chain and the `lea`, a gap (`guard_gap_ok`: it writes neither a flag nor `r`, so the
+/// flags and the index are those the chain sets) is skipped; any other instruction ends the walk. The skipped gaps lie in
+/// `(start, jump]`, which the caller's check of the branches into that range covers.
 /// Forwards from its first instruction `start`, the range of the index `r` (the jump's index register) is narrowed by each branch on
 /// its fall-through side. The range holds for every way into the jump that enters the chain at `start`. The caller checks after the
 /// closure that no other way enters `(start, jump]`: no branch lands there (`landings_in_idioms`, which sees the direct branches, the
@@ -544,11 +574,12 @@ const SIGNED_MAX: i128 = i64::MAX as i128;
 pub fn inline_guard(insns: &BTreeMap<u64, Instruction>, jmp: &Instruction) -> Option<IndexGuard> {
     let idx = jmp.memory_index();
     let lea = jmp.ip().checked_sub(7)?;
+    let mut info = InstructionInfoFactory::new();
     let mut chain: Vec<Instruction> = Vec::new();
     let mut cur = lea;
-    while let Some(&p) = prev_insn(insns, cur).ok().flatten() {
+    while let Some(&p) = prev_guard_insn(insns, cur, jmp.ip(), idx, &mut info) {
         if p.flow_control() == FlowControl::ConditionalBranch && p.condition_code() != ConditionCode::None {
-            let Some(&q) = prev_insn(insns, p.ip()).ok().flatten() else {
+            let Some(&q) = prev_guard_insn(insns, p.ip(), jmp.ip(), idx, &mut info) else {
                 break;
             };
             if idx_op(&q, idx).is_none() {
