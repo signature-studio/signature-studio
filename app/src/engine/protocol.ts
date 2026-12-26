@@ -4,6 +4,8 @@ import type { Manifest } from '../bundle/manifest.ts';
 import type { RawInput } from '../input/events.ts';
 import type { DriverStats, ResumeWhy } from './idle-driver.ts';
 import type { FileDlgAnswer, FileDlgRequest } from './filedlg.ts';
+import type { CpuLoadHistory } from './guest-cpu-load.ts';
+import type { FrameRateView } from './guest-frame-rate.ts';
 import type { HostFileStats } from './hostfiles.ts';
 import type { LazyFileMeta, LazyShared } from './lazy-file.ts';
 import type { CursorPictureMsg } from './cursor-picture.ts';
@@ -176,6 +178,8 @@ export type FromWorker =
       memBytes?: number;
       /** Issue #1402: the number of DwmFlush calls so far (null: a build without the count) */ dwm?: number | null;
       /** decision 0221: what the engine has asked of its host files so far (a bundle of the current format; the reads all happen before the first idle) */ hostFiles?: HostFileStats;
+      /** what the guest shows in its View FPS and CPU Load fields, read at this idle (only with guest memory; read only) */
+      view?: { frameRate: FrameRateView; cpuLoad: CpuLoadHistory };
       /** decision 0187 (only with ?dedupe=1): rectangles omitted as unchanged / sent, pixels compared */ dedupe?: {
         omitted: number;
         sent: number;

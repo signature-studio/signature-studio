@@ -29,7 +29,7 @@ export function putGuestFrameRate(mem: DataView, fps: number): void {
 }
 
 /** The existing control's UTF-16 caption (WM_SETTEXT), not the FPS counter feeding it. */
-export function readFrameRateCaption(mem: DataView, label: number): string | null {
+export function readFrameRateCaption(mem: DataView, label: number | null): string | null {
   if (!label) return null;
   const text = pointer(mem, label + 0x2a0);
   if (!text || text + 10 > mem.byteLength) return null;
@@ -41,4 +41,25 @@ export function readFrameRateCaption(mem: DataView, label: number): string | nul
     s += String.fromCharCode(ch);
   }
   return null;
+}
+
+export interface FrameRateView {
+  /** the FPS counter (u32); null when the memory does not reach it */
+  count: number | null;
+  /** the View FPS display mode (u8); null when the memory does not reach it */
+  mode: number | null;
+  /** frameRateLabel's address; null when it is not resolved (frameRateLabel gives 0) */
+  label: number | null;
+  caption: string | null;
+}
+
+/** Reads only: the same values the guest's toolbar shows, for the page's idle report. */
+export function readFrameRateView(mem: DataView): FrameRateView {
+  const label = frameRateLabel(mem) || null;
+  return {
+    count: FPS_COUNTER + 4 <= mem.byteLength ? mem.getUint32(FPS_COUNTER, true) : null,
+    mode: VIEW_FPS_MODE < mem.byteLength ? mem.getUint8(VIEW_FPS_MODE) : null,
+    label,
+    caption: readFrameRateCaption(mem, label),
+  };
 }

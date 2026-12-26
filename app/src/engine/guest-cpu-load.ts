@@ -38,3 +38,35 @@ export function cpuLoadCaption(mem: DataView): string | null {
   }
   return null;
 }
+
+const HISTORY_SLOT = 0x193fbb0;
+const HISTORY_NEXT = 0x193fb78;
+
+// a 64-bit value that must fit in 32 bits (the high word is 0), as ss_hle_cpu_load_caption compares it
+function qword(mem: DataView, at: number): number | null {
+  if (at + 8 > mem.byteLength || mem.getUint32(at + 4, true) !== 0) return null;
+  return mem.getUint32(at, true);
+}
+
+export interface CpuLoadHistory {
+  /** the sample count, stored 8 bytes before the history array; null when unreadable */
+  count: number | null;
+  /** the write position: the index of the sample written next; null when unreadable */
+  next: number | null;
+  /** the newest sample (the one before the write position, or the last when that is 0); null unless count > 0 and next < count */
+  sample: number | null;
+  caption: string | null;
+}
+
+/** Reads only: the history the gauge's caption is taken from (ss_hle_cpu_load_caption), for the page's idle report. */
+export function readCpuLoadHistory(mem: DataView): CpuLoadHistory {
+  const history = pointer(mem, HISTORY_SLOT);
+  const count = history >= 0x10008 ? qword(mem, history - 8) : null;
+  const next = HISTORY_NEXT + 4 <= mem.byteLength ? mem.getUint32(HISTORY_NEXT, true) : null;
+  let sample: number | null = null;
+  if (count && next !== null && next < count && history + count * 4 <= mem.byteLength) {
+    const value = mem.getFloat32(history + (next ? next - 1 : count - 1) * 4, true);
+    sample = Number.isFinite(value) ? value : null;
+  }
+  return { count, next, sample, caption: cpuLoadCaption(mem) };
+}
