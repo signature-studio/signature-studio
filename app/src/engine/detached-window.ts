@@ -139,6 +139,8 @@ interface DetachedDesktopHooks {
   remove(lid: number, id: number): void;
   send(ev: DetachedRaw, from: string, meta?: InputMeta, user?: boolean): void;
   cursor(dpr: number): string;
+  /** the engine holds the mouse capture (pointer.ts: the Pointer Lock of a drag) */
+  captured(): boolean;
   warn(e: unknown): void;
 }
 
@@ -286,6 +288,7 @@ export class DetachedDesktop {
         const geometry = this.infos.get(lid) ?? info;
         return { width: geometry.w, height: geometry.h };
       },
+      captured: () => this.hooks.captured(),
       onRaw: (ev, from, meta) => {
         const raw = routeDetached(hwnd, ev);
         if (raw) this.hooks.send(raw, from, meta);

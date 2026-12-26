@@ -89,8 +89,15 @@ describe('the operating-system state the Worker reports (decision 0223)', () => 
       title: '',
       screenW: 2060,
       screenH: 1264,
+      capture: false,
     });
     expect(osStateOf(view([]), '')).toMatchObject({ screenW: 0, screenH: 0 });
+  });
+
+  it('the mouse capture is the capture of any top-level window (issue #3484): a drag of a control holds it', () => {
+    expect(osStateOf(view([win({ title: 'A' }), win({ title: 'B', capture: true })]), '').capture).toBe(true);
+    expect(osStateOf(view([win({ title: 'A' })]), '').capture).toBe(false);
+    expect(osStateOf(view([]), '').capture).toBe(false);
   });
 
   it('every part of the state is part of the key: a change of any one of them is reported', () => {
@@ -112,9 +119,10 @@ describe('the operating-system state the Worker reports (decision 0223)', () => 
       { title: 'B' },
       { screenW: 1921 },
       { screenH: 1081 },
+      { capture: true },
     ])
       keys.add(osStateKey({ ...base, ...o }));
-    expect(keys.size).toBe(7);
+    expect(keys.size).toBe(8);
     expect(osStateKey({ ...base, screenW: 1, screenH: 23 })).not.toBe(osStateKey({ ...base, screenW: 12, screenH: 3 }));
   });
 });

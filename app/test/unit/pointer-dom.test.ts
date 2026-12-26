@@ -664,3 +664,252 @@ describe('attachDesktopInput: the composition and the text the browser inserts (
     expect(raws.map(([r]) => r)).toEqual([{ k: 'key', kind: IN.KDOWN, vk: 0x41, scan: 0x1e, ext: 0x61 * 256 }]); // the unit 'a' the key types
   });
 });
+
+// Pointer Lock for a drag of the left mouse button (issue #3484): the lock is the browser's; the test grants, refuses and ends it as the browser does (a change of the document's pointerLockElement, then pointerlockchange)
+describe('attachDesktopInput: Pointer Lock for a drag of the left mouse button (issue #3484)', () => {
+  // exit 'later': the browser ends a lock it is asked to give back only when the test calls end() (its change event is not synchronous); captured: whether the engine holds the mouse capture
+  function lockRig(refuse?: 'reject' | 'throw', exit: 'now' | 'later' = 'now', captured = true) {
+    const el = new FakeEl();
+    const asks: number[] = [];
+    let exits = 0;
+    let enabled = true;
+    let held = captured;
+    Object.assign(el, {
+      requestPointerLock(): Promise<void> {
+        asks.push(1);
+        if (refuse === 'throw') throw new Error('the element cannot take the lock');
+        return refuse === 'reject' ? Promise.reject(new Error('refused')) : Promise.resolve();
+      },
+    });
+    const doc = docT as unknown as { pointerLockElement: unknown; exitPointerLock(): void };
+    doc.pointerLockElement = null;
+    doc.exitPointerLock = (): void => {
+      exits++;
+      if (exit === 'now' && doc.pointerLockElement) end();
+    };
+    const raws: [RawInput, string][] = [];
+    const h = attachDesktopInput(el as unknown as HTMLElement, {
+      enabled: () => enabled,
+      onRaw: (r, from) => raws.push([r, from]),
+      rect: () => rect,
+      captured: () => held,
+    });
+    function change(): void {
+      docT.dispatchEvent(new Event('pointerlockchange'));
+    }
+    function grant(): void {
+      doc.pointerLockElement = el;
+      change();
+    }
+    function end(): void {
+      doc.pointerLockElement = null;
+      change();
+    }
+    return {
+      el,
+      h,
+      asks,
+      raws,
+      grant,
+      end,
+      exits: (): number => exits,
+      setEnabled: (v: boolean): void => {
+        enabled = v;
+      },
+      setCaptured: (v: boolean): void => {
+        held = v;
+      },
+    };
+  }
+  type Rig = ReturnType<typeof lockRig>;
+  // a left press that drags: the press, a move of it (the lock is asked for at this move), then the browser's grant; the lock begins at the press's point, screen (400, 300)
+  function dragGrant(r: Rig): void {
+    r.el.dispatchEvent(ptr('pointerdown', { clientX: 300, clientY: 200, buttons: 1 }));
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 300, clientY: 200, buttons: 1 }));
+    r.grant();
+    r.raws.length = 0;
+  }
+
+  it('asks for the lock only for a drag: a move of a left press of the mouse while the engine holds the mouse capture', () => {
+    const r = lockRig(undefined, 'now', false);
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 300, clientY: 200 })); // on load and by a hover: no lock
+    r.el.dispatchEvent(ptr('pointerdown', { clientX: 300, clientY: 200, buttons: 1 }));
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 310, clientY: 200, buttons: 1 })); // a drag the engine does not capture
+    expect(r.asks).toHaveLength(0);
+    r.el.dispatchEvent(ptr('pointerup', { clientX: 310, clientY: 200 }));
+    r.setCaptured(true);
+    r.el.dispatchEvent(ptr('pointerdown', { clientX: 300, clientY: 200, buttons: 1 })); // a press that does not move yet
+    expect(r.asks).toHaveLength(0);
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 310, clientY: 200, buttons: 1 })); // the drag
+    expect(r.asks).toHaveLength(1);
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 320, clientY: 200, buttons: 1 })); // one request for the press
+    expect(r.asks).toHaveLength(1);
+    r.el.dispatchEvent(ptr('pointerup', { clientX: 320, clientY: 200 }));
+    r.el.dispatchEvent(ptr('pointerdown', { clientX: 300, clientY: 200, buttons: 1, pointerType: 'touch' }));
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 310, clientY: 200, buttons: 1, pointerType: 'touch' }));
+    r.el.dispatchEvent(ptr('pointerup', { clientX: 310, clientY: 200 }));
+    r.el.dispatchEvent(ptr('pointerdown', { clientX: 300, clientY: 200, buttons: 2 }));
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 310, clientY: 200, buttons: 2 }));
+    r.el.dispatchEvent(ptr('pointerup', { clientX: 310, clientY: 200 }));
+    expect(r.asks).toHaveLength(1); // a touch and a right press do not ask
+  });
+
+  it('the engine may report its capture after the press has moved: the next move of the drag asks', () => {
+    const r = lockRig(undefined, 'now', false);
+    r.el.dispatchEvent(ptr('pointerdown', { clientX: 300, clientY: 200, buttons: 1 }));
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 310, clientY: 200, buttons: 1 }));
+    expect(r.asks).toHaveLength(0);
+    r.setCaptured(true);
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 320, clientY: 200, buttons: 1 }));
+    expect(r.asks).toHaveLength(1);
+  });
+
+  it('while the lock holds, the engine moves by the relative moves: the frozen clientX / clientY are not used', () => {
+    const r = lockRig();
+    dragGrant(r); // screen (400, 300)
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 300, clientY: 200, movementX: 10, movementY: 5, buttons: 1 }));
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 300, clientY: 200, movementX: -4, movementY: 0, buttons: 1 }));
+    expect(r.raws.map(([x, from]) => [x, from])).toEqual([
+      [{ k: 'mouse', kind: IN.MOVE, x: 420, y: 310, data: 0 }, 'pointermove'],
+      [{ k: 'mouse', kind: IN.MOVE, x: 412, y: 310, data: 0 }, 'pointermove'],
+    ]);
+    expect(r.asks).toHaveLength(1);
+  });
+
+  it('the relative moves add up on the virtual screen: a move past an edge stops at it, and comes back from it', () => {
+    const r = lockRig();
+    dragGrant(r);
+    const move = (movementX: number, movementY: number): void => {
+      r.el.dispatchEvent(ptr('pointermove', { clientX: 300, clientY: 200, movementX, movementY, buttons: 1 }));
+    };
+    move(750, 0); // 1500 screen px on a view of half the screen
+    move(50, 450);
+    move(-2500, -2500);
+    move(2, 0);
+    expect(r.raws.map(([x]) => (x.k === 'mouse' ? [x.x, x.y] : null))).toEqual([
+      [1900, 300],
+      [1919, 1079],
+      [0, 0],
+      [4, 0],
+    ]);
+  });
+
+  it('the lock ends with the press: the engine pointer goes back to where the lock began, and the absolute position goes on', () => {
+    const r = lockRig();
+    dragGrant(r);
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 300, clientY: 200, movementX: 50, movementY: 20, buttons: 1 })); // (500, 340)
+    r.raws.length = 0;
+    r.el.dispatchEvent(ptr('pointerup', { clientX: 300, clientY: 200, buttons: 0 }));
+    expect(r.exits()).toBe(1);
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 340, clientY: 185, movementX: 999, movementY: 999 }));
+    expect(r.raws.map(([x, from]) => [x, from])).toEqual([
+      [{ k: 'mouse', kind: IN.BUP, x: 500, y: 340, data: BTN.L }, 'pointerup'],
+      [{ k: 'mouse', kind: IN.MOVE, x: 400, y: 300, data: 0 }, 'pointerlock'],
+      [{ k: 'mouse', kind: IN.MOVE, x: 480, y: 270, data: 0 }, 'pointermove'],
+    ]);
+  });
+
+  it('a lock the browser ends while the button is held (Esc): the engine pointer goes back, the button stays down, the absolute position goes on, and the press asks no more', () => {
+    const r = lockRig();
+    dragGrant(r);
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 300, clientY: 200, movementX: 50, movementY: 20, buttons: 1 }));
+    r.raws.length = 0;
+    r.end();
+    expect(r.raws.map(([x, from]) => [x, from])).toEqual([
+      [{ k: 'mouse', kind: IN.MOVE, x: 400, y: 300, data: 0 }, 'pointerlock'],
+    ]);
+    expect(r.exits()).toBe(0);
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 340, clientY: 185, buttons: 1 }));
+    r.el.dispatchEvent(ptr('pointerup', { clientX: 340, clientY: 185, buttons: 0 }));
+    expect(r.raws.slice(1).map(([x]) => x)).toEqual([
+      { k: 'mouse', kind: IN.MOVE, x: 480, y: 270, data: 0 },
+      { k: 'mouse', kind: IN.BUP, x: 480, y: 270, data: BTN.L },
+    ]);
+    expect(r.asks).toHaveLength(1);
+  });
+
+  it('a lock granted after the press has ended is given back at once: no lock is kept with no button down', () => {
+    const r = lockRig();
+    r.el.dispatchEvent(ptr('pointerdown', { clientX: 300, clientY: 200, buttons: 1 }));
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 300, clientY: 200, buttons: 1 })); // asks
+    r.el.dispatchEvent(ptr('pointerup', { clientX: 300, clientY: 200, buttons: 0 }));
+    r.raws.length = 0;
+    r.grant();
+    expect(r.exits()).toBe(1);
+    expect(r.raws).toEqual([]);
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 340, clientY: 185 }));
+    expect(r.raws.map(([x]) => x)).toEqual([{ k: 'mouse', kind: IN.MOVE, x: 480, y: 270, data: 0 }]);
+  });
+
+  it.each(['reject', 'throw'] as const)(
+    'a lock the browser refuses (%s) is no error: nothing is shown, the absolute position goes on, and the press asks once',
+    async (refuse) => {
+      const r = lockRig(refuse);
+      expect(() => r.el.dispatchEvent(ptr('pointerdown', { clientX: 300, clientY: 200, buttons: 1 }))).not.toThrow();
+      expect(() => r.el.dispatchEvent(ptr('pointermove', { clientX: 300, clientY: 200, buttons: 1 }))).not.toThrow();
+      await new Promise((res) => setTimeout(res, 0));
+      expect(r.asks).toHaveLength(1);
+      r.raws.length = 0;
+      r.el.dispatchEvent(ptr('pointermove', { clientX: 340, clientY: 185, movementX: 30, movementY: 30, buttons: 1 }));
+      expect(r.raws.map(([x]) => x)).toEqual([{ k: 'mouse', kind: IN.MOVE, x: 480, y: 270, data: 0 }]);
+      expect(r.asks).toHaveLength(1);
+      expect(r.exits()).toBe(0);
+    },
+  );
+
+  it.each(['pointerup', 'pointercancel'] as const)(
+    'a press that ends (%s) while the engine cannot take input (stopped, an error) still gives the cursor back',
+    (end) => {
+      const r = lockRig(undefined, 'later');
+      dragGrant(r);
+      r.setEnabled(false);
+      r.el.dispatchEvent(ptr(end, { clientX: 300, clientY: 200, buttons: 0 }));
+      expect(r.exits()).toBe(1);
+      r.end();
+      expect(r.raws).toEqual([]);
+      r.setEnabled(true);
+      r.el.dispatchEvent(ptr('pointermove', { clientX: 340, clientY: 185, buttons: 0 }));
+      expect(r.raws.map(([x]) => x)).toContainEqual({ k: 'mouse', kind: IN.MOVE, x: 480, y: 270, data: 0 });
+    },
+  );
+
+  it('a drag that comes while the lock is being given back asks for the lock again once it has ended', () => {
+    const r = lockRig(undefined, 'later');
+    dragGrant(r); // screen (400, 300)
+    r.el.dispatchEvent(ptr('pointerup', { clientX: 300, clientY: 200, buttons: 0 }));
+    expect(r.exits()).toBe(1);
+    r.el.dispatchEvent(ptr('pointerdown', { clientX: 340, clientY: 185, buttons: 1 }));
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 340, clientY: 185, buttons: 1 })); // waits for the end of the lock
+    expect(r.asks).toHaveLength(1);
+    r.end();
+    expect(r.asks).toHaveLength(2);
+    r.grant();
+    r.raws.length = 0;
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 340, clientY: 185, movementX: 7, movementY: 3, buttons: 1 }));
+    expect(r.raws.map(([x]) => x)).toEqual([{ k: 'mouse', kind: IN.MOVE, x: 414, y: 306, data: 0 }]);
+  });
+
+  it('the lock belongs to the left button: releasing it while the right is still held ends the lock, and the right button goes on at the absolute position', () => {
+    const r = lockRig();
+    dragGrant(r); // screen (400, 300)
+    r.el.dispatchEvent(ptr('pointerdown', { clientX: 300, clientY: 200, buttons: 3 }));
+    r.el.dispatchEvent(ptr('pointerup', { clientX: 300, clientY: 200, buttons: 2 }));
+    expect(r.raws.map(([x]) => x)).toEqual([
+      { k: 'mouse', kind: IN.BDOWN, x: 400, y: 300, data: BTN.R },
+      { k: 'mouse', kind: IN.BUP, x: 400, y: 300, data: BTN.L },
+    ]);
+    expect(r.exits()).toBe(1);
+    r.raws.length = 0;
+    r.el.dispatchEvent(ptr('pointermove', { clientX: 340, clientY: 185, movementX: 30, movementY: 30, buttons: 2 }));
+    expect(r.raws.map(([x]) => x)).toEqual([{ k: 'mouse', kind: IN.MOVE, x: 480, y: 270, data: 0 }]);
+  });
+
+  it('detach gives a held lock back, and no later change of the lock is followed', () => {
+    const r = lockRig();
+    dragGrant(r);
+    r.raws.length = 0;
+    r.h.detach();
+    expect(r.exits()).toBe(1);
+    expect(r.raws).toEqual([]);
+  });
+});

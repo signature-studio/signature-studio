@@ -15,9 +15,14 @@
 //    still gets its letter shortcuts. A dead key (key 'Dead') is forwarded the same way, so the browser composes its accent. The engine withholds such a key only from the window that holds the composition (ss_input.c translate_key: its text comes as text records); any other focus window gets it as a key, and types no letter from it. With the IME off the keys are forwarded as before.
 //    The engine gives a composition's text to the focus window of any class (ss_input.c translate_text: each unit as WM_CHAR, a replaced or ended composition taken away with VK_BACK); a focus change takes the composition away where it was typed, and the rest goes to the focus window.
 //    A detached window's canvas is editable the same way, so its composition and inserted text come to these listeners too; detached-window.ts sends their records to that window's root (ss_input_host_detached).
+//  - Pointer Lock (issue #3484, pointer-lock.ts): a drag of the left mouse button asks for the lock on the desktop, once per press, when the engine holds the mouse capture (`captured`: the osstate's capture flag, os-state.ts) and the press has moved.
+//    While it holds, the engine's pointer moves by the relative moves (movementX / movementY, scaled to the screen: pointer-lock.ts), not by the frozen clientX / clientY; a refused request or an ended lock goes back to the absolute position, and shows nothing (L-106).
+//    The lock ends when the left button is released (the right button may still be held).
+//    The issue names a press on a plugin's knob. The engine tells the page no control of a press (only the cursor the guest chose, os-state.ts), and a class name is no test (L-141), so the mouse capture a drag holds stands for the knob: a captured drag of any control asks. That is a revision of the requirement, for the PM to accept.
 import { IN, type RawInput } from './events.ts';
 import type { InputMeta } from '../ui/latency.ts';
 import { ImeComposer, keyPolicy, keyTyped, type CompositionOp } from './keymap.ts';
+import { LockedPointer, type ScreenPoint } from './pointer-lock.ts';
 import { clientToScreen, InputTracker, WheelAccumulator, type ViewRect } from './tracker.ts';
 
 export interface DesktopInputOptions {
@@ -31,6 +36,8 @@ export interface DesktopInputOptions {
   rect(): ViewRect;
   /** decision 0212: the size of the guest's screen now (default: 1920 x 1080, input/events.ts SCREEN) */
   screen?: () => { width: number; height: number };
+  /** issue #3484: the engine holds the mouse capture (a drag of a control). Absent: no Pointer Lock */
+  captured?(): boolean;
   /** A detached canvas belongs to a different document and must not restore focus automatically. */
   document?: Document;
 }
@@ -64,6 +71,17 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
   el.style.color = 'transparent';
   const at = (e: { clientX: number; clientY: number }): { x: number; y: number } =>
     clientToScreen(e.clientX, e.clientY, opts.rect(), opts.screen?.());
+  // the last absolute position: where the lock begins, and where the browser puts the cursor back when it ends
+  let lastAbs: ScreenPoint = { x: 0, y: 0 };
+  const absolute = (e: { clientX: number; clientY: number }): ScreenPoint => (lastAbs = at(e));
+  let lock: LockedPointer | null = null;
+  // leaving: the lock was asked to end and the browser has not ended it yet; askAgain: a request came meanwhile, so it is made again once the lock has ended
+  let leaving = false;
+  let askAgain = false;
+  // the left press of the mouse that may ask for the lock: held (mousePress), moved (dragged), and asked for already (asked: one request per press)
+  let mousePress = false;
+  let dragged = false;
+  let asked = false;
   const cur = (name: string): void => {
     from = name;
   };
@@ -80,17 +98,60 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
       if (!opts.enabled()) return;
       if (e.pointerType !== 'mouse' && !e.isPrimary) return;
       cur(name);
-      const p = at(e);
+      const p = lock ? lock.move(e.movementX, e.movementY, opts.rect()) : absolute(e);
       // a press, a release or a cancelled pointer takes an open composition away before the engine sees it: the take-away is a Backspace at the caret, and the press moves the caret (issue #1947)
       if (name === 'pointercancel') {
         sendText(composer.reset(), name);
         tracker.pointerCancel();
+        leaveLock();
         return;
       }
       if ((e.buttons & 7) !== tracker.buttonsDown) sendText(composer.reset(), name);
       // touch and pen report a contact as `buttons` 1 (Pointer Events), so they act as the left button
       tracker.pointer({ x: p.x, y: p.y, buttons: e.buttons });
+      if ((tracker.buttonsDown & 1) === 0) leaveLock();
     };
+  // Pointer Lock (pointer-lock.ts): a drag of the left mouse button asks for the lock once per press, while the engine holds the mouse capture; a refused request is no error (no message, the absolute position goes on)
+  const askLock = (): void => {
+    if (!mousePress || !dragged || (tracker.buttonsDown & 1) === 0 || opts.captured?.() !== true) return;
+    if (leaving) {
+      askAgain = true;
+      return;
+    }
+    if (asked || doc.pointerLockElement === el) return;
+    asked = true;
+    try {
+      el.requestPointerLock().catch(() => undefined);
+    } catch {
+      /* the element cannot take the lock now: the absolute position goes on */
+    }
+  };
+  const leaveLock = (): void => {
+    if (doc.pointerLockElement !== el) return;
+    leaving = true;
+    doc.exitPointerLock();
+  };
+  const onLockChange = (): void => {
+    if (doc.pointerLockElement === el) {
+      // the press may have ended before the browser granted the lock: then the lock is given back at once
+      if ((tracker.buttonsDown & 1) === 0) leaveLock();
+      else if (!lock) lock = new LockedPointer(lastAbs, opts.screen?.());
+      return;
+    }
+    leaving = false;
+    const again = askAgain;
+    askAgain = false;
+    if (lock) {
+      const back = lock.release();
+      lock = null;
+      lastAbs = back;
+      if (opts.enabled()) {
+        cur('pointerlock');
+        tracker.pointer({ x: back.x, y: back.y, buttons: tracker.buttonsDown });
+      }
+    }
+    if (again && opts.enabled()) askLock();
+  };
   const onDown = (e: PointerEvent): void => {
     if (!opts.enabled()) return;
     e.preventDefault();
@@ -100,18 +161,40 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
       /* a synthetic pointer has no capture */
     }
     el.focus({ preventScroll: true });
+    mousePress = e.pointerType === 'mouse' && (e.buttons & 1) !== 0;
+    dragged = false;
+    asked = false;
     onPointer('pointerdown')(e);
   };
-  const onUp = (e: PointerEvent): void => {
+  // the first move of a held left press makes it a drag, and a drag asks for the lock (a press that does not move needs none)
+  const onMove = (e: PointerEvent): void => {
     if (!opts.enabled()) return;
+    onPointer('pointermove')(e);
+    if (!mousePress || (tracker.buttonsDown & 1) === 0) return;
+    dragged = true;
+    askLock();
+  };
+  // the lock ends with the left press even while the engine cannot take input (stopped, an error): the cursor must not stay locked
+  const onUp = (e: PointerEvent): void => {
+    if (!opts.enabled()) {
+      if ((e.buttons & 1) === 0) leaveLock();
+      return;
+    }
     e.preventDefault();
     onPointer('pointerup')(e);
+  };
+  const onCancel = (e: PointerEvent): void => {
+    if (!opts.enabled()) {
+      leaveLock();
+      return;
+    }
+    onPointer('pointercancel')(e);
   };
   const onWheel = (e: WheelEvent): void => {
     if (!opts.enabled()) return;
     e.preventDefault();
     cur('wheel');
-    const p = at(e);
+    const p = lock ? lock.position : absolute(e);
     const now = performance.now();
     const dy = wheelY.add(e.deltaY, e.deltaMode, now);
     const dx = wheelX.add(e.deltaX, e.deltaMode, now, 1);
@@ -231,9 +314,9 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
       : fn;
   const el_: [EventTarget, string, AnyListener, AddEventListenerOptions?][] = [
     [el, 'pointerdown', onDown as unknown as AnyListener],
-    [el, 'pointermove', onPointer('pointermove') as unknown as AnyListener],
+    [el, 'pointermove', onMove as unknown as AnyListener],
     [el, 'pointerup', onUp as unknown as AnyListener],
-    [el, 'pointercancel', onPointer('pointercancel') as unknown as AnyListener],
+    [el, 'pointercancel', onCancel as unknown as AnyListener],
     [el, 'wheel', onWheel as unknown as AnyListener, { passive: false }],
     [el, 'auxclick', stop as unknown as AnyListener],
     [el, 'dragstart', stop as unknown as AnyListener],
@@ -265,6 +348,7 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
     doc.addEventListener('keydown', noteTab, true);
   }
   doc.addEventListener('visibilitychange', onVisibility);
+  doc.addEventListener('pointerlockchange', onLockChange);
   return {
     tracker,
     detach() {
@@ -274,6 +358,10 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
       doc.removeEventListener('pointerdown', notePress, true);
       doc.removeEventListener('keydown', noteTab, true);
       doc.removeEventListener('visibilitychange', onVisibility);
+      doc.removeEventListener('pointerlockchange', onLockChange);
+      // the lock is given back with the listener: no later change of it is followed
+      lock = null;
+      leaveLock();
     },
   };
 }
