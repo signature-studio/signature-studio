@@ -16,6 +16,10 @@ const roundProfile = (p) => (p ? p.map((v) => Math.round(v)) : null);
 const median = (a) => { const s = [...a].sort((p, q) => p - q); return s[Math.floor(s.length / 2)]; };
 const BAND_PX = 6;
 const DARK_STEP = 8;
+// peek (true), as the picture above: the table of the same state, and no recompose of the desktop (the non-peek read composes it again before the close is judged)
+const TABLE = '(async () => (await window.__app.deskDumpBase64(true)).windows)()';
+// the window table of a large desktop is slower than the default limit of ev (20 s); the same limit as lib/guest.mjs windows() (WINDOWS_LIMIT_MS)
+const TABLE_LIMIT_MS = 60000;
 
 /** the outer band of a side: the BAND_PX device px outside the side, over the side's length */
 function bandOf(side, r) {
@@ -78,7 +82,10 @@ async function measure(ctx, theme) {
     await sleep(1500);
     const pic = await picture(ctx.guest);
     const wins = await ctx.guest.windows();
-    w.lid = wins.find((x) => isSettings(x, w))?.lid;
+    const settings = wins.find((x) => isSettings(x, w));
+    w.lid = settings?.lid;
+    const table = settings ? await ctx.guest.ev(TABLE, TABLE_LIMIT_MS).catch(() => null) : null;
+    const tableLine = table === null ? 'not read' : String(table).split('\n').find((l) => l.startsWith(`lid ${settings.lid} `)) ?? 'no line';
     const raw = sideProfile(pic, w.rect, 'top');
     const left = sideProfile(pic, w.rect, 'left');
     const idx = raw ? frameIndices(raw) : [];
@@ -87,7 +94,7 @@ async function measure(ctx, theme) {
       did, cls: w.cls, rect: rounded(w.rect), dpr: await currentDpr(ctx.guest),
       top: roundProfile(raw), reading: e.sides.top, frameIndices: idx, placement: raw ? placement(idx) : 'no outside to read',
       left: roundProfile(left), outerLines: { top: outerLine(raw), left: outerLine(left) },
-      sides: e.sides, windows: wins.length, crossers: bandCrossers(wins, w),
+      sides: e.sides, windows: wins.length, crossers: bandCrossers(wins, w), tableLine,
     };
   } finally {
     stillOpen = await closeNew(ctx.guest, w.base);
@@ -145,6 +152,7 @@ function notesOf(label, name, m) {
   const r = m.reading;
   return [
     `${label} (${name}): set ${m.did.join('; ')}; ${m.cls} ${JSON.stringify(m.rect)}; dpr ${m.dpr}`,
+    `${label} Settings window table line (style, layered, region, alpha, key, class, title): ${m.tableLine}`,
     m.top
       ? `${label} top side, 12 luminances from the outside (index 0) to the inside (index 11): [${m.top.join(', ')}]`
       : `${label} top side: no outside to read (null profile)`,
