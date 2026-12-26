@@ -1881,8 +1881,16 @@ async function boot(): Promise<void> {
       );
       return;
     }
-    // WEB-06: the tab that holds the session lock runs the engine; a tab opened while another one holds it waits here, before the storage is touched and before any download, and starts once that tab has closed
-    await takeSessionLock(navigator.locks);
+    // WEB-06: the tab that holds the session lock runs the engine; another tab stops here, before the storage is touched and before any download
+    // a second tab is not a failure: it is shown in the error note and reported to nobody (L-129 files the reports as issues)
+    if (!(await takeSessionLock(navigator.locks))) {
+      showStopNote(
+        'Signature Studio is already open in another tab of this browser. This tab stops here and downloads nothing: use that tab, or close it and reload this one.',
+        'session lock (navigator.locks, before any download)',
+        'download',
+      );
+      return;
+    }
 
     const gateResult = await checkPersistentStorage();
     app.storageGate = gateResult;
