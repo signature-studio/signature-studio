@@ -11,21 +11,24 @@ import {
   takeSessionLock,
 } from '../../src/engine/start-state.ts';
 
-/** the Web Locks of one browser: a name is held by one page at a time; a request for a held name waits in line, and is granted when the holder's callback has settled (the holder lets go) */
+/** the Web Locks of one browser: a name is held by one page at a time; a request with ifAvailable for a held name is granted null at once, and the lock is let go when its callback has settled */
 function browserLocks(): LockManager {
-  const lines = new Map<string, Promise<unknown>>();
-  const request = (name: string, ...args: unknown[]): Promise<unknown> => {
-    const callback = args[args.length - 1] as (lock: Lock) => unknown;
-    const granted = (lines.get(name) ?? Promise.resolve()).then(() => callback({ name, mode: 'exclusive' } as Lock));
-    const done = granted.catch(() => undefined);
-    lines.set(name, done);
-    return granted;
+  const held = new Set<string>();
+  const request = async (
+    name: string,
+    _options: { ifAvailable?: boolean },
+    callback: (lock: Lock | null) => unknown,
+  ): Promise<unknown> => {
+    if (held.has(name)) return callback(null);
+    held.add(name);
+    try {
+      return await callback({ name, mode: 'exclusive' } as Lock);
+    } finally {
+      held.delete(name);
+    }
   };
   return { request } as unknown as LockManager;
 }
-
-/** lets the promises that are ready run: a timer fires after them */
-const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe('stateAfterFirstPixel', () => {
   it('the first pixel before the first idle: the page is running', () => {
@@ -42,44 +45,45 @@ describe('stateAfterFirstPixel', () => {
 });
 
 describe('session lock (WEB-06)', () => {
-  it('the session lock is asked for by its name, with no options: the request waits for it', async () => {
+  it('the session lock is asked for by its name without waiting: ifAvailable', async () => {
     const requests: unknown[][] = [];
     const locks = {
       request: (...args: unknown[]) => {
         requests.push(args);
-        const callback = args[args.length - 1] as (lock: Lock) => unknown;
+        const callback = args[args.length - 1] as (lock: Lock | null) => unknown;
         return Promise.resolve(callback({} as Lock));
       },
     } as unknown as LockManager;
     await takeSessionLock(locks);
-    expect(requests).toEqual([[SESSION_LOCK_NAME, expect.any(Function)]]);
+    expect(requests).toEqual([[SESSION_LOCK_NAME, { ifAvailable: true }, expect.any(Function)]]);
   });
 
-  it('the first tab holds the lock once the request is granted', async () => {
+  it('the first tab holds the lock: the request is granted and the tab resolves true', async () => {
     const locks = browserLocks();
-    await expect(takeSessionLock(locks)).resolves.toBeUndefined();
+    await expect(takeSessionLock(locks)).resolves.toBe(true);
   });
 
-  it('a second tab waits while the first one holds the lock, and goes on once the first one lets it go', async () => {
+  it('a second tab gets false at once while the first one holds the lock, and does not hold it', async () => {
     const locks = browserLocks();
-    let letGo!: () => void;
+    await expect(takeSessionLock(locks)).resolves.toBe(true);
+    await expect(takeSessionLock(locks)).resolves.toBe(false);
+  });
+
+  it('a tab opened once the first one has closed gets the lock, which the browser let go', async () => {
+    const locks = browserLocks();
+    let closeFirstTab!: () => void;
     const firstTab = locks.request(
       SESSION_LOCK_NAME,
+      { ifAvailable: true },
       () =>
         new Promise<void>((resolve) => {
-          letGo = resolve;
+          closeFirstTab = resolve;
         }),
     );
-    let started = false;
-    const secondTab = takeSessionLock(locks).then(() => {
-      started = true;
-    });
-    await settle();
-    expect(started).toBe(false);
-    letGo();
-    await secondTab;
-    expect(started).toBe(true);
+    await expect(takeSessionLock(locks)).resolves.toBe(false);
+    closeFirstTab();
     await firstTab;
+    await expect(takeSessionLock(locks)).resolves.toBe(true);
   });
 
   it('a request the browser fails rejects, so that the start stops with its message', async () => {
@@ -88,20 +92,22 @@ describe('session lock (WEB-06)', () => {
   });
 });
 
-describe('boot takes the session lock before the storage and the engine, and waits for it (WEB-06)', () => {
+describe('boot takes the session lock before the storage and the engine, and stops a tab that does not get it (WEB-06)', () => {
   const main = readFileSync(new URL('../../src/main.ts', import.meta.url), 'utf8');
   const boot = main.slice(main.indexOf('async function boot()'), main.indexOf('\nvoid boot();'));
   const lock = boot.indexOf('takeSessionLock(navigator.locks)');
 
-  it('a tab waits for the session lock before the storage, the downloads and the engine start', () => {
-    expect(boot).toContain('await takeSessionLock(navigator.locks);');
+  it('a tab takes the session lock before the storage, the downloads and the engine start', () => {
+    expect(boot).toContain('if (!(await takeSessionLock(navigator.locks))) {');
     const starts = ['checkPersistentStorage()', 'AssetStore.open()', 'fetchManifest(', 'new Worker(', 'client.init('];
     for (const start of starts) expect(boot.indexOf(start)).toBeGreaterThan(lock);
   });
 
-  it('a tab that waits shows no note of its own and reports nothing: the wait is not a failure (L-106, L-129)', () => {
-    const waiting = boot.slice(lock, boot.indexOf('checkPersistentStorage()'));
-    expect(waiting).not.toMatch(/showStopNote\(|showError\(|\.report\(|beacons\.end\(|setState\(|return;/);
+  it('a tab that does not get the lock shows its note, stops, and reports nothing: it is not a failure (L-106, L-129)', () => {
+    const refused = boot.slice(lock, boot.indexOf('checkPersistentStorage()'));
+    expect(refused).toContain('showStopNote(');
+    expect(refused).toMatch(/\breturn;/);
+    expect(refused).not.toMatch(/showError\(|\.report\(|beacons\.end\(/);
   });
 });
 
