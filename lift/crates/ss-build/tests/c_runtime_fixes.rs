@@ -10467,6 +10467,288 @@ fn defwindowproc_answers_wm_nccreate_and_wm_create_with_a_null_lparam() {
     run_defwndproc_suite("nullparam");
 }
 
+/// Issue #3434 (window title trace): ss_win.c writes a window title in three places (CreateWindowExW with a name, DefWindowProcW's WM_SETTEXT, which
+/// SetWindowTextW reaches through the window procedure, and ss_win_host_set_text). With the window-API trace on, each of them and DestroyWindow writes one line
+/// with the API, the window, the guest return address (trace_ra) and the title in UTF-16 units; SetWindowTextW prints the title the window keeps after the call.
+/// The harness runs the same calls with the trace on (title_on) and off (title_off): the stdout is the same, and only the trace on writes lines. The guest's
+/// window procedure passes WM_SETTEXT to DefWindowProcW from a frame of its own (return address RA_DEF), as a guest procedure does.
+const C_WINDOW_TITLE_TRACE_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_callback.h"
+#include "ss_dispatch.h"
+#include "ss_modules.h"
+#include "ss_class.h"
+#include "ss_win.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+/* The guest return address of each call (the word at the frame, see set_frame). */
+#define RA_CREATE 0x140001234ull
+#define RA_SETTEXT 0x140002345ull
+#define RA_DEF 0x140003456ull
+#define RA_HOST 0x140004567ull
+#define RA_DESTROY 0x140005678ull
+
+uint64_t R[16];
+static _Alignas(16) uint64_t gstack[512];
+static uint64_t def_frame[8];
+static uint16_t class_name[] = { 'S', 'Y', 'S', 0 };
+static uint16_t name_fl[] = { 'F', 'L', 0 };
+static uint16_t name_studio[] = { 'F', 'L', ' ', 'S', 't', 'u', 'd', 'i', 'o', ' ', '2', '0', '2', '6', 0 };
+static uint16_t name_host[] = { 'V', 'i', 't', 'a', 'l', 0 };
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
+}
+
+unsigned ss_callback_depth(void)
+{
+    return 0;
+}
+
+const uint64_t ss_dispatch_count = 0;
+const ss_fn_entry ss_dispatch_table[1] = { { 0 } };
+
+/* The guest's window procedure of this harness: WM_NCCREATE answers 1, WM_SETTEXT goes to DefWindowProcW from a frame of its own, the others answer 0. */
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    uint64_t ret, sv1 = R[1], sv2 = R[2], sv4 = R[4], sv8 = R[8], sv9 = R[9];
+
+    (void)va;
+    if (rdx == 0x0081u) return 1u;
+    if (rdx != 0x000Cu) return 0u;
+    def_frame[0] = RA_DEF;
+    R[1] = rcx;
+    R[2] = rdx;
+    R[4] = (uint64_t)(uintptr_t)def_frame;
+    R[8] = r8;
+    R[9] = r9;
+    ss_imp_DefWindowProcW();
+    ret = R[0];
+    R[1] = sv1;
+    R[2] = sv2;
+    R[4] = sv4;
+    R[8] = sv8;
+    R[9] = sv9;
+    return ret;
+}
+
+/* ss_class.c needs the ASCII case folding and the comparison of ss_env.c (copied, as in the DefWindowProcW harness above). */
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+int ss_w_icmp(const uint16_t *a, size_t an, const uint16_t *b, size_t bn)
+{
+    size_t i, n = an < bn ? an : bn;
+
+    for (i = 0; i < n; i++) {
+        uint16_t x = ss_w_fold(a[i]), y = ss_w_fold(b[i]);
+
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return an < bn ? -1 : (an > bn ? 1 : 0);
+}
+
+/* The frame of an import call: the word at R[4] is the guest return address; the arguments from the fifth on are at R[4] + 0x28 + 8 * (n - 5). */
+static void set_frame(uint64_t ra)
+{
+    gstack[256] = ra;
+    R[4] = (uint64_t)(uintptr_t)&gstack[256];
+}
+
+static void register_sys_class(void)
+{
+    uint8_t wc[SS_CLASS_WNDCLASSW_SIZE];
+    uint32_t style = 0x0003u;
+    uint64_t proc = 0x405000u, hinst = SS_EXE_HANDLE, nameptr = (uint64_t)(uintptr_t)class_name;
+
+    memset(wc, 0, sizeof wc);
+    memcpy(wc + 0, &style, 4);
+    memcpy(wc + 8, &proc, 8);
+    memcpy(wc + 24, &hinst, 8);
+    memcpy(wc + 64, &nameptr, 8);
+    R[1] = (uint64_t)(uintptr_t)wc;
+    ss_imp_RegisterClassW();
+    CHECK(R[0] != 0u);
+}
+
+/* user32!CreateWindowExW with the name `name` (lpWindowName), no parent, no menu, the lifted DLL. */
+static uint64_t create_window(uint32_t style, const uint16_t *name)
+{
+    uint64_t *a = &gstack[256];
+
+    memset(gstack, 0, sizeof gstack);
+    set_frame(RA_CREATE);
+    a[11] = SS_EXE_HANDLE;
+    R[1] = 0;
+    R[2] = (uint64_t)(uintptr_t)class_name;
+    R[8] = (uint64_t)(uintptr_t)name;
+    R[9] = style;
+    ss_imp_CreateWindowExW();
+    CHECK(R[0] != 0u);
+    return R[0];
+}
+
+static void run_title_steps(void)
+{
+    uint16_t out[32];
+    uint64_t h, n;
+    uint64_t k;
+
+    register_sys_class();
+    h = create_window(0x80000000u, name_fl);
+    printf("hwnd %#llx\n", (unsigned long long)h);
+
+    set_frame(RA_SETTEXT);
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)name_studio;
+    ss_imp_SetWindowTextW();
+    printf("SetWindowTextW %llu\n", (unsigned long long)R[0]);
+
+    set_frame(RA_HOST);
+    ss_win_host_set_text(h, name_host);
+
+    set_frame(RA_HOST);
+    R[1] = h;
+    R[2] = (uint64_t)(uintptr_t)out;
+    R[8] = 32;
+    ss_imp_GetWindowTextW();
+    n = R[0];
+    printf("GetWindowTextW %llu", (unsigned long long)n);
+    for (k = 0; k < n; k++) printf(" %04x", (unsigned)out[k]);
+    printf("\n");
+
+    set_frame(RA_DESTROY);
+    R[1] = h;
+    ss_imp_DestroyWindow();
+    printf("DestroyWindow %llu\n", (unsigned long long)R[0]);
+}
+
+int main(int argc, char **argv)
+{
+    const char *suite = argc > 1 ? argv[1] : "";
+
+    if (strcmp(suite, "title_on") == 0) {
+        ss_win_api_trace_set(1);
+        run_title_steps();
+    } else if (strcmp(suite, "title_off") == 0) {
+        ss_win_api_trace_set(0);
+        run_title_steps();
+    } else {
+        fprintf(stderr, "unknown suite `%s`\n", suite);
+        return 2;
+    }
+    return 0;
+}
+"#;
+
+fn run_window_title_trace(suite: &str) -> (String, String) {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let base = env::temp_dir().join(format!("ss_window_title_trace_{}_{suite}", std::process::id()));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_WINDOW_TITLE_TRACE_HARNESS).expect("write C window title trace harness");
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            // ss_win.c compares an int with a size_t at two lines (356, 8083); the product build does not pass -Wextra.
+            "-Wno-sign-compare",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_win.c"))
+        .arg(runtime_dir.join("ss_class.c"))
+        .arg("-lm")
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile window title trace test");
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .arg(suite)
+        .output()
+        .expect("run compiled window title trace test");
+    assert!(
+        run.status.success(),
+        "window title trace `{suite}` failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+    (
+        String::from_utf8_lossy(&run.stdout).into_owned(),
+        String::from_utf8_lossy(&run.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn window_title_trace_names_each_writer_its_return_address_and_title() {
+    let (on_out, on_err) = run_window_title_trace("title_on");
+    let (off_out, off_err) = run_window_title_trace("title_off");
+    let hwnd = on_out
+        .lines()
+        .find_map(|l| l.strip_prefix("hwnd "))
+        .expect("the harness prints the window handle");
+    assert_eq!(off_out, on_out, "the trace changes no result, title or last error");
+    assert!(
+        !off_err.contains("window-api:"),
+        "the trace is off, so nothing is written:\n{off_err}"
+    );
+    let studio = "0046 004c 0020 0053 0074 0075 0064 0069 006f 0020 0032 0030 0032 0036";
+    let expected = [
+        format!("window-api: CreateWindowExW {hwnd} ex=0 style=0x80000000 parent=0 x=0 y=0 cx=0 cy=0 ra=0x140001234 title n=2 units=0046 004c"),
+        format!("window-api: DefWindowProcW {hwnd} msg=WM_SETTEXT index=0 ra=0x140003456 title n=14 units={studio}"),
+        format!("window-api: SetWindowTextW {hwnd} index=0 ra=0x140002345 title n=14 units={studio}"),
+        format!("window-api: ss_win_host_set_text {hwnd} index=0 ra=0x140004567 title n=5 units=0056 0069 0074 0061 006c"),
+        format!("window-api: DestroyWindow {hwnd} index=0 ra=0x140005678 title n=5 units=0056 0069 0074 0061 006c"),
+    ];
+    let got: Vec<&str> = on_err.lines().filter(|l| l.starts_with("window-api:")).collect();
+    let want: Vec<&str> = expected.iter().map(String::as_str).collect();
+    assert_eq!(
+        got, want,
+        "the trace on writes one window-api: line per title write and one for DestroyWindow:\n{on_err}"
+    );
+}
+
 /// Issue #2566 (S-msgbox-host): user32!MessageBoxW and user32!MessageBoxA show a modal box of the engine's own (ss_wall_ia2.c; the host window is
 /// ss_win_host_create in ss_win.c) and answer from its clicks and keys. The harness links ss_win.c, ss_class.c, ss_input.c, ss_cursor.c, ss_locale.c and ss_wall_ia2.c
 /// (the clicks of suite_inputclick go through ss_input.c; the ANSI text of MessageBoxA is converted by ss_locale.c). The GDI of the box
