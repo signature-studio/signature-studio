@@ -2,7 +2,7 @@
 // While STATE == PLAYING (2) it reads 128 frames per quantum and advances RD by 128 whether or not the engine has published them: a frame the engine had not published is played as silence and counted (the output is a
 // timeline, like a sound card's). While STATE != PLAYING it outputs silence and RD does not move.
 // What is counted per quantum (the definition is in docs/0175-g7-audio-retry.md, S-ur-*):
-//   underrun quantum   a quantum of the playing state in which fewer than 128 frames had been published (have < n), or in which a hole is played (a frame the engine did not publish while the device was not playing, flagged per frame after the data: S-ur-hole; the output plays silence there, whatever the ring holds); UR_FRAMES counts the missing frames
+//   underrun quantum   a quantum of the playing state in which fewer than 128 frames had been published (have < n), or in which a hole is played (a frame the engine did not publish in time, flagged per frame after the data: S-ur-hole, whether it was skipped while the device was not playing or filled with silence while it was playing; the output plays silence there, whatever the ring holds); UR_FRAMES counts the missing frames
 //   episode            a maximal run of consecutive underrun quanta; UR_MAXRUN is the longest run
 //   warm-up            the underrun quanta before the first complete quantum of the playing state (the first block is written `lead` ahead only after the state became PLAYING): UR_STARTUP; the "steady" counters start after it
 //   non-silent         a quantum of the playing state whose output has at least one non-zero sample

@@ -1,6 +1,6 @@
 // The layout of the SharedArrayBuffer ring between the engine's Worker (producer, written by the engine's own EM_JS in lift/runtime/ss_audio_ring.c) and the AudioWorklet (consumer), decision 0139 version 1, plus the words
 // that this front end adds for its own counting (decision 0175). The engine never reads or writes words 17 and up. All counters are Int32 words read and written with Atomics; the frame counters are modulo 2^32.
-// Float32 data follows at DATA_OFFSET: interleaved L R, `cap` frames. After it, one hole flag byte per frame (decision 0175, S-ur-hole): 1 = the frame was not published while the device was not playing, so the output plays what is in the ring there and the worklet counts it.
+// Float32 data follows at DATA_OFFSET: interleaved L R, `cap` frames. After it, one hole flag byte per frame (decision 0175, S-ur-hole): 1 = the frame was not published in time (skipped while the device was not playing, or a gap filled with silence while it was playing), so the output plays what is in the ring there and the worklet counts it.
 export const W = {
   RD: 0,
   WR: 1,

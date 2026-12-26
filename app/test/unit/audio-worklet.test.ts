@@ -13,6 +13,7 @@ import {
   STATE_PLAYING,
 } from '../../src/audio/ring-layout.ts';
 import { UnderrunStats } from '../../src/audio/underrun.ts';
+import { PageAudio } from '../../src/audio/page-audio.ts';
 import { StandInCounters } from '../../src/audio/soft-sink.ts';
 import { makeAudioSabState, publishPlanar, type AudioSabState } from '../../src/audio/transport-sab.ts';
 
@@ -29,14 +30,14 @@ interface Proc {
   process(inputs: unknown[], outputs: Float32Array[][]): boolean;
   port: { posted: Record<string, number>[] };
 }
-function makeProc(): {
+function makeProc(ring: SharedArrayBuffer = makeRingBuffer(CAP, RATE)): {
   proc: Proc;
   sab: SharedArrayBuffer;
   h: Int32Array;
   d: Float32Array;
   scope: { currentFrame: number; currentTime: number };
 } {
-  const sab = makeRingBuffer(CAP, RATE);
+  const sab = ring;
   const scope = { currentFrame: 0, currentTime: 0 };
   class Base {
     port = {
@@ -115,7 +116,7 @@ describe('the AudioWorklet counts what the output lacked (decision 0175)', () =>
     expect(() => makeRingBuffer(1000, RATE)).toThrow();
   });
 
-  it('a block the engine published after a gap: the gap is silence the output plays (no underrun), and it is counted in GAP_FRAMES', () => {
+  it('a block the engine published after a gap: the gap is silence the output plays, counted as underrun quanta when the output plays it, and counted in GAP_FRAMES', () => {
     const t = makeProc();
     set(t, STATE_PLAYING);
     const mem = new ArrayBuffer(0x4000);
@@ -134,7 +135,7 @@ describe('the AudioWorklet counts what the output lacked (decision 0175)', () =>
     expect(quantum(t).R[127]).toBe(0);
     expect(quantum(t).L[0]).toBe(0.5);
     const c = readCounters(t.h);
-    expect([c.rd, c.urQuanta, c.playing]).toEqual([640, 0, 5]);
+    expect([c.rd, c.urQuanta, c.urFrames, c.urSteady, c.playing]).toEqual([640, 2, 256, 2, 5]);
   });
 
   it('while the device is not playing the output is silence, RD does not move and nothing is counted as an underrun', () => {
@@ -502,5 +503,68 @@ describe('the stand-in consumer counts what the worklet counts on the same ring 
     const c = readCounters(t.h);
     expect([c.urQuanta, c.urFrames, c.urStartup, c.urSteady]).toEqual([6, 768, 4, 2]); // the holes 0..511, and 1024..1279 not yet published
     expect(view(h2)).toEqual(view(t.h));
+  });
+});
+
+describe('the default path: the page reads the underruns the worklet counted on the ring it owns (decision 0175)', () => {
+  it('an engine that stalls while the output plays is counted in underrunQuanta (the number perf-gate reads), and the count stops when the engine delivers again', () => {
+    const a = new PageAudio({ workletUrl: '/w.js', capFrames: CAP });
+    const t = makeProc(a.sab);
+    const tx = makeAudioSabState({ sab: t.sab, cap: CAP, dataOffset: DATA_OFFSET });
+    const mem = new ArrayBuffer(CAP * 8);
+    // the engine publishes up to `until` (its write cursor only moves forward)
+    const publishUpTo = (until: number): void => {
+      const wr = Atomics.load(t.h, W.WR) >>> 0;
+      if (until <= wr) return;
+      const n = until - wr;
+      new Float32Array(mem, 0, n).fill(0.25);
+      new Float32Array(mem, CAP * 4, n).fill(-0.25);
+      publishPlanar(tx, mem, 0, CAP * 4, n, wr);
+    };
+    set(t, STATE_PLAYING);
+    for (let q = 0; q < 20; q++) {
+      // two quanta ahead of the output, except for quanta 8..12, while the engine is stalled
+      if (q < 8 || q >= 13) publishUpTo(readCounters(t.h).rd + 256);
+      quantum(t);
+    }
+    const d = a.detail();
+    expect([d.quantaWhilePlaying, d.underrunQuanta, d.underrunQuantaSinceFirstIdle]).toEqual([20, 4, null]);
+    expect([d.episodes, d.longestRunQuanta]).toEqual([1, 4]);
+    expect(d.underrunQuanta).toBe(readCounters(t.h).urQuanta);
+    expect(readCounters(t.h).urSteady).toBe(4); // warm after quantum 0: every one of the four is after warm-up
+  });
+
+  it("a gap the engine fills with silence while the output plays is counted in underrunQuanta, when the output plays it (not hidden behind the engine's fill)", () => {
+    const a = new PageAudio({ workletUrl: '/w.js', capFrames: CAP });
+    const t = makeProc(a.sab);
+    const tx = makeAudioSabState({ sab: t.sab, cap: CAP, dataOffset: DATA_OFFSET });
+    const mem = new ArrayBuffer(CAP * 8);
+    new Float32Array(mem, 0, 256).fill(0.25);
+    new Float32Array(mem, CAP * 4, 256).fill(-0.25);
+    set(t, STATE_PLAYING);
+    publishPlanar(tx, mem, 0, CAP * 4, 256, 0);
+    quantum(t);
+    quantum(t); // frames 0..255 played in time
+    publishPlanar(tx, mem, 0, CAP * 4, 128, 512); // frames 256..511 were not published in time: the engine fills them with silence
+    expect(Atomics.load(t.h, W.GAP_FRAMES)).toBe(256);
+    expect(quantum(t).L[0]).toBe(0); // the output plays the gap as silence
+    quantum(t);
+    expect(quantum(t).L[0]).toBe(0.25);
+    const d = a.detail();
+    expect([d.quantaWhilePlaying, d.underrunQuanta, d.episodes, d.longestRunQuanta]).toEqual([5, 2, 1, 2]);
+    expect(d.underrunQuanta).toBe(readCounters(t.h).urQuanta);
+  });
+
+  it('the counted underruns are not reset by a read of the detail: the same stall read twice gives the same count', () => {
+    const a = new PageAudio({ workletUrl: '/w.js', capFrames: CAP });
+    const t = makeProc(a.sab);
+    set(t, STATE_PLAYING);
+    publish(t, 128, 0.5);
+    quantum(t);
+    quantum(t); // nothing published: one underrun
+    expect(a.detail().underrunQuanta).toBe(1);
+    expect(a.detail().underrunQuanta).toBe(1);
+    quantum(t);
+    expect(a.detail().underrunQuanta).toBe(2);
   });
 });
