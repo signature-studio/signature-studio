@@ -78,6 +78,34 @@ fn load_cursor_and_load_image_answer_the_eighteen_standard_cursors() {
     );
 }
 
+/// Issue #3006: a non-NULL hInstance is a module's cursor, not a standard one, and the standard table answers only a NULL hInstance (IDC_ARROW included).
+/// This harness links no module resources: the weak ss_cursor_load_named of decision 0125 is absent, so LoadCursorW stops and names the hInstance. A build
+/// with ss_res.c loads the module's cursor by name or ordinal instead, so this test holds only for a build without ss_res.c.
+#[test]
+fn load_cursor_with_a_module_instance_stops_without_its_resources() {
+    let bin_path = repo_tmp(&format!("ss_cursor_load_inst_{}.bin", std::process::id()));
+    let _cleanup = TempFiles(vec![bin_path.clone()]);
+    compile_harness(&bin_path);
+
+    let run = run_harness(&bin_path, &["cursor-module", "400000", "32512"]);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(
+        run.status.code(),
+        Some(2),
+        "LoadCursorW must stop on a non-NULL hInstance (status {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        run.status,
+    );
+    assert!(
+        stderr.contains("ss_stop LoadCursorW ") && stderr.contains("hInstance is not NULL"),
+        "the stop must name LoadCursorW and the hInstance:\n{stderr}",
+    );
+    assert!(
+        !stdout.contains("not stopped"),
+        "LoadCursorW must not return a handle for a module's cursor:\n{stdout}",
+    );
+}
+
 /// Issue #3388: an identifier that is not a standard cursor does not stop the run. LoadCursorW and LoadImageW return NULL and set
 /// ERROR_RESOURCE_TYPE_NOT_FOUND (1813); no handle is made up for it. 32700 is not an identifier of any standard cursor.
 #[test]

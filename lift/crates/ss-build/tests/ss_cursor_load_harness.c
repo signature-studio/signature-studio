@@ -2,7 +2,8 @@
  * standard identifiers (ss_cursor.c, ss_loadimage.c), run natively. ss_cursor_load.rs compiles this file with ss_cursor.c and
  * ss_loadimage.c. Without an argument, the eighteen identifiers are answered by both functions with one handle each, and an identifier
  * that is not one of them returns NULL with ERROR_RESOURCE_TYPE_NOT_FOUND (Issue #3388). With the arguments "cursor" or "image" and an
- * identifier, that call is made and its handle and last error are printed. */
+ * identifier, that call is made and its handle and last error are printed. With "cursor-module", a hex hInstance and an identifier, LoadCursorW
+ * is called with that hInstance: this harness links no module resources (ss_res.c), so ss_stop must end the run (exit status 2). */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,12 +40,17 @@ static const uint32_t standard[] = {
     SS_CURSOR_IDC_HELP, SS_CURSOR_IDC_PIN, SS_CURSOR_IDC_PERSON,
 };
 
-static uint64_t load_cursor(uint32_t idc)
+static uint64_t load_cursor_in(uint64_t inst, uint32_t idc)
 {
-    R[1] = 0;
+    R[1] = inst;
     R[2] = idc;
     ss_imp_LoadCursorW();
     return R[0];
+}
+
+static uint64_t load_cursor(uint32_t idc)
+{
+    return load_cursor_in(0, idc);
 }
 
 static uint64_t load_image(uint32_t idc)
@@ -64,6 +70,11 @@ int main(int argc, char **argv)
 {
     unsigned i;
 
+    if (argc == 4 && strcmp(argv[1], "cursor-module") == 0) {
+        (void)load_cursor_in(strtoull(argv[2], NULL, 16), (uint32_t)strtoul(argv[3], NULL, 10));
+        printf("not stopped\n");
+        return 1;
+    }
     if (argc == 3) {
         uint32_t idc = (uint32_t)strtoul(argv[2], NULL, 10);
         uint64_t h;
