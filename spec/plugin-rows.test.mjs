@@ -567,7 +567,7 @@ ok(
     fs.mkdirSync(rfDir);
     const rfRun = rfBuild.status === 0 ? spawnSync(rfBin, [rfDir], { encoding: 'utf8' }) : { status: -1, stdout: '' };
     const rfLines = rfRun.stdout.split('\n').filter(Boolean);
-    ok('realmods.list (C): 自己検査の全件が ok で、終了コードは 0(LF・CRLF・末尾の改行無し・空行・入れ子の @・512 件・513 件・4 KiB 超・追記・無い file・読めない file)',
+    ok('realmods.list (C): 自己検査の全件が ok で、終了コードは 0(LF・CRLF・末尾の改行無し・空行・入れ子の @・1024 件・1025 件・4 KiB 超・追記・無い file・読めない file)',
       [rfRun.status, rfLines.filter((l) => !l.startsWith('ok'))], [0, []]);
     ok('realmods.list (C): 自己検査は 13 件を走らせた(件数が減れば試験が消えたことになる)', rfLines.length, 13);
   } finally {

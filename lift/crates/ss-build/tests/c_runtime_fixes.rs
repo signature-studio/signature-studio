@@ -13046,6 +13046,140 @@ fn real_module_whose_image_does_not_map_answers_not_found_without_stopping() {
     run_linked_c_harness("realmod_map_fail", C_REALMOD_MAP_FAIL_HARNESS, &["ss_realmod.c"], "-O0");
 }
 
+/// Issue #3472: the table holds 1023 real modules and refuses the 1024th. The harness's table has TABLE_COUNT entries (TABLE_ENTRIES, made by
+/// realmod_table_run) and the first lookup of ss_realmod.c (table_check) stops a table of 1024 entries or more by name. Each run is built on its own.
+const C_REALMOD_TABLE_LIMIT_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "ss_runtime.h"
+#include "ss_sse.h"
+#include "ss_env.h"
+#include "ss_realmod.h"
+#include "ss_dispatch.h"
+#include "ss_x87.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+ss_xmm X[16];
+ss_eflags FL;
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+
+const ss_realmod_entry ss_realmod_table[] = {
+TABLE_ENTRIES
+};
+const uint64_t ss_realmod_count = TABLE_COUNT;
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "ss_stop %s %s\n", api, why);
+    exit(3);
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
+}
+
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va;
+    (void)rcx;
+    (void)rdx;
+    (void)r8;
+    (void)r9;
+    abort();
+}
+
+int ss_realmod_map_image(const char *api, int idx)
+{
+    (void)api;
+    (void)idx;
+    return -1;
+}
+
+int main(void)
+{
+    CHECK(ss_realmod_total() == ss_realmod_count);
+    CHECK(ss_realmod_find("m0001.dll") == 1);
+    CHECK(ss_realmod_base_of((int)ss_realmod_count - 1) == ss_realmod_table[ss_realmod_count - 1].base);
+    CHECK(ss_realmod_base_of((int)ss_realmod_count) == 0);
+    printf("ok %llu real modules are held\n", (unsigned long long)ss_realmod_total());
+    return 0;
+}
+"#;
+
+/// Builds and runs C_REALMOD_TABLE_LIMIT_HARNESS with a table of `count` entries (names m0000.dll.., bases 64 KiB apart from 0x10000000).
+fn realmod_table_run(count: usize) -> std::process::Output {
+    let mut entries = String::new();
+    for i in 0..count {
+        let base = 0x1000_0000u64 + (i as u64) * 0x1_0000;
+        entries.push_str(&format!("{{ \"m{i:04}.dll\", UINT64_C(0x{base:x}) }},\n"));
+    }
+    let harness = C_REALMOD_TABLE_LIMIT_HARNESS
+        .replace("TABLE_ENTRIES", &entries)
+        .replace("TABLE_COUNT", &count.to_string());
+    run_linked_c_harness_output(
+        &format!("realmod_table_{count}"),
+        &harness,
+        &["ss_realmod.c"],
+        "-O0",
+        &[],
+        &[],
+        &[],
+    )
+}
+
+/// Issue #3472: a table of 1023 real modules is held (its last base is answered, its names are found), and the table of 1024 stops by name on the first
+/// lookup (exit status 3 from the harness's ss_stop), so that the 1024th module is never registered and no cursor handle reaches SS_HOOK_HANDLE_BASE.
+#[test]
+fn the_realmod_table_holds_1023_modules_and_refuses_the_1024th() {
+    let held = realmod_table_run(1023);
+    let held_out = String::from_utf8_lossy(&held.stdout);
+    assert!(
+        held.status.success() && held_out.contains("ok 1023 real modules are held"),
+        "a table of 1023 real modules must be held (status {:?}):\nstdout:\n{held_out}\nstderr:\n{}",
+        held.status,
+        String::from_utf8_lossy(&held.stderr),
+    );
+
+    let refused = realmod_table_run(1024);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(
+        refused.status.code(),
+        Some(3),
+        "a table of 1024 real modules must stop (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        refused.status,
+        String::from_utf8_lossy(&refused.stdout),
+    );
+    assert!(
+        stderr.contains("ss_stop ss_realmod_total ") && stderr.contains("at most 1023 real modules"),
+        "the stop must name the table and the limit:\n{stderr}",
+    );
+}
+
 /// Issue #3284 (FLMManagedBridge): a real module whose PE headers or TLS directory cannot be read (a stop in the header reading of LoadLibrary, before its DllMain)
 /// ends that one load only. The load answers NULL with ERROR_DLL_INIT_FAILED (1114), the reason is printed by the stop line and the guard's line, the module stays not
 /// loaded and keeps no headers, a second request tries again, and a valid module after the failures loads and runs its DllMain. The images are built in the harness

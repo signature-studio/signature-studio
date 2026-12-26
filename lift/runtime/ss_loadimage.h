@@ -50,12 +50,13 @@
 
 /* Decision 0104 (PROVISIONAL, a token like the ones above): the cursors loaded from a real module (ss_realmod.h; hInst = its base) have
  * the handle SS_LI_MODULE_HANDLE_BASE + SS_LI_REALMOD_STRIDE * (index + 1) + 4 * (id - SS_LI_MODULE_FIRST + 1), index = the position of the
- * module in ss_realmod_table (at most 512 modules, RM_MAX of ss_realmod.c: the largest handle is base + 0x2007FC (index 511, named slot 0x1FF), below the 0x210000 region), so that two modules' cursors with the same id are two handles. Inside the region. */
-#define SS_LI_REALMOD_STRIDE     UINT64_C(0x00001000)
+ * module in ss_realmod_table (at most 1023 modules, RM_MAX of ss_realmod.c is 1024 (Issue #3472): the largest handle is base + 0x800 * 1023 + 4 * 0x1FF = 0x7FF9FFFC (index 1022, named slot 0x1FF), below SS_HOOK_HANDLE_BASE 0x7FFA0000 (ss_win.c)),
+ * so that two modules' cursors with the same id are two handles. Inside the region. */
+#define SS_LI_REALMOD_STRIDE     UINT64_C(0x00000800)
 
 /* Decision 0125 (PROVISIONAL, S-loadcursor-handle): the cursors that user32!LoadCursorW(hInstance, L"name") loads from the NAMED RT_GROUP_CURSOR entries of a module take the slots
  * SS_LI_NAMED_FIRST + p (p = the position of the name in the directory, below SS_LI_NAMED_MAX) of the same 4-byte slots as above: base + SS_LI_REALMOD_STRIDE * k + 4 * (SS_LI_NAMED_FIRST + p).
- * The ordinal cursors use the slots 1..6, so the two do not meet. Inside the 1 MiB region (the largest is base + 0x8000 + 4 * 0x1FF). */
+ * The ordinal cursors use the slots 1..6, so the two do not meet. Inside one stride (the largest slot is 4 * 0x1FF = 0x7FC, below SS_LI_REALMOD_STRIDE). */
 #define SS_LI_NAMED_FIRST        0x100u
 #define SS_LI_NAMED_MAX          0x100u
 

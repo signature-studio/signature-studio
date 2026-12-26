@@ -85,6 +85,11 @@ int main(int argc, char **argv)
     }
     CHECK(load_cursor(SS_CURSOR_IDC_HAND) == ss_cursor_image_handle_of(SS_CURSOR_IDC_HAND));
     CHECK(load_cursor(SS_CURSOR_IDC_ARROW) == ss_cursor_handle_of(SS_CURSOR_IDC_ARROW));
+    /* Issue #3472: the cursors of real modules (stride SS_LI_REALMOD_STRIDE): index k = 1023, the last one the table holds, is shared with its last named slot;
+     * k = 1024 is the first handle of SS_HOOK_HANDLE_BASE, which is not a cursor */
+    CHECK(ss_cursor_is_shared_handle(SS_LI_MODULE_HANDLE_BASE + SS_LI_REALMOD_STRIDE * 1023 + 4 * 6) == 1);
+    CHECK(ss_cursor_is_shared_handle(SS_LI_MODULE_HANDLE_BASE + SS_LI_REALMOD_STRIDE * 1023 + 4 * (SS_LI_NAMED_FIRST + SS_LI_NAMED_MAX - 1)) == 1);
+    CHECK(ss_cursor_is_shared_handle(SS_LI_MODULE_HANDLE_BASE + SS_LI_REALMOD_STRIDE * 1024 + 4) == 0);
     last_error = 0;
     CHECK(load_cursor(32700) == 0 && last_error == 1813u);
     last_error = 0;

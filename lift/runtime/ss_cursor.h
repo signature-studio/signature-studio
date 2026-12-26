@@ -103,8 +103,8 @@ uint64_t ss_cursor_handle_of(uint32_t idc);
 uint32_t ss_cursor_idc_of(uint64_t h);
 
 /* Decision 0113 wall 8 (pure): 1 when h is a shared cursor or icon of the virtual tables: one of the standard cursors (ss_cursor_image_idc_of: LoadCursorW, LoadImageW with a
- * NULL hInst), one of the standard icons (ss_cursor_icon_idi_of), or a handle of the form LoadImageW(hInst, id, IMAGE_CURSOR, 32, 32, LR_SHARED) answers for a module's RT_GROUP_CURSOR id: 0x7FDA0000 + 0x1000 * k +
- * 4 * (id - 32762 + 1) with k = 0 (the lifted DLL) or 1..8 (a real module) and id in 32762 ..= 32767 (the constants of the header of the module that makes them). LoadImageW is
+ * NULL hInst), one of the standard icons (ss_cursor_icon_idi_of), or a handle of the form LoadImageW(hInst, id, IMAGE_CURSOR, 32, 32, LR_SHARED) answers for a module's RT_GROUP_CURSOR id: 0x7FDA0000 + 0x800 * k +
+ * 4 * (id - 32762 + 1) with k = 0 (the lifted DLL) or 1..1023 (a real module) and id in 32762 ..= 32767 (the constants of the header of the module that makes them). LoadImageW is
  * stateless (a handle is a function of the arguments), so this says "has the form", not "was issued". Else 0. */
 int ss_cursor_is_shared_handle(uint64_t h);
 
