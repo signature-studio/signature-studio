@@ -15,7 +15,7 @@
  *   host file   an absolute path, or a path relative to $SS_VFS_SEED_ROOT (an absolute directory; a relative path without it, or with a
  *               ".." component, is refused). The repository holds no absolute host path.
  *   SHA-256     checked when the guest first reads the file (#1345: the start-up neither reads nor hashes the files of the list; pack-seed.mjs
- *               checks them when the pack is made). A file that cannot be stat'ed, one over 128 MiB, or a duplicate guest path stops the harness
+ *               checks them when the pack is made). A file that cannot be stat'ed, a lazy index over 512 MiB (it is read whole; VS_MAX_FILE_BYTES), or a duplicate guest path stops the harness
  *               by name before the guest runs; a mismatch stops the run by name at that read.
  * Decision 0129 (PROVISIONAL, an extension of this mechanism): a line whose guest path ends with a backslash and whose two other fields are both the single character '-' makes the directory (and the
  * directories above it) without any file in it: the installed product has directories that hold files this list does not give, and the guest looks at the directory itself (GetFileAttributesW,
@@ -44,7 +44,7 @@
 #define VFS_SEED_ROOT_ENV "SS_VFS_SEED_ROOT"
 
 #define VS_MAX_ENTRIES 32768   /* #3295: was 4096 (the entries are held at the number of rows of the list, vs_count_rows); #1605: was 2048 (the second wave's Data makes about 2,190 rows); decision 0129: was 256 */
-#define VS_MAX_FILE_BYTES (UINT64_C(128) << 20)   /* #2893: was 64 MiB; the shared core of an external plugin (HeartCore.core_64) is 76,642,304 B */
+#define VS_MAX_FILE_BYTES (UINT64_C(512) << 20)   /* the largest lazy index (read whole into memory at start-up); #2893: was 64 MiB; a file row has no such limit (vfs_lazy.h) */
 #define VS_GUEST_MAX 259        /* UTF-16 code units of a guest path (decision 0178: the list is UTF-8, so a path of up to 259 units can take 3 bytes per unit) */
 #define VS_GUEST_BYTES (VS_GUEST_MAX * 3 + 1)
 #define VS_HOST_MAX 4096
@@ -122,22 +122,65 @@ static void vs_block(uint32_t h[8], const uint8_t *p)
     h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
 }
 
-/* hex receives 64 lower-case hex digits and a NUL. */
-static void vs_sha256_hex(const uint8_t *data, size_t n, char hex[65])
+/* An incremental SHA-256: the bytes may come in pieces of any size, so a file is hashed in chunks and needs no buffer of its own size. */
+typedef struct {
+    uint32_t h[8];
+    uint8_t buf[64];
+    size_t nbuf;
+    uint64_t total;
+} vs_sha_ctx;
+
+static void vs_sha_init(vs_sha_ctx *c)
 {
-    uint32_t h[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
+    static const uint32_t iv[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
+    memcpy(c->h, iv, sizeof iv);
+    c->nbuf = 0;
+    c->total = 0;
+}
+
+static void vs_sha_update(vs_sha_ctx *c, const uint8_t *data, size_t n)
+{
+    c->total += n;
+    if (c->nbuf) {
+        size_t k = 64 - c->nbuf < n ? 64 - c->nbuf : n;
+        memcpy(c->buf + c->nbuf, data, k);
+        c->nbuf += k;
+        data += k;
+        n -= k;
+        if (c->nbuf < 64) return;
+        vs_block(c->h, c->buf);
+        c->nbuf = 0;
+    }
+    for (; n >= 64; data += 64, n -= 64) vs_block(c->h, data);
+    if (n) {
+        memcpy(c->buf, data, n);
+        c->nbuf = n;
+    }
+}
+
+/* hex receives 64 lower-case hex digits and a NUL. */
+static void vs_sha_final(vs_sha_ctx *c, char hex[65])
+{
     uint8_t tail[128];
-    size_t full = n / 64, rem = n % 64, tl, i;
-    uint64_t bits = (uint64_t)n * 8u;
-    for (i = 0; i < full; i++) vs_block(h, data + 64 * i);
+    size_t rem = c->nbuf, tl, i;
+    uint64_t bits = c->total * 8u;
     memset(tail, 0, sizeof tail);
-    if (rem) memcpy(tail, data + 64 * full, rem);
+    if (rem) memcpy(tail, c->buf, rem);
     tail[rem] = 0x80;
     tl = rem < 56 ? 64 : 128;
     for (i = 0; i < 8; i++) tail[tl - 1 - i] = (uint8_t)(bits >> (8 * i));
-    vs_block(h, tail);
-    if (tl == 128) vs_block(h, tail + 64);
-    for (i = 0; i < 8; i++) snprintf(hex + 8 * i, 9, "%08x", (unsigned)h[i]);
+    vs_block(c->h, tail);
+    if (tl == 128) vs_block(c->h, tail + 64);
+    for (i = 0; i < 8; i++) snprintf(hex + 8 * i, 9, "%08x", (unsigned)c->h[i]);
+}
+
+/* hex receives 64 lower-case hex digits and a NUL. */
+static void vs_sha256_hex(const uint8_t *data, size_t n, char hex[65])
+{
+    vs_sha_ctx c;
+    vs_sha_init(&c);
+    vs_sha_update(&c, data, n);
+    vs_sha_final(&c, hex);
 }
 
 /* ---- errors ---- */
@@ -470,12 +513,11 @@ static int vs_ensure_dirs(const char *list, const vs_entry *e, size_t *ndirs)
     return 0;
 }
 
-/* #1345: a file row's host file is a regular file of at most 128 MiB (checked for every row before anything is put) */
+/* #1345: a file row's host file is a regular file (checked for every row before anything is put). A file row has no size limit: its bytes are read when the guest reads them (vl_read); only a lazy index is read whole (vs_read_host, VS_MAX_FILE_BYTES). */
 static int vs_host_check(const char *list, const vs_entry *e)
 {
     struct stat st;
     if (stat(e->host, &st) != 0 || !S_ISREG(st.st_mode)) return vs_fail(list, e->line, "cannot stat the host file %s", e->host);
-    if ((uint64_t)st.st_size > VS_MAX_FILE_BYTES) return vs_fail(list, e->line, "the host file %s is larger than %llu MiB", e->host, (unsigned long long)(VS_MAX_FILE_BYTES >> 20));
     return 0;
 }
 
@@ -489,7 +531,6 @@ static int vs_put_lazy_file(const char *list, vs_entry *e, size_t *ndirs)
     size_t hl = strlen(e->host);
     int id, rc;
     if (stat(e->host, &st) != 0 || !S_ISREG(st.st_mode)) return vs_fail(list, e->line, "cannot stat the host file %s", e->host);
-    if ((uint64_t)st.st_size > VS_MAX_FILE_BYTES) return vs_fail(list, e->line, "the host file %s is larger than %llu MiB", e->host, (unsigned long long)(VS_MAX_FILE_BYTES >> 20));
     if (vl_n_streams >= VL_REG_MAX) return vs_fail(list, e->line, "more than %u seed files", (unsigned)VL_REG_MAX);
     if (vs_ensure_dirs(list, e, ndirs) != 0) return -1;
     vl_streams[vl_n_streams].path = malloc(hl + 1);

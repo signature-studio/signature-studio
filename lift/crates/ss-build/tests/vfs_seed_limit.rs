@@ -96,7 +96,7 @@ fn seed_one_file_probed(bin: &Path, root: &Path, name: &str, mtime: SystemTime) 
         .expect("run the vfs_seed harness")
 }
 
-/// Issue #2893: the largest host file of a seed row is 128 MiB (vfs_seed.h VS_MAX_FILE_BYTES; it was 64 MiB, and the shared core of an external plugin is 76,642,304 bytes).
+/// Issue #2893: the shared core of an external plugin is 76,642,304 bytes (it was refused above 64 MiB).
 /// A sparse file of that size is put on the volume, and the seeding finishes.
 #[test]
 fn a_seed_file_of_76_642_304_bytes_is_put_on_the_volume() {
@@ -118,23 +118,58 @@ fn a_seed_file_of_76_642_304_bytes_is_put_on_the_volume() {
     );
 }
 
-/// Issue #2893: a seed file over 128 MiB (134,217,729 bytes) is refused before anything is put, and the message names the host file and the limit.
+/// Issue #3043: a seed file has no size limit, since its bytes are read when the guest reads them (vfs_lazy.h). A sparse file of 512 MiB + 1 bytes is put on the volume.
 #[test]
-fn a_seed_file_over_128_mib_is_refused_by_its_name() {
+fn a_seed_file_over_512_mib_is_put_on_the_volume() {
+    let dir = scratch("put-large");
+    let root = fs::canonicalize(&dir.0).expect("canonicalize the scratch directory");
+    let bin = compile_harness(&root);
+
+    let run = seed_one_file(&bin, &root, "over-512-mib.core_64", 536_870_913);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "a seed file of 536,870,913 bytes must be put (status {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        run.status,
+    );
+    assert!(
+        stdout.contains("vfs seed: done, 1 files"),
+        "the seeding must finish with the file:\n{stdout}",
+    );
+}
+
+/// Issue #3043: a lazy index is read whole at the start-up, so it is limited to 512 MiB (vfs_seed.h VS_MAX_FILE_BYTES). An index of 536,870,913 bytes is refused before anything is put, and the message names the host file and the limit.
+#[test]
+fn a_lazy_index_over_512_mib_is_refused_by_its_name() {
     let dir = scratch("refuse");
     let root = fs::canonicalize(&dir.0).expect("canonicalize the scratch directory");
     let bin = compile_harness(&root);
 
-    let run = seed_one_file(&bin, &root, "too-large.core_64", 134_217_729);
+    let name = "too-large.ix";
+    let host = fs::File::create(root.join(name)).expect("create the index file");
+    host.set_len(536_870_913).expect("make the index file sparse");
+    drop(host);
+    let list = root.join("seed.tsv");
+    fs::write(
+        &list,
+        format!("C:\\Program Files\\Shared\\\t@lazy:{name}\t{SHA256_UNCHECKED}\n"),
+    )
+    .expect("write the seed list");
+    let run = Command::new(&bin)
+        .env("SS_VFS_SEED", &list)
+        .env("SS_VFS_SEED_ROOT", &root)
+        .output()
+        .expect("run the vfs_seed harness");
     let stdout = String::from_utf8_lossy(&run.stdout);
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
         !run.status.success(),
-        "a seed file of 134,217,729 bytes must be refused (status {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        "a lazy index of 536,870,913 bytes must be refused (status {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
         run.status,
     );
     assert!(
-        stderr.contains("too-large.core_64") && stderr.contains("is larger than 128 MiB"),
+        stderr.contains(name) && stderr.contains("is larger than 512 MiB"),
         "the refusal must name the host file and the limit:\n{stderr}",
     );
     assert!(

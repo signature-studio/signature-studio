@@ -49,6 +49,11 @@
  * storage. This flag is for use by remote storage systems."). The virtual volume has no remote storage, so there is nothing to recall: accepted with no effect (S-open-no-recall, a reading of "for use by remote
  * storage systems"). The guest passes it with FILE_ATTRIBUTE_NORMAL (0x00100080) when it opens a file for reading (f_108e340). */
 #define FLAG_OPEN_NO_RECALL   0x00100000u
+/* FILE_FLAG_NO_BUFFERING (MSDN: CreateFileW, a caching hint): accepted with no effect, as the other hints. */
+#define FLAG_NO_BUFFERING     0x20000000u
+#define ACC_FILE_EXECUTE      0x20u         /* FILE_EXECUTE: GENERIC_EXECUTE maps to it (MSDN: File Security and Access Rights) */
+#define ACC_MAXIMUM_ALLOWED   0x02000000u   /* MAXIMUM_ALLOWED: the rights the file grants (CreateFileW resolves them after the lookup) */
+#define SS_ERR_INVALID_PARAMETER 87u        /* ERROR_INVALID_PARAMETER: a value the call does not accept (MSDN: CreateFileW, the sharing, disposition and flag rules) */
 
 /* Resident VFS nodes only: OPFS files use the host store instead. */
 #define MAX_RESIDENT_BYTES (UINT64_C(256) << 20)
@@ -412,6 +417,19 @@ static int node_materialize(const char *api, ss_node *n)
     return 1;
 }
 
+/* A lazy file over the resident limit is never copied into the volume (node_materialize stops for it): its bytes stay on the host and are read through ss_vfs_file_read_at, as a streamed file's are. */
+static int node_is_streamed(const ss_node *n)
+{
+    return n->host || (n->lazy && n->size > MAX_RESIDENT_BYTES);
+}
+
+/* A write of len bytes at at fits the resident limit: a streamed file has none, and a resident or lazy file stays within MAX_RESIDENT_BYTES (node_write and node_materialize stop past it). */
+static int node_write_fits(const ss_node *n, uint64_t at, uint64_t len)
+{
+    if (n->host) return 1;
+    return at <= MAX_RESIDENT_BYTES && len <= MAX_RESIDENT_BYTES - at && n->size <= MAX_RESIDENT_BYTES;
+}
+
 static int node_read(const char *api, const ss_node *n, uint64_t off, void *dst, size_t len)
 {
     if (off > n->size || len > n->size - off) return 0;
@@ -555,6 +573,30 @@ static int tree_has_host(const ss_node *n)
     return 0;
 }
 
+/* A lazy file over the resident limit has its bytes on the install stream only, and the record of the user's profile cannot hold them (kept_file): a copy or a move that
+ * would put one under the profile answers ERROR_DISK_FULL (112) before it changes anything (Issue #3043). */
+static int lazy_over_limit(const ss_node *n)
+{
+    return !n->host && n->lazy && n->size > MAX_RESIDENT_BYTES;
+}
+
+static int tree_has_lazy_over_limit(const ss_node *n)
+{
+    size_t i;
+    if (!n->is_dir) return lazy_over_limit(n);
+    for (i = 0; i < n->nkids; i++) if (tree_has_lazy_over_limit(n->kids[i])) return 1;
+    return 0;
+}
+
+static int under_profile_node(const ss_node *n)
+{
+    size_t len;
+    uint16_t *p = node_path(n, &len);
+    int r = under_profile(p, len);
+    free(p);
+    return r;
+}
+
 /* one trace line about a user's file: what, the path (as the guest passed it), the size */
 static void kept_say(const char *what, const uint16_t *w, size_t n, uint64_t size)
 {
@@ -676,6 +718,7 @@ typedef struct {
     uint16_t *own;
     size_t olen;     /* units of own: the path as the guest passed it (the log line of a missing path) */
     int bad;         /* #1382: a colon in a directory component (not the drive, not a stream of the last component): the name is not valid (ERROR_INVALID_NAME) */
+    uint32_t err;    /* the error of a name that is not valid: 123 (ERROR_INVALID_NAME), 53 (ERROR_BAD_NETPATH, a UNC path) */
 } vpath;
 
 typedef struct {
@@ -709,14 +752,16 @@ static int is_device(const uint16_t *c, size_t cl)
     return ss_rt_is_windows_device(c, cl) != 0;
 }
 
-static void invalid_name(const char *api, vpath *v)
+static uint32_t invalid_name(const char *api, vpath *v)
 {
-    note_missing(api, 123, v);
+    note_missing(api, v->err, v);
     vp_free(v);
+    return v->err;
 }
 
 /* the path s (len units) is read; v takes ownership of s (vp_free frees it). `wild` 0: a '?' or '*' in any component makes the name
- * invalid; 1: it may be in the last component only (FindFirstFileW/ExW, a pattern); 2: in any component (GetFullPathNameW). Returns v->bad. */
+ * invalid; 1: it may be in the last component only (FindFirstFileW/ExW, a pattern); 2: in any component (GetFullPathNameW). Returns v->bad.
+ * A UNC path is not invalid but outside the volume: v->err is ERROR_BAD_NETPATH (53), the other invalid names ERROR_INVALID_NAME (123). */
 static int parse_units(const char *api, uint16_t *s, size_t len, int wild, vpath *v)
 {
     const ss_node *chain[MAXC];
@@ -729,6 +774,7 @@ static int parse_units(const char *api, uint16_t *s, size_t len, int wild, vpath
     v->trail = 0;
     v->wild = 0;
     v->bad = 0;
+    v->err = 123;
     v->own = s;
     v->olen = len;
     for (n = cwd_node; n->parent && depth < MAXC; n = n->parent) chain[depth++] = n;
@@ -740,6 +786,7 @@ static int parse_units(const char *api, uint16_t *s, size_t len, int wild, vpath
     if (rc < 0) ss_stop(api, "path has too many components");
     if (rc != 0) {
         v->bad = 1;
+        v->err = rc == 2 ? 53u : 123u;
         return 1;
     }
     for (k = 0; k < out_n; k++) {
@@ -961,11 +1008,12 @@ static void saved_write_open(ss_node *n)
 /* kernel32!CreateFileW (MSDN: CreateFileW). Arguments: lpFileName rcx, dwDesiredAccess edx, dwShareMode r8d,
  * lpSecurityAttributes r9, dwCreationDisposition [5], dwFlagsAndAttributes [6], hTemplateFile [7]. Implemented:
  * the five dispositions, the sharing rules, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_BACKUP_SEMANTICS (accepted;
- * directory handles are not implemented), the caching hints (accepted, no effect). Stops: non-NULL security
- * attributes or template, access bits outside the file rights and DELETE/READ_CONTROL/SYNCHRONIZE, other flags
- * (overlapped, no-buffering, ...), an invalid disposition, opening a directory, a trailing separator. Failures:
- * INVALID_HANDLE_VALUE with 2 (missing file), 3 (missing directory), 80 (CREATE_NEW exists), 5 (delete pending
- * - MSDN DeleteFile; a directory without BACKUP_SEMANTICS and a read-only or hidden/system file - the page's
+ * directory handles are not implemented), the caching hints (accepted, no effect), GENERIC_EXECUTE (the file rights FILE_EXECUTE,
+ * READ_CONTROL, SYNCHRONIZE), MAXIMUM_ALLOWED (read, and write and delete unless the file is read-only), hTemplateFile (accepted, ignored). Stops: a trailing
+ * separator. Failures: INVALID_HANDLE_VALUE with 87 (ERROR_INVALID_PARAMETER) for a security attributes that is not accepted, a sharing
+ * or disposition value that is not defined, access bits outside the rights above, and flags or attributes that are not implemented
+ * (FILE_FLAG_OVERLAPPED included: asynchronous I/O is not implemented); with 2 (missing file), 3 (missing directory), 80 (CREATE_NEW exists), 5 (delete pending
+ * - MSDN DeleteFile; a directory, the volume root included, with or without BACKUP_SEMANTICS; a read-only or hidden/system file - the page's
  * "is writable" and CREATE_ALWAYS text, error code for read-only is an inference), 32 (sharing violation).
  * Last error: 183 when CREATE_ALWAYS/OPEN_ALWAYS open an existing file, 0 when they create one; other
  * successes leave it alone. */
@@ -981,20 +1029,35 @@ void ss_imp_CreateFileW(void)
     int created = 0;
     uint64_t h;
     const uint32_t allowed_flags = FLAG_BACKUP_SEMANTICS | FLAG_DELETE_ON_CLOSE | FLAG_SEQUENTIAL_SCAN |
-                                   FLAG_RANDOM_ACCESS | FLAG_OPEN_REPARSE | FLAG_WRITE_THROUGH | FLAG_OPEN_NO_RECALL;
+                                   FLAG_RANDOM_ACCESS | FLAG_OPEN_REPARSE | FLAG_WRITE_THROUGH | FLAG_OPEN_NO_RECALL |
+                                   FLAG_NO_BUFFERING;
     const uint32_t allowed_attrs = ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_ARCHIVE | ATTR_NORMAL | ATTR_TEMPORARY;
 
     /* Decision 0206 (dec1, PROVISIONAL): a SECURITY_ATTRIBUTES whose lpSecurityDescriptor is NULL is accepted (Learn SECURITY_ATTRIBUTES: NULL = 'the default security descriptor of the calling process'; bInheritHandle only matters
      * to a child process and there is none). It is what the MSVC C++ library passes (_wfsopen); every other non-NULL value still stops (a pointer below 64 KiB or not 8-byte aligned is not dereferenced). */
-    if (R[9] != 0 && !(R[9] >= 0x10000 && (R[9] & 7) == 0 && ss_ld(R[9], 4) == 24 && ss_ld(R[9] + 8, 8) == 0)) ss_stop(api, "lpSecurityAttributes is not NULL and not a SECURITY_ATTRIBUTES with a NULL descriptor (not implemented)");
-    if (ss_arg(7) != 0) ss_stop(api, "hTemplateFile is not NULL (not implemented)");
-    if (share & ~7u) ss_stop(api, "dwShareMode has bits outside FILE_SHARE_READ/WRITE/DELETE");
-    if (disp < 1 || disp > 5) ss_stop(api, "dwCreationDisposition is not one of the five documented values");
+    if (R[9] != 0 && !(R[9] >= 0x10000 && (R[9] & 7) == 0 && ss_ld(R[9], 4) == 24 && ss_ld(R[9] + 8, 8) == 0)) {
+        fail(SS_ERR_INVALID_PARAMETER, SS_INVALID_HANDLE_VALUE);
+        return;
+    }
+    /* hTemplateFile (MSDN: "a valid handle to a template file") only supplies the attributes of a new file; the engine's files take the attributes the call names, so it is accepted and ignored. */
+    if (share & ~7u) {
+        fail(SS_ERR_INVALID_PARAMETER, SS_INVALID_HANDLE_VALUE);
+        return;
+    }
+    if (disp < 1 || disp > 5) {
+        fail(SS_ERR_INVALID_PARAMETER, SS_INVALID_HANDLE_VALUE);
+        return;
+    }
+    if (access & GENERIC_EXEC_) access = (access & ~GENERIC_EXEC_) | ACC_FILE_EXECUTE | ACC_READ_CONTROL | ACC_SYNCHRONIZE;
     if (access & ~(GENERIC_READ_ | GENERIC_WRITE_ | GENERIC_ALL_ | ACC_DELETE | ACC_READ_CONTROL | ACC_SYNCHRONIZE |
-                   ACC_FILE_SPECIFIC))
-        ss_stop(api, "dwDesiredAccess has bits that are not implemented (GENERIC_EXECUTE, MAXIMUM_ALLOWED, ...)");
-    if (fa & ~(allowed_flags | allowed_attrs))
-        ss_stop(api, "dwFlagsAndAttributes has flags or attributes that are not implemented");
+                   ACC_FILE_SPECIFIC | ACC_MAXIMUM_ALLOWED)) {
+        fail(SS_ERR_INVALID_PARAMETER, SS_INVALID_HANDLE_VALUE);
+        return;
+    }
+    if (fa & ~(allowed_flags | allowed_attrs)) {
+        fail(SS_ERR_INVALID_PARAMETER, SS_INVALID_HANDLE_VALUE);
+        return;
+    }
 
     rd = (access & (GENERIC_READ_ | GENERIC_ALL_ | ACC_FILE_READ_DATA)) != 0;
     wr = (access & (GENERIC_WRITE_ | GENERIC_ALL_ | ACC_FILE_WRITE_DATA)) != 0;
@@ -1005,8 +1068,7 @@ void ss_imp_CreateFileW(void)
     if (doc) del = 1;
 
     if (parse_path(api, R[1], 0, &v)) {   /* #1382, #1395: ERROR_INVALID_NAME (123) */
-        invalid_name(api, &v);
-        fail(123, SS_INVALID_HANDLE_VALUE);
+        fail(invalid_name(api, &v), SS_INVALID_HANDLE_VALUE);
         return;
     }
     if (v.trail) ss_stop(api, "a trailing separator in a CreateFile name is not defined");
@@ -1016,6 +1078,14 @@ void ss_imp_CreateFileW(void)
         vp_free(&v);
         fail(3, SS_INVALID_HANDLE_VALUE);
         return;
+    }
+    if (access & ACC_MAXIMUM_ALLOWED) {   /* the rights the file grants: read always, write, append and delete unless it is read-only (a new file is not) */
+        unsigned w = st == 2 || !(n->bits & ATTR_READONLY);
+        rd = 1;
+        wr = w;
+        app = 0;
+        del = w || doc;
+        wattr = w;
     }
     if (st == 2) {
         if (disp == 3 || disp == 5) {
@@ -1044,13 +1114,10 @@ void ss_imp_CreateFileW(void)
             fail(80, SS_INVALID_HANDLE_VALUE);
             return;
         }
-        if (n->is_dir) {
-            if (!(fa & FLAG_BACKUP_SEMANTICS)) {
-                vp_free(&v);
-                fail(5, SS_INVALID_HANDLE_VALUE);
-                return;
-            }
-            ss_stop(api, "opening a directory handle is not implemented");
+        if (n->is_dir) {   /* a directory handle is not modelled: 5 with or without BACKUP_SEMANTICS (the volume root too) */
+            vp_free(&v);
+            fail(5, SS_INVALID_HANDLE_VALUE);
+            return;
         }
         if (disp == 5 && !wr) ss_stop(api, "TRUNCATE_EXISTING without GENERIC_WRITE");
         if ((wr || app || del || disp == 2 || disp == 5) && (n->bits & ATTR_READONLY)) {
@@ -1171,7 +1238,7 @@ void ss_imp_ReadFile(void)
 /* kernel32!WriteFile (MSDN: WriteFile). Same argument layout as ReadFile. The byte count is zeroed first. A
  * handle without write access fails with 5 (inference). A zero-byte write succeeds and changes nothing (page:
  * does not truncate or extend). A write past the end zero-fills the gap (MSDN: SetFilePointer). A handle with
- * only FILE_APPEND_DATA writes at the end (MSDN: File Access Rights Constants). The resident allocation limit does not apply to OPFS. */
+ * only FILE_APPEND_DATA writes at the end (MSDN: File Access Rights Constants). The resident allocation limit does not apply to OPFS; a write past it to a resident or lazy file answers 112. */
 void ss_imp_WriteFile(void)
 {
     static const char api[] = "WriteFile";
@@ -1199,6 +1266,10 @@ void ss_imp_WriteFile(void)
     if (buf == 0) ss_stop(api, "lpBuffer is NULL");
     at = e->app ? e->node->size : e->cursor->pos;
     if (at + n < at) ss_stop(api, "file position overflow");
+    if (!node_write_fits(e->node, at, n)) {
+        fail(112, 0);   /* ERROR_DISK_FULL: a resident or lazy file cannot grow past the 256 MiB limit (ss_vfs.h) */
+        return;
+    }
     if (range_locked(e, at, at + n, 0)) {
         fail(33, 0);
         return;
@@ -1287,8 +1358,7 @@ uint64_t ss_vfs_crt_open(const uint16_t *w, size_t n, unsigned rd, unsigned wr, 
     memcpy(s, w, n * sizeof *s);
     s[n] = 0;
     if (parse_units(api, s, n, 0, &v) || v.trail) {
-        invalid_name(api, &v);
-        *err = 123;
+        *err = invalid_name(api, &v);
         return 0;
     }
     st = lookup(api, &v, &node, &par);
@@ -1443,7 +1513,7 @@ size_t ss_vfs_crt_write(uint64_t h, const void *src, size_t n, uint32_t *err)
     if (!e || (!e->wr && !e->app)) { *err = 6; return (size_t)-1; }
     if (n == 0) return 0;
     at = e->app ? e->node->size : e->cursor->pos;
-    if (!e->node->host && (at > MAX_RESIDENT_BYTES || n > MAX_RESIDENT_BYTES - at || e->node->size > MAX_RESIDENT_BYTES)) {
+    if (!node_write_fits(e->node, at, n)) {
         *err = 112;
         return (size_t)-1;
     }
@@ -1505,13 +1575,15 @@ void ss_vfs_add_close_hook(int (*hook)(uint64_t h))
 int ss_vfs_file_info(const char *api, uint64_t h, const uint8_t **data, uint64_t *size, unsigned *can_read, unsigned *can_write)
 {
     fh_ent *e = file_arg(api, h);
+    int streamed;
     if (!e) return 0;
-    if (!e->node->host && !node_materialize(api, e->node)) return 0;
-    *data = e->node->data;
+    streamed = node_is_streamed(e->node);
+    if (!streamed && !node_materialize(api, e->node)) return 0;
+    *data = streamed ? NULL : e->node->data;
     *size = e->node->size;
     *can_read = e->rd;
     *can_write = e->wr;
-    return e->node->host ? 2 : 1;
+    return streamed ? 2 : 1;
 }
 
 int ss_vfs_file_read_at(const char *api, uint64_t h, uint64_t off, void *dst, size_t len)
@@ -1549,8 +1621,7 @@ uint32_t ss_vfs_path_stat(const char *api, const uint16_t *w, size_t n, uint32_t
     memcpy(s, w, n * sizeof *s);
     s[n] = 0;
     if (parse_units(api, s, n, 0, &v)) {
-        invalid_name(api, &v);
-        return 123;
+        return invalid_name(api, &v);
     }
     trail = v.trail;
     v.trail = 0;
@@ -1573,6 +1644,7 @@ int ss_vfs_file_set_end(const char *api, uint64_t h)
     fh_ent *e = file_arg(api, h);
     if (!e) return 0;
     if (!e->wr && !e->app) return -1;
+    if (!e->node->host && (e->cursor->pos > MAX_RESIDENT_BYTES || e->node->size > MAX_RESIDENT_BYTES)) return -4;   /* the resident limit (ss_vfs_crt_resize answers 112 for it) */
     if (e->cursor->pos < e->node->size && range_locked(e, e->cursor->pos, e->node->size, 0)) return -3;
     return file_set_size(api, e->node, e->cursor->pos) ? 1 : -2;
 }
@@ -1710,6 +1782,152 @@ void ss_imp_GetFileSize(void)
     if (ph != 0) ss_st(ph, 4, e->node->size >> 32);
     ss_set_last_error(0);
     R[0] = (uint32_t)e->node->size;
+}
+
+/* The path of a node from the volume root ("\dir\name"; the root alone is "\"): its length in units, and the units into o (length units). */
+static size_t vol_path_units(const ss_node *n)
+{
+    size_t len = 0;
+    for (; n->parent; n = n->parent) len += 1 + n->nlen;
+    return len ? len : 1;
+}
+
+static void vol_path_write(const ss_node *n, uint16_t *o, size_t len)
+{
+    size_t pos = len;
+    if (!n->parent) {
+        o[0] = '\\';
+        return;
+    }
+    for (; n->parent; n = n->parent) {
+        pos -= n->nlen;
+        memcpy(o + pos, n->name, n->nlen * sizeof *o);
+        o[--pos] = '\\';
+    }
+}
+
+static const uint16_t dflt_stream_name[] = { ':', ':', '$', 'D', 'A', 'T', 'A' };
+
+uint32_t ss_vfs_file_id(const char *api, const void *node)
+{
+    static const void *seen[256];
+    static unsigned nseen;
+    unsigned i;
+
+    for (i = 0; i < nseen && seen[i] != node; i++) {}
+    if (i == nseen) {
+        if (nseen == 256) ss_stop(api, "more than 256 files asked about (a limit of the file id table)");
+        seen[nseen++] = node;
+    }
+    return i + 1;
+}
+
+/* kernel32!GetFileInformationByHandleEx (MSDN: GetFileInformationByHandleEx). hFile rcx, FileInformationClass edx, lpFileInformation r8, dwBufferSize r9d. Answered by the
+ * get classes that a file of the volume has the data of: FileBasicInfo (0, 40 bytes), FileStandardInfo (1, 24: the allocation rounded up to 4 KiB, one link), FileNameInfo (2, the path
+ * from the volume root: "\dir\name"; ERROR_MORE_DATA (234) when the buffer is too small), FileStreamInfo (7: one entry, the default data stream "::$DATA" of the file's size; the
+ * volume has no alternate stream, S-fileinfo-stream, a choice; ERROR_MORE_DATA when the entry does not fit), FileCompressionInfo (8, 16: not compressed, COMPRESSION_FORMAT_NONE),
+ * FileAttributeTagInfo (9, 8: no reparse tag), FileIdInfo (18, 24: the volume serial number of GetFileInformationByHandle, and the file id of ss_vfs_file_id (the one
+ * GetFileInformationByHandle gives; S-fileinfoex-id, a choice)), FileStorageInfo (16, 28: 512-byte sectors, no alignment offset; S-fileinfo-storage, a choice) and FileAlignmentInfo (17, 4:
+ * FILE_BYTE_ALIGNMENT). A buffer smaller than the structure fails with ERROR_BAD_LENGTH (24). The other classes answer FALSE with ERROR_INVALID_PARAMETER (87) and do not stop:
+ * the set-only classes (3 to 6 and 12: the page has them for SetFileInformationByHandle only); the directory classes (10, 11, 14, 15, 19, 20), because a handle of the volume is
+ * the handle of a file, and a query of directory entries on a file object is an invalid parameter (NTFS, S-fileinfo-dirclass, a reading: no directory handle exists here, see
+ * CreateFileW); FileRemoteProtocolInfo (13), because the volume is local and the structure describes the protocol of a remote file (a choice); and every class after 18 (the
+ * extended ones: FileCaseSensitiveInfo 23 included). A NULL buffer fails with 87 (the page does not define it). An invalid or closed handle fails with 6 (as GetFileSize). */
+void ss_vfs_get_file_information_by_handle_ex(void)
+{
+    static const char api[] = "GetFileInformationByHandleEx";
+    fh_ent *e = file_arg(api, R[1]);
+    uint32_t cls = (uint32_t)R[2], cap = (uint32_t)R[9];
+    uint64_t out = R[8];
+    const ss_node *n;
+    size_t len;
+    uint16_t *tmp;
+
+    if (!e) {
+        fail(6, 0);
+        return;
+    }
+    if (out == 0) {
+        fail(SS_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
+    n = e->node;
+    switch (cls) {
+    case 0:
+        if (cap < 40) { fail(24, 0); return; }
+        ss_st(out, 8, n->ct);
+        ss_st(out + 8, 8, n->at);
+        ss_st(out + 16, 8, n->wt);
+        ss_st(out + 24, 8, n->wt);
+        ss_st(out + 32, 4, node_attrs(n));
+        break;
+    case 1:
+        if (cap < 24) { fail(24, 0); return; }
+        ss_st(out, 8, (n->size + 4095u) & ~UINT64_C(4095));
+        ss_st(out + 8, 8, n->size);
+        ss_st(out + 16, 4, 1);
+        ss_st(out + 20, 1, n->pending ? 1 : 0);
+        ss_st(out + 21, 1, n->is_dir ? 1 : 0);
+        break;
+    case 2:
+        len = vol_path_units(n);
+        if (cap < 4) { fail(24, 0); return; }
+        ss_st(out, 4, len * sizeof(uint16_t));
+        if (cap < 4 + len * sizeof(uint16_t)) {   /* ERROR_MORE_DATA */
+            fail(234, 0);
+            return;
+        }
+        tmp = malloc(len * sizeof *tmp);
+        if (!tmp) ss_stop(api, "out of memory");
+        vol_path_write(n, tmp, len);
+        ss_w_write(out + 4, tmp, len);
+        free(tmp);
+        break;
+    case 7:
+        if (cap < 24) { fail(24, 0); return; }
+        if (cap < 24 + sizeof dflt_stream_name) { fail(234, 0); return; }
+        ss_st(out, 4, 0);
+        ss_st(out + 4, 4, sizeof dflt_stream_name);
+        ss_st(out + 8, 8, n->size);
+        ss_st(out + 16, 8, (n->size + 4095u) & ~UINT64_C(4095));
+        ss_w_write(out + 24, dflt_stream_name, sizeof dflt_stream_name / sizeof dflt_stream_name[0]);
+        break;
+    case 8:
+        if (cap < 16) { fail(24, 0); return; }
+        ss_st(out, 8, n->size);
+        ss_st(out + 8, 8, 0);
+        break;
+    case 9:
+        if (cap < 8) { fail(24, 0); return; }
+        ss_st(out, 4, node_attrs(n));
+        ss_st(out + 4, 4, 0);
+        break;
+    case 16:
+        if (cap < 28) { fail(24, 0); return; }
+        ss_st(out, 4, 512);
+        ss_st(out + 4, 4, 512);
+        ss_st(out + 8, 4, 512);
+        ss_st(out + 12, 4, 512);
+        ss_st(out + 16, 4, 0);
+        ss_st(out + 20, 4, 0);
+        ss_st(out + 24, 4, 0);
+        break;
+    case 17:
+        if (cap < 4) { fail(24, 0); return; }
+        ss_st(out, 4, 0);
+        break;
+    case 18:
+        if (cap < 24) { fail(24, 0); return; }
+        ss_st(out, 8, 0x464C5601u);
+        ss_st(out + 8, 8, ss_vfs_file_id(api, n));
+        ss_st(out + 16, 8, 0);
+        break;
+    default:
+        fail(SS_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
+    ss_set_last_error(0);
+    R[0] = 1;
 }
 
 /* kernel32!SetFileTime (MSDN: SetFileTime). hFile rcx, lpCreationTime rdx, lpLastAccessTime r8, lpLastWriteTime
@@ -1913,12 +2131,10 @@ void ss_imp_FindFirstFileW(void)
 
     if (pdata == 0) ss_stop(api, "lpFindFileData is NULL");
     if (parse_path(api, R[1], 1, &v)) {   /* #1382, #1395: ERROR_INVALID_NAME (123), as CreateFileW */
-        invalid_name(api, &v);
-        fail(123, SS_INVALID_HANDLE_VALUE);
+        fail(invalid_name(api, &v), SS_INVALID_HANDLE_VALUE);
         return;
     }
-    if (v.trail || v.n == 0) {
-        if (v.n == 0 && !v.trail) ss_stop(api, "a name that resolves to no component is not defined");
+    if (v.trail || v.n == 0) {   /* a name with no component (the volume root, "C:" with no current folder) is not a pattern: ERROR_INVALID_NAME */
         vp_free(&v);
         fail(123, SS_INVALID_HANDLE_VALUE);
         return;
@@ -2002,16 +2218,16 @@ static find_ent *find_get(uint64_t h)
  * matches the specified name and is also a directory. If the file system does not support directory filtering, this value is silently ignored" (so every match may be returned); lpSearchFilter "At this time, none of the supported
  * fSearchOp values require extended search information. Therefore, this pointer must be NULL"; dwAdditionalFlags FIND_FIRST_EX_LARGE_FETCH (2) "Uses a larger buffer for directory queries, which can increase performance of the find
  * operation" (a hint). The plain cases are FindFirstFileW (short names are empty there, which both info levels allow). FindExSearchLimitToDevices (2), a filter, FIND_FIRST_EX_CASE_SENSITIVE (1), FIND_FIRST_EX_ON_DISK_ENTRIES_ONLY (4)
- * and a level above 1 change what the search means and stop by name. */
+ * and a level above 1 change what the search means: they fail with INVALID_HANDLE_VALUE and ERROR_INVALID_PARAMETER (87), which the page allows for a value it does not accept. */
 void ss_imp_FindFirstFileExW(void)
 {
-    static const char api[] = "FindFirstFileExW";
     uint32_t level = (uint32_t)R[2], op = (uint32_t)R[9], flags = (uint32_t)ss_arg(6);
 
-    if (level > 1) ss_stop(api, "fInfoLevelId is not FindExInfoStandard or FindExInfoBasic");
-    if (op > 1) ss_stop(api, "fSearchOp is not FindExSearchNameMatch or FindExSearchLimitToDirectories");
-    if (ss_arg(5) != 0) ss_stop(api, "lpSearchFilter is not NULL (the page: it must be NULL)");
-    if (flags & ~2u) ss_stop(api, "dwAdditionalFlags has a bit other than FIND_FIRST_EX_LARGE_FETCH (not modelled)");
+    /* The values the page does not accept, or that change the search (not modelled): INVALID_HANDLE_VALUE with ERROR_INVALID_PARAMETER (87). */
+    if (level > 1 || op > 1 || ss_arg(5) != 0 || (flags & ~2u)) {
+        fail(SS_ERR_INVALID_PARAMETER, SS_INVALID_HANDLE_VALUE);
+        return;
+    }
     R[2] = R[8];   /* FindFirstFileW(lpFileName rcx, lpFindFileData rdx) */
     ss_imp_FindFirstFileW();
 }
@@ -2093,8 +2309,7 @@ static void get_file_attributes_w(void)
         return;
     }
     if (parse_path(api, R[1], 0, &v)) {   /* #1382, #1395: ERROR_INVALID_NAME (123) */
-        invalid_name(api, &v);
-        fail(123, SS_INVALID_FILE_ATTRIBUTES);
+        fail(invalid_name(api, &v), SS_INVALID_FILE_ATTRIBUTES);
         return;
     }
     st = lookup(api, &v, &n, &par);
@@ -2191,8 +2406,7 @@ void ss_imp_GetFileAttributesExW(void)
         return;
     }
     if (parse_path(api, R[1], 0, &v)) {   /* #1382, #1395: ERROR_INVALID_NAME (123) */
-        invalid_name(api, &v);
-        fail(123, 0);
+        fail(invalid_name(api, &v), 0);
         return;
     }
     st = lookup(api, &v, &n, &par);
@@ -2214,7 +2428,8 @@ void ss_imp_GetFileAttributesExW(void)
 /* kernel32!SetFileAttributesW (MSDN: SetFileAttributesW). lpFileName rcx, dwFileAttributes edx. Only the values
  * the page lists as supported are accepted (anything else, including FILE_ATTRIBUTE_DIRECTORY, stops). NORMAL
  * alone clears the settable bits. READONLY is not honored on directories (page). The root cannot be changed
- * (stops). Missing path: 0 with 2 or 3. */
+ * (stops). Missing path: 0 with 2 or 3. A value the page does not list (FILE_ATTRIBUTE_DIRECTORY included): 0 with 87
+ * (ERROR_INVALID_PARAMETER). */
 void ss_imp_SetFileAttributesW(void)
 {
     static const char api[] = "SetFileAttributesW";
@@ -2222,10 +2437,12 @@ void ss_imp_SetFileAttributesW(void)
     vpath v;
     ss_node *n, *par;
     uint32_t st;
-    if (a & ~(ATTR_SETTABLE | ATTR_NORMAL)) ss_stop(api, "dwFileAttributes has values the page does not list as supported");
+    if (a & ~(ATTR_SETTABLE | ATTR_NORMAL)) {
+        fail(SS_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
     if (parse_path(api, R[1], 0, &v)) {
-        invalid_name(api, &v);
-        fail(123, 0);
+        fail(invalid_name(api, &v), 0);
         return;
     }
     st = lookup(api, &v, &n, &par);
@@ -2235,7 +2452,10 @@ void ss_imp_SetFileAttributesW(void)
         fail(st, 0);
         return;
     }
-    if (n == &root_node) ss_stop(api, "changing the attributes of the volume root is not implemented");
+    if (n == &root_node) {   /* the volume root has no attributes of its own (as RemoveDirectoryW): ERROR_ACCESS_DENIED */
+        fail(5, 0);
+        return;
+    }
     n->bits = a & ATTR_SETTABLE;
     if (n->is_dir) n->bits &= ~ATTR_READONLY;
     R[0] = 1;
@@ -2254,8 +2474,7 @@ void ss_imp_CreateDirectoryW(void)
     uint32_t st;
     if (R[2] != 0) ss_stop(api, "lpSecurityAttributes is not NULL (not implemented)");
     if (parse_path(api, R[1], 0, &v)) {
-        invalid_name(api, &v);
-        fail(123, 0);
+        fail(invalid_name(api, &v), 0);
         return;
     }
     st = lookup(api, &v, &n, &par);
@@ -2286,8 +2505,7 @@ void ss_imp_RemoveDirectoryW(void)
     ss_node *n, *par;
     uint32_t st;
     if (parse_path(api, R[1], 0, &v)) {
-        invalid_name(api, &v);
-        fail(123, 0);
+        fail(invalid_name(api, &v), 0);
         return;
     }
     st = lookup(api, &v, &n, &par);
@@ -2329,8 +2547,7 @@ void ss_imp_DeleteFileW(void)
     ss_node *n, *par;
     uint32_t st;
     if (parse_path(api, R[1], 0, &v)) {
-        invalid_name(api, &v);
-        fail(123, 0);
+        fail(invalid_name(api, &v), 0);
         return;
     }
     st = lookup(api, &v, &n, &par);
@@ -2362,9 +2579,11 @@ void ss_imp_DeleteFileW(void)
 /* kernel32!CopyFileW (MSDN: CopyFileW). lpExistingFileName rcx, lpNewFileName rdx, bFailIfExists r8d. Missing
  * source: 2 (page; 3 for a missing directory). The destination existing with bFailIfExists: 0 with 80
  * (inference; the page gives no code). Destination hidden or read-only: 5 (page). Attributes are copied (page).
- * Directories (source or destination) stop. Sharing: the source is opened for read allowing read and write,
- * the destination for write allowing nothing; a conflict returns 32 (the share modes are an inference). The
- * copy keeps the source's last-write time (not on the page). */
+ * Directories (source or destination, the volume root included) fail with 5; a file's name with a trailing
+ * separator (the source's, or the destination's new or existing one): 123. Sharing: the source is opened for read
+ * allowing read and write, the destination for write allowing nothing; a conflict returns 32 (the share modes are
+ * an inference). The copy keeps the source's last-write time (not on the page). A lazy file over the resident
+ * limit copied under the user's profile: 112 (Issue #3043). */
 void ss_imp_CopyFileW(void)
 {
     static const char api[] = "CopyFileW";
@@ -2374,18 +2593,21 @@ void ss_imp_CopyFileW(void)
     uint32_t fail_if = (uint32_t)R[8];
     uint64_t old_size = 0, old_fail_lo = 0, old_fail_hi = 0, attempted = 0;
     int old_failed = 0, old_trunc = 0, old_dirty = 0, cut_attempted = 0, cut_done = 0, dn_closed = 0, staging = 0;
+    int s_trail, d_trail;
 
     if (parse_path(api, R[1], 0, &s)) {
-        invalid_name(api, &s);
-        fail(123, 0);
+        fail(invalid_name(api, &s), 0);
         return;
     }
     if (parse_path(api, R[2], 0, &d)) {
-        invalid_name(api, &d);
         vp_free(&s);
-        fail(123, 0);
+        fail(invalid_name(api, &d), 0);
         return;
     }
+    s_trail = s.trail;
+    d_trail = d.trail;
+    s.trail = 0;   /* lookup stops on a trailing separator after a file: the flag is judged here */
+    d.trail = 0;
     sst = lookup(api, &s, &sn, &sp);
     if (sst) {
         note_missing(api, sst, &s);
@@ -2394,8 +2616,18 @@ void ss_imp_CopyFileW(void)
         fail(sst, 0);
         return;
     }
-    if (sn->is_dir) ss_stop(api, "copying a directory is not implemented");
-    if (d.trail || d.n == 0) ss_stop(api, "destination names no file");
+    if (sn->is_dir) {   /* a directory is not copied (the volume root too): ERROR_ACCESS_DENIED */
+        vp_free(&s);
+        vp_free(&d);
+        fail(5, 0);
+        return;
+    }
+    if (s_trail) {   /* a source file named with a trailing separator: ERROR_INVALID_NAME */
+        vp_free(&s);
+        vp_free(&d);
+        fail(123, 0);
+        return;
+    }
     dst = lookup(api, &d, &dn, &dp);
     if (dst == 3) {
         note_missing(api, 3, &d);
@@ -2404,8 +2636,19 @@ void ss_imp_CopyFileW(void)
         fail(3, 0);
         return;
     }
+    if (dst == 0 && dn->is_dir) {   /* the destination is a directory (the volume root too): ERROR_ACCESS_DENIED */
+        vp_free(&s);
+        vp_free(&d);
+        fail(5, 0);
+        return;
+    }
+    if (d_trail) {   /* a destination file (new or existing) with a trailing separator: ERROR_INVALID_NAME, nothing is touched */
+        vp_free(&s);
+        vp_free(&d);
+        fail(123, 0);
+        return;
+    }
     if (dst == 0) {
-        if (dn->is_dir) ss_stop(api, "the destination is a directory");
         if (fail_if) {
             vp_free(&s);
             vp_free(&d);
@@ -2442,6 +2685,13 @@ void ss_imp_CopyFileW(void)
         if (!host_create_node(dn)) { node_free(dn); goto copy_failed; }
     }
     if (!dn->host && sn->host && sn->size > MAX_RESIDENT_BYTES) goto copy_cleanup;
+    if (!dn->host && lazy_over_limit(sn) && under_profile_node(dn)) {   /* a resident user's file: its record cannot hold the source's bytes (kept_file) */
+        if (dst == 2) node_free(dn);
+        vp_free(&s);
+        vp_free(&d);
+        fail(112, 0);
+        return;
+    }
     old_size = dn->size;
     old_failed = dn->host_failed;
     old_fail_lo = dn->fail_lo;
@@ -2551,7 +2801,9 @@ copy_failed:
  * their children) move inside the one volume. The new name must not exist (page): 0 with 183 (the code is an
  * inference). Missing source: 2 or 3; missing destination directory: 3. A file or tree with open handles, or the
  * current directory or one of its parents: 32 (the CreateFile page says delete access covers rename; the code is
- * an inference). Moving a directory into itself and moving the root stop. */
+ * an inference). Moving a directory into itself stops; moving the root fails with 5. A lazy file over the resident limit (or a
+ * tree with one) moved under the user's profile: 112 (Issue #3043). A move renames the node and does not stream the bytes, so this
+ * answer holds whether or not a host store is attached; CopyFileW streams such a file into a host-backed destination (a choice). */
 void ss_imp_MoveFileW(void)
 {
     static const char api[] = "MoveFileW";
@@ -2560,14 +2812,12 @@ void ss_imp_MoveFileW(void)
     uint32_t sst, dst;
 
     if (parse_path(api, R[1], 0, &s)) {
-        invalid_name(api, &s);
-        fail(123, 0);
+        fail(invalid_name(api, &s), 0);
         return;
     }
     if (parse_path(api, R[2], 0, &d)) {
-        invalid_name(api, &d);
         vp_free(&s);
-        fail(123, 0);
+        fail(invalid_name(api, &d), 0);
         return;
     }
     sst = lookup(api, &s, &sn, &sp);
@@ -2578,7 +2828,12 @@ void ss_imp_MoveFileW(void)
         fail(sst, 0);
         return;
     }
-    if (sn == &root_node) ss_stop(api, "moving the volume root");
+    if (sn == &root_node) {   /* the volume root cannot be moved: ERROR_ACCESS_DENIED */
+        vp_free(&s);
+        vp_free(&d);
+        fail(5, 0);
+        return;
+    }
     if (d.n == 0) {
         vp_free(&s);
         vp_free(&d);
@@ -2612,6 +2867,15 @@ void ss_imp_MoveFileW(void)
         vp_free(&d);
         fail(32, 0);
         return;
+    }
+    if (tree_has_lazy_over_limit(sn)) {
+        ss_node temp = { .parent = dp, .name = (uint16_t *)d.p[d.n - 1], .nlen = d.l[d.n - 1] };
+        if (under_profile_node(&temp)) {   /* kept_tree would record the file under the profile, which cannot hold its bytes */
+            vp_free(&s);
+            vp_free(&d);
+            fail(112, 0);
+            return;
+        }
     }
     if (tree_has_host(sn)) {
         size_t len;
@@ -2663,8 +2927,9 @@ static uint32_t fit(const char *api, const uint16_t *s, size_t len, uint32_t nbu
  * elements such as "." and ".." to produce a direct, well-formed path"; ".." removes the segment before it, "." skips the segment that follows it, "The root segment of the path cannot be removed", and more ".."
  * than segments gives the root alone (examples: "A:\name_1\.\name_2\..\name_3" gives "A:\name_1\name_3"; "C:\.." gives "C:\"). The return value is TRUE when a result is computed. A buffer of MAX_PATH units is
  * the page's rule; the input is at most MAX_PATH - 1 units (the page's "maximum length MAX_PATH"; a longer one stops by ss_w_read_alloc). The root is "X:\" or "\" (a backslash alone). The kept
- * trailing backslash of a path that ends with a segment and a backslash is a READING (the page's examples have none). Not modelled, stop by name: a UNC path ("\\"), a drive-relative path ("X:name"),
- * a "/" separator (the page's rules give none of these). An empty path gives an empty result with TRUE (a reading: nothing to remove). */
+ * trailing backslash of a path that ends with a segment and a backslash is a READING (the page's examples have none). A "/" is read as "\" (the volume's separator), the verbatim prefix
+ * "\\?\" is dropped, a drive-relative path ("X:name") keeps its "X:" and is normalized as relative (S-canon-drive-relative, a reading), and a UNC path ("\\server") fails with FALSE and
+ * ERROR_BAD_NETPATH (53), the network being outside the volume (S-canon-unc, a choice). An empty path gives an empty result with TRUE (a reading: nothing to remove). */
 void ss_imp_PathCanonicalizeW(void)
 {
     static const char api[] = "PathCanonicalizeW";
@@ -2672,16 +2937,31 @@ void ss_imp_PathCanonicalizeW(void)
     uint16_t *s, *o;
     size_t n, root, p, q, olen = 0, nseg = 0, k;
     size_t *pos;
+    int unc;
 
     if (dst == 0) ss_stop(api, "pszBuf is NULL: the page does not define it");
     if (src == 0) ss_stop(api, "pszPath is NULL: the page does not define it");
     s = ss_w_read_alloc(api, src, MAX_PATH_UNITS, &n);
     for (k = 0; k < n; k++)
-        if (s[k] == '/') ss_stop(api, "a path with a '/' separator: the page's rules give none for it (not modelled)");
+        if (s[k] == '/') s[k] = '\\';
+    /* The verbatim prefix "\\?\" is dropped (the path after it is read as the same path); the other prefixes of the page are not modelled.
+     * "\\?\UNC\" is a UNC path too: the part after the prefix starts with "UNC\" (case-folded) and fails as the UNC branch below. */
+    unc = 0;
+    if (n >= 4 && s[0] == '\\' && s[1] == '\\' && s[2] == '?' && s[3] == '\\') {
+        unc = n >= 8 && (s[4] | 0x20) == 'u' && (s[5] | 0x20) == 'n' && (s[6] | 0x20) == 'c' && s[7] == '\\';
+        memmove(s, s + 4, (n - 4) * sizeof *s);
+        n -= 4;
+    }
     root = 0;
     if (n >= 3 && ((s[0] | 0x20) >= 'a' && (s[0] | 0x20) <= 'z') && s[1] == ':' && s[2] == '\\') root = 3;
-    else if (n >= 2 && s[0] == '\\' && s[1] == '\\') ss_stop(api, "a UNC path: the page's rules for it are not modelled");
-    else if (n >= 2 && s[1] == ':') ss_stop(api, "a drive-relative path (X:name): the page's rules for it are not modelled");
+    else if (unc || (n >= 2 && s[0] == '\\' && s[1] == '\\')) {
+        /* A UNC path: the network is not part of the virtual volume (ERROR_BAD_NETPATH, 53: the page's error for an unreachable network path). */
+        free(s);
+        ss_set_last_error(53);
+        R[0] = 0;
+        return;
+    }
+    else if (n >= 2 && ((s[0] | 0x20) >= 'a' && (s[0] | 0x20) <= 'z') && s[1] == ':') root = 2;   /* a drive-relative path: "X:" then the segments */
     else if (n >= 1 && s[0] == '\\') root = 1;
     o = malloc((n + 2) * sizeof *o);
     pos = malloc((n + 2) * sizeof *pos);
@@ -2699,7 +2979,7 @@ void ss_imp_PathCanonicalizeW(void)
             if (nseg > 0) olen = pos[--nseg];
         } else {
             pos[nseg++] = olen;
-            if (olen > 0 && o[olen - 1] != '\\') o[olen++] = '\\';
+            if (nseg > 1 && o[olen - 1] != '\\') o[olen++] = '\\';
             for (k = p; k < q; k++) o[olen++] = s[k];
         }
         p = q;
@@ -2881,8 +3161,7 @@ void ss_imp_GetFullPathNameW(void)
         return;
     }
     if (parse_path(api, R[1], 2, &v)) {
-        invalid_name(api, &v);
-        fail(123, 0);
+        fail(invalid_name(api, &v), 0);
         return;
     }
     if (v.n == 0) total = 3;
@@ -2933,8 +3212,7 @@ void ss_imp_SetCurrentDirectoryW(void)
     ss_node *n, *par;
     uint32_t st;
     if (parse_path(api, R[1], 0, &v)) {
-        invalid_name(api, &v);
-        fail(123, 0);
+        fail(invalid_name(api, &v), 0);
         return;
     }
     st = lookup(api, &v, &n, &par);
@@ -2961,20 +3239,71 @@ void ss_imp_SetCurrentDirectoryW(void)
  * the file yourself". Answered: uUnique nonzero: the name is written (the file is not created, the page's words) and the result is uUnique as it was passed. The choices without a source: S-gettempfilename-name: the backslash
  * between <path> and <pre> is not added when the path already ends with one (the page's form shows one backslash; GetTempPathW's result always ends with one, so the guest's path does), the four digits are the lower 16 bits as
  * %04X (upper case, zero-padded: the page says "hexadecimal" and "uuuu"), the extension is the page's ".TMP" (an operating system writes ".tmp", which a case-insensitive volume does not tell apart). uUnique zero (a file is
- * created and named after the system time), a NULL pointer (the page names no error code for a NULL path; a NULL prefix or buffer is not described), an empty path or a character of the prefix above 0x7E stop by name. */
+ * the name takes the next counter value (1..0xFFFF, per process) that no node of the volume has (a file, a streamed file or a directory), and the empty file is created (S-gettempfilename-zero, a choice: the page's system-time
+ * value is not reproduced), a NULL pointer (the page names no error code for a NULL path; a NULL prefix or buffer is not described) and an empty path stop by name. A prefix character above 0x7E or one of <>:"/\|?* is written as '_'. */
+/* The name of GetTempFileNameW: "<path>\<pre><uuuu>.TMP" into name (NUL-terminated); returns its length without the NUL. */
+static size_t temp_name(const uint16_t *path, size_t plen, const uint16_t *pre, size_t flen, uint32_t uniq, uint16_t *name)
+{
+    char hex[8];
+    size_t n = plen, i;
+
+    memcpy(name, path, plen * sizeof *name);
+    if (name[n - 1] != '\\' && name[n - 1] != '/') name[n++] = '\\';
+    for (i = 0; i < flen; i++) name[n++] = pre[i];
+    snprintf(hex, sizeof hex, "%04X", (unsigned)(uniq & 0xFFFFu));
+    for (i = 0; hex[i]; i++) name[n++] = (uint16_t)hex[i];
+    name[n++] = '.'; name[n++] = 'T'; name[n++] = 'M'; name[n++] = 'P';
+    name[n] = 0;
+    return n;
+}
+
+/* uUnique 0: creates the empty file of the name (UTF-16, nlen units), resolved as CreateFileW resolves a name ("/", "..", a drive-relative path). 0 created; 80 a node of any
+ * kind (a file, a streamed or lazy file, a directory) holds the name, so it is not free (a streamed file's host bytes must not be replaced: ss_vfs_put_file is not used);
+ * 3 the directory of the name is missing or a file; 29 the host store refused to create the file; else the error of the name (123, or 53 for a UNC path). */
+static uint32_t temp_create(const char *api, const uint16_t *name, size_t nlen)
+{
+    uint16_t *s = malloc((nlen + 1u) * sizeof *s);
+    vpath v;
+    ss_node *n, *par;
+    uint32_t st;
+
+    if (!s) ss_stop(api, "out of memory");
+    memcpy(s, name, nlen * sizeof *s);
+    s[nlen] = 0;
+    if (parse_units(api, s, nlen, 0, &v)) return invalid_name(api, &v);
+    st = lookup(api, &v, &n, &par);
+    if (st == 3) {
+        note_missing(api, 3, &v);
+        vp_free(&v);
+        return 3;
+    }
+    if (st == 0) {
+        vp_free(&v);
+        return 80;
+    }
+    n = node_new(par, v.p[v.n - 1], v.l[v.n - 1], 0, 0);
+    vp_free(&v);
+    if (!host_create_node(n)) {
+        node_free(n);
+        return 29;   /* ERROR_WRITE_FAULT, as in CreateFileW */
+    }
+    n->dirty = 1;
+    /* No handle will close this file to publish its profile record. The host store already created an empty file for backed paths. */
+    kept_file(api, n);
+    return 0;
+}
+
 void ss_imp_GetTempFileNameW(void)
 {
     static const char api[] = "GetTempFileNameW";
     uint64_t pp = R[1], pf = R[2], out = R[9];
     uint32_t uniq = (uint32_t)R[8];
     uint16_t *path, *pre, name[300];
-    size_t plen, flen, n, i;
-    char hex[8];
+    size_t plen, flen, nm, i;
 
     if (pp == 0) ss_stop(api, "lpPathName is NULL: the page says the function fails and names no error code");
     if (pf == 0) ss_stop(api, "lpPrefixString is NULL: the page does not describe it");
     if (out == 0) ss_stop(api, "lpTempFileName is NULL: the page does not describe it");
-    if (uniq == 0) ss_stop(api, "uUnique is 0: the function would create a file named after the system time (the page's words); only a nonzero uUnique, which only forms a name, is answered");
     path = ss_w_read_alloc(api, pp, 4096, &plen);
     if (plen > 260u - 14u) {   /* MAX_PATH - 14 */
         free(path);
@@ -2985,17 +3314,38 @@ void ss_imp_GetTempFileNameW(void)
     pre = ss_w_read_alloc(api, pf, 4096, &flen);
     if (flen > 3) flen = 3;
     for (i = 0; i < flen; i++)
-        if (pre[i] > 0x7Eu || pre[i] < 0x20u) pre[i] = '_';
-    n = 0;
-    memcpy(name, path, plen * sizeof *name);
-    n = plen;
-    if (name[n - 1] != '\\') name[n++] = '\\';
-    for (i = 0; i < flen; i++) name[n++] = pre[i];
-    snprintf(hex, sizeof hex, "%04X", (unsigned)(uniq & 0xFFFFu));
-    for (i = 0; hex[i]; i++) name[n++] = (uint16_t)hex[i];
-    name[n++] = '.'; name[n++] = 'T'; name[n++] = 'M'; name[n++] = 'P';
-    name[n] = 0;
-    ss_w_write(out, name, n + 1);
+        if (pre[i] > 0x7Eu || pre[i] < 0x20u || strchr("<>:\"/\\|?*", (int)pre[i]) != NULL) pre[i] = '_';
+    if (uniq != 0) {
+        nm = temp_name(path, plen, pre, flen, uniq, name);
+    } else {
+        /* uUnique 0 (MSDN: the file is created): the number is a counter of this process, not the system time, and the first name that no node of the volume has
+         * (a streamed file included) is taken; the file is created empty. S-gettempfilename-zero: the page names the form of the name, not the number. The directory
+         * of the name must exist (ERROR_PATH_NOT_FOUND otherwise; the page names no error code for it, and CreateFileW gives the same answer for the same path). */
+        static uint32_t seq;
+        uint32_t tries = 0, err;
+
+        for (;;) {
+            if (++tries > 0xFFFFu) {   /* every counter value is taken: the page names no error code, so ERROR_FILE_EXISTS (80) */
+                free(path);
+                free(pre);
+                fail(80, 0);
+                return;
+            }
+            seq = (seq + 1u) & 0xFFFFu;
+            if (seq == 0) seq = 1;
+            nm = temp_name(path, plen, pre, flen, seq, name);
+            err = temp_create(api, name, nm);
+            if (err != 80) break;
+        }
+        if (err != 0) {
+            free(path);
+            free(pre);
+            fail(err, 0);
+            return;
+        }
+        uniq = seq;
+    }
+    ss_w_write(out, name, nm + 1);
     free(path);
     free(pre);
     R[0] = uniq;
@@ -3047,7 +3397,23 @@ void ss_imp_GetTempPathW(void)
  * here, which is decision 0118's open point). The handle (= base) of a real module (ss_realmod.h) is
  * SS_VIRTUAL_SHARED_DIR + the file name that the module's own export directory records (decision 0104, provisional; this also settles the
  * value that decision 0082 D6 left open and that decision 0102 W1 first set to the directory of SS_VIRTUAL_DLL_PATH + the table name).
- * Any other handle stops (the other virtual modules have no path). */
+ * A virtual module's handle is SS_VIRTUAL_SYSTEM_DIR + its table name (virtual_module_path). Any other handle is not a module of this runtime: NULL, and the callers
+ * answer 0 with ERROR_MOD_NOT_FOUND (126). */
+/* A virtual module (ss_modules.c) has no file of its own: its name in the system folder, "C:\Windows\System32\<dll>" (the table name, lower case with the
+ * extension). Weak references as ss_imports.c: a unit that links ss_vfs.c without ss_modules.c has no virtual module. NULL for any other handle. */
+uint64_t ss_module_count(void) __attribute__((weak));
+const char *ss_module_name(uint64_t index) __attribute__((weak));
+static const char *virtual_module_path(uint64_t h, char *buf, size_t cap)
+{
+    uint64_t k;
+
+    if (!ss_module_count || !ss_module_name || h <= SS_MODULE_HANDLE_BASE || (h - SS_MODULE_HANDLE_BASE) % SS_MODULE_HANDLE_STEP) return NULL;
+    k = (h - SS_MODULE_HANDLE_BASE) / SS_MODULE_HANDLE_STEP - 1u;
+    if (k >= ss_module_count()) return NULL;
+    snprintf(buf, cap, "%s\\%s", SS_VIRTUAL_SYSTEM_DIR, ss_module_name(k));
+    return buf;
+}
+
 static const char *module_path(const char *api, uint64_t h, char *buf, size_t cap)
 {
     char nm[128];
@@ -3065,10 +3431,15 @@ static const char *module_path(const char *api, uint64_t h, char *buf, size_t ca
     }
     if (h == SS_EXE_HANDLE) return SS_VIRTUAL_DLL_PATH;
     rm = SS_REALMOD_PRESENT() ? ss_realmod_find_handle(h) : -1;
+    if (rm < 0) return virtual_module_path(h, buf, cap);   /* NULL: not a module of this runtime, ERROR_MOD_NOT_FOUND (S-getmodulefilename-unknown, a choice) */
     /* Issue #1499 (Phase B): a program started by ShellExecute is the file it was started from */
-    if (rm >= 0 && ss_realmod_program_file(rm, buf, (unsigned)cap) >= 0) return buf;
-    if (rm < 0 || ss_realmod_file_name(api, rm, nm, sizeof nm) <= 0)
-        ss_stop(api, "only the lifted DLL has a path (hModule is not NULL or 0x400000)");
+    if (ss_realmod_program_file(rm, buf, (unsigned)cap) >= 0) return buf;
+    /* The export directory's Name is the file name (the answer of main; the load path does not replace it). A module without an export directory is named by the
+     * full guest path it was loaded by (Issue #3008, ss_realmod_load_path), else by its table name (lower case, with the extension, the spelling of ss_load.c) */
+    if (ss_realmod_file_name(api, rm, nm, sizeof nm) <= 0) {
+        if (ss_realmod_load_path(rm, buf, (unsigned)cap) >= 0) return buf;
+        snprintf(nm, sizeof nm, "%s", ss_realmod_name(rm));
+    }
     snprintf(buf, cap, "%s%s", SS_VIRTUAL_SHARED_DIR, nm);
     return buf;
 }
@@ -3083,9 +3454,17 @@ void ss_imp_GetModuleFileNameW(void)
     char full[512];
     uint64_t h = R[1], buf = R[2];
     uint32_t nsize = (uint32_t)R[8];
-    uint16_t *p = ss_w_from_ascii(module_path(api, h, full, sizeof full));
-    size_t len = ss_w_len(p);
+    const char *path = module_path(api, h, full, sizeof full);
+    uint16_t *p;
+    size_t len;
 
+    if (path == NULL) {
+        ss_set_last_error(126);
+        R[0] = 0;
+        return;
+    }
+    p = ss_w_from_ascii(path);
+    len = ss_w_len(p);
     if (nsize == 0) {
         free(p);
         R[0] = 0;
@@ -3114,8 +3493,14 @@ void ss_imp_GetModuleFileNameA(void)
     uint64_t h = R[1], buf = R[2], i;
     uint32_t nsize = (uint32_t)R[8];
     const char *p = module_path(api, h, full, sizeof full);
-    size_t len = strlen(p);
+    size_t len;
 
+    if (p == NULL) {
+        ss_set_last_error(126);
+        R[0] = 0;
+        return;
+    }
+    len = strlen(p);
     if (nsize == 0) {
         R[0] = 0;
         return;
@@ -3233,8 +3618,7 @@ static void version_volume(const char *api, uint16_t *p, size_t plen, int is_get
 
     /* parse_units takes p: invalid_name and vp_free free it, so p is not freed here (Issue #2241: a second free corrupts the heap) */
     if (parse_units(api, p, plen, 0, &v)) {   /* #1382, #1395: ERROR_INVALID_NAME (123) */
-        invalid_name(api, &v);
-        fail(SS_W32_ERR_INVALID_NAME, 0);
+        fail(invalid_name(api, &v), 0);
         return;
     }
     st = lookup(api, &v, &n, &par);
@@ -3244,8 +3628,8 @@ static void version_volume(const char *api, uint16_t *p, size_t plen, int is_get
         fail(st, 0);
         return;
     }
-    if (n->is_dir || n->host || !ss_res_version_block_from_pe) {
-        fail(1812u, 0); /* ERROR_RESOURCE_DATA_NOT_FOUND */
+    if (n->is_dir || node_is_streamed(n) || !ss_res_version_block_from_pe) {
+        fail(1812u, 0); /* ERROR_RESOURCE_DATA_NOT_FOUND; a lazy file over the resident limit is not read whole, so it has no version block here */
         return;
     }
     if (!node_materialize(api, n) || !n->data || n->size < 0x40u) {
@@ -4086,7 +4470,7 @@ int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size
 {
     static const char api[] = "ss_vfs_peek_file";
     ss_node *n = find_file_path(api, wpath);
-    if (!n || n->host || !node_materialize(api, n)) return 0;
+    if (!n || node_is_streamed(n) || !node_materialize(api, n)) return 0;
     *data = n->data;
     *size = n->size;
     return 1;

@@ -125,10 +125,23 @@ pub struct FleRtWSlice {
 pub enum PathError {
     InvalidName,
     TooManyComponents,
+    /// A UNC path (`\\server\share`, `\\?\UNC\server\share`): the network is not part of the volume (ERROR_BAD_NETPATH, 53).
+    BadNetPath,
+}
+
+/// `s` starts with `UNC\` (case-folded), the part after the `\\?\` prefix of a UNC path.
+fn is_verbatim_unc(s: &[u16]) -> bool {
+    s.len() >= 4
+        && w_fold(s[0]) == b'u' as u16
+        && w_fold(s[1]) == b'n' as u16
+        && w_fold(s[2]) == b'c' as u16
+        && is_sep(s[3])
 }
 
 /// Pure-Rust Win32 path normalizer operating on slices pointing into `s` or `cwd`.
 /// `wild`: `0` = wildcards forbidden; `1` = allowed in last component only; `2` = allowed in any component.
+/// A drive-relative path (`C:name`, or `C:` alone) is relative to the current folder `cwd` of the volume, and a
+/// UNC path fails with `PathError::BadNetPath`.
 /// Returns `(out_len, trailing_sep, has_wild)` or `PathError`.
 pub fn parse_path_slices(
     s: &[u16],
@@ -146,25 +159,26 @@ pub fn parse_path_slices(
     if s.len() >= 4 && is_sep(s[0]) && is_sep(s[1]) && (s[2] == b'?' as u16 || s[2] == b'.' as u16) && is_sep(s[3]) {
         if s.len() >= 6 && s[2] == b'?' as u16 && s[5] == b':' as u16 {
             i = 4;
+        } else if s.len() >= 8 && s[2] == b'?' as u16 && is_verbatim_unc(&s[4..]) {
+            return Err(PathError::BadNetPath);
         } else {
             return Err(PathError::InvalidName);
         }
+    } else if s.len() >= 2 && is_sep(s[0]) && is_sep(s[1]) {
+        return Err(PathError::BadNetPath);
     }
 
-    if s.len() - i >= 2 && s[i + 1] == b':' as u16 {
+    let relative = if s.len() - i >= 2 && s[i + 1] == b':' as u16 {
         if w_fold(s[i]) != b'c' as u16 {
             return Err(PathError::InvalidName);
         }
         i += 2;
-        if i >= s.len() || !is_sep(s[i]) {
-            return Err(PathError::InvalidName);
-        }
-    } else if i == 0 && is_sep(s[0]) {
-        if s.len() >= 2 && is_sep(s[1]) {
-            return Err(PathError::InvalidName);
-        }
-    } else if i == 0 {
-        // Relative path: seed with CWD components
+        i >= s.len() || !is_sep(s[i])
+    } else {
+        !(i < s.len() && is_sep(s[i]))
+    };
+    if relative {
+        // Relative path, or drive-relative path: seed with CWD components
         for &c in cwd {
             if n >= out.len() {
                 return Err(PathError::TooManyComponents);
@@ -219,7 +233,7 @@ pub fn parse_path_slices(
 }
 
 /// C ABI entry point called by `ss_vfs.c:parse_units`.
-/// Returns `0` on success, `1` for invalid Win32 name (`ERROR_INVALID_NAME`), `-1` for component limit overflow.
+/// Returns `0` on success, `1` for invalid Win32 name (`ERROR_INVALID_NAME`), `2` for a UNC path (`ERROR_BAD_NETPATH`, 53), `-1` for component limit overflow.
 ///
 /// # Safety
 /// Non-null pointer arguments must be valid for reads/writes of their stated lengths (`s`/`len`,
@@ -271,6 +285,7 @@ pub unsafe extern "C" fn ss_rt_path_parse(
             0
         }
         Err(PathError::InvalidName) => 1,
+        Err(PathError::BadNetPath) => 2,
         Err(PathError::TooManyComponents) => -1,
     }
 }
@@ -376,10 +391,66 @@ mod tests {
         assert_eq!(c, vec!["Users", "user", "test.flp"]);
 
         assert_eq!(parse_str(r"D:\foo.txt", 0, &[]), Err(PathError::InvalidName));
-        assert_eq!(parse_str(r"\\server\share\file", 0, &[]), Err(PathError::InvalidName));
         assert_eq!(parse_str(r"\\.\PhysicalDrive0", 0, &[]), Err(PathError::InvalidName));
-        assert_eq!(parse_str(r"C:relative_no_slash", 0, &[]), Err(PathError::InvalidName));
+        assert_eq!(parse_str(r"\\?\Volume{x}\a", 0, &[]), Err(PathError::InvalidName));
         assert_eq!(parse_str("", 0, &[]), Err(PathError::InvalidName));
+    }
+
+    #[test]
+    fn drive_relative_paths_start_at_the_current_folder() {
+        let (c, trail, _) = parse_str(r"C:relative_no_slash", 0, &["Program Files"]).unwrap();
+        assert_eq!(c, vec!["Program Files", "relative_no_slash"]);
+        assert!(!trail);
+        let (c, _, _) = parse_str(r"C:name\..\other", 0, &["Program Files", "FL Studio"]).unwrap();
+        assert_eq!(c, vec!["Program Files", "FL Studio", "other"]);
+        let (c, trail, _) = parse_str("C:", 0, &["Program Files"]).unwrap();
+        assert_eq!(c, vec!["Program Files"]);
+        assert!(!trail);
+        // An absolute path of the same drive does not take the current folder
+        let (c, _, _) = parse_str("c:/Dir//x/../y.txt", 0, &["Program Files"]).unwrap();
+        assert_eq!(c, vec!["Dir", "y.txt"]);
+    }
+
+    #[test]
+    fn unc_paths_fail_with_bad_netpath() {
+        for unc in [
+            r"\\server\share\file",
+            "//server/share/file",
+            r"\\server",
+            r"\\?\UNC\server\share\file",
+            r"\\?\unc\server\share",
+        ] {
+            assert_eq!(
+                parse_str(unc, 0, &[]),
+                Err(PathError::BadNetPath),
+                "expected BadNetPath for {unc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn abi_answers_2_for_a_unc_path() {
+        let s = w(r"\\server\share\file");
+        let mut out = [FleRtWSlice {
+            ptr: core::ptr::null(),
+            len: 0,
+        }; 4];
+        let (mut n, mut trail, mut wild) = (0usize, 0i32, 0i32);
+        let rc = unsafe {
+            ss_rt_path_parse(
+                s.as_ptr(),
+                s.len(),
+                0,
+                core::ptr::null(),
+                0,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut n,
+                &mut trail,
+                &mut wild,
+            )
+        };
+        assert_eq!(rc, 2);
     }
 
     #[test]

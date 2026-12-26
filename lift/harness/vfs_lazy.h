@@ -77,33 +77,39 @@ static const uint8_t *vl_take(vl_cur *c, uint64_t n)
     return r;
 }
 
-/* #1345: the bytes of a seed file are checked against its SHA-256 at its first read (the whole file is read and hashed once), so the start-up does not hash the list. A mismatch is reported by name and the read fails. */
+/* #1345: the bytes of a seed file are checked against its SHA-256 at its first read (the file is read and hashed once, in chunks of VL_CHECK_CHUNK bytes: a file has no size limit, and the start-up does not hash the list). A mismatch is reported by name and the read fails. */
+#define VL_CHECK_CHUNK ((size_t)1 << 20)
 static int vl_check(vl_stream *s, int fd)
 {
     struct stat st;
     uint8_t *buf;
+    vs_sha_ctx sc;
     char got[65];
-    size_t done = 0;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size > VS_MAX_FILE_BYTES) {
-        fprintf(stderr, "vfs seed: %s: cannot be read whole for its SHA-256 check\n", s->path);
+    uint64_t done = 0;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        fprintf(stderr, "vfs seed: %s: cannot be read for its SHA-256 check\n", s->path);
         return -1;
     }
-    buf = malloc(st.st_size ? (size_t)st.st_size : 1);
+    buf = malloc(VL_CHECK_CHUNK);
     if (!buf) {
         fprintf(stderr, "vfs seed: %s: out of memory for its SHA-256 check\n", s->path);
         return -1;
     }
-    while (done < (size_t)st.st_size) {
-        ssize_t k = pread(fd, buf + done, (size_t)st.st_size - done, (off_t)done);
+    vs_sha_init(&sc);
+    while (done < (uint64_t)st.st_size) {
+        uint64_t left = (uint64_t)st.st_size - done;
+        size_t want = left < VL_CHECK_CHUNK ? (size_t)left : VL_CHECK_CHUNK;
+        ssize_t k = pread(fd, buf, want, (off_t)done);
         if (k <= 0) {
             free(buf);
-            fprintf(stderr, "vfs seed: %s: cannot be read whole for its SHA-256 check\n", s->path);
+            fprintf(stderr, "vfs seed: %s: cannot be read for its SHA-256 check\n", s->path);
             return -1;
         }
-        done += (size_t)k;
+        vs_sha_update(&sc, buf, (size_t)k);
+        done += (uint64_t)k;
     }
-    vs_sha256_hex(buf, done, got);
     free(buf);
+    vs_sha_final(&sc, got);
     if (strcmp(got, s->sha) != 0) {
         fprintf(stderr, "vfs seed: %s: SHA-256 mismatch at the first read: expected %s, got %s\n", s->path, s->sha, got);
         return -1;

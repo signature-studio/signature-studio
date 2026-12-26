@@ -34,25 +34,10 @@ void ss_imp_WNetGetUniversalNameW(void)
 
 #define SS_ERR_INVALID_HANDLE 6u        /* the code of the other file functions of ss_vfs.c for an invalid or closed handle (inference there: the pages name no code) */
 
-/* The file id of a file (S-dlg1-fileinfo): the order in which the files were first asked about by GetFileInformationByHandle or GetFileInformationByHandleEx (1, 2, ...), shared by both. */
-static uint32_t file_id_of(const char *api, const void *node)
-{
-    static const void *seen[256];
-    static unsigned nseen;
-    unsigned i;
-
-    for (i = 0; i < nseen && seen[i] != node; i++) {}
-    if (i == nseen) {
-        if (nseen == 256) ss_stop(api, "more than 256 files asked about (a limit of the file id table)");
-        seen[nseen++] = node;
-    }
-    return i + 1;
-}
-
 /* kernel32!GetFileInformationByHandle. Learn: 'Retrieves file information for the specified file'; the BY_HANDLE_FILE_INFORMATION structure (52 bytes): dwFileAttributes, ftCreationTime, ftLastAccessTime,
  * ftLastWriteTime (FILETIME each), dwVolumeSerialNumber, nFileSizeHigh, nFileSizeLow, nNumberOfLinks, nFileIndexHigh, nFileIndexLow; 'If the function succeeds, the return value is nonzero'. The attributes,
  * the three times and the size are the file's in the volume. The page does not give the serial number, the link count or the file id of this environment: S-dlg1-fileinfo (a CHOICE WITHOUT A SOURCE): serial number
- * 0x464C5601 (one volume), one link, and a file id that is the order in which the files were first asked about (1, 2, ...; high half 0), stable for a file while it exists. An invalid or closed handle fails
+ * 0x464C5601 (one volume), one link, and the file id of ss_vfs_file_id (the order in which the files were first asked about, 1, 2, ...; high half 0), stable for a file while it exists. An invalid or closed handle fails
  * with ERROR_INVALID_HANDLE (6, as the other file functions: the page names no code). The engine's zip reader calls it before it reads the archive (decision 0178). */
 void ss_imp_GetFileInformationByHandle(void)
 {
@@ -67,7 +52,7 @@ void ss_imp_GetFileInformationByHandle(void)
         R[0] = 0;
         return;
     }
-    id = file_id_of(api, node);
+    id = ss_vfs_file_id(api, node);
     ss_st(out + 0, 4, attrs);
     ss_st(out + 4, 8, ct);
     ss_st(out + 12, 8, at);
@@ -81,54 +66,10 @@ void ss_imp_GetFileInformationByHandle(void)
     R[0] = 1;
 }
 
-/* kernel32!GetFileInformationByHandleEx: BOOL f(HANDLE hFile rcx, FILE_INFO_BY_HANDLE_CLASS FileInformationClass rdx, LPVOID lpFileInformation r8, DWORD dwBufferSize r9). The classes that the walls of
- * HeartCore.core_64 ask about, with the structures of their pages: FileBasicInfo (0, 40 bytes: CreationTime, LastAccessTime, LastWriteTime, ChangeTime as LARGE_INTEGERs, FileAttributes; the model has no
- * change time apart from the last write, so ChangeTime is LastWriteTime), FileStandardInfo (1, 24 bytes: AllocationSize and EndOfFile = the file's bytes, NumberOfLinks 1, DeletePending 0, Directory from
- * FILE_ATTRIBUTE_DIRECTORY 0x10), FileAttributeTagInfo (9, 8 bytes: FileAttributes, ReparseTag 0: no reparse point) and FileIdInfo (18, 24 bytes: VolumeSerialNumber 0x464C5601, FileId of 16 bytes whose low
- * half is the file id of GetFileInformationByHandle). The file, the volume and the handle are answered as there (ERROR_INVALID_HANDLE for an invalid or closed handle). A class the model does not answer, or a
- * buffer smaller than its structure, is a stop by name: the page's error codes for them are not modelled here. */
+/* kernel32!GetFileInformationByHandleEx: the classes, the structures and the errors are those of ss_vfs.c (ss_vfs_get_file_information_by_handle_ex, next to the file functions it reads). */
 void ss_imp_GetFileInformationByHandleEx(void)
 {
-    static const char api[] = "GetFileInformationByHandleEx";
-    uint64_t out = R[8], ct, at, wt, size;
-    const void *node;
-    uint32_t cls = (uint32_t)R[2], len = (uint32_t)R[9], attrs, id;
-    uint32_t need;
-
-    if (cls == 0) need = 40;
-    else if (cls == 1) need = 24;
-    else if (cls == 9) need = 8;
-    else if (cls == 18) need = 24;
-    else ss_stop(api, "a FILE_INFO_BY_HANDLE_CLASS other than FileBasicInfo (0), FileStandardInfo (1), FileAttributeTagInfo (9) and FileIdInfo (18) is not modelled");
-    if (out == 0) ss_stop(api, "lpFileInformation is NULL: the page gives no behaviour");
-    if (len < need) ss_stop(api, "dwBufferSize is smaller than the structure of the class: the page gives no error code for it");
-    if (!ss_vfs_file_stat(api, R[1], &node, &attrs, &ct, &at, &wt, &size)) {
-        ss_set_last_error(SS_ERR_INVALID_HANDLE);
-        R[0] = 0;
-        return;
-    }
-    id = file_id_of(api, node);
-    if (cls == 0) {
-        ss_st(out + 0, 8, ct);
-        ss_st(out + 8, 8, at);
-        ss_st(out + 16, 8, wt);
-        ss_st(out + 24, 8, wt);
-        ss_st(out + 32, 4, attrs);
-    } else if (cls == 1) {
-        ss_st(out + 0, 8, size);
-        ss_st(out + 8, 8, size);
-        ss_st(out + 16, 4, 1);
-        ss_st(out + 20, 1, 0);
-        ss_st(out + 21, 1, (attrs & 0x10u) ? 1 : 0);
-    } else if (cls == 9) {
-        ss_st(out + 0, 4, attrs);
-        ss_st(out + 4, 4, 0);
-    } else {
-        ss_st(out + 0, 8, 0x464C5601u);
-        ss_st(out + 8, 8, id);
-        ss_st(out + 16, 8, 0);
-    }
-    R[0] = 1;
+    ss_vfs_get_file_information_by_handle_ex();
 }
 
 /* kernel32!SetEndOfFile. Learn: 'Sets the physical file size for the specified file to the current position of the file pointer'; the handle must have GENERIC_WRITE access. The file is cut or (zero-filled)
@@ -151,6 +92,11 @@ void ss_imp_SetEndOfFile(void)
     }
     if (r == -2) {
         ss_set_last_error(29); /* ERROR_WRITE_FAULT */
+        R[0] = 0;
+        return;
+    }
+    if (r == -4) {
+        ss_set_last_error(112); /* ERROR_DISK_FULL: over the volume's 256 MiB resident limit (ss_vfs_crt_resize) */
         R[0] = 0;
         return;
     }

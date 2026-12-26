@@ -42,6 +42,7 @@ void ss_imp_SetFilePointerEx(void);
 void ss_imp_FlushFileBuffers(void);
 void ss_imp_FindFirstFileExW(void);
 void ss_imp_GetFileSize(void);
+void ss_vfs_get_file_information_by_handle_ex(void);
 void ss_imp_SetFileTime(void);
 void ss_imp_FindFirstFileW(void);
 void ss_imp_FindNextFileW(void);
@@ -90,15 +91,17 @@ void ss_vfs_add_close_hook(int (*hook)(uint64_t h));
 /* For ss_vmap.c (CreateFileMappingW): the content and access of an open virtual file. Returns 1 and the data
  * pointer (valid until the next write to the file), the size and whether the handle was opened with read and with
  * write access; returns 0 for NULL, INVALID_HANDLE_VALUE, a closed handle or a find handle (the caller fails with
- * ERROR_INVALID_HANDLE). Returns 2 for a streamed file with data NULL (read through ss_vfs_file_read_at),
+ * ERROR_INVALID_HANDLE). Returns 2 for a streamed file, and for a lazy file over the 256 MiB resident limit, with data NULL (read through ss_vfs_file_read_at),
  * 1 for a resident file (data NULL only if empty). An unissued handle stops the run. */
 int ss_vfs_file_info(const char *api, uint64_t h, const uint8_t **data, uint64_t *size, unsigned *can_read, unsigned *can_write);
 
 /* Decision 0178 (PROVISIONAL), for ss_wall_dlg1.c: the node (opaque, stable while the file exists), attributes, creation / last access / last write time (FILETIME ticks) and size of an open file, 0 for an
  * invalid handle; and SetEndOfFile's effect on the file pointer's position (1 done, 0 invalid handle, -1 not opened for writing, -2 host I/O failure,
- * -3 a range past the new end is locked by another handle: ERROR_LOCK_VIOLATION (33), which the caller sets). */
+ * -3 a range past the new end is locked by another handle: ERROR_LOCK_VIOLATION (33), which the caller sets; -4 the position or the file is over the 256 MiB resident limit: ERROR_DISK_FULL (112), which the caller sets). */
 int ss_vfs_file_stat(const char *api, uint64_t h, const void **node, uint32_t *attrs, uint64_t *ct, uint64_t *at, uint64_t *wt, uint64_t *size);
 int ss_vfs_file_set_end(const char *api, uint64_t h);
+/* The file id of a node (ss_wall_dlg1.c GetFileInformationByHandle and FileIdInfo of GetFileInformationByHandleEx): the order in which the files were first asked about (1, 2, ...), stable while the file exists. */
+uint32_t ss_vfs_file_id(const char *api, const void *node);
 
 /* Decision 0183 (wrp1, PROVISIONAL), for ss_load.c: 1 when the UTF-16 path at the guest address names a FILE of the virtual volume (a directory, a missing file or a missing directory: 0). The same path rules as GetFileAttributesW. */
 int ss_vfs_guest_is_file(const char *api, uint64_t guest);
@@ -153,7 +156,7 @@ void ss_imp_CertCloseStore(void);
 void ss_imp_CryptMsgClose(void);
 
 /* Byte pointer for a resident file (1, valid until the next write; NULL for an empty file).
- * Returns 0 for a missing file or a streamed file; use ss_vfs_path_read for streamed bytes. */
+ * Returns 0 for a missing file, a streamed file and a lazy file over the 256 MiB limit; use ss_vfs_path_read for their bytes. */
 int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size);
 /* Read an exact range without materializing the node. A NULL destination with length 0 queries the size. */
 int ss_vfs_path_read(const uint16_t *wpath, uint64_t off, void *dst, size_t len, uint64_t *size);
@@ -175,7 +178,8 @@ int ss_vfs_file_state(const uint16_t *wpath, uint64_t *size, unsigned *opens, ui
  *     6 the stream or the byte range does not exist; 7 the path already holds a file (it is NOT replaced: a file that was put with its bytes before the index was read wins).
  *   ss_vfs_put_dir: the directory (and the ones above it) with these attributes and times; an existing directory only gets the attributes and times. 0 done, 1 invalid path, 5 a component is a file.
  *   ss_vfs_lazy_files: the number of files that are still lazy (and their bytes in *bytes when not NULL).
- * A write, SetEndOfFile, CreateFileMapping or a host-side peek makes the file ordinary first (the whole file is read once); CopyFileW of a lazy file makes a lazy file of the same bytes. */
+ * A write, SetEndOfFile, CreateFileMapping or a host-side peek makes the file ordinary first (the whole file is read once); a lazy file over the 256 MiB limit cannot be made ordinary: a write and a
+ * SetEndOfFile answer the limit, and its mapping and its readers read its bytes through ss_vfs_file_read_at (ss_vfs_file_info answers 2). CopyFileW of a lazy file makes a lazy file of the same bytes. */
 typedef int (*ss_vfs_lazy_read_fn)(void *ctx, unsigned stream, uint64_t off, void *dst, size_t n);
 void ss_vfs_lazy_set_reader(ss_vfs_lazy_read_fn fn, void *ctx);
 int ss_vfs_lazy_add_stream(uint64_t logical);
