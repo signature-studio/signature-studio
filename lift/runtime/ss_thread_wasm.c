@@ -15,6 +15,7 @@
 #include "ss_thread.h"
 #include "ss_thread_wasm.h"
 #include "ss_callback.h"
+#include "ss_direct.h"
 
 /* The JS library (harness/web/threads/ss_thread_lib.js). `ss_wasm_thread_switch` is an async import (WebAssembly.Suspending under -sJSPI): it returns when another thread has
  * switched back to `from`. `ss_wasm_thread_exit` throws a JS exception that ends the calling JSPI stack and hands over to `to`; it never returns. */
@@ -41,12 +42,27 @@ int ss_futex_wait32_sync(uint32_t *addr, uint32_t expected, int64_t timeout_ns)
     return __builtin_wasm_memory_atomic_wait32((int *)addr, (int)expected, timeout_ns);
 }
 
+/* Issue #3202: 1 while the page calls an engine export directly (jspi.ts directEntry, outside WebAssembly.promising). That call cannot suspend the stack, so a guest
+ * wait made in it blocks synchronously too. A plain import: calling it never suspends. */
+int ss_js_direct_entry(void);
+
+int ss_direct_host_entry(void)
+{
+    return ss_js_direct_entry();
+}
+
 /* A guest wait (the futex of a Windows wait, of a critical section or of a join). The cooperative Worker suspends its JSPI stack here, because it must still dispatch
- * the OPFS calls of pthreads while the guest waits (ss_js_coop_futex_wait); an OS worker blocks in the hardware wait. */
+ * the OPFS calls of pthreads while the guest waits (ss_js_coop_futex_wait); an OS worker blocks in the hardware wait, and so does a direct host entry (ss_direct.h). */
 int ss_futex_wait32(uint32_t *addr, uint32_t expected, int64_t timeout_ns)
 {
-    if (!ss_is_os_worker) return ss_js_coop_futex_wait(addr, expected, timeout_ns);
-    return ss_futex_wait32_sync(addr, expected, timeout_ns);
+    static unsigned direct_timeouts;
+    int r;
+
+    if (!ss_is_os_worker && !ss_direct_host_entry()) return ss_js_coop_futex_wait(addr, expected, timeout_ns);
+    r = ss_futex_wait32_sync(addr, expected, timeout_ns);
+    if (ss_direct_host_entry() && ss_direct_wait_expired(&direct_timeouts, r))
+        ss_stop("ss_futex_wait32", "a guest wait of a direct host entry (the page's call of an engine export) timed out again and again: the thread it waits for cannot run during the entry");
+    return r;
 }
 
 int ss_futex_notify(uint32_t *addr, uint32_t count)
@@ -61,7 +77,8 @@ void ss_os_wake_main(void)
 
 int ss_xmod_sync(void)
 {
-    if (ss_js_xmod_pending()) {
+    /* Issue #3202: a direct host entry cannot wait for the plugin (ss_js_xmod_wait suspends); the modules still missing are compiled by the sync below, as without JSPI */
+    if (ss_js_xmod_pending() && !ss_direct_host_entry()) {
         ss_thread_js_enter();
         ss_js_xmod_wait();
         ss_thread_js_leave();

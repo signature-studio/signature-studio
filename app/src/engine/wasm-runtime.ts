@@ -23,7 +23,7 @@ import {
 } from '../audio/transport-sab.ts';
 import { resizeHeap, WASM_PAGE_BYTES } from './heap-grow.ts';
 import { installHostFiles, type HostFiles } from './hostfiles.ts';
-import { directEntry, hasJspi, wrapPromising, wrapSuspending } from './jspi.ts';
+import { directEntry, hasJspi, inDirectEntry, wrapPromising, wrapSuspending } from './jspi.ts';
 import type { SavedRecords } from './regstore.ts';
 import { isValidGuestPath, type FileDlgAnswer, type FileDlgItem } from './filedlg.ts';
 import { LongMidiMessage, shortMidiBytes } from './midi-ports.ts';
@@ -1169,6 +1169,8 @@ export class WasmRuntime {
       ss_wasm_os_wake_main: (): void => {
         this.opts.onOsWake?.();
       },
+      // not suspending (a plain import): 1 while a direct entry runs, when the guest wait must block synchronously (ss_direct_host_entry)
+      ss_js_direct_entry: (): number => (inDirectEntry() ? 1 : 0),
       ss_js_coop_futex_wait: wrapSuspending((ptr: number, expected: number, ns: bigint): number | Promise<number> => {
         const buf = this.views().buf;
         if (!(buf instanceof SharedArrayBuffer)) return 2;

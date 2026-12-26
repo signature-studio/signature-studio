@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { directEntry } from '../../src/engine/jspi.ts';
+import { directEntry, inDirectEntry } from '../../src/engine/jspi.ts';
 import { classifyEngineError } from '../../src/engine/sig-engine.ts';
 
 function thrownBy(call: () => unknown): unknown {
@@ -113,5 +113,40 @@ describe('directEntry (#3212: a direct call of an engine export)', () => {
       }),
     );
     expect((caught as Error).message).toBe('out of memory [direct entry: malloc]');
+  });
+});
+
+// Issue #3202: a guest wait inside a direct entry must see that no promising frame is active (ss_js_direct_entry), or it suspends and throws SuspendError
+describe('inDirectEntry (#3202: the guest wait of a direct entry blocks synchronously)', () => {
+  it('is false outside a direct entry, true inside it, and false again after it returns', () => {
+    expect(inDirectEntry()).toBe(false);
+    let inside = false;
+    directEntry('ss_desk_scene', () => {
+      inside = inDirectEntry();
+    });
+    expect(inside).toBe(true);
+    expect(inDirectEntry()).toBe(false);
+  });
+
+  it('is true in a nested direct entry and stays true until the outer one returns', () => {
+    const seen: boolean[] = [];
+    directEntry('ss_g3_mouse', () => {
+      directEntry('malloc', () => seen.push(inDirectEntry()));
+      seen.push(inDirectEntry());
+    });
+    expect(seen).toEqual([true, true]);
+    expect(inDirectEntry()).toBe(false);
+  });
+
+  it('is false again after a direct entry throws, so a later wait can suspend as before', () => {
+    const suspend = Object.assign(new Error('trying to suspend without WebAssembly.promising'), {
+      name: 'SuspendError',
+    });
+    thrownBy(() =>
+      directEntry('ss_desk_scene', () => {
+        throw suspend;
+      }),
+    );
+    expect(inDirectEntry()).toBe(false);
   });
 });

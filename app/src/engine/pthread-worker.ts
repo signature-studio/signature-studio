@@ -196,6 +196,8 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
 
     // ---- OS worker spawn / wake / xmod sync ----
     ss_wasm_os_thread_spawn: (): number => 0,
+    // no direct entry (the page's calls into the engine) runs on an OS worker: its guest waits always block synchronously
+    ss_js_direct_entry: (): number => 0,
     ss_js_coop_futex_wait: (ptr: number, expected: number, ns: bigint): number => {
       const result = Atomics.wait(
         new Int32Array(memory.buffer),

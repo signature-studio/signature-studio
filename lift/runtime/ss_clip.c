@@ -8,6 +8,7 @@
 #include "ss_imports.h"
 #include "ss_env.h"
 #include "ss_callback.h"
+#include "ss_futex.h"
 #include "ss_glob.h"
 #include "ss_clip.h"
 #include "ss_png.h"
@@ -66,6 +67,8 @@ static uint64_t os_text_read(void)
     size_t n = 0;
     uint64_t h;
 
+    /* Issue #3202: the page's answer cannot be waited for in a direct host entry (ss_clip_host_read suspends): the text is refused, as when there is none */
+    if (ss_direct_host_entry && ss_direct_host_entry()) return 0;
     s = ss_clip_host_read();
     if (!s) return 0;
     while (s[n]) n++;

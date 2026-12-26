@@ -736,10 +736,18 @@ static void free_pending(void)
     p->fls = NULL;
 }
 
+/* Issue #3202: 1 while a direct host entry runs (the page's call of an engine export, app/src/engine/jspi.ts directEntry). It is outside WebAssembly.promising,
+ * so no thread switch and no idle wait can suspend it. */
+static int in_direct_entry(void)
+{
+    return ss_direct_host_entry && ss_direct_host_entry();
+}
+
 static void switch_to(unsigned to)
 {
     thr *from = &T[cur], *t = &T[to];
 
+    if (to != cur && in_direct_entry()) ss_stop("scheduler", "a switch to another guest thread during a direct host entry (the page's call of an engine export), which cannot suspend");
     if (ss_audio_switch_note) ss_audio_switch_note(cur, to);
     if (from->state != T_DONE) save_ctx(&from->g);
     if (!t->started) t->g.tdepth = trace_depth ? trace_depth() : 0;
@@ -1532,6 +1540,16 @@ static void boot_sched_note(double now_ms)
 
 static int schedule_ex(int slice)
 {
+    /* Issue #3202: a direct host entry cannot suspend, so the idle wait and the switches below cannot run in it. With no other thread ready, the caller goes on
+     * (its state is restored); a waiting thread, or another ready thread to run, has no way to run and stops here. */
+    if (in_direct_entry()) {
+        if (T[cur].state == T_RUNNING) return 0;
+        if (T[cur].state == T_READY && pick_other() < 0) {
+            T[cur].state = T_RUNNING;
+            return 0;
+        }
+        ss_stop("scheduler", "a guest thread waits, or another guest thread must run, during a direct host entry (the page's call of an engine export): the entry cannot suspend to let it run");
+    }
     for (;;) {
         int o;
         uint64_t dl;

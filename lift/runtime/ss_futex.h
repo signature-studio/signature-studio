@@ -8,6 +8,7 @@
 
 int ss_futex_wait32(uint32_t *addr, uint32_t expected, int64_t timeout_ns) __attribute__((weak));
 int ss_futex_wait32_sync(uint32_t *addr, uint32_t expected, int64_t timeout_ns) __attribute__((weak));
+int ss_direct_host_entry(void) __attribute__((weak));
 int ss_futex_notify(uint32_t *addr, uint32_t count) __attribute__((weak));
 void ss_os_wake_main(void) __attribute__((weak));
 int ss_xmod_sync(void) __attribute__((weak));

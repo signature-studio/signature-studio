@@ -37,6 +37,17 @@ const wasmFrameOf = (e: unknown): string | undefined => {
   return typeof s === 'string' ? WASM_FRAME_RE.exec(s)?.[1] : undefined;
 };
 
+/** the number of direct entries that run on this JS thread now (directEntry, nested calls included) */
+let directDepth = 0;
+
+/**
+ * Issue #3202: true while a direct entry runs. No promising frame is active then, so a guest wait there must not suspend the stack (ss_futex_wait32 blocks
+ * synchronously instead, lift/runtime/ss_thread_wasm.c). Read by the wasm import ss_js_direct_entry.
+ */
+export function inDirectEntry(): boolean {
+  return directDepth > 0;
+}
+
 /**
  * Issue #3212: a call of an engine export that the page makes directly, outside any promising frame (a JSPI suspend import throws SuspendError there).
  * A throw is the same error, with `[direct entry: <name>]` appended to its message, so the export that was called is named in the log.
@@ -44,6 +55,7 @@ const wasmFrameOf = (e: unknown): string | undefined => {
  * The class and name of the error (e.g. SuspendError, ExitStatus) are kept; a value that is not an Error is wrapped, and the value is its cause.
  */
 export function directEntry<T>(name: string, call: () => T): T {
+  directDepth++;
   try {
     return call();
   } catch (e) {
@@ -54,5 +66,7 @@ export function directEntry<T>(name: string, call: () => T): T {
       throw e;
     }
     throw new Error(`${String(e)} ${tag}`, { cause: e });
+  } finally {
+    directDepth--;
   }
 }

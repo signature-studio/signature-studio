@@ -486,6 +486,7 @@ static void ss_cs_enter_at(uint64_t a, const char *api)
     for (;;) {
         ss_cs_slot *s;
         uint32_t owner_os, seq;
+        int direct;
 
         ss_spin_lock(&ss_cs_lock);
         s = ss_cs_find(a);
@@ -506,7 +507,9 @@ static void ss_cs_enter_at(uint64_t a, const char *api)
             return;
         }
         owner_os = s->owner_os;
-        if (ss_is_os_worker || (owner_os && !tried_coop_futex && ss_futex_wait32)) {
+        /* Issue #3202: in a direct host entry no thread switch is possible, so the wait for an OS owner stays the synchronous one (ss_futex_wait32 blocks there) */
+        direct = ss_direct_host_entry && ss_direct_host_entry();
+        if (ss_is_os_worker || (owner_os && (!tried_coop_futex || direct) && ss_futex_wait32)) {
             __atomic_fetch_add(&ss_cs_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
             seq = __atomic_load_n(&ss_cs_wake[stripe], __ATOMIC_ACQUIRE);
             ss_spin_unlock(&ss_cs_lock);
