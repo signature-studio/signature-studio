@@ -66,6 +66,10 @@ struct Variant {
     /// with `guard`: G (the entry of the image) is `call` to this RVA of F, then `ret` (0 = G is just `ret`); a direct call into the guard chain
     /// (at its `cmp` 0x1005 or its `sub` 0x100b) is a closure function that enters the chain past its first guard
     call_into: u32,
+    /// the guard of `guard` with an unrelated `mov ecx,k` (it writes neither rdx nor the flags) between each two of its instructions:
+    /// `test rdx,rdx; jle L; mov ecx,1; cmp rdx,0x20; mov ecx,2; jg L; sub rdx,8; mov ecx,3; jg L` (L = 0x1070), which bounds the index to
+    /// -7..0 as `guard` does; the `lea`, the jump and the table move 32 bytes on
+    guard_gaps: bool,
 }
 
 fn build(v: Variant) -> Vec<u8> {
@@ -112,6 +116,8 @@ fn build(v: Variant) -> Vec<u8> {
         12
     } else if v.guard_negative {
         11
+    } else if v.guard_gaps {
+        32
     } else {
         0
     };
@@ -139,7 +145,18 @@ fn build(v: Variant) -> Vec<u8> {
         text(&mut b, 0x100b, &[0x48, 0x83, 0xea, 0x08]); // sub rdx,8
         text(&mut b, 0x100f, &[0x7f, (0x1070 - 0x1011) as u8]); // jg L
     }
-    if v.guard || v.guard_wrap || v.guard_negative {
+    if v.guard_gaps {
+        text(&mut b, 0x1000, &[0x48, 0x85, 0xd2]); // test rdx,rdx
+        text(&mut b, 0x1003, &[0x7e, (0x1070 - 0x1005) as u8]); // jle L
+        text(&mut b, 0x1005, &[0xb9, 1, 0, 0, 0]); // mov ecx,1
+        text(&mut b, 0x100a, &[0x48, 0x83, 0xfa, 0x20]); // cmp rdx,0x20
+        text(&mut b, 0x100e, &[0xb9, 2, 0, 0, 0]); // mov ecx,2
+        text(&mut b, 0x1013, &[0x7f, (0x1070 - 0x1015) as u8]); // jg L
+        text(&mut b, 0x1015, &[0x48, 0x83, 0xea, 0x08]); // sub rdx,8
+        text(&mut b, 0x1019, &[0xb9, 3, 0, 0, 0]); // mov ecx,3
+        text(&mut b, 0x101e, &[0x7f, (0x1070 - 0x1020) as u8]); // jg L
+    }
+    if v.guard || v.guard_wrap || v.guard_negative || v.guard_gaps {
         text(&mut b, 0x1070, &[0x31, 0xc0, 0xc3]); // L: xor eax,eax; ret
     }
     if v.no_lea {
@@ -330,6 +347,8 @@ const WRAP_JMP: u64 = IB + 0x1013;
 const WRAP_TABLE: u64 = IB + 0x1018;
 const NEG_JMP: u64 = IB + 0x1012;
 const NEG_TABLE: u64 = IB + 0x1017;
+const GAPS_JMP: u64 = IB + 0x1027;
+const GAPS_TABLE: u64 = IB + 0x102c;
 
 #[test]
 fn a_signed_guard_in_front_of_the_jump_narrows_the_table_to_its_index_range() {
@@ -424,6 +443,36 @@ fn a_call_into_the_guard_chain_rejects_the_table() {
             a.closure.jumptab_rejected
         );
     }
+}
+
+#[test]
+fn unrelated_instructions_between_the_guards_do_not_cut_the_chain() {
+    // the `mov ecx,k` between `jle` and `cmp`, between `cmp` and `jg`, and between `jg` and `sub` change neither rdx nor the flags, so the
+    // chain is the one of `a_signed_guard_…`: rdx-8 in -7..0, the 8 slots from B+8 and no slot of index -8 (B itself)
+    let img = build(Variant {
+        guard_gaps: true,
+        ..Default::default()
+    });
+    let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
+    assert_eq!(
+        (a.closure.jumptabs, a.closure.inline_tables),
+        (1, 1),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
+    let t = &a.jumptabs[&GAPS_JMP];
+    assert_eq!(t.select, Select::Slot);
+    assert_eq!(t.origin, Origin::Inline { table: GAPS_TABLE });
+    let want: Vec<(u64, u64)> = (1..=8u64)
+        .map(|m| (GAPS_TABLE + 8 * m, IB + 0x1080 + 0x10 * m))
+        .collect();
+    assert_eq!(t.cases, want);
+    assert!(
+        a.closure.jumptab_rejected.is_empty(),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
+    assert_eq!(a.closure.indirect.by_kind.get("jmp:inline_table"), Some(&1));
 }
 
 #[test]
