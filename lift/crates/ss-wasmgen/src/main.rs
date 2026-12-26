@@ -5,7 +5,7 @@ mod gen_tables;
 mod hybrid;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ss-wasmgen gen-tables --modules TSV --ss-args FILE --core-hyb TSV --host DIR --out DIR --extra-rows FILE --c-imports FILE --out-rsp FILE");
+    eprintln!("usage: ss-wasmgen gen-tables --modules TSV --ss-args FILE --core-hyb TSV --hybrid-rows TSV --host DIR --out DIR --extra-rows FILE --c-imports FILE --out-rsp FILE");
     eprintln!("       ss-wasmgen audit-imports [--extra-imports FILE] [--max-unresolved N] [--out FILE] PE...");
     eprintln!(
         "       ss-wasmgen hybrid-n0 --modules TSV --lists DIR --dll-dir DIR --args FILE --work DIR --out-rsp FILE"
@@ -184,6 +184,7 @@ fn compile_cli(args: &[String]) -> ExitCode {
         }
     };
     let mut extra: Vec<u64> = Vec::new();
+    let hybrid = conf.guard_mode().hybrid;
     let mut pe_opt = if pdata
         || reloc_seeds
         || rva_tables_file.is_some()
@@ -192,6 +193,7 @@ fn compile_cli(args: &[String]) -> ExitCode {
         || !hook_files.is_empty()
         || !override_files.is_empty()
         || !prune_files.is_empty()
+        || hybrid
     {
         Some(ss_pe::Pe::parse(&data).expect("pe"))
     } else {
@@ -215,16 +217,15 @@ fn compile_cli(args: &[String]) -> ExitCode {
                 conf.hook_points.push((hp.va, hp.orig5));
             }
         }
-        if !hook_files.is_empty() {
-            let explicit: Vec<u64> = conf.hook_points.iter().map(|&(v, _)| v).collect();
-            let candidates: Vec<(u64, u64)> =
-                ss_wasmgen::hooks::generic_hook_candidates(pe, &explicit, conf.guard_mode())
-                    .unwrap_or_else(|e| panic!("hook candidates: {e}"))
-                    .into_iter()
-                    .map(|hp| (hp.va, hp.orig5))
-                    .collect();
-            conf.hook_candidates = candidates;
-        }
+        let explicit: Vec<u64> = conf.hook_points.iter().map(|&(v, _)| v).collect();
+        let candidates = match ss_wasmgen::hooks::generic_hook_candidates(pe, &explicit, conf.guard_mode()) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("hook candidates: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        conf.hook_candidates = candidates.into_iter().map(|hp| (hp.va, hp.orig5)).collect();
         for p in &override_files {
             let t = std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p}: {e}"));
             conf.site_overrides

@@ -98,19 +98,24 @@ pub struct GuardMode<'a> {
     pub hybrid_only: Option<&'a HashSet<u64>>,
 }
 
-/// The mode of the engine build (`lift/harness/hyb/hybrid.cmd`: `--interp-fallback`, no list). gen-tables emits the table of `ss_hook_register` for it.
-pub const SHIPPING: GuardMode<'static> = GuardMode {
-    hybrid: true,
-    interp_fallback: true,
-    hybrid_only: None,
-};
+/// The mode of a module of the engine build (`lift/harness/hyb/hybrid.cmd`: `--interp-fallback`, no list). `hybrid` is whether its row is in
+/// plugins/hyb-args.tsv (`--hybrid-rows` of gen-tables): ss-wasmgen hybrid compiles those rows with the hybrid arguments of h.args (`--hybrid-r`,
+/// `--c-imports`), the other modules without hybrid mode.
+pub fn engine_mode(hybrid: bool) -> GuardMode<'static> {
+    GuardMode {
+        hybrid,
+        interp_fallback: true,
+        hybrid_only: None,
+    }
+}
 
-/// Issue #3365: the generic hook candidates of `pe` for a module in `mode`, for a PE that has `--hook-points`. `explicit` is the VAs of its hook points.
+/// Issue #3365: the generic hook candidates of `pe` for a module in `mode`. `explicit` is the VAs of its hook points (empty without `--hook-points`).
 /// A candidate is a function start of `.pdata` (`ss_decode::pdata_seeds`) that is not an explicit hook point and that the module generates with its
 /// entry guard. It is left out, without an error, when its first byte is 0xe9, when its 5 bytes are not readable code (`code_at`), when the next hook
 /// point (explicit or candidate) lies within its 5 bytes, when the explicit hook point before it does, or when the module does not generate it: without
-/// the interpreter fallback, the start must be in `--hybrid-only` and decode. A module without hybrid mode has no candidates. The table of
-/// `ss_hook_register` (gen-tables, `SHIPPING`) and the candidates that `compile` gets (`Config::guard_mode`) are both made here.
+/// the interpreter fallback, the start must be in `--hybrid-only` and decode. A module without hybrid mode has no candidates. A pruned start
+/// (`--prune-list`) is no exclusion: compile makes its prune stub with the guard even when no kept code reaches it (Issue #3428). The table of
+/// `ss_hook_register` (gen-tables, `engine_mode`) and the candidates that `compile` gets (`Config::guard_mode`) are both made here.
 pub fn generic_hook_candidates(pe: &Pe<'_>, explicit: &[u64], mode: GuardMode<'_>) -> Result<Vec<HookPoint>, String> {
     if !mode.hybrid {
         return Ok(Vec::new());
