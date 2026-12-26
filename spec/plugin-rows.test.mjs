@@ -277,7 +277,6 @@ try {
     readRepo('ci/extract-dlls.tsv').split('\n').filter((l) => l.startsWith('ildsp_x64.dll\t')),
     [`ildsp_x64.dll\tlift/out-plugins/ildsp_x64.dll\t${ildsp?.[2]}`]);
   ok('共有 DLL: ildsp_x64.dll の抽出プレフィックスを維持する', prefixes.includes('Shared\\ildsp_x64.dll'), true);
-  ok('共有 DLL: ILVideo_x64.dll は合成モジュール(ss_modules.c の配列)に載る', synthetic.has('ilvideo_x64.dll'), true);
   // ILVideo_x64.dll(Issue #3218): 内蔵の取り出し一覧の完全なパスの行。大きさと SHA-256 は、インストーラの表と寸法の表で同じ値(取り出し木の実物は作業枝では確かめない)
   const ILVIDEO_GUEST = 'Shared\\ffmpeg\\x64\\ILVideo_x64.dll';
   const ILVIDEO_SHA = '82ab852157998e8809633c8f8997c398a34acf6dfdacc4c483852acbee719c55';
@@ -286,6 +285,7 @@ try {
   ok('ILVideo_x64.dll(#3218): 内蔵の取り出し一覧に、完全なパスの行が在る', prefixes.includes(ILVIDEO_GUEST), true);
   ok('ILVideo_x64.dll(#3218): インストーラの表の大きさ・SHA-256 は 1329152 B・82ab8521...', [Number(ilvideoInstaller?.[1]), ilvideoInstaller?.[2]], [1329152, ILVIDEO_SHA]);
   ok('ILVideo_x64.dll(#3218): 寸法の表の SHA-256・大きさは、インストーラの表と一致する', [ilvideoImage?.[0], Number(ilvideoImage?.[1])], [ILVIDEO_SHA, 1329152]);
+  ok('共有 DLL: ILVideo_x64.dll は実物の plugin 行(lift/plugins/ilvideo)として realmod に載り、合成モジュール(ss_modules.c の配列)には載らない(Issue #3191)', [realmod.has('ilvideo_x64.dll'), synthetic.has('ilvideo_x64.dll')], [true, false]);
   // beat_tracker・DelZip64・REX は lift しない(lift/plugins の行は無い)。固定 seed 行は @lazy-file: で、起動の seed パックには入らず、pack.args の --lazy-file が配信する。
   // 抽出は --seed(固定行の guest 路を install tree から引く)の 1 回だけで、ci/extract-dlls.tsv には重複させない。
   // 要求表に無く、配置されると VFS に実物として見える。フルパスの LoadLibrary は lift されない実物として ss_stop で止まる(ss_load.c の境界 (b))。到達は計測していない
@@ -426,7 +426,7 @@ const ottImageRows = fs.readFileSync(path.join(ROOT, 'inputs/plugin-image-sizes.
 ok('OTT: inputs/external-plugins.tsv の SizeOfImage は実測の 3284992、plugin-image-sizes.tsv は 1 行で一致', [ottInventory[5], ottImageRows.map((c) => [c[0], c[1], c[2]])], ['3284992', [[ottInventory[9], ottInventory[4], ottInventory[5]]]]);
 
 // Issue #2244 (PIN-03): inputs/plugin-bases.tsv is the append-only base table of the plugin images. Its rows are in base order, 64 KiB aligned, not
-// overlapping, below GLOBAL_BASE (0x48500000), and each size is the SizeOfImage of its DLL (inputs/plugin-image-sizes.tsv, by SHA-256) aligned up.
+// overlapping, below GLOBAL_BASE (0x48620000), and each size is the SizeOfImage of its DLL (inputs/plugin-image-sizes.tsv, by SHA-256) aligned up.
 const ALIGN64K = 0x10000;
 const baseRows = fs
   .readFileSync(path.join(ROOT, 'inputs/plugin-bases.tsv'), 'utf8')
@@ -444,7 +444,7 @@ ok('基底表・大きさ表: merge 属性は union(末尾の追記を両方残�
 ok('基底表: 基底と大きさは 64 KiB の倍数', baseRows.filter((r) => r.base % ALIGN64K !== 0 || r.aligned % ALIGN64K !== 0 || r.aligned <= 0).map((r) => r.key), []);
 ok('基底表: 行は基底の順に、重ならず並ぶ', baseRows.filter((r, i) => i > 0 && r.base < baseRows[i - 1].base + baseRows[i - 1].aligned).map((r) => r.key), []);
 ok('基底表: 同じ content_key は無い', baseRows.length - new Set(baseRows.map((r) => r.key)).size, 0);
-ok('基底表: どの行も GLOBAL_BASE (0x48500000) の内側に収まる', baseRows.filter((r) => r.base + r.aligned > 0x48500000).map((r) => r.key), []);
+ok('基底表: どの行も GLOBAL_BASE (0x48620000) の内側に収まる', baseRows.filter((r) => r.base + r.aligned > 0x48620000).map((r) => r.key), []);
 const shaOfKey = new Map();
 for (const folder of fs.readdirSync(path.join(ROOT, 'lift/plugins'))) {
   const tsv = path.join(ROOT, 'lift/plugins', folder, 'plugin.tsv');

@@ -1,0 +1,6 @@
+# ILVideo_x64.dll (Issue #3191): the image and video codec of the installer's Shared\ffmpeg\x64 folder (1,329,152 B), lifted as a real module in place of the synthetic module that stood for it (removed in the same commit, L-103).
+# FLEngine loads it by its full path (LoadLibraryW "<install>\Shared\ffmpeg\x64\ilvideo_x64.dll"; the folder suffix is in FLEngine_x64.dll's strings, and the file name alone is not), so ss_realmod_find_path answers that path.
+# Checked on the extracted FLEngine_x64.dll (host and host-extra, the same bytes): "ilvideo_x64.dll" occurs once, as UTF-16, after a backslash; no ASCII occurrence.
+# 補助, not 本体: a folder that has only helpers has no Plugin database entry (plugins.rs plugin_db_names), and a 本体 here would make one named ffmpeg\x64. The key is ilvideo.<file name>, as ffmpeg's is (ffmpeg.<file name>).
+key	guest	role	sha256	size	hook	args	omit
+ilvideo.ilvideo_x64.dll	Shared\ffmpeg\x64\ILVideo_x64.dll	補助	82ab852157998e8809633c8f8997c398a34acf6dfdacc4c483852acbee719c55	1329152	none	--pdata	-

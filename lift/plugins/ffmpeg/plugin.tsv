@@ -1,5 +1,4 @@
-# Issue #2649: the FFmpeg helpers that ILVideo_x64.dll loads (Shared\ffmpeg\x64, 補助). The key is ffmpeg.<file name>, as oggio's is (Issue #2173).
-# Not a row here: ILVideo_x64.dll. Its row puts the realmod path table (ss_load.c step 1) before the synthetic module (step 3) for ilvideo_x64.dll, so #2195 adds it with the synthetic removal in one commit (L-103).
+# Issue #2649: the FFmpeg helpers that ILVideo_x64.dll loads (Shared\ffmpeg\x64, 補助). The key is ffmpeg.<file name>, as oggio's is (Issue #2173). ILVideo_x64.dll itself is lift/plugins/ilvideo (Issue #3191).
 key	guest	role	sha256	size	hook	args	omit
 ffmpeg.avcodec-58.dll	Shared\ffmpeg\x64\avcodec-58.dll	補助	c38a6078dd21fa1de837d98150388b86b3b39f0edf2a0a5489dee1526de61b14	47050240	none	--pdata	-
 ffmpeg.avformat-58.dll	Shared\ffmpeg\x64\avformat-58.dll	補助	0ce8459a45bc31593168f0e5da56a3c3f438e078f385d102183be5cae3766c1b	12441600	none	--pdata	-

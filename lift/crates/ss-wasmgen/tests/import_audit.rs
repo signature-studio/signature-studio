@@ -558,30 +558,114 @@ fn an_import_of_a_real_module_of_the_link_is_bound_to_its_export() {
     let second = [export("av_frame_alloc", 171, 0xaa00)];
     let link = [
         LinkModule {
+            folder: "",
             dll: "lib-a.dll",
+            index: 0,
             base: 0x1_0000_0000,
             exports: &first,
         },
         LinkModule {
+            folder: "",
             dll: "made-up.dll",
+            index: 1,
             base: 0x2_0000_0000,
             exports: &second,
         },
     ];
 
     assert_eq!(
-        bind(&link, "lib-a.dll", "av_frame_alloc"),
-        Some(Binding::Export(0x1_0000_0000 + 0xaa00))
+        bind(&link, "", "lib-a.dll", "av_frame_alloc"),
+        Some(Binding::Export {
+            module: 0,
+            target: 0x1_0000_0000 + 0xaa00
+        })
     );
     assert_eq!(
-        bind(&link, "LIB-A.DLL", "av_free"),
-        Some(Binding::Export(0x1_0000_1000))
+        bind(&link, "", "LIB-A.DLL", "av_free"),
+        Some(Binding::Export {
+            module: 0,
+            target: 0x1_0000_1000
+        })
     );
-    assert_eq!(bind(&link, "lib-a.dll", "#172"), Some(Binding::Export(0x1_0000_1000)));
     assert_eq!(
-        bind(&link, "made-up.dll", "av_frame_alloc"),
-        Some(Binding::Export(0x2_0000_0000 + 0xaa00))
+        bind(&link, "", "lib-a.dll", "#172"),
+        Some(Binding::Export {
+            module: 0,
+            target: 0x1_0000_1000
+        })
     );
+    assert_eq!(
+        bind(&link, "", "made-up.dll", "av_frame_alloc"),
+        Some(Binding::Export {
+            module: 1,
+            target: 0x2_0000_0000 + 0xaa00
+        })
+    );
+}
+
+/// Issue #3191: a module is named by the file name of its guest path, which is the name its importers give it (`avcodec-58.dll`), and it has the folder
+/// of that path. Two modules with one file name in two folders are told apart by the folder of the importing module; the name of one module alone binds from any folder.
+#[test]
+fn an_import_names_a_module_by_its_file_name_and_its_folder_breaks_a_tie() {
+    use ss_pe::Export;
+    use ss_wasmgen::link_exports::{bind, Binding, LinkModule};
+
+    let export = |rva: u32| Export {
+        name: Some("av_frame_alloc".to_string()),
+        ordinal: 171,
+        rva,
+        va: 0,
+        forwarder: None,
+    };
+    let helper = [export(0xaa00)];
+    let copy_a = [export(0xbb00)];
+    let copy_b = [export(0xcc00)];
+    let link = [
+        LinkModule {
+            folder: "shared/ffmpeg/x64",
+            dll: "avcodec-58.dll",
+            index: 0,
+            base: 0x1_0000_0000,
+            exports: &helper,
+        },
+        LinkModule {
+            folder: "plugins/a",
+            dll: "engine_x64.dll",
+            index: 1,
+            base: 0x2_0000_0000,
+            exports: &copy_a,
+        },
+        LinkModule {
+            folder: "plugins/b",
+            dll: "engine_x64.dll",
+            index: 2,
+            base: 0x3_0000_0000,
+            exports: &copy_b,
+        },
+    ];
+
+    assert_eq!(
+        bind(&link, "plugins/c", "avcodec-58.dll", "av_frame_alloc"),
+        Some(Binding::Export {
+            module: 0,
+            target: 0x1_0000_0000 + 0xaa00
+        })
+    );
+    assert_eq!(
+        bind(&link, "plugins/b", "engine_x64.dll", "av_frame_alloc"),
+        Some(Binding::Export {
+            module: 2,
+            target: 0x3_0000_0000 + 0xcc00
+        })
+    );
+    assert_eq!(
+        bind(&link, "plugins/a", "ENGINE_X64.DLL", "av_frame_alloc"),
+        Some(Binding::Export {
+            module: 1,
+            target: 0x2_0000_0000 + 0xbb00
+        })
+    );
+    assert_eq!(bind(&link, "plugins/c", "engine_x64.dll", "av_frame_alloc"), None);
 }
 
 /// Issue #3403 (c): an import whose DLL is a real module of the link but whose export the module does not have (a name, an ordinal, or a forwarder that is
@@ -608,17 +692,19 @@ fn an_import_without_its_export_in_a_real_module_is_missing_and_other_dlls_are_n
         },
     ];
     let link = [LinkModule {
+        folder: "",
         dll: "lib-a.dll",
+        index: 0,
         base: 0x1_0000_0000,
         exports: &exports,
     }];
 
-    assert_eq!(bind(&link, "lib-a.dll", "av_missing"), Some(Binding::Missing));
-    assert_eq!(bind(&link, "lib-a.dll", "#3"), Some(Binding::Missing));
-    assert_eq!(bind(&link, "lib-a.dll", "#x"), Some(Binding::Missing));
-    assert_eq!(bind(&link, "lib-a.dll", "av_forwarded"), Some(Binding::Missing));
-    assert_eq!(bind(&link, "lib-c.dll", "av_free"), None);
-    assert_eq!(bind(&[], "lib-a.dll", "av_free"), None);
+    assert_eq!(bind(&link, "", "lib-a.dll", "av_missing"), Some(Binding::Missing));
+    assert_eq!(bind(&link, "", "lib-a.dll", "#3"), Some(Binding::Missing));
+    assert_eq!(bind(&link, "", "lib-a.dll", "#x"), Some(Binding::Missing));
+    assert_eq!(bind(&link, "", "lib-a.dll", "av_forwarded"), Some(Binding::Missing));
+    assert_eq!(bind(&link, "", "lib-c.dll", "av_free"), None);
+    assert_eq!(bind(&[], "", "lib-a.dll", "av_free"), None);
 }
 
 /// Issue #3403 (a)(b): an unanswered import that names a real module gets the row of its IAT slot, and the row's function dispatches the export's VA
@@ -639,20 +725,24 @@ fn an_unanswered_import_of_a_real_module_is_a_row_that_dispatches_the_export() {
     let second = [export("av_frame_alloc", 171, 0xaa00)];
     let link = [
         LinkModule {
+            folder: "",
             dll: "lib-a.dll",
+            index: 0,
             base: 0x1_0000_0000,
             exports: &first,
         },
         LinkModule {
+            folder: "",
             dll: "made-up.dll",
+            index: 1,
             base: 0x2_0000_0000,
             exports: &second,
         },
     ];
     let unanswered = [
-        (0x1_4000_1000u64, "lib-a.dll", "av_frame_alloc"),
-        (0x1_4000_1008u64, "MADE-UP.DLL", "av_frame_alloc"),
-        (0x1_4000_1010u64, "lib-c.dll", "av_frame_alloc"),
+        (0x1_4000_1000u64, "", "lib-a.dll", "av_frame_alloc"),
+        (0x1_4000_1008u64, "", "MADE-UP.DLL", "av_frame_alloc"),
+        (0x1_4000_1010u64, "", "lib-c.dll", "av_frame_alloc"),
     ];
     let rows = bind_rows(&link, &unanswered);
     assert_eq!(
@@ -664,10 +754,107 @@ fn an_unanswered_import_of_a_real_module_is_a_row_that_dispatches_the_export() {
     );
     assert_eq!(
         rows.defs,
-        "void ss_iat_row_140001000(void) { ss_dispatch(UINT64_C(0x10000aa00)); }\n\
-         void ss_iat_row_140001008(void) { ss_dispatch(UINT64_C(0x20000aa00)); }\n"
+        "void ss_iat_row_140001000(void) { if (ss_realmod_loaded(0)) ss_dispatch(UINT64_C(0x10000aa00)); else ss_import_stop(\"lib-a.dll!av_frame_alloc\"); }\n\
+         void ss_iat_row_140001008(void) { if (ss_realmod_loaded(1)) ss_dispatch(UINT64_C(0x20000aa00)); else ss_import_stop(\"made-up.dll!av_frame_alloc\"); }\n"
     );
     assert_eq!((rows.bound, rows.stopped), (2, 0));
+}
+
+/// Issue #3191 (review): a row that dispatches an export of a real module asks the module whether it is loaded first. An image that is not loaded is not
+/// mapped and has run no DllMain, so the row stops by the import's name there, as a row without an export does; the module's realmod index is the one of its row.
+#[test]
+fn an_export_row_dispatches_only_while_its_real_module_is_loaded() {
+    use ss_pe::Export;
+    use ss_wasmgen::link_exports::{bind_rows, LinkModule};
+
+    let exports = [Export {
+        name: Some("avcodec_open2".to_string()),
+        ordinal: 1,
+        rva: 0x5000,
+        va: 0,
+        forwarder: None,
+    }];
+    let link = [
+        LinkModule {
+            folder: "",
+            dll: "lib-a.dll",
+            index: 0,
+            base: 0x1_0000_0000,
+            exports: &[],
+        },
+        LinkModule {
+            folder: "shared/ffmpeg/x64",
+            dll: "avcodec-58.dll",
+            index: 7,
+            base: 0x2_0000_0000,
+            exports: &exports,
+        },
+    ];
+    let rows = bind_rows(
+        &link,
+        &[(0x1_4000_5000u64, "shared/ffmpeg/x64", "avcodec-58.dll", "avcodec_open2")],
+    );
+    assert_eq!(rows.rows, [(0x1_4000_5000, "ss_iat_row_140005000".to_string())]);
+    assert_eq!(
+        rows.defs,
+        "void ss_iat_row_140005000(void) { if (ss_realmod_loaded(7)) ss_dispatch(UINT64_C(0x200005000)); else ss_import_stop(\"avcodec-58.dll!avcodec_open2\"); }\n"
+    );
+    assert_eq!((rows.bound, rows.stopped), (1, 0));
+}
+
+/// Issue #3191: the imports of a module from the helpers of its own folder (ILVideo_x64.dll and the FFmpeg helpers) are rows that dispatch the helper's
+/// export. The folder of the importer gives the row of an import that is not a helper's, and a helper without the API stops by the import's name.
+#[test]
+fn the_imports_of_a_module_from_the_helpers_of_its_folder_are_rows() {
+    use ss_pe::Export;
+    use ss_wasmgen::link_exports::{bind_rows, LinkModule};
+
+    let exports = [Export {
+        name: Some("avcodec_open2".to_string()),
+        ordinal: 1,
+        rva: 0x5000,
+        va: 0,
+        forwarder: None,
+    }];
+    let link = [LinkModule {
+        folder: "shared/ffmpeg/x64",
+        dll: "avcodec-58.dll",
+        index: 0,
+        base: 0x1_0000_0000,
+        exports: &exports,
+    }];
+    let unanswered = [
+        (0x1_4000_4000u64, "shared/ffmpeg/x64", "avcodec-58.dll", "avcodec_open2"),
+        (
+            0x1_4000_4008u64,
+            "shared/ffmpeg/x64",
+            "avcodec-58.dll",
+            "avcodec_missing",
+        ),
+        (0x1_4000_4010u64, "shared/ffmpeg/x64", "kernel32.dll", "CreateThread"),
+    ];
+    let rows = bind_rows(&link, &unanswered);
+    assert_eq!(
+        rows.rows,
+        [
+            (0x1_4000_4000, "ss_iat_row_140004000".to_string()),
+            (0x1_4000_4008, "ss_iat_row_140004008".to_string()),
+        ]
+    );
+    assert_eq!((rows.bound, rows.stopped), (1, 1));
+    assert!(
+        rows.defs.contains(
+            "void ss_iat_row_140004000(void) { if (ss_realmod_loaded(0)) ss_dispatch(UINT64_C(0x100005000)); else ss_import_stop(\"avcodec-58.dll!avcodec_open2\"); }\n"
+        ),
+        "{}",
+        rows.defs
+    );
+    assert!(
+        rows.defs
+            .contains("void ss_iat_row_140004008(void) { ss_import_stop(\"avcodec-58.dll!avcodec_missing\"); }\n"),
+        "{}",
+        rows.defs
+    );
 }
 
 /// Issue #3403 (c): an unanswered import that names a real module without the export (a name, an ordinal, or a forwarder that is not followed) keeps its row,
@@ -694,15 +881,17 @@ fn an_unanswered_import_without_its_export_in_a_real_module_stops_by_its_name() 
         },
     ];
     let link = [LinkModule {
+        folder: "",
         dll: "lib-a.dll",
+        index: 0,
         base: 0x1_0000_0000,
         exports: &exports,
     }];
     let unanswered = [
-        (0x1_4000_2000u64, "lib-a.dll", "av_missing"),
-        (0x1_4000_2008u64, "lib-a.dll", "#3"),
-        (0x1_4000_2010u64, "lib-a.dll", "av_forwarded"),
-        (0x1_4000_2018u64, "lib-c.dll", "av_free"),
+        (0x1_4000_2000u64, "", "lib-a.dll", "av_missing"),
+        (0x1_4000_2008u64, "", "lib-a.dll", "#3"),
+        (0x1_4000_2010u64, "", "lib-a.dll", "av_forwarded"),
+        (0x1_4000_2018u64, "", "lib-c.dll", "av_free"),
     ];
     let rows = bind_rows(&link, &unanswered);
     assert_eq!(rows.rows.len(), 3);
@@ -725,11 +914,13 @@ fn a_stop_row_names_the_import_as_a_c_string() {
     use ss_wasmgen::link_exports::{bind_rows, LinkModule};
 
     let link = [LinkModule {
+        folder: "",
         dll: "odd\"name.dll",
+        index: 0,
         base: 0x1_0000_0000,
         exports: &[],
     }];
-    let rows = bind_rows(&link, &[(0x1_4000_3000u64, "odd\"name.dll", "x")]);
+    let rows = bind_rows(&link, &[(0x1_4000_3000u64, "", "odd\"name.dll", "x")]);
     assert!(
         rows.defs.contains("ss_import_stop(\"odd\\\"name.dll!x\")"),
         "{}",

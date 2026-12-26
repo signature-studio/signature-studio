@@ -36,11 +36,13 @@ const EXTRA_IMPORTS: &str = "lift/harness/seeds/ship6-imports.txt";
 const HOOK_EXISTING: &str = "lift/harness/hooks/sigengine-delphi-effect-hook-points.txt";
 const XMOD_DIR: &str = "lift/out-app/xmod";
 const ALIGN: u64 = 0x1_0000;
-/// The end of the image area (Issue #1573, from 0x3AFD_0000 of Issue #1379): 0x48500000 (1,213,202,432 B). Issue #3376 widened it from 0x48000000 by
-/// 5 MiB, the room of the built-in DLLs that the table does not have (the test the_built_in_dlls_outside_the_table_fit_the_image_area). The images are
+/// The end of the image area (Issue #1573, from 0x3AFD_0000 of Issue #1379): 0x48620000 (1,214,382,080 B). Issue #3376 widened it from 0x48000000 by
+/// 5 MiB, the room of the built-in DLLs that the table does not have (the test the_built_in_dlls_outside_the_table_fit_the_image_area). Issue #3191 widened
+/// it by 0x120000 (1.125 MiB) more: the real ILVideo_x64.dll (0x160000 aligned) is a new image in the area (it was a synthetic module with no image). Before
+/// it, the images ended at 0x484C0000 (0x40000 spare below 0x48500000); with the row, the test measures the end at 0x48620000. The images are
 /// at the bases of BASES_TABLE (Issue #2244), and a new image is appended after its end (the room for the external DLLs of Issue #1573: image area B1).
 /// Must be the --global-base of link.rsp (the test the_global_base_is_the_one_of_the_link).
-const GLOBAL_BASE: u64 = 0x4850_0000;
+const GLOBAL_BASE: u64 = 0x4862_0000;
 const FLENGINE_PE: &str = "binaries/win64/FLEngine_x64.dll";
 /// The sizes that bound the number of modules (realmods): the runtime's table, the handles of the cursor, and the harness's arrays.
 const LIMITS: [(&str, &str); 3] = [
@@ -2947,7 +2949,7 @@ mod tests {
             row("a.a", "0xc1e0000", "65536")
         ))
         .is_err());
-        assert!(parse_bases(&format!("{head}{}", row("a.a", "0x484f0000", "131072"))).is_err());
+        assert!(parse_bases(&format!("{head}{}", row("a.a", "0x48610000", "131072"))).is_err());
         assert!(parse_bases(&format!("{head}{}", row("a.a", "0xc1d0000", "0"))).is_err());
     }
 
@@ -3147,8 +3149,40 @@ mod tests {
         }
     }
 
+    /// Issue #3191: ILVideo_x64.dll is the row of lift/plugins/ilvideo: a 補助 with key ilvideo.<file name>, the installer's SHA-256 and size, and the last
+    /// row of the bases table at the 64 KiB aligned SizeOfImage (appended after the rows of the other plugins).
+    #[test]
+    fn the_ilvideo_row_is_the_installer_s_and_its_base_is_appended() {
+        let guest = r"Shared\ffmpeg\x64\ILVideo_x64.dll";
+        let dlls = parse_plugin("ilvideo", include_str!("../../../plugins/ilvideo/plugin.tsv")).unwrap();
+        assert_eq!(dlls.len(), 1);
+        let d = &dlls[0];
+        let (size, sha) = &installer()[guest];
+        assert_eq!(
+            (d.key.as_str(), d.guest.as_str(), d.main),
+            ("ilvideo.ilvideo_x64.dll", guest, false)
+        );
+        assert_eq!((d.size, &d.sha256), (*size, sha));
+        assert!(d.hook == Hook::None && d.args == ["--pdata"] && d.omit.is_empty());
+        let sizes_text = include_str!("../../../../inputs/plugin-image-sizes.tsv");
+        let line = sizes_text
+            .lines()
+            .find(|l| l.split('\t').next() == Some(d.sha256.as_str()))
+            .unwrap_or_else(|| panic!("{}: no SizeOfImage row", d.key));
+        let image: u64 = line.split('\t').nth(2).unwrap().parse().unwrap();
+        let table = parse_bases(include_str!("../../../../inputs/plugin-bases.tsv")).unwrap();
+        let [.., before, last] = table.as_slice() else {
+            panic!("the bases table has rows")
+        };
+        assert_eq!(
+            (last.content_key.as_str(), last.aligned_size, last.guest.as_str()),
+            (d.key.as_str(), align_up(image, ALIGN), guest)
+        );
+        assert_eq!(last.base, before.base + before.aligned_size);
+    }
+
     /// Issue #2649: the seven FFmpeg helpers of Shared\ffmpeg\x64\ (lift/plugins/ffmpeg, 補助, key ffmpeg.<file name>) are the installer's rows, with its
-    /// SHA-256 and size. Each has its row of the bases table, at the 64 KiB aligned SizeOfImage. ILVideo_x64.dll is no row here (Issue #2195 adds it).
+    /// SHA-256 and size. Each has its row of the bases table, at the 64 KiB aligned SizeOfImage. ILVideo_x64.dll is lift/plugins/ilvideo's (Issue #3191).
     #[test]
     fn the_ffmpeg_helpers_are_the_closure_rows_of_the_installer() {
         let dlls = parse_plugin("ffmpeg", include_str!("../../../plugins/ffmpeg/plugin.tsv")).unwrap();
@@ -4048,7 +4082,7 @@ mod tests {
         assert_eq!(wave_rows(&state).unwrap().len(), without.len());
     }
 
-    /// Issue #2649: the seven FFmpeg DLLs of Shared\ffmpeg\x64\ are the first wave's, and ILVideo_x64.dll is not (Issue #2195). A copy of lift/plugins
+    /// Issue #2649: the seven FFmpeg DLLs of Shared\ffmpeg\x64\ are the first wave's, and so is ILVideo_x64.dll (Issue #3191). A copy of lift/plugins
     /// with a folder `ffmpeg` of the seven rows, each with the installer's SHA-256 and size, passes the second wave's check and adds the seven DLLs. The copy
     /// is taken without lift/plugins's own folder `ffmpeg` (Issue #2649), so the count without it is the one before the rows.
     #[test]
@@ -4075,7 +4109,10 @@ mod tests {
         for (guest, _) in &ffmpeg {
             assert!(first_wave_folder(guest), "{guest}: the first wave's");
         }
-        assert!(!first_wave_folder(r"Shared\ffmpeg\x64\ILVideo_x64.dll"));
+        assert!(
+            first_wave_folder(r"Shared\ffmpeg\x64\ILVideo_x64.dll"),
+            "ILVideo_x64.dll is lift/plugins/ilvideo's (Issue #3191)"
+        );
         let state = format!("{root}/state");
         copy_dir(Path::new(plugins_dir()), Path::new(&state));
         fs::remove_dir_all(format!("{state}/ffmpeg")).unwrap();
@@ -4094,7 +4131,8 @@ mod tests {
             with.iter()
                 .filter(|d| d.guest.starts_with("Shared\\ffmpeg\\x64\\"))
                 .count(),
-            7
+            8,
+            "the seven helpers and ILVideo_x64.dll, which has its own folder (Issue #3191)"
         );
     }
 
@@ -4140,7 +4178,7 @@ mod tests {
     /// FL Studio Mobile (Issue #2554) is too: its 本体 and 補助 are deferred DLLs (inputs/vfx-deferred.tsv) that lift/plugins has, so the table leaves the folder out.
     /// FLEX (Issue #2547) is too: its helpers engine_x64.dll and engineV2_x64.dll are deferred (opengl32.dll), so the table leaves the folder out.
     /// Fruity Slicer 2 (Issue #2971) is too: its helper engine_x64.dll is deferred (opengl32.dll), so the table leaves the folder out.
-    /// The seven FFmpeg DLLs of Shared\ffmpeg\x64\ (Issue #2649: lift/plugins/ffmpeg has them, and the second wave's check stops without them) are too, except ILVideo_x64.dll, which #2195 registers when its synthesized module replaces it.
+    /// The seven FFmpeg DLLs of Shared\ffmpeg\x64\ (Issue #2649: lift/plugins/ffmpeg has them, and the second wave's check stops without them) are too, and ILVideo_x64.dll is too (lift/plugins/ilvideo, Issue #3191).
     fn first_wave_folder(guest: &str) -> bool {
         const FIRST_WAVE: &[&str] = &[
             r"Plugins\Fruity\Effects\Fruity Balance",
@@ -4168,6 +4206,7 @@ mod tests {
             r"Shared\ffmpeg\x64\swscale-5.dll",
             r"Shared\ffmpeg\x64\avdevice-58.dll",
             r"Shared\ffmpeg\x64\avfilter-7.dll",
+            r"Shared\ffmpeg\x64\ILVideo_x64.dll",
         ];
         let folder = guest.split('\\').take(4).collect::<Vec<&str>>().join("\\");
         FIRST_WAVE.iter().any(|f| f.eq_ignore_ascii_case(&folder))

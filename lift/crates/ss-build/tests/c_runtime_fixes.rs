@@ -1385,17 +1385,21 @@ int main(int argc, char **argv)
 }
 "#;
 
-const C_ILVIDEO_WEAK_HARNESS: &str = r#"
+/// Issue #3191: ILVideo_x64.dll is a real module (lift/plugins/ilvideo). Its image is built in memory as a PE32+ DLL with the 21 exports that
+/// FLEngine's LoadILVideoLibrary looks up. Without ss_thread.c, the module still loads and answers its exports.
+const C_REALMOD_ILVIDEO_WEAK_HARNESS: &str = r#"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "ss_runtime.h"
+#include "ss_sse.h"
 #include "ss_env.h"
-#include "ss_imports.h"
-#include "ss_modules.h"
-#include "ss_load.h"
+#include "ss_realmod.h"
+#include "ss_dispatch.h"
+#include "ss_x87.h"
 #include "ss_thread.h"
 
 #define CHECK(cond) do { \
@@ -1405,11 +1409,85 @@ const C_ILVIDEO_WEAK_HARNESS: &str = r#"
     } \
 } while (0)
 
-uint64_t R[16];
-static uint32_t g_last_err;
-static int g_load_bitmap_called;
+#define IL_BASE UINT64_C(0x10000000)
+#define IL_SIZE 0x3000u
 
-int ss_modules_try_proc(uint64_t va);
+uint64_t R[16];
+ss_xmm X[16];
+ss_eflags FL;
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
+unsigned ss_callback_depth(void) { return 0; }
+void ss_callback_depth_set(unsigned d) { (void)d; }
+static uint32_t g_last_err;
+
+const ss_realmod_entry ss_realmod_table[] = {
+    { "ilvideo.ilvideo_x64.dll", IL_BASE },
+    { "other.dll", UINT64_C(0x20000000) },
+};
+const uint64_t ss_realmod_count = 2;
+
+static const char *const ilvideo_exports[21] = {
+    "ILVideo_LoadBitmap", "ILVideo_openFile", "ILVideo_encoderOpenFile", "ILVideo_createDecoder",
+    "ILVideo_destroyDecoder", "ILVideo_closeFile", "ILVideo_startDecoder", "ILVideo_stopDecoder",
+    "ILVideo_setPlaybackPosition", "ILVideo_getPlaybackPosition", "ILVideo_isDecoderRunning", "ILVideo_getDLLVersion",
+    "ILVideo_getSMPTETimecode", "ILVideo_isSeeking", "ILVideo_SetOptimalResolution", "ILVideo_hasReachedEnd",
+    "ILVideo_createEncoder", "ILVideo_destroyEncoder", "ILVideo_encoderCloseFile", "ILVideo_SaveBitmap",
+    "ILVideo_GetAudioDuration",
+};
+
+static void put(uint8_t *p, uint64_t v, unsigned n)
+{
+    for (unsigned k = 0; k < n; k++) p[k] = (uint8_t)(v >> (8 * k));
+}
+
+/* The image at base: the headers, one code section at RVA 0x1000 (the export directory at 0x1000, the function RVAs at 0x1100, the name
+ * pointers at 0x1200, the ordinals at 0x1300, the names at 0x1400, 0x20 bytes each); DllMain and the exports are at 0x1800 on. */
+static int build_ilvideo_image(uint64_t base)
+{
+    uint8_t *m = mmap((void *)(uintptr_t)base, IL_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    uint32_t lfa = 0x80, opt = 0x80 + 24, sec = 0x80 + 24 + 0xf0;
+    unsigned i;
+    if (m == MAP_FAILED || (uint64_t)(uintptr_t)m != base) return -1;
+    put(m, 0x5a4d, 2);
+    put(m + 0x3c, lfa, 4);
+    memcpy(m + lfa, "PE\0\0", 4);
+    put(m + lfa + 6, 1, 2);
+    put(m + lfa + 20, 0xf0, 2);
+    put(m + lfa + 22, 0x2000, 2);
+    put(m + opt, 0x20b, 2);
+    put(m + opt + 16, 0x1800, 4);
+    put(m + opt + 56, IL_SIZE, 4);
+    put(m + opt + 108, 16, 4);
+    put(m + opt + 112, 0x1000, 4);
+    put(m + opt + 116, 0x200, 4);
+    memcpy(m + sec, ".text\0\0\0", 8);
+    put(m + sec + 8, 0x2000, 4);
+    put(m + sec + 12, 0x1000, 4);
+    put(m + sec + 36, 0x60000020u, 4);
+    put(m + 0x1000 + 16, 1, 4);
+    put(m + 0x1000 + 20, 21, 4);
+    put(m + 0x1000 + 24, 21, 4);
+    put(m + 0x1000 + 28, 0x1100, 4);
+    put(m + 0x1000 + 32, 0x1200, 4);
+    put(m + 0x1000 + 36, 0x1300, 4);
+    for (i = 0; i < 21u; i++) {
+        put(m + 0x1100 + 4 * i, 0x1800 + 16 * i, 4);
+        put(m + 0x1200 + 4 * i, 0x1400 + 0x20 * i, 4);
+        put(m + 0x1300 + 2 * i, i, 2);
+        memcpy(m + 0x1400 + 0x20 * i, ilvideo_exports[i], strlen(ilvideo_exports[i]) + 1);
+    }
+    return 0;
+}
+
+int ss_realmod_map_image(const char *api, int idx)
+{
+    (void)api;
+    if (ss_realmod_table[idx].base != IL_BASE) return -1;
+    return build_ilvideo_image(IL_BASE);
+}
 
 void ss_stop(const char *api, const char *why)
 {
@@ -1428,80 +1506,42 @@ void ss_set_last_error(uint32_t code)
     g_last_err = code;
 }
 
-size_t ss_w_len(const uint16_t *s)
-{
-    size_t n = 0;
-    while (s[n]) n++;
-    return n;
-}
+uint64_t ss_module_count(void) { return 0; }
+const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
+uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
+int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
 
-uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+/* the DllMain of the image returns TRUE */
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
 {
-    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
-    size_t n = ss_w_len(s);
-    uint16_t *out;
-    if (n > maxlen) ss_stop(api, "too long");
-    out = (uint16_t *)malloc((n + 1u) * sizeof(uint16_t));
-    CHECK(out != NULL);
-    memcpy(out, s, (n + 1u) * sizeof(uint16_t));
-    if (len) *len = n;
-    return out;
-}
-
-void ss_imp_ILVideo_LoadBitmap(void)
-{
-    g_load_bitmap_called++;
-    R[0] = 1u;
-}
-
-static uint16_t *to_utf16(const char *s, uint16_t *buf, size_t cap)
-{
-    size_t n = strlen(s);
-    CHECK(n + 1u <= cap);
-    for (size_t i = 0; i <= n; i++) buf[i] = (uint16_t)(unsigned char)s[i];
-    return buf;
+    (void)va;
+    (void)rcx;
+    (void)rdx;
+    (void)r8;
+    (void)r9;
+    return 1;
 }
 
 int main(void)
 {
-    uint16_t wpath[256];
-    uint64_t mod, proc_bmp, proc_open;
-
-    /* ss_thread.c is NOT linked here: ss_thread_defer_slice must resolve to NULL via weak linkage. */
-    CHECK(ss_thread_defer_slice == NULL);
-
-    to_utf16("C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\ffmpeg\\x64\\ilvideo_x64.dll", wpath, 256u);
-    R[1] = (uint64_t)(uintptr_t)wpath;
-    ss_imp_LoadLibraryW();
-    mod = R[0];
-    CHECK(mod != 0u);
-
-    R[1] = mod;
-    R[2] = (uint64_t)(uintptr_t)"ILVideo_LoadBitmap";
-    ss_imp_GetProcAddress();
-    proc_bmp = R[0];
-    CHECK(proc_bmp != 0u);
-    CHECK(ss_modules_try_proc(proc_bmp) == 1);
-    CHECK(g_load_bitmap_called == 1);
-
-    R[1] = mod;
-    R[2] = (uint64_t)(uintptr_t)"ILVideo_openFile";
-    ss_imp_GetProcAddress();
-    proc_open = R[0];
-    CHECK(proc_open != 0u);
-    CHECK(ss_modules_try_proc(proc_open) == 1);
-    CHECK(R[0] == 1u);
-
+    int ilv = ss_realmod_find("ilvideo.ilvideo_x64.dll");
+    unsigned i;
+    CHECK(ilv == 0);
+    CHECK(ss_realmod_load("LoadLibraryW", ilv, NULL, 0) == IL_BASE);
+    for (i = 0; i < 21u; i++) CHECK(ss_realmod_getproc("GetProcAddress", ilv, ilvideo_exports[i]) != 0u);
     return 0;
 }
 "#;
 
-const C_ILVIDEO_THREAD_HARNESS: &str = r#"
+/// Issue #3191: the load of ILVideo_x64.dll by its full path, and each of its 21 GetProcAddress lookups, leave the cooperative slice alone. No real module
+/// defers it (no name check): a deferral raised both limits on every call, so a thread that kept calling GetProcAddress was never preempted (L-105, P3).
+const C_REALMOD_ILVIDEO_THREAD_HARNESS: &str = r#"
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "ss_runtime.h"
 #include "ss_dispatch.h"
@@ -1517,6 +1557,8 @@ const C_ILVIDEO_THREAD_HARNESS: &str = r#"
 #include "ss_modules.h"
 #include "ss_load.h"
 #include "ss_thread.h"
+#include "ss_realmod.h"
+#include "ss_realmod_path.h"
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -1525,11 +1567,17 @@ const C_ILVIDEO_THREAD_HARNESS: &str = r#"
     } \
 } while (0)
 
+#define IL_BASE UINT64_C(0x10000000)
+#define IL_SIZE 0x3000u
+#define ILVIDEO_PATH "C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\ffmpeg\\x64\\ilvideo_x64.dll"
+
 uint64_t R[16];
 ss_eflags FL;
 ss_xmm X[16];
 _Thread_local ss_f80 ss_x87_r[8];
 _Thread_local ss_x87_state ss_x87;
+const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
+const uint64_t ss_dispatch_count = 0;
 
 static uint64_t g_stack[32];
 static uint32_t g_last_err;
@@ -1537,7 +1585,98 @@ static uint64_t g_vclock_ticks = SS_CLOCK_START_MS * SS_TICKS_PER_MS;
 static unsigned g_cb_depth = 1u;
 static double g_now_ms = 50.0;
 
-extern int __real_pthread_mutex_unlock(pthread_mutex_t *m);
+const ss_realmod_entry ss_realmod_table[] = {
+    { "ilvideo.ilvideo_x64.dll", IL_BASE },
+    { "other.dll", UINT64_C(0x20000000) },
+};
+const uint64_t ss_realmod_count = 2;
+const ss_realmod_path_entry ss_realmod_path_table[] = {
+    { "shared\\ffmpeg\\x64\\ilvideo_x64.dll", "ilvideo.ilvideo_x64.dll" },
+};
+const uint64_t ss_realmod_path_count = 1;
+
+/* The volume's normalizer (ss_rt_path_parse of ss-rt-rust) reduced to the components of the path, as in the other harnesses of this file. */
+int32_t ss_rt_path_parse(const uint16_t *s, size_t len, int32_t wild, const ss_rt_wslice *cwd, size_t cwd_n,
+                         ss_rt_wslice *out, size_t out_cap, size_t *out_n, int32_t *out_trail, int32_t *out_wild)
+{
+    size_t i = 0, n = 0;
+    (void)wild; (void)cwd; (void)cwd_n;
+    *out_trail = 0;
+    *out_wild = 0;
+    while (i < len) {
+        size_t beg;
+        while (i < len && (s[i] == '\\' || s[i] == '/')) i++;
+        if (i == len) break;
+        if (n == out_cap) return -1;
+        beg = i;
+        while (i < len && s[i] != '\\' && s[i] != '/') i++;
+        out[n].ptr = s + beg;
+        out[n].len = i - beg;
+        n++;
+    }
+    *out_n = n;
+    return n == 0 ? 1 : 0;
+}
+
+static const char *const ilvideo_exports[21] = {
+    "ILVideo_LoadBitmap", "ILVideo_openFile", "ILVideo_encoderOpenFile", "ILVideo_createDecoder",
+    "ILVideo_destroyDecoder", "ILVideo_closeFile", "ILVideo_startDecoder", "ILVideo_stopDecoder",
+    "ILVideo_setPlaybackPosition", "ILVideo_getPlaybackPosition", "ILVideo_isDecoderRunning", "ILVideo_getDLLVersion",
+    "ILVideo_getSMPTETimecode", "ILVideo_isSeeking", "ILVideo_SetOptimalResolution", "ILVideo_hasReachedEnd",
+    "ILVideo_createEncoder", "ILVideo_destroyEncoder", "ILVideo_encoderCloseFile", "ILVideo_SaveBitmap",
+    "ILVideo_GetAudioDuration",
+};
+
+static void put(uint8_t *p, uint64_t v, unsigned n)
+{
+    for (unsigned k = 0; k < n; k++) p[k] = (uint8_t)(v >> (8 * k));
+}
+
+/* The image at base: the headers, one code section at RVA 0x1000 (the export directory at 0x1000, the function RVAs at 0x1100, the name
+ * pointers at 0x1200, the ordinals at 0x1300, the names at 0x1400, 0x20 bytes each); DllMain and the exports are at 0x1800 on. */
+static int build_ilvideo_image(uint64_t base)
+{
+    uint8_t *m = mmap((void *)(uintptr_t)base, IL_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    uint32_t lfa = 0x80, opt = 0x80 + 24, sec = 0x80 + 24 + 0xf0;
+    unsigned i;
+    if (m == MAP_FAILED || (uint64_t)(uintptr_t)m != base) return -1;
+    put(m, 0x5a4d, 2);
+    put(m + 0x3c, lfa, 4);
+    memcpy(m + lfa, "PE\0\0", 4);
+    put(m + lfa + 6, 1, 2);
+    put(m + lfa + 20, 0xf0, 2);
+    put(m + lfa + 22, 0x2000, 2);
+    put(m + opt, 0x20b, 2);
+    put(m + opt + 16, 0x1800, 4);
+    put(m + opt + 56, IL_SIZE, 4);
+    put(m + opt + 108, 16, 4);
+    put(m + opt + 112, 0x1000, 4);
+    put(m + opt + 116, 0x200, 4);
+    memcpy(m + sec, ".text\0\0\0", 8);
+    put(m + sec + 8, 0x2000, 4);
+    put(m + sec + 12, 0x1000, 4);
+    put(m + sec + 36, 0x60000020u, 4);
+    put(m + 0x1000 + 16, 1, 4);
+    put(m + 0x1000 + 20, 21, 4);
+    put(m + 0x1000 + 24, 21, 4);
+    put(m + 0x1000 + 28, 0x1100, 4);
+    put(m + 0x1000 + 32, 0x1200, 4);
+    put(m + 0x1000 + 36, 0x1300, 4);
+    for (i = 0; i < 21u; i++) {
+        put(m + 0x1100 + 4 * i, 0x1800 + 16 * i, 4);
+        put(m + 0x1200 + 4 * i, 0x1400 + 0x20 * i, 4);
+        put(m + 0x1300 + 2 * i, i, 2);
+        memcpy(m + 0x1400 + 0x20 * i, ilvideo_exports[i], strlen(ilvideo_exports[i]) + 1);
+    }
+    return 0;
+}
+
+int ss_realmod_map_image(const char *api, int idx)
+{
+    (void)api;
+    if (ss_realmod_table[idx].base != IL_BASE) return -1;
+    return build_ilvideo_image(IL_BASE);
+}
 
 void ss_stop(const char *api, const char *why)
 {
@@ -1582,6 +1721,7 @@ uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t
     return out;
 }
 
+/* the DllMain of the image returns TRUE; no guest thread runs in this harness (the armed thread is suspended) */
 uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
 {
     (void)va;
@@ -1589,7 +1729,18 @@ uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uin
     (void)rdx;
     (void)r8;
     (void)r9;
-    return 0;
+    return 1;
+}
+
+/* the volume holds the ILVideo file of the install folder, and no other file */
+int ss_vfs_guest_is_file(const char *api, uint64_t guest)
+{
+    const uint16_t *w = (const uint16_t *)(uintptr_t)guest;
+    size_t i;
+    (void)api;
+    for (i = 0; ILVIDEO_PATH[i]; i++)
+        if (w[i] != (uint16_t)(unsigned char)ILVIDEO_PATH[i]) return 0;
+    return w[i] == 0;
 }
 
 unsigned ss_callback_depth(void) { return g_cb_depth; }
@@ -1650,11 +1801,6 @@ void ss_imp_VirtualFree(void)
     R[0] = 1u;
 }
 
-void ss_imp_ILVideo_LoadBitmap(void)
-{
-    R[0] = 1u;
-}
-
 double ss_audio_now_ms(void)
 {
     return g_now_ms;
@@ -1675,39 +1821,22 @@ static uint16_t *to_utf16(const char *s, uint16_t *buf, size_t cap)
 
 int main(void)
 {
-    static const char *const ilvideo_exports[21] = {
-        "ILVideo_LoadBitmap",
-        "ILVideo_openFile",
-        "ILVideo_encoderOpenFile",
-        "ILVideo_createDecoder",
-        "ILVideo_destroyDecoder",
-        "ILVideo_closeFile",
-        "ILVideo_startDecoder",
-        "ILVideo_stopDecoder",
-        "ILVideo_setPlaybackPosition",
-        "ILVideo_getPlaybackPosition",
-        "ILVideo_isDecoderRunning",
-        "ILVideo_getDLLVersion",
-        "ILVideo_getSMPTETimecode",
-        "ILVideo_isSeeking",
-        "ILVideo_SetOptimalResolution",
-        "ILVideo_hasReachedEnd",
-        "ILVideo_createEncoder",
-        "ILVideo_destroyEncoder",
-        "ILVideo_encoderCloseFile",
-        "ILVideo_SaveBitmap",
-        "ILVideo_GetAudioDuration",
-    };
     uint16_t wpath[256];
-    uint64_t th, k32, ilv;
+    uint64_t th, mod, k32;
+    unsigned i;
+    int other = ss_realmod_find("other.dll");
     ss_preempt_stats st;
 
-    CHECK(ss_thread_defer_slice != NULL);
+    CHECK(ss_realmod_find("ilvideo.ilvideo_x64.dll") == 0 && other == 1);
 
-    /* Before CreateThread (preempt_armed == 0), ss_thread_defer_slice() is a no-op. */
+    /* Before CreateThread (preempt_armed == 0), the load of ILVideo by its full path leaves both limits alone. */
     CHECK(ss_progress_limit == UINT64_MAX);
     CHECK(ss_loop_limit == UINT64_MAX);
-    ss_thread_defer_slice();
+    to_utf16(ILVIDEO_PATH, wpath, 256u);
+    R[1] = (uint64_t)(uintptr_t)wpath;
+    ss_imp_LoadLibraryW();
+    mod = R[0];
+    CHECK(mod == IL_BASE);
     CHECK(ss_progress_limit == UINT64_MAX);
     CHECK(ss_loop_limit == UINT64_MAX);
 
@@ -1738,48 +1867,50 @@ int main(void)
     CHECK(ss_progress_limit == ss_progress_count + 1u);
     CHECK(ss_loop_limit == ss_loop_count + 1u);
 
-    /* Loading ilvideo_x64.dll by full path defers both dispatch and backedge limits. */
-    g_now_ms = 123.0;
-    to_utf16("C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\ffmpeg\\x64\\ilvideo_x64.dll", wpath, 256u);
+    /* Another real module's load (its image does not map here) leaves the slice alone too: no real module defers it. */
+    ss_progress_count = ss_progress_limit - 1u;
+    ss_loop_count = ss_loop_limit - 1u;
+    CHECK(ss_realmod_load("LoadLibraryW", other, NULL, 0) == 0);
+    CHECK(ss_progress_limit == ss_progress_count + 1u);
+    CHECK(ss_loop_limit == ss_loop_count + 1u);
+
+    /* Loading ILVideo by its full path again (the module is loaded: a reference only) leaves both limits alone. */
+    ss_progress_count = ss_progress_limit - 1u;
+    ss_loop_count = ss_loop_limit - 1u;
+    to_utf16(ILVIDEO_PATH, wpath, 256u);
     R[1] = (uint64_t)(uintptr_t)wpath;
     ss_imp_LoadLibraryW();
-    ilv = R[0];
-    CHECK(ilv != 0u);
-    CHECK(ss_progress_limit == ss_progress_count + SS_PREEMPT_SLICE_DISPATCHES);
-    CHECK(ss_loop_limit == ss_loop_count + SS_LOOP_SLICE_BACKEDGES);
+    CHECK(R[0] == mod);
+    CHECK(ss_progress_limit == ss_progress_count + 1u);
+    CHECK(ss_loop_limit == ss_loop_count + 1u);
 
-    /* Also test bare name "ilvideo_x64.dll" via load_by_name. */
+    /* The bare name names no module: FLEngine asks for the full path only (its strings hold "ffmpeg\x64\ilvideo_x64.dll", never the bare name). No realmod row and no
+     * module of the table has it, and the search of the volume does not look in Shared\ffmpeg\x64, so LoadLibraryW gives NULL and 126 and defers nothing. */
     ss_progress_count = ss_progress_limit - 1u;
     ss_loop_count = ss_loop_limit - 1u;
     to_utf16("ilvideo_x64.dll", wpath, 256u);
     R[1] = (uint64_t)(uintptr_t)wpath;
     ss_imp_LoadLibraryW();
-    CHECK(R[0] == ilv);
-    CHECK(ss_progress_limit == ss_progress_count + SS_PREEMPT_SLICE_DISPATCHES);
-    CHECK(ss_loop_limit == ss_loop_count + SS_LOOP_SLICE_BACKEDGES);
+    CHECK(R[0] == 0u);
+    CHECK(g_last_err == 126u);
+    CHECK(ss_progress_limit == ss_progress_count + 1u);
+    CHECK(ss_loop_limit == ss_loop_count + 1u);
 
-    /* Across 21 GetProcAddress lookups on ilvideo_x64.dll, ss_progress_count stays below ss_progress_limit
-     * and ss_progress_slice never fires; even starting at ss_progress_limit - 1, GetProcAddress re-defers. */
-    ss_progress_count = ss_progress_limit - 1u;
-    ss_loop_count = ss_loop_limit - 1u;
-    for (size_t i = 0; i < 21u; i++) {
-        R[1] = ilv;
+    /* Each of the 21 GetProcAddress lookups on ILVideo is answered (none is NULL) and leaves both limits alone: each limit is set to its count plus
+     * one before the call, so a lookup that moved it is seen. No slice fires. */
+    for (i = 0; i < 21u; i++) {
+        ss_progress_limit = ss_progress_count + 1u;
+        ss_loop_limit = ss_loop_count + 1u;
+        R[1] = mod;
         R[2] = (uint64_t)(uintptr_t)ilvideo_exports[i];
         ss_imp_GetProcAddress();
         CHECK(R[0] != 0u);
-        ss_progress_count++;
-        CHECK(ss_progress_count < ss_progress_limit);
+        CHECK(ss_progress_limit == ss_progress_count + 1u);
+        CHECK(ss_loop_limit == ss_loop_count + 1u);
     }
     ss_thread_preempt_stats(&st);
     CHECK(st.armed == 1);
     CHECK(st.slices == 0u);
-    CHECK(st.switches == 0u);
-
-    /* Verify ss_loop_slice does not switch right after defer updated last_sched_ms (dt < min_dt). */
-    g_now_ms = 123.1;
-    ss_loop_count = ss_loop_limit;
-    ss_loop_slice();
-    ss_thread_preempt_stats(&st);
     CHECK(st.switches == 0u);
 
     return 0;
@@ -6672,94 +6803,29 @@ fn gdi_text_draw_stops_by_name() {
 
 #[test]
 fn ilvideo_weak_link_without_ss_thread() {
-    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
-    let pid = std::process::id();
-    let base = env::temp_dir().join(format!("ss_ilvideo_weak_{pid}"));
-    let c_path = base.with_extension("c");
-    let bin_path = base.with_extension("bin");
-    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
-
-    fs::write(&c_path, C_ILVIDEO_WEAK_HARNESS).expect("write C ilvideo weak harness");
-
-    let compile = Command::new("cc")
-        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
-        .arg(format!("-I{}", runtime_dir.display()))
-        .arg(&c_path)
-        .arg(runtime_dir.join("ss_load.c"))
-        .arg(runtime_dir.join("ss_modules.c"))
-        .arg("-o")
-        .arg(&bin_path)
-        .output()
-        .expect("invoke cc to compile ilvideo weak test");
-
-    assert!(
-        compile.status.success(),
-        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
-        compile.status,
-        String::from_utf8_lossy(&compile.stdout),
-        String::from_utf8_lossy(&compile.stderr),
-    );
-
-    let run = Command::new(&bin_path)
-        .output()
-        .expect("run compiled ilvideo weak test");
-
-    assert!(
-        run.status.success(),
-        "ilvideo weak test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
-        run.status,
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr),
+    run_linked_c_harness(
+        "realmod_ilvideo_weak",
+        C_REALMOD_ILVIDEO_WEAK_HARNESS,
+        &["ss_realmod.c"],
+        "-O0",
     );
 }
 
 #[test]
-fn ilvideo_load_defers_cooperative_slice() {
-    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
-    let pid = std::process::id();
-    let base = env::temp_dir().join(format!("ss_ilvideo_thread_{pid}"));
-    let c_path = base.with_extension("c");
-    let bin_path = base.with_extension("bin");
-    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
-
-    fs::write(&c_path, C_ILVIDEO_THREAD_HARNESS).expect("write C ilvideo thread harness");
-
-    let compile = Command::new("cc")
-        .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-clobbered"])
-        .arg(format!("-I{}", runtime_dir.display()))
-        .arg(&c_path)
-        .arg(runtime_dir.join("ss_thread.c"))
-        .arg(runtime_dir.join("ss_load.c"))
-        .arg(runtime_dir.join("ss_modules.c"))
-        .args([
+fn ilvideo_load_leaves_cooperative_slice_alone() {
+    run_linked_c_harness_full(
+        "realmod_ilvideo_thread",
+        C_REALMOD_ILVIDEO_THREAD_HARNESS,
+        &["ss_thread.c", "ss_load.c", "ss_modules.c", "ss_realmod.c"],
+        "-O0",
+        &["-Wno-clobbered"],
+        &[
             "-Wl,--wrap=pthread_mutex_lock",
             "-Wl,--wrap=pthread_mutex_unlock",
             "-lpthread",
             "-lm",
-        ])
-        .arg("-o")
-        .arg(&bin_path)
-        .output()
-        .expect("invoke cc to compile ilvideo thread test");
-
-    assert!(
-        compile.status.success(),
-        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
-        compile.status,
-        String::from_utf8_lossy(&compile.stdout),
-        String::from_utf8_lossy(&compile.stderr),
-    );
-
-    let run = Command::new(&bin_path)
-        .output()
-        .expect("run compiled ilvideo thread test");
-
-    assert!(
-        run.status.success(),
-        "ilvideo thread test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
-        run.status,
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr),
+        ],
+        &[],
     );
 }
 
@@ -9155,7 +9221,7 @@ fn xmod_sync_checks_pending_before_wait() {
     );
 }
 
-/// Issue #1820: msimg32.dll (virtual module N = 46, ss_modules.c) and msimg32!AlphaBlend (ss_gdi.c). The harness links the loader and the module table, the GDI
+/// Issue #1820: msimg32.dll (virtual module N = 45, ss_modules.c) and msimg32!AlphaBlend (ss_gdi.c). The harness links the loader and the module table, the GDI
 /// and raster units, and answers the window table for a visible and a hidden window. ss_desk_wrote is defined here: it records what the compositor is told.
 const C_ALPHABLEND_HARNESS: &str = r#"
 #include <setjmp.h>
@@ -12076,7 +12142,7 @@ fn msgbox_modal_tab_moves_the_focus_and_space_answers_the_focused_button() {
     run_msgbox_suite("keys");
 }
 
-/// Issue #2060: d3d8.dll (virtual module N = 47, ss_modules.c) for the LoadLibraryW of Fruity LSD (#2045). The harness links the
+/// Issue #2060: d3d8.dll (virtual module N = 46, ss_modules.c) for the LoadLibraryW of Fruity LSD (#2045). The harness links the
 /// loader and the module table only. The module loads, and again to the same handle; it has no export row, so GetProcAddress
 /// gives NULL and 127. propsys.dll stays absent.
 const C_D3D8_HARNESS: &str = r#"
@@ -12509,11 +12575,6 @@ uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t
     return out;
 }
 
-void ss_imp_ILVideo_LoadBitmap(void)
-{
-    R[0] = 1u;
-}
-
 /* the volume holds one file: the unlifted DLL, which is not a module this build can run */
 int ss_vfs_guest_is_file(const char *api, uint64_t guest)
 {
@@ -12801,11 +12862,6 @@ uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t
     return out;
 }
 
-void ss_imp_ILVideo_LoadBitmap(void)
-{
-    R[0] = 1u;
-}
-
 static void to_utf16(const char *s, uint16_t *buf, size_t cap)
 {
     size_t n = strlen(s);
@@ -12929,11 +12985,6 @@ uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t
     memcpy(out, s, (n + 1u) * sizeof(uint16_t));
     if (len) *len = n;
     return out;
-}
-
-void ss_imp_ILVideo_LoadBitmap(void)
-{
-    R[0] = 1u;
 }
 
 static void to_utf16(const char *s, uint16_t *buf, size_t cap)

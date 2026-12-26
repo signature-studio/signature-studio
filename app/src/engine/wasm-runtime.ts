@@ -112,7 +112,7 @@ function decodeNetHeaders(b64: string | null): Uint8Array {
   }
 }
 
-export const DEFAULT_INITIAL_PAGES = 20560; // 1,347,420,160 B: GLOBAL_BASE + 128 MiB, the --initial-memory of lift/harness/web/link.rsp
+export const DEFAULT_INITIAL_PAGES = 20578; // 1,348,599,808 B: GLOBAL_BASE + 128 MiB, the --initial-memory of lift/harness/web/link.rsp
 export const DEFAULT_MAX_PAGES = 65536; // 4.0 GiB (4294967296 / 65536)
 const DEFAULT_STACK_SIZE = 8 * 1024 * 1024;
 const EBADF = 8;

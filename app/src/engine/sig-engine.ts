@@ -2,7 +2,7 @@
 // Instantiates the compiled WebAssembly.Module directly through WasmRuntime (app/src/engine/wasm-runtime.ts):
 //   1. validates the manifest's hostFilesAbi and checks unsupportedImports(module);
 //   2. mounts the seed pack, DLL pack, and lazy files into HostFiles under `root`;
-//   3. creates WebAssembly.Memory directly (shared, 1,347,420,160 B initial / 4 GiB max) with zero 0x0 stack-cookie scribble;
+//   3. creates WebAssembly.Memory directly (shared, 1,348,599,808 B initial / 4 GiB max) with zero 0x0 stack-cookie scribble;
 //   4. wires all env.* / wasi_snapshot_preview1.* / xmod / JSPI imports and calls __wasm_call_ctors + __main_argc_argv.
 // Display: the runtime composes the windows into one picture (ss_desk_compose / ss_desk_scene) and the render Worker draws it.
 

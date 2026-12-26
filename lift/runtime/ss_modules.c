@@ -6,7 +6,6 @@
 #include "ss_modules.h"
 #include "ss_realmod.h"
 #include "ss_env.h"
-#include "ss_thread.h"
 
 /* Virtual module table (decision 0015). The handle of entry i is SS_MODULE_HANDLE_BASE +
  * SS_MODULE_HANDLE_STEP * (i + 1), so the order below fixes the handles: append new names at the
@@ -100,13 +99,11 @@ static const char *const ss_modules[] = {
     "imm32.dll",
     /* N = 44: windowscodecs.dll (WIC COM factory + WICConvertBitmapSource, runtime/ss_wic.c + ss-rt-rust/src/img.rs). Appended last (decision 0015). */
     "windowscodecs.dll",
-    /* N = 45: ilvideo_x64.dll (ILVideo_LoadBitmap image decode helper for Theme thumbnails and TDIB fallback, runtime/ss_wic.c). */
-    "ilvideo_x64.dll",
-    /* N = 46, Issue #1820: msimg32.dll, the DLL of AlphaBlend (runtime/ss_gdi.c). FLEngine delay-loads msimg32!AlphaBlend; with msimg32.dll absent (ss_load_absent[], decisions 0015/0029)
+    /* N = 45, Issue #1820: msimg32.dll, the DLL of AlphaBlend (runtime/ss_gdi.c). FLEngine delay-loads msimg32!AlphaBlend; with msimg32.dll absent (ss_load_absent[], decisions 0015/0029)
      * the delay-load helper got NULL and raised 0xc06d007e (Wave Candy). Windows 10 has the DLL (decision 0014), so it is a module; its one export has a response row under it.
      * Appended last (decision 0015). */
     "msimg32.dll",
-    /* N = 47, Issue #2060: d3d8.dll, which the main DLL of Fruity LSD (#2045) loads with LoadLibraryW at start. FLEngine's run stopped by name at that call
+    /* N = 46, Issue #2060: d3d8.dll, which the main DLL of Fruity LSD (#2045) loads with LoadLibraryW at start. FLEngine's run stopped by name at that call
      * ("not a virtual module", the roster of decision 0233). Windows has the DLL (decision 0014), so it is a module, and the load succeeds. No response-table row has
      * d3d8.dll in its dll column, so GetProcAddress gives NULL and 127 for every name, as for the names of msimg32.dll with no row. Appended last (decision 0015). */
     "d3d8.dll",
@@ -378,7 +375,6 @@ void ss_imp_ILFree(void)
 #define SS_RT_PROC_BASE UINT64_C(0x7FF960000000)
 #define SS_RT_PROC_STEP UINT64_C(0x10)
 extern void ss_imp_NormalizeString(void) __attribute__((weak));
-extern void ss_imp_ILVideo_LoadBitmap(void) __attribute__((weak));
 extern void ss_imp_GlobalMemoryStatusEx(void) __attribute__((weak));
 extern void ss_imp_OleLoadPicture(void) __attribute__((weak));
 extern void ss_imp_GetFileInformationByHandleEx(void) __attribute__((weak));
@@ -386,7 +382,6 @@ extern void ss_imp_GetFileInformationByHandleEx(void) __attribute__((weak));
 enum {
     RT_PROC_NORMALIZE_STRING = 0,
     RT_PROC_CAPTURE_STACK = 1,
-    RT_PROC_ILVIDEO_LOAD_BITMAP = 2,
     RT_PROC_GLOBAL_MEMORY_STATUS_EX = 3,
     RT_PROC_RET_TRUE = 4,
     RT_PROC_RET_ZERO = 5,
@@ -412,28 +407,6 @@ static uint64_t ss_rt_proc_lookup(const char *mod, const char *name)
     if (strcmp(name, "RtlCaptureStackBackTrace") == 0 &&
         (strcmp(mod, "kernel32.dll") == 0 || strcmp(mod, "kernelbase.dll") == 0 || strcmp(mod, "ntdll.dll") == 0))
         return SS_RT_PROC_BASE + (uint64_t)RT_PROC_CAPTURE_STACK * SS_RT_PROC_STEP;
-    if (strcmp(mod, "ilvideo_x64.dll") == 0) {
-        if (ss_thread_defer_slice) ss_thread_defer_slice();
-        if (ss_imp_ILVideo_LoadBitmap != NULL && strcmp(name, "ILVideo_LoadBitmap") == 0)
-            return SS_RT_PROC_BASE + (uint64_t)RT_PROC_ILVIDEO_LOAD_BITMAP * SS_RT_PROC_STEP;
-        /* FLEngine's LoadILVideoLibrary (0x66d230) caches the non-NULL HMODULE before checking
-         * GetProcAddress, so on a second call it returns true even if video exports were NULL,
-         * crashing 0xa6135a on indirect call to 0 (e.g. DEDZII - NIGHT TERROR.flp). Return clean
-         * non-zero error codes for openFile/encoderOpenFile and zero/no-op for the other exports. */
-        if (strcmp(name, "ILVideo_openFile") == 0 || strcmp(name, "ILVideo_encoderOpenFile") == 0)
-            return SS_RT_PROC_BASE + (uint64_t)RT_PROC_RET_TRUE * SS_RT_PROC_STEP;
-        if (strcmp(name, "ILVideo_createDecoder") == 0 || strcmp(name, "ILVideo_destroyDecoder") == 0 ||
-            strcmp(name, "ILVideo_closeFile") == 0 || strcmp(name, "ILVideo_startDecoder") == 0 ||
-            strcmp(name, "ILVideo_stopDecoder") == 0 || strcmp(name, "ILVideo_setPlaybackPosition") == 0 ||
-            strcmp(name, "ILVideo_getPlaybackPosition") == 0 || strcmp(name, "ILVideo_isDecoderRunning") == 0 ||
-            strcmp(name, "ILVideo_getDLLVersion") == 0 || strcmp(name, "ILVideo_getSMPTETimecode") == 0 ||
-            strcmp(name, "ILVideo_isSeeking") == 0 || strcmp(name, "ILVideo_SetOptimalResolution") == 0 ||
-            strcmp(name, "ILVideo_hasReachedEnd") == 0 || strcmp(name, "ILVideo_createEncoder") == 0 ||
-            strcmp(name, "ILVideo_destroyEncoder") == 0 || strcmp(name, "ILVideo_encoderCloseFile") == 0 ||
-            strcmp(name, "ILVideo_SaveBitmap") == 0 || strcmp(name, "ILVIdeo_GetCameraNames") == 0 ||
-            strcmp(name, "ILVideo_GetAudioDuration") == 0)
-            return SS_RT_PROC_BASE + (uint64_t)RT_PROC_RET_ZERO * SS_RT_PROC_STEP;
-    }
     if (ss_imp_GlobalMemoryStatusEx != NULL && strcmp(name, "GlobalMemoryStatusEx") == 0 &&
         (strcmp(mod, "kernel32.dll") == 0 || strcmp(mod, "kernelbase.dll") == 0))
         return SS_RT_PROC_BASE + (uint64_t)RT_PROC_GLOBAL_MEMORY_STATUS_EX * SS_RT_PROC_STEP;
@@ -478,10 +451,6 @@ int ss_modules_try_proc(uint64_t va)
         return 1;
     case RT_PROC_CAPTURE_STACK:
         ss_rt_RtlCaptureStackBackTrace();
-        return 1;
-    case RT_PROC_ILVIDEO_LOAD_BITMAP:
-        if (ss_imp_ILVideo_LoadBitmap == NULL) return 0;
-        ss_imp_ILVideo_LoadBitmap();
         return 1;
     case RT_PROC_GLOBAL_MEMORY_STATUS_EX:
         if (ss_imp_GlobalMemoryStatusEx == NULL) return 0;

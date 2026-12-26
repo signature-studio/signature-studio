@@ -10,7 +10,6 @@
 #include "ss_load.h"
 #include "ss_realmod.h"
 #include "ss_vfs.h"
-#include "ss_thread.h"
 
 /* Library-loader answers (docs/decisions/0029-apis-a6-a12.md) over the virtual module table of ss_modules.c
  * (decision 0015). Pages: Microsoft Learn LoadLibraryW, LoadLibraryExW, FreeLibrary, SetDllDirectoryW (URLs in
@@ -75,7 +74,7 @@
  * module" (case 2): the alternative is to load it and answer CreateCoreWebView2Environment and the WebView2 COM interfaces, a COM / network model ((d') of decision 0126). The claim "this machine does not find
  * WebView2Loader.dll" differs from a real installation (where the loader is in the application directory). Withdrawn when a module lane (M2) loads the product's DLLs or a WebView2 model exists.
  * Issue #1355 withdrew it: webview2loader.dll is a virtual module now (ss_modules.c, N = 42), and its exports are modelled by ss_webview2.c (the record of what FLEngine hands to WebView2).
- * Issue #1820 made msimg32.dll virtual module N = 46 for the delay-load of msimg32!AlphaBlend (ss_gdi.c) and took it out of this list; propsys.dll remains.) */
+ * Issue #1820 made msimg32.dll virtual module N = 45 for the delay-load of msimg32!AlphaBlend (ss_gdi.c) and took it out of this list; propsys.dll remains.) */
 static const char *const ss_load_absent[] = {
     "propsys.dll",
 };
@@ -402,20 +401,6 @@ static void load_with_path(const char *api, const uint16_t *u, size_t n)
                 return;
             }
         }
-        /* Synthetic image-codec module ilvideo_x64.dll (loaded by path from Shared\ffmpeg\x64\). */
-        if (bn > 0 && bn <= LOAD_NAME_MAX) {
-            normalize(api, u + base, bn, name);
-            if (strcmp(name, "ilvideo_x64.dll") == 0) {
-                for (i = 0; i < ss_module_count(); i++) {
-                    if (strcmp(name, ss_module_name(i)) == 0) {
-                        refs[i]++;
-                        if (ss_thread_defer_slice) ss_thread_defer_slice();
-                        R[0] = ss_module_handle(i);
-                        return;
-                    }
-                }
-            }
-        }
     }
     not_found(api, u, n);   /* 4. */
 }
@@ -508,7 +493,6 @@ static void load_by_name(const char *api, const uint16_t *u, size_t n)
     for (i = 0; i < ss_module_count(); i++) {
         if (strcmp(name, ss_module_name(i)) == 0) {
             refs[i]++;
-            if (strcmp(name, "ilvideo_x64.dll") == 0 && ss_thread_defer_slice) ss_thread_defer_slice();
             R[0] = ss_module_handle(i);
             return;
         }

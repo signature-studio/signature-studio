@@ -20,8 +20,6 @@ extern int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_
 extern int ss_vfs_path_read(const uint16_t *wpath, uint64_t off, void *dst, size_t len, uint64_t *size) __attribute__((weak));
 extern int ss_vfs_file_read_at(const char *api, uint64_t h, uint64_t off, void *dst, size_t len) __attribute__((weak));
 extern uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) __attribute__((weak));
-extern uint64_t ss_call_guest_args(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
-                                    const uint64_t *extra, unsigned n_extra) __attribute__((weak));
 extern int ss_gdi_blit_bgra(uint64_t hdc, int32_t dx, int32_t dy, int32_t dw, int32_t dh,
                             const uint8_t *bgra, uint32_t img_w, uint32_t img_h,
                             int32_t sx, int32_t sy, int32_t sw, int32_t sh) __attribute__((weak));
@@ -1962,89 +1960,6 @@ void ss_imp_WICConvertBitmapSource(void)
     cvt->pf = dst_pf;
     ss_st(ppdst, 8, (uint64_t)(uintptr_t)cvt);
     R[0] = HR_S_OK;
-}
-
-/* Decode NUL-terminated UTF-8 string from guest memory to UTF-16LE for VFS lookup. */
-static size_t read_guest_utf8_as_wide(uint64_t addr, uint16_t *out, size_t cap)
-{
-    uint8_t utf8[4096];
-    size_t ulen = 0, i = 0, wn = 0;
-
-    if (!addr || cap == 0) return 0;
-    while (ulen + 1u < sizeof utf8) {
-        uint8_t b = (uint8_t)ss_ld(addr + (uint64_t)ulen, 1);
-        if (b == 0) break;
-        utf8[ulen++] = b;
-    }
-    while (i < ulen && wn + 1u < cap) {
-        uint32_t cp;
-        uint8_t b0 = utf8[i++];
-        if (b0 < 0x80u) {
-            cp = b0;
-        } else if ((b0 & 0xE0u) == 0xC0u && i < ulen) {
-            cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(utf8[i++] & 0x3Fu);
-        } else if ((b0 & 0xF0u) == 0xE0u && i + 1u < ulen) {
-            cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(utf8[i] & 0x3Fu) << 6) | (uint32_t)(utf8[i + 1u] & 0x3Fu);
-            i += 2u;
-        } else if ((b0 & 0xF8u) == 0xF0u && i + 2u < ulen) {
-            cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(utf8[i] & 0x3Fu) << 12) |
-                 ((uint32_t)(utf8[i + 1u] & 0x3Fu) << 6) | (uint32_t)(utf8[i + 2u] & 0x3Fu);
-            i += 3u;
-        } else {
-            cp = 0xFFFDu;
-        }
-        if (cp <= 0xFFFFu) {
-            out[wn++] = (uint16_t)cp;
-        } else if (cp <= 0x10FFFFu && wn + 2u < cap) {
-            cp -= 0x10000u;
-            out[wn++] = (uint16_t)(0xD800u + (cp >> 10));
-            out[wn++] = (uint16_t)(0xDC00u + (cp & 0x3FFu));
-        }
-    }
-    out[wn] = 0;
-    return wn;
-}
-
-/* ilvideo_x64!ILVideo_LoadBitmap(const char *utf8_path rcx, void *user_data rdx, callback r8) -> 0 on success.
- * Used by FLEngine TDIB / TLoadThumbJob::Execute (Theme Settings thumbnails and bitmap fallback).
- * Callback signature (Win64): void cb(void *user_data rcx, int w edx, int h r8d, int stride r9d, int bpp [rsp+28], const void *bgra [rsp+30]). */
-void ss_imp_ILVideo_LoadBitmap(void)
-{
-    uint64_t path_va = R[1], user_data = R[2], cb_va = R[8];
-    uint16_t wpath[2048];
-    const uint8_t *file_bytes = NULL;
-    uint8_t *owned = NULL;
-    uint64_t file_len = 0;
-    uint32_t w = 0, h = 0, fmt = 0;
-    uint8_t *px = NULL;
-    uint64_t extra[2];
-
-    if (!path_va || !cb_va || !ss_rt_img_decode || !ss_call_guest_args) {
-        R[0] = 1;
-        return;
-    }
-    if (read_guest_utf8_as_wide(path_va, wpath, sizeof wpath / sizeof wpath[0]) == 0) {
-        R[0] = 1;
-        return;
-    }
-    if (!wic_path_bytes(wpath, &file_bytes, &file_len, &owned) || !file_bytes || file_len == 0 || file_len > 0x7FFFFFFFu) {
-        free(owned);
-        R[0] = 1;
-        return;
-    }
-    if (!ss_rt_img_decode(file_bytes, (uint32_t)file_len, &w, &h, &fmt, &px) || !px || w == 0 || h == 0 ||
-        (uint64_t)w * (uint64_t)h > UINT64_C(64) * 1024u * 1024u) {
-        free(owned);
-        free(px);
-        R[0] = 1;
-        return;
-    }
-    free(owned);
-    extra[0] = 32u;
-    extra[1] = (uint64_t)(uintptr_t)px;
-    (void)ss_call_guest_args(cb_va, user_data, (uint64_t)w, (uint64_t)h, (uint64_t)w * 4u, extra, 2u);
-    free(px);
-    R[0] = 0;
 }
 
 /* oleaut32!OleLoadPicture(LPSTREAM lpstream rcx, LONG lSize edx, BOOL fRunmode r8d, REFIID riid r9, LPVOID *lplpvObj [5]).
