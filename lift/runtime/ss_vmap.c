@@ -174,8 +174,8 @@ static void write_mbi(uint64_t out, uint64_t base, uint64_t alloc_base, uint32_t
 }
 
 /* ---- Decision 0123 (PROVISIONAL), wall 25: images and other registered ranges ---- */
-/* the FLEngine's image and one image per real module (RM_MAX 512 of ss_realmod.c, Issue #1573; each mapped when the guest loads it): with 16, a session with more images stops at the next one (#1537) */
-#define VQ_MAX_IMAGES 513u
+/* the FLEngine's image and one image per real module: RM_MAX + 1 (RM_MAX 1024 of ss_realmod.c, Issue #3472; each mapped when the guest loads it): with 16, a session with more images stops at the next one (#1537) */
+#define VQ_MAX_IMAGES 1025u
 #define VQ_MAX_RANGES 16u
 #define VQ_MAX_SECTIONS 24u
 #define MEM_FREE_  0x10000u
@@ -434,9 +434,9 @@ void ss_imp_VirtualQuery(void)
 /* ---- Inline hook points (decision 0105) ----
  * A module whose generated unit has hook points registers its image (base, SizeOfImage) and a table of the function entries whose first
  * 5 bytes the guest may overwrite with `jmp rel32` (fe-lift --hook-points). Single guest thread, as everything in this file.
- * The two limits are constants, not options: 512 modules and 4096 pages (the two static tables are about 80 KB). */
+ * The two limits are constants, not options: 1024 modules and 4096 pages (the two static tables are about 96 KB). */
 #define IH_SIZE      5u  /* jmp rel32 */
-#define IH_MAX_MODS  512u
+#define IH_MAX_MODS  1024u
 #define IH_MAX_PAGES 4096u
 
 typedef struct {

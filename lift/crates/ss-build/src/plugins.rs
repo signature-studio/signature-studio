@@ -2204,12 +2204,7 @@ pub fn generate(with_base: bool) -> Result<(), String> {
         let n = limit_of(path, needle)?;
         limit = limit.min(n);
     }
-    if fixed.len() + leads.len() > limit {
-        return Err(format!(
-            "{} modules, the runtime holds {limit} (the limits of {LIMITS:?})",
-            fixed.len() + leads.len()
-        ));
-    }
+    check_module_count(fixed.len() + leads.len(), limit)?;
 
     let seeds = read_seeds_from(PLUGINS_DIR)?;
     if let Some((key, _)) = seeds.iter().find(|(k, _)| !dlls.iter().any(|d| &d.key == k)) {
@@ -2305,6 +2300,17 @@ fn bases_text(table: &[BaseRow], dlls: &[Dll], leads: &[usize], sizes: &[u64], b
         }
     }
     text
+}
+
+/// Issue #3472: the runtime holds fewer modules than the limit (RM_MAX 1024 of ss_realmod.c): the cursor handles of the last real module would reach
+/// SS_HOOK_HANDLE_BASE (ss_win.c), so a count of the limit itself is refused.
+fn check_module_count(modules: usize, limit: usize) -> Result<(), String> {
+    if modules >= limit {
+        return Err(format!(
+            "{modules} modules, the runtime holds fewer than {limit} (the limits of {LIMITS:?})"
+        ));
+    }
+    Ok(())
 }
 
 fn limit_of(path: &str, needle: &str) -> Result<usize, String> {
@@ -3342,20 +3348,35 @@ mod tests {
         }
     }
 
-    /// Issue #1573: the rows of modules.tsv may be 512 (the realmod table, the cursor handles, the main's arrays). The VirtualQuery table (VQ_MAX_IMAGES) is
-    /// checked by plugin_table_capacity.rs. The unwinder's image table (ss_seh.c) has no fixed bound: it grows with the mapped images (PIN-04; the growth
+    /// Issue #3472 (from 512 of Issue #1573): the rows of modules.tsv are at most 1023 (the realmod table, the cursor handles, the main's arrays, which are 1024).
+    /// The VirtualQuery table (VQ_MAX_IMAGES) is checked by plugin_table_capacity.rs. The unwinder's image table (ss_seh.c) has no fixed bound: it grows with the mapped images (PIN-04; the growth
     /// itself is checked by seh_image_table_holds_more_images_than_the_former_fixed_bound in c_runtime_fixes.rs).
     #[test]
-    fn the_row_limits_are_512_and_the_unwinder_table_has_no_fixed_bound() {
+    fn the_row_limits_are_1024_and_the_unwinder_table_has_no_fixed_bound() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
         for (path, needle) in LIMITS {
-            assert_eq!(limit_of(&format!("{root}/{path}"), needle).unwrap(), 512, "{path}");
+            assert_eq!(limit_of(&format!("{root}/{path}"), needle).unwrap(), 1024, "{path}");
         }
         let seh = fs::read_to_string(format!("{root}/lift/runtime/ss_seh.c")).unwrap();
         assert!(
             !seh.contains("#define IMG_MAX"),
             "ss_seh.c must not bound the image table"
         );
+    }
+
+    /// Issue #3472: 1023 modules are held and the 1024th is refused, at the limit that the sources name (RM_MAX, SHARED_MODULE_REALMODS and MAIN_REAL_MAX).
+    #[test]
+    fn a_module_count_of_1023_is_held_and_1024_is_refused() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
+        let limit = LIMITS
+            .iter()
+            .map(|(path, needle)| limit_of(&format!("{root}/{path}"), needle).unwrap())
+            .min()
+            .unwrap();
+        assert_eq!(limit, 1024);
+        assert!(check_module_count(limit - 1, limit).is_ok());
+        let err = check_module_count(limit, limit).unwrap_err();
+        assert!(err.contains("fewer than 1024"), "{err}");
     }
 
     /// Issue #1905: the --args value is split at its spaces into engine.args, and each argument is at most the manifest's maxLength. The DLL list of
@@ -3591,7 +3612,7 @@ mod tests {
     /// without overlap, and the recorded images keep their bases. The images are those of read_plugins (the folders and the built-in rows), as
     /// generate reads them. Their sizes are the measured ones of inputs/plugin-image-sizes.tsv, which generate checks against the host files
     /// (check_host_sizes), so the sizes here are the ones generate assigns from. The real modules fit the image area (assign_bases) with the
-    /// modules of modules.tsv under 512. The fixed end is the constant of the other assign_bases tests (0xC1CF000): generate computes it from the host
+    /// modules of modules.tsv under 1024 (fewer than the limit, check_module_count). The fixed end is the constant of the other assign_bases tests (0xC1CF000): generate computes it from the host
     /// files (FLEngine_x64.dll and the fixed modules), which a unit test does not have. assign_bases rejects a recorded base below it.
     #[test]
     fn the_images_of_the_folders_and_the_builtin_rows_get_their_bases_without_overlap() {
@@ -3602,8 +3623,8 @@ mod tests {
         let fixed_modules = fixed_rows(&root.join(FIXED_MODULES).to_string_lossy()).unwrap().len();
         let groups = images(&dlls);
         assert!(
-            fixed_modules + groups.len() <= 512,
-            "{} modules, the runtime holds 512",
+            fixed_modules + groups.len() < 1024,
+            "{} modules, the runtime holds fewer than 1024",
             fixed_modules + groups.len()
         );
         let named: Vec<(String, u64)> = groups

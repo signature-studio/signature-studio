@@ -77,7 +77,7 @@ typedef struct {
     uint64_t base, size, pdata;
     uint32_t npdata;
 } img_t;
-/* the exe and every mapped image (the real modules of ss_realmod.c, RM_MAX 512, and the xmod plugin images): the table grows with the images, so that no
+/* the exe and every mapped image (the real modules of ss_realmod.c, RM_MAX 1024, and the xmod plugin images): the table grows with the images, so that no
  * image is ever out of reach of the unwinder (#1537: a fixed table of 12 dropped the 13th image without a word; a fixed bound of 513 stopped the run) */
 /* The count and the entries are one block, so a reader on another worker thread that took the block (acquire) sees a count that belongs to it and never reads
  * past the entries of its block. A grown block is published after its entry is written; the old block is not freed, so a reader that still holds it stays valid. */

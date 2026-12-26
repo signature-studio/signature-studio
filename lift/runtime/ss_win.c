@@ -3257,6 +3257,7 @@ void ss_imp_MonitorFromWindow(void)
 #define SS_WH_KEYBOARD      2
 #define SS_WH_CALLWNDPROC   4   /* decision 0171 */
 #define SS_WH_MOUSE         7
+_Static_assert(SS_LI_MODULE_HANDLE_BASE + SS_LI_REALMOD_STRIDE * 1024 <= SS_HOOK_HANDLE_BASE, "the cursors of the real modules (index 0..1022, k up to 1023) lie below the hook handles");
 
 /* Decision 0196 (PROVISIONAL; supersedes "never reused" and "at most 64 live hooks" above where they differ): hook_count counts the LIVE hooks (it counted every hook ever installed, so a sixty-fifth
  * SetWindowsHookExW stopped the run after about 32 opened menus although each menu removed its hooks again). A removed hook frees its table slot. The handle value is no longer the slot index:
