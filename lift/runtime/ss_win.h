@@ -54,7 +54,9 @@
  * supply HWND_MESSAGE or a handle to an existing message-only window"; (Window Features, Message-Only Windows): "A message-only window enables you to send and receive messages. It is
  * not visible, has no z-order, cannot be enumerated, and does not receive broadcast messages. The window simply dispatches messages." The number of HWND_MESSAGE is not on those pages:
  * (HWND)-3 is the value of the SDK header (windows-sys docs.rs HWND_MESSAGE = 0xfffffffffffffffd: UNOFFICIAL), and it is what the guest passes at 0x1e85a18 (mov qword ptr [rsp+0x38],
- * 0xfffffffffffffffd). The form: dwExStyle 0, dwStyle 0, position and size 0, no menu, no creation parameter, an empty or NULL window name, a class that ss_class_lookup resolves. */
+ * 0xfffffffffffffffd). The first answer of decision 0121 took dwExStyle 0, dwStyle 0, position and size 0, no menu, no creation parameter, an empty or NULL window name, and a
+ * class that ss_class_lookup resolves. Decision 0123 (ss_win.c, CreateWindowExW) widens it: any dwStyle and dwExStyle (a message-only window is never shown whatever its style),
+ * any hMenu, and any loaded or lifted hInstance. HWND_MESSAGE as hWndParent always makes a message-only window. */
 #define SS_HWND_MESSAGE UINT64_C(0xFFFFFFFFFFFFFFFD)
 
 /* Decision 0119 (PROVISIONAL), wall 13: the 8 bytes `41 5B FF 25 00 00 00 00` (pop r11; jmp qword ptr [rip + 0]) read as a little-endian uint64: the template that the

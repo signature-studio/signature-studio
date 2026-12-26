@@ -476,10 +476,9 @@ static uint64_t ss_cs_acq_pc(void)
     return ss_is_os_worker && ss_thread_call_pc ? ss_thread_call_pc() : 0;
 }
 
-void ss_imp_EnterCriticalSection(void)
+/* EnterCriticalSection for the section at a; api names the caller in the wait and the stop (SleepConditionVariableCS re-acquires its section here). */
+static void ss_cs_enter_at(uint64_t a, const char *api)
 {
-    SS_SYS_HOST("EnterCriticalSection");
-    uint64_t a = ss_cs_arg("EnterCriticalSection");
     unsigned me = ss_thread_current ? ss_thread_current() : 0u;
     uint32_t stripe = ss_cs_hash(a) & (SS_CS_STRIPES - 1u);
     int tried_coop_futex = 0;
@@ -521,10 +520,16 @@ void ss_imp_EnterCriticalSection(void)
             continue;
         }
         ss_spin_unlock(&ss_cs_lock);
-        if (!ss_thread_wait_cs) STOP("EnterCriticalSection on a section %#llx that another thread owns, and no scheduler is linked\n", (unsigned long long)a);
-        ss_thread_wait_cs("EnterCriticalSection", a);
+        if (!ss_thread_wait_cs) STOP("%s on a section %#llx that another thread owns, and no scheduler is linked\n", api, (unsigned long long)a);
+        ss_thread_wait_cs(api, a);
         return; /* the section was taken for this thread by ss_sys_cs_try_take */
     }
+}
+
+void ss_imp_EnterCriticalSection(void)
+{
+    SS_SYS_HOST("EnterCriticalSection");
+    ss_cs_enter_at(ss_cs_arg("EnterCriticalSection"), "EnterCriticalSection");
 }
 
 void ss_imp_TryEnterCriticalSection(void)
@@ -610,10 +615,9 @@ int ss_sys_cs_holder(uint64_t addr, int *os_held, uint64_t *acq_pc)
     return owner;
 }
 
-void ss_imp_LeaveCriticalSection(void)
+/* LeaveCriticalSection for the section at a (also the release of SleepConditionVariableCS): one level of ownership. */
+static void ss_cs_leave_at(uint64_t a)
 {
-    SS_SYS_HOST("LeaveCriticalSection");
-    uint64_t a = ss_cs_arg("LeaveCriticalSection");
     unsigned me = ss_thread_current ? ss_thread_current() : 0u;
     ss_cs_slot *s;
     int released = 0;
@@ -647,6 +651,12 @@ void ss_imp_LeaveCriticalSection(void)
         if (ss_thread_wake_cs) ss_thread_wake_cs(a);
         else if (ss_thread_wake_check) ss_thread_wake_check();
     } /* decision 0122: a thread that waits for this section may take it now */
+}
+
+void ss_imp_LeaveCriticalSection(void)
+{
+    SS_SYS_HOST("LeaveCriticalSection");
+    ss_cs_leave_at(ss_cs_arg("LeaveCriticalSection"));
 }
 
 void ss_imp_DeleteCriticalSection(void)
@@ -945,19 +955,137 @@ void ss_imp_InitializeConditionVariable(void)
     ss_st(R[1], 8, 0);
 }
 
-/* kernel32!WakeConditionVariable, WakeAllConditionVariable: VOID f(PCONDITION_VARIABLE rcx). MSDN: they wake one (all) of the
- * threads waiting on the variable. There is one thread and it is the caller, so nothing waits and nothing happens: R[0] is left
- * alone and no signal is kept for a later Sleep. The page does not say what a Wake with no waiter does (it compares one wake to
- * "setting an auto-reset event", which would keep the signal, but names no such case), so doing nothing is an assumption; the
- * event of decision 0050 keeps its signal because the SetEvent page says so, and the Wake pages have no such sentence. The
- * variable's bytes are not read or written. */
-static void ss_cv_wake(const char *api)
+/* ---- condition variables (kernel32!SleepConditionVariableCS, WakeConditionVariable, WakeAllConditionVariable) ----
+ * MSDN (Condition Variables): a thread that sleeps on the variable releases its critical section, waits until another thread calls
+ * WakeConditionVariable (one waiter) or WakeAllConditionVariable (every waiter) or until the time-out, and then acquires the section again.
+ * The variable's 8 bytes are never read or written (its state is kept outside it, as for the SRW locks above). A wake with no waiter is
+ * lost (the page names no other case). Each waiter is a record in the list ss_cv_head, appended while its caller still holds the section, so
+ * a wake after the release is not lost. A wake sets the flag of the first (WakeConditionVariable) or of every (WakeAllConditionVariable) waiter
+ * of its variable that is not decided yet, in the order in which the waiters began to wait. An OS worker sleeps on the flag of its own record as
+ * a futex word; a cooperative thread is parked by the scheduler (ss_thread.c: ss_thread_wait_cv) until the flag is set or the time-out.
+ * The flag has three values, all set under ss_cv_lock: 0 waiting, 1 woken by a wake that named the waiter, 2 timed out. A time-out is decided
+ * under the lock (ss_cv_waiter_ready for a cooperative thread, ss_cv_os_wait for an OS worker), and a waiter whose time-out has passed is not
+ * named by a wake: a wake is never taken for a waiter that already timed out. A cooperative waiter's deadline is on the virtual clock (the
+ * same clock as the scheduler's); an OS worker measures its time-out on the sampled clock and waits on the futex for the time left (ss_cv_os_wait). */
+#define SS_CV_SLICE_NS INT64_C(2000000)
+#define SS_CV_WAITING 0u
+#define SS_CV_WOKEN 1u
+#define SS_CV_TIMED_OUT 2u
+
+typedef struct ss_cv_waiter {
+    uint64_t addr;              /* the variable waited on */
+    uint32_t woken;             /* SS_CV_WAITING, SS_CV_WOKEN or SS_CV_TIMED_OUT (see above); the futex word of an OS worker */
+    int os;                     /* 1: an OS worker (sleeps in ss_cv_os_wait), 0: a cooperative thread (parked by the scheduler) */
+    int has_deadline;           /* a cooperative thread with a finite time-out */
+    uint64_t deadline;          /* the virtual clock tick at which the time-out ends the wait (has_deadline) */
+    struct ss_cv_waiter *next;
+} ss_cv_waiter;
+
+static uint32_t ss_cv_lock;
+static ss_cv_waiter *ss_cv_head, *ss_cv_tail;
+
+/* The scheduler can wake a waiter of the variable: more than one guest thread exists and ss_thread.c is linked. */
+static int ss_cv_multi(void)
 {
-    if (R[1] == 0) STOP("%s(NULL) is not defined\n", api);
+    return ss_thread_wait_cv && ss_thread_count && ss_thread_count() > 1u;
 }
 
-void ss_imp_WakeConditionVariable(void) { SS_SYS_HOST("WakeConditionVariable"); ss_cv_wake("WakeConditionVariable"); }
-void ss_imp_WakeAllConditionVariable(void) { SS_SYS_HOST("WakeAllConditionVariable"); ss_cv_wake("WakeAllConditionVariable"); }
+static void ss_cv_enqueue(ss_cv_waiter *w)
+{
+    w->next = NULL;
+    ss_spin_lock(&ss_cv_lock);
+    if (ss_cv_tail) ss_cv_tail->next = w;
+    else ss_cv_head = w;
+    ss_cv_tail = w;
+    ss_spin_unlock(&ss_cv_lock);
+}
+
+/* Takes w off the list and returns 1 when a wake named it (its flag is SS_CV_WOKEN); a waiter that no wake named returns 0 (a time-out). The list lock
+ * is taken here, so the flag is read after the last wake that could name the waiter. */
+static int ss_cv_dequeue(ss_cv_waiter *w)
+{
+    ss_cv_waiter *prev = NULL, *x;
+    int woke;
+
+    ss_spin_lock(&ss_cv_lock);
+    for (x = ss_cv_head; x && x != w; x = x->next) prev = x;
+    if (x) {
+        if (prev) prev->next = w->next;
+        else ss_cv_head = w->next;
+        if (ss_cv_tail == w) ss_cv_tail = prev;
+    }
+    woke = w->woken == SS_CV_WOKEN;
+    ss_spin_unlock(&ss_cv_lock);
+    return woke;
+}
+
+/* The scheduler's test of a parked cooperative waiter (ss_thread.c, try_wake W_CV) at virtual clock now: true when a wake named the waiter or its
+ * time-out has passed. The time-out is decided here, under the list lock (SS_CV_TIMED_OUT), so a wake that comes later does not name the waiter. */
+int ss_cv_waiter_ready(void *rec, uint64_t now)
+{
+    ss_cv_waiter *w = rec;
+    int ready;
+
+    ss_spin_lock(&ss_cv_lock);
+    if (w->woken == SS_CV_WAITING && w->has_deadline && now >= w->deadline) w->woken = SS_CV_TIMED_OUT;
+    ready = w->woken != SS_CV_WAITING;
+    ss_spin_unlock(&ss_cv_lock);
+    return ready;
+}
+
+/* An OS worker sleeps on the flag of its record while the flag is clear. A finite time-out ends at an absolute deadline on the sampled clock (the
+ * clock of a wall-paced OS worker, ss_sys_clock_sample_ticks); each futex wait covers only the time left, so a return that is not the time-out
+ * (a spurious return) does not restart the full ms. A futex time-out ends the wait as well. The time-out is decided under the list lock (the flag
+ * becomes SS_CV_TIMED_OUT unless a wake named the waiter first), so from then on no wake names it. */
+static void ss_cv_os_wait(ss_cv_waiter *w, uint32_t ms)
+{
+    uint64_t end = ss_sys_clock_sample_ticks() + (uint64_t)ms * SS_TICKS_PER_MS;
+
+    for (;;) {
+        int64_t slice = SS_CV_SLICE_NS;
+        uint64_t now;
+        int r;
+
+        if (__atomic_load_n(&w->woken, __ATOMIC_ACQUIRE) != SS_CV_WAITING) return;
+        if (ms != SS_INFINITE) {
+            now = ss_sys_clock_sample_ticks();
+            if (now >= end) break;
+            slice = (int64_t)(end - now) * 100;     /* a tick is 100 ns (SS_TICKS_PER_MS) */
+        }
+        if (ss_thread_os_wait_begin) ss_thread_os_wait_begin(SS_OS_WAIT_CV, w->addr, NULL);
+        r = ss_futex_wait32(&w->woken, 0u, slice);
+        if (ss_thread_os_wait_end) ss_thread_os_wait_end();
+        if (r == 2 && ms != SS_INFINITE) break;
+    }
+    ss_spin_lock(&ss_cv_lock);
+    if (w->woken == SS_CV_WAITING) w->woken = SS_CV_TIMED_OUT;
+    ss_spin_unlock(&ss_cv_lock);
+}
+
+/* kernel32!WakeConditionVariable (all 0: the waiter that waited longest), WakeAllConditionVariable (all 1): VOID f(PCONDITION_VARIABLE rcx).
+ * A waiter whose time-out has passed on the virtual clock is skipped: its time-out is decided by the scheduler (ss_cv_waiter_ready) and the wake
+ * goes to the next waiter of the variable. */
+static void ss_cv_wake(const char *api, int all)
+{
+    uint64_t cv = R[1];
+    ss_cv_waiter *w;
+    uint64_t now = ss_sys_clock_ticks();
+
+    if (cv == 0) STOP("%s(NULL) is not defined\n", api);
+    ss_spin_lock(&ss_cv_lock);
+    for (w = ss_cv_head; w; w = w->next) {
+        if (w->addr != cv || __atomic_load_n(&w->woken, __ATOMIC_ACQUIRE) != SS_CV_WAITING) continue;
+        if (w->has_deadline && now >= w->deadline) continue;
+        __atomic_store_n(&w->woken, SS_CV_WOKEN, __ATOMIC_RELEASE);
+        if (w->os && ss_futex_notify) (void)ss_futex_notify(&w->woken, 1u);
+        if (!all) break;
+    }
+    ss_spin_unlock(&ss_cv_lock);
+    if (ss_thread_wake_check) ss_thread_wake_check();
+}
+
+void ss_imp_WakeConditionVariable(void) { SS_SYS_HOST("WakeConditionVariable"); ss_cv_wake("WakeConditionVariable", 0); }
+void ss_imp_WakeAllConditionVariable(void) { SS_SYS_HOST("WakeAllConditionVariable"); ss_cv_wake("WakeAllConditionVariable", 1); }
 
 /* kernel32!SleepConditionVariableSRW: BOOL f(PCONDITION_VARIABLE rcx, PSRWLOCK rdx, DWORD dwMilliseconds r8d, ULONG Flags r9d).
  * Every call stops the run (decision 0092). MSDN: "If the lock is unlocked when this function is called, the function behavior is
@@ -989,19 +1117,21 @@ void ss_imp_SleepConditionVariableSRW(void)
          s->shared == 0 ? "exclusively" : "in shared mode", why);
 }
 
-/* kernel32!SleepConditionVariableCS: BOOL f(PCONDITION_VARIABLE rcx, PCRITICAL_SECTION rdx, DWORD dwMilliseconds r8d). MSDN: the section is released, the thread
- * waits until WakeConditionVariable, WakeAllConditionVariable or the time-out, and the section is acquired again. Modelled for a run with one guest thread: no
- * other thread can call the wake functions (they keep no signal, see above), so the wait ends by the time-out. The section is not released in the model,
- * because no other thread can take it while this one waits. A finite time-out advances the clock as Sleep does and returns FALSE with ERROR_TIMEOUT (1460,
- * System Error Codes); 0 is the same with no time. INFINITE never returns and stops the run. With more than one guest thread the wake of another thread
- * would have to be modelled, so the run stops. The section must be held by the caller; the page does not give the result otherwise, so the run stops. */
+/* kernel32!SleepConditionVariableCS: BOOL f(PCONDITION_VARIABLE rcx, PCRITICAL_SECTION rdx, DWORD dwMilliseconds r8d). MSDN: the section is released (one level,
+ * as LeaveCriticalSection does), the thread waits until WakeConditionVariable, WakeAllConditionVariable or the time-out, and the section is acquired again
+ * (one level, as EnterCriticalSection does). TRUE when woken; FALSE with ERROR_TIMEOUT (1460, System Error Codes) on the time-out. A 0 time-out releases the
+ * section, ends the wait at once, and acquires the section again, as any other time-out does: another OS worker or cooperative thread may take the section
+ * in between (a spin on `while (!flag) SleepConditionVariableCS(cv, cs, 0)` needs that). A finite time-out that no wake can end (one guest thread, or an
+ * OS worker of a build with no futex) advances the clock as Sleep does. INFINITE with no possible wake stops the run (it would never return). The section
+ * must be held by the caller; the page does not give the result otherwise, so the run stops. */
 void ss_imp_SleepConditionVariableCS(void)
 {
     uint64_t cv = R[1], cs = R[2];
     uint32_t ms = (uint32_t)R[8];
     uint32_t me = ss_thread_current ? ss_thread_current() : 0u;
     ss_cs_slot *s;
-    int held;
+    ss_cv_waiter w;
+    int held, woke;
 
     SS_SYS_HOST("SleepConditionVariableCS");
     if (cv == 0 || cs == 0) STOP("SleepConditionVariableCS(%#llx, %#llx) is not defined for a NULL argument\n", (unsigned long long)cv, (unsigned long long)cs);
@@ -1010,9 +1140,33 @@ void ss_imp_SleepConditionVariableCS(void)
     held = s != NULL && s->recursion > 0 && s->owner == me;
     ss_spin_unlock(&ss_cs_lock);
     if (!held) STOP("SleepConditionVariableCS(%#llx, %#llx, %u): the critical section is not held by the caller; the page does not give the result\n", (unsigned long long)cv, (unsigned long long)cs, ms);
-    if (ss_thread_count && ss_thread_count() > 1u) STOP("SleepConditionVariableCS(%#llx, %#llx, %u) with more than one guest thread: the wake of another thread is not modelled\n", (unsigned long long)cv, (unsigned long long)cs, ms);
-    if (ms == SS_INFINITE) STOP("SleepConditionVariableCS(%#llx, %#llx, INFINITE): no other thread can call WakeConditionVariable or WakeAllConditionVariable, so it would never return\n", (unsigned long long)cv, (unsigned long long)cs);
-    __atomic_fetch_add(&ss_clock_elapsed, (uint64_t)ms * SS_TICKS_PER_MS, __ATOMIC_ACQ_REL);
+    if (ms == SS_INFINITE && !ss_is_os_worker && !ss_cv_multi())
+        STOP("SleepConditionVariableCS(%#llx, %#llx, INFINITE): no other thread can call WakeConditionVariable or WakeAllConditionVariable, so it would never return\n", (unsigned long long)cv, (unsigned long long)cs);
+    if (ms == SS_INFINITE && ss_is_os_worker && !ss_futex_wait32)
+        STOP("SleepConditionVariableCS(%#llx, %#llx, INFINITE): this build has no futex wait, so it would never return\n", (unsigned long long)cv, (unsigned long long)cs);
+    if (ss_is_os_worker ? !ss_futex_wait32 : !ss_cv_multi()) {
+        ss_cs_leave_at(cs);
+        __atomic_fetch_add(&ss_clock_elapsed, (uint64_t)ms * SS_TICKS_PER_MS, __ATOMIC_ACQ_REL);
+        ss_cs_enter_at(cs, "SleepConditionVariableCS");
+        ss_set_last_error(SS_ERROR_TIMEOUT);
+        R[0] = 0;
+        return;
+    }
+    w.addr = cv;
+    w.woken = SS_CV_WAITING;
+    w.os = ss_is_os_worker ? 1 : 0;
+    w.has_deadline = !ss_is_os_worker && ms != SS_INFINITE;
+    w.deadline = ss_sys_clock_ticks() + (uint64_t)ms * SS_TICKS_PER_MS;
+    ss_cv_enqueue(&w);
+    ss_cs_leave_at(cs);
+    if (ss_is_os_worker) ss_cv_os_wait(&w, ms);
+    else ss_thread_wait_cv("SleepConditionVariableCS", cv, ms, &w);
+    woke = ss_cv_dequeue(&w);
+    ss_cs_enter_at(cs, "SleepConditionVariableCS");
+    if (woke) {
+        R[0] = 1;
+        return;
+    }
     ss_set_last_error(SS_ERROR_TIMEOUT);
     R[0] = 0;
 }

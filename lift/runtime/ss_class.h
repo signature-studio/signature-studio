@@ -1,7 +1,7 @@
 /* The virtual window class table: user32!RegisterClassW and user32!GetClassInfoW (docs/decisions/0070-virtual-window-classes.md,
  * PROVISIONAL; the pages read and the guest's call sites are in docs/investigations/getclassinfo-caller.md). Same convention as
  * ss_imports.h: arguments in R[1] (rcx), R[2] (rdx), R[8] (r8); the Win32 return value in R[0]; the guest return address stays on
- * the stack for the caller's ret. Single guest thread (a call from a second thread stops the run).
+ * the stack for the caller's ret. Any guest thread may call it: the table is guarded by a spin lock (ss_class.c).
  *
  * The table is a pure function of the calls the guest made: it reads nothing from the host (no real class, no real window, no
  * module). RegisterClassW keeps a copy of the 72-byte WNDCLASSW; lpfnWndProc is kept as an address and is never called here (a
@@ -55,9 +55,10 @@ uint64_t ss_class_count(void);
  * hinst. An atom (lpClassName with the high-order word 0, Learn CreateWindowExW) is looked up by value among the classes that hinst
  * registered and resolves the same way; an atom that no such class has, and a name that is one of the guest's own static names
  * (the list of GetClassInfoW) and is not registered yet, return 0 (CreateWindowExW then fails with NULL). Every other form stops
- * the run by name: hinst other than SS_EXE_HANDLE, NULL or empty or too long or non-ASCII name, a name that differs from a
- * registered one only in case, any other unregistered name (a predefined class? another module's class?). No state moves, the
- * last error is not touched. */
+ * the run by name: an hinst that is neither the lifted DLL (SS_EXE_HANDLE) nor a loaded module (ss_class_hinst_known), a name that
+ * differs from a registered one only in case, and a name that no class has and that is not one of the guest's own static names
+ * (a system class, not modelled). A name is a string of 1 to 256 UTF-16 units; a unit above 0x7F is compared as it is (ss_class.c).
+ * No state moves, the last error is not touched. */
 int ss_class_lookup(const char *api, uint64_t name, uint64_t hinst, uint16_t *atom, uint64_t *wndproc);
 
 /* Decision 0119 (wall 15): WNDCLASSW.hIcon is at offset 32 (the layout above), and the one value of a registered class that ss_win.c's SetClassLongPtrW replaces:

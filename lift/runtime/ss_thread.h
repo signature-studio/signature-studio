@@ -208,6 +208,9 @@ void ss_thread_wait_cs(const char *api, uint64_t addr) SS_THREAD_REF;
 /* Something that a waiting thread may wait for happened (an event was set, a section left, a message posted ...): the waiting threads are tested now, in the order they began to wait. */
 void ss_thread_wake_check(void) SS_THREAD_REF;
 void ss_thread_wake_cs(uint64_t addr) SS_THREAD_REF;
+/* ss_sys.c: SleepConditionVariableCS parks a cooperative thread on the variable at addr for ms (SS_INFINITE: no time-out) until its waiter record rec is
+ * ready (a wake of the variable, then ss_thread_wake_check, or the time-out decided by ss_cv_waiter_ready). Used when more than one guest thread exists. */
+void ss_thread_wait_cv(const char *api, uint64_t addr, uint32_t ms, void *rec) SS_THREAD_REF;
 void ss_thread_wake_event(uint64_t h) SS_THREAD_REF;
 /* Slots of the running thread, NULL for the first thread (which keeps the legacy storage of its file). */
 uint64_t *ss_thread_tls_values(void) SS_THREAD_REF;
@@ -235,7 +238,7 @@ void ss_thread_wait_message(const char *api, int kind, uint64_t fhwnd, uint32_t 
 void ss_thread_wait_sent(const char *api, ss_sent *s, unsigned to) SS_THREAD_REF;
 /* Issue #3219: an OS worker (ss_is_os_worker) that blocks in a futex wait names the wait for the boot-sched line (ss_thread.c): the kind, the object (the section, the first handle, or 0),
  * and for SS_OS_WAIT_SENT the API name. The end clears it. Other threads are not recorded. */
-enum { SS_OS_WAIT_NONE = 0, SS_OS_WAIT_CS, SS_OS_WAIT_SRW, SS_OS_WAIT_SENT, SS_OS_WAIT_OBJECTS, SS_OS_WAIT_MUTEX, SS_OS_WAIT_EVENT, SS_OS_WAIT_LDR, SS_OS_WAIT_SLEEP };
+enum { SS_OS_WAIT_NONE = 0, SS_OS_WAIT_CS, SS_OS_WAIT_SRW, SS_OS_WAIT_SENT, SS_OS_WAIT_OBJECTS, SS_OS_WAIT_MUTEX, SS_OS_WAIT_EVENT, SS_OS_WAIT_LDR, SS_OS_WAIT_SLEEP, SS_OS_WAIT_CV };
 void ss_thread_os_wait_begin(unsigned kind, uint64_t obj, const char *api) SS_THREAD_REF;
 void ss_thread_os_wait_end(void) SS_THREAD_REF;
 /* Issue #3266: the return address of the host call that the running thread is in (0 when it is not known), read only; ss_sys.c takes it for the section that an OS worker takes. */

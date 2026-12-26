@@ -1,6 +1,8 @@
-/* Issue #3388: the Cursor / LoadImage family and the SystemParametersInfoW family (ss_cursor.c, ss_loadimage.c, ss_spi.c), run natively.
- * win_family_compliance.rs compiles this file with those three runtime files. The modes: "cursor" and "spi" run the checks of the family and
- * print "ok ..."; "stop-bitmap" and "stop-icon-module" make a call that is not answered, which must stop the run (exit status 2). */
+/* Issue #3388 and #3045: the Cursor / LoadImage family, the SystemParametersInfoW family and the window class family (ss_cursor.c,
+ * ss_loadimage.c, ss_spi.c, ss_class.c), run natively. win_family_compliance.rs compiles this file with those four runtime files. The modes:
+ * "cursor", "spi" and "class" run the checks of the family and print "ok ..."; "stop-bitmap" and "stop-icon-module" make a call that is not
+ * answered, and "stop-class-hinst" a class call with a module that is not loaded, which must stop the run (exit status 2). */
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +14,8 @@
 #include "ss_loadimage.h"
 #include "ss_spi.h"
 #include "ss_monitor.h"
+#include "ss_modules.h"
+#include "ss_class.h"
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -231,6 +235,139 @@ static void run_spi(void)
     printf("ok spi: answered queries return values, undefined actions and forms fail with ERROR_INVALID_PARAMETER\n");
 }
 
+/* ss_class.c compares class names with the ASCII case folding of ss_env.c (the same definitions as the class suite of c_runtime_fixes.rs). */
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+int ss_w_icmp(const uint16_t *a, size_t an, const uint16_t *b, size_t bn)
+{
+    size_t i, n = an < bn ? an : bn;
+
+    for (i = 0; i < n; i++) {
+        uint16_t x = ss_w_fold(a[i]), y = ss_w_fold(b[i]);
+
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return an < bn ? -1 : an > bn ? 1 : 0;
+}
+
+/* R is one array for the whole process, so the threads of run_class take turns in the guest's register window through this lock; the
+ * class table is still reached from each thread's own host thread id (the rule that stopped the second thread before #3045). */
+static pthread_mutex_t r_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t thread_atoms[4][8];
+
+static void to_wide(uint16_t *out, const char *ascii)
+{
+    size_t i;
+
+    for (i = 0; ascii[i]; i++) out[i] = (uint8_t)ascii[i];
+    out[i] = 0;
+}
+
+/* RegisterClassW of a class with lpfnWndProc 0x401000, the lifted DLL (SS_EXE_HANDLE) and the name `name` (a UTF-16 string). Returns the atom. */
+static uint64_t register_class_w(uint32_t style, const uint16_t *name)
+{
+    uint8_t wc[SS_CLASS_WNDCLASSW_SIZE];
+    uint64_t proc = 0x401000u, hinst = SS_EXE_HANDLE, np = (uint64_t)(uintptr_t)name;
+
+    memset(wc, 0, sizeof wc);
+    memcpy(wc + 0, &style, 4);
+    memcpy(wc + 8, &proc, 8);
+    memcpy(wc + 24, &hinst, 8);
+    memcpy(wc + 64, &np, 8);
+    pthread_mutex_lock(&r_lock);
+    R[1] = (uint64_t)(uintptr_t)wc;
+    ss_imp_RegisterClassW();
+    uint64_t atom = R[0];
+    pthread_mutex_unlock(&r_lock);
+    return atom;
+}
+
+/* GetClassInfoW(hinst, lpClassName, out): 1 and the 72 bytes, or 0 (no stop). */
+static uint64_t get_class_info_w(uint64_t hinst, uint64_t name, uint8_t *out)
+{
+    uint64_t r;
+
+    R[1] = hinst;
+    R[2] = name;
+    R[8] = (uint64_t)(uintptr_t)out;
+    ss_imp_GetClassInfoW();
+    r = R[0];
+    return r;
+}
+
+static void *register_thread(void *arg)
+{
+    unsigned t = (unsigned)(uintptr_t)arg, k;
+
+    for (k = 0; k < 8; k++) {
+        char ascii[32];
+        uint16_t name[32];
+
+        snprintf(ascii, sizeof ascii, "Thread%uClass%u", t, k);
+        to_wide(name, ascii);
+        thread_atoms[t][k] = register_class_w(0x0003u, name);
+    }
+    return NULL;
+}
+
+static void run_class(void)
+{
+    pthread_t th[4];
+    uint8_t info[SS_CLASS_WNDCLASSEXW_SIZE];
+    uint16_t japanese[32], missing[32], atom2 = 0;
+    uint64_t atom, wndproc = 0, count_before, count_after;
+    uint32_t got_style = 0;
+    unsigned t, k;
+
+    count_before = ss_class_count();
+    /* registrations from four guest threads (each with its own host thread id): every one answers an atom, the atoms are distinct */
+    for (t = 0; t < 4; t++) CHECK(pthread_create(&th[t], NULL, register_thread, (void *)(uintptr_t)t) == 0);
+    for (t = 0; t < 4; t++) CHECK(pthread_join(th[t], NULL) == 0);
+    for (t = 0; t < 4; t++)
+        for (k = 0; k < 8; k++) {
+            unsigned u, v;
+
+            CHECK(thread_atoms[t][k] >= SS_CLASS_ATOM_FIRST);
+            for (u = 0; u < 4; u++)
+                for (v = 0; v < 8; v++)
+                    if (u != t || v != k) CHECK(thread_atoms[u][v] != thread_atoms[t][k]);
+        }
+    count_after = ss_class_count();
+    CHECK(count_after == count_before + 32);
+
+    /* a name with units above 0x7F (UTF-16 "テスト" + "Class"): registered, found by its name, and not found under another name */
+    japanese[0] = 0x30C6; japanese[1] = 0x30B9; japanese[2] = 0x30C8;
+    to_wide(japanese + 3, "Class");
+    atom = register_class_w(0x0004u, japanese);
+    CHECK(atom != 0);
+    CHECK(get_class_info_w(SS_EXE_HANDLE, (uint64_t)(uintptr_t)japanese, info) == 1);
+    memcpy(&got_style, info, 4);
+    CHECK(got_style == 0x0004u);
+    to_wide(missing, "Missing");
+    CHECK(get_class_info_w(SS_EXE_HANDLE, (uint64_t)(uintptr_t)missing, info) == 0);
+
+    /* lpClassName as an atom (GetClassInfoW and the lookup of CreateWindowExW): the class of that atom; an atom with no class gives 0 */
+    CHECK(get_class_info_w(SS_EXE_HANDLE, thread_atoms[2][5], info) == 1);
+    memcpy(&got_style, info, 4);
+    CHECK(got_style == 0x0003u);
+    CHECK(get_class_info_w(SS_EXE_HANDLE, 0xFFF0u, info) == 0);
+    CHECK(ss_class_lookup("CreateWindowExW", thread_atoms[3][7], SS_EXE_HANDLE, &atom2, &wndproc) == 1);
+    CHECK(atom2 == thread_atoms[3][7] && wndproc == 0x401000u);
+    CHECK(ss_class_lookup("CreateWindowExW", 0xFFF0u, SS_EXE_HANDLE, &atom2, &wndproc) == 0);
+
+    /* UnregisterClassW by atom: the class is not found afterwards (its atom is not reused) */
+    R[1] = atom;
+    R[2] = SS_EXE_HANDLE;
+    ss_imp_UnregisterClassW();
+    CHECK(R[0] == 1);
+    CHECK(get_class_info_w(SS_EXE_HANDLE, atom, info) == 0);
+    CHECK(get_class_info_w(SS_EXE_HANDLE, (uint64_t)(uintptr_t)japanese, info) == 0);
+    printf("ok class: %u classes registered from four threads, atoms and UTF-16 names answered, unregistered atoms not found\n", 32u);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "cursor") == 0) {
@@ -240,6 +377,19 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "spi") == 0) {
         run_spi();
         return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "class") == 0) {
+        run_class();
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "stop-class-hinst") == 0) {
+        uint16_t name[8];
+        uint8_t info[SS_CLASS_WNDCLASSW_SIZE];
+
+        to_wide(name, "Any");
+        (void)get_class_info_w(0x1234000u, (uint64_t)(uintptr_t)name, info);
+        printf("not stopped\n");
+        return 1;
     }
     if (argc == 2 && strcmp(argv[1], "stop-bitmap") == 0) {
         (void)load_image(SS_CURSOR_IDC_ARROW, 0, SS_LI_SIZE, SS_LI_SIZE, SS_LR_SHARED, 0);
