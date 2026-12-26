@@ -1126,3 +1126,6 @@ user32.dll LoadImageA ss_imp_LoadImageA
 # Issue #3391 (Type-B B1-3a, runtime/ss_vcruntime.c): the MSVC x64 run-time type information that no row answered before (__RTDynamicCast is the row of Issue #2915). Appended LAST (decision 0015: append only).
 vcruntime140.dll __RTtypeid ss_imp___RTtypeid
 vcruntime140.dll __RTCastToVoid ss_imp___RTCastToVoid
+
+# Issue #3042 (Type-B B1-3, runtime/ss_vcruntime.c): the EH3 frame handler of vcruntime140 (x64). Appended LAST (decision 0015: append only).
+vcruntime140.dll __CxxFrameHandler3 ss_imp___CxxFrameHandler3

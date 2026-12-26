@@ -5,3 +5,4 @@
 void ss_imp___RTDynamicCast(void);
 void ss_imp___RTtypeid(void);
 void ss_imp___RTCastToVoid(void);
+void ss_imp___CxxFrameHandler3(void);
