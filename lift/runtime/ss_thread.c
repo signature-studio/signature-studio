@@ -796,6 +796,84 @@ static int is_ui_thread(unsigned i) { return i == 0 || T[i].is_dwm || (i > 0 && 
 static int may_dwm_preempt(unsigned i) { return i == 0 || (is_ui_thread(i) && !T[i].is_dwm); }
 static int is_ui_turn_eligible(unsigned i) { return is_ui_thread(i); }
 
+/* Issue #3440: a spinner is a thread that has run SS_SPIN_RUN_THRESHOLD loop slices in a row (ss_thread_is_spinner, Issue #3451). Any other thread is a producer. A spinner waits for a
+ * condition that another thread brings about, and each of its turns lasts to its next loop point (loop_point_too_soon: 0.8 ms, or 0.35 ms above normal priority and during a UI turn). In the round
+ * robin of decision 0122, three spinners and one producer would give the producer a few microseconds of progress per 2.4 ms of spinning, and its share would fall with each further spinner. So a
+ * round (a spinner's turn that the producers of its priority give way to) takes the processor at most once per SS_SPIN_TURN_PERIOD_MS: the producers run in between, for the period after the round
+ * (spin_turn_rule). The next round starts with the ready spinner after the spinner of the last round (pick_spinner_turn), so the spinners take their rounds in turn and each keeps an equal share of
+ * loop slices. A spinner of a round that gives its turn to another spinner hands the processor to a ready producer instead (pick_producer_turn), so a round is one turn long. Among spinners alone,
+ * with no round, the round robin of decision 0122 is kept. */
+#define SS_SPIN_TURN_PERIOD_MS 4.0
+static unsigned spin_rr;
+static double spin_turn_ms = -1e9;
+static int spin_round;
+
+/* The ready producer of priority bp that is not cur, the first after cur in creation order (the round robin among the producers), or -1. */
+static int pick_producer_turn(int32_t bp)
+{
+    unsigned k;
+
+    for (k = 1; k < nthr; k++) {
+        unsigned i = (cur + k) % nthr;
+
+        if (!T[i].is_os && T[i].state == T_READY && T[i].suspend == 0 && !ss_thread_is_spinner(i) && prio_of(i) == bp) return (int)i;
+    }
+    return -1;
+}
+
+/* The ready spinner of priority bp that is not cur, the first after the spinner that had the last round, or -1. */
+static int pick_spinner_turn(int32_t bp)
+{
+    unsigned k, base = nthr ? (spin_rr % nthr) : 0u;
+
+    for (k = 1; k <= nthr; k++) {
+        unsigned i = (base + k) % nthr;
+
+        if (i != cur && !T[i].is_os && T[i].state == T_READY && T[i].suspend == 0 && ss_thread_is_spinner(i) && prio_of(i) == bp) return (int)i;
+    }
+    return -1;
+}
+
+/* The candidate o of schedule_ex (-1: none), when the ready cur gives up the processor: at a slice point, by Sleep(0), SwitchToThread or a spin-wait back edge (ss_spin_slice). Only a candidate of
+ * cur's priority that is not a UI thread is changed (a UI candidate always stands, so the UI turns keep their rate). A spinner that yields ends its turn, and the period starts (spin_turn_ms),
+ * whatever the kind of the yield: a yield that left the period unchanged would give the producers no share at all. A spinner of a round that yields to another spinner gives the processor to a
+ * ready producer instead, if there is one, and the round ends. A producer that yields: once the period is due and a spinner is ready, a round starts with that spinner. Before that, a spinner
+ * candidate is passed over for the next producer, and with no other producer cur keeps the processor (-1). With spinners only and no round, o stands (the round robin). */
+static int spin_turn_rule(int o, double now_ms)
+{
+    int32_t p;
+    double clk;
+    int s;
+
+    if (o < 0 || is_finishing(&T[cur]) || T[cur].state != T_READY || T[cur].suspend != 0) return o;
+    p = prio_of(cur);
+    if (prio_of((unsigned)o) != p) return o;
+    clk = now_ms >= 0.0 ? now_ms : (double)now_ticks() / (double)SS_TICKS_PER_MS;
+    if (ss_thread_is_spinner(cur)) {
+        if (!ss_thread_is_spinner((unsigned)o)) {
+            spin_turn_ms = clk;
+            spin_round = 0;
+            return o;
+        }
+        s = spin_round && !is_ui_thread((unsigned)o) ? pick_producer_turn(p) : -1;
+        if (s < 0) return o;
+        spin_turn_ms = clk;
+        spin_round = 0;
+        return s;
+    }
+    if (is_ui_thread((unsigned)o)) return o;
+    if (clk - spin_turn_ms >= SS_SPIN_TURN_PERIOD_MS) {
+        s = pick_spinner_turn(p);
+        if (s >= 0) {
+            spin_rr = (unsigned)s;
+            spin_round = 1;
+            return s;
+        }
+    }
+    if (!ss_thread_is_spinner((unsigned)o)) return o;
+    return pick_producer_turn(p);
+}
+
 /* The runnable thread (never `cur` itself) that the scheduler takes next, or -1: the one with the highest priority, and among those with the same priority the first after `cur` in creation order (the round-robin). When all runnable
  * threads have the same priority this is the rotation of decision 0122. */
 static int pick_other_filtered(int mode)
@@ -1538,6 +1616,7 @@ static int schedule_ex(int slice)
         double now_ms, headroom;
         uint32_t cseq = __atomic_load_n(&coop_wake_seq, __ATOMIC_SEQ_CST);
         int cs_pick = -1, cs_rest = -1;   /* Issue #2970: the holder that this decision gives the turn to, and the thread the rotation picked instead */
+        int cs_turn = 0;                  /* Issue #3440: the section rule has chosen the candidate, so the spinner rule (spin_turn_rule) leaves it */
 
         /* A thread that is ending makes no libc call here: reap frees the place of an OS worker, and that free may wait for a lock held by a parked thread. The next thread reaps in free_pending. */
         if (!is_finishing(&T[cur])) reap_os_threads();
@@ -1622,7 +1701,10 @@ static int schedule_ex(int slice)
             int p = cs_passed;
 
             cs_donee = cs_passed = -1;
-            if (!T[p].is_os && T[p].state == T_READY && T[p].suspend == 0 && (o < 0 || prio_of((unsigned)p) >= prio_of((unsigned)o))) o = p;
+            if (!T[p].is_os && T[p].state == T_READY && T[p].suspend == 0 && (o < 0 || prio_of((unsigned)p) >= prio_of((unsigned)o))) {
+                o = p;
+                cs_turn = 1;
+            }
         } else {
             int ho = cs_holder_ready();
 
@@ -1630,6 +1712,7 @@ static int schedule_ex(int slice)
                 cs_pick = ho;
                 cs_rest = o != ho ? o : -1;
                 o = ho;
+                cs_turn = 1;
             }
         }
         /* Windows BalanceSetManager anti-starvation floor: rotate a 2 ms quantum every 50 ms across
@@ -1653,6 +1736,7 @@ static int schedule_ex(int slice)
                 return 1;
             }
         }
+        if (!cs_turn) o = spin_turn_rule(o, now_ms);
         if (o >= 0 && !(slice && prio_of((unsigned)o) < prio_of(cur))) {
             ablk_running = (o != 0 && !T[(unsigned)o].is_dwm && prio_of((unsigned)o) > 0);
             ablk_last_ms = now_ms;

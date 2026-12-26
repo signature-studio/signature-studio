@@ -8132,6 +8132,143 @@ static void scenario_spin_run_counts_the_loop_slices(void)
     CHECK(at_threshold == 1 && after_progress == 0 && after_wait == 0 && below_again == 0 && at_again == 1);
 }
 
+/* Issue #3440: spinners (ss_loop_slice without progress) and producers of the same priority, each of which makes a progress slice after each unit of 0.1 ms of work. The spinners must not
+ * starve the producers: the last producer finishes within SP_MAX_RATIO times the total work of the producers (producers * SP_WORK_MS, the time they take with the whole processor to themselves),
+ * and the first producer to finish does so after at least SP_MIN_FAIR of that span, so that no producer waits for another one to finish (serial starvation gives 0.5). Every spinner gets turns.
+ * The fake wall clock moves by the work of each thread. A spinner stops when all the producers are done. */
+#define SP_MAX_PRODUCERS 2u
+#define SP_MAX_SPINNERS  3u
+#define SP_WORK_MS       200.0
+#define SP_UNIT_MS       0.1
+#define SP_MAX_RATIO     2.0
+#define SP_MIN_FAIR      0.75
+static unsigned sp_producers, sp_finished;
+static double sp_work_ms[SP_MAX_PRODUCERS], sp_end_ms[SP_MAX_PRODUCERS];
+static uint64_t sp_spins[SP_MAX_SPINNERS];
+
+static void sp_producer(uint64_t arg)
+{
+    while (sp_work_ms[arg] < SP_WORK_MS) {
+        g_wall_ms += SP_UNIT_MS;
+        sp_work_ms[arg] += SP_UNIT_MS;
+        ss_progress_slice();
+    }
+    sp_end_ms[arg] = g_wall_ms;
+    sp_finished++;
+}
+
+static void sp_spinner(uint64_t arg)
+{
+    while (sp_finished < sp_producers) {
+        g_wall_ms += SP_UNIT_MS;
+        sp_spins[arg]++;
+        ss_loop_slice();
+    }
+}
+
+static void scenario_spin_throttle_keeps_the_producer_share(unsigned producers, unsigned spinners)
+{
+    unsigned k, i, waits;
+    int all_done = 0;
+    uint64_t lo = UINT64_MAX;
+    double start_ms = 100.0, ratio = 0.0, fair, first_ms = -1.0, last_ms = 0.0, done_ms, r;
+
+    for (k = 0; k < SS_SPIN_RUN_THRESHOLD; k++) ss_loop_slice();
+    CHECK(ss_thread_is_spinner(0));
+    ss_progress_slice();
+    CHECK(!ss_thread_is_spinner(0));
+    g_audio_playing = 1;
+    g_wall_ms = start_ms;
+    sp_producers = producers;
+    for (i = 0; i < producers; i++) CHECK(ss_thread_spawn(sp_producer, i) != 0);
+    for (i = 0; i < spinners; i++) CHECK(ss_thread_spawn(sp_spinner, i) != 0);
+    for (waits = 0; sp_finished < producers && waits < 100000u; waits++) ss_thread_sleep("wait for the producers", 1);
+    CHECK(sp_finished == producers);
+    for (i = 0; i < producers; i++) {
+        done_ms = sp_end_ms[i] - start_ms;
+        r = done_ms / ((double)producers * SP_WORK_MS);
+        if (r > ratio) ratio = r;
+        if (first_ms < 0.0 || done_ms < first_ms) first_ms = done_ms;
+        if (done_ms > last_ms) last_ms = done_ms;
+    }
+    fair = first_ms / last_ms;
+    for (i = 0; i < spinners; i++)
+        if (sp_spins[i] < lo) lo = sp_spins[i];
+    fprintf(stderr, "spin-throttle: %u producer(s) of %.1f ms of work each; the last finished at a ratio of %.2f to their total work (limit %.1f), the first at %.2f of that span (minimum %.2f); the fewest loop slices of a spinner were %llu\n",
+            producers, SP_WORK_MS, ratio, SP_MAX_RATIO, fair, SP_MIN_FAIR, (unsigned long long)lo);
+    CHECK(ratio <= SP_MAX_RATIO);
+    CHECK(fair >= SP_MIN_FAIR);
+    CHECK(lo > 0);
+    for (waits = 0; !all_done && waits < 100000u; waits++) {
+        all_done = 1;
+        for (i = 1; i <= producers + spinners; i++)
+            if (!ss_thread_is_done(i)) all_done = 0;
+        if (!all_done) ss_thread_sleep("wait for the spinners", 1);
+    }
+    CHECK(all_done);
+}
+
+/* Issue #3440: a spin-wait (ss_spin_slice, the back edge of a spin-wait) waits for the flag that the setter sets after SF_WORK_MS of work, while the progress producer goes on. The
+ * producers are created first and the spinner last, so the round robin goes producer, producer, spinner: the spin-wait must not keep the setter from the processor. The flag is seen within
+ * SF_MAX_SPINS turns of the spinner. */
+#define SF_WORK_MS   50.0
+#define SF_UNIT_MS   0.1
+#define SF_MAX_SPINS 100000u
+static int sf_flag;
+static double sf_setter_ms;
+static unsigned sf_spins;
+
+static void sf_progress(uint64_t arg)
+{
+    unsigned n;
+
+    (void)arg;
+    for (n = 0; !sf_flag && n < SF_MAX_SPINS; n++) {
+        g_wall_ms += SF_UNIT_MS;
+        ss_progress_slice();
+    }
+}
+
+static void sf_setter(uint64_t arg)
+{
+    (void)arg;
+    while (sf_setter_ms < SF_WORK_MS) {
+        g_wall_ms += SF_UNIT_MS;
+        sf_setter_ms += SF_UNIT_MS;
+        ss_progress_slice();
+    }
+    sf_flag = 1;
+}
+
+static void sf_spinner(uint64_t arg)
+{
+    (void)arg;
+    while (!sf_flag && sf_spins < SF_MAX_SPINS) {
+        g_wall_ms += SF_UNIT_MS;
+        sf_spins++;
+        ss_spin_slice();
+    }
+}
+
+static void scenario_spin_wait_does_not_starve_the_setter(void)
+{
+    unsigned waits;
+    int all_done = 0;
+
+    g_audio_playing = 1;
+    g_wall_ms = 100.0;
+    CHECK(ss_thread_spawn(sf_progress, 0) != 0);
+    CHECK(ss_thread_spawn(sf_setter, 0) != 0);
+    CHECK(ss_thread_spawn(sf_spinner, 0) != 0);
+    for (waits = 0; !all_done && waits < 100000u; waits++) {
+        all_done = ss_thread_is_done(1) && ss_thread_is_done(2) && ss_thread_is_done(3);
+        if (!all_done) ss_thread_sleep("wait for the spin-wait", 1);
+    }
+    fprintf(stderr, "spin-wait: flag %d after %u spin turns (limit %u)\n", sf_flag, sf_spins, SF_MAX_SPINS);
+    CHECK(sf_flag == 1 && sf_spins < SF_MAX_SPINS);
+    CHECK(all_done);
+}
+
 /* Issue #2515: the first thread ends the process, by ExitThread or by the end of a program thread that resolves to the first thread. Both are exit requests: they reach
  * ss_stop_process_end (never ss_stop, which a plugin call catches), so the run ends with the stop line that names the call. */
 static void scenario_first_thread_exit_ends_the_process(void)
@@ -8169,6 +8306,9 @@ int main(int argc, char **argv)
     else if (argc == 2 && strcmp(argv[1], "spin-keeps-loop-interval") == 0) scenario_spin_keeps_the_loop_interval();
     else if (argc == 2 && strcmp(argv[1], "spin-deep-yields-after-the-long-spin") == 0) scenario_spin_deep_yields_after_the_long_spin();
     else if (argc == 2 && strcmp(argv[1], "spin-run-counts-the-loop-slices") == 0) scenario_spin_run_counts_the_loop_slices();
+    else if (argc == 2 && strcmp(argv[1], "spin-throttle-producer-share") == 0) scenario_spin_throttle_keeps_the_producer_share(1u, 3u);
+    else if (argc == 2 && strcmp(argv[1], "spin-throttle-two-producers-share") == 0) scenario_spin_throttle_keeps_the_producer_share(2u, 1u);
+    else if (argc == 2 && strcmp(argv[1], "spin-wait-does-not-starve-the-setter") == 0) scenario_spin_wait_does_not_starve_the_setter();
     else if (argc == 2 && strcmp(argv[1], "first-thread-exit") == 0) scenario_first_thread_exit_ends_the_process();
     else if (argc == 2 && strcmp(argv[1], "first-thread-end-running") == 0) scenario_first_thread_end_running_ends_the_process();
     else return 2;
@@ -9079,6 +9219,51 @@ fn spin_run_counts_the_loop_slices_until_a_progress_slice_or_a_wait() {
         ),
         "the spin run steps do not match:\n{stdout}",
     );
+}
+
+/// Issue #3440: a producer of the same priority finishes within twice its share of the processor while three spinners (loop slices without progress) are ready, and every spinner gets turns.
+#[test]
+fn spin_throttle_keeps_a_producer_share_among_spinners() {
+    let run = run_native_thread_harness_output("spin_throttle", "spin-throttle-producer-share");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the spinners starved the producer (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+    );
+    assert!(stderr.contains("spin-throttle: 1 producer(s)"), "{stderr}");
+}
+
+/// Issue #3440: two producers of the same priority finish within twice their total work while a spinner (loop slices without progress) is ready, neither waits for the other to finish, and the spinner gets turns.
+#[test]
+fn spin_throttle_keeps_two_producers_share_with_a_spinner() {
+    let run = run_native_thread_harness_output("spin_throttle_two", "spin-throttle-two-producers-share");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "a producer was starved by the spinner (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+    );
+    assert!(stderr.contains("spin-throttle: 2 producer(s)"), "{stderr}");
+}
+
+/// Issue #3440: a spin-wait (ss_spin_slice) of a spinner does not keep the producer that sets its flag from the processor: the flag is set within a bounded number of spin turns.
+#[test]
+fn spin_wait_does_not_starve_the_flag_setter() {
+    let run = run_native_thread_harness_output("spin_wait_flag", "spin-wait-does-not-starve-the-setter");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    eprint!("{stderr}");
+    assert!(
+        run.status.success(),
+        "the spin-wait starved the producer of its flag (status {:?}):\nstdout:\n{}\nstderr:\n{stderr}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+    );
+    assert!(stderr.contains("spin-wait: flag 1 "), "{stderr}");
 }
 
 /// Issue #2515 (PIN-04): the ExitThread of the first thread and the end of a program thread that resolves to the first thread end the process. Both reach
