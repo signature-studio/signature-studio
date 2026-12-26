@@ -53,6 +53,7 @@ void ss_vfs_attr_trace_text(char *out, size_t cap);
 void ss_imp_GetFileAttributesExW(void);
 void ss_imp_SetFileAttributesW(void);
 void ss_imp_CreateDirectoryW(void);
+void ss_imp_AreFileApisANSI(void);
 void ss_imp_RemoveDirectoryW(void);
 void ss_imp_DeleteFileW(void);
 void ss_imp_CopyFileW(void);

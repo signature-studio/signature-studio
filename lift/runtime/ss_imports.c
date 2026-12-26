@@ -130,6 +130,9 @@ void ss_imp_FormatMessageW(void)
     size_t i, n, cap;
     char why[160];
 
+    /* MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT) = 0x400 is the default order, as 0 (the runtime accepts 0 only; S-vst-fmtmsg-lang) */
+    if (lang == 0x400u) lang = 0;
+
     if (flags & SS_FMT_FROM_STRING) ss_fmt_stop(api, "FORMAT_MESSAGE_FROM_STRING: a message definition with inserts is not formatted here");
     /* Decision 0132 (PROVISIONAL, wall 24): FORMAT_MESSAGE_FROM_HMODULE with the handle of a virtual module whose message table this runtime holds (ss_errmsg_module.h). Learn: "The lpSource parameter is a module handle
      * containing the message-table resource(s) to search"; with FORMAT_MESSAGE_FROM_SYSTEM too, "the function searches the system message table if the message is not found in the module specified by lpSource". A module

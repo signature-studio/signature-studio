@@ -1503,76 +1503,6 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
         "ss_imp_SleepConditionVariableSRW",
         "jmp_imp:SleepConditionVariableSRW",
     ),
-    // The deferred modules (decision 0096, provisional): the export names of blend2d.dll (1) and quickfontcache_x64.dll (10, all of them, in
-    // the order of the export directory's ordinals). They are not imports of any lifted image: GetProcAddress on the handle of N = 33 or 34
-    // (runtime/ss_modules.c) finds the row by its dll column and hands out the pseudo-VA, and calling it stops by name (ss_imp_deferred_*).
-    // Appended at the end so that no existing row's pseudo-VA moves (decision 0015).
-    (
-        "blend2d.dll",
-        "AggCreateInstance",
-        "ss_imp_deferred_blend2d_AggCreateInstance",
-        "jmp_imp:AggCreateInstance",
-    ),
-    (
-        "quickfontcache_x64.dll",
-        "dbkFCallWrapperAddr",
-        "ss_imp_deferred_qfc_dbkFCallWrapperAddr",
-        "jmp_imp:dbkFCallWrapperAddr",
-    ),
-    (
-        "quickfontcache_x64.dll",
-        "__dbk_fcall_wrapper",
-        "ss_imp_deferred_qfc___dbk_fcall_wrapper",
-        "jmp_imp:__dbk_fcall_wrapper",
-    ),
-    (
-        "quickfontcache_x64.dll",
-        "InitSharedPython",
-        "ss_imp_deferred_qfc_InitSharedPython",
-        "jmp_imp:InitSharedPython",
-    ),
-    (
-        "quickfontcache_x64.dll",
-        "CreateVST3Instance",
-        "ss_imp_deferred_qfc_CreateVST3Instance",
-        "jmp_imp:CreateVST3Instance",
-    ),
-    (
-        "quickfontcache_x64.dll",
-        "LoadSharedElastiqueDll",
-        "ss_imp_deferred_qfc_LoadSharedElastiqueDll",
-        "jmp_imp:LoadSharedElastiqueDll",
-    ),
-    (
-        "quickfontcache_x64.dll",
-        "AcquireSharedAnimTimer",
-        "ss_imp_deferred_qfc_AcquireSharedAnimTimer",
-        "jmp_imp:AcquireSharedAnimTimer",
-    ),
-    (
-        "quickfontcache_x64.dll",
-        "AcquireSharedThreadBank",
-        "ss_imp_deferred_qfc_AcquireSharedThreadBank",
-        "jmp_imp:AcquireSharedThreadBank",
-    ),
-    (
-        "quickfontcache_x64.dll",
-        "FontCache_GetStats",
-        "ss_imp_deferred_qfc_FontCache_GetStats",
-        "jmp_imp:FontCache_GetStats",
-    ),
-    (
-        "quickfontcache_x64.dll",
-        "FontCache_CleanUp",
-        "ss_imp_deferred_qfc_FontCache_CleanUp",
-        "jmp_imp:FontCache_CleanUp",
-    ),
-    (
-        "quickfontcache_x64.dll",
-        "FontCache_AcquireFont",
-        "ss_imp_deferred_qfc_FontCache_AcquireFont",
-        "jmp_imp:FontCache_AcquireFont",
-    ),
     // Wall responses, first batch (decision 0098, provisional). Appended at the end so that no existing row's pseudo-VA moves (decision 0015).
     // msacm32!acmMetrics (runtime/ss_winmm.c): only (NULL, ACM_METRIC_MAX_SIZE_FORMAT, &dword) is answered; the largest WAVEFORMATEX is 18 bytes.
     ("msacm32.dll", "acmMetrics", "ss_imp_acmMetrics", "jmp_imp:acmMetrics"),
@@ -1640,7 +1570,7 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
     ),
     // Census wall batch 2 (decision 0099, provisional). These are the delay-loaded functions behind the two RaiseException(0xc06d007e / 7f)
     // walls: kernel32!GetSystemDefaultLocaleName (runtime/ss_locale.c) and shcore!GetProcessDpiAwareness (runtime/ss_proc.c; shcore.dll is
-    // virtual module N = 35, after the deferred modules of decision 0096). Then the nine shell32 functions that the guest fetches by ordinal
+    // a virtual module, decision 0099). Then the nine shell32 functions that the guest fetches by ordinal
     // (runtime/ss_modules.c: found by GetProcAddress, by ordinal or by name, and stop by name when called). Appended at the end so that no
     // existing row's pseudo-VA moves (decision 0015).
     (

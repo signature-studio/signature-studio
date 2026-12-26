@@ -11,11 +11,7 @@ use std::process::Command;
 /// (DLL, API, the file under lift/ that defines the runtime function)
 const OTT_WALLS: &[(&str, &str, &str)] = &[
     ("kernel32.dll", "FindResourceA", "crates/ss-rt-rust/src/res.rs"),
-    (
-        "kernel32.dll",
-        "FreeLibraryAndExitThread",
-        "harness/two/wrp1_vst3_imp.c",
-    ),
+    ("kernel32.dll", "FreeLibraryAndExitThread", "runtime/ss_modules.c"),
     ("kernel32.dll", "InitializeConditionVariable", "runtime/ss_sys.c"),
     ("kernel32.dll", "InitializeSRWLock", "runtime/ss_sys.c"),
     ("kernel32.dll", "SleepConditionVariableCS", "runtime/ss_sys.c"),
@@ -333,7 +329,7 @@ fn ott_get_window_text_length_answers_the_length_of_a_live_window() {
     );
 }
 
-/// kernel32!FreeLibraryAndExitThread (harness/two/wrp1_vst3_imp.c): its ExitThread gets the exit code (rdx), and nothing else is passed on.
+/// kernel32!FreeLibraryAndExitThread (runtime/ss_modules.c): its ExitThread gets the exit code (rdx), and nothing else is passed on.
 const C_OTT_EXIT_HARNESS: &str = r#"
 #include <stdint.h>
 #include <stdio.h>
@@ -349,36 +345,34 @@ const C_OTT_EXIT_HARNESS: &str = r#"
 } while (0)
 
 uint64_t R[16];
-static int exited;
-static uint32_t exit_code;
+void ss_imp_FreeLibraryAndExitThread(void);
+
+/* ExitThread does not return (the thread ends): the check of its exit code is made here, and the process ends with it */
+void ss_imp_ExitThread(void) __attribute__((noreturn));
 void ss_imp_ExitThread(void)
 {
-    exited = 1;
-    exit_code = (uint32_t)R[1];
+    if (R[1] != 3) exit(1);
+    printf("ok\n");
+    exit(0);
 }
-void ss_imp_FreeLibraryAndExitThread(void);
 
 int main(void)
 {
     R[1] = 0x7000;
     R[2] = 3;
     ss_imp_FreeLibraryAndExitThread();
-    CHECK(exited == 1);
-    CHECK(exit_code == 3);
-    printf("ok\n");
-    return 0;
+    return 1;
 }
 "#;
 
 #[test]
 fn ott_free_library_and_exit_thread_exits_with_the_code() {
     let dir = runtime_dir();
-    let harness_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../lift/harness/two");
     build_and_run_ott_harness(
         "exit",
         C_OTT_EXIT_HARNESS,
-        &[dir, harness_dir.clone()],
-        &[harness_dir.join("wrp1_vst3_imp.c")],
+        std::slice::from_ref(&dir),
+        &[dir.join("ss_modules.c")],
         &[],
         &["-Wl,--unresolved-symbols=ignore-all"],
     );

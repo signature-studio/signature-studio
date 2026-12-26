@@ -35,6 +35,7 @@ void ss_imp_ReleaseSemaphore(void);
 void ss_imp_SetEvent(void);
 void ss_imp_ResetEvent(void);
 void ss_imp_WaitForSingleObject(void);
+void ss_imp_WaitForSingleObjectEx(void);
 void ss_imp_SignalObjectAndWait(void);
 
 /* Decision 0122: -1 when `h` is not a live event handle, else its state (0 or 1); with consume != 0 a signaled auto-reset event becomes nonsignaled (the wait of a thread is satisfied by it).

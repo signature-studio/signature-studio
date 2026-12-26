@@ -62,17 +62,6 @@ CryptMsgClose
 CryptMsgGetParam
 CryptQueryObject
 DecodePointer
-deferred_blend2d_AggCreateInstance
-deferred_qfc_AcquireSharedAnimTimer
-deferred_qfc_AcquireSharedThreadBank
-deferred_qfc_CreateVST3Instance
-deferred_qfc___dbk_fcall_wrapper
-deferred_qfc_dbkFCallWrapperAddr
-deferred_qfc_FontCache_AcquireFont
-deferred_qfc_FontCache_CleanUp
-deferred_qfc_FontCache_GetStats
-deferred_qfc_InitSharedPython
-deferred_qfc_LoadSharedElastiqueDll
 DeferWindowPos
 DefWindowProcW
 DeleteAtom
@@ -144,7 +133,7 @@ FlsFree
 FlsGetValue
 FlsSetValue
 FlushFileBuffers
-FormatMessageW=__wrap_ss_imp_FormatMessageW
+FormatMessageW
 FrameRect
 FrameRgn
 FreeEnvironmentStringsA
@@ -233,7 +222,7 @@ GetMessageW
 GetModuleFileNameA
 GetModuleFileNameW
 GetModuleHandleA
-GetModuleHandleExW=__wrap_ss_imp_GetModuleHandleExW
+GetModuleHandleExW
 GetModuleHandleW
 GetMonitorInfoW
 GetNativeSystemInfo

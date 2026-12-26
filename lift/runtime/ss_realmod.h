@@ -20,8 +20,7 @@
 
 /* One real module. `name` is lower-case with the extension, the spelling that normalize() of ss_load.c produces
  * ("dsp_ippv2_x64.dll"). `base` is the ImageBase of the mapped image (a multiple of 64 K, not SS_EXE_HANDLE, not a virtual module
- * handle). The name must not be a virtual module name (except a deferred module's, decision 0096: blend2d.dll and
- * quickfontcache_x64.dll are in ss_modules[] until they are lifted, and a real module of the same name wins over them everywhere);
+ * handle). The name must not be a virtual module name;
  * at most 512 modules (RM_MAX of ss_realmod.c, Issue #1573), names and bases pairwise different. A table that breaks this stops the run on first use. */
 typedef struct {
     const char *name;
@@ -86,6 +85,9 @@ uint64_t ss_plugin_call(const char *what, uint64_t va, uint64_t rcx, uint64_t rd
 
 /* Issue #2515 (PIN-04): 1 when va is in the executable code of a real module that is a DLL (not a program) and whose headers were read (loaded or not), else 0. */
 int ss_realmod_code_contains(uint64_t va) SS_REALMOD_REF;
+
+/* kernel32!GetModuleHandleExW with FROM_ADDRESS: the base of the real module whose mapped image holds a, else 0. */
+uint64_t ss_realmod_base_of_address(uint64_t a) SS_REALMOD_REF;
 
 /* Issue #2515 (PIN-04): 1 when va is a known function entry of the host as a call under a plugin guard sees it (not a real module's code, not a separate plugin module), else 0. */
 int ss_plugin_host_code(uint64_t va) SS_REALMOD_REF;

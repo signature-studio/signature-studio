@@ -54,17 +54,10 @@ static const char *const ss_modules[] = {
      * ss_load_absent[]. This is not what a real Windows 10 does (there the functions exist); it lets the guest take its "no such function" path. */
     "avrt.dll",
     "powrprof.dll",
-    /* N = 33, 34, decision 0096 (provisional): the deferred modules. blend2d.dll and quickfontcache_x64.dll are installed with the product
-     * (decision 0073) and are to be lifted into real modules (decision 0086, another lane), but are not lifted yet. Until then the load
-     * succeeds (DllMain is not run, no image is made, the reference count is that of any virtual module), GetProcAddress gives a pseudo-VA
-     * for each export name (response-table rows under these dll names), and calling that pseudo-VA stops by name (ss_imp_deferred_* below).
-     * A real module registered under the same name wins everywhere (ss_realmod.c; see SS_DEFERRED_FIRST). */
-    "blend2d.dll",
-    "quickfontcache_x64.dll",
     /* N = 35, decision 0099 (provisional): shcore.dll. The guest delay-loads shcore!GetProcessDpiAwareness (unit 245); with shcore.dll absent the
      * delay-load helper got NULL from LoadLibraryA and raised 0xc06d007e (VcppException ERROR_MOD_NOT_FOUND). Windows 10 has the DLL (decision 0014),
-     * so it is a module; the one function the guest asks for has a response row under it (ss_proc.c). Same shape as N = 31, 32. It follows the
-     * deferred modules (N = 33, 34: decision 0096), which were first; the order is only the order of arrival (decision 0015: append only). */
+     * so it is a module; the one function the guest asks for has a response row under it (ss_proc.c). Same shape as N = 31, 32. Appended after the
+     * modules before it (decision 0015: append only). */
     "shcore.dll",
     /* N = 36, decision 0118 wall 7 (provisional): rpcrt4.dll. The guest's CreateFruityInstance helper f_11b2450 delay-loads rpcrt4!UuidCreate; with rpcrt4.dll
      * absent (ss_load_absent[], decisions 0015/0029) the delay-load helper got NULL from LoadLibraryA and raised 0xc06d007e. Windows 10 has the DLL
@@ -119,11 +112,6 @@ static const char *const ss_modules[] = {
     "d3d8.dll",
 };
 #define SS_MODULE_N (sizeof ss_modules / sizeof ss_modules[0])
-/* The deferred modules (decision 0096) are the SS_DEFERRED_N entries from index SS_DEFERRED_FIRST (blend2d.dll, quickfontcache_x64.dll).
- * Names appended after them later (decision 0015: append only) leave the range as it is. */
-#define SS_DEFERRED_FIRST 32u
-#define SS_DEFERRED_N     2u
-_Static_assert(sizeof ss_modules / sizeof ss_modules[0] >= SS_DEFERRED_FIRST + SS_DEFERRED_N, "ss_modules[]: the deferred modules (decision 0096) are missing");
 
 uint64_t ss_module_count(void) { return SS_MODULE_N; }
 
@@ -164,8 +152,6 @@ int ss_apiset_resolve(const char *name, const char **host)
     }
     return SS_APISET_UNKNOWN;
 }
-
-int ss_module_is_deferred(uint64_t index) { return index >= SS_DEFERRED_FIRST && index < SS_DEFERRED_FIRST + SS_DEFERRED_N; }
 
 const char *ss_module_name(uint64_t index) { return index < SS_MODULE_N ? ss_modules[index] : NULL; }
 
@@ -242,8 +228,6 @@ static void get_module_handle(const char *api, int wide)
 
     for (i = 0; i < SS_MODULE_N; i++) {
         if (strcmp(name, ss_modules[i]) == 0) {
-            /* a real module registered under a deferred module's name wins (decision 0096): answer as a real module below */
-            if (ss_module_is_deferred(i) && SS_REALMOD_PRESENT() && ss_realmod_find(name) >= 0) break;
             R[0] = ss_module_handle(i);
             return;
         }
@@ -282,46 +266,37 @@ void ss_imp_GetModuleHandleW(void) { get_module_handle("GetModuleHandleW", 1); }
  * mapping or the case folding of it). The ASCII bytes of the name widen to the same units. */
 void ss_imp_GetModuleHandleA(void) { get_module_handle("GetModuleHandleA", 0); }
 
-/* kernel32!GetModuleHandleExW stops by name (decision 0078). The page's flags (FROM_ADDRESS, PIN, UNCHANGED_REFCOUNT) change the reference
- * count and the lookup by address, which the virtual module table does not model. The lifted dsp_ippv2_x64.dll calls it only from its
- * process-exit helper, to find "CorExitProcess" in mscoree.dll, and the page gives no answer for a module that is not loaded
- * beyond "the function fails" (no code). */
+/* kernel32!GetModuleHandleExW (decision 0078). FROM_ADDRESS (4) takes an address in lpModuleName and answers the base of the real module whose
+ * mapped image holds it (ss_realmod.c), or NULL and 126. Without it the name is answered as GetModuleHandleW answers it. No reference is counted
+ * (the flags PIN and UNCHANGED_REFCOUNT change a count that the table does not model). A NULL phModule is ERROR_INVALID_PARAMETER (87). */
 void ss_imp_GetModuleHandleExW(void)
 {
-    fprintf(stderr, "fle: GetModuleHandleExW: not answered (reached only by the exit helper of the lifted DLL; decision 0078)\n");
-    ss_fatal_stop("GetModuleHandleExW");
+    uint32_t flags = (uint32_t)R[1];
+    uint64_t name = R[2], ph = R[8], base;
+
+    if (!ph) { ss_set_last_error(87); R[0] = 0; return; }
+    if (flags & 4u) {
+        base = SS_REALMOD_PRESENT() ? ss_realmod_base_of_address(name) : 0;
+        ss_st(ph, 8, base);
+        if (!base) { ss_set_last_error(SS_ERROR_MOD_NOT_FOUND); R[0] = 0; return; }
+        R[0] = 1;
+        return;
+    }
+    R[1] = name;
+    ss_imp_GetModuleHandleW();
+    ss_st(ph, 8, R[0]);
+    R[0] = R[0] ? 1 : 0;
 }
 
-/* Decision 0096 (provisional): the export functions of the deferred modules. GetProcAddress hands out the pseudo-VA of a response-table row
- * (src/imports_table.rs) and ss_dispatch of that pseudo-VA ends here: the module is installed but its code is not lifted yet, so there
- * is nothing to run and no value is made up. The stop names the module and the export and shows the four register arguments (rcx, rdx,
- * r8, r9 = R[1], R[2], R[8], R[9]) of the call. <module> is the name in ss_modules[] (lower case, with the extension). */
-static void deferred_stop(const char *mod, const char *name) __attribute__((noreturn));
-static void deferred_stop(const char *mod, const char *name)
+/* kernel32!FreeLibraryAndExitThread(HMODULE rcx, DWORD dwExitCode edx): VOID. Learn: FreeLibrary(hLibModule) then ExitThread(dwExitCode), "does not return".
+ * The plugin's worker thread ends this way (it took a reference to its own module with GetModuleHandleExW when it started). That reference is not counted
+ * (GetModuleHandleExW counts nothing), so there is nothing to release: the call is ExitThread(dwExitCode). */
+extern void ss_imp_ExitThread(void) __attribute__((weak));
+void ss_imp_FreeLibraryAndExitThread(void)
 {
-    fprintf(stderr,
-            "fle: %s!%s: the module is installed but not lifted yet (deferred, decision 0096; decision 0086 lifts it later) "
-            "RCX=0x%llx RDX=0x%llx R8=0x%llx R9=0x%llx\n",
-            mod, name, (unsigned long long)R[1], (unsigned long long)R[2], (unsigned long long)R[8], (unsigned long long)R[9]);
-    ss_fatal_stop("deferred_stop");
+    R[1] = R[2];
+    ss_imp_ExitThread();
 }
-
-#define SS_DEFERRED_STOP(fn, mod, name) void fn(void) { deferred_stop(mod, name); }
-/* Blend2D.dll: the one export (Blend2D investigation 4.1; the PE export directory has nothing else). */
-SS_DEFERRED_STOP(ss_imp_deferred_blend2d_AggCreateInstance, "blend2d.dll", "AggCreateInstance")
-/* QuickFontCache_x64.dll: all ten exports, in the order of the export directory's ordinals (1..10). Eight are the names FLEngine passes to
- * GetProcAddress (QFC investigation 5.1); __dbk_fcall_wrapper and dbkFCallWrapperAddr are exports that FLEngine also has itself and does
- * not look up here. dbkFCallWrapperAddr is a variable in .bss, not code: it has a row like the others (decision 0096 lists every export). */
-SS_DEFERRED_STOP(ss_imp_deferred_qfc_dbkFCallWrapperAddr, "quickfontcache_x64.dll", "dbkFCallWrapperAddr")
-SS_DEFERRED_STOP(ss_imp_deferred_qfc___dbk_fcall_wrapper, "quickfontcache_x64.dll", "__dbk_fcall_wrapper")
-SS_DEFERRED_STOP(ss_imp_deferred_qfc_InitSharedPython, "quickfontcache_x64.dll", "InitSharedPython")
-SS_DEFERRED_STOP(ss_imp_deferred_qfc_CreateVST3Instance, "quickfontcache_x64.dll", "CreateVST3Instance")
-SS_DEFERRED_STOP(ss_imp_deferred_qfc_LoadSharedElastiqueDll, "quickfontcache_x64.dll", "LoadSharedElastiqueDll")
-SS_DEFERRED_STOP(ss_imp_deferred_qfc_AcquireSharedAnimTimer, "quickfontcache_x64.dll", "AcquireSharedAnimTimer")
-SS_DEFERRED_STOP(ss_imp_deferred_qfc_AcquireSharedThreadBank, "quickfontcache_x64.dll", "AcquireSharedThreadBank")
-SS_DEFERRED_STOP(ss_imp_deferred_qfc_FontCache_GetStats, "quickfontcache_x64.dll", "FontCache_GetStats")
-SS_DEFERRED_STOP(ss_imp_deferred_qfc_FontCache_CleanUp, "quickfontcache_x64.dll", "FontCache_CleanUp")
-SS_DEFERRED_STOP(ss_imp_deferred_qfc_FontCache_AcquireFont, "quickfontcache_x64.dll", "FontCache_AcquireFont")
 
 /* The generator emits these when the closure reaches GetProcAddress (src/imports_table.rs).
  * Weak so that a link without them still resolves: every lookup then finds nothing. */

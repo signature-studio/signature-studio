@@ -2,7 +2,7 @@
 //! Checked: every standard KNOWN_FOLDER_FLAG combination is accepted without a stop, KF_FLAG_CREATE makes the folder on the volume (and only then), an unknown GUID answers
 //! HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) with NULL and no stop, a NULL argument answers E_INVALIDARG, and a bit that no standard value defines still stops the run.
 //! Checked for the CSIDL functions: each csidl of the table answers the path of its GUID, CSIDL_FLAG_CREATE makes the folder, an unknown csidl or dwFlags answers E_INVALIDARG without a stop, and the ANSI form writes bytes.
-//! Checked across the APIs: the csidl lookup of SHGetSpecialFolderLocation (ss_ole.c) is the table, and the link's hook holds no csidl of the table (one path per csidl).
+//! Checked across the APIs: the csidl lookup of SHGetSpecialFolderLocation (ss_ole.c) is the table, plus CSIDL_DESKTOP 0x00 (the one csidl with no row), so one path per csidl.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -424,7 +424,7 @@ static void check_csidl_ansi_writes_bytes(void)
     CHECK(call_folder(0, 0, 0, 0, out) == 0x80070057u);
 }
 
-/* SHGetSpecialFolderLocation (ss_ole.c) answers the csidl rows through ss_known_folder_csidl_path: the path of each row, and NULL for 0 and for a value that is not a row (a flag bit included: no mask). */
+/* SHGetSpecialFolderLocation (ss_ole.c) answers the csidl rows through ss_known_folder_csidl_path: the path of each row, the desktop folder for CSIDL_DESKTOP 0 (the one csidl with no row), and NULL for a value that is not a row (a flag bit included: no mask). */
 static void check_csidl_lookup_answers_the_table(void)
 {
     size_t n = sizeof known_folders / sizeof known_folders[0], i;
@@ -437,7 +437,7 @@ static void check_csidl_lookup_answers_the_table(void)
         CHECK(path != NULL);
         CHECK(strcmp(path, known_folders[i].path) == 0);
     }
-    CHECK(ss_known_folder_csidl_path(0) == NULL);
+    CHECK(strcmp(ss_known_folder_csidl_path(0), "C:\\Users\\user\\Desktop") == 0);
     CHECK(ss_known_folder_csidl_path(0x3f) == NULL);
     CHECK(ss_known_folder_csidl_path(0x1a | CSIDL_FLAG_CREATE) == NULL);
 }
@@ -572,35 +572,23 @@ fn known_folder_csidl_column_holds_each_csidl_once() {
     assert!(csidls.len() >= 30, "the csidl rows: {}", csidls.len());
 }
 
-/// Issue #3044: the csidl of one folder has one path in every API. SHGetSpecialFolderLocation (ss_ole.c) answers the table through ss_known_folder_csidl_path, and the link's
-/// hook (harness/two/wrp1_vst3_imp.c, ss_special_folder_extra) holds no csidl that the table holds, so no csidl gets a second path there (CSIDL_DESKTOP 0x00 is the one the table has no row for).
+/// Issue #3044: the csidl of one folder has one path in every API. SHGetSpecialFolderLocation (ss_ole.c) answers the table through ss_known_folder_csidl_path, and
+/// that function answers no csidl outside the table except CSIDL_DESKTOP 0x00 (the virtual folder that has no row).
 #[test]
-fn special_folder_location_answers_the_table_and_the_link_holds_no_table_csidl() {
+fn special_folder_location_answers_the_table_and_desktop_is_the_only_extra() {
     let ole = fs::read_to_string(runtime_dir().join("ss_ole.c")).unwrap();
     assert!(
         ole.contains("ss_known_folder_csidl_path(csidl)"),
         "ss_ole.c answers the csidl through the known-folder table"
     );
-    let csidls = table_csidls();
-    let hook =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harness/two/wrp1_vst3_imp.c")).unwrap();
-    let start = hook
-        .find("const char *ss_special_folder_extra(uint32_t csidl)")
-        .expect("the link's hook");
-    let body = &hook[start..];
-    let body = &body[..body.find("\n}").expect("the hook is closed")];
-    let mut labels = 0;
-    for label in body.lines().filter_map(|line| line.trim().strip_prefix("case 0x")) {
-        let digits: String = label.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
-        let value = u32::from_str_radix(&digits, 16).expect("the case label is hexadecimal");
-        assert!(
-            !csidls.contains(&value),
-            "the link answers csidl {value:#x}, which the known-folder table holds"
-        );
-        labels += 1;
-    }
+    let filedlg = fs::read_to_string(runtime_dir().join("ss_filedlg.c")).unwrap();
+    let start = filedlg
+        .find("const char *ss_known_folder_csidl_path(uint32_t csidl)")
+        .expect("the known-folder csidl function");
+    let body = &filedlg[start..];
+    let body = &body[..body.find("\n}").expect("the function is closed")];
     assert!(
-        labels <= 1,
-        "the link answers {labels} csidls: only CSIDL_DESKTOP is left to it"
+        body.contains("if (csidl == 0x00u) return SS_VIRTUAL_USER_PROFILE_DIR \"\\\\Desktop\";"),
+        "CSIDL_DESKTOP 0x00 is the one csidl the table does not hold, answered here"
     );
 }

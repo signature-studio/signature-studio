@@ -3041,6 +3041,37 @@ void ss_imp_SuspendThread(void)
     R[0] = prev;
 }
 
+/* Decision 0200 (wrp3, wall W23): a minimal PEB for the TEB field ProcessEnvironmentBlock (TEB+0x60; Learn, TEB structure, winternl.h). Serum2's UCRT thread start (f_8a05724 -> f_8a057cc)
+ * reads gs:[0x30] -> [+0x60] -> [PEB+0x20] (ProcessParameters; Learn PEB structure) -> [+8] and tests bit 31: the TEB of every thread but the first held 0, so the first Serum 2 worker thread stored
+ * through NULL + 0x20. The PEB and the process parameters are zeroed host blocks (bit 31 of the flags word clear = a desktop process, the answer of docs/investigations/teb-peb-model.md section 3.1;
+ * S-wrp3-peb-minimal). */
+static uint64_t peb_va;
+static uint64_t peb_get(void)
+{
+    if (!peb_va) {
+        uint8_t *peb = (uint8_t *)calloc(1, 0x800), *params = (uint8_t *)calloc(1, 0x800);
+        uint64_t pv = (uint64_t)(uintptr_t)params;
+        memcpy(peb + 0x20, &pv, 8);
+        peb_va = (uint64_t)(uintptr_t)peb;
+    }
+    return peb_va;
+}
+
+static void teb_peb(uint8_t *teb)
+{
+    uint64_t peb_now, p;
+
+    memcpy(&peb_now, teb + 0x60, 8);
+    if (!peb_now) { p = peb_get(); memcpy(teb + 0x60, &p, 8); }
+}
+
+/* The first thread has no ss_teb_cur (NULL, ss_thread.c), so its TEB is ss_teb; the running thread's TEB is ss_teb_cur. */
+void ss_thread_set_peb(void)
+{
+    teb_peb(ss_teb);
+    if (ss_teb_cur) teb_peb(ss_teb_cur);
+}
+
 void ss_imp_ExitThread(void)
 {
     uint32_t code = (uint32_t)R[1];
