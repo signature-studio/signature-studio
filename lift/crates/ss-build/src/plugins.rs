@@ -2204,10 +2204,11 @@ pub fn generate(with_base: bool) -> Result<(), String> {
         let n = limit_of(path, needle)?;
         limit = limit.min(n);
     }
-    if fixed.len() + leads.len() > limit {
+    if fixed.len() + leads.len() >= limit {
         return Err(format!(
-            "{} modules, the runtime holds {limit} (the limits of {LIMITS:?})",
-            fixed.len() + leads.len()
+            "{} modules, the runtime holds {} (table_check of ss_realmod.c stops at the {limit}th; the limits of {LIMITS:?})",
+            fixed.len() + leads.len(),
+            limit - 1
         ));
     }
 
@@ -3342,19 +3343,86 @@ mod tests {
         }
     }
 
-    /// Issue #1573: the rows of modules.tsv may be 512 (the realmod table, the cursor handles, the main's arrays). The VirtualQuery table (VQ_MAX_IMAGES) is
-    /// checked by plugin_table_capacity.rs. The unwinder's image table (ss_seh.c) has no fixed bound: it grows with the mapped images (PIN-04; the growth
-    /// itself is checked by seh_image_table_holds_more_images_than_the_former_fixed_bound in c_runtime_fixes.rs).
+    /// Issue #1573: the rows of modules.tsv may be 512 (the realmod table, the cursor handles, the main's arrays). Issue #3052 raised them to 1024. The
+    /// VirtualQuery table (VQ_MAX_IMAGES, ss_vmap.c) holds the FLEngine's image and one per module, so it is above RM_MAX. The unwinder's image table (ss_seh.c)
+    /// has no fixed bound: it grows with the mapped images (PIN-04; the growth itself is checked by seh_image_table_holds_more_images_than_the_former_fixed_bound
+    /// in c_runtime_fixes.rs).
     #[test]
-    fn the_row_limits_are_512_and_the_unwinder_table_has_no_fixed_bound() {
+    fn the_row_limits_are_1024_and_the_unwinder_table_has_no_fixed_bound() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
         for (path, needle) in LIMITS {
-            assert_eq!(limit_of(&format!("{root}/{path}"), needle).unwrap(), 512, "{path}");
+            assert_eq!(limit_of(&format!("{root}/{path}"), needle).unwrap(), 1024, "{path}");
         }
+        let images = limit_of(&format!("{root}/lift/runtime/ss_vmap.c"), "#define VQ_MAX_IMAGES ").unwrap();
+        assert!(
+            images > 1024,
+            "VQ_MAX_IMAGES holds the FLEngine's image and one per module: {images}"
+        );
         let seh = fs::read_to_string(format!("{root}/lift/runtime/ss_seh.c")).unwrap();
         assert!(
             !seh.contains("#define IMG_MAX"),
             "ss_seh.c must not bound the image table"
+        );
+    }
+
+    /// The hexadecimal number (`0x…`, `_` allowed as in `0x0000_0800`) after `needle` on the first line that has it, in a C or a Rust source.
+    fn hex_of(path: &str, needle: &str) -> Result<u64, String> {
+        let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let line = text
+            .lines()
+            .find(|l| l.contains(needle))
+            .ok_or_else(|| format!("{path}: no line with {needle:?}"))?;
+        let rest = &line[line.find(needle).unwrap_or(0) + needle.len()..];
+        let at = rest
+            .find("0x")
+            .ok_or_else(|| format!("{path}: no 0x after {needle:?}"))?;
+        let digits: String = rest[at + 2..]
+            .chars()
+            .take_while(|c| c.is_ascii_hexdigit() || *c == '_')
+            .filter(|c| *c != '_')
+            .collect();
+        u64::from_str_radix(&digits, 16).map_err(|_| format!("{path}: no hex number after {needle:?}"))
+    }
+
+    /// Issue #3052: the cursor handles of a real module are the same in the C runtime (ss_loadimage.h, ss_cursor.c) and in ss-rt-rust (res.rs), since
+    /// LoadImageW answers one of them and ss_cursor_picture reads it back in the other. At the stride of 0x800 the handles of the 1023 modules that the
+    /// runtime loads (RM_MAX less one: table_check, ss_realmod.c) end below SS_HOOK_HANDLE_BASE (0x7FFA0000 = base + 0x200000; the largest is base +
+    /// 0x1FFFFC: index 1022, named slot 0x1FF); at 0x1000 they would not.
+    #[test]
+    fn the_cursor_handle_strides_are_the_same_in_c_and_rust() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
+        let stride = hex_of(
+            &format!("{root}/lift/runtime/ss_loadimage.h"),
+            "#define SS_LI_REALMOD_STRIDE",
+        )
+        .unwrap();
+        assert_eq!(
+            hex_of(
+                &format!("{root}/lift/runtime/ss_cursor.c"),
+                "#define SHARED_MODULE_STRIDE"
+            )
+            .unwrap(),
+            stride
+        );
+        assert_eq!(
+            hex_of(
+                &format!("{root}/lift/crates/ss-rt-rust/src/res.rs"),
+                "pub const SS_LI_REALMOD_STRIDE: u64 ="
+            )
+            .unwrap(),
+            stride
+        );
+        let rm_max = limit_of(&format!("{root}/lift/runtime/ss_realmod.c"), "#define RM_MAX ").unwrap() as u64;
+        let loaded = rm_max - 1;
+        let region = hex_of(&format!("{root}/lift/runtime/ss_win.c"), "#define SS_HOOK_HANDLE_BASE").unwrap()
+            - hex_of(
+                &format!("{root}/lift/runtime/ss_cursor.c"),
+                "#define SHARED_MODULE_BASE",
+            )
+            .unwrap();
+        assert!(
+            stride * loaded + 0x7FC < region,
+            "the stride {stride:#x} x {loaded} modules reaches SS_HOOK_HANDLE_BASE (base + {region:#x})"
         );
     }
 
@@ -3587,26 +3655,13 @@ mod tests {
             .contains("hook の要否"));
     }
 
-    /// Issue #3048 (B3-1): the built-in images are assigned after the recorded table's end (inputs/plugin-bases.tsv), each at its 64 KiB boundary and
-    /// without overlap, and the recorded images keep their bases. The images are those of read_plugins (the folders and the built-in rows), as
-    /// generate reads them. Their sizes are the measured ones of inputs/plugin-image-sizes.tsv, which generate checks against the host files
-    /// (check_host_sizes), so the sizes here are the ones generate assigns from. The real modules fit the image area (assign_bases) with the
-    /// modules of modules.tsv under 512. The fixed end is the constant of the other assign_bases tests (0xC1CF000): generate computes it from the host
-    /// files (FLEngine_x64.dll and the fixed modules), which a unit test does not have. assign_bases rejects a recorded base below it.
-    #[test]
-    fn the_images_of_the_folders_and_the_builtin_rows_get_their_bases_without_overlap() {
-        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."));
-        let table = parse_bases(include_str!("../../../../inputs/plugin-bases.tsv")).unwrap();
+    /// The images of read_plugins (the folders and the built-in rows) as generate lifts them, in the order of images(): the lead's key and the
+    /// SizeOfImage of its SHA-256 (inputs/plugin-image-sizes.tsv). generate checks that size against the host file (check_host_sizes), so a unit
+    /// test takes the same measured sizes that generate assigns from.
+    fn plugin_images(root: &Path) -> Vec<(String, u64)> {
         let sizes_text = include_str!("../../../../inputs/plugin-image-sizes.tsv");
         let dlls = plugin_rows_in(root).unwrap();
-        let fixed_modules = fixed_rows(&root.join(FIXED_MODULES).to_string_lossy()).unwrap().len();
-        let groups = images(&dlls);
-        assert!(
-            fixed_modules + groups.len() <= 512,
-            "{} modules, the runtime holds 512",
-            fixed_modules + groups.len()
-        );
-        let named: Vec<(String, u64)> = groups
+        images(&dlls)
             .iter()
             .map(|g| {
                 let lead = &dlls[g[0]];
@@ -3616,7 +3671,24 @@ mod tests {
                     .unwrap_or_else(|| panic!("{}: no SizeOfImage row", lead.key));
                 (lead.key.clone(), line.split('\t').nth(2).unwrap().parse().unwrap())
             })
-            .collect();
+            .collect()
+    }
+
+    /// Issue #3048 (B3-1): the built-in images are assigned after the recorded table's end (inputs/plugin-bases.tsv), each at its 64 KiB boundary and
+    /// without overlap, and the recorded images keep their bases. The real modules fit the image area (assign_bases) with the modules of modules.tsv
+    /// under 1024 (Issue #3052). The fixed end is the constant of the other assign_bases tests (0xC1CF000): generate computes it from the host files
+    /// (FLEngine_x64.dll and the fixed modules), which a unit test does not have. assign_bases rejects a recorded base below it.
+    #[test]
+    fn the_images_of_the_folders_and_the_builtin_rows_get_their_bases_without_overlap() {
+        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."));
+        let table = parse_bases(include_str!("../../../../inputs/plugin-bases.tsv")).unwrap();
+        let fixed_modules = fixed_rows(&root.join(FIXED_MODULES).to_string_lossy()).unwrap().len();
+        let named = plugin_images(root);
+        assert!(
+            fixed_modules + named.len() <= 1023,
+            "{} modules: the runtime holds 1024, but index 1023's cursor handles are SS_HOOK_HANDLE_BASE's (ss_loadimage.h), so 1023 is the most",
+            fixed_modules + named.len()
+        );
         let bases = assign_bases(0xC1CF000, &table, &named).unwrap();
         for ((key, _), base) in named.iter().zip(&bases) {
             if let Some(row) = table.iter().find(|r| &r.content_key == key) {
@@ -3631,13 +3703,57 @@ mod tests {
         placed.sort();
         assert!(placed.iter().all(|(b, _)| b % ALIGN == 0));
         assert!(placed.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "no overlap");
-        let added: Vec<&str> = named
+    }
+
+    /// Issue #3048 (B3-1): an image that the base table does not have is assigned after the table's end, one after the other in the order of the
+    /// images, and the recorded images keep their bases. The table is cut by its last row, so the image of that row is such an image (no DLL is
+    /// named here, and the table's own rows are not changed by this test).
+    #[test]
+    fn an_image_the_table_does_not_have_is_assigned_after_its_end() {
+        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."));
+        let table = parse_bases(include_str!("../../../../inputs/plugin-bases.tsv")).unwrap();
+        let (_, head) = table.split_last().unwrap();
+        let named = plugin_images(root);
+        let bases = assign_bases(0xC1CF000, head, &named).unwrap();
+        for ((key, _), base) in named.iter().zip(&bases) {
+            if let Some(row) = head.iter().find(|r| &r.content_key == key) {
+                assert_eq!(*base, row.base, "{key} moved");
+            }
+        }
+        let end = head.last().map(|r| r.base + r.aligned_size).unwrap();
+        let added: Vec<(u64, u64)> = named
             .iter()
-            .map(|(k, _)| k.as_str())
-            .filter(|k| !table.iter().any(|r| r.content_key == *k))
+            .zip(&bases)
+            .filter(|((key, _), _)| !head.iter().any(|r| &r.content_key == key))
+            .map(|((_, size), base)| (*base, align_up(*size, ALIGN)))
             .collect();
-        assert!(!added.is_empty(), "the built-in rows are new images");
-        assert!(added.windows(2).all(|w| w[0] < w[1]), "the new images are in key order");
+        assert!(
+            !added.is_empty(),
+            "the image of the cut row is one the head does not have"
+        );
+        assert_eq!(added[0].0, end, "the first new image is at the table's end");
+        assert!(
+            added.windows(2).all(|w| w[0].0 + w[0].1 == w[1].0),
+            "the new images are packed one after the other in the order of the images"
+        );
+    }
+
+    /// Issue #3052: every image of read_plugins has its row in the base table (inputs/plugin-bases.tsv). The table is append-only: the row of a new
+    /// image is appended in the same change, which fixes its base. An image without a row stops this test, and a new one is assigned after the
+    /// table's end by the build (an_image_the_table_does_not_have_is_assigned_after_its_end).
+    #[test]
+    fn every_plugin_image_has_its_row_in_the_base_table() {
+        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."));
+        let table = parse_bases(include_str!("../../../../inputs/plugin-bases.tsv")).unwrap();
+        let missing: Vec<String> = plugin_images(root)
+            .into_iter()
+            .map(|(key, _)| key)
+            .filter(|key| !table.iter().any(|r| &r.content_key == key))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "{missing:?}: append their rows to {BASES_TABLE} in the same change (Issue #3052)"
+        );
     }
 
     /// Issue #3048: generate reads each image's SizeOfImage from its host file and checks it against inputs/plugin-image-sizes.tsv (the sizes this

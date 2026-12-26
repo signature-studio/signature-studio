@@ -78,13 +78,13 @@ uint32_t ss_cursor_icon_idi_of(uint64_t h)
 }
 
 /* The form of the handles that LoadImageW answers for a module's cursor (decisions 0061 and 0104). This file does not use the module that makes them (the source test of tests/cursor.rs
- * forbids it), so the numbers are written here and tests/wall_c1.rs pins them to the constants of the other module's header: base 0x7FDA0000, stride 0x1000 per real module
- * (index 0 = the lifted DLL, 1..SHARED_MODULE_REALMODS = a real module), 4 * (id - 32762 + 1) with id 32762 ..= 32767. SHARED_MODULE_REALMODS is the RM_MAX of ss_realmod.c (512 since Issue #1573; 192 since Issue #1379; 16 since the G9-c step; it was 8, and the
+ * forbids it), so the numbers are written here and the test the_cursor_handle_strides_are_the_same_in_c_and_rust (lift/crates/ss-build/src/plugins.rs) pins them to the constants of the other module's header and of ss-rt-rust (res.rs): base 0x7FDA0000, stride 0x800 per real module (Issue #3052: 0x1000 before, so that 1024 modules fit the 0x210000 region of ss_loadimage.h)
+ * (index 0 = the lifted DLL, 1..SHARED_MODULE_REALMODS - 1 = a real module; index SHARED_MODULE_REALMODS would start at SS_HOOK_HANDLE_BASE, ss_win.c, so it is refused), 4 * (id - 32762 + 1) with id 32762 ..= 32767. SHARED_MODULE_REALMODS is the RM_MAX of ss_realmod.c (1024 since Issue #3052, of which 1023 are loaded: table_check stops at the 1024th; 512 since Issue #1573; 192 since Issue #1379; 16 since the G9-c step; it was 8, and the
  * ninth real module, Fruity Filter, passed a cursor of its own to DestroyCursor that this function did not know as shared, so the run stopped: decision 0313). */
 #define SHARED_MODULE_BASE   UINT64_C(0x7FDA0000)
-#define SHARED_MODULE_STRIDE UINT64_C(0x1000)
+#define SHARED_MODULE_STRIDE UINT64_C(0x800)
 #define SHARED_MODULE_IDS    6u
-#define SHARED_MODULE_REALMODS 512u
+#define SHARED_MODULE_REALMODS 1024u
 
 #define SHARED_NAMED_FIRST   0x100u
 #define SHARED_NAMED_COUNT   0x100u
@@ -96,7 +96,7 @@ int ss_cursor_is_shared_handle(uint64_t h)
     if (ss_cursor_image_idc_of(h) != 0 || ss_cursor_icon_idi_of(h) != 0) return 1;
     if (h <= SHARED_MODULE_BASE) return 0;
     off = h - SHARED_MODULE_BASE;
-    if (off / SHARED_MODULE_STRIDE > SHARED_MODULE_REALMODS || off % 4u != 0) return 0;
+    if (off / SHARED_MODULE_STRIDE >= SHARED_MODULE_REALMODS || off % 4u != 0) return 0;
     q = (off % SHARED_MODULE_STRIDE) / 4u;
     if (q >= SHARED_NAMED_FIRST && q < SHARED_NAMED_FIRST + SHARED_NAMED_COUNT) return 1;   /* decision 0125: a cursor of LoadCursorW(hInstance, L"name") */
     return q >= 1u && q <= SHARED_MODULE_IDS;

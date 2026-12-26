@@ -11,7 +11,7 @@
 
 #include "response_file.h"
 
-#define REAL_MAX 512 /* main_two.c's MAIN_REAL_MAX */
+#define REAL_MAX 1024 /* main_two.c's MAIN_REAL_MAX */
 #define SHORT_FMT "/data/f%03d.dll"
 #define LONG_FMT "/data/long_realmod_name_with_a_long_stem_for_the_buffer_growth_%03d.dll"
 
@@ -104,14 +104,14 @@ int main(int argc, char **argv) {
         size_t len = 0;
         char *text = lines_of(REAL_MAX, SHORT_FMT, &len);
         rc = text && write_file("full.list", text, len) == 0 ? (nreal = 0, response_file_add(path_in("full.list"), paths, &nreal, REAL_MAX)) : -100;
-        check(rc == 0 && nreal == REAL_MAX && is(REAL_MAX - 1, "/data/f511.dll"), "512 lines (the realmod table's size) are all added");
+        check(rc == 0 && nreal == REAL_MAX && is(REAL_MAX - 1, "/data/f1023.dll"), "1024 lines (the realmod table's size) are all added");
         free(text);
     }
     {
         size_t len = 0;
         char *text = lines_of(REAL_MAX + 1, SHORT_FMT, &len);
         rc = text && write_file("over.list", text, len) == 0 ? (nreal = 0, response_file_add(path_in("over.list"), paths, &nreal, REAL_MAX)) : -100;
-        check(rc == -1 && nreal == REAL_MAX, "513 lines are refused: the list stops at 512");
+        check(rc == -1 && nreal == REAL_MAX, "1025 lines are refused: the list stops at 1024");
         free(text);
     }
     {

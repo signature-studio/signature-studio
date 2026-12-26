@@ -21,7 +21,7 @@
 /* One real module. `name` is lower-case with the extension, the spelling that normalize() of ss_load.c produces
  * ("dsp_ippv2_x64.dll"). `base` is the ImageBase of the mapped image (a multiple of 64 K, not SS_EXE_HANDLE, not a virtual module
  * handle). The name must not be a virtual module name;
- * at most 512 modules (RM_MAX of ss_realmod.c, Issue #1573), names and bases pairwise different. A table that breaks this stops the run on first use. */
+ * at most 1024 modules (RM_MAX of ss_realmod.c, Issue #3052), names and bases pairwise different. A table that breaks this stops the run on first use. */
 typedef struct {
     const char *name;
     uint64_t base;

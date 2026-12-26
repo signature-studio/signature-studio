@@ -50,8 +50,9 @@
 
 /* Decision 0104 (PROVISIONAL, a token like the ones above): the cursors loaded from a real module (ss_realmod.h; hInst = its base) have
  * the handle SS_LI_MODULE_HANDLE_BASE + SS_LI_REALMOD_STRIDE * (index + 1) + 4 * (id - SS_LI_MODULE_FIRST + 1), index = the position of the
- * module in ss_realmod_table (at most 512 modules, RM_MAX of ss_realmod.c: the largest handle is base + 0x2007FC (index 511, named slot 0x1FF), below the 0x210000 region), so that two modules' cursors with the same id are two handles. Inside the region. */
-#define SS_LI_REALMOD_STRIDE     UINT64_C(0x00001000)
+ * module in ss_realmod_table (at most 1023 modules: table_check of ss_realmod.c stops at the 1024th, RM_MAX of ss_realmod.c being 1024; the largest handle is base + 0x1FFFFC (index 1022, named slot 0x1FF), below SS_HOOK_HANDLE_BASE 0x7FFA0000 of ss_win.c; Issue #3052 halved the stride from 0x1000 for that), so that two modules' cursors with the same id are two handles. Inside the region.
+ * Overlap: index 1023 would give k = 1024, so its handles start at 0x7FFA0000 = SS_HOOK_HANDLE_BASE, and the hook handles of the first installs would fall in them (the same happened at index 511 with the former 512 modules). The build keeps the modules at 1023 or fewer (plugins.rs, the_images_of_the_folders_and_the_builtin_rows_get_their_bases_without_overlap). */
+#define SS_LI_REALMOD_STRIDE     UINT64_C(0x00000800)
 
 /* Decision 0125 (PROVISIONAL, S-loadcursor-handle): the cursors that user32!LoadCursorW(hInstance, L"name") loads from the NAMED RT_GROUP_CURSOR entries of a module take the slots
  * SS_LI_NAMED_FIRST + p (p = the position of the name in the directory, below SS_LI_NAMED_MAX) of the same 4-byte slots as above: base + SS_LI_REALMOD_STRIDE * k + 4 * (SS_LI_NAMED_FIRST + p).

@@ -27,8 +27,8 @@
 /* ss_vfs.c's file lookup (weak: a link without the virtual volume has no file). */
 extern int ss_vfs_guest_is_file(const char *api, uint64_t guest) __attribute__((weak));
 
-/* The number of real modules: 512 (Issue #1573: the external plugins need more rows than 192; 192 since Issue #1379: the second wave of plugins, 160 DLLs, makes 170 rows of modules.tsv; 16 before, G9-c step; 8 since decision 0106 until the plugin Fruity Balance made the eighth; decision 0206 measured that a set of 11 images did not fit in 8; the handles of ss_loadimage.h, stride 0x1000 in a 0x210000 region, allow 512). */
-#define RM_MAX 512u
+/* The number of real modules' rows: 1024 (Issue #3052: the built-in DLLs outside the table; 512 since Issue #1573: the external plugins need more rows than 192; 192 since Issue #1379: the second wave of plugins, 160 DLLs, makes 170 rows of modules.tsv; 16 before, G9-c step; 8 since decision 0106 until the plugin Fruity Balance made the eighth; decision 0206 measured that a set of 11 images did not fit in 8). The runtime loads 1023 of them: the cursor handles of the 1024th module are SS_HOOK_HANDLE_BASE's (ss_loadimage.h), so table_check stops there. */
+#define RM_MAX 1024u
 /* The executable sections of an image that are kept in its rm_t (Issue #2515: a plugin's indirect call tests its target against them, ss_realmod_code_contains). */
 #define RM_CODE_MAX 8u
 /* The TLS callbacks of a DLL that the runtime keeps (dll_tls_setup); a DLL with more of them stops the run by name (fail-closed). */
@@ -90,7 +90,7 @@ static void table_check(const char *api)
     char why[512]; /* the messages hold a name of 255 characters (Issue #1523) */
 
     if (table_ready) return;
-    if (n > RM_MAX) ss_stop(api, "ss_realmod_count is larger than the 512 real modules this runtime holds");
+    if (n >= RM_MAX) ss_stop(api, "ss_realmod_count is 1024 or more: this runtime holds 1023 real modules (the cursor handles of the 1024th are SS_HOOK_HANDLE_BASE's)");
     for (i = 0; i < n; i++) {
         const char *name = ss_realmod_table[i].name;
         uint64_t base = ss_realmod_table[i].base;

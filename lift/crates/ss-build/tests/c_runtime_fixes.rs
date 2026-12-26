@@ -14149,8 +14149,9 @@ fn get_file_information_by_handle_answers_the_file_data_with_the_handle_file_id(
     );
 }
 
-/// PIN-04: the unwinder's image table (ss_seh.c) holds every mapped image: 1100 PE images (the exe and the 512 real modules, and the plugin images after them,
-/// more than the 1024 the table starts with, so that it grows) are all found by their base, where the former fixed table of 513 stopped the run at the 514th.
+/// PIN-04: the unwinder's image table (ss_seh.c) holds every mapped image: 1100 PE images (the exe, the real modules of ss_realmod.c up to RM_MAX 1024 since
+/// Issue #3052, and the plugin images after them, more than the 1024 the table starts with, so that it grows) are all found by their base, where the former
+/// fixed table of 513 stopped the run at the 514th.
 /// The images are built in host memory; the runtime symbols that the path does not reach are left unresolved (the link flag).
 const C_SEH_IMAGE_TABLE_HARNESS: &str = r#"
 #include <stdint.h>

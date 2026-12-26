@@ -116,3 +116,8 @@ ffmpeg.swresample-3.dll	0x38b60000	851968	Shared\ffmpeg\x64\swresample-3.dll
 ffmpeg.swscale-5.dll	0x38c30000	655360	Shared\ffmpeg\x64\swscale-5.dll
 generators.fruity-slicer-2.engine_x64.dll	0x38cd0000	2818048	Plugins\Fruity\Generators\Fruity Slicer 2\engine_x64.dll
 generators.fruity-slicer-2.fruity_slicer_2_x64.dll	0x38f80000	6422528	Plugins\Fruity\Generators\Fruity Slicer 2\Fruity Slicer 2_x64.dll
+effects.pitcher.pitcher_x64.dll	0x395a0000	589824	Plugins\Fruity\Effects\Pitcher\Pitcher_x64.dll
+generators.gms.gms_x64.dll	0x39630000	1703936	Plugins\Fruity\Generators\GMS\GMS_x64.dll
+generators.minisynth.minisynth_x64.dll	0x397d0000	655360	Plugins\Fruity\Generators\Minisynth\MiniSynth_x64.dll
+generators.morphine.morphine_x64.dll	0x39870000	1835008	Plugins\Fruity\Generators\Morphine\Morphine_x64.dll
+generators.toxic-biohazard.toxic_biohazard_x64.dll	0x39a30000	1638400	Plugins\Fruity\Generators\Toxic Biohazard\Toxic Biohazard_x64.dll

@@ -459,6 +459,15 @@ for (const folder of fs.readdirSync(path.join(ROOT, 'lift/plugins'))) {
     shaOfKey.set(key, sha);
   }
 }
+// 内蔵行(Issue #3052): 表に入った内蔵 DLL は lift/plugins に行が無く、キーは builtin_keys.txt、SHA-256 は inputs/plugin-classes.tsv の行(12. と同じ規則)。
+const builtinKeys = new Set(fs.readFileSync(path.join(ROOT, 'lift/crates/ss-build/tests/builtin_keys.txt'), 'utf8').split('\n').filter(Boolean));
+for (const l of fs.readFileSync(path.join(ROOT, 'inputs/plugin-classes.tsv'), 'utf8').split('\n').slice(1)) {
+  const f = l.split('\t');
+  const parts = (f[0] || '').split('\\');
+  if (parts.length !== 5) continue;
+  const key = `${parts[2].toLowerCase()}.${parts[3].toLowerCase().replace(/ /g, '-')}.${parts[4].toLowerCase().replace(/[^a-z0-9._-]/g, '_')}`;
+  if (builtinKeys.has(key)) shaOfKey.set(key, f[2]);
+}
 const soiOfSha = new Map(
   fs
     .readFileSync(path.join(ROOT, 'inputs/plugin-image-sizes.tsv'), 'utf8')
@@ -567,7 +576,7 @@ ok(
     fs.mkdirSync(rfDir);
     const rfRun = rfBuild.status === 0 ? spawnSync(rfBin, [rfDir], { encoding: 'utf8' }) : { status: -1, stdout: '' };
     const rfLines = rfRun.stdout.split('\n').filter(Boolean);
-    ok('realmods.list (C): 自己検査の全件が ok で、終了コードは 0(LF・CRLF・末尾の改行無し・空行・入れ子の @・512 件・513 件・4 KiB 超・追記・無い file・読めない file)',
+    ok('realmods.list (C): 自己検査の全件が ok で、終了コードは 0(LF・CRLF・末尾の改行無し・空行・入れ子の @・1024 件・1025 件・4 KiB 超・追記・無い file・読めない file)',
       [rfRun.status, rfLines.filter((l) => !l.startsWith('ok'))], [0, []]);
     ok('realmods.list (C): 自己検査は 13 件を走らせた(件数が減れば試験が消えたことになる)', rfLines.length, 13);
   } finally {

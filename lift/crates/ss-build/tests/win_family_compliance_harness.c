@@ -129,6 +129,12 @@ static void run_cursor(void)
         CHECK(ss_cursor_icon_idi_of(want) == idi);
         CHECK(ss_cursor_is_shared_handle(want) == 1);
     }
+    /* Issue #3052: the last real module (position 1022 of ss_realmod_table, k = position + 1 = 1023 as in ss_cursor.c) has the shared handle
+     * 0x7FDA0000 + 0x800 * 1023 + 4 (id 32762); k = 1024 (position 1023) would be the hook handles' region (SS_HOOK_HANDLE_BASE = 0x7FFA0000, ss_win.c),
+     * so its handles are not shared cursors */
+    CHECK(ss_cursor_is_shared_handle(0x7FF9F804u) == 1);
+    CHECK(ss_cursor_is_shared_handle(0x7FFA0000u + 4u) == 0);
+    CHECK(ss_cursor_is_shared_handle(0x7FFA0000u + 4u * 6u) == 0);
     /* the A form: an integer resource is the W call; a string name fails with ERROR_CALL_NOT_IMPLEMENTED (no read of the string) */
     CHECK(load_image(SS_CURSOR_IDC_HAND, SS_IMAGE_CURSOR, SS_LI_SIZE, SS_LI_SIZE, SS_LR_SHARED, 1) == ss_cursor_image_handle_of(SS_CURSOR_IDC_HAND));
     CHECK(last_error == 0);

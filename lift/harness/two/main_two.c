@@ -76,9 +76,9 @@ void ss_host_on_idle(void)
 }
 
 /* N real modules: argv[2] is one file or several separated by ':'. One file: the output is the one of the one-module main_two.c.
- * MAIN_REAL_MAX only sizes these arrays. It is the RM_MAX (512) of ss_realmod.c (Issue #1573): a file beyond it stops here by name, and the
+ * MAIN_REAL_MAX only sizes these arrays. It is the RM_MAX (1024, Issue #3052) of ss_realmod.c (Issue #1573): a file beyond it stops here by name, and the
  * runtime's own check (ss_realmod.c table_check) stops a table that is too long. */
-enum { MAIN_REAL_MAX = 512 };
+enum { MAIN_REAL_MAX = 1024 };
 static char *rpath[MAIN_REAL_MAX];
 static int rm_file_of[MAIN_REAL_MAX];   /* #1341: the file (index into rpath) of each table entry, -1 when none */
 static struct timespec t_start;
