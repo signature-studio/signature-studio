@@ -65,6 +65,9 @@ static const char gl_renderer[] = "Signature Studio WebGL2";
 static const char gl_version[] = "2.1 Signature Studio";
 static const char gl_extensions[] = "";
 static const char gl_shading_language[] = "1.20";
+/* The WGL extensions the bridge implements: the ARB pixel format choice and the EXT swap control. wglCreateContextAttribsARB is not among them. */
+static const char wgl_extensions[] = "WGL_ARB_pixel_format WGL_EXT_swap_control";
+static int swap_interval = 1;
 
 static struct { uint64_t hwnd; uint32_t lid; } dcs[SS_GL_DCS];
 /* A vertex array object of the guest: name 0 is a free slot; bound is set once the name has been bound (glIsVertexArray).
@@ -520,6 +523,42 @@ void ss_imp_wglGetCurrentContext(void)
     R[0] = current >= 0 ? SS_GL_CONTEXT_BASE + (uint64_t)current : 0;
 }
 
+/* opengl32!wglGetCurrentDC: HDC f(void). The DC of the last wglMakeCurrent of the current context. */
+void ss_imp_wglGetCurrentDC(void)
+{
+    int current = current_index();
+    R[0] = current >= 0 ? ctxs[current].drawable : 0;
+}
+
+/* wglGetExtensionsStringARB: const char *f(HDC rcx). A DC without a pixel format has no answer. */
+void ss_imp_wglGetExtensionsStringARB(void)
+{
+    R[0] = has_format(R[1]) ? (uint64_t)(uintptr_t)wgl_extensions : 0;
+}
+
+/* wglGetExtensionsStringEXT: const char *f(void). */
+void ss_imp_wglGetExtensionsStringEXT(void)
+{
+    R[0] = (uint64_t)(uintptr_t)wgl_extensions;
+}
+
+/* wglSwapIntervalEXT: BOOL f(int interval ecx). Needs a current context; a negative interval is refused. The interval is only kept for
+ * wglGetSwapIntervalEXT: the browser paces the presentation, so it changes nothing else. */
+void ss_imp_wglSwapIntervalEXT(void)
+{
+    int32_t interval = (int32_t)R[1];
+    R[0] = 0;
+    if (!bound() || interval < 0) return;
+    swap_interval = interval;
+    R[0] = 1;
+}
+
+/* wglGetSwapIntervalEXT: int f(void). 0 without a current context. */
+void ss_imp_wglGetSwapIntervalEXT(void)
+{
+    R[0] = bound() ? (uint64_t)swap_interval : 0;
+}
+
 /* opengl32!wglDeleteContext: BOOL f(HGLRC hglrc rcx). */
 void ss_imp_wglDeleteContext(void)
 {
@@ -561,7 +600,8 @@ void ss_imp_wglShareLists(void)
 
 /* Return a lifted dispatch VA, never a native/wasm function pointer. The names come from ss_resp_table, which the link has only when kernel32!GetProcAddress
  * is reached through the IAT (lift/crates/ss-wasmgen/src/imports_table.rs generates it then). Without that table every name is NULL. opengl32.dll exports
- * GL 1.1 only, so the GL 1.5 and later names (glGenBuffers and the rest) can be got this way alone. */
+ * GL 1.1 only, so the GL 1.5 and later names (glGenBuffers and the rest) and the WGL extension names (wglChoosePixelFormatARB and the rest) can be got
+ * this way alone. Only the rows of opengl32.dll answer, and a name without a row is NULL. */
 void ss_imp_wglGetProcAddress(void)
 {
     uint64_t addr = R[1];
@@ -573,7 +613,7 @@ void ss_imp_wglGetProcAddress(void)
         name[n] = (char)ss_ld(addr + n, 1);
         if (!name[n]) break;
     }
-    if (n == sizeof name || name[0] != 'g' || name[1] != 'l') return;
+    if (n == sizeof name) return;
     for (uint64_t i = 0; i < ss_resp_count; i++) {
         const ss_resp_entry *r = &ss_resp_table[i];
         if (strcmp(r->dll, "opengl32.dll") == 0 && strcmp(r->name, name) == 0) {
@@ -605,6 +645,11 @@ void ss_imp_glGetError(void)
     R[0] = c ? c->error : SS_GL_NO_ERROR;
     if (c) c->error = SS_GL_NO_ERROR;
 }
+
+/* opengl32!glFlush and glFinish: void f(void). The reader applies the records in order when SwapBuffers publishes them, so nothing is submitted
+ * here, and the guest thread never waits for the reader or the GPU. */
+void ss_imp_glFlush(void) {}
+void ss_imp_glFinish(void) {}
 
 /* opengl32!glViewport: void f(GLint x ecx, GLint y edx, GLsizei width r8d, GLsizei height r9d). A negative size is GL_INVALID_VALUE. */
 void ss_imp_glViewport(void)
@@ -690,6 +735,19 @@ enum { GL_UNIFORM_FLOAT, GL_UNIFORM_INT, GL_UNIFORM_UINT, GL_UNIFORM_MATRIX };
 
 /* The fifth and later x64 arguments follow the return address and 32-byte home area. */
 static uint64_t stack_arg(unsigned index) { return ss_ld(R[4] + 8u + 8u * index, 8); }
+
+/* wglChoosePixelFormatARB: BOOL f(HDC rcx, const int *piAttribIList rdx, const float *pfAttribFList r8, UINT nMaxFormats r9d, int *piFormats 5th,
+ * UINT *nNumFormats 6th). The one format of SetPixelFormat answers every attribute list; the attributes are not matched. */
+void ss_imp_wglChoosePixelFormatARB(void)
+{
+    uint64_t formats = stack_arg(4), count = stack_arg(5);
+    uint32_t max = (uint32_t)R[9];
+    R[0] = 0;
+    if (!has_format(R[1]) || (max && !formats)) return;
+    if (max) ss_st(formats, 4, SS_GL_FORMAT);
+    if (count) ss_st(count, 4, 1u);
+    R[0] = 1;
+}
 
 static uint32_t new_object(uint32_t kind, uint32_t type) {
     uint32_t a[] = {kind, next_object, type};

@@ -18485,6 +18485,7 @@ static void suite_lease(void) {
 
 const ss_resp_entry ss_resp_table[] = {
     { "opengl32.dll", "glGenBuffers", UINT64_C(0x7ff900001234), ss_imp_glGenBuffers },
+    { "opengl32.dll", "wglChoosePixelFormatARB", UINT64_C(0x7ff900001235), ss_imp_wglChoosePixelFormatARB },
 };
 const uint64_t ss_resp_count = sizeof ss_resp_table / sizeof ss_resp_table[0];
 
@@ -19183,6 +19184,98 @@ static void suite_vertex_array(void) {
     printf("ok vertex-array\n");
 }
 
+static void suite_wgl_queries(void) {
+    uint64_t c1, stack[8] = {0};
+    uint32_t formats[2] = {0xffu, 0xffu}, count = 0xffu;
+    const char *ext;
+    const ss_gl_frame *f;
+
+    set_pfd();
+    make_dc(DC1);
+    c1 = make_ctx(DC1);
+    CHECK(c1 == CTX_BASE);
+    ss_imp_wglGetCurrentDC();
+    CHECK(R[0] == 0u);
+    CHECK(make_current(DC1, c1) == 1);
+    ss_imp_wglGetCurrentDC();
+    CHECK(R[0] == DC1);
+    CHECK(swap(DC1) == 1u);
+
+    R[1] = (uintptr_t)"wglChoosePixelFormatARB";
+    ss_imp_wglGetProcAddress();
+    CHECK(R[0] == ss_resp_table[1].va);
+    R[1] = (uintptr_t)"wglNoSuchFunction";
+    ss_imp_wglGetProcAddress();
+    CHECK(R[0] == 0u);
+
+    R[1] = DC1;
+    ss_imp_wglGetExtensionsStringARB();
+    ext = (const char *)(uintptr_t)R[0];
+    CHECK(ext != NULL && strstr(ext, "WGL_ARB_pixel_format") != NULL && strstr(ext, "WGL_EXT_swap_control") != NULL);
+    ss_imp_wglGetExtensionsStringEXT();
+    CHECK(R[0] == (uintptr_t)ext);
+    R[1] = DC2;
+    ss_imp_wglGetExtensionsStringARB();
+    CHECK(R[0] == 0u);
+
+    R[1] = 1;
+    ss_imp_wglSwapIntervalEXT();
+    CHECK(R[0] == 1u);
+    ss_imp_wglGetSwapIntervalEXT();
+    CHECK(R[0] == 1u);
+    R[1] = 0xffffffffu;
+    ss_imp_wglSwapIntervalEXT();
+    CHECK(R[0] == 0u);
+    ss_imp_wglGetSwapIntervalEXT();
+    CHECK(R[0] == 1u);
+    R[1] = 0;
+    ss_imp_wglSwapIntervalEXT();
+    CHECK(R[0] == 1u);
+    ss_imp_wglGetSwapIntervalEXT();
+    CHECK(R[0] == 0u);
+    CHECK(make_current(0, 0) == 1);
+    R[1] = 1;
+    ss_imp_wglSwapIntervalEXT();
+    CHECK(R[0] == 0u);
+    ss_imp_wglGetSwapIntervalEXT();
+    CHECK(R[0] == 0u);
+    ss_imp_wglGetCurrentDC();
+    CHECK(R[0] == 0u);
+    CHECK(make_current(DC1, c1) == 1);
+    CHECK(swap(DC1) == 1u);
+
+    stack[5] = (uintptr_t)formats;
+    stack[6] = (uintptr_t)&count;
+    R[4] = (uintptr_t)stack;
+    R[1] = DC1;
+    R[2] = 0;
+    R[8] = 0;
+    R[9] = 2;
+    ss_imp_wglChoosePixelFormatARB();
+    CHECK(R[0] == 1u && formats[0] == 1u && formats[1] == 0xffu && count == 1u);
+    formats[0] = 0xffu;
+    count = 0xffu;
+    R[9] = 0;
+    ss_imp_wglChoosePixelFormatARB();
+    CHECK(R[0] == 1u && formats[0] == 0xffu && count == 1u);
+    R[1] = DC2;
+    ss_imp_wglChoosePixelFormatARB();
+    CHECK(R[0] == 0u);
+    R[1] = DC1;
+    R[9] = 1;
+    stack[5] = 0;
+    ss_imp_wglChoosePixelFormatARB();
+    CHECK(R[0] == 0u);
+
+    ss_imp_glFlush();
+    ss_imp_glFinish();
+    CHECK(get_error() == 0u);
+    CHECK(swap(DC1) == 1u);
+    f = ss_gl_frame_state();
+    CHECK(f->words == 1u && f->ring[0] == 0x01000008u);
+    printf("ok wgl-queries\n");
+}
+
 int main(int argc, char **argv) {
     const char *suite = argc > 1 ? argv[1] : "";
     if (strcmp(suite, "lifecycle") == 0) suite_lifecycle();
@@ -19202,6 +19295,7 @@ int main(int argc, char **argv) {
     else if (strcmp(suite, "stall") == 0) suite_stall();
     else if (strcmp(suite, "thread-exit") == 0) suite_thread_exit();
     else if (strcmp(suite, "vertex-array") == 0) suite_vertex_array();
+    else if (strcmp(suite, "wgl-queries") == 0) suite_wgl_queries();
     else return 2;
     return 0;
 }
@@ -19332,6 +19426,11 @@ fn opengl_a_thread_that_ends_releases_its_context_and_owner_for_the_next_thread_
 #[test]
 fn opengl_vertex_array_objects_are_generated_bound_and_deleted_per_context() {
     run_opengl_suite("vertex-array");
+}
+
+#[test]
+fn opengl_wgl_extension_names_resolve_and_the_guest_answers_their_queries() {
+    run_opengl_suite("wgl-queries");
 }
 
 #[test]

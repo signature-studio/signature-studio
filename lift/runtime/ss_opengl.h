@@ -114,11 +114,26 @@ void ss_imp_wglDeleteContext(void);
 void ss_imp_wglShareLists(void);
 /* opengl32!wglGetProcAddress: PROC f(LPCSTR rcx). */
 void ss_imp_wglGetProcAddress(void);
+/* opengl32!wglGetCurrentDC: HDC f(void). */
+void ss_imp_wglGetCurrentDC(void);
+/* wglGetExtensionsStringARB: const char *f(HDC rcx). */
+void ss_imp_wglGetExtensionsStringARB(void);
+/* wglGetExtensionsStringEXT: const char *f(void). */
+void ss_imp_wglGetExtensionsStringEXT(void);
+/* wglSwapIntervalEXT: BOOL f(int ecx). */
+void ss_imp_wglSwapIntervalEXT(void);
+/* wglGetSwapIntervalEXT: int f(void). */
+void ss_imp_wglGetSwapIntervalEXT(void);
+/* wglChoosePixelFormatARB: BOOL f(HDC rcx, const int *rdx, const float *r8, UINT r9d, int *piFormats (5th), UINT *nNumFormats (6th)). */
+void ss_imp_wglChoosePixelFormatARB(void);
 
 /* opengl32!glGetString: const GLubyte *f(GLenum ecx). */
 void ss_imp_glGetString(void);
 /* opengl32!glGetError: GLenum f(void). */
 void ss_imp_glGetError(void);
+/* opengl32!glFlush and opengl32!glFinish: void f(void). */
+void ss_imp_glFlush(void);
+void ss_imp_glFinish(void);
 /* opengl32!glViewport: void f(GLint ecx, GLint edx, GLsizei r8d, GLsizei r9d). */
 void ss_imp_glViewport(void);
 /* opengl32!glScissor: void f(GLint ecx, GLint edx, GLsizei r8d, GLsizei r9d). */
