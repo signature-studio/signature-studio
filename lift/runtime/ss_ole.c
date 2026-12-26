@@ -172,7 +172,7 @@ void ss_imp_CoTaskMemFree(void)
  * namespace (the desktop)"; pszPath "The address of a buffer to receive the file system path. This buffer must be at least MAX_PATH characters in size";
  * "Returns TRUE if successful; otherwise, FALSE"; "If the location specified by the pidl parameter is not part of the file system, this function will fail."
  * The csidl rows of the known-folder table (ss_filedlg.c, Issue #3044) are answered with the same paths as SHGetFolderPathW, through ss_known_folder_csidl_path; the one csidl that the table does not hold
- * (CSIDL_DESKTOP 0x00) is answered by the link (ss_special_folder_extra). Any other csidl, a non-NULL hwnd (the page says Reserved) or a NULL ppidl stops by name. The ITEMIDLIST is opaque on the pages. The one this runtime issues is a live
+ * (CSIDL_DESKTOP 0x00) is answered by the same function (ss_known_folder_csidl_path, Decision 0183). Any other csidl, a non-NULL hwnd (the page says Reserved) or a NULL ppidl stops by name. The ITEMIDLIST is opaque on the pages. The one this runtime issues is a live
  * CoTaskMemAlloc block of 12 bytes: one SHITEMID { USHORT cb = 10; BYTE abID[8] = csidl (4 bytes, little endian) + the marker "PIDL" } and the terminating cb 0
  * (the SHITEMID form is the documented shape of an ITEMIDLIST; the content of abID is this runtime's own and is a choice). SHGetPathFromIDListW accepts only such a
  * block (a pointer that is not a live block of it, or a NULL pidl, stops by name: the page does not define them) and writes the path as SHGetFolderPathW does (no
@@ -181,18 +181,13 @@ void ss_imp_CoTaskMemFree(void)
 #define SS_PIDL_CB     10u
 #define SS_PIDL_MARKER UINT64_C(0x4c444950) /* "PIDL" */
 
-/* Decision 0183 (wrp1, PROVISIONAL): the csidl column of the known-folder table (ss_filedlg.c, Issue #3044), and the link's CSIDL that the table does not hold (harness/two/wrp1_vst3_imp.c, Issue #1326). A csidl that neither gives stops as before. */
+/* Decision 0183 (wrp1, PROVISIONAL): the csidl column of the known-folder table (ss_filedlg.c, Issue #3044) and CSIDL_DESKTOP. A csidl that neither gives is answered as its caller's error (csidl_not_answered). */
 const char *ss_known_folder_csidl_path(uint32_t csidl) __attribute__((weak));
-const char *ss_special_folder_extra(uint32_t csidl) __attribute__((weak));
 
 static const char *special_folder_text(uint32_t csidl)
 {
     if (ss_known_folder_csidl_path) {
         const char *t = ss_known_folder_csidl_path(csidl);
-        if (t != NULL) return t;
-    }
-    if (ss_special_folder_extra) {
-        const char *t = ss_special_folder_extra(csidl);
         if (t != NULL) return t;
     }
     return NULL;
@@ -202,7 +197,7 @@ static void csidl_not_answered(const char *api, uint32_t csidl, const char *answ
 {
     char why[160];
 
-    snprintf(why, sizeof why, "csidl %#x is not answered (neither the known-folder table nor the link gives it): %s (assumption)", csidl, answer);
+    snprintf(why, sizeof why, "csidl %#x is not answered (the known-folder table does not give it): %s (assumption)", csidl, answer);
     ss_warn_once(api, why);
 }
 

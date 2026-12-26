@@ -99,8 +99,7 @@ static void table_check(const char *api)
             if (*p >= 'A' && *p <= 'Z') ss_stop(api, "a real module name is not lower-case");
         if (strchr(name, '\\') || strchr(name, '/') || strchr(name, ':')) ss_stop(api, "a real module name has a path");
         for (j = 0; j < ss_module_count(); j++) {
-            /* a deferred module (decision 0096) is not in the way: a real module of its name wins over it */
-            if (strcmp(name, ss_module_name(j)) == 0 && !ss_module_is_deferred(j)) {
+            if (strcmp(name, ss_module_name(j)) == 0) {
                 snprintf(why, sizeof why, "real module \"%s\" has the name of a virtual module", name);
                 ss_stop(api, why);
             }
@@ -462,6 +461,7 @@ static int read_headers(const char *api, int idx)
     read_code_sections(m, base + lfanew);
     if (m->program) program_capture_pristine(api, idx, base, lfanew, opt);
     m->headers = 1;
+    if (ss_thread_set_peb) ss_thread_set_peb();   /* decision 0200 (wrp3): the PEB pointers of the TEBs before the module's code runs */
     if (!m->program) dll_tls_setup(api, idx, base, opt);
     if (!m->program) {   /* Issue #2515: the span of the DLL images, the first test of an indirect call into a plugin (ss_dispatch.h) */
         if (base < ss_realmod_span_lo) ss_realmod_span_lo = base;
@@ -524,9 +524,6 @@ int ss_realmod_jmp_thunk(uint64_t va, uint64_t *target)
 
 /* DllMain(hinstDLL = base, reason, lpvReserved = NULL): lpvReserved is NULL for a dynamic load and for the call that follows a failed
  * load (Learn, DllMain). ss_call_guest needs R[4] to be the stack pointer of the running API, which it is inside LoadLibrary*. */
-/* Decision 0200 (wrp3): the link's work for every thread that is not TLS (the PEB pointer of its TEB, harness/two/wrp1_vst3.c, Issue #1326), called by ss_realmod_thread_notify in the
- * context of the thread that starts (reason 2) or ends (reason 3). The TLS of the modules is not the link's: see dll_tls_setup. The weak reference keeps a link without that file building. */
-void ss_realmod_pre_thread(uint32_t reason) __attribute__((weak));
 
 /* Issue #2515 (PIN-04): 1 when va is in an executable section of a real module that is a DLL (not a program) and whose PE headers were read, so that a call into it is a
  * plugin call (ss_call_guest, ss_callback.c). The state of the module does not count: one that is being loaded, one that is loaded, and one whose load failed (its image
@@ -542,6 +539,20 @@ int ss_realmod_code_contains(uint64_t va)
 
         if (!m->headers || m->program || va < base || va - base >= m->size) continue;
         return module_code_at(i, va);
+    }
+    return 0;
+}
+
+/* kernel32!GetModuleHandleExW with FROM_ADDRESS (ss_modules.c): the base of the real module whose mapped image holds address a, else 0. */
+uint64_t ss_realmod_base_of_address(uint64_t a)
+{
+    uint64_t i;
+
+    for (i = 0; i < ss_realmod_count; i++) {
+        const rm_t *m = &mods[i];
+        uint64_t base = ss_realmod_table[i].base;
+
+        if (m->headers && a >= base && a - base < m->size) return base;
     }
     return 0;
 }
@@ -851,7 +862,7 @@ void ss_realmod_thread_notify(uint32_t reason)
 {
     int i;
 
-    if (ss_realmod_pre_thread) ss_realmod_pre_thread(reason);
+    if (ss_thread_set_peb) ss_thread_set_peb();   /* decision 0200 (wrp3): the PEB pointer of the thread's TEB, in the context of the thread that starts or ends */
     table_check("ss_realmod_thread_notify");
     if (reason == 2 && ss_thread_tls_values) {
         uint64_t *tbl = ss_thread_tls_values();

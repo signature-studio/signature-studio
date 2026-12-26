@@ -11793,384 +11793,6 @@ fn d3d8_module_loads_and_has_no_export() {
     );
 }
 
-/// The VST3 glue of harness/two/wrp1_vst3.c (Issue #1834): the rows of the module table keyed by ImageBase. The C harness
-/// maps two PE images at fixed addresses (native: guest address = host address), the base 0x8000000 and a second
-/// base 0x9000000, both of which the suite declares, and checks that each module gets only its own TLS slot, TLS block, TLS callbacks,
-/// IAT pseudo-VAs, ordinal table and address range. The TLS is ss_realmod.c's for every real module (Issue #2774), so the harness links
-/// ss_realmod.c too: the rows are loaded by ss_realmod_load and notified by ss_realmod_thread_notify.
-const C_WRP1_VST3_HARNESS: &str = r#"
-#define _GNU_SOURCE
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/mman.h>
-
-#include "ss_realmod.h"
-#include "ss_sse.h"
-#include "ss_x87.h"
-#include "ss_dispatch.h"
-
-#define CHECK(cond) do { \
-    if (!(cond)) { \
-        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-        exit(1); \
-    } \
-} while (0)
-
-#define SERUM_BASE UINT64_C(0x8000000)
-#define OTHER_BASE UINT64_C(0x9000000)
-#define UNREGISTERED_BASE UINT64_C(0xa000000)
-#define IMAGE_SIZE 0x4000u
-#define CB_RVA 0x1400u
-#define ENTRY_RVA 0x1500u
-
-typedef struct { const char *dll; int ordinal; uint64_t va; } wrp1_ord_row;
-
-/* the answers of the runtime that the glue needs (the test links harness/two/wrp1_vst3.c and runtime/ss_realmod.c) */
-uint64_t R[16];
-ss_eflags FL;
-ss_xmm X[16];
-_Thread_local ss_f80 ss_x87_r[8];
-_Thread_local ss_x87_state ss_x87 = { 0x037F, 0x0000, 0xFFFF };
-const ss_fn_entry ss_dispatch_table[] = { { 0, 0 } };
-const uint64_t ss_dispatch_count = 0;
-/* the TLS slots of the first thread (ss_tls_values) and of the thread that cur_slots names; TlsAlloc starts at 1, index 0 is the .exe's slot (ss_imports.c) */
-uint64_t ss_tls_values[64];
-static uint64_t thread_slots[64];
-static uint64_t *cur_slots = ss_tls_values;
-static uint64_t next_tls_index = 1;
-void ss_imp_TlsAlloc(void) { R[0] = next_tls_index++; }
-uint64_t *ss_thread_tls_values(void) { return cur_slots; }
-unsigned ss_thread_current(void) { return 0; }
-void __real_ss_imp_FormatMessageW(void) { R[0] = 0; }
-unsigned ss_callback_depth(void) { return 0; }
-void ss_callback_depth_set(unsigned d) { (void)d; }
-void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
-void ss_set_last_error(uint32_t code) { (void)code; }
-uint64_t ss_module_count(void) { return 0; }
-const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
-uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
-int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
-void ss_stop(const char *api, const char *why)
-{
-    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api, why);
-    exit(1);
-}
-
-const struct { const char *dll; const char *name; uint64_t va; void (*fn)(void); } ss_resp_table[] = { { "kernel32.dll", "Foo", 0x7000, 0 } };
-const uint64_t ss_resp_count = 1;
-
-/* the ordinal rows of the first declared module */
-const wrp1_ord_row wrp1_ord_table[] = { { "kernel32.dll", 7, 0x6007 }, { "comctl.dll", 3, 0x6103 } };
-const unsigned wrp1_ord_count = 2;
-
-/* the real module table: the row of each VST3 module is a real module of the table (ss_realmod.c); the many suite maps the first seven */
-const ss_realmod_entry ss_realmod_table[] = {
-    { "serum.vst3", SERUM_BASE },
-    { "other.vst3", OTHER_BASE },
-    { "other1.vst3", OTHER_BASE + UINT64_C(0x100000) },
-    { "other2.vst3", OTHER_BASE + UINT64_C(0x200000) },
-    { "other3.vst3", OTHER_BASE + UINT64_C(0x300000) },
-    { "other4.vst3", OTHER_BASE + UINT64_C(0x400000) },
-    { "other5.vst3", OTHER_BASE + UINT64_C(0x500000) },
-};
-const uint64_t ss_realmod_count = 7;
-
-void wrp1_vst3_declare(uint64_t base, const wrp1_ord_row *ord, const unsigned *nord);
-void wrp1_after_image_load(uint64_t base, uint64_t size);
-int wrp1_vst3_range(uint64_t a, uint64_t *base, uint64_t *size);
-int wrp1_vst3_virtualprotect(void);
-
-static void put(uint8_t *p, uint64_t v, unsigned n) { memcpy(p, &v, n); }
-static uint64_t rd(uint64_t a) { uint64_t v; memcpy(&v, (const void *)(uintptr_t)a, 8); return v; }
-static uint32_t rd32(uint64_t a) { uint32_t v; memcpy(&v, (const void *)(uintptr_t)a, 4); return v; }
-
-static struct { uint64_t va, rcx, rdx; } calls[64];
-static unsigned ncalls;
-uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
-{
-    (void)r8; (void)r9;
-    CHECK(ncalls < 64);
-    calls[ncalls].va = va; calls[ncalls].rcx = rcx; calls[ncalls].rdx = rdx;
-    ncalls++;
-    if (rdx == 1) CHECK(ss_tls_values[rd32(rcx + 0x1240)] != 0);   /* at DLL_PROCESS_ATTACH the slot of AddressOfIndex holds the block (Issue #2774) */
-    return 1;
-}
-
-/* A PE32+ DLL image mapped at base. One code section at RVA 0x1000 holds the import directory (KERNEL32.dll: "Foo" by name and
- * ordinal 7; COMCTL.dll: ordinal 3), and the TLS directory: a 16-byte template filled with fill, the index slot at 0x1240 and
- * one callback at cb_va. Its DllMain is at ENTRY_RVA. */
-static void build_image(uint64_t base, uint8_t fill, uint64_t cb_va)
-{
-    void *p = mmap((void *)(uintptr_t)base, IMAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    uint8_t *m = (uint8_t *)(uintptr_t)base;
-    uint32_t lfa = 0x80, dd = 0x80 + 24 + 112, sec = 0x80 + 24 + 0xf0;
-    if (p != (void *)(uintptr_t)base) { fprintf(stderr, "mmap at %#llx failed\n", (unsigned long long)base); exit(1); }
-    put(m, 0x5a4d, 2);
-    memcpy(m + 0x3c, &lfa, 4);
-    memcpy(m + lfa, "PE\0\0", 4);
-    put(m + lfa + 6, 1, 2);
-    put(m + lfa + 20, 0xf0, 2);
-    put(m + lfa + 22, 0x2000, 2);   /* IMAGE_FILE_DLL: a real module that is not a program */
-    put(m + lfa + 24, 0x20b, 2);
-    put(m + lfa + 24 + 16, ENTRY_RVA, 4);
-    put(m + lfa + 24 + 56, IMAGE_SIZE, 4);
-    put(m + lfa + 24 + 108, 16, 4);
-    put(m + dd + 8, 0x1000, 4); put(m + dd + 12, 0x3c, 4);
-    put(m + dd + 72, 0x1200, 4); put(m + dd + 76, 0x28, 4);
-    memcpy(m + sec, ".text\0\0\0", 8);
-    put(m + sec + 8, 0x1000, 4); put(m + sec + 12, 0x1000, 4); put(m + sec + 36, 0x60000020u, 4);
-
-    put(m + 0x1000, 0x1100, 4); put(m + 0x1000 + 12, 0x1040, 4); put(m + 0x1000 + 16, 0x1140, 4);
-    put(m + 0x1014, 0x1120, 4); put(m + 0x1014 + 12, 0x1060, 4); put(m + 0x1014 + 16, 0x1160, 4);
-    memcpy(m + 0x1040, "KERNEL32.dll", 13);
-    memcpy(m + 0x1060, "COMCTL.dll", 11);
-    put(m + 0x1100, 0x1180, 8); put(m + 0x1108, UINT64_C(0x8000000000000007), 8);
-    put(m + 0x1120, UINT64_C(0x8000000000000003), 8);
-    put(m + 0x1140, 0x1180, 8); put(m + 0x1148, UINT64_C(0x8000000000000007), 8);
-    put(m + 0x1160, UINT64_C(0x8000000000000003), 8);
-    memcpy(m + 0x1182, "Foo", 4);
-
-    put(m + 0x1200, base + 0x1300, 8); put(m + 0x1208, base + 0x1310, 8);
-    put(m + 0x1210, base + 0x1240, 8); put(m + 0x1218, base + 0x1250, 8);
-    put(m + 0x1220, 0x20, 4);
-    memset(m + 0x1300, fill, 16);
-    put(m + 0x1250, cb_va, 8);
-}
-
-/* the calls from call i on: the TLS callback of a row (CB_RVA) and its DllMain (ENTRY_RVA) with reason, the callback first */
-static void expect_call(unsigned i, uint64_t base, uint64_t rva, uint64_t reason)
-{
-    CHECK(i < ncalls);
-    CHECK(calls[i].va == base + rva && calls[i].rcx == base && calls[i].rdx == reason);
-}
-
-/* n rows from call at, each one's callback and DllMain; reversed = the rows in the reverse order (the thread detach) */
-static void expect_rows(unsigned at, const uint64_t *rows, unsigned n, uint64_t reason, int reversed)
-{
-    for (unsigned i = 0; i < n; i++) {
-        uint64_t base = rows[reversed ? n - 1 - i : i];
-        expect_call(at + 2 * i, base, CB_RVA, reason);
-        expect_call(at + 2 * i + 1, base, ENTRY_RVA, reason);
-    }
-}
-
-static void suite_glue(void)
-{
-    static const wrp1_ord_row ord2[] = { { "comctl.dll", 3, 0x6203 } };
-    static const unsigned nord2 = 1;
-    const uint64_t rows[] = { SERUM_BASE, OTHER_BASE };
-    uint64_t idx1, idx2;
-
-    wrp1_after_image_load(UNREGISTERED_BASE, IMAGE_SIZE);
-    CHECK(ncalls == 0);
-
-    wrp1_vst3_declare(SERUM_BASE, wrp1_ord_table, &wrp1_ord_count);
-    wrp1_vst3_declare(OTHER_BASE, ord2, &nord2);
-    build_image(SERUM_BASE, 0x11, SERUM_BASE + CB_RVA);
-    build_image(OTHER_BASE, 0x22, OTHER_BASE + CB_RVA);
-    wrp1_after_image_load(SERUM_BASE, IMAGE_SIZE);
-    wrp1_after_image_load(OTHER_BASE, IMAGE_SIZE);
-
-    CHECK(rd(SERUM_BASE + 0x1140) == 0x7000);
-    CHECK(rd(SERUM_BASE + 0x1148) == 0x6007);
-    CHECK(rd(SERUM_BASE + 0x1160) == 0x6103);
-    CHECK(rd(OTHER_BASE + 0x1140) == 0x7000);
-    CHECK(rd(OTHER_BASE + 0x1148) == UINT64_C(0x8000000000000007));
-    CHECK(rd(OTHER_BASE + 0x1160) == 0x6203);
-
-    CHECK(ss_realmod_load("LoadLibraryW", 0, NULL, 0) == SERUM_BASE);
-    CHECK(ss_realmod_load("LoadLibraryW", 1, NULL, 0) == OTHER_BASE);
-
-    idx1 = rd32(SERUM_BASE + 0x1240);
-    idx2 = rd32(OTHER_BASE + 0x1240);
-    CHECK(idx1 != idx2);
-    CHECK(ss_tls_values[idx1] != 0 && ss_tls_values[idx2] != 0 && ss_tls_values[idx1] != ss_tls_values[idx2]);
-    CHECK(((const uint8_t *)(uintptr_t)ss_tls_values[idx1])[15] == 0x11);
-    CHECK(((const uint8_t *)(uintptr_t)ss_tls_values[idx2])[15] == 0x22);
-    CHECK(ncalls == 4);
-    expect_rows(0, rows, 2, 1, 0);
-
-    cur_slots = thread_slots;
-    ss_realmod_thread_notify(2);
-    CHECK(thread_slots[idx1] != 0 && thread_slots[idx2] != 0 && thread_slots[idx1] != thread_slots[idx2]);
-    CHECK(((const uint8_t *)(uintptr_t)thread_slots[idx1])[15] == 0x11);
-    CHECK(((const uint8_t *)(uintptr_t)thread_slots[idx2])[15] == 0x22);
-    CHECK(ncalls == 8);
-    expect_rows(4, rows, 2, 2, 0);
-
-    ss_realmod_thread_notify(3);
-    CHECK(ncalls == 12);
-    expect_rows(8, rows, 2, 3, 1);
-}
-
-static void suite_range(void)
-{
-    static const wrp1_ord_row ord2[] = { { "comctl.dll", 3, 0x6203 } };
-    static const unsigned nord2 = 1;
-    uint64_t b = 0, s = 0;
-    uint32_t old = 0;
-
-    wrp1_vst3_declare(SERUM_BASE, wrp1_ord_table, &wrp1_ord_count);
-    wrp1_vst3_declare(OTHER_BASE, ord2, &nord2);
-    build_image(SERUM_BASE, 0x11, SERUM_BASE + 0x1400);
-    build_image(OTHER_BASE, 0x22, OTHER_BASE + 0x1400);
-    CHECK(wrp1_vst3_range(SERUM_BASE + 0x10, &b, &s) == 0);
-    wrp1_after_image_load(SERUM_BASE, IMAGE_SIZE);
-    wrp1_after_image_load(OTHER_BASE, IMAGE_SIZE);
-
-    CHECK(wrp1_vst3_range(SERUM_BASE + 0x10, &b, &s) == 1 && b == SERUM_BASE && s == IMAGE_SIZE);
-    CHECK(wrp1_vst3_range(OTHER_BASE + IMAGE_SIZE - 1, &b, &s) == 1 && b == OTHER_BASE && s == IMAGE_SIZE);
-    CHECK(wrp1_vst3_range(OTHER_BASE + IMAGE_SIZE, &b, &s) == 0);
-    CHECK(wrp1_vst3_range(0x7000000, &b, &s) == 0);
-    CHECK(wrp1_vst3_range(UNREGISTERED_BASE + 0x10, &b, &s) == 0);
-
-    R[1] = OTHER_BASE + 0x1000; R[2] = 0x100; R[8] = 0x40; R[9] = (uint64_t)(uintptr_t)&old;
-    CHECK(wrp1_vst3_virtualprotect() == 1);
-    CHECK(R[0] == 1 && old == 0x20);
-
-    R[1] = SERUM_BASE + IMAGE_SIZE - 0x80; R[2] = 0x100; R[8] = 0x40; R[9] = (uint64_t)(uintptr_t)&old;
-    CHECK(wrp1_vst3_virtualprotect() == 0);
-
-}
-
-/* no limit on the rows: the base 0x8000000 and six more (the former fixed table held four), each with its own ordinal table, TLS slot, callback and range */
-static void suite_many(void)
-{
-    enum { N = 6 };
-    static wrp1_ord_row ords[N][1];
-    static const unsigned nord = 1;
-    uint64_t base[N], rows[N + 1], idx[N], b = 0, s = 0;
-    uint32_t old = 0;
-
-    rows[0] = SERUM_BASE;
-    wrp1_vst3_declare(SERUM_BASE, wrp1_ord_table, &wrp1_ord_count);
-    for (uint64_t k = 0; k < N; k++) {
-        base[k] = OTHER_BASE + k * UINT64_C(0x100000);
-        rows[k + 1] = base[k];
-        ords[k][0].dll = "comctl.dll";
-        ords[k][0].ordinal = 3;
-        ords[k][0].va = 0x6300 + k * 0x100;
-        wrp1_vst3_declare(base[k], ords[k], &nord);
-    }
-    build_image(SERUM_BASE, 0x11, SERUM_BASE + CB_RVA);
-    for (uint64_t k = 0; k < N; k++) build_image(base[k], (uint8_t)(0x30 + k), base[k] + CB_RVA);
-    wrp1_after_image_load(SERUM_BASE, IMAGE_SIZE);
-    for (uint64_t k = 0; k < N; k++) wrp1_after_image_load(base[k], IMAGE_SIZE);
-
-    CHECK(rd(SERUM_BASE + 0x1160) == 0x6103);
-    for (uint64_t k = 0; k < N; k++) {
-        CHECK(rd(base[k] + 0x1140) == 0x7000);
-        CHECK(rd(base[k] + 0x1148) == UINT64_C(0x8000000000000007));
-        CHECK(rd(base[k] + 0x1160) == 0x6300 + k * 0x100);
-        CHECK(wrp1_vst3_range(base[k] + IMAGE_SIZE - 1, &b, &s) == 1 && b == base[k] && s == IMAGE_SIZE);
-    }
-    CHECK(wrp1_vst3_range(base[N - 1] + IMAGE_SIZE, &b, &s) == 0);
-
-    for (unsigned k = 0; k <= N; k++) CHECK(ss_realmod_load("LoadLibraryW", (int)k, NULL, 0) == rows[k]);
-    for (uint64_t k = 0; k < N; k++) {
-        idx[k] = rd32(base[k] + 0x1240);
-        CHECK(ss_tls_values[idx[k]] != 0);
-        CHECK(((const uint8_t *)(uintptr_t)ss_tls_values[idx[k]])[15] == 0x30 + k);
-    }
-    CHECK(ncalls == 2 * (N + 1));
-    expect_rows(0, rows, N + 1, 1, 0);
-
-    cur_slots = thread_slots;
-    ss_realmod_thread_notify(2);
-    CHECK(ncalls == 4 * (N + 1));
-    for (uint64_t k = 0; k < N; k++) {
-        CHECK(thread_slots[idx[k]] != 0);
-        CHECK(((const uint8_t *)(uintptr_t)thread_slots[idx[k]])[15] == 0x30 + k);
-    }
-    expect_rows(2 * (N + 1), rows, N + 1, 2, 0);
-
-    ss_realmod_thread_notify(3);
-    CHECK(ncalls == 6 * (N + 1));
-    expect_rows(4 * (N + 1), rows, N + 1, 3, 1);
-
-    R[1] = base[N - 1] + 0x1000; R[2] = 0x100; R[8] = 0x40; R[9] = (uint64_t)(uintptr_t)&old;
-    CHECK(wrp1_vst3_virtualprotect() == 1);
-    CHECK(R[0] == 1 && old == 0x20);
-}
-
-int main(int argc, char **argv)
-{
-    const char *suite = argc > 1 ? argv[1] : "";
-
-    if (strcmp(suite, "glue") == 0) suite_glue();
-    else if (strcmp(suite, "range") == 0) suite_range();
-    else if (strcmp(suite, "many") == 0) suite_many();
-    else {
-        fprintf(stderr, "unknown suite `%s`\n", suite);
-        return 2;
-    }
-    return 0;
-}
-"#;
-
-fn run_wrp1_vst3_suite(suite: &str) {
-    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
-    let harness_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harness/two");
-    let base = env::temp_dir().join(format!("ss_wrp1_vst3_{}_{suite}", std::process::id()));
-    let c_path = base.with_extension("c");
-    let bin_path = base.with_extension("bin");
-    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
-
-    fs::write(&c_path, C_WRP1_VST3_HARNESS).expect("write C VST3 glue harness");
-
-    /* -O0 as the real-module harnesses: at -O2 the weak default ss_realmod_count (0, runtime/ss_realmod.c) is folded in that unit, and the table of this harness is not seen */
-    let compile = Command::new("cc")
-        .args(["-std=gnu11", "-O0", "-Wall", "-Wextra", "-Werror"])
-        .arg(format!("-I{}", runtime_dir.display()))
-        .arg(&c_path)
-        .arg(harness_dir.join("wrp1_vst3.c"))
-        .arg(runtime_dir.join("ss_realmod.c"))
-        .arg("-o")
-        .arg(&bin_path)
-        .output()
-        .expect("invoke cc to compile the VST3 glue test");
-
-    assert!(
-        compile.status.success(),
-        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
-        compile.status,
-        String::from_utf8_lossy(&compile.stdout),
-        String::from_utf8_lossy(&compile.stderr),
-    );
-
-    let run = Command::new(&bin_path)
-        .arg(suite)
-        .output()
-        .expect("run compiled VST3 glue test");
-
-    assert!(
-        run.status.success(),
-        "VST3 glue `{suite}` test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
-        run.status,
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr),
-    );
-}
-
-#[test]
-fn wrp1_vst3_glue_serves_each_registered_base_with_its_own_tls_and_imports() {
-    run_wrp1_vst3_suite("glue");
-}
-
-#[test]
-fn wrp1_vst3_range_and_protect_answer_per_registered_module() {
-    run_wrp1_vst3_suite("range");
-}
-
-/// The module table of harness/two/wrp1_vst3.c has no fixed limit: the base 0x8000000 and six declared rows are served, each with
-/// its own ordinal table, TLS block, TLS callback, range and protection answers.
-#[test]
-fn wrp1_vst3_glue_serves_more_registered_modules_than_a_fixed_table_held() {
-    run_wrp1_vst3_suite("many");
-}
-
 /// An anonymous PAGE_READWRITE object is mapped (ss_vmap.c, the mmap path of the native build), and ImageNtHeader answers
 /// on the base of that view (ss_imagehlp.c). The view is zero-filled, so the headers are written into it by the harness.
 const C_IMAGEHLP_VIEW_HARNESS: &str = r#"
@@ -12572,7 +12194,6 @@ void ss_set_last_error(uint32_t code)
 uint64_t ss_module_count(void) { return 0; }
 const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
 uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
-int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
 
 uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
 {
@@ -13048,7 +12669,6 @@ void ss_set_last_error(uint32_t code) { g_last_err = code; }
 uint64_t ss_module_count(void) { return 0; }
 const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
 uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
-int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
 
 void ss_stop(const char *api, const char *why)
 {
@@ -13230,7 +12850,6 @@ void ss_set_last_error(uint32_t code) { g_last_err = code; }
 uint64_t ss_module_count(void) { return 0; }
 const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
 uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
-int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
 
 void ss_stop(const char *api, const char *why)
 {
@@ -13415,7 +13034,6 @@ void ss_set_last_error(uint32_t code) { g_last_err = code; }
 uint64_t ss_module_count(void) { return 0; }
 const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
 uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
-int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
 
 void ss_stop(const char *api, const char *why)
 {
@@ -13598,7 +13216,6 @@ void ss_set_last_error(uint32_t code) { (void)code; }
 uint64_t ss_module_count(void) { return 0; }
 const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
 uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
-int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
 int ss_vfs_guest_is_file(const char *api, uint64_t guest) { (void)api; (void)guest; return 1; }
 uint64_t ss_thread_spawn(void (*body)(uint64_t), uint64_t arg)
 {
@@ -13791,7 +13408,6 @@ void ss_set_last_error(uint32_t code) { (void)code; }
 uint64_t ss_module_count(void) { return 0; }
 const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
 uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
-int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
 void ss_stop(const char *api, const char *why)
 {
     fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
@@ -13923,7 +13539,6 @@ void ss_stop(const char *api, const char *why)
 
 uint64_t ss_module_count(void) { return 0; }
 const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
-int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
 
 const ss_realmod_entry ss_realmod_table[] = { { "heartcore.core_64", UINT64_C(0x10000000) }, { "other.dll", UINT64_C(0x20000000) } };
 const uint64_t ss_realmod_count = 2;
@@ -14370,7 +13985,6 @@ void ss_set_last_error(uint32_t code) { (void)code; }
 uint64_t ss_module_count(void) { return 0; }
 const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
 uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
-int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
 
 void ss_stop(const char *api, const char *why)
 {
@@ -14553,7 +14167,6 @@ void ss_set_last_error(uint32_t code) { (void)code; }
 uint64_t ss_module_count(void) { return 0; }
 const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
 uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
-int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
 
 void ss_stop(const char *api, const char *why)
 {
@@ -14825,7 +14438,6 @@ void ss_set_last_error(uint32_t code) { last_error = code; }
 uint64_t ss_module_count(void) { return 0; }
 const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
 uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
-int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
 
 void ss_stop(const char *api, const char *why)
 {
@@ -14990,7 +14602,6 @@ void ss_set_last_error(uint32_t code) { (void)code; }
 uint64_t ss_module_count(void) { return 0; }
 const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
 uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
-int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
 
 void ss_stop(const char *api, const char *why)
 {
@@ -15257,7 +14868,6 @@ void ss_warn(const char *api, uint64_t value) { (void)api; (void)value; }
 uint64_t ss_module_count(void) { return 0; }
 const char *ss_module_name(uint64_t index) { (void)index; return NULL; }
 uint64_t ss_module_handle(uint64_t index) { (void)index; return 0; }
-int ss_module_is_deferred(uint64_t index) { (void)index; return 0; }
 
 void ss_stop(const char *api, const char *why)
 {
@@ -22785,7 +22395,6 @@ fn appended_walls_match_definitions_and_ordinal_fixtures() {
     assert!(!rows.is_empty(), "the Issue #2892 rows");
 
     let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
-    let harness_two = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harness/two");
     let defined: String = [
         runtime.join("ss_wall_net.c"),
         runtime.join("ss_wall_heartcore.c"),
@@ -22796,7 +22405,9 @@ fn appended_walls_match_definitions_and_ordinal_fixtures() {
         runtime.join("ss_ole.c"),
         runtime.join("ss_gdiplus.c"),
         runtime.join("ss_d2d.c"),
-        harness_two.join("wrp1_vst3_imp.c"),
+        runtime.join("ss_vfs.c"),
+        runtime.join("ss_event.c"),
+        runtime.join("ss_modules.c"),
     ]
     .iter()
     .map(|f| fs::read_to_string(f).unwrap())

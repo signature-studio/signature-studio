@@ -211,6 +211,8 @@ void ss_thread_wake_cs(uint64_t addr) SS_THREAD_REF;
 void ss_thread_wake_event(uint64_t h) SS_THREAD_REF;
 /* Slots of the running thread, NULL for the first thread (which keeps the legacy storage of its file). */
 uint64_t *ss_thread_tls_values(void) SS_THREAD_REF;
+/* Decision 0200 (wrp3): the PEB pointer of the running thread's TEB (ss_teb_cur), set when it is 0 (ss_thread.c). */
+void ss_thread_set_peb(void) SS_THREAD_REF;
 uint32_t *ss_thread_slot_last_error(void) SS_THREAD_REF;
 uint32_t *ss_thread_slot_lcid(void) SS_THREAD_REF;
 uint64_t *ss_thread_slot_fls(void) SS_THREAD_REF;

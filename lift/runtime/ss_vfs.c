@@ -2241,6 +2241,10 @@ void ss_imp_SetFileAttributesW(void)
     R[0] = 1;
 }
 
+/* kernel32!AreFileApisANSI(): BOOL. Learn: TRUE if the file I/O functions use the ANSI character set, FALSE for OEM. A process starts with ANSI, and nothing here
+ * calls SetFileApisToOEM (the only way to change it), so the answer is TRUE. */
+void ss_imp_AreFileApisANSI(void) { R[0] = 1; }
+
 /* ---- directories, delete, copy, move ---- */
 
 /* kernel32!CreateDirectoryW (MSDN: CreateDirectoryW). lpPathName rcx, lpSecurityAttributes rdx (non-NULL

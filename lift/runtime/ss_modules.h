@@ -53,10 +53,6 @@ extern const uint64_t ss_data_slot_count;
 uint64_t ss_module_count(void);
 const char *ss_module_name(uint64_t index);
 uint64_t ss_module_handle(uint64_t index);
-/* Nonzero for a deferred module (decision 0096): installed with the product, not lifted yet. LoadLibrary succeeds without DllMain, the
- * export names are in the response table, and calling one stops by name. A real module (ss_realmod.h) of the same name wins. */
-int ss_module_is_deferred(uint64_t index);
-
 /* API set contract names (decision 0238, provisional; Microsoft Learn "Windows API sets", "API set loader operation"). A name that begins with "api-" or "ext-" is a contract name: the loader does not look for a file of that name
  * but resolves it through the API set schema to the host DLL. `name` is the lower-case spelling with its extension (".dll") as the name rules of GetModuleHandleW / LoadLibrary make it. The schema is a table of this environment
  * (ss_apiset_schema.inc, Wine 10.0, UNOFFICIAL) that is looked up by the name without its last "-<n>" component (the sub-version of l<n>-<n>-<n> does not take part in the lookup). */
@@ -65,20 +61,6 @@ int ss_module_is_deferred(uint64_t index);
 #define SS_APISET_NO_HOST        2   /* the schema has the contract and maps it to no host */
 #define SS_APISET_HOST           3   /* the schema maps the contract to the DLL *host (a lower-case name with the extension) */
 int ss_apiset_resolve(const char *name, const char **host);
-
-/* The export functions of the deferred modules (decision 0096): each stops the run by name with the four register arguments. Their
- * pseudo-VAs come from the response-table rows under the dll names blend2d.dll and quickfontcache_x64.dll. */
-void ss_imp_deferred_blend2d_AggCreateInstance(void) __attribute__((noreturn));
-void ss_imp_deferred_qfc_dbkFCallWrapperAddr(void) __attribute__((noreturn));
-void ss_imp_deferred_qfc___dbk_fcall_wrapper(void) __attribute__((noreturn));
-void ss_imp_deferred_qfc_InitSharedPython(void) __attribute__((noreturn));
-void ss_imp_deferred_qfc_CreateVST3Instance(void) __attribute__((noreturn));
-void ss_imp_deferred_qfc_LoadSharedElastiqueDll(void) __attribute__((noreturn));
-void ss_imp_deferred_qfc_AcquireSharedAnimTimer(void) __attribute__((noreturn));
-void ss_imp_deferred_qfc_AcquireSharedThreadBank(void) __attribute__((noreturn));
-void ss_imp_deferred_qfc_FontCache_GetStats(void) __attribute__((noreturn));
-void ss_imp_deferred_qfc_FontCache_CleanUp(void) __attribute__((noreturn));
-void ss_imp_deferred_qfc_FontCache_AcquireFont(void) __attribute__((noreturn));
 
 /* kernel32!GetModuleHandleW: HMODULE GetModuleHandleW(LPCWSTR lpModuleName). rcx = name (R[1]). */
 void ss_imp_GetModuleHandleW(void);
@@ -93,10 +75,11 @@ void ss_imp_GetProcAddress(void);
 /* Issue #3114: appends the last GetProcAddress results to the NUL-terminated string out (cap bytes), for the stop line of ExitProcess (ss_proc.c). */
 void ss_modules_proc_trace_text(char *out, size_t cap);
 
-/* kernel32!GetModuleHandleExW: stops by name (decision 0078), and the link answers it (harness/two/wrp1_vst3_imp.c wraps it: a name by GetModuleHandleW, an address by a registered VST3 image). The declaration is plain in every build
+/* kernel32!GetModuleHandleExW: a name by GetModuleHandleW, an address (FROM_ADDRESS) by the real module that holds it (decision 0078). The declaration is plain in every build
  * (decision 0243): a noreturn attribute here would make clang drop the code that follows the call (the caller's `R[4] += 8` and the next instructions of the lifted block), which lost 8 bytes of guest stack in
  * _beginthreadex and gave the CreateThread that followed a wrong dwCreationFlags (wall W12 of decision 0183; decision 0190). */
 void ss_imp_GetModuleHandleExW(void);
+void ss_imp_FreeLibraryAndExitThread(void);
 
 /* shell32 PIDL functions fetched by ordinal (decision 0099 / OLE drag-drop PIDL clipboard format):
  * dispatched to ss_ole.c's ITEMIDLIST helpers through weak hooks; stop by name only when ss_ole.c is not linked. */

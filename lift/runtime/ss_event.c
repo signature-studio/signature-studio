@@ -722,6 +722,10 @@ void ss_imp_WaitForSingleObject(void)
     ss_stop(api, "a finite, nonzero time-out on an event that is not signaled needs the virtual clock to advance (decision 0050: not implemented)");
 }
 
+/* kernel32!WaitForSingleObjectEx(HANDLE rcx, DWORD ms edx, BOOL bAlertable r8d): DWORD. Learn: as WaitForSingleObject, and with bAlertable TRUE the thread also returns WAIT_IO_COMPLETION when an APC runs.
+ * No APC is queued by anything here, so bAlertable only has to be accepted: the call is WaitForSingleObject (thread-aware: it waits for a thread handle while the other threads run). */
+void ss_imp_WaitForSingleObjectEx(void) { ss_imp_WaitForSingleObject(); }
+
 void ss_imp_SignalObjectAndWait(void)
 {
     static const char api[] = "SignalObjectAndWait";

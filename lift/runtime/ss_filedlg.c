@@ -1783,8 +1783,11 @@ static const known_folder *known_folder_by_csidl(uint32_t csidl)
 
 const char *ss_known_folder_csidl_path(uint32_t csidl)
 {
-    const known_folder *kf = known_folder_by_csidl(csidl);
+    const known_folder *kf;
 
+    /* CSIDL_DESKTOP (0x00) is a virtual folder with no row: SHGetSpecialFolderLocation and SHGetPathFromIDListW answer it with the desktop folder (decision 0183) */
+    if (csidl == 0x00u) return SS_VIRTUAL_USER_PROFILE_DIR "\\Desktop";
+    kf = known_folder_by_csidl(csidl);
     return kf != NULL ? kf->path : NULL;
 }
 

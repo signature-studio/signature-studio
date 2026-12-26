@@ -47,8 +47,6 @@ static void (*find_fn(uint64_t va))(void) {
     return NULL;
 }
 
-/* Decision 0183 (wrp1, PROVISIONAL): a hook that the link supplies (harness/two/wrp1_vst3.c, linked into every engine build by Issue #1326): called after a real module is mapped, with its base and size. */
-void wrp1_after_image_load(uint64_t base, uint64_t size) __attribute__((weak));
 /* sigengine.c (SS_FRUITY builds, sigengine.h) registers an image for the FRUITY harness; a weak reference keeps the other builds linking */
 void fruity_add_image(uint64_t base, uint64_t size) __attribute__((weak));
 /* Issue #1342: the page instantiates the separate wasm module of a real module (ss-wasmgen hybrid --separate; app/src/engine/xmod.ts) and returns 1; 0 when the module has none, and the page's
@@ -151,7 +149,6 @@ int ss_realmod_map_image(const char *api, int idx) {
     }
     if (fruity_add_image) fruity_add_image(rimg.base, rimg.size);
     ss_vmap_register_image(rimg.base); /* decision 0123 */
-    if (wrp1_after_image_load) wrp1_after_image_load(rimg.base, rimg.size); /* decision 0183 (harness/two/wrp1_vst3.c; a module that has no row in its table does nothing) */
     return 0;
 }
 
