@@ -33,7 +33,7 @@
 // The count of scenarios is that of the set (browser-face: 1).
 // Each scenario has: ms (the time from its start to its end), displays (its declared displays), dprOk (the page's DPR is the row's: true, false, or null for the random row),
 // engineStop: null, or when the engine stopped (engineStops > 0, or its state is error or exited) the engine's stop: the facts of its own stop report and the report's lines (lib/stop.mjs),
-// and failLog: when the scenario fails the acceptance, the last 200 lines of the engine log since its start (no picture).
+// and failLog: when the scenario fails the acceptance, the last 200 lines of the engine log since its start (no picture), plus bootSchedLog (last 64 `boot-sched:` lines when present).
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -45,7 +45,7 @@ import { bundleObjects, RAW_CACHE, startDelivery } from './lib/delivery.mjs';
 import { probeServed } from './lib/served.mjs';
 import { stopOf } from './lib/stop.mjs';
 import { AREAS, DEFERRED_PROMOTED_SCENARIOS, PROMOTED_GATING_AREAS, TIER1_DISPLAYS, checkGatingMarks, checkMarks, freezeGatingRequiredExports, legacyScenario, marksOf, verifyGatingScenarioFiles } from './lib/scenario.mjs';
-import { areasOfOnly, budgetClock, dprMatches, erroredScenario, formatFailureDiagnostics, lateWriteGated, needsFailLog, pageGone, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowsFor, runPasses, scenarioResult, tailLines } from './lib/plan.mjs';
+import { areasOfOnly, attachFailLog, budgetClock, dprMatches, erroredScenario, formatFailureDiagnostics, lateWriteGated, needsFailLog, pageGone, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowsFor, runPasses, scenarioResult } from './lib/plan.mjs';
 import { POPUP, resetProject, startProject } from './lib/common.mjs';
 import { clearProblems, hasVisibleGdpr, MISSING_PLUGINS, sleep, WELCOME } from './lib/flow.mjs';
 import { readFeatures } from './coverage.mjs';
@@ -230,11 +230,6 @@ async function checkDpr(page, d, out) {
   if (out.dprOk === false) throw new Error(`the page's DPR is ${got}, the display ${d.name} declares ${d.dpr}: the scenario is not run`);
 }
 
-/** the engine log's tail of a scenario that fails the acceptance (failLog): the last lines since its start; none when it passes or is skipped */
-function attachFailLog(out, lines) {
-  if (needsFailLog(out)) out.failLog = tailLines(lines ?? []);
-}
-
 /** the engine log's position at the start of a scenario in a shared page: the count of lines and the page's load time (a scenario may reload the page) */
 const logMark = (guest) => guest.ev('({ n: window.__app ? window.__app.engineLog().length : 0, t: performance.timeOrigin })');
 
@@ -242,7 +237,7 @@ const logMark = (guest) => guest.ev('({ n: window.__app ? window.__app.engineLog
 const linesSince = (guest, mark) => guest.ev(`(() => {
   const reloaded = performance.timeOrigin !== ${JSON.stringify(mark.t)};
   const L = window.__app ? window.__app.engineLog() : [];
-  return { lines: L.slice(reloaded ? 0 : ${Number(mark.n)}), reloaded };
+  return { lines: L.slice(reloaded ? 0 : ${Number(mark.n)}), reloaded, t: performance.timeOrigin };
 })()`);
 
 /** reads real canvas presented frame count & audio late-write loss (both cumulative and post-first-idle delta) directly from window.__app */
@@ -473,14 +468,19 @@ async function runFreshPage(sc, d, env, budget) {
     out.achievedFps = frames.s > 0 ? round2(frames.n / frames.s) : 0;
     out.rafFrames = frames.n;
     out.rafSeconds = round2(frames.s);
-    const lines = pg && (env.logsDir || needsFailLog(out))
-      ? (crash.crashed ? [] : await new Guest(pg.page, pg.cdp, delivery.origin).ev('window.__app ? window.__app.engineLog() : []').catch(() => []))
+    const engineSnap = pg && (env.logsDir || needsFailLog(out))
+      ? (crash.crashed
+        ? { lines: [], t: null }
+        : await new Guest(pg.page, pg.cdp, delivery.origin)
+            .ev('({ lines: window.__app ? window.__app.engineLog() : [], t: performance.timeOrigin })')
+            .catch(() => ({ lines: [], t: null })))
       : null;
+    const lines = engineSnap?.lines ?? null;
     if (env.logsDir && lines) {
       fs.mkdirSync(env.logsDir, { recursive: true });
       fs.writeFileSync(path.join(env.logsDir, `${fileTag(d)}-${sc.name}.log`), `${lines.join('\n')}\n`);
     }
-    attachFailLog(out, lines);
+    attachFailLog(out, lines, { bootSched: eng?.bootSched ?? null, logOrigin: engineSnap?.t ?? null });
     if (stopped && pg) {
       out.engineStop = crash.crashed
         ? { error: crash.message, report: [] }
@@ -662,7 +662,8 @@ async function runShared(sc, repeat, d, env, sh, index, budget, nextSharedSc = n
     fs.mkdirSync(env.logsDir, { recursive: true });
     fs.writeFileSync(path.join(env.logsDir, `${fileTag(d)}-${sc.id.replace('/', '-')}.log`), `${lines.join('\n')}\n`);
   }
-  attachFailLog(out, lines);
+  attachFailLog(out, lines, { bootSched: sh.watch?.w?.bootSched ?? null, logOrigin: since?.t ?? null });
+  sh.watch?.resetBootSched?.();
   if (!sh.crashed && (stopped || needsFailLog(out))) {
     await collectLazyDiagnostics(sh.pg.page, sh.pg.cdp, env.delivery.origin, out, lines, sc.id);
   }
