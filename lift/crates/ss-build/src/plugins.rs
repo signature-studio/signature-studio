@@ -3056,6 +3056,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn oggio_is_wired_as_a_shared_helper_with_its_pinned_base() {
+        let guest = r"Shared\oggio_x64.dll";
+        let dlls = read_plugins_from(plugins_dir()).unwrap();
+        let helpers: Vec<_> = dlls.iter().filter(|d| d.guest.eq_ignore_ascii_case(guest)).collect();
+        assert_eq!(helpers.len(), 1, "expected one plugin row for {guest}");
+        let dll = helpers[0];
+        assert_eq!(dll.guest, guest);
+        assert_eq!(dll.key, "oggio.oggio_x64.dll");
+        assert!(!dll.main, "{guest} must be a helper");
+        let list = installer();
+        let (size, sha) = &list[guest];
+        assert_eq!((dll.size, &dll.sha256), (*size, sha));
+
+        let table = parse_bases(include_str!("../../../../inputs/plugin-bases.tsv")).unwrap();
+        let row = table
+            .iter()
+            .find(|r| r.content_key == dll.key)
+            .expect("missing pinned base");
+        assert_eq!(row.guest, guest);
+        assert_eq!(row.base, 0x24010000);
+    }
+
     /// Issue #2975 (PIN-03): the table a build writes is the next build's table. Its rows are the recorded ones as they were, and the row of a new
     /// image comes after them at the table's end; the next build, with that row, gives every image the base it had.
     #[test]
