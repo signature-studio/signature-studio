@@ -42,6 +42,7 @@ export const GL_OP_ACTIVE_TEXTURE = 32;
 export const GL_OP_UNPACK_ALIGNMENT = 33;
 export const GL_OP_BIND_ATTRIB_LOCATION = 34;
 export const GL_OP_CONTEXT_CREATE = 35;
+export const GL_OP_BIND_VERTEX_ARRAY = 36;
 
 const RECORD_CTX_SHIFT = 24;
 const RECORD_ARGC_SHIFT = 16;
@@ -93,6 +94,7 @@ const BUFFER = 1;
 const TEXTURE = 2;
 const SHADER = 3;
 const PROGRAM = 4;
+const VERTEX_ARRAY = 5;
 /** The texture units the guest is told of (ss_opengl.c reports them as supported and refuses any other). The page context binds and restores only these. */
 export const TEXTURE_UNITS = 8;
 const NO_DATA = 0xffffffff;
@@ -270,7 +272,12 @@ interface GlContextState {
   window: GlWindow | null;
   presented: GlWindow | null;
   objects: GlObjects;
+  /** The WebGL2 VAO of the default vertex array (name 0). */
   vao: WebGLVertexArrayObject | null;
+  /** The guest vertex arrays of the context, by name. They are not shared with other contexts (wglShareLists shares only objects). */
+  vertexArrays: Map<number, WebGLVertexArrayObject>;
+  /** The guest vertex array bound by the last GL_OP_BIND_VERTEX_ARRAY; 0 for the default one. */
+  vertexArray: number;
   arrayBuffer: number;
   program: number;
   activeTexture: number;
@@ -615,7 +622,7 @@ export class GlBridge {
     return out;
   }
 
-  /** Frees the FBO, the texture and the depth buffer of a context (its wglDeleteContext). */
+  /** Frees the FBO, the texture, the depth buffer and the vertex arrays of a context (its wglDeleteContext). */
   release(ctx: number): void {
     const st = this.contexts.get(ctx);
     if (!st) return;
@@ -626,6 +633,7 @@ export class GlBridge {
       this.gl.deleteRenderbuffer(target.depth);
     }
     if (st.vao) this.gl.deleteVertexArray(st.vao);
+    for (const vao of st.vertexArrays.values()) this.gl.deleteVertexArray(vao);
     if (--st.objects.users === 0) for (const object of st.objects.names.values()) this.deleteObject(object);
     for (const [dc, owner] of this.frontByDc) if (owner === ctx) this.frontByDc.delete(dc);
     this.contexts.delete(ctx);
@@ -656,6 +664,8 @@ export class GlBridge {
       presented: null,
       objects: { users: 1, names: new Map() },
       vao: null,
+      vertexArrays: new Map(),
+      vertexArray: 0,
       arrayBuffer: 0,
       program: 0,
       activeTexture: 0,
@@ -702,6 +712,9 @@ export class GlBridge {
         return;
       case GL_OP_BLEND_FUNC:
         st.blend = [a(0), a(1)];
+        return;
+      case GL_OP_BIND_VERTEX_ARRAY:
+        st.vertexArray = a(0);
         return;
       default:
         return;
@@ -776,10 +789,13 @@ export class GlBridge {
       gl.activeTexture(0x84c0 + unit);
       gl.bindTexture(GL_TEXTURE_2D, texture?.kind === TEXTURE ? texture.handle : null);
     };
+    // Attribute and element-buffer state is per VAO, so every such call binds the guest's current vertex array first.
     const bindVao = (): boolean => {
-      st.vao ??= gl.createVertexArray();
-      if (!st.vao) return false;
-      gl.bindVertexArray(st.vao);
+      let vao: WebGLVertexArrayObject | null | undefined;
+      if (st.vertexArray) vao = st.vertexArrays.get(st.vertexArray);
+      else vao = st.vao ??= gl.createVertexArray();
+      if (!vao) return false;
+      gl.bindVertexArray(vao);
       return true;
     };
     const obj = names.get(a(0));
@@ -798,10 +814,20 @@ export class GlBridge {
         } else if (a(0) === PROGRAM) {
           const handle = gl.createProgram();
           if (handle) names.set(id, { kind: PROGRAM, handle, attempted: false, linked: false, uniforms: new Map() });
+        } else if (a(0) === VERTEX_ARRAY) {
+          const handle = gl.createVertexArray();
+          if (handle) st.vertexArrays.set(id, handle);
         }
         break;
       }
       case GL_OP_DELETE: {
+        if (a(0) === VERTEX_ARRAY) {
+          const vao = st.vertexArrays.get(a(1));
+          if (vao) gl.deleteVertexArray(vao);
+          st.vertexArrays.delete(a(1));
+          if (st.vertexArray === a(1)) st.vertexArray = 0;
+          break;
+        }
         const object = names.get(a(1));
         if (object?.kind === a(0)) {
           this.deleteObject(object);

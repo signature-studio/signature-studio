@@ -11,6 +11,7 @@ import {
   GL_OP_CLEAR_COLOR,
   GL_OP_CONTEXT_CREATE,
   GL_OP_CONTEXT_DELETE,
+  GL_OP_BIND_VERTEX_ARRAY,
   GL_OP_DELETE,
   GL_OP_DISABLE,
   GL_OP_ENABLE,
@@ -197,6 +198,7 @@ describe('the layout is the one of lift/runtime/ss_opengl.h (read from the file)
     expect(def('SS_GL_FRAME_VERSION')).toBe(GL_FRAME_VERSION);
     expect(def('SS_GL_BATCH_WORDS')).toBe(GL_BATCH_WORDS);
     expect(def('SS_GL_OP_CONTEXT_CREATE')).toBe(GL_OP_CONTEXT_CREATE);
+    expect(def('SS_GL_OP_BIND_VERTEX_ARRAY')).toBe(GL_OP_BIND_VERTEX_ARRAY);
   });
   it('the FIFO directory and its linked batch header have matching C layouts', () => {
     expect(header.replace(/\/\*[^\n]*?\*\//g, '').replace(/\s+/g, ' ')).toContain(
@@ -661,6 +663,147 @@ it('replays programmable objects in shared namespaces, with per-context bindings
   expect(bridge.windows(9)).toHaveLength(0);
   expect(calls).toContainEqual(['deleteProgram', program]);
   expect(calls).toContainEqual(['deleteBuffer', buffer]);
+});
+
+it('applies attribute and element state to the bound guest vertex array only', () => {
+  const { gl } = recorder();
+  recordObjectState(gl);
+  const pageVao = { page: 'vao' } as unknown as WebGLVertexArrayObject;
+  const pageArray = { page: 'array' } as unknown as WebGLBuffer;
+  const buffer = { buffer: 30 } as unknown as WebGLBuffer;
+  const calls: unknown[][] = [];
+  const note =
+    (n: string) =>
+    (...v: unknown[]) => {
+      calls.push([n, ...v]);
+    };
+  let created = 0;
+  const get = gl.getParameter.bind(gl);
+  Object.assign(gl, {
+    getParameter: (p: number) => (p === 0x85b5 ? pageVao : p === 0x8894 ? pageArray : get(p)),
+    createBuffer: () => buffer,
+    deleteBuffer: note('deleteBuffer'),
+    createVertexArray: () => {
+      calls.push(['createVertexArray']);
+      return { vao: ++created } as unknown as WebGLVertexArrayObject;
+    },
+    bindVertexArray: note('bindVertexArray'),
+    deleteVertexArray: note('deleteVertexArray'),
+    bindBuffer: note('bindBuffer'),
+    vertexAttribPointer: note('vertexAttribPointer'),
+    enableVertexAttribArray: note('enableVertexAttribArray'),
+    disableVertexAttribArray: note('disableVertexAttribArray'),
+  });
+  // The page's own binding is restored after each replay: its calls are left out, as the guest's are the only ones checked here.
+  const guest = (): unknown[][] =>
+    calls.filter(([, ...v]) => !v.some((x) => x === pageVao || x === pageArray || x === undefined));
+  const bridge = new GlBridge(gl);
+  bridge.replay(
+    firstFrame([
+      ...record(1, GL_OP_NEW, 5, 20, 0),
+      ...record(1, GL_OP_NEW, 5, 21, 0),
+      ...record(1, GL_OP_NEW, 1, 30, 0),
+      ...record(1, GL_OP_BIND_VERTEX_ARRAY, 20),
+      ...record(1, GL_OP_BIND_BUFFER, 0x8892, 30),
+      ...record(1, GL_OP_ATTRIB_POINTER, 0, 3, 0x1406, 0, 12, 0),
+      ...record(1, GL_OP_ATTRIB_ENABLE, 0, 1),
+      ...record(1, GL_OP_BIND_VERTEX_ARRAY, 21),
+      ...record(1, GL_OP_ATTRIB_ENABLE, 1, 1),
+      ...record(1, GL_OP_BIND_BUFFER, 0x8893, 30),
+      ...record(1, GL_OP_BIND_VERTEX_ARRAY, 0),
+      ...record(1, GL_OP_ATTRIB_ENABLE, 2, 0),
+      ...record(1, GL_OP_DELETE, 5, 21),
+    ]),
+  );
+  expect(guest()).toEqual([
+    ['createVertexArray'],
+    ['createVertexArray'],
+    ['bindVertexArray', { vao: 1 }],
+    ['bindBuffer', 0x8892, buffer],
+    ['vertexAttribPointer', 0, 3, 0x1406, false, 12, 0],
+    ['bindVertexArray', { vao: 1 }],
+    ['enableVertexAttribArray', 0],
+    ['bindVertexArray', { vao: 2 }],
+    ['enableVertexAttribArray', 1],
+    ['bindVertexArray', { vao: 2 }],
+    ['bindBuffer', 0x8893, buffer],
+    ['createVertexArray'],
+    ['bindVertexArray', { vao: 3 }],
+    ['disableVertexAttribArray', 2],
+    ['deleteVertexArray', { vao: 2 }],
+  ]);
+  calls.length = 0;
+  bridge.release(1);
+  expect(guest()).toEqual([
+    ['deleteVertexArray', { vao: 3 }],
+    ['deleteVertexArray', { vao: 1 }],
+    ['deleteBuffer', buffer],
+  ]);
+});
+
+it('a checkpoint restores each guest vertex array with its own attribute and element state, and not a deleted one', () => {
+  const { gl } = recorder();
+  recordObjectState(gl);
+  type Named = { name: string };
+  let bound: Named | null = null;
+  let arrays = 0;
+  let buffers = 0;
+  const calls: unknown[][] = [];
+  Object.assign(gl, {
+    createBuffer: () => ({ name: `buf${++buffers}` }),
+    createVertexArray: () => ({ name: `vao${++arrays}` }),
+    deleteVertexArray: (vao: Named) => calls.push(['deleteVertexArray', vao.name]),
+    bindVertexArray: (vao: Named | null | undefined) => {
+      bound = vao ?? null;
+    },
+    vertexAttribPointer: (index: number, size: number) => calls.push(['vertexAttribPointer', bound?.name, index, size]),
+    enableVertexAttribArray: (index: number) => calls.push(['enableVertexAttribArray', bound?.name, index]),
+    bindBuffer: (target: number, buffer: Named | null) => {
+      if (target === 0x8893) calls.push(['elementBuffer', bound?.name, buffer?.name]);
+    },
+  });
+  const bridge = new GlBridge(gl);
+  const recovery = new GlRecovery();
+  const frame = firstFrame([
+    ...record(1, GL_OP_NEW, 5, 20, 0),
+    ...record(1, GL_OP_NEW, 5, 21, 0),
+    ...record(1, GL_OP_NEW, 1, 30, 0),
+    ...record(1, GL_OP_NEW, 1, 31, 0),
+    ...record(1, GL_OP_BIND_VERTEX_ARRAY, 20),
+    ...record(1, GL_OP_BIND_BUFFER, 0x8892, 30),
+    ...record(1, GL_OP_ATTRIB_POINTER, 0, 3, 0x1406, 0, 12, 0),
+    ...record(1, GL_OP_ATTRIB_ENABLE, 0, 1),
+    ...record(1, GL_OP_BIND_BUFFER, 0x8893, 30),
+    ...record(1, GL_OP_BIND_VERTEX_ARRAY, 21),
+    ...record(1, GL_OP_BIND_BUFFER, 0x8892, 31),
+    ...record(1, GL_OP_ATTRIB_POINTER, 1, 2, 0x1406, 0, 8, 0),
+    ...record(1, GL_OP_ATTRIB_ENABLE, 1, 1),
+    ...record(1, GL_OP_BIND_BUFFER, 0x8893, 31),
+    ...record(1, GL_OP_DELETE, 5, 21),
+  ]);
+  bridge.replay(frame);
+  recovery.capture(frame);
+  expect(calls).toEqual([
+    ['vertexAttribPointer', 'vao1', 0, 3],
+    ['enableVertexAttribArray', 'vao1', 0],
+    ['elementBuffer', 'vao1', 'buf1'],
+    ['vertexAttribPointer', 'vao2', 1, 2],
+    ['enableVertexAttribArray', 'vao2', 1],
+    ['elementBuffer', 'vao2', 'buf2'],
+    ['deleteVertexArray', 'vao2'],
+  ]);
+  calls.length = 0;
+  const restored = new GlBridge(gl);
+  recovery.restore(restored);
+  expect(calls).toEqual([
+    ['vertexAttribPointer', 'vao3', 0, 3],
+    ['enableVertexAttribArray', 'vao3', 0],
+    ['elementBuffer', 'vao3', 'buf3'],
+  ]);
+  // VAO 21 was bound when it was deleted, so the bridge is bound to the default array (created here as vao4), not to VAO 20.
+  calls.length = 0;
+  restored.replay(glFrame(record(1, GL_OP_ATTRIB_ENABLE, 2, 1)));
+  expect(calls).toEqual([['enableVertexAttribArray', 'vao4', 2]]);
 });
 
 it('binds only the array and element buffer targets, so the page keeps its other buffer bindings', () => {

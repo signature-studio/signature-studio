@@ -18965,6 +18965,151 @@ static void suite_programmable(void) {
     CHECK(a[1] == 0 && a[2] == 3);
 }
 
+static void suite_vertex_array(void) {
+    static const uint32_t want[] = {
+        0x01000023u,
+        0x0102000Au, 0x1000u, 0u,
+        0x0103000Du, 5u, 1u, 0u,
+        0x0103000Du, 5u, 2u, 0u,
+        0x0103000Du, 5u, 3u, 0u,
+        0x0103000Du, 1u, 4u, 0u,
+        0x0102000Fu, 0x8892u, 4u,
+        0x01010024u, 2u,
+        0x0106001Cu, 0u, 3u, 0x1406u, 0u, 12u, 0u,
+        0x0102001Du, 0u, 1u,
+        0x01010024u, 0u,
+        0x0102000Eu, 5u, 2u,
+        0x01010024u, 3u,
+        0x0102000Eu, 5u, 3u,
+        0x0103000Du, 1u, 5u, 0u,
+        0x01010024u, 1u,
+        0x0102000Fu, 0x8893u, 5u,
+        0x01010024u, 0u,
+        0x0102000Fu, 0x8893u, 0u,
+        0x01010024u, 1u,
+        0x0103000Du, 4u, 6u, 0u,
+        0x01010015u, 6u,
+        0x0104001Fu, 4u, 3u, 0x1403u, 8u,
+        0x0102000Eu, 1u, 5u,
+        0x01000008u,
+    };
+    static uint32_t names[3], buffer, ibo, prog, values[1], junk[2] = {0u, 999u};
+    uint64_t stack[10] = {0};
+    const ss_gl_frame *f;
+    uint64_t c1;
+    size_t i;
+
+    set_pfd();
+    make_dc(DC1);
+    c1 = make_ctx(DC1);
+    CHECK(make_current(DC1, c1) == 1);
+
+    args((uint64_t)-1, (uintptr_t)names, 0, 0);
+    ss_imp_glGenVertexArrays();
+    CHECK(get_error() == GL_INVALID_VALUE_ && names[0] == 0u);
+    args(3, (uintptr_t)names, 0, 0);
+    ss_imp_glGenVertexArrays();
+    CHECK(get_error() == 0u && names[0] == 1u && names[1] == 2u && names[2] == 3u);
+
+    args(names[0], 0, 0, 0);
+    ss_imp_glIsVertexArray();
+    CHECK(R[0] == 0u);
+    args(0x12345u, 0, 0, 0);
+    ss_imp_glBindVertexArray();
+    CHECK(get_error() == 0x0502u);
+    args(1, (uintptr_t)&buffer, 0, 0);
+    ss_imp_glGenBuffers();
+    args(0x8892u, buffer, 0, 0);
+    ss_imp_glBindBuffer();
+
+    args(names[1], 0, 0, 0);
+    ss_imp_glBindVertexArray();
+    CHECK(get_error() == 0u);
+    args(names[1], 0, 0, 0);
+    ss_imp_glIsVertexArray();
+    CHECK(R[0] == 1u);
+    args(0x85B5u, (uintptr_t)values, 0, 0);
+    ss_imp_glGetIntegerv();
+    CHECK(values[0] == names[1]);
+    args(0, 3, 0x1406u, 0);
+    R[4] = (uintptr_t)stack;
+    stack[5] = 12;
+    stack[6] = 0;
+    ss_imp_glVertexAttribPointer();
+    args(0, 0, 0, 0);
+    ss_imp_glEnableVertexAttribArray();
+    CHECK(get_error() == 0u);
+
+    args(0, 0, 0, 0);
+    ss_imp_glBindVertexArray();
+    args(0x85B5u, (uintptr_t)values, 0, 0);
+    ss_imp_glGetIntegerv();
+    CHECK(values[0] == 0u);
+    args(2, (uintptr_t)junk, 0, 0);
+    ss_imp_glDeleteVertexArrays();
+    CHECK(get_error() == 0u);
+    args(1, (uintptr_t)&names[1], 0, 0);
+    ss_imp_glDeleteVertexArrays();
+    CHECK(get_error() == 0u);
+    args(names[1], 0, 0, 0);
+    ss_imp_glBindVertexArray();
+    CHECK(get_error() == 0x0502u);
+    args(names[1], 0, 0, 0);
+    ss_imp_glIsVertexArray();
+    CHECK(R[0] == 0u);
+
+    args(names[2], 0, 0, 0);
+    ss_imp_glBindVertexArray();
+    CHECK(get_error() == 0u);
+    args(1, (uintptr_t)&names[2], 0, 0);
+    ss_imp_glDeleteVertexArrays();
+    args(0x85B5u, (uintptr_t)values, 0, 0);
+    ss_imp_glGetIntegerv();
+    CHECK(values[0] == 0u && get_error() == 0u);
+
+    /* The element array binding belongs to the bound array: names[0] keeps its element buffer across a switch to the default array and back,
+     * a draw needs it on the bound array, and deleting the buffer clears it on every array */
+    args(1, (uintptr_t)&ibo, 0, 0);
+    ss_imp_glGenBuffers();
+    args(names[0], 0, 0, 0);
+    ss_imp_glBindVertexArray();
+    args(0x8893u, ibo, 0, 0);
+    ss_imp_glBindBuffer();
+    args(0, 0, 0, 0);
+    ss_imp_glBindVertexArray();
+    args(0x8895u, (uintptr_t)values, 0, 0);
+    ss_imp_glGetIntegerv();
+    CHECK(values[0] == 0u);
+    args(0x8893u, 0, 0, 0);
+    ss_imp_glBindBuffer();
+    args(names[0], 0, 0, 0);
+    ss_imp_glBindVertexArray();
+    args(0x8895u, (uintptr_t)values, 0, 0);
+    ss_imp_glGetIntegerv();
+    CHECK(values[0] == ibo && get_error() == 0u);
+    ss_imp_glCreateProgram();
+    prog = (uint32_t)R[0];
+    args(prog, 0, 0, 0);
+    ss_imp_glUseProgram();
+    args(4, 3, 0x1403u, 8);
+    ss_imp_glDrawElements();
+    CHECK(get_error() == 0u);
+    args(1, (uintptr_t)&ibo, 0, 0);
+    ss_imp_glDeleteBuffers();
+    args(0x8895u, (uintptr_t)values, 0, 0);
+    ss_imp_glGetIntegerv();
+    CHECK(values[0] == 0u);
+    args(4, 3, 0x1403u, 8);
+    ss_imp_glDrawElements();
+    CHECK(get_error() == 0x0502u);
+
+    CHECK(swap(DC1) == 1u);
+    f = ss_gl_frame_state();
+    CHECK(f->words == sizeof want / sizeof want[0]);
+    for (i = 0; i < sizeof want / sizeof want[0]; i++) CHECK(f->ring[i] == want[i]);
+    printf("ok vertex-array\n");
+}
+
 int main(int argc, char **argv) {
     const char *suite = argc > 1 ? argv[1] : "";
     if (strcmp(suite, "lifecycle") == 0) suite_lifecycle();
@@ -18983,6 +19128,7 @@ int main(int argc, char **argv) {
     else if (strcmp(suite, "lease-budget") == 0) suite_lease_budget();
     else if (strcmp(suite, "stall") == 0) suite_stall();
     else if (strcmp(suite, "thread-exit") == 0) suite_thread_exit();
+    else if (strcmp(suite, "vertex-array") == 0) suite_vertex_array();
     else return 2;
     return 0;
 }
@@ -19108,6 +19254,11 @@ fn opengl_frames_stay_intact_while_the_reader_stalls_until_the_backlog_fails() {
 #[test]
 fn opengl_a_thread_that_ends_releases_its_context_and_owner_for_the_next_thread_in_its_slot() {
     run_opengl_suite("thread-exit");
+}
+
+#[test]
+fn opengl_vertex_array_objects_are_generated_bound_and_deleted_per_context() {
+    run_opengl_suite("vertex-array");
 }
 
 #[test]
