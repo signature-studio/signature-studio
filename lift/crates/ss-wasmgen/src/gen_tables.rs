@@ -114,9 +114,18 @@ fn inspect_pe(pe_filename: String, bytes: &[u8], args: &[String]) -> Result<ModM
     let base = pe.optional.image_base;
     let size_of_image = pe.optional.size_of_image as u64;
     let mut hooks = Vec::new();
-    for p in flag_values(args, "--hook-points") {
-        let t = fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?;
+    let hook_files = flag_values(args, "--hook-points");
+    for p in &hook_files {
+        let t = fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
         hooks.extend(ss_wasmgen::hooks::parse_hook_points(&t, &pe).map_err(|e| format!("{pe_filename} ({p}): {e}"))?);
+    }
+    if !hook_files.is_empty() {
+        let explicit: Vec<u64> = hooks.iter().map(|h: &ss_wasmgen::hooks::HookPoint| h.va).collect();
+        // The table names the candidates that the engine build guards (`SHIPPING`, the mode of hybrid.cmd): the same set as its compile gets.
+        hooks.extend(
+            ss_wasmgen::hooks::generic_hook_candidates(&pe, &explicit, ss_wasmgen::hooks::SHIPPING)
+                .map_err(|e| format!("{pe_filename} (hook candidates): {e}"))?,
+        );
     }
     let mut swaps = Vec::new();
     for p in flag_values(args, "--swap-entries") {

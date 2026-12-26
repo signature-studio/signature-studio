@@ -89,6 +89,9 @@ pub struct Config {
     pub hle_entries: Vec<(u64, String)>,
     /// Inline hook points (`va -> orig5` bytes): entry wrapper calls `c.ss_hook_target(va, orig5)` and tail-dispatches if non-zero.
     pub hook_points: Vec<(u64, u64)>,
+    /// Generic hook candidates (issue #3365, `hooks::generic_hook_candidates` with `guard_mode`): `va -> orig5` of the `.pdata` function starts that this module
+    /// generates. Each one is an entry of its own and gets the entry guard of `hook_points`. They force nothing (no keep-stack, no external ABI, no C entry).
+    pub hook_candidates: Vec<(u64, u64)>,
     /// Call-site memory overrides (`va -> SiteOverride`): emits `c.ss_site_store32(...)` immediately before the instruction.
     pub site_overrides: Vec<hooks::SiteOverride>,
     /// Pruned function entries (`--prune-list` non-`U` rows): body not decoded, stub calls `c.ss_prune_stop(va); unreachable`.
@@ -99,6 +102,17 @@ pub struct Config {
 
 /// Decision 0185, 0243: the cost limit (bytes of code x locals) of the lists of the hybrid. The lists of the shipped hybrid were made with 30,000,000 and 50,000,000 is the limit of the 3,879-function list: all of its functions are below it. Decision 0264 (mt3z): 75,000,000. With the flag-definition locals shared (locshare.rs) the Liftoff memory of a large function no longer follows bytes x locals (Blend2D f_4776f60, 1.27 MB: 954 MB with 892 locals, 44 MB with 48; node, eager Liftoff compile), so the product is no longer the quantity the 50,000,000 was chosen against; the functions between 50 and 75 million after the sharing are f_4776f60 (60.4 million) and five dsp functions (68-71 million) that no run executes.
 pub const MAX_FN_COST: u64 = 75_000_000;
+
+impl Config {
+    /// The hook configuration of this module (`hooks::GuardMode`): the generic hook candidates are made with it (Issue #3365).
+    pub fn guard_mode(&self) -> hooks::GuardMode<'_> {
+        hooks::GuardMode {
+            hybrid: self.hybrid_r.is_some() && self.c_imports.is_some(),
+            interp_fallback: self.interp_fallback,
+            hybrid_only: self.hybrid_only.as_ref(),
+        }
+    }
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -129,6 +143,7 @@ impl Default for Config {
             swap_entries: Vec::new(),
             hle_entries: Vec::new(),
             hook_points: Vec::new(),
+            hook_candidates: Vec::new(),
             site_overrides: Vec::new(),
             prune_vas: BTreeSet::new(),
             prune_unresolved: BTreeSet::new(),
@@ -201,6 +216,8 @@ pub struct Compiled {
     pub wasm: Vec<u8>,
     pub report: Report,
     pub fidx: BTreeMap<u64, u32>,
+    /// The hook candidates (`Config::hook_candidates`) whose entry carries the entry guard in this module (issue #3365). The others are left out, without an error.
+    pub guarded_hook_candidates: Vec<u64>,
 }
 
 struct F {
@@ -888,7 +905,14 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     let swap_map: HashMap<u64, String> = conf.swap_entries.iter().cloned().collect();
     let swap_set: BTreeSet<u64> = swap_map.keys().copied().collect();
     let hle_map: HashMap<u64, String> = conf.hle_entries.iter().cloned().collect();
-    let hook_map: HashMap<u64, u64> = conf.hook_points.iter().copied().collect();
+    // Issue #3365: a candidate can be guarded only in a hybrid module with C imports (`ss_hook_target` is imported there); elsewhere there is none.
+    let candidates: &[(u64, u64)] = if conf.guard_mode().hybrid {
+        &conf.hook_candidates
+    } else {
+        &[]
+    };
+    let hook_map: HashMap<u64, u64> = conf.hook_points.iter().chain(candidates.iter()).copied().collect();
+    let explicit_hooks: BTreeSet<u64> = conf.hook_points.iter().map(|&(v, _)| v).collect();
     let site_ov_map: HashMap<u64, hooks::SiteOverride> =
         conf.site_overrides.iter().map(|s| (s.va, s.clone())).collect();
     let seh_landings = seh_landings_of(&pe, conf)?;
@@ -896,7 +920,9 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
     let mut all_extra: Vec<u64> = extra.to_vec();
     all_extra.extend(seh_entries.iter().copied());
     all_extra.extend(seh_landings.landing_vas());
-    all_extra.extend(hook_map.keys().copied());
+    all_extra.extend(explicit_hooks.iter().copied());
+    // Issue #3365: a generic candidate is an entry of its own, so that the module generates it (and guards it) with or without `--pdata`
+    all_extra.extend(candidates.iter().map(|&(v, _)| v));
     all_extra.extend(hle_map.keys().copied());
     let a = if swap_set.is_empty() && conf.prune_vas.is_empty() && conf.prune_unresolved.is_empty() {
         ss_decode::analyze_with_options(&pe, &all_extra, specs, &ss_decode::Options::default())?
@@ -1118,10 +1144,12 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         use iced_x86::{Mnemonic as M, OpKind, Register};
         let mut inline_targets: HashMap<u64, ir::Fun> = HashMap::new();
         for (&t, f) in &funs {
-            if !f
-                .err
-                .as_deref()
-                .is_some_and(|e| e.starts_with("reads a flag that is live into the function"))
+            // a hook point (explicit or generic, #3365) keeps its entry: an inlined copy would run without the entry guard
+            if hook_map.contains_key(&t)
+                || !f
+                    .err
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("reads a flag that is live into the function"))
             {
                 continue;
             }
@@ -1545,12 +1573,12 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         .map(|(&k, _)| k)
         .collect();
     let mut force_keep_stack: HashSet<u64> = setjmp_callers.clone();
-    force_keep_stack.extend(hook_map.keys().copied());
+    force_keep_stack.extend(explicit_hooks.iter().copied());
     force_keep_stack.extend(hle_map.keys().copied());
-    let mut force_abi_ext: HashSet<u64> = hook_map.keys().copied().collect();
+    let mut force_abi_ext: HashSet<u64> = explicit_hooks.iter().copied().collect();
     force_abi_ext.extend(hle_map.keys().copied());
     extra_called_from_c.extend(seh_entries.iter().copied());
-    extra_called_from_c.extend(hook_map.keys().copied());
+    extra_called_from_c.extend(explicit_hooks.iter().copied());
     extra_called_from_c.extend(hle_map.keys().copied());
     extra_called_from_c.extend(setjmp_landings.iter().copied());
     if hybrid {
@@ -2327,15 +2355,14 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
                 continue;
             }
             let mut c = Code::new();
+            let mut locals = Vec::new();
+            if let Some(&orig5) = hook_map.get(&k) {
+                locals.push((1, Ty::I64));
+                emit_hook_guard(&mut c, k, orig5, hook_target, c_dispatch, 0);
+            }
             c.i64_const(k as i64);
             c.call(seh_run);
-            let idx = module.add_func(
-                void_ft.clone(),
-                Body {
-                    locals: vec![],
-                    code: c,
-                },
-            );
+            let idx = module.add_func(void_ft.clone(), Body { locals, code: c });
             if conf.names {
                 module.names.push((idx, format!("f_{k:x}")));
             }
@@ -2346,17 +2373,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
             let mut locals = Vec::new();
             if let Some(&orig5) = hook_map.get(&k) {
                 locals.push((1, Ty::I64));
-                c.i64_const(k as i64);
-                c.i64_const(orig5 as i64);
-                c.call(hook_target);
-                c.local_tee(0);
-                c.i64_const(0);
-                c.i64_ne();
-                c.if_();
-                c.local_get(0);
-                c.call(c_dispatch);
-                c.return_();
-                c.end();
+                emit_hook_guard(&mut c, k, orig5, hook_target, c_dispatch, 0);
             }
             if let Some(&hle_fn) = hle_imps.get(&k) {
                 c.call(hle_fn);
@@ -2375,6 +2392,30 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
                 ext_idx.insert(k, idx);
             }
         }
+        // Issue #3365: a hook point whose entry is an import of the C path, a swap or a pruned stub gets the entry guard in front of that stub (the
+        // interp stubs, the SEH stubs and the closed wrappers below have it already). The table of `ss_hook_register` names every hook point, so each one is guarded.
+        let mut unguarded: Vec<u64> = hook_map
+            .keys()
+            .copied()
+            .filter(|k| ext_idx.contains_key(k) && !interp_stubs.contains_key(k) && !seh_entries.contains(k))
+            .collect();
+        unguarded.sort_unstable();
+        for k in unguarded {
+            let mut c = Code::new();
+            emit_hook_guard(&mut c, k, hook_map[&k], hook_target, c_dispatch, 0);
+            c.call(ext_idx[&k]);
+            let idx = module.add_func(
+                void_ft.clone(),
+                Body {
+                    locals: vec![(1, Ty::I64)],
+                    code: c,
+                },
+            );
+            if conf.names {
+                module.names.push((idx, format!("f_{k:x}")));
+            }
+            ext_idx.insert(k, idx);
+        }
         // Pre-emit wrappers for compiled non-SEH hook/HLE entries using their known post-stub body indices.
         let hook_hle_compiled: Vec<(usize, u64)> = closed
             .iter()
@@ -2392,6 +2433,13 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
             ext_idx.insert(k, idx);
         }
     }
+    // Issue #3365: a hook point has a guarded wrapper in `ext_idx` (every branch above that emits one for a hook point adds it there), so a candidate without
+    // one is not generated or not guarded here, and it is left out.
+    let guarded_hook_candidates: Vec<u64> = candidates
+        .iter()
+        .map(|&(va, _)| va)
+        .filter(|va| ext_idx.contains_key(va))
+        .collect();
     let n_helpers = module.funcs.len() as u32;
     let base_idx = module.n_imported_funcs + n_helpers;
     let mut body_fidx: HashMap<u64, u32> = HashMap::new();
@@ -2511,7 +2559,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
                     *rep.stats.by_mnemonic.entry(m).or_insert(0) += n;
                 }
                 let idx = module.add_func(sigs[&k].func_type(), b);
-                debug_assert_eq!(idx, fidx[&k]);
+                debug_assert_eq!(idx, body_fidx[&k]);
                 if conf.names {
                     module.names.push((idx, format!("f_{k:x}")));
                 }
@@ -3043,7 +3091,40 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[ss_decode::Spec], conf: &Con
         wasm,
         report: rep,
         fidx: fidx_out,
+        guarded_hook_candidates,
     })
+}
+
+/// The entry guard of an inline hook point (decision 0105): while the 5 bytes at `k` are `orig5`, the entry goes on. Otherwise `ss_hook_target`
+/// gives the target of the guest's `jmp rel32` (or stops the run on any other change), and the entry tail-dispatches there. For `k` below 4 GiB
+/// the change is tested in wasm: the guest image is in the linear memory at its address (as `ss_ld` reads it), so the normal path calls no import.
+fn emit_hook_guard(c: &mut Code, k: u64, orig5: u64, hook_target: u32, c_dispatch: u32, tmp: u32) {
+    let call = |c: &mut Code| {
+        c.i64_const(k as i64);
+        c.i64_const(orig5 as i64);
+        c.call(hook_target);
+        c.local_tee(tmp);
+        c.i64_const(0);
+        c.i64_ne();
+        c.if_();
+        c.local_get(tmp);
+        c.call(c_dispatch);
+        c.return_();
+        c.end();
+    };
+    if k >> 32 != 0 {
+        call(c);
+        return;
+    }
+    c.i32_const(k as u32 as i32);
+    c.i64_load(0);
+    c.i64_const(0xff_ffff_ffff);
+    c.i64_and();
+    c.i64_const(orig5 as i64);
+    c.i64_ne();
+    c.if_();
+    call(c);
+    c.end();
 }
 
 /// Emits a `() -> ()` wrapper loading `R[]` -> `body_idx` -> storing `R[]`, with optional hook-point and HLE entry guards.
@@ -3071,17 +3152,7 @@ fn emit_body_wrapper(
     let tb = total_i64;
     let mut c = Code::new();
     if let Some((orig5, hook_target, c_dispatch)) = hook {
-        c.i64_const(k as i64);
-        c.i64_const(orig5 as i64);
-        c.call(hook_target);
-        c.local_tee(hk_local);
-        c.i64_const(0);
-        c.i64_ne();
-        c.if_();
-        c.local_get(hk_local);
-        c.call(c_dispatch);
-        c.return_();
-        c.end();
+        emit_hook_guard(&mut c, k, orig5, hook_target, c_dispatch, hk_local);
     }
     if let Some(hle_fn) = hle_imp {
         c.call(hle_fn);
