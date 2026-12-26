@@ -127,6 +127,37 @@ describe('extractZip (a failed write and its cleanup)', () => {
     expect((err as Error).message).toMatch(/\/out could not be removed/);
   });
 
+  it('a write the browser refuses is reported on the result (refused) and the rest of the zip still unpacks (WEB-07)', async () => {
+    const root = new Listing();
+    const fs = new OpfsFs(root as unknown as FileSystemDirectoryHandle);
+    const zip = makeZip([
+      { name: Buffer.from('bad.bin'), data: Buffer.alloc(30, 1), method: 0 },
+      { name: Buffer.from('good.bin'), data: Buffer.alloc(30, 2), method: 0 },
+    ]);
+    const blob = blobOf(zip);
+    const plan = await planZip(blob, { ...ZIP_LIMITS, unpackedBytes: 1000 });
+    const real = fs.write.bind(fs);
+    vi.spyOn(fs, 'write').mockImplementation((p: string, data, onBytes) =>
+      p === '/out/bad.bin' ? Promise.reject(domError('QuotaExceededError')) : real(p, data, onBytes),
+    );
+    const r = await extractZip(ctxOf(fs), '/out', blob, plan);
+    expect(r.refused).toMatch(/^QuotaExceededError/);
+    expect(r.written).toBe(1);
+    expect(r.failed.map((f) => f.path)).toEqual(['bad.bin']);
+    expect((await fs.read('/out/good.bin')).size).toBe(30);
+  });
+
+  it('a damaged entry is not a refusal by the browser: the result carries no refused reason', async () => {
+    const root = new Listing();
+    const fs = new OpfsFs(root as unknown as FileSystemDirectoryHandle);
+    const zip = makeZip([{ name: Buffer.from('bad.bin'), data: Buffer.alloc(30, 1), method: 0 }]);
+    const lied = blobOf(lieAboutSize(zip, 0, 50));
+    const plan = await planZip(lied, { ...ZIP_LIMITS, unpackedBytes: 1000 });
+    const r = await extractZip(ctxOf(fs), '/out', lied, plan);
+    expect(r.failed).toHaveLength(1);
+    expect(r).not.toHaveProperty('refused');
+  });
+
   it('a partial file that was never written has nothing to remove: it is not reported as a stuck file', async () => {
     const root = new Listing();
     const fs = new OpfsFs(root as unknown as FileSystemDirectoryHandle);

@@ -56,6 +56,14 @@ export function describeError(e: unknown): string {
   return `${n ?? 'Error'}: ${m}`;
 }
 
+/** a write the browser refused for storage reasons (no room, a file in use, no permission), as opposed to a name or a content problem */
+export function refusedByBrowser(e: unknown): boolean {
+  const n = (e as { name?: string })?.name;
+  return (
+    n === 'QuotaExceededError' || n === 'NoModificationAllowedError' || n === 'NotAllowedError' || n === 'SecurityError'
+  );
+}
+
 /** where the page's files live: always the browser's persistent OPFS (no ramfs fallback). `leftover` names the probe file the check could not remove: the storage works, so it is reported, not a failure (ADR-010). */
 export interface StorageRoot {
   root: Dir;
