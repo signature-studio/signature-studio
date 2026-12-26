@@ -33,10 +33,20 @@ int ss_js_xmod_wait(void);
 /* The cooperative Worker must dispatch pthread OPFS calls even while waiting on a guest lock or join. */
 int ss_js_coop_futex_wait(uint32_t *addr, uint32_t expected, int64_t timeout_ns);
 
+/* The contended wait of an internal lock (ss_spin_lock, ss_futex.h): a synchronous hardware wait that never suspends the JSPI stack, on the cooperative Worker too. Boundary:
+ * an internal lock is held only for a short table access and never across a guest wait or an event-loop wait of Worker #1, so the wait here ends when the holder
+ * releases it. A guest wait is ss_futex_wait32 below, and it is the only wait that may suspend the cooperative Worker. */
+int ss_futex_wait32_sync(uint32_t *addr, uint32_t expected, int64_t timeout_ns)
+{
+    return __builtin_wasm_memory_atomic_wait32((int *)addr, (int)expected, timeout_ns);
+}
+
+/* A guest wait (the futex of a Windows wait, of a critical section or of a join). The cooperative Worker suspends its JSPI stack here, because it must still dispatch
+ * the OPFS calls of pthreads while the guest waits (ss_js_coop_futex_wait); an OS worker blocks in the hardware wait. */
 int ss_futex_wait32(uint32_t *addr, uint32_t expected, int64_t timeout_ns)
 {
     if (!ss_is_os_worker) return ss_js_coop_futex_wait(addr, expected, timeout_ns);
-    return __builtin_wasm_memory_atomic_wait32((int *)addr, (int)expected, timeout_ns);
+    return ss_futex_wait32_sync(addr, expected, timeout_ns);
 }
 
 int ss_futex_notify(uint32_t *addr, uint32_t count)
