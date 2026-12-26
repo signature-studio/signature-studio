@@ -19,6 +19,7 @@
 
 pub mod adjustor;
 pub mod coderefs;
+pub mod cxx_eh;
 pub mod indirect;
 pub mod jumptab;
 pub mod relocseeds;
