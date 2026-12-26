@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // tools/harness/doc-lint.mjs [--changed-against BASE [--head HEAD]] [--bin PATH] [--list] [--advisory] [--packages] [files...]
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -87,27 +87,23 @@ function main(argv) {
 
   let tempRoot = null;
   let lintPaths = targets;
-  try {
-    if (fromRef) {
-      const mat = materializeFromRef(head, targets);
-      tempRoot = mat.root;
-      lintPaths = mat.paths;
-    }
-    const res = spawnSync(bin, ['--config', CONFIG_PATH, ...lintPaths], {
-      encoding: 'utf8',
-      maxBuffer: 16 * 1024 * 1024,
-    });
-    if (res.error) {
-      process.stderr.write(`doc-lint: failed to run ${bin}: ${res.error.message}\n`);
-      return advisory ? 0 : 2;
-    }
-    const cleanOut = tempRoot ? (res.stdout || '').replaceAll(`${tempRoot}/`, '') : res.stdout || '';
-    if (cleanOut) process.stdout.write(cleanOut);
-    if (res.stderr) process.stderr.write(res.stderr);
-    return advisory ? 0 : (res.status ?? 1);
-  } finally {
-    if (tempRoot) rmSync(tempRoot, { recursive: true, force: true });
+  if (fromRef) {
+    const mat = materializeFromRef(head, targets);
+    tempRoot = mat.root;
+    lintPaths = mat.paths;
   }
+  const res = spawnSync(bin, ['--config', CONFIG_PATH, ...lintPaths], {
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (res.error) {
+    process.stderr.write(`doc-lint: failed to run ${bin}: ${res.error.message}\n`);
+    return advisory ? 0 : 2;
+  }
+  const cleanOut = tempRoot ? (res.stdout || '').replaceAll(`${tempRoot}/`, '') : res.stdout || '';
+  if (cleanOut) process.stdout.write(cleanOut);
+  if (res.stderr) process.stderr.write(res.stderr);
+  return advisory ? 0 : (res.status ?? 1);
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);

@@ -382,14 +382,12 @@ post_comment_idempotent() {
           and ((.body // "") | startswith("<!-- harness-v3:report ") and contains("\"idempotency_key\":\"" + $key + "\""))
         )
       ' >/dev/null <<<"$existing"; then
-        rm -f "$tmp" "$err"
         return 0
       fi
     fi
     : > "$tmp"
     : > "$err"
     if gh api -X POST "repos/$GH_REPO/issues/$issue_num/comments" -f body="$body" -i > "$tmp" 2> "$err"; then
-      rm -f "$tmp" "$err"
       return 0
     fi
     read -r action delay status <<<"$(gh_classify_failure "$tmp" "$err" "$base_delay")"
@@ -419,11 +417,9 @@ post_comment_idempotent() {
         and ((.body // "") | startswith("<!-- harness-v3:report ") and contains("\"idempotency_key\":\"" + $key + "\""))
       )
     ' >/dev/null <<<"$existing"; then
-      rm -f "$tmp" "$err"
       return 0
     fi
   fi
-  rm -f "$tmp" "$err"
   gh api -X POST "repos/$GH_REPO/issues/$issue_num/comments" -f body="$body" >/dev/null
 }
 

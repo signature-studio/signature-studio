@@ -149,7 +149,6 @@ fi
 
 : "${RUNNER_TEMP:?RUNNER_TEMP required}"
 shim_dir="$RUNNER_TEMP/local-aws-shim"
-trap 'rm -rf "$shim_dir"' EXIT
 
 fl_file=${FL_INSTALLER_FILE:-}
 ext_dir=${VERIFIED_EXT_DIR:-lift/out-app/external}
@@ -231,4 +230,3 @@ if [ "$ext_hit" != "true" ]; then
   done < "$ext_list"
   PATH="$shim_dir:$PATH" VERIFIED_FL_SRC="$src" VERIFIED_FL_FILE="$fl_file" VERIFIED_FL_KEY="$fl_key" VERIFIED_EXT_DIR="$ext_dir" VERIFIED_EXT_LIST="$ext_list" VERIFIED_LOCK_FILE="$lock_file" lift/target/release/ss-build external
 fi
-rm -rf "$shim_dir"

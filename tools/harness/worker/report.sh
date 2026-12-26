@@ -16,7 +16,6 @@ harness_dir=$(cd "$script_dir/.." && pwd)
 
 dl_dir="${DOWNLOAD_DIR:-$RUNNER_TEMP/dl}"
 art_dir="${ARTIFACT_DIR:-$RUNNER_TEMP/artifacts}"
-rm -rf "$art_dir"
 mkdir -p "$art_dir"
 
 copy_if_regular() {

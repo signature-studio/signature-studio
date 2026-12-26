@@ -3,8 +3,7 @@
 # from it, and pin its SHA plus the SHA-256 digests of the trusted lock/harness files consumed by later steps.
 # outputs ($GITHUB_OUTPUT): run-engine-assets.sh --keys outputs, sha, lock_sha, ext_sha, assets_sha, res_sha, place_sha
 set -euo pipefail
-tm="$RUNNER_TEMP/trusted-main-dep-keys"
-trap 'bash tools/harness/setup-trusted-ref.sh cleanup "$tm"' EXIT
+tm="$RUNNER_TEMP/trusted-main-dep-keys-$$-$RANDOM"
 sha=$(bash tools/harness/setup-trusted-ref.sh create "$tm")
 bash "$tm/tools/harness/run-engine-assets.sh" --keys "$tm/ci/artifacts.lock" "$tm/ci/external-installers.txt" \
   ci/plugin-builtin-prefixes.txt lift/plugins >> "$GITHUB_OUTPUT"

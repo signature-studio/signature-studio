@@ -99,18 +99,18 @@ ran=0
 op_pid=""
 diag_ok=0
 agent_ok=false
-cleanup() {
+finalize_worker() {
   export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   if [ -n "$op_pid" ]; then
     kill -KILL -- "-$op_pid" 2>/dev/null || true
     [ "$rc" = "0" ] && rc="interrupted"
   fi
-  rm -rf .opencode .handoff.md "$HOME/.opencode/bin"
   if [ "$ran" = "1" ]; then
-    rm -f "$out_dir/meta.json" "$out_dir/judge.txt" "$out_dir/diff-review.md" "$out_dir/accept-output.txt" "$out_dir/open-pr.json" "$out_dir/diff-review.json"
     # agent-diag.txt is trusted only when written below after opencode exited (never a worker-planted file).
     if [ "$diag_ok" != "1" ]; then
-      rm -f "$out_dir/agent-diag.txt"
+      if [ ! -L "$out_dir/agent-diag.txt" ]; then
+        : > "$out_dir/agent-diag.txt" || true
+      fi
       if [ "$agent_ok" != "true" ] && [ ! -L "$RUNNER_TEMP/stderr.log" ] && [ -f "$RUNNER_TEMP/stderr.log" ] && [ -s "$RUNNER_TEMP/stderr.log" ]; then
         upstream_line=$(tail -n 20 "$RUNNER_TEMP/stderr.log" 2>/dev/null | grep -aiE "$upstream_re" | tail -n 1 || true)
         if [ -n "$upstream_line" ]; then
@@ -125,16 +125,16 @@ cleanup() {
     fi
     printf '{"issue":%s,"stage":"agent","tier":"%s","attempt":%s,"agentOk":%s}\n' "$ISSUE" "$tier" "$attempt" "$agent_ok" > "$out_dir/meta.json"
   fi
-  if [ -n "${GITHUB_ENV:-}" ]; then
-    [ -L "$GITHUB_ENV" ] && rm -f "$GITHUB_ENV" || chmod u+w "$GITHUB_ENV" 2>/dev/null || true
+  if [ -n "${GITHUB_ENV:-}" ] && [ ! -L "$GITHUB_ENV" ]; then
+    chmod u+w "$GITHUB_ENV" 2>/dev/null || true
     printf 'OPENCODE_API_KEY=\nOPENCODE_CONFIG_CONTENT=\n' > "$GITHUB_ENV" || true
   fi
-  if [ -n "${GITHUB_PATH:-}" ]; then
-    [ -L "$GITHUB_PATH" ] && rm -f "$GITHUB_PATH" || chmod u+w "$GITHUB_PATH" 2>/dev/null || true
+  if [ -n "${GITHUB_PATH:-}" ] && [ ! -L "$GITHUB_PATH" ]; then
+    chmod u+w "$GITHUB_PATH" 2>/dev/null || true
     : > "$GITHUB_PATH" || true
   fi
 }
-trap cleanup EXIT
+trap finalize_worker EXIT
 
 # HRN-01: Read AGENTS.md strictly from immutable $MAIN_SHA (never from dirty worker branch).
 agents_md=$(sgit show "${MAIN_SHA}:AGENTS.md") || \
@@ -155,7 +155,7 @@ prompt_file="$RUNNER_TEMP/prompt.md"
 before_sha=$(sgit rev-parse HEAD)
 rc=0
 ran=1
-rm -f "$out_dir/meta.json" "$out_dir/agent-diag.txt"
+: > "$out_dir/agent-diag.txt"
 printf '{"issue":%s,"stage":"agent","tier":"%s","attempt":%s,"agentOk":false}\n' "$ISSUE" "$tier" "$attempt" > "$out_dir/meta.json"
 
 # Scrub all GITHUB_*, ACTIONS_*, and GH_TOKEN vars when spawning the worker agent process group.
@@ -172,8 +172,9 @@ kill -KILL -- "-$op_pid" 2>/dev/null || true
 op_pid=""
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-rm -rf .opencode .handoff.md "$HOME/.opencode/bin"
-rm -f "$out_dir/agent-diag.txt"
+if [ ! -L "$out_dir/agent-diag.txt" ]; then
+  : > "$out_dir/agent-diag.txt"
+fi
 
 stderr_summary=""
 if [ "$rc" -ne 0 ]; then
@@ -197,7 +198,6 @@ if [ "$head_now" = "$before_sha" ]; then
     # Zero new commits: stage stays agent and the signature stays fixed (report-worker-attempt.sh never hashes
     # agent-diag.txt), so the L-134 halts work as before. agent-diag.txt (category line + sanitized evidence) is
     # display-only context for the report comment and pm:decompose.
-    rm -f "$diag"
     if [ ! -L "$RUNNER_TEMP/stderr.log" ] && [ -f "$RUNNER_TEMP/stderr.log" ] && \
        line=$(tail -n 20 "$RUNNER_TEMP/stderr.log" 2>/dev/null | grep -aiE "$upstream_re" | tail -n 1); then
       printf 'run-worker: upstream/runner error in opencode stderr with zero new commits (opencode exited %s)\n%s\n' "$rc" "$(printf '%s\n' "$line" | sanitize_excerpt 200)" > "$diag"
@@ -229,7 +229,6 @@ elif [ "$rc" -ne 0 ]; then
     # Clean commit(s) exist (e.g. #2497 run 50584705637): preserve the work so mechanical judge verifies it.
     echo "run-worker: opencode exited ($rc) after creating clean commit(s); proceeding to judge" >&2
   else
-    rm -f "$diag"
     if [ -n "$stderr_summary" ]; then
       printf 'run-worker: opencode exited non-zero (%s) with dirty working tree (%s uncommitted path(s)); stderr tail:\n%s\n' "$rc" "$(printf '%s\n' "$dirty" | wc -l)" "$stderr_summary" > "$diag"
     else

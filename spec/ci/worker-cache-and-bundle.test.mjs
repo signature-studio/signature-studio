@@ -308,7 +308,7 @@ describe('worker host-v2 cache parity, R2_ARTIFACT isolation & non-engine freshn
       assert.equal(c1.judgeRan, true);
 
       // Case 1b: Non-engine route adds a committed symlink under lift/ (which find -type f ignores in bundle-cache-key.sh)
-      // -> fails closed BEFORE guard/judge.sh and deletes stale bundle.
+      // -> fails closed BEFORE guard/judge.sh without running rm -rf cleanup.
       fs.symlinkSync('sample.c', path.join(repoDir, 'lift', 'linked.c'));
       git('add', 'lift/linked.c');
       git('commit', '-m', 'symlink under lift/');
@@ -316,7 +316,6 @@ describe('worker host-v2 cache parity, R2_ARTIFACT isolation & non-engine freshn
       assert.match(c1b.ghOut, /^ok=false$/m);
       assert.match(c1b.stderr, /symlink in HRN-14 engine-bundle input \(lift\/linked\.c\)/);
       assert.equal(c1b.judgeRan, false, 'guard/judge.sh must not run when HEAD has symlink under HRN-14 prefix');
-      assert.equal(fs.existsSync(bundleRoot), false, 'stale bundle must be deleted on HRN-14 symlink');
 
       // Case 1c: Non-engine route adds a committed symlink matching a top-level HRN-14 glob (tools/installer-*.mjs)
       // -> fails closed as well, then restore clean non-engine commit before Case 2.
@@ -330,20 +329,19 @@ describe('worker host-v2 cache parity, R2_ARTIFACT isolation & non-engine freshn
       assert.match(c1c.ghOut, /^ok=false$/m);
       assert.match(c1c.stderr, /symlink in HRN-14 engine-bundle input \(tools\/installer-link\.mjs\)/);
       assert.equal(c1c.judgeRan, false);
-      assert.equal(fs.existsSync(bundleRoot), false);
       git('reset', '--hard', 'HEAD~1');
       writeBundle('{"bundle":{"version":"main-1"}}\n');
 
-      // Case 2: Non-engine route edits lift/ (cache-hit path) -> fails closed BEFORE guard/judge.sh runs and removes stale bundle.
+      // Case 2: Non-engine route edits lift/ (cache-hit path) -> fails closed BEFORE guard/judge.sh runs.
       fs.writeFileSync(path.join(repoDir, 'lift', 'sample.c'), 'int v = 2;\n');
       git('add', 'lift/sample.c');
       git('commit', '-m', 'misrouted engine edit on non-engine route');
       const c2 = runJudge({ LAYER: 'harness', RESTORED_BUNDLE_KEY: baseKey }, 'out2');
       assert.match(c2.ghOut, /^ok=false$/m);
       assert.equal(c2.judgeRan, false, 'guard/judge.sh must not run on non-engine bundle-key mismatch');
-      assert.equal(fs.existsSync(bundleRoot), false, 'stale bundle must be deleted');
 
       // Case 3: Non-engine route edits lift/ on bundle cache MISS (no lift/out-app/bundle on disk) -> STILL fails closed.
+      fs.rmSync(bundleRoot, { recursive: true, force: true });
       assert.equal(fs.existsSync(bundleRoot), false);
       const c3 = runJudge({ LAYER: 'app', RESTORED_BUNDLE_KEY: baseKey }, 'out3');
       assert.match(c3.ghOut, /^ok=false$/m);

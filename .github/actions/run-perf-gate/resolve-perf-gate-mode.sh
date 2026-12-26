@@ -10,9 +10,8 @@ drc=0
 git -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.renames=false -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null \
   diff --no-ext-diff --no-textconv --quiet origin/main HEAD -- tools/perf-gate/ || drc=$?
 if [ "$drc" -eq 1 ]; then
-  tm="$RUNNER_TEMP/trusted-perf-gate-mode"
+  tm="$RUNNER_TEMP/trusted-perf-gate-mode-$$-$RANDOM"
   scrub_ref=(env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY -u GH_TOKEN -u GITHUB_TOKEN)
-  trap '"${scrub_ref[@]}" bash tools/harness/setup-trusted-ref.sh cleanup "$tm"' EXIT
   "${scrub_ref[@]}" bash tools/harness/setup-trusted-ref.sh create "$tm" --ref origin/main >/dev/null \
     && TRUSTED_MAIN="$tm" env -u GITHUB_OUTPUT node --input-type=module -e '
 import fs from "node:fs";

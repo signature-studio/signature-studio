@@ -6,16 +6,6 @@ set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
 harness_dir=$(cd "$script_dir/.." && pwd)
-trusted_main="${TRUSTED_MAIN:-$(cd "$harness_dir/../.." && pwd)}"
-
-cleanup_on_abort() {
-  rm -rf "${RUNNER_TEMP:-/nonexistent}/trusted-node-bin"
-  case "${trusted_main:-}" in "${RUNNER_TEMP:-/nonexistent}/trusted-main"*)
-    git -c core.hooksPath=/dev/null -c core.fsmonitor=false worktree remove --force "$trusted_main" 2>/dev/null || rm -rf "$trusted_main"
-    git -c core.hooksPath=/dev/null -c core.fsmonitor=false worktree prune 2>/dev/null || true ;;
-  esac
-}
-trap cleanup_on_abort EXIT
 
 : "${ISSUE:?ISSUE is required}"
 : "${BASE_SHA:?BASE_SHA is required}"
@@ -43,19 +33,10 @@ accept_path=$(awk -v h="$HOME/.opencode/bin" \
   'BEGIN{RS=":";ORS=":"} { gsub(/\r|\n/, ""); if ($0!=h && $0!=(h "/") && $0!="") print }' <<<"$orig_path")
 accept_path=${accept_path%:}
 
-rm -rf \
-  "$HOME/.opencode/bin" \
-  "$RUNNER_TEMP/issue-spec-verified.md" \
-  "$RUNNER_TEMP/task-accept-verified.md" \
-  "$RUNNER_TEMP/trusted-node-bin" \
-  "$RUNNER_TEMP/out/judge.txt" \
-  "$RUNNER_TEMP/out/diff-review.md" \
-  "$RUNNER_TEMP/out/accept-output.txt"
-
 test -f "$NODE_BIN" && test ! -L "$NODE_BIN" && [ "$(sha256sum "$NODE_BIN" | awk '{print $1}')" = "$NODE_SHA" ] || \
   fail_run_judge "run-judge: pinned node binary verification failed"
 mkdir -p "$RUNNER_TEMP/trusted-node-bin"
-ln -s "$NODE_BIN" "$RUNNER_TEMP/trusted-node-bin/node"
+ln -sfn "$NODE_BIN" "$RUNNER_TEMP/trusted-node-bin/node"
 
 gh api "repos/$GH_REPO/issues/$ISSUE" --jq '"\(.title // "")\n\n\(.body // "")"' > "$RUNNER_TEMP/issue-spec-verified.md"
 if [ -n "${ACCEPT_B64:-}" ]; then
@@ -65,7 +46,6 @@ else
 fi
 
 trusted_gh_output="${GITHUB_OUTPUT:-}"
-trap - EXIT
 exec env \
   -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL \
   -u ACTIONS_CACHE_SERVICE_V2 -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GH_TOKEN -u GITHUB_TOKEN \

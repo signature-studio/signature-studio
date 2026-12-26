@@ -2,7 +2,7 @@
 # tools/harness/run-dependabot-tier0.sh
 # Runs trusted main-branch guards, modular specs, strict diff-review against origin/$base_ref...FETCH_HEAD,
 # stages a fail-closed 3-way merge in $RUNNER_TEMP/dep-app when app/harness changed, and runs C-21 npm audit
-# with bounded 3x retry on transient errors (cleaning up $dep_app on failure).
+# with bounded 3x retry on transient errors.
 set -euo pipefail
 unset ACTIONS_RUNTIME_TOKEN ACTIONS_RUNTIME_URL ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_CACHE_SERVICE_V2 ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL GH_TOKEN GITHUB_TOKEN GITHUB_ENV GITHUB_PATH GH_APP_CLIENT_ID GH_APP_PEM GH_REVIEW_APP_CLIENT_ID GH_REVIEW_APP_PEM APP_PRIVATE_KEY OPENCODE_API_KEY OPENCODE_OIDC_CLIENT_ID AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_DEFAULT_REGION AWS_ENDPOINT_URL RUNS_ON_S3_BUCKET_CACHE RUNS_ON_S3_BUCKET_ENDPOINT RUNS_ON_S3_FORCE_PATH_STYLE R2_CACHE_ASSETS_ACCESS_KEY_ID R2_CACHE_ASSETS_SECRET_ACCESS_KEY R2_ARTIFACT_ACCESS_KEY_ID R2_ARTIFACT_SECRET_ACCESS_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
 for _dep_env_var in $(compgen -e | grep -E '^(ACTIONS|AWS|R2|RUNS_ON_S3|CLOUDFLARE|GH_APP|GH_REVIEW_APP|OPENCODE)_' || true); do
@@ -46,13 +46,10 @@ merge_base=$(GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/d
   exit 1
 }
 
-wt="$RUNNER_TEMP/pr-head"
+wt="$RUNNER_TEMP/pr-head-$$-$RANDOM"
 test_rt=$(mktemp -d "$RUNNER_TEMP/test-rt.XXXXXX")
-cleanup() {
-  git worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt"
-  rm -rf "$test_rt"
-}
-trap cleanup EXIT
+test_home="$test_rt/home"
+mkdir -p "$test_home/.local/share" "$test_home/.config"
 git worktree add --detach "$wt" FETCH_HEAD
 
 diff_list="$test_rt/am-files.z"
@@ -85,6 +82,9 @@ done
 unset _spec
 [ "${#dep_tier0_specs[@]}" -gt 0 ] || { echo "run-dependabot-tier0: no pure-repo specs discovered" >&2; exit 1; }
 env -u GH_TOKEN -u GITHUB_TOKEN -u GH_CONFIG_DIR -u NODE_TEST_CONTEXT -u NODE_TEST_WORKER_ID \
+  HOME="$test_home" \
+  XDG_DATA_HOME="$test_home/.local/share" \
+  XDG_CONFIG_HOME="$test_home/.config" \
   RUNNER_TEMP="$test_rt" \
   GITHUB_EVENT_NAME=issue_comment \
   JUDGE_IN_SPEC=1 \
@@ -98,8 +98,6 @@ node "$script_dir/diff-review.mjs" --base "origin/$base_ref" --head FETCH_HEAD -
 
 if [ "$app_changed" = "true" ]; then
   dep_app="$RUNNER_TEMP/dep-app"
-  git worktree remove --force "$dep_app" 2>/dev/null || rm -rf "$dep_app"
-  git worktree prune
   merged_tree=$(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git merge-tree --write-tree "origin/$base_ref" FETCH_HEAD) || {
     echo "run-dependabot-tier0: 3-way merge of PR #$pr ($head_sha) onto origin/$base_ref conflicted (fail closed)" >&2
     exit 1
@@ -160,10 +158,6 @@ for _audit_pkg in app pm-work/project-bridge tools/e2e; do
     _audit_rc=0
     run_npm_audit_pkg "$_audit_root/$_audit_pkg" || _audit_rc=$?
     if [ "$_audit_rc" -ne 0 ]; then
-      if [ "$app_changed" = "true" ] && [ -e "$dep_app" ]; then
-        git worktree remove --force "$dep_app" 2>/dev/null || rm -rf "$dep_app"
-        git worktree prune 2>/dev/null || true
-      fi
       exit "$_audit_rc"
     fi
   fi

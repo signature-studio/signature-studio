@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { isolatedEnv } from './_isolated-home.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const REAL_JUDGE_SH = path.join(REPO, 'tools', 'harness', 'run-worker-judge.sh');
@@ -16,7 +17,7 @@ const REAL_TASK_ACCEPT = path.join(REPO, 'tools', 'harness', 'task-accept.mjs');
 const REAL_BUNDLE_KEY_SH = path.join(REPO, 'tools', 'harness', 'bundle-cache-key.sh');
 
 const GIT_ENV = {
-  ...process.env,
+  ...isolatedEnv(),
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_TERMINAL_PROMPT: '0',

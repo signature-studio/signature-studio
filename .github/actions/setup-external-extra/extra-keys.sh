@@ -7,8 +7,7 @@
 #   need_<group> for each declared group in ci/external-extra.tsv, and need_any
 set -euo pipefail
 action_dir=$(cd "$(dirname "$0")" && pwd)
-tm="$RUNNER_TEMP/trusted-main-ext-keys"
-trap 'bash tools/harness/setup-trusted-ref.sh cleanup "$tm"' EXIT
+tm="$RUNNER_TEMP/trusted-main-ext-keys-$$-$RANDOM"
 bash tools/harness/setup-trusted-ref.sh create "$tm" >/dev/null
 data_dir="$tm"
 if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] \

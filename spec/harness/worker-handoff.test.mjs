@@ -34,6 +34,7 @@ import {
   selectFailingActionJobIds,
   shouldGenerateHandoff,
 } from '../../tools/harness/worker-handoff.mjs';
+import { isolatedEnv } from './_isolated-home.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -41,12 +42,11 @@ const CLI_PATH = path.join(REPO, 'tools', 'harness', 'worker-handoff.mjs');
 const PREPARE_BRANCH_SH = path.join(REPO, 'tools', 'harness', 'prepare-worker-branch.sh');
 const FORMAT_PR_BODY_SH = path.join(REPO, 'tools', 'harness', 'format-pr-body.sh');
 
-const GIT_ENV = {
-  ...process.env,
+const GIT_ENV = isolatedEnv({
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_TERMINAL_PROMPT: '0',
-};
+});
 
 function runGit(cwd, args, opts = {}) {
   return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], {
@@ -410,7 +410,7 @@ test('worker-handoff: CI helpers, signatures, and CLI verbs execute cleanly', ()
     const cfgPath = path.join(tmp, 'opencode.json');
     const cfgRes = spawnSync(process.execPath, [CLI_PATH, 'write-worker-config', 'primary', cfgPath], {
       encoding: 'utf8',
-      env: { ...process.env, OPENCODE_MODEL: 'console-test/primary-model' },
+      env: isolatedEnv({ OPENCODE_MODEL: 'console-test/primary-model' }),
     });
     assert.equal(cfgRes.status, 0, cfgRes.stderr);
     assert.equal(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).model, 'console-test/primary-model');
@@ -498,7 +498,10 @@ test('worker-handoff: CI helpers, signatures, and CLI verbs execute cleanly', ()
     // format-pr-body.sh includes verbatim single-user worker VM untrusted-output caveat on exit 0
     const acceptLog = path.join(tmp, 'accept.log');
     fs.writeFileSync(acceptLog, 'accept_command: npm --prefix app test\n---\nall passed\n---\naccept_exit_code: 0\n');
-    const prBodyRes = spawnSync('bash', [FORMAT_PR_BODY_SH, '42', 'main', acceptLog], { encoding: 'utf8' });
+    const prBodyRes = spawnSync('bash', [FORMAT_PR_BODY_SH, '42', 'main', acceptLog], {
+      encoding: 'utf8',
+      env: isolatedEnv(),
+    });
     assert.equal(prBodyRes.status, 0, prBodyRes.stderr);
     assert.match(prBodyRes.stdout, /<!-- runner-accept-verified -->/);
     assert.match(

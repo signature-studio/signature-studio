@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # setup-external-extra: fail-closed verify every required external-extra group is present on disk
-# with verified *.meta.txt markers, and remove all unrequested group dirs to preserve runner disk budget.
+# with verified *.meta.txt markers.
 # Groups are discovered dynamically from EXTRA_GROUPS env (emitted by extra-keys.sh from the trusted ref)
 # or from an explicit CLI MANIFEST argument. Fails closed if neither is supplied so CI never falls back to
 # an untrusted workspace manifest.
@@ -47,8 +47,6 @@ fi
 
 [ "${#groups[@]}" -gt 0 ] || { echo "::error::setup-external-extra: no groups declared" >&2; exit 1; }
 
-declare -A kept_groups=()
-kept=0
 for g in "${groups[@]}"; do
   need_var="NEED_$(printf '%s' "$g" | LC_ALL=C tr 'a-z-' 'A-Z_')"
   need="${!need_var:-false}"
@@ -71,19 +69,5 @@ for g in "${groups[@]}"; do
       exit 1
     fi
     echo "setup-external-extra: retaining required group $d for ss-build extract"
-    kept_groups["$g"]=1
-    kept=$((kept + 1))
-  else
-    rm -rf "$d"
   fi
 done
-
-if [ "$kept" -eq 0 ]; then
-  rm -rf "$root"
-elif [ -d "$root" ]; then
-  for entry in "$root"/* "$root"/.[!.]* "$root"/..?*; do
-    [ -e "$entry" ] || [ -L "$entry" ] || continue
-    base=$(basename "$entry")
-    [ -n "${kept_groups[$base]:-}" ] || rm -rf "$entry"
-  done
-fi

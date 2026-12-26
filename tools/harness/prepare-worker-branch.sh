@@ -105,8 +105,7 @@ if ! gh api --paginate "repos/$GH_REPO/issues/$issue/comments?per_page=100" | jq
   pr_meta_ok=0
 fi
 
-job_logs_dir="$RUNNER_TEMP/ci-job-logs"
-rm -rf "$job_logs_dir"
+job_logs_dir=$(mktemp -d "$RUNNER_TEMP/ci-job-logs.XXXXXX")
 if [ -n "$pr_num" ]; then
   if ! gh api --paginate "repos/$GH_REPO/pulls/$pr_num/reviews?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/pr-reviews.json"; then
     echo "::warning::prepare-worker-branch: failed to fetch reviews for PR #$pr_num; disabling clean_merge/allow_unchanged_pr_diff" >&2
@@ -132,17 +131,15 @@ if [ "$conflict_detected" -eq 0 ] && [ -z "$prior_fail_reason" ]; then
     mkdir -p "$job_logs_dir"
     while IFS= read -r jid; do
       [[ "$jid" =~ ^[0-9]+$ ]] || continue
-      tmp_log="$job_logs_dir/${jid}.raw"
+      tmp_log="$RUNNER_TEMP/ci-job-${jid}-$$.raw"
       if gh api --allow-escape-sequences "repos/$GH_REPO/actions/jobs/$jid/logs" > "$tmp_log" 2>/dev/null; then
         tail -c 4194304 "$tmp_log" > "$job_logs_dir/${jid}.log" || cp "$tmp_log" "$job_logs_dir/${jid}.log"
       else
         echo "::warning::prepare-worker-branch: failed to fetch logs for failing job $jid; continuing with check summary only" >&2
       fi
-      rm -f "$tmp_log"
     done <<< "$failing_job_ids"
   fi
   prior_fail_reason=$(node "$script_dir/worker-handoff.mjs" format-check-runs "$RUNNER_TEMP/pr-check-runs.json" "$pr_num" "$pr_head_sha" "$job_logs_dir")
-  rm -rf "$job_logs_dir"
 fi
 
 clean_merge="false"
@@ -176,7 +173,6 @@ if [ "$clean_merge" != "true" ] && [ -n "$remote_ref" ] && [ -n "$pr_num" ] && [
 fi
 
 if [ "$clean_merge" = "true" ]; then
-  rm -f .handoff.md
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
     printf 'ok=true\nclean_merge=%s\nallow_unchanged_pr_diff=%s\n' "$clean_merge" "$allow_unchanged_pr_diff" >> "$GITHUB_OUTPUT"
   fi

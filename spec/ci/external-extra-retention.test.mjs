@@ -472,7 +472,11 @@ describe('setup-external-extra retention, dynamic manifest groups & ci.yml build
       path.join(REPO, '.github', 'actions', 'setup-engine-toolchain', 'verify-extract.sh'),
       'utf8',
     );
-    assert.match(verifyExtract, /trap 'rm -rf "\$va" lift\/out-app\/external-extra lift\/out-app\/external-vst3;/);
+    assert.doesNotMatch(
+      verifyExtract,
+      /\brm\s+-rf\b|\btrap\b/,
+      'verify-extract.sh must not contain cleanup traps or rm -rf',
+    );
   });
 
   it('manifest-driven live invariant and needed-groups.sh validate live lift/plugins, reject unknown hashes/mismatches/symlinks, and dynamically resolve declared and custom groups', () => {
@@ -870,14 +874,14 @@ describe('setup-external-extra retention, dynamic manifest groups & ci.yml build
       fs.writeFileSync(path.join(root, 'small', 'valhalla-room.meta.txt'), 'lock-verified: true\n');
       fs.writeFileSync(path.join(root, 'massive-xl', 'massive-xl.meta.txt'), 'lock-verified: true\n');
 
-      // Retain small, prune massive-xl.
+      // Retain and validate small without running rm -rf cleanup on other dirs.
       const keepSmall = spawnSync('bash', [RETAIN_SCRIPT, root, MANIFEST], {
         encoding: 'utf8',
         env: { ...process.env, NEED_SMALL: 'true', NEED_MASSIVE_XL: 'false' },
       });
       assert.equal(keepSmall.status, 0, keepSmall.stderr);
       assert.equal(fs.existsSync(path.join(root, 'small', 'valhalla-room.meta.txt')), true);
-      assert.equal(fs.existsSync(path.join(root, 'massive-xl')), false);
+      assert.equal(fs.existsSync(path.join(root, 'massive-xl')), true);
 
       // Fail closed when a required group is missing (e.g. merge_group cache miss).
       const missRes = spawnSync('bash', [RETAIN_SCRIPT, root, MANIFEST], {
@@ -904,7 +908,7 @@ describe('setup-external-extra retention, dynamic manifest groups & ci.yml build
       assert.notEqual(symRes.status, 0, 'symlinked group dir must fail closed');
       fs.unlinkSync(path.join(root, 'softube'));
 
-      // Dynamic new 6th group via manifest + EXTRA_GROUPS env var, plus pruning stray undeclared dirs.
+      // Dynamic new 6th group via manifest + EXTRA_GROUPS env var (validates required groups without deleting dirs).
       const extManifest6 = path.join(tmp, 'external-extra-6.tsv');
       fs.writeFileSync(
         extManifest6,
@@ -919,8 +923,8 @@ describe('setup-external-extra retention, dynamic manifest groups & ci.yml build
       });
       assert.equal(keepSynth.status, 0, keepSynth.stderr);
       assert.equal(fs.existsSync(path.join(root, 'synth-pack', 'synth-one.meta.txt')), true);
-      assert.equal(fs.existsSync(path.join(root, 'small')), false);
-      assert.equal(fs.existsSync(path.join(root, 'stray-dir')), false);
+      assert.equal(fs.existsSync(path.join(root, 'small')), true);
+      assert.equal(fs.existsSync(path.join(root, 'stray-dir')), true);
 
       // EXTRA_GROUPS env var overrides manifest discovery and rejects invalid group tokens fail-closed.
       const keepViaEnv = spawnSync('bash', [RETAIN_SCRIPT, root], {
@@ -968,7 +972,7 @@ describe('setup-external-extra retention, dynamic manifest groups & ci.yml build
 
       const vrMiss = spawnSync('bash', [VERIFY_RESTORED_SCRIPT, root, extManifest6], {
         encoding: 'utf8',
-        env: { ...process.env, REQ_GROUPS: 'small' },
+        env: { ...process.env, REQ_GROUPS: 'bundles' },
       });
       assert.notEqual(vrMiss.status, 0, 'missing restored group must fail closed in verify-restored.sh');
 
@@ -978,13 +982,13 @@ describe('setup-external-extra retention, dynamic manifest groups & ci.yml build
       });
       assert.notEqual(vrEmpty.status, 0, 'empty REQ_GROUPS must fail closed in verify-restored.sh');
 
-      // When no groups are needed, prune the entire external-extra directory.
+      // When no groups are needed, retain-or-clean.sh succeeds without deleting directories.
       const cleanAll = spawnSync('bash', [RETAIN_SCRIPT, root, extManifest6], {
         encoding: 'utf8',
         env: { ...process.env, NEED_SYNTH_PACK: 'false' },
       });
       assert.equal(cleanAll.status, 0, cleanAll.stderr);
-      assert.equal(fs.existsSync(root), false);
+      assert.equal(fs.existsSync(root), true);
 
       // warm-missing.sh dynamically iterates groups declared in ci/external-extra.tsv and only extracts cache-miss groups.
       const fakeRepo = path.join(tmp, 'fake-repo');

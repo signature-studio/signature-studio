@@ -90,9 +90,7 @@ jobs:
           LAYER: ${{ steps.prep.outputs.layer }}
         run: |
           if ! [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]; then printf 'ok=false\n' >> "$GITHUB_OUTPUT"; exit 0; fi
-          tm="$RUNNER_TEMP/trusted-main-prep"
-          cleanup() { git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true; }
-          trap cleanup EXIT; cleanup
+          tm="$RUNNER_TEMP/trusted-main-prep-$$"
           HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 \
             GIT_ATTR_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
             worktree add --detach "$tm" "$MAIN_SHA" >/dev/null
@@ -104,9 +102,7 @@ jobs:
           MAIN_SHA: ${{ steps.prep.outputs.main_sha }}
         run: |
           if ! [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]; then exit 0; fi
-          tm="$RUNNER_TEMP/trusted-main-bkey"
-          cleanup() { git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true; }
-          trap cleanup EXIT; cleanup
+          tm="$RUNNER_TEMP/trusted-main-bkey-$$"
           HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 \
             GIT_ATTR_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
             worktree add --detach "$tm" "$MAIN_SHA" >/dev/null
@@ -149,9 +145,7 @@ jobs:
           OPENCODE_MODEL_SLOW: ${{ vars.OPENCODE_MODEL_SLOW }}
         run: |
           if ! [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]; then exit 0; fi
-          tm="$RUNNER_TEMP/trusted-main-cfg"
-          cleanup() { git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true; }
-          trap cleanup EXIT; cleanup
+          tm="$RUNNER_TEMP/trusted-main-cfg-$$"
           HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 \
             GIT_ATTR_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
             worktree add --detach "$tm" "$MAIN_SHA" >/dev/null
@@ -200,10 +194,9 @@ jobs:
           rm -rf .git/hooks .git/info/attributes .git/info/grafts .git/shallow \
             .git/objects/info/alternates .git/refs/replace .git/config .git/config.worktree
           printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n' > .git/config
-          tm="$RUNNER_TEMP/trusted-main"; rm -rf "$tm"
+          tm="$RUNNER_TEMP/trusted-main-$$"
           sgit() { HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 \
             GIT_ATTR_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null "$@"; }
-          sgit worktree prune 2>/dev/null || true
           sgit worktree add --detach "$tm" "$MAIN_SHA" >/dev/null
           exec env -u OPENCODE_API_KEY -u OPENCODE_CONFIG_CONTENT -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
             -u ACTIONS_ID_TOKEN_REQUEST_URL -u NODE_OPTIONS ACCEPT_PATH="$orig_path" TRUSTED_MAIN="$tm" \

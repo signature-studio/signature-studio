@@ -8,15 +8,15 @@ import path from 'node:path';
 import test from 'node:test';
 import { WORKER_BOT_LOGIN } from '../../tools/harness/constants.mjs';
 import { EXTERNAL_EXTRA_DATA_FILES, evaluateExternalExtraMode } from '../../tools/harness/external-extra-mode.mjs';
+import { isolatedEnv } from './_isolated-home.mjs';
 
 const REPO_NAME = 'signature-studio/signature-studio';
 
-const GIT_ENV = {
-  ...process.env,
+const GIT_ENV = isolatedEnv({
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_TERMINAL_PROMPT: '0',
-};
+});
 
 function runGit(dir, args) {
   return execFileSync(

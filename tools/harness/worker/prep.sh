@@ -35,7 +35,6 @@ abort_prep() {
 case "$MODEL_TIER" in primary|slow) ;; *) abort_prep "prep: invalid MODEL_TIER: $MODEL_TIER" ;; esac
 
 mkdir -p "$RUNNER_TEMP/out"
-rm -f "$RUNNER_TEMP/out/spec-error.txt"
 gh api "repos/$GH_REPO/issues/$ISSUE" > "$RUNNER_TEMP/issue.json"
 issue_state=$(jq -r '(.state // "") | ascii_downcase' "$RUNNER_TEMP/issue.json")
 if [ "$issue_state" != "open" ]; then
@@ -67,14 +66,15 @@ test -f "$node_bin" && test ! -L "$node_bin" || abort_prep "prep: unable to reso
 node_sha=$(sha256sum "$node_bin" | awk '{print $1}')
 
 if awk '{ gsub(/\r/, ""); if ($0 ~ /^```accept[ \t]*$/) f = 1 } END { exit !f }' "$RUNNER_TEMP/task.md"; then
-  if ! node "$harness_dir/task-accept.mjs" < "$RUNNER_TEMP/task.md" > "$RUNNER_TEMP/task-accept.md" 2> "$RUNNER_TEMP/out/spec-error.txt"; then
-    [ ! -s "$RUNNER_TEMP/out/spec-error.txt" ] || cat "$RUNNER_TEMP/out/spec-error.txt" >&2 || true
-    if [ ! -s "$RUNNER_TEMP/out/spec-error.txt" ]; then
+  if ! node "$harness_dir/task-accept.mjs" < "$RUNNER_TEMP/task.md" > "$RUNNER_TEMP/task-accept.md" 2> "$RUNNER_TEMP/spec-error.tmp"; then
+    if [ -s "$RUNNER_TEMP/spec-error.tmp" ]; then
+      cp "$RUNNER_TEMP/spec-error.tmp" "$RUNNER_TEMP/out/spec-error.txt"
+      cat "$RUNNER_TEMP/out/spec-error.txt" >&2 || true
+    else
       printf 'prep: task accept specification rejected by allowlist\n' > "$RUNNER_TEMP/out/spec-error.txt"
     fi
     abort_prep "prep: task accept specification rejected by allowlist" "spec"
   fi
-  rm -f "$RUNNER_TEMP/out/spec-error.txt"
 else
   : > "$RUNNER_TEMP/task-accept.md"
 fi

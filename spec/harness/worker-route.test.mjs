@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { isolatedEnv } from './_isolated-home.mjs';
 
 import {
   EXTERNAL_EXTRA_GROUPS,
@@ -352,6 +353,7 @@ test('buildWorkerRoute validates tier/attempt and derives failedAttempts and bud
 test('live repo: detectCommittedExternalGroups matches needed-groups.sh and unions into engine routes only', () => {
   const manifestGroups = execFileSync('bash', [MANIFEST_GROUPS_SH, join(ROOT, 'ci/external-extra.tsv')], {
     encoding: 'utf8',
+    env: isolatedEnv(),
   })
     .trim()
     .split('\n');
@@ -365,7 +367,7 @@ test('live repo: detectCommittedExternalGroups matches needed-groups.sh and unio
       join(ROOT, 'inputs/external-plugins.tsv'),
       join(ROOT, 'lift/plugins'),
     ],
-    { encoding: 'utf8' },
+    { encoding: 'utf8', env: isolatedEnv() },
   );
   const expectedCommitted = manifestGroups.filter((g) => {
     const key = `need_${g.replace(/-/g, '_')}`;
@@ -609,7 +611,7 @@ test('route.mjs CLI writes JSON stdout and GITHUB_OUTPUT entries', () => {
     const stdout = execFileSync(process.execPath, [ROUTE_CLI, issuePath, '--github-output'], {
       encoding: 'utf8',
       env: {
-        ...process.env,
+        ...isolatedEnv(),
         MODEL_TIER: 'slow',
         ATTEMPT: '3',
         DISPATCH_REASON: 'ci-failure',
@@ -636,7 +638,7 @@ test('route.mjs CLI writes JSON stdout and GITHUB_OUTPUT entries', () => {
     const emptyRepo = makeSyntheticRepo(join(dir, 'empty-repo'));
     const synthOut = execFileSync(process.execPath, [ROUTE_CLI, issuePath, '--repo-root', emptyRepo], {
       encoding: 'utf8',
-      env: { ...process.env, MODEL_TIER: 'primary', ATTEMPT: '1' },
+      env: { ...isolatedEnv(), MODEL_TIER: 'primary', ATTEMPT: '1' },
     });
     assert.deepEqual(JSON.parse(synthOut).externalGroups, ['small', 'bundles']);
 

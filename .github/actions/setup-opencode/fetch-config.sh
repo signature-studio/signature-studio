@@ -10,7 +10,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 [[ "${BWS_SECRET_ID:-}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || { echo "setup-opencode: invalid bws-secret-id UUID" >&2; exit 1; }
 [ -n "${RUNNER_TEMP:-}" ] && [ -d "$RUNNER_TEMP" ] || { echo "setup-opencode: missing RUNNER_TEMP" >&2; exit 1; }
 bws_ver='2.1.0'; bws_sha256='ba8233c3a4aee5d43e3c73bbd04d99e9bc5aba13bbbfd06d89b073abe732b860'
-bws_dir=$(mktemp -d "${RUNNER_TEMP}/bws.XXXXXX"); chmod 700 "$bws_dir"; trap 'rm -rf "$bws_dir"' EXIT
+bws_dir=$(mktemp -d "${RUNNER_TEMP}/bws.XXXXXX"); chmod 700 "$bws_dir"
 curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 60 -o "$bws_dir/bws.zip" \
   "https://github.com/bitwarden/sdk-sm/releases/download/bws-v${bws_ver}/bws-x86_64-unknown-linux-gnu-${bws_ver}.zip"
 printf '%s  %s\n' "$bws_sha256" "$bws_dir/bws.zip" | sha256sum -c - >/dev/null

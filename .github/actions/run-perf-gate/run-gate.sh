@@ -11,11 +11,9 @@ is_pr_or_mg=false
 if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] || [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ]; then
   is_pr_or_mg=true
 fi
-rm -f "$RUNNER_TEMP/perf-gate.json"
 if [ "$is_pr_or_mg" = "true" ] && [ "$PERF_GATE_USE_HEAD" != "true" ]; then
   git rev-parse --verify origin/main^{commit} >/dev/null
-  tm="$RUNNER_TEMP/trusted-perf"
-  trap 'bash tools/harness/setup-trusted-ref.sh cleanup "$tm"' EXIT
+  tm="$RUNNER_TEMP/trusted-perf-$$-$RANDOM"
   bash tools/harness/setup-trusted-ref.sh create "$tm" --ref origin/main >/dev/null
   "${scrub[@]}" npm ci --prefix "$tm/app"
   "${scrub[@]}" npm ci --prefix "$tm/tools/e2e"
@@ -23,11 +21,11 @@ if [ "$is_pr_or_mg" = "true" ] && [ "$PERF_GATE_USE_HEAD" != "true" ]; then
     "${scrub[@]}" npx --prefix "$tm/tools/e2e" playwright install chromium
   fi
   mkdir -p "$tm/lift/out-app"
-  rm -rf "$tm/app/dist" "$tm/app/worker" "$tm/lift/out-app/bundle" "$tm/lift/out-app/host"
-  ln -s "$PWD/app/dist" "$tm/app/dist"
-  ln -s "$PWD/app/worker" "$tm/app/worker"
-  ln -s "$PWD/lift/out-app/bundle" "$tm/lift/out-app/bundle"
-  ln -s "$PWD/lift/out-app/host" "$tm/lift/out-app/host"
+  [ ! -e "$tm/app/worker" ] || mv "$tm/app/worker" "$tm/app/worker.orig"
+  ln -sfn "$PWD/app/dist" "$tm/app/dist"
+  ln -sfn "$PWD/app/worker" "$tm/app/worker"
+  ln -sfn "$PWD/lift/out-app/bundle" "$tm/lift/out-app/bundle"
+  ln -sfn "$PWD/lift/out-app/host" "$tm/lift/out-app/host"
   "${scrub[@]}" node "$tm/tools/perf-gate/run.mjs" --summary "$GITHUB_STEP_SUMMARY" --out "$RUNNER_TEMP/perf-gate.json"
 else
   trusted_eval=""
@@ -36,9 +34,8 @@ else
   if [ "$is_pr_or_mg" = "true" ] && [ "$PERF_GATE_USE_HEAD" = "true" ]; then
     echo "run-perf-gate: executing trusted-operator HEAD tools/perf-gate (C-03 verified)"
     git rev-parse --verify origin/main^{commit} >/dev/null
-    trusted_eval="$RUNNER_TEMP/trusted-perf-eval.mjs"
-    trusted_base="$RUNNER_TEMP/trusted-perf-baseline.json"
-    trap 'rm -f "$trusted_eval" "$trusted_base"' EXIT
+    trusted_eval="$RUNNER_TEMP/trusted-perf-eval-$$-$RANDOM.mjs"
+    trusted_base="$RUNNER_TEMP/trusted-perf-baseline-$$-$RANDOM.json"
     git show origin/main:tools/perf-gate/eval.mjs > "$trusted_eval"
     git show origin/main:tools/perf-gate/baseline.json > "$trusted_base"
   fi

@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { isolatedEnv } from './_isolated-home.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -15,7 +16,7 @@ const SCRIPT = path.join(REPO, 'tools', 'harness', 'bundle-cache-key.sh');
 function runKey(args, extraEnv = {}) {
   return spawnSync('bash', [SCRIPT, ...args], {
     encoding: 'utf8',
-    env: { ...process.env, ...extraEnv },
+    env: isolatedEnv(extraEnv),
   });
 }
 

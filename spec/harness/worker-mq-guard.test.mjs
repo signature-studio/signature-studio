@@ -12,6 +12,7 @@ import { lookupQueuedPr, parseQueuedPrResponse } from '../../tools/harness/worke
 import { BOT_LOGINS } from '../../pm-work/project-bridge/src/config.ts';
 import { reconcileIssue } from '../../pm-work/project-bridge/src/policy.ts';
 import { installCloudflareShim } from '../bridge/_helpers.mjs';
+import { isolatedEnv } from './_isolated-home.mjs';
 
 installCloudflareShim();
 const { parseStructuredReport } = await import('../../pm-work/project-bridge/src/webhooks.ts');
@@ -26,7 +27,7 @@ const SAMPLE_SHA = 'b7cd3a1e95f1f67b90736daa615e5a5f64cde566';
 const REPO_FULL = 'signature-studio/signature-studio';
 
 const GIT_ENV = {
-  ...process.env,
+  ...isolatedEnv(),
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_TERMINAL_PROMPT: '0',
@@ -482,7 +483,7 @@ exit 0
       const res = spawnSync('bash', [REPORT_SH], {
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${binDir}:${process.env.PATH}`,
           GITHUB_ACTIONS: '',
           GH_REPO: REPO_FULL,
@@ -625,7 +626,7 @@ exit 0
       const res = spawnSync('bash', [REPORT_SH], {
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${binDir}:${process.env.PATH}`,
           GITHUB_ACTIONS: '',
           GH_REPO: REPO_FULL,
@@ -686,7 +687,7 @@ exit 0
       const res = spawnSync('bash', [REPORT_SH], {
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${binDir}:${process.env.PATH}`,
           GITHUB_ACTIONS: '',
           GH_REPO: REPO_FULL,

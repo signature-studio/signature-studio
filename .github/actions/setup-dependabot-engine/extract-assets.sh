@@ -12,8 +12,7 @@ exp_res="${EXP_RES:-}"
 [[ "$ref" =~ ^[0-9a-f]{40}$ ]] && [[ "$exp_lock" =~ ^[0-9a-f]{64}$ ]] && [[ "$exp_ext" =~ ^[0-9a-f]{64}$ ]] \
   && [[ "$exp_assets" =~ ^[0-9a-f]{64}$ ]] && [[ "$exp_res" =~ ^[0-9a-f]{64}$ ]] \
   || { echo "setup-dependabot-engine: invalid pinned trusted ref" >&2; exit 1; }
-tm="$RUNNER_TEMP/trusted-main-dep-extract"
-trap 'rm -rf "$va"; bash tools/harness/setup-trusted-ref.sh cleanup "$tm"' EXIT
+tm="$RUNNER_TEMP/trusted-main-dep-extract-$$-$RANDOM"
 bash tools/harness/setup-trusted-ref.sh create "$tm" --ref "$ref" >/dev/null
 [ "$(sha256sum "$tm/ci/artifacts.lock" | cut -d' ' -f1)" = "$exp_lock" ] \
   && [ "$(sha256sum "$tm/ci/external-installers.txt" | cut -d' ' -f1)" = "$exp_ext" ] \

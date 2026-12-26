@@ -67,7 +67,6 @@ RUSTFLAGS="-C target-feature=+atomics,+bulk-memory,+mutable-globals,+simd128 -C 
   cargo build --release --locked --target wasm32-unknown-unknown --manifest-path lift/crates/ss-interp/Cargo.toml
 
 stage="${RUNNER_TEMP:?RUNNER_TEMP required}/dep-rust"
-rm -rf "$stage"
 mkdir -p "$stage/bin" "$stage/mt"
 cp lift/target/release/ss-build lift/target/release/ss-wasmgen lift/target/release/ss-pe lift/target/release/ss-decode "$stage/bin/"
 cp lift/target/wasm32-unknown-unknown/release/libss_rt_rust.a "$stage/mt/libss_rt_rust.a"

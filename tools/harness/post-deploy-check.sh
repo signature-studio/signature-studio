@@ -65,7 +65,6 @@ prod_url=${prod_url%/}
 [[ "$manifest_path" == /* ]] || manifest_path="/$manifest_path"
 
 tmp_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/post-deploy-check.XXXXXX")
-trap 'rm -rf "$tmp_dir"' EXIT
 
 read -r -a delays <<< "${POST_DEPLOY_RETRY_DELAYS:-2 4}"
 curl_headers=()

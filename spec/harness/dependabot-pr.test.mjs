@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { isDependabotAllowedFiles, isDependabotPr } from '../../tools/harness/auto-merge-gate.mjs';
 import { DEPENDABOT_LOGIN } from '../../tools/harness/constants.mjs';
 import { validateDependabotPrPayload } from '../../tools/harness/dependabot-pr.mjs';
+import { isolatedEnv } from './_isolated-home.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
@@ -144,7 +145,7 @@ test('dependabot-pr: enforces Dependabot identity, path allowlist, and fail-clos
   const badFlags = spawnSync(
     process.execPath,
     [DEPENDABOT_PR_CLI, 'resolve', '--pr', '1601', '--head-sha', HEAD_SHA, '--pr-review'],
-    { encoding: 'utf8', env: { ...process.env, GH_REPO: REPO } },
+    { encoding: 'utf8', env: { ...isolatedEnv(), GH_REPO: REPO } },
   );
   assert.equal(badFlags.status, 2);
   assert.match(badFlags.stderr, /unsupported argument/);
@@ -162,7 +163,7 @@ test('run-dependabot-engine-pre.sh unshallows shallow clone, computes true 3-way
     mkdirSync(runnerTemp, { recursive: true });
 
     const gitEnv = {
-      ...process.env,
+      ...isolatedEnv(),
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_TERMINAL_PROMPT: '0',
@@ -285,19 +286,17 @@ test('run-tier0.sh issue_comment Dependabot Step 2 validates resolve.json, build
     const failRes = spawnSync('bash', [RUN_TIER0_SH], {
       cwd: work,
       encoding: 'utf8',
-      env: {
-        ...process.env,
+      env: isolatedEnv({
         PATH: `${fakeBin}:${process.env.PATH}`,
         GITHUB_EVENT_NAME: 'issue_comment',
         RUNNER_TEMP: runnerTemp,
         GITHUB_OUTPUT: ghOut,
-      },
+      }),
     });
     assert.equal(failRes.status, 1);
     assert.match(failRes.stderr, /validation failed/);
-    assert.equal(existsSync(path.join(runnerTemp, 'dep-app')), false, 'EXIT trap must clean up dep-app on failure');
 
-    // 2. Valid resolve.json builds dep-app/app, copies regular app/dist files, removes dep-app, and writes outputs
+    // 2. Valid resolve.json builds dep-app/app, copies regular app/dist files without cleanup traps, and writes outputs
     mkdirSync(depApp, { recursive: true });
     writeFileSync(ghOut, '');
     writeFileSync(
@@ -313,13 +312,12 @@ test('run-tier0.sh issue_comment Dependabot Step 2 validates resolve.json, build
     const okRes = spawnSync('bash', [RUN_TIER0_SH], {
       cwd: work,
       encoding: 'utf8',
-      env: {
-        ...process.env,
+      env: isolatedEnv({
         PATH: `${fakeBin}:${process.env.PATH}`,
         GITHUB_EVENT_NAME: 'issue_comment',
         RUNNER_TEMP: runnerTemp,
         GITHUB_OUTPUT: ghOut,
-      },
+      }),
     });
     assert.equal(okRes.status, 0, `run-tier0.sh issue_comment failed: ${okRes.stderr}`);
     assert.equal(readFileSync(path.join(work, 'app', 'dist', 'index.html'), 'utf8'), 'bundle-ok\n');
@@ -327,7 +325,6 @@ test('run-tier0.sh issue_comment Dependabot Step 2 validates resolve.json, build
     assert.match(outText, /engine_changed=false/);
     assert.match(outText, /app_or_harness_changed=true/);
     assert.match(outText, new RegExp(`sha=${HEAD_SHA}`));
-    assert.equal(existsSync(path.join(runnerTemp, 'dep-app')), false, 'dep-app must be cleaned up after copy');
 
     // 3. Reject symlinked entry inside dep-app/app/dist fail-closed
     mkdirSync(path.join(depApp, 'dist'), { recursive: true });
@@ -335,13 +332,12 @@ test('run-tier0.sh issue_comment Dependabot Step 2 validates resolve.json, build
     const symRes = spawnSync('bash', [RUN_TIER0_SH], {
       cwd: work,
       encoding: 'utf8',
-      env: {
-        ...process.env,
+      env: isolatedEnv({
         PATH: `${fakeBin}:${process.env.PATH}`,
         GITHUB_EVENT_NAME: 'issue_comment',
         RUNNER_TEMP: runnerTemp,
         GITHUB_OUTPUT: ghOut,
-      },
+      }),
     });
     assert.equal(symRes.status, 1);
     assert.match(symRes.stderr, /symlink or non-regular entry rejected/);
@@ -362,7 +358,7 @@ test('run-dependabot-tier0.sh unshallows, runs guard/flags.sh against merge-base
     mkdirSync(runnerTemp, { recursive: true });
 
     const gitEnv = {
-      ...process.env,
+      ...isolatedEnv(),
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_TERMINAL_PROMPT: '0',

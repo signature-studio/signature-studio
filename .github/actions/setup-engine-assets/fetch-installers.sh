@@ -5,8 +5,7 @@
 set -euo pipefail
 [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] \
   || { echo "setup-engine-assets: R2_ARTIFACT credentials unavailable (warm pull_request caches required on merge_group)" >&2; exit 1; }
-tm="$RUNNER_TEMP/trusted-main-fetch"
-trap 'bash tools/harness/setup-trusted-ref.sh cleanup "$tm"' EXIT
+tm="$RUNNER_TEMP/trusted-main-fetch-$$-$RANDOM"
 bash tools/harness/setup-trusted-ref.sh create "$tm" >/dev/null
 vf() {
   local k=$1 f=$2 r sz sh _ ls cs
@@ -20,7 +19,6 @@ vf() {
   [ "$ls" = "$sz" ] && [ "$cs" = "$sh" ]
 }
 va="$RUNNER_TEMP/verified-assets"
-rm -rf "$va"
 mkdir -p "$va/external"
 H="${HOST_HIT:-}"
 R="${RES_HIT:-}"
@@ -29,7 +27,7 @@ E="${EXT_HIT:-}"
 fk=installers/flstudio_win64_26.1.7.5653.exe
 if [ "$H" != true ] || [ "$R" != true ] || [ "$P" != true ]; then
   aws s3 cp "s3://signature-studio-artifacts/$fk" "$va/host-installer.exe" && vf "$fk" "$va/host-installer.exe" \
-    || { rm -f "$va/host-installer.exe"; echo "setup-engine-assets: failed lock verify $fk" >&2; exit 1; }
+    || { echo "setup-engine-assets: failed lock verify $fk" >&2; exit 1; }
 fi
 if [ "$E" != true ] || [ "$H" != true ]; then
   mkdir -p lift/out-app/external
@@ -43,7 +41,7 @@ if [ "$E" != true ] || [ "$H" != true ]; then
     if [ -f "$e" ] && vf "$k" "$e"; then
       [ "$e" -ef "$d" ] || cp -f "$e" "$d"
     else
-      aws s3 cp "s3://signature-studio-artifacts/$k" "$d" && vf "$k" "$d" || { rm -f "$d"; echo "setup-engine-assets: failed lock verify $k" >&2; exit 1; }
+      aws s3 cp "s3://signature-studio-artifacts/$k" "$d" && vf "$k" "$d" || { echo "setup-engine-assets: failed lock verify $k" >&2; exit 1; }
       [ "$d" -ef "$e" ] || cp -f "$d" "$e"
     fi
   done < "$tm/ci/external-installers.txt"

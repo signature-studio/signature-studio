@@ -6,13 +6,6 @@
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
-real_dll_logs=()
-cleanup_real_dll_logs() {
-  if [ "${#real_dll_logs[@]}" -gt 0 ]; then
-    rm -f "${real_dll_logs[@]}"
-  fi
-}
-trap cleanup_real_dll_logs EXIT
 
 run_real_dll_rust_tests() {
   local flengine="$PWD/lift/out-app/host/binaries/win64/FLEngine_x64.dll"
@@ -32,9 +25,7 @@ run_real_dll_rust_tests() {
 
   local pass1_log pass2_log pass1_rc=0 pass2_rc=0 fail=0
   pass1_log=$(mktemp "${RUNNER_TEMP:-/tmp}/ss-real-dll-pass1.XXXXXX")
-  real_dll_logs+=("$pass1_log")
   pass2_log=$(mktemp "${RUNNER_TEMP:-/tmp}/ss-real-dll-pass2.XXXXXX")
-  real_dll_logs+=("$pass2_log")
 
   CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
   FLENGINE_PE="$flengine" FLENGINE_DLL="$flengine" DSP_IPPV2_PE="$dsp_raw" \

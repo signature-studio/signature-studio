@@ -11,13 +11,14 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { WORKER_BOT_LOGIN } from '../../tools/harness/constants.mjs';
 import { buildDecomposePrompt } from '../../tools/harness/pm/prompt.mjs';
+import { isolatedEnv } from './_isolated-home.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const H = path.join(REPO, 'tools', 'harness');
 const ZERO_COMMIT_SIG = '96ce7f02cc0f70e5';
 
 const GIT_ENV = {
-  ...process.env,
+  ...isolatedEnv(),
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_TERMINAL_PROMPT: '0',
@@ -98,7 +99,7 @@ function reportFromOut(dir, outDir, name) {
   const red = spawnSync('bash', [path.join(H, 'worker', 'redact-output.sh')], {
     cwd: rt,
     encoding: 'utf8',
-    env: { ...process.env, RUNNER_TEMP: rt, ISSUE: '61', AGENT_OUTCOME: 'failure', GITHUB_ENV: '', GITHUB_PATH: '' },
+    env: { ...isolatedEnv(), RUNNER_TEMP: rt, ISSUE: '61', AGENT_OUTCOME: 'failure', GITHUB_ENV: '', GITHUB_PATH: '' },
   });
   assert.equal(red.status, 0, red.stderr);
   fs.renameSync(path.join(rt, 'out'), path.join(rt, 'dl', 'out'));
@@ -118,7 +119,7 @@ exit 0
   const res = spawnSync('bash', [path.join(H, 'worker', 'report.sh')], {
     encoding: 'utf8',
     env: {
-      ...process.env,
+      ...isolatedEnv(),
       PATH: `${bin}:${process.env.PATH}`,
       GITHUB_ACTIONS: '',
       GH_REPO: 'signature-studio/signature-studio',

@@ -4,11 +4,12 @@
 // and GHS-15 exit-0 separation on REQUEST_CHANGES verdicts.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { isolatedEnv } from './_isolated-home.mjs';
 import { REVIEW_BOT_LOGIN } from '../../tools/harness/constants.mjs';
 import {
   buildContextualDiff,
@@ -283,24 +284,34 @@ EOF
     );
     chmodSync(fakeOpenCode, 0o755);
 
+    const fakeHome = join(work, 'home');
+    const sentinelShare = join(fakeHome, '.local', 'share', 'opencode', 'keep.txt');
+    const sentinelCfg = join(fakeHome, '.config', 'opencode', 'keep.json');
+    mkdirSync(dirname(sentinelShare), { recursive: true });
+    mkdirSync(dirname(sentinelCfg), { recursive: true });
+    writeFileSync(sentinelShare, 'preserve-share\n');
+    writeFileSync(sentinelCfg, '{}');
+
     const runRes = spawnSync('bash', [RUN_LLM_REVIEW_SH], {
       cwd: work,
       encoding: 'utf8',
-      env: {
-        ...process.env,
+      env: isolatedEnv({
+        HOME: fakeHome,
         HEAD_SHA: sha,
         OPENCODE_MODEL: 'provider/model',
         RUNNER_TEMP: runnerTemp,
         TRUSTED_MAIN: trustedMain,
         OPENCODE_BIN: fakeOpenCode,
         GITHUB_OUTPUT: ghOutput,
-      },
+      }),
     });
     assert.equal(
       runRes.status,
       0,
       `run-llm-review.sh must retry attempt 1 CLI error and exit 0 on REQUEST_CHANGES: ${runRes.stderr}`,
     );
+    assert.equal(existsSync(sentinelShare), true, 'run-llm-review.sh must never delete $HOME/.local/share/opencode');
+    assert.equal(existsSync(sentinelCfg), true, 'run-llm-review.sh must never delete $HOME/.config/opencode');
     assert.equal(readFileSync(opAttempts, 'utf8').trim(), '2', 'run-llm-review.sh must retry attempt 1 CLI failure');
     const outText = readFileSync(ghOutput, 'utf8');
     assert.match(outText, /parsed=true/);
@@ -319,8 +330,8 @@ EOF
     const subRes = spawnSync('bash', [SUBMIT_REVIEW_SH], {
       cwd: work,
       encoding: 'utf8',
-      env: {
-        ...process.env,
+      env: isolatedEnv({
+        HOME: fakeHome,
         GITHUB_ACTIONS: '',
         PATH: `${fakeBin}:${process.env.PATH}`,
         GH_REPO: 'signature-studio/signature-studio',
@@ -331,7 +342,7 @@ EOF
         SKIP_MINT_APP_TOKEN: '1',
         SUBMIT_REVIEW_RETRY_DELAYS: '0 0 0 0',
         GITHUB_OUTPUT: submitOut,
-      },
+      }),
     });
     assert.equal(subRes.status, 0, `submit-review.sh must exit 0 on REQUEST_CHANGES: ${subRes.stderr}`);
     assert.match(readFileSync(submitOut, 'utf8'), /event=REQUEST_CHANGES/);
@@ -366,8 +377,8 @@ EOF
     const retryRes = spawnSync('bash', [SUBMIT_REVIEW_SH], {
       cwd: work,
       encoding: 'utf8',
-      env: {
-        ...process.env,
+      env: isolatedEnv({
+        HOME: fakeHome,
         GITHUB_ACTIONS: '',
         PATH: `${fakeBin}:${process.env.PATH}`,
         GH_REPO: 'signature-studio/signature-studio',
@@ -378,7 +389,7 @@ EOF
         SKIP_MINT_APP_TOKEN: '1',
         SUBMIT_REVIEW_RETRY_DELAYS: '0 0 0 0',
         GITHUB_OUTPUT: submitOut,
-      },
+      }),
     });
     assert.equal(retryRes.status, 0, `submit-review.sh retry idempotency failed: ${retryRes.stderr}`);
     assert.equal(

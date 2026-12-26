@@ -17,7 +17,6 @@ main() {
     echo "$1" >&2
     if [ -n "${out_dir:-}" ] && [[ "${issue_num:-}" =~ ^[1-9][0-9]*$ ]]; then
       mkdir -p "$out_dir"
-      rm -f "$out_dir/meta.json"
       printf '{"issue":%s,"stage":"judge","judgeOk":false}\n' "$issue_num" > "$out_dir/meta.json"
     fi
     [ -n "$gh_out" ] && printf 'ok=false\n' >> "$gh_out" || true
@@ -36,21 +35,13 @@ main() {
   export GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
   export GIT_CONFIG_PARAMETERS="'diff.noprefix=false' 'diff.mnemonicPrefix=false' 'diff.renames=false' 'core.quotePath=false' 'core.fsmonitor=false' 'core.hooksPath=/dev/null' 'core.attributesFile=/dev/null'"
 
-  CLEANUP_ROOT="$root_dir"
-  cleanup_tm() {
-    rm -rf "${RUNNER_TEMP:-/nonexistent}/trusted-node-bin"
-    case "${CLEANUP_ROOT:-}" in "${RUNNER_TEMP:-/nonexistent}/trusted-main"*)
-      PATH="${TRUSTED_SYS_PATH:-$PATH}" git worktree remove --force "$CLEANUP_ROOT" 2>/dev/null || rm -rf "$CLEANUP_ROOT"
-      PATH="${TRUSTED_SYS_PATH:-$PATH}" git worktree prune 2>/dev/null || true ;;
-    esac
-  }
-  trap cleanup_tm EXIT
-
   mkdir -p "$out_dir"
   accept_log="$out_dir/accept-output.txt"
   judge_log="$out_dir/judge.txt"
   review_log="$out_dir/diff-review.md"
-  rm -rf "$accept_log" "$judge_log" "$review_log"
+  : > "$accept_log"
+  : > "$judge_log"
+  : > "$review_log"
 
   git_common=$(git rev-parse --git-common-dir 2>/dev/null) || fail_judge "run-worker-judge: not a git repo"
   git_cfg="$git_common/config"
@@ -70,7 +61,6 @@ main() {
   node "$script_dir/task-accept.mjs" --require-existing --repo-root "$PWD" --cmd "$accept_cmd" >/dev/null || \
     fail_judge "run-worker-judge: task accept command rejected by unified strict allowlist (HRN-04)"
 
-  rm -f "$out_dir/meta.json"
   printf '{"issue":%s,"stage":"judge","judgeOk":false}\n' "$issue_num" > "$out_dir/meta.json"
   expected_head=$(git rev-parse HEAD)
 
@@ -124,14 +114,12 @@ main() {
       done
     fi
     if [ -n "$hrn14_link" ]; then
-      rm -rf lift/out-app/bundle
       fail_judge "run-worker-judge: non-engine route contains symlink in HRN-14 engine-bundle input ($hrn14_link); failing closed"
     fi
     local cur_bundle_key
     cur_bundle_key=$(bash "$script_dir/bundle-cache-key.sh" --root "$PWD") || \
       fail_judge "run-worker-judge: failed to compute current bundle-cache-key"
     if [ "$cur_bundle_key" != "$RESTORED_BUNDLE_KEY" ]; then
-      rm -rf lift/out-app/bundle
       fail_judge "run-worker-judge: non-engine route modified engine-bundle inputs (bundle-cache-key mismatch); failing closed"
     fi
   fi
@@ -172,7 +160,6 @@ main() {
       build_reason="app/ has uncommitted changes"
     fi
     if [ -n "$build_reason" ]; then
-      [ -L app/dist ] && rm -f app/dist || true
       printf 'run-worker-judge: auto-building app/dist (%s): npm --prefix app run build\n' "$build_reason" | tee -a "$judge_log"
       local build_rc=0
       env -u GITHUB_OUTPUT -u TRUSTED_GITHUB_OUTPUT PATH="${ACCEPT_PATH:-$PATH}" \
@@ -193,12 +180,10 @@ main() {
   [ "$judge_rc" -eq 0 ] || fail_judge "run-worker-judge: guard/judge.sh failed (rc=$judge_rc)"
 
   [ -n "${TRUSTED_SYS_PATH:-}" ] && export PATH="$TRUSTED_SYS_PATH"
-  rm -rf "${RUNNER_TEMP:-/nonexistent}/trusted-node-bin"
   if [ "$(git rev-parse HEAD)" != "$expected_head" ]; then
     fail_judge "run-worker-judge: HEAD changed during judge/accept (expected $expected_head)"
   fi
 
-  rm -f "$out_dir/meta.json"
   printf '{"issue":%s,"stage":"judge","judgeOk":true}\n' "$issue_num" > "$out_dir/meta.json"
   [ -n "$gh_out" ] && printf 'ok=true\n' >> "$gh_out" || true
 }

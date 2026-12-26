@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { isolatedEnv } from './_isolated-home.mjs';
 import { E2E_AREAS, parseAndValidateTaskAccept, validateAcceptCommand } from '../../tools/harness/task-accept.mjs';
 import { AREAS as SCENARIO_AREAS } from '../../tools/e2e/lib/scenario.mjs';
 
@@ -331,7 +332,7 @@ test('two-stage target validation: Stage 1 allows task-creatable files & suite d
         join(execDirRepo, 'spec', 'ci', 'pass.test.mjs'),
         "import test from 'node:test';\ntest('passes', () => {});\n",
       );
-      const cleanEnv = { ...process.env };
+      const cleanEnv = isolatedEnv();
       delete cleanEnv.NODE_TEST_CONTEXT;
       const dirPass = spawnSync(process.execPath, ['--test', join(execDirRepo, 'spec', 'ci')], {
         encoding: 'utf8',
@@ -424,7 +425,7 @@ test('run-worker-judge.sh fails closed (exit 0 + ok=false + judgeOk=false) when 
     const missingRes = spawnSync(
       'bash',
       [RUN_WORKER_JUDGE_SH, 'origin/main', specFile, join(tmp, 'missing.txt'), outDir, 'agent/issue-42'],
-      { cwd: REPO, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: ghOut } },
+      { cwd: REPO, encoding: 'utf8', env: isolatedEnv({ GITHUB_OUTPUT: ghOut }) },
     );
     assert.equal(missingRes.status, 0, missingRes.stderr);
     assert.match(missingRes.stderr, /missing or empty TASK_ACCEPT_FILE/);
@@ -438,7 +439,7 @@ test('run-worker-judge.sh fails closed (exit 0 + ok=false + judgeOk=false) when 
     const emptyRes = spawnSync(
       'bash',
       [RUN_WORKER_JUDGE_SH, 'origin/main', specFile, emptyAccept, outDir, 'agent/issue-42'],
-      { cwd: REPO, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: ghOut } },
+      { cwd: REPO, encoding: 'utf8', env: isolatedEnv({ GITHUB_OUTPUT: ghOut }) },
     );
     assert.equal(emptyRes.status, 0, emptyRes.stderr);
     assert.match(emptyRes.stderr, /missing or empty TASK_ACCEPT_FILE/);
@@ -452,7 +453,7 @@ test('run-worker-judge.sh fails closed (exit 0 + ok=false + judgeOk=false) when 
     const noLineRes = spawnSync(
       'bash',
       [RUN_WORKER_JUDGE_SH, 'origin/main', specFile, noAcceptLine, outDir, 'agent/issue-42'],
-      { cwd: REPO, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: ghOut } },
+      { cwd: REPO, encoding: 'utf8', env: isolatedEnv({ GITHUB_OUTPUT: ghOut }) },
     );
     assert.equal(noLineRes.status, 0, noLineRes.stderr);
     assert.match(noLineRes.stderr, /lacks non-empty 'accept: <cmd>'/);
@@ -466,7 +467,7 @@ test('run-worker-judge.sh fails closed (exit 0 + ok=false + judgeOk=false) when 
     const missingTargetRes = spawnSync(
       'bash',
       [RUN_WORKER_JUDGE_SH, 'origin/main', specFile, missingTargetAccept, outDir, 'agent/issue-42'],
-      { cwd: REPO, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: ghOut } },
+      { cwd: REPO, encoding: 'utf8', env: isolatedEnv({ GITHUB_OUTPUT: ghOut }) },
     );
     assert.equal(missingTargetRes.status, 0, missingTargetRes.stderr);
     assert.match(missingTargetRes.stderr, /node script\/test file does not exist in repository/);

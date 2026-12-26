@@ -11,7 +11,6 @@ fi
 : "${GH_REPO:?}" "${PR_NUMBER:?}" "${HEAD_SHA:?}" "${BASE_REF:?}" "${RUNNER_TEMP:?}"
 skip_prepare() {
   echo "$1" >&2
-  rm -f "$RUNNER_TEMP/chunks/manifest.json"
   exit 0
 }
 [[ "$GH_REPO" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]] || skip_prepare "prepare-llm-review: invalid GH_REPO"
@@ -20,8 +19,6 @@ skip_prepare() {
 review=$(cd "$(dirname "$0")" && pwd)/llm-review.mjs
 mkdir -p "$RUNNER_TEMP/review-out" "$RUNNER_TEMP/chunks" "$RUNNER_TEMP/verdicts"
 api_tmp=$(mktemp -d "$RUNNER_TEMP/prepare-api.XXXXXX")
-cleanup_api_tmp() { rm -rf "$api_tmp"; }
-trap cleanup_api_tmp EXIT
 
 read -r -a retry_delays <<< "${PREPARE_REVIEW_RETRY_DELAYS:-2 4 8 12}"
 max_rest_attempts=$((${#retry_delays[@]} + 1))
@@ -45,7 +42,8 @@ fetch_rest_json() {
   REST_FETCH_OK=0
   REST_LAST_ERR=""
   while [ "$attempt" -le "$max_rest_attempts" ]; do
-    rm -f "$out_file" "$err_file"
+    : > "$out_file"
+    : > "$err_file"
     rc=0
     gh api "$@" > "$out_file" 2> "$err_file" || rc=$?
     if [ "$rc" -eq 0 ] && [ -s "$out_file" ]; then
@@ -76,7 +74,7 @@ fetch_rest_json() {
     fi
     attempt=$((attempt + 1))
   done
-  rm -f "$out_file"
+  : > "$out_file"
   return 0
 }
 
@@ -89,7 +87,9 @@ fetch_graphql_normalized() {
   GQL_FETCH_OK=0
   GQL_NON_RETRYABLE=0
   while [ "$attempt" -le "$max_gql" ]; do
-    rm -f "$raw_file" "$err_file" "$out_file"
+    : > "$raw_file"
+    : > "$err_file"
+    : > "$out_file"
     rc=0
     gh api graphql \
       -f "owner=$repo_owner" \
@@ -101,7 +101,7 @@ fetch_graphql_normalized() {
       GQL_FETCH_OK=1
       return 0
     fi
-    rm -f "$out_file"
+    : > "$out_file"
     if [ "$rc" -ne 0 ] && is_non_retryable_http "$err_file"; then
       GQL_NON_RETRYABLE=1
       break
@@ -168,10 +168,12 @@ if [ -n "$linked" ]; then
     echo "prepare-llm-review: warning: REST issues/$linked failed ($REST_LAST_ERR); trying GraphQL fallback" >&2
     issue_gql_query='query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { number title body state } } }'
     issue_gql_jq='select(((.errors // []) | length) == 0) | .data.repository.issue | select(type == "object" and (.number | type) == "number") | { number: .number, title: (.title // ""), body: (.body // ""), state: ((.state // "") | ascii_downcase) }'
-    fetch_graphql_normalized "$RUNNER_TEMP/issue.json" "$issue_gql_jq" "$issue_gql_query" "$linked"
-    if [ "$GQL_FETCH_OK" -ne 1 ]; then
+    issue_gql_out="$api_tmp/issue-gql.json"
+    fetch_graphql_normalized "$issue_gql_out" "$issue_gql_jq" "$issue_gql_query" "$linked"
+    if [ "$GQL_FETCH_OK" -eq 1 ]; then
+      cp "$issue_gql_out" "$RUNNER_TEMP/issue.json"
+    else
       echo "prepare-llm-review: warning: failed to fetch linked issue #$linked; continuing without issue context" >&2
-      rm -f "$RUNNER_TEMP/issue.json"
     fi
   fi
 fi

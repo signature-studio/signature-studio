@@ -141,14 +141,6 @@ fi
 
 group_dir="$out_root/$group"
 max_object_bytes=4294967296
-ok_exit=0
-cleanup_group_dir() {
-  if [ "$ok_exit" -ne 1 ]; then
-    rm -rf "$group_dir"
-  fi
-}
-trap cleanup_group_dir EXIT
-rm -rf "$group_dir"
 mkdir -p "$group_dir"
 
 declare -A seen_base=()
@@ -214,14 +206,12 @@ while IFS=$'\t' read -r slug row_group key expected_size desc extra; do
   aws s3 cp --only-show-errors "s3://$bucket/$key" "$dst"
   local_size=$(stat -c %s "$dst")
   if [ "$local_size" != "$remote_size" ]; then
-    rm -f "$dst"
     echo "extract-external-extra: downloaded size mismatch for $slug ($key): local=$local_size remote=$remote_size" >&2
     exit 1
   fi
 
   computed_sha256=$(sha256sum "$dst" | awk '{print $1}')
   if [ -n "$meta_sha256" ] && [ "$computed_sha256" != "$meta_sha256" ]; then
-    rm -f "$dst"
     echo "extract-external-extra: R2 custom metadata sha256 mismatch for $slug: computed=$computed_sha256 metadata=$meta_sha256" >&2
     exit 1
   fi
@@ -237,7 +227,6 @@ while IFS=$'\t' read -r slug row_group key expected_size desc extra; do
     mismatch_reasons+=("ci/artifacts.lock sha256 mismatch")
   fi
   if [ "${#mismatch_reasons[@]}" -gt 0 ]; then
-    rm -f "$dst"
     reasons_str=$(printf '%s, ' "${mismatch_reasons[@]}")
     reasons_str=${reasons_str%, }
     echo "extract-external-extra: lock mismatch ($reasons_str) for $slug ($key): remote_size=$remote_size remote_etag=$remote_etag computed_sha256=$computed_sha256 (manifest_size=$expected_size lock_size=$lock_size lock_etag=$lock_etag lock_sha256=$lock_sha256)" >&2
@@ -246,7 +235,6 @@ while IFS=$'\t' read -r slug row_group key expected_size desc extra; do
   fi
 
   if [ "$failed" -ne 0 ]; then
-    rm -f "$dst"
     continue
   fi
 
@@ -267,12 +255,10 @@ EOF
 done < "$manifest"
 
 if [ "$failed" -ne 0 ]; then
-  rm -rf "$group_dir"
   exit 1
 fi
 if [ "$matched" -eq 0 ]; then
   echo "extract-external-extra: no manifest entries matched group '$group' in $manifest" >&2
   exit 1
 fi
-ok_exit=1
 echo "extract-external-extra: group '$group' ready ($matched installer(s))"

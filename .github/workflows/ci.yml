@@ -67,9 +67,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           base=$(jq -er '.merge_group.base_sha' "$GITHUB_EVENT_PATH")
-          bash tools/harness/setup-trusted-ref.sh create "$RUNNER_TEMP/mg-base" --ref "$base" >/dev/null
-          rc=0; node "$RUNNER_TEMP/mg-base/tools/harness/verify-merge-group.mjs" "$GITHUB_EVENT_PATH" || rc=$?
-          bash tools/harness/setup-trusted-ref.sh cleanup "$RUNNER_TEMP/mg-base"; exit "$rc"
+          tm="$RUNNER_TEMP/mg-base-$$"
+          bash tools/harness/setup-trusted-ref.sh create "$tm" --ref "$base" >/dev/null
+          node "$tm/tools/harness/verify-merge-group.mjs" "$GITHUB_EVENT_PATH"
       - id: detect
         run: bash tools/harness/detect-engine-scope.sh
       - name: Verify passed merge_group run for pushed main SHA

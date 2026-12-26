@@ -291,10 +291,10 @@ describe('.github/actions/run-perf-gate trusted-operator C-03 HEAD mode', () => 
       /"\$\{scrub_ref\[@\]\}" bash tools\/harness\/setup-trusted-ref\.sh create/,
       'resolve-perf-gate-mode.sh must run setup-trusted-ref.sh create under scrub_ref',
     );
-    assert.match(
+    assert.doesNotMatch(
       resolveText,
-      /"\$\{scrub_ref\[@\]\}" bash tools\/harness\/setup-trusted-ref\.sh cleanup/,
-      'resolve-perf-gate-mode.sh must run setup-trusted-ref.sh cleanup under scrub_ref',
+      /setup-trusted-ref\.sh\s+cleanup|\btrap\b/,
+      'resolve-perf-gate-mode.sh must not contain cleanup traps',
     );
 
     // Every static relative import reachable from tools/perf-gate/run.mjs MUST be covered by isPerfDep in resolve-perf-gate-mode.sh.

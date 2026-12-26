@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # tools/harness/setup-trusted-ref.sh create DEST_DIR [--ref REF] [--github-output]
-# tools/harness/setup-trusted-ref.sh cleanup DEST_DIR
-# Shared hardened helper replacing duplicated detached origin/main worktree fetch+cleanup blocks across .github/actions/.
+# Shared hardened helper creating detached origin/main worktrees across .github/actions/.
 # Always fetches main via explicit +refs/heads/main:refs/remotes/origin/main refspec.
 set -euo pipefail
 
@@ -11,20 +10,8 @@ sgit() {
     git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null "$@"
 }
 
-cleanup_worktree() {
-  local dest=$1
-  [ -n "$dest" ] || return 0
-  sgit worktree remove --force "$dest" 2>/dev/null || rm -rf "$dest"
-  sgit worktree prune 2>/dev/null || true
-}
-
 cmd=${1:-}
 case "$cmd" in
-  cleanup)
-    dest=${2:?usage: setup-trusted-ref.sh cleanup DEST_DIR}
-    cleanup_worktree "$dest"
-    exit 0
-    ;;
   create)
     shift
     dest=${1:?usage: setup-trusted-ref.sh create DEST_DIR [--ref REF] [--github-output]}
@@ -62,7 +49,6 @@ case "$cmd" in
       echo "setup-trusted-ref: unable to resolve ref '${ref}'" >&2
       exit 1
     }
-    cleanup_worktree "$dest"
     mkdir -p "$(dirname "$dest")"
     sgit worktree add --detach "$dest" "$resolved_sha" >/dev/null
     if [ "$write_gh_out" -eq 1 ]; then
@@ -72,7 +58,7 @@ case "$cmd" in
     printf '%s\n' "$resolved_sha"
     ;;
   *)
-    echo "usage: setup-trusted-ref.sh create DEST_DIR [--ref REF] [--github-output] | cleanup DEST_DIR" >&2
+    echo "usage: setup-trusted-ref.sh create DEST_DIR [--ref REF] [--github-output]" >&2
     exit 2
     ;;
 esac

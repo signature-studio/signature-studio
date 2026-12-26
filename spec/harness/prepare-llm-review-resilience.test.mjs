@@ -20,18 +20,18 @@ import {
   normalizeGraphqlPr,
   validateReviewPr,
 } from '../../tools/harness/resolve-review-pr.mjs';
+import { isolatedEnv } from './_isolated-home.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '..', '..');
 const PREPARE_SH = join(REPO, 'tools', 'harness', 'prepare-llm-review.sh');
 const RESOLVE_MJS = join(REPO, 'tools', 'harness', 'resolve-review-pr.mjs');
 
-const GIT_ENV = {
-  ...process.env,
+const GIT_ENV = isolatedEnv({
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_TERMINAL_PROMPT: '0',
-};
+});
 
 function createGitFixture(workDir, prNumber) {
   const originDir = join(workDir, 'origin.git');

@@ -25,13 +25,6 @@ if [ "${GITHUB_EVENT_NAME:-}" = "issue_comment" ]; then
   resolve_json="${RUNNER_TEMP:?RUNNER_TEMP required}/resolve.json"
   [ -s "$resolve_json" ] || { echo "run-tier0: missing $resolve_json" >&2; exit 1; }
   dep_app="$RUNNER_TEMP/dep-app"
-  cleanup_dep_app() {
-    if [ -e "$dep_app" ]; then
-      git worktree remove --force "$dep_app" 2>/dev/null || rm -rf "$dep_app"
-      git worktree prune 2>/dev/null || true
-    fi
-  }
-  trap cleanup_dep_app EXIT
 
   ok=$(jq -r '.ok // false' "$resolve_json")
   allowed=$(jq -r '.allowedFiles // false' "$resolve_json")
@@ -57,7 +50,6 @@ if [ "${GITHUB_EVENT_NAME:-}" = "issue_comment" ]; then
       echo "run-tier0: refusing untrusted npm run with persisted git http extraheader" >&2
       exit 1
     fi
-    rm -rf app/dist
     env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm ci --prefix "$dep_app/app"
     env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm run fmt:check --prefix "$dep_app/app"
     env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm run lint --prefix "$dep_app/app"
@@ -80,7 +72,6 @@ if [ "${GITHUB_EVENT_NAME:-}" = "issue_comment" ]; then
       mkdir -p app
       cp -a "$dep_app/app/dist" app/dist
     fi
-    cleanup_dep_app
   fi
 
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
@@ -220,6 +211,9 @@ fi
 [ -f spec/ci/workflows.test.mjs ] || { echo "run-tier0: missing required spec/ci/workflows.test.mjs" >&2; exit 1; }
 [ -f spec/ci/ledger.test.mjs ] || { echo "run-tier0: missing required spec/ci/ledger.test.mjs" >&2; exit 1; }
 
+tier0_home=$(mktemp -d "${RUNNER_TEMP:-/tmp}/tier0-home.XXXXXX")
+mkdir -p "$tier0_home/.local/share" "$tier0_home/.config"
+
 scrubbed_specs=()
 for pat in spec/ci/*.test.mjs spec/harness/*.test.mjs; do
   [ -f "$pat" ] || continue
@@ -229,6 +223,9 @@ if [ "${#scrubbed_specs[@]}" -gt 0 ]; then
   env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY \
     -u GH_TOKEN -u GITHUB_TOKEN -u GH_CONFIG_DIR \
     -u NODE_TEST_CONTEXT -u NODE_TEST_WORKER_ID \
+    HOME="$tier0_home" \
+    XDG_DATA_HOME="$tier0_home/.local/share" \
+    XDG_CONFIG_HOME="$tier0_home/.config" \
     GITHUB_EVENT_NAME=issue_comment \
     JUDGE_IN_SPEC=1 \
     GIT_NO_REPLACE_OBJECTS=1 \
@@ -253,6 +250,9 @@ done
 if [ "${#test_files[@]}" -gt 0 ]; then
   env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY \
     -u GH_TOKEN -u GITHUB_TOKEN -u GH_CONFIG_DIR -u NODE_TEST_CONTEXT -u NODE_TEST_WORKER_ID \
+    HOME="$tier0_home" \
+    XDG_DATA_HOME="$tier0_home/.local/share" \
+    XDG_CONFIG_HOME="$tier0_home/.config" \
     node --test "${test_files[@]}"
 fi
 

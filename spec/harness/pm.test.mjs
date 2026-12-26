@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { isolatedEnv } from './_isolated-home.mjs';
 import { BRIDGE_BOT_LOGIN } from '../../tools/harness/constants.mjs';
 import {
   NEVER_NOT_PLANNED_KINDS,
@@ -1948,7 +1949,10 @@ test('PM CLI validate enforces fail-closed openPrs pagination truncation ({ pull
         },
       }),
     );
-    const cliRes = spawnSync(process.execPath, [PM_CLI, 'validate', rawPlanFile, snapshotFile], { encoding: 'utf8' });
+    const cliRes = spawnSync(process.execPath, [PM_CLI, 'validate', rawPlanFile, snapshotFile], {
+      encoding: 'utf8',
+      env: isolatedEnv(),
+    });
     assert.equal(cliRes.status, 1, 'CLI validate MUST fail closed when openPrs.truncated is true');
     assert.match(cliRes.stderr, /openPrsTruncated=true/);
   } finally {

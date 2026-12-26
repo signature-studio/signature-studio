@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { BOT_LOGINS } from '../../pm-work/project-bridge/src/config.ts';
 import { reconcileIssue } from '../../pm-work/project-bridge/src/policy.ts';
 import { installCloudflareShim } from '../bridge/_helpers.mjs';
+import { isolatedEnv } from './_isolated-home.mjs';
 
 installCloudflareShim();
 const { normalizeWebhook } = await import('../../pm-work/project-bridge/src/webhooks.ts');
@@ -30,12 +31,11 @@ function withTempDir(fn) {
   }
 }
 
-const GIT_ENV = {
-  ...process.env,
+const GIT_ENV = isolatedEnv({
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_TERMINAL_PROMPT: '0',
-};
+});
 
 function runGit(cwd, args, opts = {}) {
   return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], {
@@ -139,6 +139,10 @@ exit 0
       const specErr = fs.readFileSync(path.join(tmpDir, 'out', 'spec-error.txt'), 'utf8');
       assert.match(specErr, /topbar\/hint\/tooltip/);
 
+      const sentinelOpBin = path.join(fakeHome, '.opencode', 'bin', 'opencode');
+      fs.mkdirSync(path.dirname(sentinelOpBin), { recursive: true });
+      fs.writeFileSync(sentinelOpBin, 'keep\n');
+
       // 2. redact-output.sh preserves stage="spec" + spec-error.txt when agent/judge/export never ran
       const redactRes = spawnSync('bash', [REDACT_SH], {
         cwd: repoDir,
@@ -146,6 +150,7 @@ exit 0
         env: {
           ...GIT_ENV,
           HOME: fakeHome,
+          XDG_DATA_HOME: path.join(fakeHome, '.local', 'share'),
           XDG_CONFIG_HOME: path.join(fakeHome, '.config'),
           ISSUE: '2662',
           MAIN_SHA: mainSha,
@@ -159,13 +164,13 @@ exit 0
       const redactedMeta = JSON.parse(fs.readFileSync(path.join(tmpDir, 'out', 'meta.json'), 'utf8'));
       assert.equal(redactedMeta.stage, 'spec');
       assert.equal(fs.existsSync(path.join(tmpDir, 'out', 'spec-error.txt')), true);
+      assert.equal(fs.existsSync(sentinelOpBin), true, 'redact-output.sh must never delete $HOME/.opencode/bin');
 
       // 3. report.sh -> report-worker-attempt.sh emits worker.failed stage="spec" with diagnostic comment
       fs.cpSync(path.join(tmpDir, 'out'), path.join(dlDir, 'out'), { recursive: true });
       const repRes = spawnSync('bash', [REPORT_SH], {
         encoding: 'utf8',
-        env: {
-          ...process.env,
+        env: isolatedEnv({
           PATH: `${binDir}:${process.env.PATH}`,
           GITHUB_ACTIONS: '',
           GH_REPO: REPO_FULL,
@@ -182,7 +187,7 @@ exit 0
           ARTIFACT_DIR: path.join(dir, 'art'),
           SKIP_MINT_APP_TOKEN: '1',
           SKIP_GH_POST: '0',
-        },
+        }),
       });
       assert.equal(repRes.status, 0, repRes.stderr);
       const emitted = JSON.parse(repRes.stdout.trim());
@@ -263,12 +268,17 @@ exit 0
       );
       fs.writeFileSync(path.join(tmpDir, 'out', 'spec-error.txt'), 'forged spec error\n');
 
+      const sentinelOpBin = path.join(fakeHome, '.opencode', 'bin', 'opencode');
+      fs.mkdirSync(path.dirname(sentinelOpBin), { recursive: true });
+      fs.writeFileSync(sentinelOpBin, 'keep\n');
+
       const redactRes = spawnSync('bash', [REDACT_SH], {
         cwd: repoDir,
         encoding: 'utf8',
         env: {
           ...GIT_ENV,
           HOME: fakeHome,
+          XDG_DATA_HOME: path.join(fakeHome, '.local', 'share'),
           XDG_CONFIG_HOME: path.join(fakeHome, '.config'),
           ISSUE: '2662',
           MAIN_SHA: mainSha,
@@ -282,10 +292,11 @@ exit 0
       const meta = JSON.parse(fs.readFileSync(path.join(tmpDir, 'out', 'meta.json'), 'utf8'));
       assert.equal(meta.stage, 'agent', 'redact-output.sh must overwrite forged stage=spec to agent');
       assert.equal(
-        fs.existsSync(path.join(tmpDir, 'out', 'spec-error.txt')),
-        false,
-        'redact-output.sh must delete forged spec-error.txt once agent ran',
+        fs.readFileSync(path.join(tmpDir, 'out', 'spec-error.txt'), 'utf8'),
+        '',
+        'redact-output.sh must clear forged spec-error.txt content once agent ran without rm deletion',
       );
+      assert.equal(fs.existsSync(sentinelOpBin), true, 'redact-output.sh must never delete $HOME/.opencode/bin');
 
       // Also verify report.sh -> report-worker-attempt.sh downgrades stage=spec without spec-error.txt to infra
       fs.mkdirSync(path.join(dlDir, 'out'), { recursive: true });
@@ -305,8 +316,7 @@ exit 0
       );
       const repRes = spawnSync('bash', [REPORT_SH], {
         encoding: 'utf8',
-        env: {
-          ...process.env,
+        env: isolatedEnv({
           PATH: `${binDir}:${process.env.PATH}`,
           GITHUB_ACTIONS: '',
           GH_REPO: REPO_FULL,
@@ -320,7 +330,7 @@ exit 0
           ARTIFACT_DIR: path.join(dir, 'art'),
           SKIP_MINT_APP_TOKEN: '1',
           SKIP_GH_POST: '1',
-        },
+        }),
       });
       assert.equal(repRes.status, 0, repRes.stderr);
       assert.equal(JSON.parse(repRes.stdout.trim()).stage, 'infra');

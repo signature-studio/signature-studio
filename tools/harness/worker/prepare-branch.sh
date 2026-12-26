@@ -20,7 +20,6 @@ root_dir=$(cd "$harness_dir/../.." && pwd)
 : "${LAYER:?LAYER is required}"
 
 out_snap=$(mktemp "${RUNNER_TEMP:-/tmp}/prep-branch-out.XXXXXX")
-trap 'rm -f "$out_snap"' EXIT
 GITHUB_OUTPUT="$out_snap" bash "$harness_dir/prepare-worker-branch.sh" "$ISSUE" "$BASE_BRANCH" "$ROUTED_TIER" "$FAILED_ATTEMPTS"
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   cat "$out_snap" >> "$GITHUB_OUTPUT"

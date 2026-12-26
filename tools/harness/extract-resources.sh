@@ -25,7 +25,6 @@ IFS=$'\t' read -r lock_size lock_sha256 lock_etag <<<"$lock_row"
   exit 1
 }
 
-trap 'rm -f "$RUNNER_TEMP/i.exe"' EXIT
 if [ -n "${FL_INSTALLER_FILE:-}" ]; then
   [ -f "$FL_INSTALLER_FILE" ] && [ ! -L "$FL_INSTALLER_FILE" ] || { echo "extract-resources: invalid FL_INSTALLER_FILE" >&2; exit 1; }
   [ "$FL_INSTALLER_FILE" -ef "$RUNNER_TEMP/i.exe" ] || cp -f "$FL_INSTALLER_FILE" "$RUNNER_TEMP/i.exe"

@@ -9,8 +9,7 @@ use_head=false
 drc=0
 git diff --quiet origin/main HEAD -- tools/e2e/ || drc=$?
 if [ "$drc" -eq 1 ]; then
-  tm="$RUNNER_TEMP/trusted-e2e-mode"
-  trap 'bash tools/harness/setup-trusted-ref.sh cleanup "$tm"' EXIT
+  tm="$RUNNER_TEMP/trusted-e2e-mode-$$-$RANDOM"
   bash tools/harness/setup-trusted-ref.sh create "$tm" --ref origin/main >/dev/null \
     && TRUSTED_MAIN="$tm" env -u GITHUB_OUTPUT node --input-type=module -e '
 import fs from "node:fs";

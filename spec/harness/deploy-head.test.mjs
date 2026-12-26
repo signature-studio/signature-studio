@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { createIsolatedHome, isolatedEnv } from './_isolated-home.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -18,12 +19,11 @@ const RUN_WORKER = path.join(REPO, 'tools', 'harness', 'run-worker.sh');
 const SHA_TARGET = '1'.repeat(40);
 const SHA_AHEAD = '2'.repeat(40);
 
-const GIT_ENV = {
-  ...process.env,
+const GIT_ENV = isolatedEnv({
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_TERMINAL_PROMPT: '0',
-};
+});
 
 function runGit(cwd, args, opts = {}) {
   return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], {
@@ -44,7 +44,8 @@ function withTempDir(fn) {
 
 function runBashAsync(args, opts = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn('bash', args, { stdio: ['ignore', 'pipe', 'pipe'], ...opts });
+    const env = isolatedEnv(opts.env ?? {});
+    const child = spawn('bash', args, { stdio: ['ignore', 'pipe', 'pipe'], ...opts, env });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (c) => {
@@ -115,7 +116,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
       const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], {
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: 'org/repo',
           GITHUB_SHA: SHA_TARGET,
@@ -145,7 +146,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
       const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], {
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: 'org/repo',
           GITHUB_SHA: SHA_TARGET,
@@ -199,7 +200,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
       const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], {
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: 'org/repo',
           GITHUB_SHA: SHA_TARGET,
@@ -247,7 +248,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
       const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], {
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: 'org/repo',
           GITHUB_SHA: SHA_TARGET,
@@ -313,7 +314,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
         const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], {
           encoding: 'utf8',
           env: {
-            ...process.env,
+            ...isolatedEnv(),
             PATH: `${binDir}:${process.env.PATH}`,
             GH_REPO: 'org/repo',
             GITHUB_SHA: SHA_TARGET,
@@ -338,7 +339,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
       const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], {
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: 'org/repo',
           GITHUB_SHA: SHA_TARGET,
@@ -360,7 +361,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
       const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], {
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: 'org/repo',
           GITHUB_SHA: SHA_TARGET,
@@ -406,7 +407,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
         },
       });
       const env = {
-        ...process.env,
+        ...isolatedEnv(),
         PATH: `${binDir}:${process.env.PATH}`,
         GH_REPO: 'org/repo',
         GITHUB_SHA: SHA_TARGET,
@@ -434,7 +435,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
         },
       });
       const env = {
-        ...process.env,
+        ...isolatedEnv(),
         PATH: `${binDir}:${process.env.PATH}`,
         GH_REPO: 'org/repo',
         GITHUB_SHA: SHA_TARGET,
@@ -467,7 +468,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
       const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], {
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: 'org/repo',
           GITHUB_SHA: SHA_TARGET,
@@ -505,7 +506,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
       const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], {
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: 'org/repo',
           GITHUB_SHA: SHA_TARGET,
@@ -535,7 +536,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
       const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], {
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: 'org/repo',
           GITHUB_SHA: SHA_TARGET,
@@ -565,7 +566,7 @@ describe('verify-deploy-head.sh (GHS-06 non-starving rollback-safe deploy)', () 
       const res = spawnSync('bash', [VERIFY_DEPLOY_HEAD], {
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${binDir}:${process.env.PATH}`,
           GH_REPO: 'org/repo',
           GITHUB_SHA: SHA_TARGET,
@@ -582,21 +583,21 @@ describe('post-deploy-check.sh (LIVE-01 post-deploy verification)', () => {
   it('fails closed when PROD_URL or Access credentials are absent, and skips only with --allow-skip-unconfigured', () => {
     const noUrlFail = spawnSync('bash', [POST_DEPLOY_CHECK], {
       encoding: 'utf8',
-      env: { ...process.env, PROD_URL: '', CF_ACCESS_CLIENT_ID: '', CF_ACCESS_CLIENT_SECRET: '' },
+      env: { ...isolatedEnv(), PROD_URL: '', CF_ACCESS_CLIENT_ID: '', CF_ACCESS_CLIENT_SECRET: '' },
     });
     assert.equal(noUrlFail.status, 1);
     assert.match(noUrlFail.stderr, /PROD_URL is required/);
 
     const noCredsFail = spawnSync('bash', [POST_DEPLOY_CHECK, '--url', 'http://127.0.0.1:9'], {
       encoding: 'utf8',
-      env: { ...process.env, CF_ACCESS_CLIENT_ID: '', CF_ACCESS_CLIENT_SECRET: '' },
+      env: { ...isolatedEnv(), CF_ACCESS_CLIENT_ID: '', CF_ACCESS_CLIENT_SECRET: '' },
     });
     assert.equal(noCredsFail.status, 1);
     assert.match(noCredsFail.stderr, /CF_ACCESS_CLIENT_ID/);
 
     const noUrlSkip = spawnSync('bash', [POST_DEPLOY_CHECK, '--allow-skip-unconfigured'], {
       encoding: 'utf8',
-      env: { ...process.env, PROD_URL: '', CF_ACCESS_CLIENT_ID: '', CF_ACCESS_CLIENT_SECRET: '' },
+      env: { ...isolatedEnv(), PROD_URL: '', CF_ACCESS_CLIENT_ID: '', CF_ACCESS_CLIENT_SECRET: '' },
     });
     assert.equal(noUrlSkip.status, 0);
     assert.match(noUrlSkip.stderr, /PROD_URL is unset/);
@@ -606,7 +607,7 @@ describe('post-deploy-check.sh (LIVE-01 post-deploy verification)', () => {
       [POST_DEPLOY_CHECK, '--url', 'http://127.0.0.1:9', '--allow-skip-unconfigured'],
       {
         encoding: 'utf8',
-        env: { ...process.env, CF_ACCESS_CLIENT_ID: '', CF_ACCESS_CLIENT_SECRET: '' },
+        env: { ...isolatedEnv(), CF_ACCESS_CLIENT_ID: '', CF_ACCESS_CLIENT_SECRET: '' },
       },
     );
     assert.equal(noCredsSkip.status, 0);
@@ -662,7 +663,7 @@ describe('post-deploy-check.sh (LIVE-01 post-deploy verification)', () => {
     try {
       const okAuth = await runBashAsync([POST_DEPLOY_CHECK, '--url', baseUrl, '--expected-version', '2026.12.17-abc'], {
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           CF_ACCESS_CLIENT_ID: 'svc-client-id',
           CF_ACCESS_CLIENT_SECRET: 'svc-client-secret',
           POST_DEPLOY_RETRY_DELAYS: '0 0',
@@ -676,14 +677,14 @@ describe('post-deploy-check.sh (LIVE-01 post-deploy verification)', () => {
       // Version mismatch fails
       const badVer = await runBashAsync(
         [POST_DEPLOY_CHECK, '--url', baseUrl, '--no-access-auth', '--expected-version', 'wrong-ver'],
-        { env: { ...process.env, POST_DEPLOY_RETRY_DELAYS: '0 0' } },
+        { env: { ...isolatedEnv(), POST_DEPLOY_RETRY_DELAYS: '0 0' } },
       );
       assert.equal(badVer.status, 1);
 
       // Missing COEP header fails
       mode = 'missing-coep';
       const missingHdr = await runBashAsync([POST_DEPLOY_CHECK, '--url', baseUrl, '--no-access-auth'], {
-        env: { ...process.env, POST_DEPLOY_RETRY_DELAYS: '0 0' },
+        env: { ...isolatedEnv(), POST_DEPLOY_RETRY_DELAYS: '0 0' },
       });
       assert.equal(missingHdr.status, 1);
       assert.match(missingHdr.stderr, /cross-origin-embedder-policy/i);
@@ -691,7 +692,7 @@ describe('post-deploy-check.sh (LIVE-01 post-deploy verification)', () => {
       // Malformed manifest fails
       mode = 'bad-manifest';
       const badManifest = await runBashAsync([POST_DEPLOY_CHECK, '--url', baseUrl, '--no-access-auth'], {
-        env: { ...process.env, POST_DEPLOY_RETRY_DELAYS: '0 0' },
+        env: { ...isolatedEnv(), POST_DEPLOY_RETRY_DELAYS: '0 0' },
       });
       assert.equal(badManifest.status, 1);
       assert.match(badManifest.stderr, /failed integrity check/);
@@ -699,7 +700,7 @@ describe('post-deploy-check.sh (LIVE-01 post-deploy verification)', () => {
       // HTTP 500 fails
       mode = 'status500';
       const err500 = await runBashAsync([POST_DEPLOY_CHECK, '--url', baseUrl, '--no-access-auth'], {
-        env: { ...process.env, POST_DEPLOY_RETRY_DELAYS: '0 0' },
+        env: { ...isolatedEnv(), POST_DEPLOY_RETRY_DELAYS: '0 0' },
       });
       assert.equal(err500.status, 1);
     } finally {
@@ -709,7 +710,7 @@ describe('post-deploy-check.sh (LIVE-01 post-deploy verification)', () => {
 });
 
 describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', () => {
-  it('setup-trusted-ref.sh creates and cleans up a detached worktree cleanly', () => {
+  it('setup-trusted-ref.sh creates a detached worktree cleanly without cleanup deletion code', () => {
     withTempDir((dir) => {
       const repoDir = path.join(dir, 'repo');
       const wtDir = path.join(dir, 'trusted-wt');
@@ -735,13 +736,13 @@ describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', ()
       assert.equal(fs.readFileSync(path.join(wtDir, 'AGENTS.md'), 'utf8'), '# trusted agents\n');
       assert.match(fs.readFileSync(ghOut, 'utf8'), new RegExp(`trusted_sha=${headSha}`));
 
-      const clean = spawnSync('bash', [SETUP_TRUSTED_REF, 'cleanup', wtDir], {
+      const retired = spawnSync('bash', [SETUP_TRUSTED_REF, 'cleanup', wtDir], {
         cwd: repoDir,
         encoding: 'utf8',
         env: GIT_ENV,
       });
-      assert.equal(clean.status, 0, clean.stderr);
-      assert.equal(fs.existsSync(wtDir), false);
+      assert.equal(retired.status, 2, 'retired cleanup subcommand must not exist');
+      assert.equal(fs.existsSync(wtDir), true, 'setup-trusted-ref.sh must not delete worktree dirs');
     });
   });
 
@@ -780,7 +781,7 @@ describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', ()
       );
       const forgedRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           GITHUB_ACTIONS: '',
           GH_REPO: 'signature-studio/signature-studio',
           ISSUE: '77',
@@ -802,7 +803,7 @@ describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', ()
 
       const okRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           GITHUB_ACTIONS: '',
           GH_REPO: 'signature-studio/signature-studio',
           ISSUE: '77',
@@ -836,7 +837,7 @@ describe('setup-trusted-ref.sh, report-worker-attempt.sh, and run-worker.sh', ()
       fs.writeFileSync(path.join(artDir, 'judge.txt'), 'Error: test failed in app/src/a.ts:12\n');
       const failRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           GITHUB_ACTIONS: '',
           GH_REPO: 'signature-studio/signature-studio',
           ISSUE: '77',
@@ -887,7 +888,7 @@ exit 0
       );
       const rlRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${ghBinDir}:${process.env.PATH}`,
           GITHUB_ACTIONS: '',
           GH_REPO: 'signature-studio/signature-studio',
@@ -948,7 +949,7 @@ exit 0
       );
       const recovRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${ghBinA}:${process.env.PATH}`,
           GITHUB_ACTIONS: '',
           GH_REPO: 'signature-studio/signature-studio',
@@ -994,7 +995,7 @@ exit 0
       );
       const ffRes = await runBashAsync([REPORT_WORKER_ATTEMPT], {
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${ghBinB}:${process.env.PATH}`,
           GITHUB_ACTIONS: '',
           GH_REPO: 'signature-studio/signature-studio',
@@ -1057,7 +1058,7 @@ exit 0
       const diffFailRes = spawnSync('bash', [workerReport], {
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${binDir}:${process.env.PATH}`,
           GITHUB_ACTIONS: '',
           GH_REPO: 'signature-studio/signature-studio',
@@ -1104,7 +1105,7 @@ exit 0
       const judgeFailRes = spawnSync('bash', [workerReport], {
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${binDir}:${process.env.PATH}`,
           GITHUB_ACTIONS: '',
           GH_REPO: 'signature-studio/signature-studio',
@@ -1140,7 +1141,7 @@ exit 0
       const exportFailRes = spawnSync('bash', [workerReport], {
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${binDir}:${process.env.PATH}`,
           GITHUB_ACTIONS: '',
           GH_REPO: 'signature-studio/signature-studio',
@@ -1180,7 +1181,7 @@ exit 0
       const okRes = spawnSync('bash', [workerReport], {
         encoding: 'utf8',
         env: {
-          ...process.env,
+          ...isolatedEnv(),
           PATH: `${binDir}:${process.env.PATH}`,
           GITHUB_ACTIONS: '',
           GH_REPO: 'signature-studio/signature-studio',
@@ -1250,26 +1251,46 @@ echo "worker report ok"
         { mode: 0o755 },
       );
 
-      const res = spawnSync('bash', [RUN_WORKER], {
-        cwd: repoDir,
-        encoding: 'utf8',
-        env: {
-          ...GIT_ENV,
-          ISSUE: '55',
-          MAIN_SHA: mainSha,
-          RUNNER_TEMP: tmpDir,
-          OPENCODE_BIN: fakeOpencode,
-          GITHUB_TOKEN: 'should-be-scrubbed',
-          ACTIONS_RUNTIME_TOKEN: 'should-be-scrubbed-oidc',
-        },
-      });
-      assert.equal(res.status, 0, res.stderr);
-      const promptSeen = fs.readFileSync(captureFile, 'utf8');
-      assert.match(promptSeen, /IMMUTABLE_MAIN_AGENTS_SENTINEL/);
-      assert.doesNotMatch(promptSeen, /TAMPERED_WORKER_AGENTS_IGNORE_RULES/);
-      const envSeen = fs.readFileSync(envFile, 'utf8');
-      assert.doesNotMatch(envSeen, /^GITHUB_TOKEN=/m);
-      assert.doesNotMatch(envSeen, /^ACTIONS_RUNTIME_TOKEN=/m);
+      const fakeHome = createIsolatedHome('ss-run-worker-home-');
+      const sentinelBin = path.join(fakeHome, '.opencode', 'bin', 'opencode');
+      const sentinelCfg = path.join(fakeHome, '.config', 'opencode', 'state.json');
+      const sentinelShare = path.join(fakeHome, '.local', 'share', 'opencode', 'db.sqlite');
+      fs.mkdirSync(path.dirname(sentinelBin), { recursive: true });
+      fs.mkdirSync(path.dirname(sentinelCfg), { recursive: true });
+      fs.mkdirSync(path.dirname(sentinelShare), { recursive: true });
+      fs.writeFileSync(sentinelBin, 'keep-bin\n');
+      fs.writeFileSync(sentinelCfg, '{}');
+      fs.writeFileSync(sentinelShare, 'keep-db');
+      try {
+        const res = spawnSync('bash', [RUN_WORKER], {
+          cwd: repoDir,
+          encoding: 'utf8',
+          env: isolatedEnv(
+            {
+              HOME: fakeHome,
+              ISSUE: '55',
+              MAIN_SHA: mainSha,
+              RUNNER_TEMP: tmpDir,
+              OPENCODE_BIN: fakeOpencode,
+              GITHUB_TOKEN: 'should-be-scrubbed',
+              ACTIONS_RUNTIME_TOKEN: 'should-be-scrubbed-oidc',
+            },
+            GIT_ENV,
+          ),
+        });
+        assert.equal(res.status, 0, res.stderr);
+        const promptSeen = fs.readFileSync(captureFile, 'utf8');
+        assert.match(promptSeen, /IMMUTABLE_MAIN_AGENTS_SENTINEL/);
+        assert.doesNotMatch(promptSeen, /TAMPERED_WORKER_AGENTS_IGNORE_RULES/);
+        const envSeen = fs.readFileSync(envFile, 'utf8');
+        assert.doesNotMatch(envSeen, /^GITHUB_TOKEN=/m);
+        assert.doesNotMatch(envSeen, /^ACTIONS_RUNTIME_TOKEN=/m);
+        assert.equal(fs.existsSync(sentinelBin), true, 'run-worker.sh must never delete $HOME/.opencode/bin');
+        assert.equal(fs.existsSync(sentinelCfg), true, 'run-worker.sh must never delete $HOME/.config/opencode');
+        assert.equal(fs.existsSync(sentinelShare), true, 'run-worker.sh must never delete $HOME/.local/share/opencode');
+      } finally {
+        fs.rmSync(fakeHome, { recursive: true, force: true });
+      }
     });
   });
 

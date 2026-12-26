@@ -12,7 +12,6 @@ fail_export() {
   echo "$1" >&2
   mkdir -p "$RUNNER_TEMP/out"
   if [[ "${ISSUE:-}" =~ ^[1-9][0-9]*$ ]]; then
-    rm -f "$RUNNER_TEMP/out/meta.json"
     printf '{"issue":%s,"stage":"export","exportOk":false}\n' "$ISSUE" > "$RUNNER_TEMP/out/meta.json"
   fi
   [ -n "${GITHUB_OUTPUT:-}" ] && printf 'ok=false\n' >> "$GITHUB_OUTPUT" || true
@@ -25,7 +24,6 @@ fail_export() {
 [ -d .git ] && [ ! -L .git ] || fail_export "export-patch: invalid .git directory"
 
 mkdir -p "$RUNNER_TEMP/out"
-rm -f "$RUNNER_TEMP/out/pr.patch" "$RUNNER_TEMP/out/base-sha.txt" "$RUNNER_TEMP/out/base-branch.txt" "$RUNNER_TEMP/out/meta.json"
 printf '{"issue":%s,"stage":"export","exportOk":false}\n' "$ISSUE" > "$RUNNER_TEMP/out/meta.json"
 
 HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent \
@@ -41,6 +39,5 @@ fi
 
 printf '%s\n' "$BASE_SHA" > "$RUNNER_TEMP/out/base-sha.txt"
 printf '%s\n' "$BASE_BRANCH" > "$RUNNER_TEMP/out/base-branch.txt"
-rm -f "$RUNNER_TEMP/out/meta.json"
 printf '{"issue":%s,"stage":"export","exportOk":true}\n' "$ISSUE" > "$RUNNER_TEMP/out/meta.json"
 [ -n "${GITHUB_OUTPUT:-}" ] && printf 'ok=true\n' >> "$GITHUB_OUTPUT" || true
