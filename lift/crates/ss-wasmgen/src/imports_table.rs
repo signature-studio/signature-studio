@@ -1233,7 +1233,7 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
     ),
     // Virtual GetObjectW (decision 0068, provisional): runtime/ss_gdi.c. Only a live created font with c == 0x5c and a non-NULL pv is answered (the 92-byte LOGFONTW copy of decision 0066); every other form stops by name.
     ("gdi32.dll", "GetObjectW", "ss_imp_GetObjectW", "jmp_imp:GetObjectW"),
-    // Virtual window class table (decision 0070, provisional): runtime/ss_class.c. RegisterClassW keeps a copy of the 72-byte WNDCLASSW (the window procedure is never called); GetClassInfoW answers the guest's own module (0x400000) only. UnregisterClassW and every other form stop by name.
+    // Virtual window class table (decision 0070, provisional): runtime/ss_class.c. RegisterClassW keeps a copy of the 72-byte WNDCLASSW (the window procedure is never called). GetClassInfoW and UnregisterClassW take a class name (UTF-16) or an atom for the lifted DLL (0x400000) and for any loaded module; a class that is not registered gives 0, and an hInstance that is neither stops by name.
     (
         "user32.dll",
         "RegisterClassW",

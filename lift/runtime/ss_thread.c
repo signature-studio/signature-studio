@@ -102,6 +102,7 @@ static void poll_input_ring_deep(void) {}
 #endif
 /* ss_sys.c */
 int ss_sys_cs_try_take(uint64_t addr, unsigned thread);
+int ss_cv_waiter_ready(void *rec, uint64_t now) __attribute__((weak));
 void ss_sys_clock_advance_to(uint64_t ticks);
 /* Issue #2970: the index of the thread that holds the section at addr, -1 when it is free (ss_sys.c). Strong, like ss_sys_cs_try_take: every link has both. */
 int ss_sys_cs_owner(uint64_t addr);
@@ -115,7 +116,7 @@ int ss_sys_cs_holder(uint64_t addr, int *os_held, uint64_t *acq_pc);
 #define PENDING            0xFFFFFFFEu   /* "not satisfied yet" inside this file (never a Win32 result) */
 
 enum { T_READY = 0, T_RUNNING, T_WAITING, T_DONE };
-enum { W_NONE = 0, W_SLEEP, W_OBJECTS, W_MSG_GET, W_MSG_WAIT, W_CS, W_SENT, W_SUSPEND };
+enum { W_NONE = 0, W_SLEEP, W_OBJECTS, W_MSG_GET, W_MSG_WAIT, W_CS, W_SENT, W_SUSPEND, W_CV };
 
 typedef struct {
     uint64_t r[16];
@@ -146,6 +147,8 @@ typedef struct {
     uint64_t fhwnd;
     uint32_t fmin, fmax;
     uint64_t cs_addr;
+    uint64_t cv_addr;   /* W_CV: the condition variable waited on */
+    void *cv_rec;       /* W_CV: the waiter's record in ss_sys.c (its flag is set by a wake, its time-out is decided by ss_cv_waiter_ready) */
     ss_sent *sent;
     uint32_t result;
     uint64_t seq;
@@ -599,6 +602,9 @@ static int try_wake(thr *t)
     case W_SUSPEND:
         ok = t->suspend == 0;
         break;
+    case W_CV:
+        ok = ss_cv_waiter_ready != NULL && ss_cv_waiter_ready(t->w.cv_rec, now_ticks());
+        break;
     default:
         break;
     }
@@ -875,6 +881,7 @@ static void describe_wait(const thr *t, char *out, size_t n)
     case W_CS: snprintf(out, n, "%s: critical section %#" PRIx64 " owned by another thread", w->api ? w->api : "?", w->cs_addr); break;
     case W_SENT: snprintf(out, n, "%s: a message it sent is not processed yet", w->api ? w->api : "?"); break;
     case W_SUSPEND: snprintf(out, n, "%s: suspended itself", w->api ? w->api : "?"); break;
+    case W_CV: snprintf(out, n, "%s: condition variable %#" PRIx64 " not signalled", w->api ? w->api : "?", w->cv_addr); break;
     default: snprintf(out, n, "-");
     }
 }
@@ -1235,15 +1242,16 @@ static void boot_acct_point(double now_ms)
 
 static const char *boot_sched_wkind(int kind)
 {
-    static const char *const names[] = { "W_NONE", "W_SLEEP", "W_OBJECTS", "W_MSG_GET", "W_MSG_WAIT", "W_CS", "W_SENT", "W_SUSPEND" };
+    static const char *const names[] = { "W_NONE", "W_SLEEP", "W_OBJECTS", "W_MSG_GET", "W_MSG_WAIT", "W_CS", "W_SENT", "W_SUSPEND", "W_CV" };
 
     return (unsigned)kind < sizeof names / sizeof names[0] ? names[kind] : "W_?";
 }
 
-/* Issue #3194: the object that a wait names: the section of W_CS, the first handle of W_OBJECTS, the filter window of W_MSG_GET (0 for the others). */
+/* Issue #3194: the object that a wait names: the section of W_CS, the variable of W_CV, the first handle of W_OBJECTS, the filter window of W_MSG_GET (0 for the others). */
 static uint64_t boot_sched_wobj(const twait *w)
 {
     if (w->kind == W_CS) return w->cs_addr;
+    if (w->kind == W_CV) return w->cv_addr;
     if (w->kind == W_OBJECTS) return w->n ? w->h[0] : 0;
     if (w->kind == W_MSG_GET) return w->fhwnd;
     return 0;
@@ -1403,6 +1411,7 @@ static size_t os_wait_label(char *buf, size_t n, uint32_t kind, uint64_t obj, co
     case SS_OS_WAIT_EVENT: return (size_t)snprintf(buf, n, "event");
     case SS_OS_WAIT_LDR: return (size_t)snprintf(buf, n, "ldr");
     case SS_OS_WAIT_SLEEP: return (size_t)snprintf(buf, n, "sleep");
+    case SS_OS_WAIT_CV: return (size_t)snprintf(buf, n, "cv:0x%" PRIx64, obj);
     default: return 0;
     }
 }
@@ -1833,7 +1842,7 @@ static void begin_wait(int kind, const char *api, uint32_t ms)
         n = snprintf(buf, sizeof buf, "fle-thread: wait %s thread %u kind %d ms %u%s\n", api, cur, kind, ms, sw);
         if (n > 0 && (size_t)n < sizeof buf && write(2, buf, (size_t)n) < 0) { /* the line is lost; the wait is the same */ }
     }
-    if (ms != INFINITE_ && (kind == W_SLEEP || kind == W_OBJECTS)) {
+    if (ms != INFINITE_ && (kind == W_SLEEP || kind == W_OBJECTS || kind == W_CV)) {
         w->has_deadline = 1;
         w->deadline = ms_deadline(ms);
     }
@@ -3322,6 +3331,18 @@ void ss_thread_wait_cs(const char *api, uint64_t addr)
 {
     begin_wait(W_CS, api, INFINITE_);
     T[cur].w.cs_addr = addr;
+    park();
+}
+
+/* ---- condition variables (ss_sys.c, SleepConditionVariableCS) ----
+ * ss_thread_wait_cv parks the running thread on the variable at addr until its record rec is ready (ss_cv_waiter_ready: a wake of the variable from any
+ * thread, which then calls ss_thread_wake_check, or the time-out of the record, which the scheduler decides under the list lock) or ms elapses (INFINITE_:
+ * no time-out). The caller holds no section here. Called only when more than one guest thread exists (with one thread nothing could set the flag). */
+void ss_thread_wait_cv(const char *api, uint64_t addr, uint32_t ms, void *rec)
+{
+    begin_wait(W_CV, api, ms);
+    T[cur].w.cv_addr = addr;
+    T[cur].w.cv_rec = rec;
     park();
 }
 

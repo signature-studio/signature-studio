@@ -110,7 +110,7 @@ void ss_imp_WakeConditionVariable(void);
 void ss_imp_WakeAllConditionVariable(void);
 void ss_imp_SleepConditionVariableSRW(void) __attribute__((noreturn));
 /* kernel32!InitializeSRWLock, InitializeConditionVariable: VOID f(PSRWLOCK rcx), f(PCONDITION_VARIABLE rcx). kernel32!SleepConditionVariableCS: BOOL f(PCONDITION_VARIABLE rcx,
- * PCRITICAL_SECTION rdx, DWORD dwMilliseconds r8d); one guest thread: a finite time-out returns FALSE with ERROR_TIMEOUT (see ss_sys.c). */
+ * PCRITICAL_SECTION rdx, DWORD dwMilliseconds r8d); a time-out returns FALSE with ERROR_TIMEOUT, a wake (WakeConditionVariable, WakeAllConditionVariable) returns TRUE (see ss_sys.c). */
 void ss_imp_InitializeSRWLock(void);
 void ss_imp_InitializeConditionVariable(void);
 void ss_imp_SleepConditionVariableCS(void);
